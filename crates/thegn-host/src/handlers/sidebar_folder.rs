@@ -386,6 +386,7 @@ mod tests {
             env_degraded: false,
             sandbox_profile: None,
             external: false,
+            folder_gone: false,
         }
     }
 

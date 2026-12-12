@@ -147,8 +147,8 @@ The block is never a placeholder. Past `stale_after_secs` the heading gains an
 age note (`3h ago`) so you know what you're looking at, and past
 `hard_expiry_secs` the block — and the `weather` bar widget with it —
 disappears rather than show a stale sky. Readings are cached, so the popup has
-one the moment it opens after a restart, and the block and the
-[`weather` widget](bars.md) always show the same reading.
+one the moment it opens after a restart, and both it and the
+[[bars|weather widget]] always show the same reading.
 
 ## Events
 
@@ -254,12 +254,21 @@ A cancellation-only update with no new start time is applied too: with a
 When a calendar carries two versions of the same event, the higher `SEQUENCE`
 wins, so an older cancellation cannot remove a newer confirmed event.
 
+Event status is applied consistently across calendar views. Confirmed and
+tentative events count toward month dots, reminders, next-event, and busy time;
+tentative agenda rows are dimmed and labeled `tentative`. A full event marked
+cancelled remains visible in the agenda, dimmed and labeled `cancelled`, but
+does not count toward month dots, reminders, next-event, or busy time. A
+cancellation-only update is a tombstone: it removes the matching occurrence or
+series from the cache.
+
 When an upgrade changes how cached events are keyed, cached events stay visible
 and every calendar account downloads a full snapshot once.
 
 An event marked free (`TRANSP:TRANSPARENT` in iCalendar, `"busy": "free"` from
 a command plugin) is shown dimmed in the agenda. It is still listed and its
-reminders still fire; only its busy status differs.
+reminders still fire; only its busy status differs. Tentative status also
+counts as busy unless the event is independently marked free.
 
 Across local calendar files, subscribed links, and CalDAV, `TRANSPARENT` means
 free, while `OPAQUE` or an absent `TRANSP` means busy; an unrecognised value is
@@ -269,8 +278,13 @@ is used exactly as sent.
 Each reminder firing is claimed in the state database before delivery, so it
 fires at most once, even with several thegn instances on one state directory,
 and does not fire again after its inbox entry is dismissed. Claims last 30
-days. A crash after claiming but before delivery can drop that reminder, and a
-claim error means it is not delivered.
+days. The claim identity uses the calendar source, series and recurrence
+instance, occurrence start, and lead time, not event text or the inbox row. A
+crash after claiming can drop a reminder; a crash while desktop, toast, sound,
+or push delivery is in progress can leave only some channels notified. Claims
+are not retried, and a claim error means nothing is delivered. Inbox recording,
+automation submission, and transient channel delivery do not yet share a
+recoverable transaction.
 
 `max_events` (default 2000, allowed 1–10000) is an admission budget per
 account, not a display limit. It counts the events plus deletions that fall in
@@ -403,7 +417,7 @@ the plugin process group is killed too.
 
 ## Related
 
-- [Masthead & status bar](bars.md) — the `date`, `clock` and `weather` widgets
+- [[bars|Masthead & status bar]] — the `date`, `clock` and `weather` widgets
   themselves, and their format strings.
-- [Configuration](configuration.md) — the full `[calendar]` and `[weather]`
+- [[configuration|Configuration]] — the full `[calendar]` and `[weather]`
   reference.

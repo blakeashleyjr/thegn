@@ -498,6 +498,7 @@ fn has_interior_gap(points: impl IntoIterator<Item = (f64, f64)>) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
     use chrono::Utc;

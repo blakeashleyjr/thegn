@@ -7,6 +7,7 @@ order: 42
 # Troubleshooting
 
 Start with the symptom you see. For more diagnostics, see [[debugging]].
+For provider setup and remote readiness, see [[remote-offload]].
 
 ## thegn will not start, says “command not found,” or shows a loader error
 
@@ -121,6 +122,10 @@ backend and hard CPU caps.
 
 **Do this:** Re-enqueue the branch with `thegn merge add` so the queue verifies
 the new commits. See [[merge-queue]].
+
+If `thegn integrate` cannot acquire the repository mutation transaction, it
+stops before folding. Let the active repository operation finish, then retry;
+Ctrl-C also cancels while the fold waits for that transaction.
 
 ## thegn is slow or the fans spin
 

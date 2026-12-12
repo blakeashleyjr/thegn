@@ -44,6 +44,7 @@ const OMITTED: &[(&str, &str)] = &[
         "per-medium network glyph table is not exposed",
     ),
     ("metrics", "metrics export is not exposed"),
+    ("update", "release-check preference is not exposed"),
     ("apps", "app ordering is not exposed"),
     ("observe", "Observe configuration is not exposed"),
     ("bars", "status bar configuration is not exposed"),
@@ -107,6 +108,7 @@ const OMITTED: &[(&str, &str)] = &[
         "headless producers run the owner's rules unattended; opt-in per machine, not exposed",
     ),
     ("serve", "remote serving policy is not exposed"),
+    ("merge", "per-path merge strategy policy is not exposed"),
     ("merge_queue", "merge queue policy is not exposed"),
     ("pr_queue", "PR queue policy is not exposed"),
     ("autopilot", "autopilot policy is not exposed"),
@@ -117,8 +119,16 @@ const OMITTED: &[(&str, &str)] = &[
     ("voice", "voice input is not exposed"),
     ("lead", "Lead meta agent is experimental and not exposed"),
     (
+        "workers",
+        "cloud workers are dev-channel only and not exposed",
+    ),
+    (
         "usage.allow_network",
         "network opt-in awaits an owner decision",
+    ),
+    (
+        "usage.hidden",
+        "session-facing account visibility preference is not exposed",
     ),
     (
         "usage.accounts",
@@ -604,7 +614,7 @@ fn numeric_options(src: &str) -> Vec<(String, String)> {
 fn schema_field(path: &str) -> Value {
     let schema = schemars::schema_for!(thegn_core::config::Config);
     let root = serde_json::to_value(&schema).expect("schema to json");
-    let defs = root["definitions"].as_object().expect("schema definitions");
+    let defs = root["$defs"].as_object().expect("schema definitions");
     let mut current = &root;
     for segment in path.split('.') {
         current = common::resolve(defs, current)
@@ -619,7 +629,7 @@ fn schema_field(path: &str) -> Value {
 fn schema_has_path(path: &str) -> bool {
     let schema = schemars::schema_for!(thegn_core::config::Config);
     let root = serde_json::to_value(&schema).expect("schema to json");
-    let defs = root["definitions"].as_object().expect("schema definitions");
+    let defs = root["$defs"].as_object().expect("schema definitions");
     let mut current = &root;
     for segment in path.split('.') {
         let resolved = common::resolve(defs, current);
@@ -1402,6 +1412,8 @@ fn hm_daemon_and_network_keys_are_rendered_and_rest_dispositioned() {
         "daemon.idle_exit_secs",
         "daemon.lease_grace_secs",
         "daemon.stream_gap_window_secs",
+        "daemon.input_hold_quiet_secs",
+        "daemon.input_hold_cap_secs",
         "network.offline_after_failures",
         "network.recovery_probe_secs",
     ] {
@@ -1565,7 +1577,7 @@ fn schema_enums() -> Vec<(String, BTreeSet<String>)> {
     let schema = schemars::schema_for!(thegn_core::config::Config);
     let root = serde_json::to_value(&schema).unwrap();
     let mut out = Vec::new();
-    for (name, def) in root["definitions"].as_object().unwrap() {
+    for (name, def) in root["$defs"].as_object().unwrap() {
         let Some(marker) = def.get(thegn_core::config_validate::ENUM_MARKER) else {
             continue;
         };
@@ -1688,6 +1700,10 @@ fn every_numeric_option_matches_its_destination_range() {
         ("themePanePadding", "theme.pane_padding"),
         ("uiSidebarGroupRowLimit", "ui.sidebar_group_row_limit"),
         ("uiSidebarBatchGroupMin", "ui.sidebar_batch_group_min"),
+        (
+            "uiSidebarFinishedPipelineDays",
+            "ui.sidebar_finished_pipeline_days",
+        ),
         ("searchMaxResults", "search.max_results"),
         ("paletteContentMaxResults", "palette.content_max_results"),
         ("paletteFileMaxResults", "palette.file_max_results"),
@@ -1759,6 +1775,8 @@ fn every_numeric_option_matches_its_destination_range() {
         ("daemonIdleExitSecs", "daemon.idle_exit_secs"),
         ("daemonLeaseGraceSecs", "daemon.lease_grace_secs"),
         ("daemonStreamGapWindowSecs", "daemon.stream_gap_window_secs"),
+        ("daemonInputHoldQuietSecs", "daemon.input_hold_quiet_secs"),
+        ("daemonInputHoldCapSecs", "daemon.input_hold_cap_secs"),
         (
             "networkOfflineAfterFailures",
             "network.offline_after_failures",

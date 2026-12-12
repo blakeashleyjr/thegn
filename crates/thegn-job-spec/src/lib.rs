@@ -87,11 +87,15 @@ impl Recipe {
 }
 
 /// Structural JSON Schemas. Validate cross-field constraints with JobSpec::validate.
-pub fn job_schema() -> schemars::schema::RootSchema {
-    schemars::schema_for!(JobSpec)
+pub fn job_schema() -> schemars::Schema {
+    schemars::generate::SchemaSettings::draft07()
+        .into_generator()
+        .into_root_schema_for::<JobSpec>()
 }
-pub fn result_schema() -> schemars::schema::RootSchema {
-    schemars::schema_for!(JobResult)
+pub fn result_schema() -> schemars::Schema {
+    schemars::generate::SchemaSettings::draft07()
+        .into_generator()
+        .into_root_schema_for::<JobResult>()
 }
 
 fn one() -> NonZeroU32 {

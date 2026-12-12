@@ -17,11 +17,12 @@ batteries_alacritty_version="0.17.0"
 
 usage() {
   cat >&2 <<'EOF'
-usage: ./install.sh [--dry-run] [--uninstall] [bindir]
+usage: ./install.sh [--dry-run] [--uninstall] [--verified-binary FILE] [bindir]
 
   --dry-run  print the install plan without building or changing files
   --uninstall remove the artifacts recorded in the install manifest (only files whose hash still matches); your config is kept
   --batteries install Linux user-local Alacritty/font batteries
+  --verified-binary FILE install this pre-verified release binary without building Thegn
 
 bindir defaults to ~/.local/bin.
 EOF
@@ -31,10 +32,54 @@ shell_quote() {
   printf '%q' "$1"
 }
 
+# Desktop Entry Exec arguments use their own quoting rules, not shell quoting.
+# Quote one complete argument and escape every character interpreted by the
+# desktop-entry string/field-code parser. A literal percent is represented as
+# %% so it cannot introduce a field code.
+desktop_quote_arg() {
+  local input="$1" output='"' character index
+  for ((index = 0; index < ${#input}; index++)); do
+    character="${input:index:1}"
+    # shellcheck disable=SC1003 # $'\\' is a literal backslash, not an escaped quote
+    case "$character" in
+    [[:cntrl:]] | '=')
+      echo "install.sh: desktop Exec executable contains a control character or '='" >&2
+      return 1
+      ;;
+    $'\\') output+='\\\\' ;;
+    '"') output+='\"' ;;
+    '`') output+='\\`' ;;
+    '$') output+='\\$' ;;
+    '%') output+='%%' ;;
+    *) output+="$character" ;;
+    esac
+  done
+  output+='"'
+  printf '%s' "$output"
+}
+
+desktop_escape_string() {
+  local input="$1" output='' character index
+  for ((index = 0; index < ${#input}; index++)); do
+    character="${input:index:1}"
+    # shellcheck disable=SC1003 # $'\\' is a literal backslash, not an escaped quote
+    case "$character" in
+    [[:cntrl:]])
+      echo "install.sh: desktop entry strings cannot contain control characters" >&2
+      return 1
+      ;;
+    $'\\') output+='\\' ;;
+    *) output+="$character" ;;
+    esac
+  done
+  printf '%s' "$output"
+}
+
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 dry_run=0
 batteries=0
 uninstall=0
+verified_binary=""
 bindir=""
 
 while (($#)); do
@@ -47,6 +92,15 @@ while (($#)); do
     ;;
   --uninstall)
     uninstall=1
+    ;;
+  --verified-binary)
+    shift
+    if (($# == 0)) || [[ -n $verified_binary ]]; then
+      echo "install.sh: --verified-binary requires exactly one file" >&2
+      usage
+      exit 2
+    fi
+    verified_binary="$1"
     ;;
   -h | --help)
     usage
@@ -74,6 +128,10 @@ if ((uninstall && batteries)); then
   usage
   exit 2
 fi
+if ((uninstall)) && [[ -n $verified_binary ]]; then
+  echo "install.sh: --uninstall cannot be combined with --verified-binary" >&2
+  exit 2
+fi
 
 bindir="${bindir:-$HOME/.local/bin}"
 : "${XDG_CONFIG_HOME:=$HOME/.config}"
@@ -87,6 +145,13 @@ if [[ $bindir != /* ]]; then
 fi
 
 release_bin="$here/target/release/thegn"
+if [[ -n $verified_binary ]]; then
+  [[ -f $verified_binary && -x $verified_binary ]] || {
+    echo "install.sh: verified binary must be an executable regular file: $verified_binary" >&2
+    exit 2
+  }
+  release_bin="$verified_binary"
+fi
 alacritty_config="$here/config/alacritty.toml"
 tg_tui="$bindir/tg-tui"
 apps_dir="$XDG_DATA_HOME/applications"
@@ -187,7 +252,7 @@ sha256() {
 }
 
 validate_desktop_entry() {
-  local file="$1" launcher="$2" validator_file="${3:-$1}" line key value seen=$'\n' group_seen=0
+  local file="$1" launcher="$2" tryexec="$3" validator_file="${4:-$1}" line key value seen=$'\n' group_seen=0
   local type_ok=0 name_ok=0 installer_ok=0 exec_ok=0 tryexec_ok=0 icon_ok=0
   local key_pattern='^[A-Za-z0-9-]+(\[[A-Za-z0-9_@.-]+\])?='
   local validator_output
@@ -236,7 +301,7 @@ validate_desktop_entry() {
     'Name=thegn') name_ok=1 ;;
     'X-Thegn-Installer=true') installer_ok=1 ;;
     "Exec=$launcher --standalone") exec_ok=1 ;;
-    "TryExec=$launcher") tryexec_ok=1 ;;
+    "TryExec=$tryexec") tryexec_ok=1 ;;
     'Icon=thegn') icon_ok=1 ;;
     esac
   done <"$file"
@@ -380,7 +445,7 @@ run_uninstall() {
     echo "install.sh: sha256sum or shasum is required to verify the install manifest" >&2
     return 1
   fi
-  if ((!dry_run)); then
+  if ((! dry_run)); then
     acquire_install_lock
   fi
   if [[ -e $config_file || -L $config_file ]]; then
@@ -486,8 +551,8 @@ preflight() {
       report_conflict "$macos_app_dir" "is not a directory"
     fi
   fi
-  if ((desktop_integration)) && [[ ! $bindir =~ ^[A-Za-z0-9/._+@-]+$ ]]; then
-    report_conflict "$bindir" "contains characters unsafe in a freedesktop Exec field"
+  if ((desktop_integration)) && ! desktop_quote_arg "$bindir/tg" >/dev/null; then
+    report_conflict "$bindir" "cannot be represented in a freedesktop Exec field"
   fi
   check_file_shape "$bindir/thegn"
   if ! owned_wrapper "$tg_tui" 'export THEGN_ALACRITTY_CONFIG='; then
@@ -699,13 +764,16 @@ maybe_inject_failure() {
   fi
 }
 
-command -v cargo >/dev/null || {
-  echo "cargo not found — install Rust or use 'nix profile install'." >&2
-  exit 1
-}
-
-echo "building release binary…"
-(cd "$here" && cargo build --release --workspace --features thegn-host/iroh)
+if [[ -z $verified_binary ]]; then
+  command -v cargo >/dev/null || {
+    echo "cargo not found — install Rust or use 'nix profile install'." >&2
+    exit 1
+  }
+  echo "building release binary…"
+  (cd "$here" && cargo build --release --workspace --features thegn-host/iroh)
+else
+  echo "using verified release binary: $verified_binary"
+fi
 
 if [[ ! -f $release_bin ]]; then
   echo "build reported success but $release_bin is missing — nothing to install." >&2
@@ -713,6 +781,10 @@ if [[ ! -f $release_bin ]]; then
 fi
 
 if ((batteries)) && [[ $batteries_terminal_source == user-local ]]; then
+  command -v cargo >/dev/null || {
+    echo "cargo not found — install Rust or provide host Alacritty." >&2
+    exit 1
+  }
   assert_destination_dirs
   mkdir -p "$batteries_root"
   # The user-local Alacritty build is intentionally outside the file rollback
@@ -841,7 +913,7 @@ if ((batteries)); then
     published_font=1
     maybe_inject_failure font
   done
-  if ((!published_font)); then
+  if ((! published_font)); then
     echo "install.sh: verified font archive contains no regular top-level .ttf files" >&2
     exit 1
   fi
@@ -918,6 +990,8 @@ if ((desktop_integration)); then
     ;;
   esac
   desktop_validator_tmp="$desktop_validation_dir/thegn.desktop"
+  desktop_launcher="$(desktop_quote_arg "$tg_launcher")"
+  desktop_tryexec="$(desktop_escape_string "$tg_launcher")"
   cat >"$desktop_tmp" <<EOF
 [Desktop Entry]
 Type=Application
@@ -926,8 +1000,8 @@ Name=thegn
 X-Thegn-Installer=true
 GenericName=Git Worktree IDE
 Comment=Terminal-native git-worktree IDE + multiplexer
-Exec=$tg_launcher --standalone
-TryExec=$tg_launcher
+Exec=$desktop_launcher --standalone
+TryExec=$desktop_tryexec
 Terminal=false
 Icon=thegn
 Categories=Development;IDE;RevisionControl;
@@ -936,7 +1010,7 @@ StartupNotify=true
 EOF
   chmod 0644 "$desktop_tmp"
   cp -- "$desktop_tmp" "$desktop_validator_tmp"
-  validate_desktop_entry "$desktop_tmp" "$tg_launcher" "$desktop_validator_tmp" || {
+  validate_desktop_entry "$desktop_tmp" "$desktop_launcher" "$desktop_tryexec" "$desktop_validator_tmp" || {
     echo "install.sh: refusing to install an invalid desktop entry" >&2
     exit 1
   }

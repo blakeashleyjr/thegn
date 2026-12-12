@@ -12,6 +12,66 @@ The whole queue is drivable from a `merge` CLI namespace.
 
 ## Requirements
 
+### Requirement: Pipeline verification reports trusted gate authority
+
+For an artifact-bearing pipeline dispatch, `dispatch verify` SHALL report
+completion as unsuccessful unless a trusted gate attestation satisfies the
+current repository, worktree, branch, commit, tree, and clean-state checks. A
+worker-authored PASS or `gate:` citation SHALL remain a non-authoritative claim
+and SHALL NOT make the completion result successful by itself.
+
+#### Scenario: Worker report claims a passing gate without an attestation
+
+- **WHEN** a pipeline report contains PASS and a successful-looking `gate:`
+  citation but no current trusted attestation exists
+- **THEN** `dispatch verify` returns an unsuccessful completion verdict and
+  identifies the trusted gate refusal
+
+### Requirement: Pipeline gate overrides are auditable
+
+When a user explicitly overrides pipeline gate admission with `merge add
+--admin --why`, the durable dispatch note SHALL record the invoking OS account
+identity and thegn process ID, the supplied reason, the prior gate verdict and
+its reason, and the exact candidate commit admitted by the override.
+
+#### Scenario: An operator overrides a missing pipeline gate
+
+- **WHEN** a user admits a pipeline candidate with `merge add --admin --why` and
+  no trusted gate attestation satisfies it
+- **THEN** the dispatch audit note records the actor, supplied reason, missing
+  prior verdict and target commit
+
+### Requirement: Pipeline enrollment validates the issue Lead lease atomically
+
+When a pipeline lane enrolls a captured local candidate, the enrollment SHALL
+present its issue-scoped Lead lease name, holder and fencing generation, and
+the worktree SHALL be an active lane for that issue. The database SHALL
+validate both facts in the same write transaction that inserts or re-enqueues
+the merge-queue row. A missing, foreign, stale or cross-issue proof SHALL leave
+the queue unchanged. Dispatch claims SHALL retain the original holder and
+generation so a terminal lane action presents the claim-time proof, even after
+the live lease has expired or changed hands.
+
+#### Scenario: A Lead that lost the lease cannot enroll its lane
+
+- **WHEN** two Leads race for one issue lease and the losing Lead attempts to
+  enroll that issue's lane with its lease proof
+- **THEN** enrollment is refused and the merge queue contains no row written
+  by the losing Lead
+
+#### Scenario: A terminal lane cannot borrow a replacement Lead's proof
+
+- **WHEN** a lane's Lead lease changes hands after its dispatch claim and the
+  original Lead reaches the terminal enrollment path
+- **THEN** the terminal path presents the saved claim-time proof, enrollment is
+  refused, and the queue remains unchanged
+
+#### Scenario: A valid Lead cannot enroll another issue's worktree
+
+- **WHEN** a Lead presents a valid proof for one issue while enrolling a
+  worktree with no active lane for that issue
+- **THEN** enrollment is refused and the merge queue remains unchanged
+
 ### Requirement: Worktree branches can be assigned to the merge queue
 
 thegn SHALL let a user assign worktree branches to a per-repo merge queue,
@@ -71,6 +131,58 @@ clobbering uncommitted work.
 - **THEN** the target ref is not advanced and the row is marked `ready` for a
   later explicit land
 
+### Requirement: Queue views prioritize actionable rows
+
+Thegn SHALL order merge-queue view rows by status priority, then by enqueue
+time oldest first within a priority. Blocked rows precede working rows, which
+precede queued or ready rows; landed and unrecognized statuses follow those
+active rows. This view ordering does not change the drain's oldest-queued-first
+processing order.
+
+#### Scenario: Higher-priority rows precede older lower-priority rows
+
+- **WHEN** a queue view contains a newer blocked row and an older ready row
+- **THEN** the blocked row is shown first, with rows of the same priority ordered
+  oldest enqueue time first
+
+### Requirement: Host-run merge gate results are labeled untrusted
+
+When a merge gate runs without an isolated runner, user-facing gate results
+SHALL include `untrusted: ran on host, not isolated`. Results from a sealed
+runner SHALL remain unlabelled. The merge queue SHALL run the sealed sandbox
+by default and run host gates only when the user explicitly sets
+`gate_sandbox` to `off`.
+
+#### Scenario: Sealed gate is the default
+
+- **WHEN** a merge gate runs and no `gate_sandbox` value is configured
+- **THEN** the gate, setup and regeneration commands run in the sealed sandbox
+
+#### Scenario: OCI backend cannot mount a not-yet-created gate workspace
+
+- **WHEN** a sealed gate resolves to a local OCI backend
+- **THEN** it is held as an infrastructure error with guidance to install
+  bubblewrap if needed and configure `[sandbox] backend = "bwrap"`
+
+#### Scenario: No supported local sandbox is available
+
+- **WHEN** a sealed gate cannot resolve or start because no supported local
+  runtime is available
+- **THEN** it is held as an infrastructure error with guidance to install
+  bubblewrap if needed and configure `[sandbox] backend = "bwrap"`, or set
+  `gate_sandbox = "off"` to opt out
+
+#### Scenario: Host-run gate result is labeled
+
+- **WHEN** a merge gate runs on the host and reaches a user-facing result
+- **THEN** the result includes `untrusted: ran on host, not isolated` and JSON
+  includes `isolated: false`
+
+#### Scenario: Sealed gate result is not labeled
+
+- **WHEN** a merge gate runs in the sealed runner and reaches a user-facing result
+- **THEN** no untrusted label is shown
+
 ### Requirement: Gate output, deadlines, and cancellation preserve infrastructure holds
 
 The merge gate SHALL stream stdout and stderr into independent fixed-capacity
@@ -124,22 +236,59 @@ unresolved.
 
 When `conflict_handoff` is `"agent"` and an agent is configured — either as an
 `agent_command` template or as the name of a configured `[[agents]]` entry — the
-driver SHALL dispatch a headless CLI agent to fix a branch that has a textual
-merge conflict or fails the test gate, running the agent in that branch's own
-worktree with a task prompt describing the conflict paths or the gate output.
-The prompt SHALL be rendered from a configurable template for that failure kind,
-defaulting to thegn's built-in instructions when the user has not supplied one.
-After the agent finishes, the driver SHALL re-attempt the fold; it SHALL retry up
-to `agent_max_attempts` and mark the branch `needs_human` if it still cannot
-land. The agent MUST NOT be relied on to merge into the target — thegn performs
-the land itself, so the object-DB coherence guarantee and the merge guard hold.
-Each agent invocation SHALL be bounded by `agent_timeout_secs`.
+driver SHALL admit a headless CLI agent through the configured isolation floor
+to fix a branch that has a textual merge conflict or fails the test gate. The
+agent SHALL run in that branch's own worktree with a task prompt rendered from
+the configurable template for that failure kind, defaulting to thegn's built-in
+instructions when the user has not supplied one. The built-in prompt SHALL
+include the target branch and the target base commit OID used by the failed
+attempt, plus the conflicted paths for a conflict or bounded gate-log tail for
+a red gate. A custom template MAY omit any available field. Gate output is available
+only when the fold succeeds and a gate is enabled; a textual conflict returns
+before gate execution. A sandbox admission refusal SHALL hold the row without
+spending an agent attempt. After the agent finishes, the driver SHALL
+re-attempt the fold and gate;
+it SHALL retry up to `agent_max_attempts` and mark the branch `needs_human` if it
+still cannot land. The agent MUST NOT be relied on to merge into the target —
+thegn performs the land itself, so the object-DB coherence guarantee and the
+merge guard hold. Each agent invocation SHALL be bounded by
+`agent_timeout_secs`.
 
 #### Scenario: The agent resolves a conflict and the branch lands
 
 - **WHEN** a queued branch conflicts with the target and the agent resolves it in
   the worktree
-- **THEN** the driver's re-attempt folds the branch clean and lands it
+- **THEN** the built-in task contains the target branch, target base commit OID,
+  and conflict paths, the driver re-folds the branch, and runs an enabled gate
+  only after a clean fold; the target advances only after the configured gate
+  passes or no gate is enabled
+
+#### Scenario: A gate failure carries its log into the agent task
+
+- **WHEN** a clean fold fails the configured gate and the agent is admitted
+- **THEN** the built-in task contains the target branch, target base commit OID,
+  and bounded gate-log tail, and the fold and enabled gate run again after the
+  agent finishes
+
+#### Scenario: Sandbox admission refuses an agent task
+
+- **WHEN** the configured isolation floor cannot admit the merge-queue agent
+- **THEN** the row is held as `agent_blocked`, no agent starts, and no attempt is
+  spent
+
+#### Scenario: The systemd scope cannot connect to the user bus
+
+- **WHEN** the outer systemd scope wrapper cannot connect to the user bus before
+  the queued agent starts
+- **THEN** the row is held as `agent_blocked` with the wrapper diagnostic, and
+  no fixer attempt is spent
+
+#### Scenario: Sandboxed queue fixer can commit its repair
+
+- **WHEN** an admitted merge-queue fixer resolves a conflict in the queued
+  worktree, including a top-level branch
+- **THEN** it can write the commit and branch metadata needed to land the repair
+  while writes outside its sandbox mounts remain denied
 
 #### Scenario: The agent cannot fix it within the attempt budget
 
@@ -445,7 +594,9 @@ second pane does not invalidate the first. Mismatch or expiry SHALL rotate it
 atomically, and provider destroy/recycle or SSH worktree deletion SHALL revoke
 it before owner metadata disappears. The secret MUST NOT appear in argv, logs,
 DB audit text, transcripts, or generated artifacts, and the endpoint MUST
-satisfy the remote control confidentiality policy.
+satisfy the remote control confidentiality policy. A serving-daemon registry
+row is live only when its heartbeat is not in the future and is within the
+heartbeat freshness window.
 
 #### Scenario: Destroy revokes the sprite token
 
@@ -709,21 +860,31 @@ filter/setup transformations. Tracked mtimes may change on every attempt.
 
 ### Requirement: One operator transition table for retry, remove and clear
 
-Merge-queue operators SHALL follow one transition table: claimed rows refuse
-every operator operation; retry re-queues only held statuses; remove and clear
-delete any unclaimed row. Clear SHALL remove every unclaimed row in the repo and
-report each claimed row it keeps.
+Merge-queue operators SHALL follow the authoritative transition matrix:
+claimed rows refuse every operator operation; retry re-queues only held
+statuses; remove and clear delete known unclaimed rows. Unknown rows SHALL be
+retained and reported as typed conflicts, including during clear. Clear SHALL
+remove every known unclaimed row in the repo and report each claimed or unknown
+row it keeps. Row identity SHALL remain unique across deletion and re-enqueue,
+so a stale operator request cannot act on a replacement row.
 
 #### Scenario: Retry refuses a ready row
 
 - **WHEN** an operator retries an unclaimed row with ready status
 - **THEN** the operation is refused and the row remains unchanged
 
-#### Scenario: Clear removes unclaimed rows and reports a claimed row
+#### Scenario: Retry refuses landed and unknown rows
+
+- **WHEN** an operator retries an unclaimed row with landed or an unrecognised
+  status
+- **THEN** the operation is refused and the row, including its commit
+  provenance, remains unchanged
+
+#### Scenario: Clear removes known unclaimed rows and reports retained rows
 
 - **WHEN** a repo clear encounters one claimed row among unclaimed rows
-- **THEN** it removes every unclaimed row and retains the claimed row
-- **AND** it reports the removed count and the worktree it kept
+- **THEN** it removes every known unclaimed row and retains claimed and unknown rows
+- **AND** it reports the removed count and each retained worktree with its conflict
 
 ### Requirement: The merge queue is manageable from the panel section
 
@@ -833,18 +994,86 @@ cleanup, success messages, or automatic expiry sweeps.
 - **THEN** automatic attempts remain Ready while explicit manual integration can
   land only after a successful gate and target CAS.
 
+### Requirement: Every landing is gated or attestation-bound
+
+Every merge-queue landing door MUST run the configured gate on the exact folded
+tip before target CAS. A missing gate command or `gate_on = false` MUST hold the
+landing unless the explicit trusted-land path proves an attestation matches the
+source commit and current target tip, and the fold preserves the attested tree.
+The drain MUST pin the verified source tip through gate execution and landing;
+any source movement MUST refuse the landing. Any attestation-based skip MUST be
+labelled in user-visible output and retained in the audit record.
+
+#### Scenario: Gate disabled without a matching attestation
+
+- **WHEN** any landing door is asked to land with no active gate and no matching
+  trusted attestation
+- **THEN** the target remains unchanged and the caller receives a gate refusal
+
+#### Scenario: Source tip moves after verification
+
+- **WHEN** the verified source tip moves before the target CAS
+- **THEN** the target remains unchanged and the landing is refused
+
+#### Scenario: Trusted gate skip matches the current source and target
+
+- **WHEN** an explicit trusted-land request has a commit- and target-bound
+  attestation whose tree is preserved by the fold
+- **THEN** the gate may be skipped and the output and audit trail identify the
+  attestation used
+
+### Requirement: Queued local branch identity is fenced through drain and lifecycle
+
+When a local branch is enqueued, the queue SHALL atomically retain the canonical
+repository common directory, linked-worktree administrative directory, full
+branch ref, and candidate commit OID alongside the row. Under the row's active
+claim generation, the drain SHALL re-read and compare this identity before each
+fold and immediately before each fixer dispatch. A local path MUST be the
+registered linked worktree captured at enqueue, currently on the queued full
+branch ref at the expected candidate OID. Detached HEAD, branch changes,
+registration replacement, repository replacement, path aliases, missing paths,
+branch deletion, or an unexpected ref update SHALL create a typed identity hold
+without dispatching an agent or consuming an attempt. The fixer SHALL never
+switch or repair worktree identity. After the fixer exits, the drain SHALL
+validate the same repository/worktree registration and branch before adopting
+its resulting candidate. Re-enqueue is the explicit operation that captures a
+new identity and candidate. Cross-host routing SHALL continue to use registered
+location metadata without probing remote paths on the local host.
+
+#### Scenario: A queued worktree changes identity before fixer dispatch
+
+- **WHEN** the linked worktree is switched, detached, removed and recreated, or
+  its repository/ref identity changes after enqueue
+- **THEN** the drain records an identity hold, leaves the attempt budget
+  unchanged, and does not launch the fixer
+
+#### Scenario: A fixer changes the checkout identity
+
+- **WHEN** a fixer exits with a replaced registration or a checkout that is no
+  longer on the queued branch
+- **THEN** the drain records an identity hold and does not fold the changed
+  checkout
+
+#### Scenario: Lifecycle action uses an aliased or changed checkout path
+
+- **WHEN** an automatic lifecycle action is about to file, unfile, detach, or
+  remove a queued worktree whose pinned identity no longer matches
+- **THEN** it refuses the action and retains the checkout and its evidence
+
 ### Requirement: Merge-guard hook installs only with consent
 
 The system MUST NOT create or modify a repository's `pre-merge-commit` hook
-without an owner "yes" recorded for that repository. It MUST ask once per
-repository on an interactive start and remember the answer in the repository's
-git dir; a non-interactive start with no recorded answer MUST leave the hooks
-untouched. A guard hook of ours already installed MAY keep being refreshed.
+without an owner "yes" recorded for that repository. Startup MUST NOT ask for
+consent on the raw terminal; without recorded consent, hooks remain untouched
+until the owner explicitly records a choice in the repository's git dir. A
+non-interactive start with no recorded answer MUST leave the hooks untouched.
+A guard hook of ours already installed MAY keep being refreshed.
 
 #### Scenario: First interactive start in a repo
 
 - **WHEN** thegn starts interactively in a repo with no recorded answer
-- **THEN** it asks before installing, and records yes or no
+- **THEN** it starts the TUI without a raw-terminal consent prompt and does not
+  install or modify hooks
 
 #### Scenario: Declined or non-interactive
 

@@ -9,7 +9,23 @@
 use anyhow::{Result, bail};
 use thegn_core::config::Config;
 use thegn_core::debug::{self, bs_tool};
+use thegn_core::seam::Kind;
 use thegn_core::{msg, outln};
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum AdapterId {
+    Bugstalker,
+    Dap,
+}
+
+impl AdapterId {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Bugstalker => "bugstalker",
+            Self::Dap => "dap",
+        }
+    }
+}
 
 #[derive(clap::Subcommand, Clone)]
 pub enum Action {
@@ -19,11 +35,20 @@ pub enum Action {
         #[arg(long)]
         force: bool,
     },
+    /// List debugger adapter IDs and their support status.
+    Adapters,
     /// Print the resolved `bs` binary path and which tier resolved it.
-    Path,
+    Path {
+        /// Adapter ID to resolve (currently only `bugstalker` is supported).
+        #[arg(long)]
+        adapter: Option<AdapterId>,
+    },
     /// Debug a program under BugStalker: `bs <program> [args…]`. Run inside a
     /// thegn pane to debug within that pane's sandbox/placement.
     Run {
+        /// Adapter ID to use (defaults to `bugstalker`).
+        #[arg(long)]
+        adapter: Option<AdapterId>,
         /// The program (debugee) to launch under the debugger.
         program: String,
         /// Arguments passed through to the debugee.
@@ -32,6 +57,9 @@ pub enum Action {
     },
     /// Attach BugStalker to a running process: `bs -p <pid>`.
     Attach {
+        /// Adapter ID to use (defaults to `bugstalker`).
+        #[arg(long)]
+        adapter: Option<AdapterId>,
         /// PID of the process to attach to.
         pid: i64,
     },
@@ -40,16 +68,47 @@ pub enum Action {
 pub fn run(cfg: &Config, action: Action) -> Result<()> {
     match action {
         Action::Setup { force } => setup(force),
-        Action::Path => path(cfg),
-        Action::Run { program, args } => {
-            let bin = ensure_bin(cfg)?;
-            exec_replace(debug::adapter_for(cfg).launch_argv(&bin, &program, &args)?)
+        Action::Adapters => adapters(),
+        Action::Path { adapter } => {
+            let selected = select_adapter(adapter)?;
+            debug_assert_eq!(selected, debug::DebugAdapterKind::BugStalker);
+            path(cfg)
         }
-        Action::Attach { pid } => {
+        Action::Run {
+            adapter,
+            program,
+            args,
+        } => {
+            let selected = select_adapter(adapter)?;
             let bin = ensure_bin(cfg)?;
-            exec_replace(debug::adapter_for(cfg).attach_argv(&bin, pid)?)
+            let adapter = debug::adapter_for(cfg);
+            debug_assert_eq!(adapter.kind(), selected);
+            exec_replace(adapter.launch_argv(&bin, &program, &args)?)
+        }
+        Action::Attach { adapter, pid } => {
+            let selected = select_adapter(adapter)?;
+            let bin = ensure_bin(cfg)?;
+            let adapter = debug::adapter_for(cfg);
+            debug_assert_eq!(adapter.kind(), selected);
+            exec_replace(adapter.attach_argv(&bin, pid)?)
         }
     }
+}
+
+fn select_adapter(id: Option<AdapterId>) -> Result<debug::DebugAdapterKind> {
+    debug::select_adapter(id.map(AdapterId::as_str)).map_err(anyhow::Error::msg)
+}
+
+fn adapters() -> Result<()> {
+    for kind in debug::DebugAdapterKind::ALL {
+        let state = if kind.is_reserved() {
+            "reserved"
+        } else {
+            "supported (default)"
+        };
+        outln!("{}: {state}", kind.as_str());
+    }
+    Ok(())
 }
 
 /// Refuse early on an unsupported platform with a clear, actionable message.

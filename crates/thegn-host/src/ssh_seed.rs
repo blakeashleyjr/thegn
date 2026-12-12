@@ -55,6 +55,91 @@ impl SshSeed {
         }
     }
 
+    /// Read a bounded remote artifact, such as a pull-back bundle.
+    pub(crate) fn read(&self, path: &str, cap: usize) -> anyhow::Result<Vec<u8>> {
+        let mut cmd = self.loc.sh_command(&format!("cat -- {}", sh_quote(path)));
+        let timeout = crate::agent::provision_step_timeout("bundle_seed");
+        let limits = thegn_proc::Limits {
+            stdout: thegn_proc::Stream::HeadOrFail { cap },
+            stderr: thegn_proc::Stream::Tail { cap: OUTPUT_TAIL },
+            reader_grace: std::time::Duration::from_secs(2),
+            ..thegn_proc::Limits::silent(timeout)
+        };
+        let run = thegn_proc::run(&mut cmd, &limits, &AtomicBool::new(false));
+        match &run.end {
+            thegn_proc::End::LeaderExited => {}
+            thegn_proc::End::TimedOut => {
+                anyhow::bail!("reading {path} from ssh host {} timed out", self.host())
+            }
+            _ => {
+                let why = run
+                    .error()
+                    .map_or_else(|| "did not finish".to_string(), |e| e.to_string());
+                anyhow::bail!("reading {path} from ssh host {}: {why}", self.host());
+            }
+        }
+        let code = run
+            .exit_status()
+            .and_then(|status| status.code())
+            .unwrap_or(-1);
+        anyhow::ensure!(
+            code == 0,
+            "reading {path} from ssh host {} failed (exit {code}): {}",
+            self.host(),
+            crate::provision_recover::stderr_gist(&String::from_utf8_lossy(&run.stderr.bytes))
+        );
+        anyhow::ensure!(
+            !run.stdout.truncated,
+            "remote artifact {path} exceeds the {} byte limit",
+            cap
+        );
+        Ok(run.stdout.bytes)
+    }
+
+    /// Remove a recorded remote worktree directory after its commits were
+    /// pulled back. Returns `false` when the directory was already absent.
+    pub(crate) fn remove_worktree(&self, path: &str) -> anyhow::Result<bool> {
+        let remote_path = Path::new(path);
+        anyhow::ensure!(
+            remote_path.is_absolute()
+                && remote_path.components().all(|component| {
+                    matches!(
+                        component,
+                        std::path::Component::RootDir | std::path::Component::Normal(_)
+                    )
+                })
+                && remote_path.components().count() > 1,
+            "refusing to remove unsafe SSH worktree path {path:?}"
+        );
+        let quoted = sh_quote(path);
+        let script = format!(
+            "if [ -e {quoted} ] || [ -L {quoted} ]; then rm -rf -- {quoted} || exit $?; printf '%s\\n' TG-SSH-WORKTREE-REMOVED; else printf '%s\\n' TG-SSH-WORKTREE-ABSENT; fi"
+        );
+        let (code, output) = self.sh(&script)?;
+        anyhow::ensure!(
+            code == 0,
+            "removing SSH worktree {path} on {} failed (exit {code}): {}",
+            self.host(),
+            crate::provision_recover::stderr_gist(&output)
+        );
+        if output
+            .lines()
+            .any(|line| line.trim() == "TG-SSH-WORKTREE-REMOVED")
+        {
+            Ok(true)
+        } else if output
+            .lines()
+            .any(|line| line.trim() == "TG-SSH-WORKTREE-ABSENT")
+        {
+            Ok(false)
+        } else {
+            anyhow::bail!(
+                "removing SSH worktree {path} on {} returned no status marker",
+                self.host()
+            )
+        }
+    }
+
     /// Run `script` remotely with `input` on stdin, bounded by the
     /// `bundle_seed` step timeout. Returns the run and whether stdin was
     /// fully delivered.
@@ -76,7 +161,7 @@ impl SshSeed {
             String::from_utf8_lossy(&run.stdout.bytes),
             String::from_utf8_lossy(&run.stderr.bytes)
         );
-        match run.end {
+        match &run.end {
             thegn_proc::End::LeaderExited => {}
             thegn_proc::End::TimedOut => {
                 anyhow::bail!(
@@ -201,7 +286,7 @@ pub(crate) fn remote_workdir(
     ))
 }
 
-fn ssh_target(ssh: &thegn_core::placement::SshPlacement) -> SshTarget {
+pub(crate) fn ssh_target(ssh: &thegn_core::placement::SshPlacement) -> SshTarget {
     SshTarget {
         host: ssh.host.clone(),
         port: ssh.port,

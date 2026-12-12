@@ -35,6 +35,94 @@ def read_env_dump(path: Path) -> dict[str, str]:
 
 
 class RemoteParityTuiTests(unittest.TestCase):
+    def test_prompt_detected(self) -> None:
+        probe = load_probe()
+        self.assertEqual(
+            probe.shell_prompt(b"\x1b[2J\x1b[Hbuilding\n\x1b[4;1HRPPROBE$ "),
+            "RPPROBE$",
+        )
+
+    def test_samples_summary_percentiles(self) -> None:
+        probe = load_probe()
+        self.assertEqual(
+            probe.timing_summary([0, 10, 20, 30]),
+            {"n": 4, "min": 0, "p50": 15.0, "p95": 28.5, "max": 30},
+        )
+
+    def test_first_run_screen_dismissed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory) / "first-run-tui"
+            started = Path(directory) / "started"
+            fixture.write_text(
+                "#!/bin/sh\n"
+                'printf started >"$RP_TUI_TEST_STARTED"\n'
+                'if [ "$THEGN_SKIP_ONBOARDING" = 1 ]; then\n'
+                "  printf 'RPPROBE$ '\n"
+                "  exec /bin/sh -i\n"
+                "fi\n"
+                "printf 'First run wizard\\n'\n"
+                "IFS= read -r _\n",
+                encoding="utf-8",
+            )
+            fixture.chmod(0o755)
+            completed = subprocess.run(
+                [
+                    sys.executable, "-I", str(SCRIPT), "--bin", str(fixture),
+                    "--repo", str(SCRIPT.parent.parent), "--samples", "1",
+                    "--timeout", "10",
+                ],
+                capture_output=True, text=True, timeout=20, check=False,
+                env={
+                    "HOME": directory,
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "RP_TUI_TEST_STARTED": str(started),
+                },
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(json.loads(completed.stdout)["status"], "PASS")
+            self.assertEqual(started.read_text(encoding="utf-8"), "started")
+
+    def _run_without_prompt(
+        self, require_prompt: bool
+    ) -> tuple[int, dict[str, object]]:
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory) / "no-prompt-tui"
+            started = Path(directory) / "started"
+            fixture.write_text(
+                '#!/bin/sh\nprintf started >"$RP_TUI_TEST_STARTED"\nIFS= read -r _\n',
+                encoding="utf-8",
+            )
+            fixture.chmod(0o755)
+            command = [
+                sys.executable, "-I", str(SCRIPT), "--bin", str(fixture),
+                "--repo", str(SCRIPT.parent.parent), "--samples", "1", "--timeout", "2",
+            ]
+            if require_prompt:
+                command.append("--require-prompt")
+            completed = subprocess.run(
+                command,
+                capture_output=True, text=True, timeout=10, check=False,
+                env={
+                    "HOME": directory,
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "RP_TUI_TEST_STARTED": str(started),
+                },
+            )
+            self.assertEqual(started.read_text(encoding="utf-8"), "started")
+            return completed.returncode, json.loads(completed.stdout)
+
+    def test_skip_exits_zero_by_default(self) -> None:
+        returncode, payload = self._run_without_prompt(require_prompt=False)
+        self.assertEqual(payload["status"], "SKIP")
+        self.assertIn("no shell prompt appeared", payload["note"])
+        self.assertEqual(returncode, 0)
+
+    def test_require_prompt_exits_nonzero_on_skip(self) -> None:
+        returncode, payload = self._run_without_prompt(require_prompt=True)
+        self.assertEqual(payload["status"], "SKIP")
+        self.assertIn("no shell prompt appeared", payload["note"])
+        self.assertNotEqual(returncode, 0)
+
     def test_self_test_uses_shell_and_reports_latency_json(self) -> None:
         completed = subprocess.run(
             [
@@ -108,7 +196,7 @@ class RemoteParityTuiTests(unittest.TestCase):
             fixture.write_text(
                 "#!/bin/sh\n"
                 'env >"$RP_TUI_TEST_ENV_DUMP"\n'
-                "printf 'probe$ '\n"
+                "printf 'RPPROBE$ '\n"
                 "exec /bin/sh -i\n",
                 encoding="utf-8",
             )
@@ -197,6 +285,41 @@ class RemoteParityTuiTests(unittest.TestCase):
             self.assertIn("not typed", payload["note"])
             self.assertEqual(dump.read_text(encoding="utf-8"), "")
 
+    def test_the_probe_does_not_retry_readiness_keystrokes_blindly(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "prompt-without-shell"
+            dump = root / "stdin.txt"
+            fixture.write_text(
+                "#!/bin/sh\nprintf 'RPPROBE$ '\n"
+                'IFS= read -r line\n'
+                'printf "%s\\n" "$line" >"$RP_TUI_TEST_STDIN_DUMP"\n'
+                'IFS= read -r _\n',
+                encoding="utf-8",
+            )
+            fixture.chmod(0o755)
+            environment = os.environ.copy()
+            environment["RP_TUI_TEST_STDIN_DUMP"] = str(dump)
+            for strict, expected_code in ((False, 0), (True, 1)):
+                command = [
+                    sys.executable, "-I", str(SCRIPT), "--bin", str(fixture),
+                    "--repo", str(SCRIPT.parent.parent), "--samples", "1", "--timeout", "2",
+                ]
+                if strict:
+                    command.append("--require-prompt")
+                completed = subprocess.run(
+                    command, capture_output=True, text=True, timeout=20,
+                    check=False, env=environment,
+                )
+                self.assertEqual(completed.returncode, expected_code, completed.stderr)
+                payload = json.loads(completed.stdout)
+                self.assertEqual(payload["status"], "SKIP")
+                self.assertIn("no shell ran the ready command", payload["note"])
+                self.assertEqual(
+                    dump.read_text(encoding="utf-8"),
+                    load_probe().READY_COMMAND.decode().removesuffix("\r") + "\n",
+                )
+
     def test_the_isolation_guard_resolves_and_refuses_the_owner_config(self) -> None:
         probe = load_probe()
         with tempfile.TemporaryDirectory() as directory:
@@ -220,7 +343,7 @@ class RemoteParityTuiTests(unittest.TestCase):
                 Path("/home/o/.config/thegn/config.toml"),
             )
             self.assertIn(
-                "real user config",
+                "real user home",
                 probe.isolation_refusal(owner, root, owner) or "",
             )
             child = probe.isolated_environment(owner, root)
@@ -229,7 +352,7 @@ class RemoteParityTuiTests(unittest.TestCase):
             self.assertEqual(child["XDG_STATE_HOME"], str(root / "state"))
             self.assertEqual(child["THEGN_DIR"], str(root / "thegn"))
 
-    def test_an_isolating_caller_keeps_its_state_dir(self) -> None:
+    def test_caller_state_dirs_are_replaced_by_throwaway_dirs(self) -> None:
         probe = load_probe()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "throwaway"
@@ -240,10 +363,10 @@ class RemoteParityTuiTests(unittest.TestCase):
                 "THEGN_DIR": "/run/parity/thegn",
             }
             child = probe.isolated_environment(base, root)
-            self.assertEqual(child["XDG_STATE_HOME"], "/run/parity/state")
-            self.assertEqual(child["THEGN_DIR"], "/run/parity/thegn")
+            self.assertEqual(child["XDG_STATE_HOME"], str(root / "state"))
+            self.assertEqual(child["THEGN_DIR"], str(root / "thegn"))
             self.assertEqual(child["XDG_CONFIG_HOME"], str(root / "config"))
-            self.assertNotIn("THEGN_NO_DAEMON", child)
+            self.assertEqual(child["THEGN_NO_DAEMON"], "1")
 
     def test_state_inside_the_owner_home_is_replaced(self) -> None:
         probe = load_probe()
@@ -259,6 +382,32 @@ class RemoteParityTuiTests(unittest.TestCase):
             self.assertEqual(child["XDG_STATE_HOME"], str(root / "state"))
             self.assertEqual(child["THEGN_DIR"], str(root / "thegn"))
             self.assertEqual(child["THEGN_NO_DAEMON"], "1")
+
+    def test_the_isolation_guard_refuses_a_real_user_state_path(self) -> None:
+        probe = load_probe()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "throwaway"
+            root.mkdir()
+            owner = {"HOME": "/home/owner"}
+            child = probe.isolated_environment(owner, root)
+            child["XDG_STATE_HOME"] = "/home/owner/.local/state"
+            self.assertIn(
+                "real user home",
+                probe.isolation_refusal(child, root, owner) or "",
+            )
+
+    def test_the_isolation_guard_refuses_a_non_throwaway_external_state_path(self) -> None:
+        probe = load_probe()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "throwaway"
+            root.mkdir()
+            owner = {"HOME": "/home/owner"}
+            child = probe.isolated_environment(owner, root)
+            child["THEGN_DIR"] = "/run/parity/thegn"
+            self.assertIn(
+                "outside the throwaway root",
+                probe.isolation_refusal(child, root, owner) or "",
+            )
 
     def test_any_caller_set_no_daemon_value_is_left_alone(self) -> None:
         # thegn disables the daemon for ANY set THEGN_NO_DAEMON value, "0"
@@ -335,7 +484,7 @@ class RemoteParityTuiTests(unittest.TestCase):
             uname.chmod(0o755)
             fixture = root / "fake-tui"
             fixture.write_text(
-                "#!/bin/sh\nprintf 'probe$ '\nexec /bin/sh -i\n", encoding="utf-8"
+                "#!/bin/sh\nprintf 'RPPROBE$ '\nexec /bin/sh -i\n", encoding="utf-8"
             )
             fixture.chmod(0o755)
             environment = {
@@ -354,7 +503,7 @@ class RemoteParityTuiTests(unittest.TestCase):
             return json.loads(completed.stdout)
 
     def test_a_pane_on_another_host_passes_the_remote_check(self) -> None:
-        payload = self._drive_env_probe("remote-box.internal")
+        payload = self._drive_env_probe("example.invalid")
         self.assertEqual(payload["status"], "PASS", payload["note"])
 
     def test_a_pane_on_this_host_fails_as_a_silent_local_fallback(self) -> None:
@@ -385,12 +534,21 @@ class RemoteParityTuiTests(unittest.TestCase):
         probe = load_probe()
         self.assertIsNone(probe.shell_prompt(b"\x1b[2J\x1b[H\x1b[1mbuilding\x1b[0m\n"))
         self.assertEqual(
-            probe.shell_prompt(b"\x1b[4;1Hbash-5.2$ \x1b[4;12H\x1b[7m P20B \x1b[0m"),
-            "bash-5.2$",
+            probe.shell_prompt(b"\x1b[4;1HRPPROBE$ \x1b[4;12H\x1b[7m P20B \x1b[0m"),
+            "RPPROBE$",
+        )
+        self.assertEqual(
+            probe.shell_prompt(b"/tmp/project RPPROBE$ "),
+            "/tmp/project RPPROBE$",
         )
         self.assertIsNone(
             probe.shell_prompt(b"printf '%s%s\\n' RP TUIREADY\r\nRPTUIREADY\r\n")
         )
+
+    def test_the_prompt_gate_rejects_generic_tui_input_fields(self) -> None:
+        probe = load_probe()
+        self.assertIsNone(probe.shell_prompt(b"Select environment >"))
+        self.assertIsNone(probe.shell_prompt(b"~/project %"))
 
     def test_the_status_bar_is_not_a_shell_prompt(self) -> None:
         probe = load_probe()
@@ -401,8 +559,8 @@ class RemoteParityTuiTests(unittest.TestCase):
         )
         for row in rows:
             self.assertIsNone(probe.shell_prompt(row.encode("utf-8")))
-        prompt = "\x1b[40;1Hblake@host ~/code %"
-        self.assertEqual(probe.shell_prompt(prompt.encode("utf-8")), "blake@host ~/code %")
+        prompt = "\x1b[40;1HRPPROBE$ "
+        self.assertEqual(probe.shell_prompt(prompt.encode("utf-8")), "RPPROBE$")
 
 
 if __name__ == "__main__":

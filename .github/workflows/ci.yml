@@ -54,12 +54,9 @@ name: ci
 #    no nix). Now opt-in per run: dispatch with `extras: true`.
 #  - e2e: opt-in the same way (`extras: true`), and still red — stale baselines.
 #
-# nix `access-tokens` comes from the optional NIX_GITHUB_TOKEN secret. Every
-# flake input is PUBLIC now (the private termite-chat input was dropped in
-# ce1aa41d and `muse` is public), so the token only raises GitHub's anonymous
-# API rate limit for flake fetches — it is not required to build. Fork PRs
-# receive no secrets and the expression evaluates to an empty string, which nix
-# accepts; if a fork's run trips the anonymous rate limit, that is the cause.
+# Every flake input is public, so CI does not need NIX_GITHUB_TOKEN. Do not
+# expose that optional repository secret to workflow code; anonymous fetches
+# may hit GitHub's rate limit, which is preferable to giving job code a PAT.
 #
 # NOTE: this repo has no submodules, and the checkout steps deliberately do not
 # set `submodules: recursive`. It used to carry private `apps/*` submodules that
@@ -81,45 +78,41 @@ permissions:
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
-# Runner selection. Self-hosted runners are selected ONLY for `workflow_dispatch`
-# runs of `blakeashleyjr/thegn`, when `CI_RUNS_ON` is set. Re-runs keep the
-# original dispatch event; GitHub restricts dispatch and re-run to users with
-# write access. Every other event and every fork uses GitHub-hosted
-# `ubuntu-latest`. This includes `pull_request`, `pull_request_target` and
-# `schedule`; `push` is not configured as a trigger.
+# Runner selection. Self-hosted runners are selected only for a dispatch of the
+# canonical workflow on this repository's `main`, with matching workflow/run
+# SHAs, an explicitly approved actor, and the isolation-ready toggle. Every
+# other context uses GitHub-hosted `ubuntu-latest`. Re-runs must be initiated by
+# the same approved actor.
 #
-# Opt IN to the self-hosted ageless runners (see docs/self-hosted-ci.md) with
-# one toggle, no edits:
+# Opt IN to the self-hosted ageless runners only after the host proof and
+# environment reviewer setup in docs/self-hosted-ci.md:
+#   gh variable set CI_RUNNER_APPROVED_ACTOR --body <account>
+#   gh variable set CI_RUNNER_ISOLATION_READY --body true
 #   gh variable set CI_RUNS_ON --body '["self-hosted", "ageless"]'
 #   gh variable delete CI_RUNS_ON        # ← back to GitHub-hosted
 # `ci-setup` installs nix and restores caches only on GitHub-hosted runners.
 # The `macos` job is always GitHub-hosted (macos-15).
 #
-# SECURITY — thegn is a PUBLIC repo. The event and repository gate above keeps
-# self-hosted runners limited to trusted `workflow_dispatch` runs. Treat repository
-# content and dependencies as hostile. Before opting in, require approval for
-# ALL outside contributors (Settings → Actions → "Require approval for all
-# external contributors") and treat approving a dispatch as running repository
-# code on the self-hosted host. Approval is a human gate, not runner isolation.
+# SECURITY — thegn is a PUBLIC repo. Event/ref/SHA/actor gates and the protected
+# `self-hosted-ci` environment constrain dispatch. Treat repository content and
+# dependencies as hostile; human approval does not replace runner isolation.
 jobs:
   fmt:
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
       - run: nix develop --command just fmt-check
   lint:
     # `just lint` also carries the git_cmd guard (no raw Command::new("git")).
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
       - run: nix develop --command just lint
   deps-audit:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
@@ -128,13 +121,12 @@ jobs:
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     # cargo-deny (advisories/licenses/dup majors) + cargo-machete; fetches the
     # RustSec DB over the network on a cold cache.
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
       # deny.toml keeps the advisory clone at target/advisory-dbs (CARGO_HOME is
       # read-only in the dev sandboxes). That path is inside the restored rust
       # cache, which prunes it — cargo-deny then finds the directory present but
@@ -144,15 +136,14 @@ jobs:
       - run: rm -rf target/advisory-dbs
       - run: nix develop --command just deps-audit
   test:
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     # `just build && just test` from a cold cache after a large refactor pushes
     # close to the old 40m cap; give it headroom.
     timeout-minutes: 50
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
       # The svc git tests create temp repos; their bare "remote" is made with
       # `git init --bare` (no -b), so a fresh runner's default `master` breaks
       # origin/main tracking. Give the runner the `main` default + an identity.
@@ -167,13 +158,12 @@ jobs:
     if: |-
       ${{ github.event_name != 'pull_request' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
       - run: nix develop --command just doc-check
       # Doctests live with the docs gate, not the test gate: they are a whole
       # extra workspace compile and the repo currently has no runnable ones, so
@@ -187,13 +177,12 @@ jobs:
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     # Every named cargo feature compiles alone and all together (the
     # platform-portability spec's feature matrix).
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
       - run: nix develop --command just check-features
   check-msrv:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
@@ -201,13 +190,12 @@ jobs:
       ${{ github.event_name != 'pull_request' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     # The declared `rust-version` builds, on the flake's pinned MSRV toolchain.
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
       - run: nix develop --command just check-msrv
   term-check:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
@@ -216,13 +204,12 @@ jobs:
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     # The terminal-capability degradation matrix (`thegn doctor` under six
     # TERM/COLORTERM/NO_COLOR/override environments).
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
       - run: nix develop --command just term-check
   check-cross:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
@@ -232,50 +219,46 @@ jobs:
     # Typechecks the leaf crates' macOS/Windows code paths from Linux
     # (`cargo check --target`, no cross linker needed; targets come from the
     # flake's rust toolchain).
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
       - run: nix develop --command just check-cross
   openspec:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
     if: |-
       ${{ github.event_name != 'pull_request' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
       - run: nix develop --command just openspec-validate
   coverage:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
     if: |-
       ${{ github.event_name != 'pull_request' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
       - run: nix develop --command just coverage
   smoke:
     # Hermetic end-to-end CLI tests against the debug binary (isolated
     # XDG_STATE_HOME; includes the pty-smoke harness, which works on runners).
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
       - run: nix develop --command just smoke
   sandbox-e2e:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
@@ -283,13 +266,12 @@ jobs:
       ${{ github.event_name != 'pull_request' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     # Tier-1 only (DB audit trail) — no container runtime needed.
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
       - run: nix develop --command just sandbox-e2e-db
   security-e2e:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
@@ -303,7 +285,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install bubblewrap and enable unprivileged user namespaces
         run: |
           sudo apt-get update
@@ -312,8 +294,6 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
       - run: nix develop --command just security-e2e
       - run: nix develop --command env THEGN_REQUIRE_SECURITY_TESTS=1 just sandbox-userns-e2e
   nix-build:
@@ -321,7 +301,8 @@ jobs:
     if: |-
       ${{ github.event_name != 'pull_request' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     # Routinely builds `.#thegn-nobridge` (the shipped stable binary). The full
     # `.#default` adds a second, cross-to-musl release compile of the whole
     # workspace for the provider bridge — dev-channel-only functionality — which
@@ -340,10 +321,9 @@ jobs:
       # does) — thread it through `env` instead, which secrets can populate.
       HAS_CACHIX: ${{ secrets.CACHIX_AUTH_TOKEN != '' }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
         with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
           # Its own lane, and a bigger one: this is the only job whose store
           # holds a built thegn, and it is the one worth not losing.
           cache-lane: nix-build
@@ -356,7 +336,7 @@ jobs:
       # the CACHIX_CACHE_NAME repo variable), so the gate is safe before standup.
       - name: Set up binary cache (optional)
         if: ${{ env.HAS_CACHIX == 'true' }}
-        uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
         with:
           name: ${{ vars.CACHIX_CACHE_NAME || 'thegn' }}
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
@@ -409,17 +389,16 @@ jobs:
     # runners) across resize/focus/input boundaries and end-to-end LSP/git flows.
     # On failure the per-case artifacts (final screen as text/png, snapshot
     # diffs, a trace) are uploaded — read those before reaching for a retry.
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
-        with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
       - run: nix develop --command just e2e
       - name: Upload e2e failure artifacts
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-results
           path: e2e-results/
@@ -450,10 +429,9 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
         with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
           gc-max-store-size: 8G
       - name: git defaults for the svc git tests
         run: |
@@ -484,13 +462,13 @@ jobs:
     # afford to be generous.
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Pinned by SHA, so the toolchain can no longer be inferred from the ref
       # name (`@stable`) and must be named explicitly.
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --workspace --locked
       # Named-pipe IPC round-trip + bind-lock semantics (cfg(windows) tests) —
       # the real-pipe truth gate for the daemon IPC seam. Scoped to the ipc
@@ -510,7 +488,7 @@ jobs:
       # windows-msvc until this producer-and-consumer gate has a recorded green
       # run and native interactive validation is complete.
       - run: cargo build --release --locked -p thegn-host
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: thegn-x86_64-pc-windows-msvc
           path: target/release/thegn.exe
@@ -524,7 +502,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: thegn-x86_64-pc-windows-msvc
           path: artifact

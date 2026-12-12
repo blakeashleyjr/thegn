@@ -545,15 +545,17 @@ impl WorkspaceStore for Db {
         location: Option<&str>,
         folder_id: Option<i64>,
     ) -> Result<()> {
-        // Insert unconditionally falls to the end (`MAX+1`), while upsert leaves an
-        // existing `position` untouched so a re-register never reshuffles order.
+        // New worktrees are inserted at the start of their workspace's
+        // persisted sequence. The sidebar anchors `home` ahead of this sequence,
+        // so new worktrees appear directly below the main checkout, newest first.
+        // Existing positions are untouched on re-register, preserving manual order.
         // `location` COALESCEs for the same reason: re-register callers pass None
         // (they don't know the placement), which must not wipe a persisted
         // provider/ssh location — removal deletes the whole row instead.
         self.conn().execute(
             r#"INSERT INTO worktrees(worktree,session_name,tab_name,repo_path,branch,agent,created_at,location,position,folder_id)
-               VALUES(?1,?2,?3,?4,?5,'',?6,?7,(SELECT COALESCE(MAX(position),-1)+1 FROM worktrees),?8)
-               ON CONFLICT(worktree) DO UPDATE SET branch=?5, tab_name=?3, repo_path=?4, session_name=?2, agent=COALESCE(agent,''), created_at=COALESCE(created_at,?6), location=COALESCE(?7, location), folder_id=COALESCE(?8, folder_id)"#,
+               VALUES(?1,?2,?3,?4,?5,'',?6,?7,(SELECT COALESCE(MIN(position)-1,-1) FROM worktrees WHERE repo_path=?4),?8)
+               ON CONFLICT(worktree) DO UPDATE SET branch=?5, tab_name=?3, repo_path=?4, session_name=?2, agent=COALESCE(agent,''), created_at=COALESCE(NULLIF(created_at,0),?6), location=COALESCE(?7, location), folder_id=COALESCE(?8, folder_id), position=CASE WHEN worktrees.created_at IS NULL OR worktrees.position IS NULL THEN (SELECT COALESCE(MIN(position)-1,-1) FROM worktrees WHERE repo_path=?4 AND worktree<>?1) ELSE worktrees.position END"#,
             params![wt, session(), tab, root, branch, util::now(), location, folder_id],
         )?;
         Ok(())
@@ -833,9 +835,9 @@ impl WorkspaceStore for Db {
 
     /// All recorded worktrees (metadata only; git supplies live status).
     fn worktrees(&self) -> Result<Vec<WorktreeRow>> {
-        // `position` is the persistent sort key (creation order by default,
-        // user-reorderable). Order by it so every consumer — the sidebar's
-        // unloaded-workspace rows and the resurrect adopt loop — is stable;
+        // `position` is the persistent sort key (newest-first insertion by
+        // default within a workspace, user-reorderable). Ordering by it keeps
+        // the sidebar's unloaded-workspace rows and resurrect adopt loop stable;
         // created_at/path are deterministic tie-breakers for any unset row.
         // COALESCE the NOT-NULL-in-Rust columns: `set_worktree_env` can insert a
         // minimal row (only `worktree` + `env_name`) before the worktree is first
@@ -1045,6 +1047,7 @@ impl WorkspaceStore for Db {
         let changed = self.conn().execute(
             "UPDATE worktrees SET folder_id = ?1
              WHERE worktree = ?2 AND repo_path = ?3
+               AND (folder_id IS NULL OR folder_id = ?1)
                AND EXISTS (
                    SELECT 1 FROM folders
                    WHERE folder_id = ?1 AND repo_path = ?3 AND name = ?4
@@ -1883,7 +1886,8 @@ impl Db {
         self.conn().execute(
             "INSERT INTO worktree_titles (worktree, last_title, updated_at)
              VALUES (?1, ?2, ?3)
-             ON CONFLICT(worktree) DO UPDATE SET last_title=?2, updated_at=?3",
+             ON CONFLICT(worktree) DO UPDATE SET last_title=?2, updated_at=?3
+             WHERE worktree_titles.last_title IS NOT excluded.last_title",
             params![worktree, title, util::now()],
         )?;
         Ok(())
@@ -3202,6 +3206,51 @@ mod tests {
         // Empty titles are skipped by the bulk load (they'd add no sidebar value).
         db.set_worktree_window_title("/wt/c", "").unwrap();
         assert!(!db.all_worktree_titles().unwrap().contains_key("/wt/c"));
+    }
+
+    #[test]
+    fn unchanged_worktree_title_and_disk_usage_keep_their_write_stamps() {
+        use crate::store::WorktreeAuxStore;
+
+        let db = Db::open_memory().unwrap();
+        db.set_worktree_window_title("/wt/a", "editor — main.rs")
+            .unwrap();
+        db.put_worktree_disk("/wt/a", 4096, 1024).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE worktree_titles SET updated_at=-123 WHERE worktree='/wt/a'",
+                [],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE worktree_disk SET fetched_at=-123 WHERE worktree='/wt/a'",
+                [],
+            )
+            .unwrap();
+
+        db.set_worktree_window_title("/wt/a", "editor — main.rs")
+            .unwrap();
+        db.put_worktree_disk("/wt/a", 4096, 1024).unwrap();
+
+        let title_stamp: i64 = db
+            .conn()
+            .query_row(
+                "SELECT updated_at FROM worktree_titles WHERE worktree='/wt/a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let disk_stamp: i64 = db
+            .conn()
+            .query_row(
+                "SELECT fetched_at FROM worktree_disk WHERE worktree='/wt/a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(title_stamp, -123);
+        assert_eq!(disk_stamp, -123);
     }
 
     #[test]

@@ -42,12 +42,15 @@ A focus-lock action SHALL pin keyboard focus to the center panes so that movemen
 
 ### Requirement: Alt cycles tabs and worktrees
 
-Alt+Left/Right SHALL cycle tabs within the active worktree and Alt+Up/Down SHALL move between worktrees, with each worktree restoring its own active tab — distinct from the directional focus-zone movement.
-
-When multiple top-level app tabs are available, Alt+] and Alt+[ SHALL cycle
-forward and backward through those tabs, respectively. An Alt+[ key SHALL reach
-app-tab dispatch after a bounded wait when no split terminal control sequence
-continues it.
+Alt+Left/Right SHALL cycle tabs within the active worktree and Alt+Up/Down
+SHALL move between worktrees, with each worktree restoring its own active tab.
+When multiple top-level app tabs are available, Alt+Shift+] and Alt+Shift+[
+SHALL cycle forward and backward through those tabs. Terminals that report the
+shifted key as `}` / `{` with Alt SHALL be accepted. Alt+] and Alt+[ SHALL reach
+keymap dispatch for pane split rotation. An Alt bracket or brace chord received
+within 200 ms of any mouse report SHALL be discarded as possible split SGR
+mouse residue; this SHALL include motion and button reports as well as wheel
+reports. Alt+digit tab selection SHALL remain unguarded.
 
 #### Scenario: Cycle tabs in the active worktree
 
@@ -62,9 +65,14 @@ continues it.
 
 #### Scenario: Cycle top-level app tabs backward
 
-- **WHEN** the user presses Alt+[ and no split terminal control sequence
-  continues the input
+- **WHEN** the user presses Alt+Shift+[ (or Alt+{)
 - **THEN** the previous top-level app tab is shown
+
+#### Scenario: A mouse drag cannot become a tab or split chord
+
+- **WHEN** an Alt bracket or brace chord arrives within 200 ms of a mouse
+  motion, button, or wheel report
+- **THEN** the chord is discarded without switching tabs or rotating a split
 
 ### Requirement: Workspaces and worktrees are openable via a frecency-ranked palette mode
 

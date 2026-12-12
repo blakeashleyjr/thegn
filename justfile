@@ -125,7 +125,7 @@ quick pkg="":
 # macOS coverage is every crate that builds WITHOUT a darwin cross C toolchain
 # (there isn't one here): the leaf crates plus the gtui/tg-kit family. It stops
 # at `thegn-core`/`-svc`/`-host`/`gtui-query`, whose build scripts (`ring`,
-# bundled sqlite, libgit2) compile C for the target. Those are covered by the
+# bundled sqlite) compile C for the target. Those are covered by the
 # opt-in `macos` CI job and the on-device checklist in CONTRIBUTING.
 #
 # Windows checks the WHOLE workspace (the native-Windows port): windows-gnu
@@ -143,9 +143,9 @@ check-cross:
     # The C-dep-free leaves: no build script compiles C for the target, so these
     # typecheck against any target with rust-std, no cross cc required. They also
     # carry most of the per-OS code (sysinfo metrics; MPRIS/SMTC/AppleScript
-    # media). thegn-core/-svc/-host + gtui-query are NOT here — ring, bundled
-    # sqlite and libgit2 make them need a real cross cc.
-    leaves="thegn-proto thegn-ui-core thegn-metrics thegn-media thegn-proc thegn-cas thegn-job-spec thegn-lease thegn-guest-proto thegn-sandbox-proto tg-kit gtui-core gtui-render gtui-app"
+    # media). thegn-core/-svc/-host + gtui-query are NOT here — ring and bundled
+    # sqlite make them need a real cross cc.
+    leaves="thegn-proto thegn-ui-core thegn-metrics thegn-media thegn-proc thegn-cas thegn-job-spec thegn-jobs thegn-lease thegn-guest-proto thegn-sandbox-proto tg-kit gtui-core gtui-render gtui-app"
     if [ -d "$rustlib/aarch64-apple-darwin" ]; then
       for crate in $leaves; do
         cargo check -p "$crate" --target aarch64-apple-darwin
@@ -424,7 +424,12 @@ _perf-guard:
 # it settle, sample /proc CPU over a window, and assert it stays under the
 # 0%-idle ceiling. This is the steady-state cost `just bench` never sees.
 bench-idle: release _perf-guard
-    bash test/perf/cpu-sample.sh --scenario idle
+    bash test/perf/cpu-sample.sh --scenario idle --settle-ms 10000 --window-ms 60000 --ceiling 0.02 --wake-ceiling 20 --context-switch-ceiling 20 --db-write-ceiling 1
+
+# Worktree-count regression for idle CPU. The same harness and fixed idle
+# ceiling run against a 1,000-linked-worktree fixture.
+bench-idle-many-worktrees: release _perf-guard
+    bash test/perf/cpu-sample.sh --scenario idle --worktrees 1000 --dirty 0 --settle-ms 10000 --window-ms 8000 --ceiling 0.12 --wake-ceiling 20
 
 # Record the current idle reading as this machine's baseline (machine-scoped).
 bench-idle-record: release _perf-guard
@@ -497,10 +502,14 @@ perf-echo *args: release _perf-guard
 bench-micro *args:
     cargo bench --workspace {{args}}
 
-# Just the git hot-path benches (is_dirty / ahead_behind / current_branch,
-# gix vs CLI, scaled by worktree count) — the dominant idle cost.
+# Just the git hot-path benches plus the gix-vs-CLI working-tree diff suite.
 bench-micro-svc *args:
     cargo bench -p thegn-svc --bench git_hot {{args}}
+
+# Compare worktree status and numstat on a medium fixture; also measure the
+# current CLI-backed inline file preview. Advisory, machine-dependent, not CI.
+bench-git-diff *args:
+    cargo bench -p thegn-svc --bench git_hot -- diff_operations {{args}}
 
 # Umbrella: startup (hyperfine) + idle CPU + micro-benches. Self-describing
 # (each sub-recipe prints its binary/profile). Machine-dependent — not in CI.
@@ -698,7 +707,7 @@ act-list:
     act -l
 
 # Run the whole CI workflow locally (the `push` event the server gate runs on).
-# Credentials require a clean HEAD; failed runs are removed unless `--reuse` is given.
+# Credentials require a clean HEAD. Runs are disposable; `--reuse` is refused.
 # Pass extra act flags after `--`, e.g. `just act -- --verbose`.
 act *ARGS: _act-check
     python3 -B test/act_guard.py push {{ARGS}}
@@ -707,7 +716,7 @@ act *ARGS: _act-check
 act-job name: _act-check
     python3 -B test/act_guard.py push -j {{name}}
 
-# Remove containers left by `--reuse` runs or a wedged/half-installed run.
+# Remove containers left by a wedged or half-installed run.
 act-clean:
     -docker ps -aq --filter 'name=act-' | xargs -r docker rm -f
     @echo "act containers removed"
@@ -887,13 +896,22 @@ shared_frontend_io_paths := "crates/thegn-proto/src crates/thegn-ui-core/src cra
 #
 # It still gates: `just lint` runs it last, and `just ci` depends on `just lint`.
 ratchets:
+    bash test/blocking-handler-ratchet.sh
+    # User-facing error emitters must never format values with Rust Debug.
+    python3 -B test/user-error-format-ratchet.py
     # Guardrail: all git must route through util::git_cmd / GitLoc so GIT_ENV_VARS
     # is scrubbed (the core.worktree-pollution class). Only the builder in util.rs
     # may call `git` directly; raw `Command::new("git")` anywhere else is rejected.
     # Comment lines are ignored (doc-comments legitimately name the pattern they forbid).
     # `build.rs` is exempt: a build script cannot depend on thegn-core, so it
     # scrubs GIT_ENV_VARS inline instead (see the comment at that call site).
-    ! grep -rIn 'Command::new("git")' crates --include='*.rs' | grep -v 'thegn-core/src/util.rs' | grep -v '/build.rs:' | grep -vE ':[0-9]+:[[:space:]]*//' || (echo 'ERROR: raw Command::new("git") outside util::git_cmd — route through git_cmd/GitLoc to scrub GIT_ENV_VARS' && exit 1)
+    # Lines tagged `plain-git-control:` are exempt: fsmonitor positive-control tests
+    # (THE-225) must run unfenced git to prove the fence matters.
+    ! grep -rIn 'Command::new("git")' crates --include='*.rs' | grep -v 'thegn-core/src/util.rs' | grep -v '/build.rs:' | grep -v 'plain-git-control:' | grep -vE ':[0-9]+:[[:space:]]*//' || (echo 'ERROR: raw Command::new("git") outside util::git_cmd — route through git_cmd/GitLoc to scrub GIT_ENV_VARS' && exit 1)
+    # Guardrail: startup/request probe paths cannot add raw unbounded process
+    # output/wait calls. The two `child.wait()` sites in daemon/client.rs run on
+    # a blocking waiter after readiness or after an explicit kill.
+    ! { for f in crates/thegn-host/src/startup_heal.rs crates/thegn-host/src/nixcache.rs crates/thegn-host/src/ssh_probe.rs crates/thegn-host/src/bounded_git_probe.rs crates/thegn-host/src/daemon/client.rs crates/thegn-host/src/daemon/mod.rs crates/thegn-core/src/sandbox_userns.rs; do awk '/^#\[cfg\(test\)\]/{exit} {print FILENAME ":" FNR ":" $0}' "$f"; done; } | grep -E '\.(wait|output)\(' | grep -v 'child.wait()' || (echo 'ERROR: unbounded process output/wait on a startup or request probe path' && exit 1)
     # Guardrail: pre-rename brand tokens must not come back — this is thegn.
     # Token list + allowlist live in the script. See test/brand-guard.sh.
     bash test/brand-guard.sh
@@ -956,6 +974,9 @@ ratchets:
     # one timed site that consumes `idle_poll::poll_timeout` (tested pure).
     bash test/idle-poll-guard.sh --self-test
     bash test/idle-poll-guard.sh
+    # The interactive Tokio runtime must keep using the tested, explicit TUI
+    # thread budgets instead of growing an unbounded default pool.
+    python3 -B test/client-runtime-builder-guard.py --self-test
     # Supply-chain policy: prove the checker rejects mutable refs and recursively
     # scans local actions, then enforce it against the checked-in workflows.
     python3 -B test/action_pin_test.py --self-test
@@ -1074,7 +1095,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-test: test-dev-live test-heredoc-guard test-build-metadata test-the429 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-tui test-update-instance
+test: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance
     #!/usr/bin/env bash
     set -euo pipefail
     if ! cargo nextest run --workspace; then
@@ -1268,6 +1289,7 @@ sandbox-e2e-full: build
 security-e2e:
     THEGN_REQUIRE_SECURITY_TESTS=1 cargo nextest run -p thegn-host --test security_e2e --test stage_worker_commit_e2e
     THEGN_REQUIRE_SECURITY_TESTS=1 cargo nextest run -p thegn-core --test sandbox_sealed_home -E 'test(real_bwrap_sealed_) | test(user_gnupg_mount_never_reaches_a_sealed_argv)'
+    THEGN_REQUIRE_SECURITY_TESTS=1 cargo nextest run -p thegn-core --test sandbox_audit -E 'test(sealed_bwrap_)'
 
 # Registry of user-namespace / confinement suites (test/userns-e2e.d/*.sh); each
 # exits 0 (pass), 77 (skip) or another status (fail). Dispatch/nightly only: a
@@ -1426,10 +1448,19 @@ _apply-backend backend="":
 demo-script *args:
     bash test/demo/demo.sh {{args}}
 
+# Post-process a Muse/asciinema capture with the checked-in overlay recipe.
+demo-postprocess *args:
+    python3 test/demo/postprocess.py {{args}}
+
 # Hermetic: validate the demo steps file and driver WITHOUT launching thegn or muse.
 demo-script-check:
     python3 -B test/demo/check_demo.py --selftest
     python3 -B test/demo/check_demo.py
+    python3 -B test/demo/postprocess.py --selftest
+
+# Hermetic: validate the checked-in launch stills and social preview.
+demo-media-check:
+    python3 -B scripts/check-demo-media.py
 
 # Dogfood the local merge queue (the fold-actor): same isolated state root as
 # `start`, but with `[merge_queue]` switched on via --set overrides (no daily
@@ -1561,6 +1592,11 @@ update target="" *args:
 test-update-instance:
     python3 -B test/update_instance_test.py
 
+# Offline checks for authenticated CI and contributor bootstrap artifacts.
+test-bootstrap:
+    bash test/ci-runner-setup-test.sh
+    bash test/setup-macos-test.sh
+
 # Live Vercel Sandbox run (spends money; plan-only without flags). Not in ci/smoke.
 [positional-arguments]
 vercel-live *args:
@@ -1586,6 +1622,10 @@ test-nix-metadata:
 
 # The remote-parity TUI probe drives a real pty; every child gets a throwaway
 # HOME, config and state so the owner's thegn is never written. Pure Python.
+test-remote-parity-selftest:
+    bash test/remote-parity-startup-test.sh
+    test/remote-parity.sh --self-test
+
 test-remote-parity-tui:
     python3 -B test/remote_parity_tui_test.py
 
@@ -1594,10 +1634,13 @@ test-apply-backend:
     python3 -B test/apply_backend_test.py
 
 # Supply-chain policy: every external GitHub Action is pinned to an immutable
-# commit SHA, recursively through local composite actions. Pure YAML scan; no
-# Cargo, no network. Also self-test the local act credential and cleanup guard.
+# commit SHA, recursively through local composite actions. Also check sandbox
+# publication authority, input handling, generation binding, and receipt rules.
+# Pure local checks; no Cargo or network. Also self-test the local act guard.
 test-action-pins:
     python3 -B test/action_pin_test.py
+    python3 -B .github/scripts/sandbox-image-receipt.py self-test
+    python3 -B .github/scripts/sandbox-image-receipt.py check-workflow
     python3 -B test/act_guard.py --self-test
 
 # THE-789: the nextest isolate-state setup script tolerates /tmp churn.
@@ -1619,6 +1662,12 @@ test-the429:
 # (commit the result; the release workflow copies it into the release assets).
 third-party-notices:
     python3 -B scripts/third_party_notices.py
+
+# Same output without cargo: licences come from Cargo.lock plus the extracted crate
+# manifests in the local cargo registry cache. Use it where `cargo metadata` cannot
+# run; the builder's `just third-party-notices` stays the authoritative run.
+third-party-notices-from-lock:
+    python3 -B scripts/third_party_notices.py --from-lock
 
 # Fail when THIRD_PARTY_NOTICES.md is stale against Cargo.lock (needs cargo and a warm
 # registry cache; not part of `just test`).
@@ -1689,6 +1738,10 @@ cargo-provenance *args:
 # Hermetic fixture test for the provenance script; Python 3 + Bash, no Cargo.
 test-cargo-provenance:
     python3 -B test/cargo_provenance_test.py
+
+# Real Cargo A→B→A worktree provenance probe. Run through the Mac build bridge.
+cargo-worktree-provenance:
+    python3 -B test/cargo_worktree_provenance.py
 
 # --- release artifacts -------------------------------------------------------
 
@@ -1934,7 +1987,7 @@ sprites-live *args:
     bash test/sprites-live.sh "$@"
 
 # Interactive provider-neutral remote parity run (plan-only without
-# --env <name> --i-accept-spend and THEGN_CHANNEL=dev).
+# --env <name> --i-accept-spend and THEGN_CHANNEL=dev|stable).
 [positional-arguments]
 remote-parity *args:
     bash test/remote-parity.sh "$@"

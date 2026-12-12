@@ -1197,6 +1197,10 @@ async fn oversized_chunked_and_encoded_calendar_bodies_are_rejected_before_parse
             &CalendarAccount {
                 url: format!("http://{address}{path}"),
                 allow_private_network: true,
+                // Streaming 32 MiB over loopback on a loaded or slow guest can
+                // outlast the default budget and surface as a Timeout, which
+                // is not what this test pins; give the fetch ample time.
+                timeout_secs: 120,
                 ..account("remote", CalendarProviderKind::IcsUrl)
             },
             adm(),
@@ -1211,9 +1215,10 @@ async fn oversized_chunked_and_encoded_calendar_bodies_are_rejected_before_parse
                 CalendarError::Policy("calendar response encoding refused")
             ));
         } else {
+            let error = result.unwrap_err();
             assert!(
-                matches!(result.unwrap_err(), CalendarError::BodyLimit(_)),
-                "{path} must fail at the application-owned limit"
+                matches!(error, CalendarError::BodyLimit(_)),
+                "{path} must fail at the application-owned limit, got: {error}"
             );
         }
     }

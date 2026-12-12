@@ -267,6 +267,7 @@ fn finish_switch(
 mod tests {
     use super::*;
     use crate::session::{GroupKind, WorktreeGroup};
+    use termwiz::input::{KeyCode, Modifiers};
 
     fn session_two_workspaces() -> Session {
         Session {
@@ -279,6 +280,118 @@ mod tests {
             ],
             active: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn tab_keys_switch_and_frame_updates() {
+        let _state = crate::testenv::IsolatedState::new();
+        let mut session = Session {
+            id: "/tmp/app".into(),
+            worktrees: vec![WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app")],
+            active: 0,
+        };
+        session.active_group_mut().unwrap().add_tab();
+        session.active_group_mut().unwrap().add_tab();
+        let group = session.active_group_mut().unwrap();
+        group.tabs[0].title = "amber".into();
+        group.tabs[1].title = "blue".into();
+        group.tabs[2].title = "coral".into();
+        group.active_tab = 0;
+        let (mut model, mut sb) = built(&session, crate::sidebar::SortMode::Manual, &[]);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<crate::pane::PaneEvent>(1);
+        let mut panes = Panes::new(tx);
+        let mut drawer = crate::run::DrawerRuntime::default();
+        let cfg = thegn_core::config::Config::default();
+        let mut keymap = crate::keymap::default_keymap();
+        keymap
+            .insert(
+                crate::keymap::Mode::Normal,
+                "n",
+                crate::keymap::Action::NextTab,
+            )
+            .unwrap();
+        keymap
+            .insert(
+                crate::keymap::Mode::Normal,
+                "p",
+                crate::keymap::Action::PrevTab,
+            )
+            .unwrap();
+        keymap
+            .insert(
+                crate::keymap::Mode::Normal,
+                "x",
+                crate::keymap::Action::CloseTab,
+            )
+            .unwrap();
+        let center = crate::compositor::Rect {
+            x: 0,
+            y: 0,
+            cols: 80,
+            rows: 24,
+        };
+
+        let next = keymap.dispatch(
+            crate::keymap::Mode::Normal,
+            crate::sequence::Key::modified(KeyCode::Char('n'), Modifiers::NONE),
+        );
+        assert_eq!(
+            next,
+            crate::sequence::MatchResult::Matched(crate::keymap::Action::NextTab)
+        );
+        cycle_tab(
+            true,
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut panes,
+            &mut drawer,
+            &cfg,
+            center,
+        );
+        assert_eq!(
+            model.tabs,
+            vec!["amber".to_string(), "blue".to_string(), "coral".to_string()]
+        );
+        assert_eq!(model.active_tab, 1, "next selects the blue rendered chip");
+
+        let previous = keymap.dispatch(
+            crate::keymap::Mode::Normal,
+            crate::sequence::Key::modified(KeyCode::Char('p'), Modifiers::NONE),
+        );
+        assert_eq!(
+            previous,
+            crate::sequence::MatchResult::Matched(crate::keymap::Action::PrevTab)
+        );
+        cycle_tab(
+            false,
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut panes,
+            &mut drawer,
+            &cfg,
+            center,
+        );
+        assert_eq!(
+            model.active_tab, 0,
+            "previous selects the amber rendered chip"
+        );
+
+        let close = keymap.dispatch(
+            crate::keymap::Mode::Normal,
+            crate::sequence::Key::modified(KeyCode::Char('x'), Modifiers::NONE),
+        );
+        assert_eq!(
+            close,
+            crate::sequence::MatchResult::Matched(crate::keymap::Action::CloseTab)
+        );
+        let crate::session::CloseResult::Tab(_) = session.close_active_tab() else {
+            panic!("closing the non-final tab should update the frame");
+        };
+        refresh_tab_model(&mut model, &session, &mut sb);
+        assert_eq!(model.tabs, vec!["blue".to_string(), "coral".to_string()]);
+        assert_eq!(model.active_tab, 0);
     }
 
     /// Baseline (model, sb) pair whose rows were built by the FULL path for
@@ -496,6 +609,7 @@ mod tests {
         let model = FrameModel {
             sidebar_rows: vec![
                 crate::sidebar::SidebarRow {
+                    folder_gone: false,
                     visible: true,
                     tab_target: Some(crate::sidebar::RowTarget::Tab(0, 0)),
                     ..crate::sidebar::SidebarRow::base(
@@ -506,6 +620,7 @@ mod tests {
                     )
                 },
                 crate::sidebar::SidebarRow {
+                    folder_gone: false,
                     visible: true,
                     tab_target: Some(crate::sidebar::RowTarget::Tab(1, 0)),
                     ..crate::sidebar::SidebarRow::base(
@@ -516,6 +631,7 @@ mod tests {
                     )
                 },
                 crate::sidebar::SidebarRow {
+                    folder_gone: false,
                     visible: true,
                     tab_target: Some(crate::sidebar::RowTarget::Tab(2, 0)),
                     ..crate::sidebar::SidebarRow::base(

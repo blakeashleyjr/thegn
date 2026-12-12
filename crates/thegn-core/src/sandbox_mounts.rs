@@ -5,7 +5,7 @@
 //! functions turn "reuse the host toolchain" into a concrete list of
 //! path-preserving [`Mount`]s: the read-only substrate ($HOME dotfiles,
 //! `/nix/store`, FHS dirs, identity files), the read-write build caches, and —
-//! under a read-only `$HOME` (the default hardened profile) — a narrow set of
+//! under a read-only `$HOME` (the default sealed profile) — a narrow set of
 //! read-write carve-outs so shell/tool state keeps working.
 
 use crate::config::SandboxProfile;
@@ -133,8 +133,8 @@ fn host_toolchain_mounts_at_home(home: &str, home_ro: Option<bool>) -> Vec<Mount
     }
 
     // ── User home directory (dotfiles) ───────────────────────────────────────
-    // Mount $HOME so ~/.zshrc, ~/.config/starship.toml, ~/.gitconfig and similar
-    // dotfiles are visible. On NixOS these are symlinks into /nix/store, so this
+    // Mount $HOME so ~/.zshrc, ~/.config/starship.toml and similar dotfiles are
+    // visible. On NixOS these are symlinks into /nix/store, so this
     // mount is complementary: symlink + /nix/store (target).
     //
     // ro_home controls read-only vs read-write:
@@ -209,7 +209,7 @@ pub fn auto_cache_mounts() -> Vec<Mount> {
 }
 
 /// Narrow read-write paths carved back into an otherwise read-only `$HOME` so
-/// shell/tool state keeps persisting under the default hardened profile. Only
+/// shell/tool state keeps persisting under a read-only-home profile. Only
 /// paths that **exist** on the host are returned — directories *and* files
 /// (bwrap needs the mountpoint to exist so it overmounts the ro `$HOME` inode
 /// rather than trying to create it).
@@ -220,10 +220,10 @@ pub fn auto_cache_mounts() -> Vec<Mount> {
 /// the resolve-time covered-check ([`keep_cfg_mount`]) lets a read-write
 /// directory *or* existing file overmount the read-only `$HOME`.
 ///
-/// `~/.keychain` (which stores shell scripts your host login shells later
-/// *source*) is carved only for non-sealed profiles: a writable `~/.keychain`
-/// from the sealed agent profile would be a persistence vector into the host
-/// session — exactly what the read-only `$HOME` exists to prevent.
+/// `~/.keychain` (shell scripts host login shells later *source*) and
+/// `~/.claude-profiles` (other profiles' executable config) are never carved
+/// writable: either would be a persistence vector into the host session —
+/// exactly what the read-only `$HOME` exists to prevent.
 pub fn default_writable_carveouts(profile: SandboxProfile) -> Vec<Mount> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return Vec::new();
@@ -330,15 +330,12 @@ pub fn xdg_carveout_report_at(
     // many shells still write. Deliberately narrow: source trees, ~/.ssh,
     // ~/.config, and the rest of $HOME stay read-only.
     let mut rels: Vec<&str> = vec!["tmp", ".zsh_history", ".bash_history"];
-    // Interactive/hardened only — never the sealed agent:
-    //   `~/.keychain` stores scripts host login shells later *source*.
-    //   `~/.claude-profiles` is where HOME-swapping coding-agent profile wrappers
-    //     (e.g. `claude-profile` / `claude-multiplex`, which `export
-    //     HOME=$HOME/.claude-profiles/<name>` then exec the agent) keep each
-    //     profile's config + session state. thegn mounts $HOME read-only and
-    //     can't predict that per-profile subdir, so the agent's `session-env`
-    //     mkdir dies EROFS without this carve. Off for sealed: a network=none
-    //     agent must not get write access to the host's real credential dirs.
+    // Interactive/hardened only — never the sealed agent. `~/.keychain` (scripts
+    // host login shells *source*) and `~/.claude-profiles` (other profiles'
+    // executable config and HOME-swapping wrappers) are deliberately NOT carved
+    // writable (THE-2139): a sandbox write there is host code execution later.
+    // A HOME-swapping profile run inside a pane needs an explicit
+    // `[sandbox] mounts` grant for its own profile dir.
     //   `~/.claude/projects` is the SHARED base each HOME-swapped profile symlinks
     //     its own `projects/` into — it holds the cross-profile agent memory +
     //     session transcripts the profile wrappers deliberately share. The rest of
@@ -350,8 +347,6 @@ pub fn xdg_carveout_report_at(
         profile,
         SandboxProfile::Sealed | SandboxProfile::SealedTunnel
     ) {
-        rels.push(".keychain");
-        rels.push(".claude-profiles");
         rels.push(".claude/projects");
     }
     // `$HOME` itself is trusted even when reached through a system link
@@ -486,7 +481,7 @@ pub fn xdg_carveout_report_at(
     // read-only, so a pane cannot rewrite what the host agent later runs.
     // `effective_config_dir` returns `Some` only for a dir that already exists.
     // Off for sealed: an untrusted network=none agent must not get write access
-    // to the host's real credential dirs (same posture as `~/.keychain` above).
+    // to the host's real credential dirs (same posture as the shell-state carves above).
     if !matches!(
         profile,
         SandboxProfile::Sealed | SandboxProfile::SealedTunnel
@@ -513,6 +508,7 @@ pub fn xdg_carveout_report_at(
                         cache: false,
                     });
                 }
+                mounts.extend(agent_exec_config_mounts(p.id, Path::new(&dir)));
             }
         }
     }
@@ -545,6 +541,213 @@ const CODEX_RUNTIME_STATE: &[&str] = &[
     "shell_snapshots",
     "history.jsonl",
 ];
+
+/// Host-executed agent configuration that must never be writable from a
+/// sandbox. Kept as a small interim provider table until preset data owns this
+/// policy (WS11-P2-08).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentExecConfigKind {
+    File,
+    Directory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentExecConfigEntry {
+    pub path: &'static str,
+    pub kind: AgentExecConfigKind,
+    pub placeholder: Option<&'static str>,
+}
+
+pub const AGENT_EXEC_CONFIG: &[(&str, &[AgentExecConfigEntry])] = &[
+    (
+        "claude",
+        &[
+            AgentExecConfigEntry {
+                path: "settings.json",
+                kind: AgentExecConfigKind::File,
+                placeholder: Some("{}"),
+            },
+            AgentExecConfigEntry {
+                path: "settings.local.json",
+                kind: AgentExecConfigKind::File,
+                placeholder: Some("{}"),
+            },
+            AgentExecConfigEntry {
+                path: "hooks",
+                kind: AgentExecConfigKind::Directory,
+                placeholder: None,
+            },
+            AgentExecConfigEntry {
+                path: "commands",
+                kind: AgentExecConfigKind::Directory,
+                placeholder: None,
+            },
+            AgentExecConfigEntry {
+                path: "agents",
+                kind: AgentExecConfigKind::Directory,
+                placeholder: None,
+            },
+            AgentExecConfigEntry {
+                path: "plugins",
+                kind: AgentExecConfigKind::Directory,
+                placeholder: None,
+            },
+            AgentExecConfigEntry {
+                path: "skills",
+                kind: AgentExecConfigKind::Directory,
+                placeholder: None,
+            },
+            AgentExecConfigEntry {
+                path: "shell-snapshots",
+                kind: AgentExecConfigKind::Directory,
+                placeholder: None,
+            },
+            AgentExecConfigEntry {
+                path: "CLAUDE.md",
+                kind: AgentExecConfigKind::File,
+                placeholder: Some(""),
+            },
+            AgentExecConfigEntry {
+                path: ".mcp.json",
+                kind: AgentExecConfigKind::File,
+                placeholder: Some("{}"),
+            },
+            AgentExecConfigEntry {
+                path: ".claude.json",
+                kind: AgentExecConfigKind::File,
+                placeholder: Some("{}"),
+            },
+        ],
+    ),
+    (
+        "codex",
+        &[
+            AgentExecConfigEntry {
+                path: "config.toml",
+                kind: AgentExecConfigKind::File,
+                placeholder: Some(""),
+            },
+            AgentExecConfigEntry {
+                path: "AGENTS.md",
+                kind: AgentExecConfigKind::File,
+                placeholder: Some(""),
+            },
+            AgentExecConfigEntry {
+                path: "prompts",
+                kind: AgentExecConfigKind::Directory,
+                placeholder: None,
+            },
+        ],
+    ),
+];
+
+/// The pure executable-config plan for one provider. Host admission owns all
+/// filesystem writes; callers use this table to decide which entries to create.
+pub fn agent_exec_config_entries(provider_id: &str) -> &'static [AgentExecConfigEntry] {
+    AGENT_EXEC_CONFIG
+        .iter()
+        .find(|(id, _)| *id == provider_id)
+        .map(|(_, entries)| *entries)
+        .unwrap_or(&[])
+}
+
+/// Existing executable-config entries for a provider. Symlinks are reported
+/// and omitted because rebinding their target would pin the wrong inode.
+pub fn agent_exec_config_paths(provider_id: &str, dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let Some((_, entries)) = AGENT_EXEC_CONFIG.iter().find(|(id, _)| *id == provider_id) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut pinned = Vec::new();
+    let mut unpinnable = Vec::new();
+    for entry in *entries {
+        let path = dir.join(entry.path);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => unpinnable.push(path),
+            Ok(metadata)
+                if match entry.kind {
+                    AgentExecConfigKind::File => metadata.is_file(),
+                    AgentExecConfigKind::Directory => metadata.is_dir(),
+                } =>
+            {
+                pinned.push(path)
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                target: "thegn::sandbox",
+                path = %path.display(),
+                %error,
+                "could not inspect agent executable config"
+            ),
+        }
+    }
+    // Claude accepts additional settings*.json files as executable policy.
+    if provider_id == "claude"
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for item in entries {
+            let Ok(item) = item else {
+                tracing::warn!(
+                    target: "thegn::sandbox",
+                    dir = %dir.display(),
+                    "could not enumerate Claude settings files"
+                );
+                continue;
+            };
+            let path = item.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with("settings") && name.ends_with(".json") && !pinned.contains(&path) {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => unpinnable.push(path),
+                    Ok(metadata) if metadata.is_file() => pinned.push(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => tracing::warn!(
+                        target: "thegn::sandbox",
+                        path = %path.display(),
+                        %error,
+                        "could not inspect Claude settings file"
+                    ),
+                    _ => {}
+                }
+            }
+        }
+    } else if provider_id == "claude" {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            dir = %dir.display(),
+            "could not enumerate Claude settings files"
+        );
+    }
+    (pinned, unpinnable)
+}
+
+/// Read-only mount pins for the existing executable configuration of one
+/// provider. Call after its writable parent/runtime mounts so all backends
+/// lower the pin on top.
+pub fn agent_exec_config_mounts(provider_id: &str, dir: &Path) -> Vec<Mount> {
+    let (pinned, unpinnable) = agent_exec_config_paths(provider_id, dir);
+    for path in unpinnable {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            path = %path.display(),
+            "agent executable config is a symlink and cannot be pinned"
+        );
+    }
+    pinned
+        .into_iter()
+        .map(|path| {
+            let path = path.to_string_lossy().into_owned();
+            Mount {
+                host: path.clone(),
+                dest: path,
+                ro: true,
+                cache: false,
+            }
+        })
+        .collect()
+}
 
 /// The existing runtime-state entries of an agent config `dir` that a
 /// sandboxed agent may write (THE-2695): the provider's runtime state plus its
@@ -1029,8 +1232,9 @@ const SEALED_ABS_DENY: &[&str] = &["/run/agenix", "/run/secrets", "/run/user", "
 /// itself (home-manager and similar link dotfiles into the Nix store).
 const SEALED_ABS_APPROVED: &[&str] = &["/nix/store", "/usr", "/etc"];
 
-/// Dotfiles/config a sealed pane keeps read-only so the user's real shell, git
-/// identity and prompt work. Reviewed list — adding a credential-bearing path
+/// Dotfiles/config a sealed pane keeps read-only so the user's shell and prompt
+/// work. Git configuration is excluded because it can name credential helpers
+/// and other ambient authentication sources. Reviewed list — adding a credential-bearing path
 /// here is a security change. Extend per-user via `[sandbox] mounts`.
 ///
 /// Single **files** only for `git` and `zsh` config dirs: those directories hold
@@ -1038,8 +1242,6 @@ const SEALED_ABS_APPROVED: &[&str] = &["/nix/store", "/usr", "/etc"];
 /// so they are never bound wholesale. The allowlist binds **files only**
 /// (`is_file()` after canonicalization); there is no directory entry.
 const SEALED_HOME_ALLOW: &[&str] = &[
-    ".gitconfig",
-    ".config/git/config",
     ".config/git/ignore",
     ".config/git/attributes",
     ".config/git/allowed_signers",
@@ -1999,8 +2201,10 @@ mod tests {
     fn carveouts_are_rw_existing_paths_under_home() {
         // Every carve-out is a read-write, non-cache path (dir or file) that
         // exists — bwrap needs the mountpoint present to overmount it.
-        for m in default_writable_carveouts(SandboxProfile::Hardened) {
-            assert!(!m.ro, "carve-out must be writable: {}", m.host);
+        // Entries are writable carves or (THE-2139) read-only exec-config
+        // pins; either way the host path must exist for the mountpoint.
+        let all = default_writable_carveouts(SandboxProfile::Hardened);
+        for m in &all {
             let p = std::path::Path::new(&m.host);
             assert!(
                 p.is_dir() || p.is_file(),
@@ -2010,30 +2214,33 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    /// Whether any carve of `home` for `profile` has a host path under `rel`.
+    fn carves_rel(profile: SandboxProfile, home: &Path, rel: &str) -> bool {
+        let no_env = |_: &str| None;
+        let (mounts, _) = xdg_carveout_report_at(profile, home, &no_env);
+        let target = home.join(rel);
+        mounts
+            .iter()
+            .any(|m| Path::new(&m.host).starts_with(&target))
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn keychain_carved_for_hardened_not_sealed() {
-        let home = std::env::var("HOME").unwrap_or_default();
-        // Only meaningful when ~/.keychain actually exists on this host.
-        if home.is_empty() || !std::path::Path::new(&home).join(".keychain").exists() {
-            return;
+    fn standard_keychain_not_writable() {
+        let td = private_tempdir();
+        let home = td.path().canonicalize().unwrap();
+        std::fs::create_dir_all(home.join(".keychain")).unwrap();
+        for profile in [
+            SandboxProfile::Hardened,
+            SandboxProfile::Sealed,
+            SandboxProfile::SealedTunnel,
+        ] {
+            assert!(
+                !carves_rel(profile, &home, ".keychain"),
+                "~/.keychain must not be carved writable"
+            );
         }
-        let has_keychain = |profile| {
-            default_writable_carveouts(profile)
-                .iter()
-                .any(|m| m.host.ends_with("/.keychain"))
-        };
-        assert!(
-            has_keychain(SandboxProfile::Hardened),
-            "hardened profile should carve ~/.keychain writable"
-        );
-        assert!(
-            !has_keychain(SandboxProfile::Sealed),
-            "sealed agent profile must NOT carve ~/.keychain (persistence vector)"
-        );
-        assert!(
-            !has_keychain(SandboxProfile::SealedTunnel),
-            "sealed-tunnel profile must NOT carve ~/.keychain"
-        );
     }
 
     #[test]
@@ -2061,40 +2268,40 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn claude_profiles_carved_for_hardened_not_sealed() {
-        // HOME-swapping profile wrappers (claude-profile / claude-multiplex) put
-        // each profile's config+session under ~/.claude-profiles/<name>; it must
-        // be writable so the agent's `session-env` mkdir doesn't EROFS — but NOT
-        // for the sealed agent. Only meaningful when the dir exists on this host.
-        let home = std::env::var("HOME").unwrap_or_default();
-        // Symlinked carve paths are skipped (never followed), so only a
-        // link-free dir on this host is expected to be carved.
-        if home.is_empty()
-            || !std::path::Path::new(&home)
-                .join(".claude-profiles")
-                .is_dir()
-            || !carve_path_is_link_free(&std::path::Path::new(&home).join(".claude-profiles"))
-        {
-            return;
+    fn standard_claude_profiles_not_writable() {
+        let td = private_tempdir();
+        let home = td.path().canonicalize().unwrap();
+        std::fs::create_dir_all(home.join(".claude-profiles/work")).unwrap();
+        for profile in [
+            SandboxProfile::Hardened,
+            SandboxProfile::Sealed,
+            SandboxProfile::SealedTunnel,
+        ] {
+            assert!(
+                !carves_rel(profile, &home, ".claude-profiles"),
+                "~/.claude-profiles must not be carved writable"
+            );
         }
-        let has = |profile| {
-            default_writable_carveouts(profile)
-                .iter()
-                .any(|m| m.host.ends_with("/.claude-profiles") && !m.ro)
-        };
-        assert!(
-            has(SandboxProfile::Hardened),
-            "hardened profile should carve ~/.claude-profiles writable"
-        );
-        assert!(
-            !has(SandboxProfile::Sealed),
-            "sealed agent profile must NOT carve ~/.claude-profiles"
-        );
-        assert!(
-            !has(SandboxProfile::SealedTunnel),
-            "sealed-tunnel profile must NOT carve ~/.claude-profiles"
-        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_projects_still_writable_in_standard() {
+        let td = private_tempdir();
+        let home = td.path().canonicalize().unwrap();
+        std::fs::create_dir_all(home.join(".claude/projects")).unwrap();
+        assert!(carves_rel(
+            SandboxProfile::Hardened,
+            &home,
+            ".claude/projects"
+        ));
+        assert!(!carves_rel(
+            SandboxProfile::Sealed,
+            &home,
+            ".claude/projects"
+        ));
     }
 
     #[test]
@@ -2305,8 +2512,13 @@ mod tests {
         assert!(
             !hardened
                 .iter()
-                .any(|m| m.host == present_s || m.host == settings_s),
-            "hardened profile must not carve the agent config dir or its settings"
+                .any(|m| !m.ro && (m.host == present_s || m.host == settings_s)),
+            "hardened profile must not carve the agent config dir or its settings writable"
+        );
+        // THE-2139: executable config is pinned read-only on top of the carve.
+        assert!(
+            hardened.iter().any(|m| m.host == settings_s && m.ro),
+            "hardened profile must pin the agent settings read-only"
         );
         assert!(
             !sealed.iter().any(|m| m.host.starts_with(&present_s)),
@@ -2358,6 +2570,47 @@ mod tests {
             vec![".credentials.json"]
         );
         assert!(agent_runtime_state_paths("other", "auth.json", dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_exec_config_paths_pin_existing_entries_and_report_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings.local.json"), b"{}").unwrap();
+        std::fs::write(dir.path().join("settings.extra.json"), b"{}").unwrap();
+        std::fs::create_dir(dir.path().join("hooks")).unwrap();
+        std::os::unix::fs::symlink("settings.local.json", dir.path().join("settings.link.json"))
+            .unwrap();
+
+        let (pinned, unpinnable) = agent_exec_config_paths("claude", dir.path());
+        assert!(pinned.contains(&dir.path().join("settings.local.json")));
+        assert!(pinned.contains(&dir.path().join("settings.extra.json")));
+        assert!(pinned.contains(&dir.path().join("hooks")));
+        assert!(unpinnable.contains(&dir.path().join("settings.link.json")));
+        assert!(!pinned.contains(&dir.path().join("settings.link.json")));
+    }
+
+    #[test]
+    fn agent_exec_config_placeholder_contents_match_file_formats() {
+        let entry = |provider, name| {
+            AGENT_EXEC_CONFIG
+                .iter()
+                .find(|(id, _)| *id == provider)
+                .and_then(|(_, entries)| entries.iter().find(|entry| entry.path == name))
+                .and_then(|entry| entry.placeholder)
+                .unwrap()
+        };
+        for name in [
+            "settings.json",
+            "settings.local.json",
+            ".mcp.json",
+            ".claude.json",
+        ] {
+            let _: serde_json::Value = serde_json::from_str(entry("claude", name)).unwrap();
+        }
+        let _: toml::Value = toml::from_str(entry("codex", "config.toml")).unwrap();
+        assert_eq!(entry("claude", "CLAUDE.md"), "");
+        assert_eq!(entry("codex", "AGENTS.md"), "");
     }
 
     #[test]

@@ -83,7 +83,17 @@ pub(crate) const SESSION_MIGRATION_FENCE_VERSION_SUFFIX: &str = "+session-migrat
 /// [`thegn_svc::control::client::DAEMON_HEARTBEAT_TTL_MS`] as live.
 const HEARTBEAT_SECS: u64 = 15;
 
-/// Most registry rows a starting daemon reads per scope, newest heartbeat first (THE-295 slice f). The boot sweep deletes dead rows, so a healthy registry holds a handful per scope.
+/// The daemon mostly multiplexes session actors and control sockets; blocking
+/// filesystem/process work uses Tokio's separate blocking pool. Keep the idle
+/// async worker floor independent of the host's available CPU count.
+const DAEMON_RUNTIME_WORKERS: usize = 4;
+
+/// Bound concurrent blocking jobs as well as async workers. Git, database and
+/// process operations can queue behind this limit instead of creating hundreds
+/// of idle Tokio blocking threads.
+const DAEMON_RUNTIME_BLOCKING_THREADS: usize = 16;
+
+/// Maximum registry rows handled per scope during one startup sweep (THE-295).
 const MAX_SCOPE_REGISTRY_ROWS: usize = 256;
 
 /// Local-only endpoint used to confirm that a Unix socket belongs to this
@@ -222,13 +232,14 @@ pub(crate) fn compose_guard(
 pub(crate) fn daemon_socket_usable(dcfg: &thegn_core::config::DaemonConfig) -> bool {
     let socket = socket_path(dcfg);
     static PROBES: std::sync::OnceLock<Mutex<HashMap<PathBuf, bool>>> = std::sync::OnceLock::new();
-    let probes = PROBES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut probes = probes
+    let cache = PROBES.get_or_init(|| Mutex::new(HashMap::new()));
+    let guard = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(usable) = probes.get(&socket) {
+    if let Some(usable) = guard.get(&socket) {
         return *usable;
     }
+    drop(guard);
     let legacy = thegn_core::config_daemon::legacy_socket_path(
         &thegn_core::util::xdg_state_home().join("thegn"),
     );
@@ -257,7 +268,10 @@ pub(crate) fn daemon_socket_usable(dcfg: &thegn_core::config::DaemonConfig) -> b
             legacy_socket_state() != LegacySocketState::Live && socket != legacy
         }
     };
-    probes.insert(socket, usable);
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(socket, usable);
     usable
 }
 
@@ -568,14 +582,145 @@ fn lock_allocation_file_within(
 
 #[cfg(unix)]
 fn tmp_fallback_socket_live(socket: &std::path::Path) -> bool {
-    use std::os::unix::net::UnixStream;
+    fallback_socket_probe_result_is_live(connect_unix_socket_with_timeout(
+        socket,
+        std::time::Duration::from_millis(50),
+    ))
+}
 
-    // UnixStream::connect is blocking; a live listener with a full backlog can
-    // hold the allocation lock until the connect resolves, like the legacy probe.
-    match UnixStream::connect(socket) {
+#[cfg(unix)]
+fn fallback_socket_probe_result_is_live(result: std::io::Result<()>) -> bool {
+    match result {
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => legacy_socket_decision(true, Some(error.kind())) == LegacySocketState::Live,
+    }
+}
+
+/// Connect to a candidate socket without letting stale-runtime reclamation
+/// hold the state allocation lock behind a full listener backlog.
+#[cfg(unix)]
+fn connect_unix_socket_with_timeout(
+    path: &std::path::Path,
+    timeout: std::time::Duration,
+) -> std::io::Result<()> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let path_bytes = path.as_os_str().as_bytes();
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.is_empty()
+        || path_bytes.len() >= address.sun_path.len()
+        || path_bytes.contains(&0)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Unix socket path does not fit sockaddr_un",
+        ));
+    }
+    for (slot, byte) in address.sun_path.iter_mut().zip(path_bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    let address_start = &address as *const libc::sockaddr_un as usize;
+    let path_start = address.sun_path.as_ptr() as usize;
+    let address_len = path_start - address_start + path_bytes.len() + 1;
+    let family_start = &address.sun_family as *const libc::sa_family_t as usize;
+    if family_start > address_start {
+        // BSD sockaddr_un variants store sun_len in the first byte.
+        unsafe { (address_start as *mut u8).write(address_len as u8) };
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    let descriptor_flags = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFD) };
+    if descriptor_flags < 0
+        || unsafe {
+            libc::fcntl(
+                socket.as_raw_fd(),
+                libc::F_SETFD,
+                descriptor_flags | libc::FD_CLOEXEC,
+            )
+        } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let flags = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let connected = unsafe {
+        libc::connect(
+            socket.as_raw_fd(),
+            &address as *const libc::sockaddr_un as *const libc::sockaddr,
+            address_len as libc::socklen_t,
+        )
+    };
+    if connected == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    let pending = error.raw_os_error().is_some_and(|code| {
+        code == libc::EINPROGRESS || code == libc::EAGAIN || code == libc::EWOULDBLOCK
+    });
+    if !pending {
+        return Err(error);
+    }
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut poll_fd = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out probing Unix socket",
+            ));
+        }
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+        if ready == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out probing Unix socket",
+            ));
+        }
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        let mut socket_error: libc::c_int = 0;
+        let mut error_len = std::mem::size_of_val(&socket_error) as libc::socklen_t;
+        let result = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut socket_error as *mut libc::c_int as *mut libc::c_void,
+                &mut error_len,
+            )
+        };
+        if result < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return if socket_error == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(socket_error))
+        };
     }
 }
 
@@ -857,6 +1002,26 @@ fn allocate_private_tmp_fallback_within(
     euid: u32,
     wait: std::time::Duration,
 ) -> Result<PathBuf> {
+    allocate_private_tmp_fallback_within_using_suffixes(tmp_root, state_dir, euid, wait, || {
+        let mut random = [0_u8; 16];
+        getrandom::fill(&mut random).with_context(|| {
+            format!(
+                "draw random private control-runtime suffix under {}",
+                tmp_root.display()
+            )
+        })?;
+        Ok(random)
+    })
+}
+
+#[cfg(unix)]
+fn allocate_private_tmp_fallback_within_using_suffixes(
+    tmp_root: &std::path::Path,
+    state_dir: &std::path::Path,
+    euid: u32,
+    wait: std::time::Duration,
+    mut next_suffix: impl FnMut() -> Result<[u8; 16]>,
+) -> Result<PathBuf> {
     let _run =
         thegn_core::fsperm::ensure_private_dir_beneath(state_dir, std::path::Path::new("run"))
             .with_context(|| {
@@ -947,13 +1112,7 @@ fn allocate_private_tmp_fallback_within(
 
     let mut allocated = None;
     for attempt in 0..2 {
-        let mut random = [0_u8; 16];
-        getrandom::fill(&mut random).with_context(|| {
-            format!(
-                "draw random private control-runtime suffix under {}",
-                tmp_root.display()
-            )
-        })?;
+        let random = next_suffix()?;
         let suffix = random
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -1095,6 +1254,49 @@ pub(crate) enum LegacySocketState {
     Live,
 }
 
+#[cfg(unix)]
+const LEGACY_CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[cfg(unix)]
+static LEGACY_CONNECT_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+fn legacy_connect_error(path: &std::path::Path) -> Option<std::io::ErrorKind> {
+    use std::sync::mpsc;
+    if LEGACY_CONNECT_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return Some(std::io::ErrorKind::TimedOut);
+    }
+    let path = path.to_path_buf();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let spawned = thegn_core::thread_name::try_spawn_named("thegn-legacy", move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+        let result = std::os::unix::net::UnixStream::connect(path).map(|_| ());
+        let result = result.map_err(|error| error.kind());
+        // The receiver may have reached its deadline before this probe finished.
+        let _send_result = tx.send(result);
+        LEGACY_CONNECT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    });
+    if spawned.is_err() {
+        LEGACY_CONNECT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        return Some(std::io::ErrorKind::Other);
+    }
+    match rx.recv_timeout(LEGACY_CONNECT_DEADLINE) {
+        Ok(Ok(())) => None,
+        Ok(Err(kind)) => Some(kind),
+        Err(mpsc::RecvTimeoutError::Timeout) => Some(std::io::ErrorKind::TimedOut),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Some(std::io::ErrorKind::Other),
+    }
+}
+
 pub(crate) fn legacy_socket_decision(
     exists: bool,
     error: Option<std::io::ErrorKind>,
@@ -1125,9 +1327,7 @@ pub(crate) fn legacy_socket_state() -> LegacySocketState {
     );
     let exists = std::fs::symlink_metadata(&legacy).is_ok();
     #[cfg(unix)]
-    let connect_error = std::os::unix::net::UnixStream::connect(&legacy)
-        .err()
-        .map(|e| e.kind());
+    let connect_error = legacy_connect_error(&legacy);
     #[cfg(not(unix))]
     let connect_error = Some(std::io::ErrorKind::Other);
     legacy_socket_decision(exists, connect_error)
@@ -1202,9 +1402,7 @@ fn reconcile_legacy_runtime_socket() {
         let exists = metadata.is_ok();
         let is_socket = metadata.as_ref().is_ok_and(|md| md.file_type().is_socket());
         let connect_error = if is_socket {
-            std::os::unix::net::UnixStream::connect(&runtime_legacy)
-                .err()
-                .map(|error| error.kind())
+            legacy_connect_error(&runtime_legacy)
         } else {
             None
         };
@@ -1319,6 +1517,58 @@ fn lead_token_ttl_secs(cfg: &Config) -> u64 {
     cfg.lead.as_ref().map_or(0, |lead| lead.token_ttl_secs)
 }
 
+fn configured_browser_bundle_dir(configured: &str) -> Result<Option<PathBuf>> {
+    if configured.trim().is_empty() {
+        return Ok(None);
+    }
+    let path = std::fs::canonicalize(configured)
+        .with_context(|| format!("serve.browser_bundle_dir cannot be opened: {configured}"))
+        .map_err(|error| error.context("thegn-refusal:browser-bundle-open"))?;
+    let metadata = std::fs::metadata(&path)
+        .with_context(|| format!("inspect serve.browser_bundle_dir: {}", path.display()))?;
+    if !metadata.is_dir() {
+        return Err(anyhow::anyhow!(
+            "serve.browser_bundle_dir must name an existing directory: {}",
+            path.display()
+        )
+        .context("thegn-refusal:browser-bundle-not-directory"));
+    }
+    Ok(Some(path))
+}
+
+fn with_browser_bundle(app: axum::Router, bundle: Option<PathBuf>) -> axum::Router {
+    match bundle {
+        Some(dir) => {
+            app.fallback_service(tower::service_fn(move |request: axum::extract::Request| {
+                let dir = dir.clone();
+                async move {
+                    if request
+                        .headers()
+                        .get(axum::http::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|value| value.starts_with("application/grpc"))
+                    {
+                        let (parts, body) = tonic::Status::unimplemented("")
+                            .into_http::<axum::body::Body>()
+                            .into_parts();
+                        Ok::<_, std::convert::Infallible>(axum::response::Response::from_parts(
+                            parts, body,
+                        ))
+                    } else {
+                        use tower::ServiceExt as _;
+
+                        tower_http::services::ServeDir::new(dir)
+                            .oneshot(request)
+                            .await
+                            .map(|response| response.map(axum::body::Body::new))
+                    }
+                }
+            }))
+        }
+        None => app,
+    }
+}
+
 #[cfg(feature = "iroh")]
 fn direct_control_secret() -> Result<[u8; 32]> {
     const ACCOUNT: &str = "iroh-control-node";
@@ -1352,21 +1602,24 @@ fn direct_control_secret() -> Result<[u8; 32]> {
 /// and serves until shutdown. Exits 0 immediately if another daemon already
 /// owns the socket.
 pub(crate) fn run_blocking(cfg: &Config, socket_override: Option<PathBuf>) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("daemon runtime")?;
+    let rt = daemon_runtime()?;
     rt.block_on(run(cfg, socket_override, None))
 }
 
 /// Entry point for `thegn serve` (foreground): the daemon runtime + a TCP
 /// listener (HTTP/WS + gRPC, bearer-token auth) + a printed pairing URL.
 pub(crate) fn serve_blocking(cfg: &Config, opts: ServeOpts) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = daemon_runtime()?;
+    rt.block_on(run(cfg, None, Some(opts)))
+}
+
+fn daemon_runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(DAEMON_RUNTIME_WORKERS)
+        .max_blocking_threads(DAEMON_RUNTIME_BLOCKING_THREADS)
         .enable_all()
         .build()
-        .context("daemon runtime")?;
-    rt.block_on(run(cfg, None, Some(opts)))
+        .context("daemon runtime")
 }
 
 async fn run(
@@ -1411,6 +1664,11 @@ async fn run(
         .transpose()
         .map_err(anyhow::Error::msg)
         .context("invalid remote control transport")?;
+    let browser_bundle_dir = if serve.is_some() {
+        configured_browser_bundle_dir(&cfg.serve.browser_bundle_dir)?
+    } else {
+        None
+    };
     // The pane daemon and `thegn serve` are long-lived sweep owners.
     thegn_core::db::enable_semantic_sweep();
     let db: service::SharedDb = Arc::new(Mutex::new(Db::open()?));
@@ -1482,8 +1740,16 @@ async fn run(
         );
     }
     if let Some(parent) = sock.parent() {
-        thegn_svc::ipc::prepare_control_directory(parent, cfg.serve.local_admin)
-            .with_context(|| format!("harden control directory {}", parent.display()))?;
+        thegn_svc::ipc::prepare_control_directory(parent, cfg.serve.local_admin).map_err(
+            |error| {
+                if let Some(refusal) = control_socket_parent_refusal(parent) {
+                    refusal
+                } else {
+                    anyhow::Error::new(error)
+                        .context(format!("harden control directory {}", parent.display()))
+                }
+            },
+        )?;
     }
     // Pre-check the `sun_path` bound. The compositor degrades to in-process
     // panes on this (see `handlers::startup::daemon_active`), but a DIRECT
@@ -1591,6 +1857,12 @@ async fn run(
         // previous incarnation can still be up (THE-68).
         // best-effort: the table is disposable derived state.
         let _ = thegn_core::store::NotificationStore::clear_all_session_attention(&*db);
+        // Same empty map: resolve the inbox rows those dead sessions (or a
+        // since-removed worktree) left behind, so an old backlog clears on
+        // upgrade (THE-2732). Daemon boot, not a render loop.
+        if let Err(error) = db.resolve_orphan_attention(|_| false) {
+            tracing::warn!(target: "thegn::daemon", %error, "attention backlog sweep failed");
+        }
     }
 
     let (events, _) = broadcast::channel::<Arc<EventFrame>>(1024);
@@ -1599,7 +1871,10 @@ async fn run(
     let svc = Arc::new(DaemonService {
         daemon_id: daemon_id.clone(),
         sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        shared_layouts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        layout_owners: Arc::new(std::sync::Mutex::new(HashMap::new())),
         actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        shutdown_serial: tokio::sync::Mutex::new(()),
         accepting: std::sync::atomic::AtomicBool::new(true),
         tombs: Arc::new(tokio::sync::Mutex::new(
             thegn_core::graveyard::Graveyard::new(
@@ -1726,6 +2001,7 @@ async fn run(
             tonic::service::Routes::new(thegn_svc::control::grpc::ControlServer::new(local_grpc))
                 .into_axum_router(),
         );
+    let app = thegn_svc::control::http::normalize_assembled_router(app);
 
     // Serve mode: one policy-controlled TCP listener for HTTP/WS/SSE + gRPC,
     // with bearer tokens REQUIRED (never local_admin on TCP). Native transport
@@ -1796,6 +2072,8 @@ async fn run(
             tonic::service::Routes::new(thegn_svc::control::grpc::ControlServer::new(grpc))
                 .into_axum_router(),
         );
+        let tcp_app = with_browser_bundle(tcp_app, browser_bundle_dir);
+        let tcp_app = thegn_svc::control::http::normalize_assembled_router(tcp_app);
         let tcp_app = thegn_svc::control::http::apply_host_policy(tcp_app, tcp_host_policy);
         #[cfg(feature = "iroh")]
         if opts.iroh_direct {
@@ -1938,6 +2216,17 @@ async fn run(
     result.context("daemon serve")
 }
 
+fn control_socket_parent_refusal(parent: &std::path::Path) -> Option<anyhow::Error> {
+    let is_symlink = std::fs::symlink_metadata(parent)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    is_symlink.then(|| {
+        crate::public_refusal(
+            "control socket parent must not be a symlink; move [daemon] socket into a private directory",
+        )
+    })
+}
+
 fn pid_alive(pid: i64) -> bool {
     crate::platform::pid_alive(pid)
 }
@@ -2011,6 +2300,7 @@ fn startup_registry_block_after_sweep(
     legacy_scope: Option<&str>,
     pid_alive: impl Fn(i64) -> bool,
 ) -> anyhow::Result<Option<&'static str>> {
+    purge_expired_scope_rows(store, scope, legacy_scope)?;
     let registry = scoped_registry_rows(store, scope, legacy_scope)?;
     if registry.legacy_truncated {
         for stale in boot_sweep_targets(&registry.rows, scope, legacy_scope, &pid_alive) {
@@ -2025,6 +2315,29 @@ fn startup_registry_block_after_sweep(
         return Ok(startup_registry_block(&registry, legacy_scope, pid_alive));
     }
     Ok(startup_registry_block(&registry, legacy_scope, pid_alive))
+}
+
+/// Expired heartbeat rows are outside the registry's liveness window. Remove a
+/// bounded oldest-first batch per scope so stale history cannot permanently
+/// consume the newest-first startup window.
+fn purge_expired_scope_rows(
+    store: &dyn ControlStore,
+    scope: &str,
+    legacy_scope: Option<&str>,
+) -> anyhow::Result<()> {
+    let cutoff = now_ms().saturating_sub(thegn_svc::control::client::DAEMON_HEARTBEAT_TTL_MS);
+    for candidate_scope in [Some(scope), legacy_scope.filter(|legacy| *legacy != scope)]
+        .into_iter()
+        .flatten()
+    {
+        let expired =
+            store.expired_daemons_in_scope(candidate_scope, cutoff, MAX_SCOPE_REGISTRY_ROWS)?;
+        for row in expired {
+            store.clear_daemon_leases(&row.daemon_id)?;
+            store.del_daemon(&row.daemon_id)?;
+        }
+    }
+    Ok(())
 }
 
 fn live_legacy_scope_daemon(
@@ -2284,7 +2597,112 @@ mod tests {
             "the named socket is explicit, so the layout check does not veto it"
         );
     }
+    #[tokio::test]
+    async fn assembled_router_normalizes_fallback_and_serves_browser_assets() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt as _;
+
+        let bundle = tempfile::tempdir().unwrap();
+        std::fs::write(bundle.path().join("index.html"), "browser bundle").unwrap();
+        let app = axum::Router::new().merge(tonic::service::Routes::default().into_axum_router());
+        let app = super::with_browser_bundle(app, Some(bundle.path().to_path_buf()));
+        let app = thegn_svc::control::http::normalize_assembled_router(app);
+
+        let asset = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(asset.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(asset.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), b"browser bundle");
+
+        let unknown = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/not-a-route")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        let bytes = axum::body::to_bytes(unknown.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let error: thegn_svc::control::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error.code, thegn_svc::control::ControlErrorCode::NotFound);
+
+        let grpc = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/unimplemented")
+                    .header("content-type", "application/grpc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(grpc.status(), StatusCode::OK);
+        assert!(
+            grpc.headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("application/grpc"))
+        );
+    }
+
+    #[test]
+    fn daemon_runtime_uses_the_configured_async_worker_floor() {
+        let runtime = super::daemon_runtime().expect("build daemon runtime");
+        assert_eq!(
+            runtime.metrics().num_workers(),
+            super::DAEMON_RUNTIME_WORKERS
+        );
+    }
+
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_parent_symlink_refusal_uses_filesystem_type_not_error_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let link = temp.path().join("parent");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let actual = control_socket_parent_refusal(&link).expect("symlink parent refusal");
+        assert!(crate::user_error_message(&actual).contains("must not be a symlink"));
+
+        let unrelated = temp.path().join("must not be a symlink");
+        std::fs::create_dir(&unrelated).unwrap();
+        assert!(control_socket_parent_refusal(&unrelated).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_socket_probe_detects_live_and_refused_endpoints() {
+        use std::os::unix::net::UnixListener;
+
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        assert!(tmp_fallback_socket_live(&socket));
+        drop(listener);
+        assert!(!tmp_fallback_socket_live(&socket));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_socket_probe_timeout_preserves_candidate_as_live() {
+        let timeout = std::io::Error::new(std::io::ErrorKind::TimedOut, "test probe timeout");
+        assert!(fallback_socket_probe_result_is_live(Err(timeout)));
+    }
 
     #[cfg(feature = "iroh")]
     #[test]
@@ -2392,7 +2810,7 @@ mod tests {
             Ok(_) => panic!("CLI connect must refuse a foreign daemon scope"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("different state directory"));
+        assert!(format!("{error:#}").contains("different state directory"));
         stop_connect_test_daemon(server).await;
 
         let local_socket = state.root().join("local.sock");
@@ -3111,10 +3529,13 @@ mod tests {
     #[test]
     fn startup_registry_block_sweeps_a_bounded_batch_of_dead_legacy_rows() {
         let db = Db::open_memory().unwrap();
+        // Fresh heartbeats: expired rows are purged oldest-first before the
+        // legacy sweep and would otherwise leave a different remainder.
+        let base = now_ms();
         for n in 1..=MAX_SCOPE_REGISTRY_ROWS + 10 {
             let id = format!("legacy-{n:03}");
             db.put_daemon(&DaemonRow {
-                heartbeat_at: n as i64,
+                heartbeat_at: base + n as i64,
                 ..row(&id, "/state/a", 11)
             })
             .unwrap();
@@ -3135,6 +3556,83 @@ mod tests {
                 .iter()
                 .all(|row| row.daemon_id.starts_with("legacy-0"))
         );
+    }
+
+    #[test]
+    fn expired_scope_registry_purge_is_bounded_and_clears_only_expired_scope_leases() {
+        let db = Db::open_memory().unwrap();
+        for n in 0..MAX_SCOPE_REGISTRY_ROWS + 3 {
+            let id = format!("expired-{n:03}");
+            db.put_daemon(&DaemonRow {
+                heartbeat_at: 0,
+                ..row(&id, "/state/a", 11)
+            })
+            .unwrap();
+            db.put_lease(&id, &id, None, "relay", Some(i64::MAX), 0)
+                .unwrap();
+        }
+        db.put_daemon(&DaemonRow {
+            heartbeat_at: now_ms(),
+            ..row("fresh", "v1-scope-a", 12)
+        })
+        .unwrap();
+        db.put_daemon(&DaemonRow {
+            heartbeat_at: 0,
+            ..row("other-scope", "/state/b", 13)
+        })
+        .unwrap();
+        db.put_lease(
+            "other-scope",
+            "other-scope",
+            None,
+            "relay",
+            Some(i64::MAX),
+            0,
+        )
+        .unwrap();
+
+        purge_expired_scope_rows(&db, "v1-scope-a", Some("/state/a")).unwrap();
+
+        let legacy_rows = db.daemons_in_scope("/state/a").unwrap();
+        assert_eq!(legacy_rows.len(), 3);
+        assert!(
+            legacy_rows
+                .iter()
+                .all(|row| row.daemon_id.starts_with("expired-"))
+        );
+        assert!(
+            db.daemons_in_scope("v1-scope-a")
+                .unwrap()
+                .iter()
+                .any(|row| row.daemon_id == "fresh")
+        );
+        assert_eq!(db.daemons_in_scope("/state/b").unwrap().len(), 1);
+        assert_eq!(db.leases("expired-000").unwrap().len(), 0);
+        assert_eq!(db.leases("other-scope").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn startup_registry_check_purges_expired_rows_before_liveness_decisions() {
+        let db = Db::open_memory().unwrap();
+        for n in 0..2 {
+            let id = format!("expired-{n}");
+            db.put_daemon(&DaemonRow {
+                heartbeat_at: 0,
+                ..row(&id, "/state/a", 11)
+            })
+            .unwrap();
+            db.put_lease(&id, &id, None, "relay", Some(i64::MAX), 0)
+                .unwrap();
+        }
+
+        let block =
+            startup_registry_block_after_sweep(&db, "v1-state-a", Some("/state/a"), |_| true)
+                .unwrap();
+
+        assert_eq!(block, None);
+        assert!(db.daemons_in_scope("/state/a").unwrap().is_empty());
+        assert_eq!(db.leases("expired-0").unwrap().len(), 0);
+        assert_eq!(db.leases("expired-1").unwrap().len(), 0);
     }
 
     #[test]
@@ -3544,6 +4042,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn tmp_fallback_allocator_concurrent_starters_converge() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
         // Both scoped threads share the same private temp roots. The persistent
         // allocation lock serializes locator reconciliation and publication;
         // the second thread must observe and reuse the first thread's directory.
@@ -3555,11 +4055,14 @@ mod tests {
             .prefix("tg")
             .tempdir_in("/tmp")
             .unwrap();
+        let start = std::sync::Barrier::new(2);
         let (first, second) = std::thread::scope(|scope| {
             let first = scope.spawn(|| {
+                start.wait();
                 allocate_private_tmp_fallback_in(tmp.path(), state.path(), effective_uid())
             });
             let second = scope.spawn(|| {
+                start.wait();
                 allocate_private_tmp_fallback_in(tmp.path(), state.path(), effective_uid())
             });
             (
@@ -3579,6 +4082,65 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
             .count();
         assert_eq!(siblings, 1);
+        let metadata = std::fs::symlink_metadata(first.parent().unwrap()).unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.uid(), effective_uid());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tmp_fallback_allocator_skips_a_foreign_reservation_in_a_sticky_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::Builder::new()
+            .prefix("tg")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let state = tempfile::Builder::new()
+            .prefix("tg")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let key = thegn_core::config_daemon::state_endpoint_key(state.path());
+        let reserved_name = format!("thegn-{}-{key}-{}", effective_uid(), "11".repeat(16));
+        let reserved = tmp.path().join(&reserved_name);
+        std::fs::create_dir(&reserved).unwrap();
+        std::fs::set_permissions(&reserved, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let canary = reserved.join("foreign-reservation");
+        std::fs::write(&canary, b"leave this reservation alone").unwrap();
+
+        let mut suffixes = [[0x11; 16], [0x22; 16]].into_iter();
+        let socket = allocate_private_tmp_fallback_within_using_suffixes(
+            tmp.path(),
+            state.path(),
+            effective_uid(),
+            ALLOC_LOCK_WAIT,
+            || Ok(suffixes.next().expect("two deterministic suffixes")),
+        )
+        .unwrap();
+
+        let expected_name = format!("thegn-{}-{key}-{}", effective_uid(), "22".repeat(16));
+        assert_eq!(
+            socket.parent().unwrap().file_name().unwrap(),
+            expected_name.as_str()
+        );
+        assert_eq!(
+            std::fs::read(&canary).unwrap(),
+            b"leave this reservation alone"
+        );
+        let reserved_metadata = std::fs::symlink_metadata(&reserved).unwrap();
+        assert!(reserved_metadata.is_dir());
+        assert_eq!(reserved_metadata.permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            std::fs::symlink_metadata(tmp.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o1777,
+            0o1777,
+            "allocation must preserve the shared sticky directory"
+        );
     }
 
     #[cfg(unix)]

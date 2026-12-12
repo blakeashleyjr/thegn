@@ -19,11 +19,11 @@ pub struct ApiVersion {
 // The wire representation is a string; the unchanged Deserialize implementation
 // owns the three-u32 grammar. Deriving from the Rust fields describes an object.
 impl schemars::JsonSchema for ApiVersion {
-    fn schema_name() -> String {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
         "ApiVersion".into()
     }
 
-    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         <String as schemars::JsonSchema>::json_schema(generator)
     }
 }
@@ -463,7 +463,9 @@ pub struct PluginSpec {
     /// Host-capability scopes this plugin holds for `host.call` — the same
     /// lattice as control-API tokens (`read` / `write` / `git` / `merge_add` /
     /// `exec` / `admin`), so a plugin is authorised exactly like a paired client.
-    /// Write, Git, and Exec are independent; Admin implies all of them.
+    /// Write, Git, and Exec are independent; Admin implies all of them. Plugin
+    /// `merge.add` is currently refused because the daemon cannot bind the
+    /// plugin session to its canonical worktree and branch.
     #[serde(default, deserialize_with = "deserialize_plugin_scopes")]
     pub scopes: Vec<crate::control::Scope>,
     #[serde(default)]
@@ -1552,9 +1554,10 @@ impl PluginRuntime {
         }
     }
 
-    pub fn io(&mut self, plugin: PluginId, req: IoRequest) -> Result<IoResult, PluginApiError> {
-        let cap = req.required_capability();
-        self.audit(plugin, cap, &format!("io.{}", req.scheme))?;
+    pub fn io(&mut self, _plugin: PluginId, req: IoRequest) -> Result<IoResult, PluginApiError> {
+        // I/O is reserved at the host boundary. Keep the core entry point
+        // equally explicit: unsupported work is not a successful grant and
+        // must not create an authorization audit record.
         Err(PluginApiError::UnsupportedIo(req.scheme))
     }
 
@@ -1979,6 +1982,19 @@ impl Span {
         }
     }
 }
+
+/// Theme-slot names a [`Span::slot`] may carry. The host maps each name to one
+/// of its own foreground palette colors; a name outside this list falls back to
+/// the span's [`StyleRole`]. Background and border slots are deliberately absent.
+pub const SPAN_SLOTS: [&str; 7] = [
+    "text",
+    "dim",
+    "faint",
+    "accent",
+    "activity_active",
+    "activity_waiting",
+    "activity_done",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct View {
@@ -2540,8 +2556,8 @@ pub static HOST_EXTENSION_SUPPORT: &[ExtensionPointSupport] = &[
 ];
 
 /// Complete plugin→host verb contract. `host.call` is resident-only because a
-/// one-shot process has no reply channel; the remaining request/notification
-/// verbs are handled by the runtime dispatcher in both modes.
+/// one-shot process has no reply channel. `emit` remains wire vocabulary only:
+/// no host consumer is exposed, so accepting it would promise an invisible effect.
 pub static HOST_VERB_SUPPORT: &[HostVerbSupport] = &[
     HostVerbSupport {
         verb: HostVerb::Register,
@@ -2594,10 +2610,10 @@ pub static HOST_VERB_SUPPORT: &[HostVerbSupport] = &[
     HostVerbSupport {
         verb: HostVerb::Emit,
         since: ApiVersion::new(0, 1, 0),
-        state: SupportState::Wired,
+        state: SupportState::Reserved,
         authority: "none",
-        modes: BOTH_MODES,
-        owner: "event bridge",
+        modes: &[],
+        owner: "THE-162 (no observable plugin event sink)",
     },
     HostVerbSupport {
         verb: HostVerb::StateGet,
@@ -2618,10 +2634,10 @@ pub static HOST_VERB_SUPPORT: &[HostVerbSupport] = &[
     HostVerbSupport {
         verb: HostVerb::HostValue,
         since: ApiVersion::new(0, 2, 0),
-        state: SupportState::Wired,
+        state: SupportState::Reserved,
         authority: "none",
         modes: RESIDENT_MODE,
-        owner: "host value projection",
+        owner: "THE-162 (the host seeds no host values)",
     },
     HostVerbSupport {
         verb: HostVerb::HostCall,
@@ -2741,15 +2757,17 @@ impl PartialEq for RpcMessage {
 /// Host capabilities reachable from plugins via `host.call`, by catalog id —
 /// **derived from the catalog**: every row listing [`Surface::Plugin`] except
 /// streaming rows (the event feed is bridged separately, as `on_event`
-/// notifications). The host runtime dispatches these generically through the
-/// same capability→route spine `thegn api call` uses (scope-checked first), so
-/// a newly routed catalog verb becomes plugin-callable with no per-verb code.
+/// notifications) and `merge.add`, which is refused until daemon authorization
+/// can bind the plugin session to a canonical worktree and branch. The host
+/// runtime dispatches the returned capabilities generically through the same
+/// capability→route spine `thegn api call` uses (scope-checked first).
 ///
 /// [`Surface::Plugin`]: crate::capability::Surface::Plugin
 pub fn plugin_host_call_caps() -> Vec<&'static str> {
     use crate::capability::{Surface, for_surface};
     for_surface(Surface::Plugin)
         .filter(|c| !c.verb.is_streaming())
+        .filter(|c| c.id.as_str() != "merge.add")
         .map(|c| c.id.as_str())
         .collect()
 }
@@ -3045,11 +3063,9 @@ enabled = false
             <ApiVersion as schemars::JsonSchema>::schema_name(),
             "ApiVersion"
         );
-        assert_eq!(
-            schema.schema.instance_type,
-            Some(schemars::schema::InstanceType::String.into())
-        );
-        assert!(schema.schema.object.is_none());
+        let schema = schema.to_value();
+        assert_eq!(schema["type"], "string");
+        assert!(schema.get("properties").is_none());
         let version = ApiVersion::new(1, 2, 3);
         let encoded = serde_json::to_string(&version).unwrap();
         assert_eq!(encoded, r#""1.2.3""#);
@@ -3263,16 +3279,17 @@ timeout_secs = 5
     #[test]
     fn plugin_host_calls_cover_catalog() {
         use crate::capability::{Surface, coverage_problems, for_surface};
-        // The plugin surface is fully covered: `host.call` reaches every
-        // non-streaming plugin row (derived set), and the resident-plugin feed
-        // subscribe bridge delivers the streaming rows (the event feed) as
-        // `on_event` notifications. Together they are every plugin row.
+        // `host.call` reaches every advertised non-streaming plugin row; the
+        // resident-plugin feed bridge delivers streaming rows as `on_event`.
+        // `merge.add` is accounted for here but deliberately omitted from the
+        // advertised set until the daemon can authorize a bound plugin target.
         let mut implemented = plugin_host_call_caps();
         implemented.extend(
             for_surface(Surface::Plugin)
                 .filter(|c| c.verb.is_streaming())
                 .map(|c| c.id.as_str()),
         );
+        implemented.push("merge.add");
         let problems = coverage_problems(Surface::Plugin, &implemented);
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
@@ -3288,6 +3305,10 @@ timeout_secs = 5
         assert!(set.contains(&"sessions.list"));
         assert!(set.contains(&"git.commit"));
         assert!(set.contains(&"tools.run"));
+        assert!(
+            !set.contains(&"merge.add"),
+            "merge.add is denied to plugins"
+        );
         for local_only in ["launch.preset", "containers.list", "containers.control"] {
             assert!(
                 !set.contains(&local_only),
@@ -3542,6 +3563,7 @@ timeout_secs = 5
         runtime.emit(plugin.clone(), event.clone()).unwrap();
         assert_eq!(runtime.events(), &[event]);
 
+        let audit_entries_before_io = runtime.audit_log().len();
         let network = IoRequest::network(
             "POST",
             "https://user@api.example.com:8443/v1/jobs?wait=true",
@@ -3567,7 +3589,7 @@ timeout_secs = 5
             Err(PluginApiError::UnsupportedIo("run".into()))
         );
 
-        let denied_io = runtime
+        let unsupported_io = runtime
             .io(
                 plugin.clone(),
                 IoRequest {
@@ -3577,11 +3599,12 @@ timeout_secs = 5
                 },
             )
             .unwrap_err();
-        assert!(matches!(
-            denied_io,
-            PluginApiError::CapabilityDenied { ref capability, ref operation }
-                if capability == &Capability::new("file", "/etc/shadow") && operation == "io.file"
-        ));
+        assert_eq!(unsupported_io, PluginApiError::UnsupportedIo("file".into()));
+        assert_eq!(
+            runtime.audit_log().len(),
+            audit_entries_before_io,
+            "reserved I/O must not be recorded as an authorized operation"
+        );
 
         let alert = Alert::new("build", "completed");
         assert_eq!(alert.message, "completed");
@@ -3620,13 +3643,12 @@ timeout_secs = 5
         );
 
         let audit = runtime.audit_log();
-        assert!(audit.iter().any(|entry| {
-            entry.plugin == plugin
-                && entry.capability == Capability::new("network", "api.example.com")
-                && entry.operation == "io.network"
-                && entry.decision == AuditDecision::Granted
-                && entry.timestamp_ms > 0
-        }));
+        assert!(
+            audit
+                .iter()
+                .all(|entry| !entry.operation.starts_with("io.")),
+            "unsupported I/O must not create an audit entry: {audit:?}"
+        );
         assert!(audit.iter().any(|entry| {
             entry.capability == Capability::new("host", "sessions.kill")
                 && entry.operation == "host.call"
@@ -3797,7 +3819,10 @@ timeout_secs = 5
                 payload: serde_json::Value::Null,
             },
         ] {
-            assert!(runtime.io(plugin.clone(), req).is_err());
+            assert!(matches!(
+                runtime.io(plugin.clone(), req),
+                Err(PluginApiError::UnsupportedIo(_))
+            ));
         }
         runtime.record_host_call_decision(plugin, "sessions.list", AuditDecision::Granted, None);
 
@@ -3813,9 +3838,6 @@ timeout_secs = 5
                 AuditTargetClass::State,
                 AuditTargetClass::Unknown,
                 AuditTargetClass::Notify,
-                AuditTargetClass::Network,
-                AuditTargetClass::Run,
-                AuditTargetClass::Io,
                 AuditTargetClass::Host,
             ]
         );
@@ -4043,7 +4065,15 @@ timeout_secs = 5
             target: "y".repeat(10_000),
             payload: serde_json::Value::Null,
         };
+        // Reserved I/O is refused without an authorization audit record.
         assert!(runtime.io(PluginId::new("bounded-test"), request).is_err());
+        assert_eq!(runtime.audit_log().len(), 1);
+        runtime.record_host_call_decision(
+            PluginId::new("bounded-test"),
+            &long_capability_id,
+            AuditDecision::Denied,
+            Some(&"y".repeat(10_000)),
+        );
 
         for entry in runtime.audit_log() {
             assert!(entry.capability.as_str().len() <= MAX_AUDIT_STRING_BYTES);
@@ -4084,18 +4114,20 @@ timeout_secs = 5
     #[test]
     fn audit_session_defaults_to_none_for_the_legacy_and_capability_paths() {
         let mut runtime = PluginRuntime::new(NegotiatedManifest::default());
+        runtime
+            .manifest
+            .granted
+            .insert(Capability::new("notify", "src"));
         runtime.record_host_call_decision(
             PluginId::new("p"),
             "sessions.list",
             AuditDecision::Granted,
             None,
         );
-        let request = IoRequest {
-            scheme: "x".to_owned(),
-            target: "y".to_owned(),
-            payload: serde_json::Value::Null,
-        };
-        assert!(runtime.io(PluginId::new("p"), request).is_err());
+        // The capability-checked path (notify) records no session either.
+        runtime
+            .notify(PluginId::new("p"), Alert::new("src", "message"))
+            .unwrap();
         runtime.record_host_call_decision_in_session(
             PluginId::new("p"),
             "sessions.kill",
@@ -4549,6 +4581,19 @@ timeout_secs = 5
     }
 
     #[test]
+    fn host_value_verb_is_reserved_in_the_support_matrix() {
+        // No production path seeds `PluginRuntime::with_host_value`, so a
+        // wired `host.value` would answer `null` for every key.
+        let row = HOST_VERB_SUPPORT
+            .iter()
+            .find(|row| row.verb == HostVerb::HostValue)
+            .expect("host.value has a host support row");
+
+        assert_eq!(row.state, SupportState::Reserved);
+        assert!(row.owner.contains("THE-162"));
+    }
+
+    #[test]
     fn debug_adapter_extension_point_negotiates_reserved() {
         let point = ExtensionPoint::DebugAdapter;
         let encoded = serde_json::to_value(&point).unwrap();
@@ -4566,6 +4611,37 @@ timeout_secs = 5
             negotiation.rejected_contributions[0].reason,
             "unsupported extension point DebugAdapter: reserved by THE-102"
         );
+    }
+
+    #[test]
+    fn deferred_adapter_points_negotiate_as_typed_unsupported_contributions() {
+        let host = current_host_contract();
+        let cases = [
+            (ExtensionPoint::Automation, "automation"),
+            (ExtensionPoint::HarnessAdapter, "harness"),
+            (ExtensionPoint::ProgramAdapter, "program"),
+            (ExtensionPoint::CiProvider, "provider"),
+            (ExtensionPoint::ForgeProvider, "provider"),
+        ];
+
+        for (point, capability) in cases {
+            let spec = support_spec(
+                point.clone(),
+                vec![Capability::new("surface", capability)],
+                PluginMode::Resident,
+            );
+            let negotiation = host.negotiate_spec(&spec).unwrap();
+            assert!(negotiation.accepted_contributions.is_empty());
+            assert_eq!(negotiation.unsupported_contributions.len(), 1);
+            assert_eq!(
+                negotiation.unsupported_contributions[0].extension_point,
+                point
+            );
+            assert_eq!(
+                negotiation.rejected_contributions[0].reason,
+                host.support_for(&point).unwrap().unavailable_reason()
+            );
+        }
     }
 
     #[test]

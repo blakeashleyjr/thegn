@@ -17,6 +17,13 @@ workspace = true
 name = "thegn"
 path = "src/main.rs"
 
+# Share the production terminal decoder with integration tests without making
+# the binary's full application module tree a library API.
+[lib]
+path = "src/lib.rs"
+test = false
+doctest = false
+
 # Staged for when the workspace crates become publishable (see RELEASING.md):
 # `cargo binstall thegn` will then resolve the release assets the `release`
 # workflow uploads, whose names match this pkg-url. Inert while `publish = false`.
@@ -43,8 +50,13 @@ profiling = ["dep:pprof"]
 dev = []
 # Optional call-home transport; release and Nix builds enable it explicitly (THE-672).
 iroh = ["dep:iroh", "thegn-svc/iroh"]
-# Native microphone/Whisper stay out of bridge and default builds until the
-# real-device release gates in docs/voice-verification.md pass.
+# Native microphone + embedded Whisper ship by default. The feature is a no-op
+# on targets that cannot link it (musl static, Windows): `build.rs` only emits
+# `cfg(voice_native)` on Linux glibc and macOS, and thegn-voice compiles its
+# native modules away elsewhere, so the bridge and musl archive still build.
+# Opt out with `--no-default-features`. Metal is on automatically on macOS
+# (`voice-metal` is a compatibility alias).
+default = ["voice-native"]
 voice-native = ["dep:thegn-voice", "thegn-voice/native"]
 voice-metal = ["voice-native", "thegn-voice/metal"]
 
@@ -65,6 +77,7 @@ thegn-metrics.workspace = true
 thegn-media.workspace = true
 thegn-voice = { path = "../thegn-voice", optional = true }
 thegn-proc.workspace = true
+libc.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 # gzip for the `thegn doctor bundle` support archive (a hand-rolled tar wrapped
@@ -78,18 +91,12 @@ serde_json.workspace = true
 # `config show` round-trips the effective config as TOML; `config schema` emits
 # the JSON schema (schemars pinned to core's version).
 toml.workspace = true
-schemars = "0.8"
-# OS keyring for provider tokens (src/secret.rs). Pure-Rust backends only: on
-# Linux the `async-secret-service` path uses zbus (NOT `sync-secret-service`,
-# which pulls the C `libdbus-sys`); `async-io` is its lightweight runtime. Native
-# on macOS/Windows. A missing Secret Service falls back to a 0600 file / env var.
-keyring = { version = "3", default-features = false, features = [
-  "async-secret-service",
-  "async-io",
-  "crypto-rust",
-  "apple-native",
-  "windows-native",
-] }
+schemars = "1.2"
+# OS keyring for provider tokens (src/secret.rs). keyring 4's v1 compatibility
+# API retains Entry and selects native macOS/Windows stores plus the pure-Rust
+# zbus Secret Service store on Linux. A missing Secret Service falls back to a
+# 0600 file / env var. zbus 6 support is waiting on the store's upstream port.
+keyring = { version = "4", default-features = false, features = ["v1"] }
 # Compositor substrate (Phase 1). Feature set is pinned at the workspace level.
 tokio = { workspace = true }
 # Embedded host nix binary cache (src/nixcache.rs): an axum HTTP server that serves
@@ -97,6 +104,8 @@ tokio = { workspace = true }
 # `nix-store --dump` NAR with constant memory; futures provides the Stream trait.
 axum = { workspace = true }
 socket2 = { version = "0.6", features = ["all"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs"] }
 tokio-util = { version = "0.7", features = ["io"] }
 futures = { workspace = true }
 portable-pty.workspace = true
@@ -111,18 +120,16 @@ termwiz.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 ignore.workspace = true
-# fff file-search engine (src/fff_backend.rs) + its pure-Rust SIMD matcher for
-# in-memory list fuzzing (palette/gitui/workspace picker).
-fff-search.workspace = true
+# Pure-Rust SIMD matcher for in-memory list fuzzing (palette/gitui/workspace picker).
 neo_frizbee.workspace = true
-notify = "=9.0.0-rc.4"
+notify = "=9.0.0"
 reqwest = { version = "0.12", default-features = false, features = [
   "blocking",
   "rustls-tls",
 ] }
 # Optional in-process sampling profiler (the `profiling` feature). flamegraph
 # feature emits an SVG directly; protobuf would add pprof output.
-pprof = { version = "0.14", features = ["flamegraph"], optional = true }
+pprof = { version = "0.15", features = ["flamegraph"], optional = true }
 # The app-tab embedding contract (AppTile, shared theme, the pinned ratatui
 # re-export). The host renders embedded apps' ratatui buffers through
 # `tg_kit::ratatui` and drives `tg_kit::standalone::run` for `thegn plugin preview`.
@@ -139,18 +146,18 @@ rayon.workspace = true
 regex.workspace = true
 # Pane emulator seam + alacritty-backed emulator (re-exported as `crate::emulator`).
 thegn-term.workspace = true
-toml_edit = "0.25.12"
+toml_edit = "0.25.21"
 # Display-width math: chrome layout (CJK/wide/emoji-aware truncation, so a line
 # that measures `w` paints exactly `w` columns) and the compositor border clamp
 # (never advance a wide cell past a pane's content rect into the card border).
 unicode-width = "0.2"
 # Match the grapheme boundaries used by the existing termwiz Surface renderer.
-finl_unicode = "1.4"
+finl_unicode = "1.5"
 unicode-normalization = "0.1"
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile.workspace = true
 same-file.workspace = true
-base64 = "0.22"
+base64 = "0.23"
 rusqlite.workspace = true
 # Serve mode mounts the control-plane gRPC service into the TCP axum router.
 tonic.workspace = true

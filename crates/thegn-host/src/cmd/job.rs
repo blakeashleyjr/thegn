@@ -230,6 +230,18 @@ pub(crate) fn run_recipe(cfg: &Config, args: &RunArgs) -> Result<()> {
         .clone()
         .or_else(|| (!choice.env.is_empty()).then(|| choice.env.clone()));
     let env_name = selected_runner::select_env(cfg, requested.as_deref())?;
+    if let Some(env) = cfg.env.get(env_name)
+        && env.placement == thegn_core::config::PlacementMode::AgentOnly
+    {
+        let refusal = thegn_core::placement::Placement::AgentOnly {
+            provider: env.provider.provider.clone(),
+            environment: env_name.to_string(),
+        }
+        .transport_refusal()
+        .map(|reason| reason.to_string())
+        .unwrap_or_else(|| "agent-only environment does not support shell jobs".to_string());
+        bail!("{refusal}");
+    }
     let project = selected_runner::project_key(&repo_root).ok_or_else(|| {
         anyhow!(
             "cannot derive a project name from {}; it needs an ASCII letter or digit",
@@ -434,15 +446,26 @@ fn render_receipt(
     );
     writeln!(out, "duration: {duration}").expect("write to String");
     writeln!(out, "cost: {}", cost_text(summary)).expect("write to String");
-    if result.log_tail.is_empty() {
+    if result.truncated {
+        writeln!(
+            out,
+            "log (incomplete; earlier output was dropped or the stream ended early):"
+        )
+        .expect("write to String");
+        if result.log_tail.is_empty() {
+            write!(out, "(empty)").expect("write to String");
+        } else {
+            write!(
+                out,
+                "{}",
+                thegn_core::ci_log::inert_controls(result.log_tail.trim_end())
+            )
+            .expect("write to String");
+        }
+    } else if result.log_tail.is_empty() {
         write!(out, "log: (empty)").expect("write to String");
     } else {
-        if result.truncated {
-            writeln!(out, "log (earlier output was dropped; last part only):")
-                .expect("write to String");
-        } else {
-            writeln!(out, "log:").expect("write to String");
-        }
+        writeln!(out, "log:").expect("write to String");
         write!(
             out,
             "{}",

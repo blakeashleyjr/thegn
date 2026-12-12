@@ -122,7 +122,10 @@ newest as notifications and submits no rule events. Later polls notify, and
 submit rule facts, for new ids only. An item that leaves the account's set and
 comes back counts as new. The seen-set is kept per account (at most 2,000 ids)
 in the database, separate from notifications, so clearing notifications never
-re-fires old items.
+re-fires old items. If the daemon stops after routing an item but before saving
+the new seen-set, replay checks the existing notification and does not emit a
+duplicate fact. If routing did not record a notification, the item remains
+eligible for rule evaluation on replay.
 
 ## Untrusted text
 
@@ -151,6 +154,43 @@ thegn inbox status [--json]           # per-account last poll, count, error
 - A `pipeline.start`, `sessions.open` or `lead.wake` action on an `inbox_item`
   rule may not use `{message}` in its template; `thegn config validate`
   refuses it. A sender can write any title, so it must not reach a prompt.
+
+To evaluate a rule against the checked-in normalized inbox event without
+running its action, use this dry-run command (see [[automations]]):
+
+```sh
+thegn automations test <rule> --fixture test/fixtures/automation/inbox_item.json
+```
+
+For the fixture dry run, define a named rule in global config or the active
+profile. This example matches the fixture's account, kind and label:
+
+```toml
+[[automations.rules]]
+name = "urgent-work-inbox"
+when = "inbox_item"
+autonomy = "review"
+
+[automations.rules.if]
+inbox_account = "work"
+inbox_kind = "command"
+inbox_label = "urgent"
+
+[automations.rules.then]
+cap = "notify.push"
+title = "Urgent inbox item"
+body = "Review the new work item"
+```
+
+Run the fixture command from the source checkout root, or pass an absolute
+fixture path. `thegn inbox list --account work` independently checks rows that
+already exist; it does not create a fixture item or a rule. The fixture dry run
+checks rule evaluation and the planned action without fetching an account or
+changing the database. `thegn automations test` finds the named rule in compiled
+config and resolves relative fixture paths from the current working directory.
+Check `thegn automations list` for the rule's effective autonomy and any cap
+note. A real item is submitted for rule evaluation only after that account's
+baseline poll, and policy may still skip a matching rule.
 
 ## Why calendar is separate
 

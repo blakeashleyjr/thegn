@@ -25,6 +25,56 @@ fn row(db: &Db) -> MergeQueueRow {
 }
 
 #[test]
+fn gate_isolation_is_persisted_and_serialized_as_a_boolean() {
+    let db = seeded();
+    db.replace_merge_status(
+        WORKTREE,
+        "gate_failed",
+        &MergeStatusFields {
+            error_detail: Some("test failed".into()),
+            isolated: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let saved = row(&db);
+    assert!(saved.isolated);
+    let json = serde_json::to_value(saved).unwrap();
+    assert_eq!(json["isolated"], true);
+}
+
+#[test]
+fn persisted_merge_error_details_are_redacted() {
+    let db = seeded();
+    let sentinel = "merge-db-secret-sentinel";
+    let raw = format!(
+        "gate rejected API_KEY={sentinel} https://user:{sentinel}@build-host-1.example/path"
+    );
+    db.update_merge_status(WORKTREE, "gate_error", None, None, Some(&raw))
+        .unwrap();
+    let saved = row(&db);
+    let detail = saved.error_detail.expect("merge error detail was saved");
+    assert!(detail.contains("gate rejected"), "{detail}");
+    assert!(!detail.contains(sentinel), "{detail}");
+
+    db.replace_merge_status(
+        WORKTREE,
+        "gate_error",
+        &MergeStatusFields {
+            error_detail: Some(raw),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let detail = row(&db)
+        .error_detail
+        .expect("replacement error detail was saved");
+    assert!(detail.contains("gate rejected"), "{detail}");
+    assert!(!detail.contains(sentinel), "{detail}");
+}
+
+#[test]
 fn agent_blocked_status_rehydrates_with_its_hold_intact() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("queue.sqlite");
@@ -89,6 +139,7 @@ fn retry_held_rearms_only_held_statuses() {
                 result_oid: Some("result-oid".into()),
                 conflict_paths: Some("conflict/path".into()),
                 error_detail: Some("diagnostic".into()),
+                isolated: false,
             },
         )
         .unwrap();
@@ -186,6 +237,7 @@ fn exact_replacement_clears_stale_columns_without_renominating() {
             result_oid: matches!(status, "ready" | "landed").then(|| "full-result-oid".into()),
             conflict_paths: None,
             error_detail: (status != "folding").then(|| "new diagnostic".into()),
+            isolated: false,
         };
         db.replace_merge_status(WORKTREE, status, &fields).unwrap();
         let after = row(&db);
@@ -215,7 +267,10 @@ fn conflict_retry_then_gate_error_has_only_current_error_detail() {
         },
     )
     .unwrap();
-    assert!(db.retry_merge_entry(WORKTREE).unwrap());
+    assert_eq!(
+        db.retry_held_merge_entry(WORKTREE).unwrap(),
+        crate::store::MergeRetryOutcome::Rearmed
+    );
     let retry = row(&db);
     assert_eq!(retry.status, "queued");
     assert_eq!(retry.agent_attempts, 0);

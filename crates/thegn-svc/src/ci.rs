@@ -21,10 +21,12 @@ use thegn_core::config::{CiConfig, CiProviderKind};
 use thegn_core::remote::GitLoc;
 use thegn_core::secretref::BareAs;
 
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+#[cfg(test)]
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::{Duration, Instant};
 
@@ -77,7 +79,6 @@ pub(crate) const MAX_PROVIDER_FIELD_BYTES: usize = 4096;
 /// ceiling is lower; this bounds the argv a caller can build). A chosen policy
 /// ceiling, not a measured value.
 pub(crate) const MAX_TRIGGER_INPUTS: usize = 64;
-const FALLBACK_READER_GRACE: Duration = Duration::from_millis(500);
 
 /// A CI/CD backend for one provider. Read methods first; mutations are
 /// capability-gated via [`Self::caps`] so a provider can decline what it can't do.
@@ -89,6 +90,18 @@ const FALLBACK_READER_GRACE: Duration = Duration::from_millis(500);
 pub trait CiProvider: thegn_core::seam::Probe + Send + Sync {
     /// Which CI system this is.
     fn system(&self) -> CiSystem;
+
+    /// Stable authenticated principal for this provider, if it can be resolved
+    /// without exposing a credential. Cache readers fail closed when absent.
+    fn authenticated_account(&self, _loc: &GitLoc) -> Option<String> {
+        None
+    }
+
+    /// Stable, value-free generation for the credential snapshot used by this
+    /// client. Providers without generation-aware credentials return `None`.
+    fn credential_generation(&self) -> Option<String> {
+        None
+    }
 
     /// Recent runs (newest first), optionally filtered to `branch`.
     fn runs(&self, loc: &GitLoc, branch: Option<&str>, limit: usize) -> Result<CiRunList, CiError>;
@@ -209,7 +222,8 @@ pub fn provider_for_cancellable(
     cfg: &CiConfig,
     cancel: Arc<AtomicBool>,
 ) -> Option<CiClient> {
-    provider_and_context_for_cancellable(loc, cfg, cancel).map(|(client, _)| client)
+    let origin = origin_url(loc);
+    client_for_origin(loc, cfg, origin.as_deref(), cancel, None)
 }
 
 /// Pick a cancellable provider and context from the same origin snapshot.
@@ -232,29 +246,45 @@ pub fn provider_and_context_for_deadline(
     cancel: Arc<AtomicBool>,
     deadline: Option<Instant>,
 ) -> Option<(CiClient, Option<String>)> {
+    let origin = origin_url(loc);
+    let system = resolve_system_from_origin(loc, cfg, origin.as_deref())?;
+    let client = client_for_origin(loc, cfg, origin.as_deref(), cancel, deadline)?;
+    let mut context = origin.as_deref().and_then(|origin| {
+        client
+            .authenticated_account(loc)
+            .as_deref()
+            .and_then(|account| cache_context_for_account(system, origin, account))
+    });
+    if let (Some(context), Some(generation)) = (context.as_mut(), client.credential_generation()) {
+        context.push_str("#credential:");
+        context.push_str(&generation);
+    }
+    Some((client, context))
+}
+
+fn client_for_origin(
+    loc: &GitLoc,
+    cfg: &CiConfig,
+    origin: Option<&str>,
+    cancel: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+) -> Option<CiClient> {
     if cfg.provider == CiProviderKind::None {
         return None;
     }
-    let origin = origin_url(loc);
-    let system = resolve_system_from_origin(loc, cfg, origin.as_deref())?;
-    let context = origin
-        .as_deref()
-        .and_then(|origin| cache_context_for(system, origin));
+    let system = resolve_system_from_origin(loc, cfg, origin)?;
     if system == CiSystem::GithubActions {
         // Keep the exact origin snapshot used for provider selection. The
         // authenticated gh call must not re-read a possibly changed remote.
-        let remote = origin.as_deref().and_then(parse_github_remote)?;
-        return Some((
-            Box::new(GithubCi {
-                remote: Some(remote),
-                cancel,
-                deadline,
-            }),
-            context,
-        ));
+        let remote = origin.and_then(parse_github_remote)?;
+        return Some(Box::new(GithubCi {
+            remote: Some(remote),
+            cancel,
+            deadline,
+        }));
     }
     if system == CiSystem::GitlabCi {
-        let binding = match origin.as_deref() {
+        let binding = match origin {
             None => GitlabBinding::NoOrigin,
             Some(raw) => match parse_gitlab_remote(raw) {
                 Some(remote) => GitlabBinding::Bound(remote),
@@ -264,10 +294,9 @@ pub fn provider_and_context_for_deadline(
         let mut client = GitlabCi::from_config(cfg, cancel);
         client.binding = binding;
         client.deadline = deadline;
-        return Some((Box::new(client), context));
+        return Some(Box::new(client));
     }
     client_for_system_with_config_and_cancel(system, cfg, cancel, deadline)
-        .map(|client| (client, context))
 }
 
 /// Stable, account-free cache context for a parsed provider origin.
@@ -281,6 +310,20 @@ pub fn cache_context_for(system: CiSystem, origin: &str) -> Option<String> {
     }
 }
 
+/// Stable cache context for a parsed provider origin and authenticated account
+/// principal. `account` is the provider's user identity (for example, a login
+/// or numeric user ID), never a credential or token.
+pub fn cache_context_for_account(system: CiSystem, origin: &str, account: &str) -> Option<String> {
+    if account.chars().any(char::is_control) {
+        return None;
+    }
+    let account = account.trim();
+    if account.is_empty() {
+        return None;
+    }
+    cache_context_for(system, origin).map(|context| format!("{context}#account:{account}"))
+}
+
 /// Resolve the current provider context for a cache reader.
 pub fn cache_context(loc: &GitLoc, cfg: &CiConfig) -> Option<String> {
     if cfg.provider == CiProviderKind::None {
@@ -288,7 +331,20 @@ pub fn cache_context(loc: &GitLoc, cfg: &CiConfig) -> Option<String> {
     }
     let origin = origin_url(loc)?;
     let system = resolve_system_from_origin(loc, cfg, Some(&origin))?;
-    cache_context_for(system, &origin)
+    let client = client_for_origin(
+        loc,
+        cfg,
+        Some(&origin),
+        Arc::new(AtomicBool::new(false)),
+        None,
+    )?;
+    let account = client.authenticated_account(loc)?;
+    let mut context = cache_context_for_account(system, &origin, &account)?;
+    if let Some(generation) = client.credential_generation() {
+        context.push_str("#credential:");
+        context.push_str(&generation);
+    }
+    Some(context)
 }
 
 /// The system → client factory (pure; `provider_for` adds remote/file sniffing).
@@ -507,14 +563,55 @@ fn run_cli(
     )
 }
 
+/// The authenticated-account probe runs on every context resolution, so it
+/// gets a much shorter wall than a data call. A slow, offline or failing probe
+/// yields `None` (an unknown account context, which withholds cached rows and
+/// fails safe) rather than stalling CI refresh.
+const CI_ACCOUNT_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn run_account_probe(
+    cmd: Command,
+    cancel: &AtomicBool,
+    deadline: Option<Instant>,
+) -> Option<String> {
+    let timeout = clip_timeout(CI_ACCOUNT_PROBE_TIMEOUT, deadline, Instant::now()).ok()?;
+    run_cli_within(
+        cmd,
+        crate::issue::gh_run::Limits {
+            timeout,
+            max_stdout: CI_CLI_MAX_STDOUT,
+            max_stderr: CI_CLI_MAX_STDERR,
+        },
+        cancel,
+    )
+    .ok()
+}
+
 fn run_cli_within(
     cmd: Command,
     limits: crate::issue::gh_run::Limits,
     cancel: &AtomicBool,
 ) -> Result<String, CiError> {
+    require_ci_process_tree_supervision()?;
     use crate::issue::gh_run::run_blocking;
     let secrets = command_secrets(&cmd);
     run_blocking(cmd, limits, cancel).map_err(|error| ci_run_error(error, &secrets))
+}
+
+fn require_ci_process_tree_supervision() -> Result<(), CiError> {
+    require_ci_process_tree_supervision_for(
+        crate::plugin::proc::bounded_group_termination_supported(),
+    )
+}
+
+fn require_ci_process_tree_supervision_for(supported: bool) -> Result<(), CiError> {
+    if supported {
+        Ok(())
+    } else {
+        Err(CiError::Unsupported(
+            "CI provider subprocess tree termination is unavailable on this platform".into(),
+        ))
+    }
 }
 
 fn ci_run_error(error: crate::issue::gh_run::RunError, secrets: &[String]) -> CiError {
@@ -594,259 +691,6 @@ fn redact_ci_error(error: CiError, secrets: &[String]) -> CiError {
     }
 }
 
-/// Run the bounded std-only fallback used where process-tree termination is
-/// unavailable. Reader threads own the pipes, while this worker owns the child
-/// and polls a single deadline and cancellation flag.
-fn run_fallback_bounded<T, F>(
-    mut cmd: Command,
-    limits: crate::issue::gh_run::Limits,
-    cancel: &AtomicBool,
-    consume: F,
-) -> Result<(T, std::process::ExitStatus, String), CiError>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut dyn Read) -> Result<T, CiError> + Send + 'static,
-{
-    use std::sync::mpsc::{self, TryRecvError};
-    use std::time::Instant;
-
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(CiError::Other("CI provider command cancelled".into()));
-    }
-    let deadline = Instant::now() + limits.timeout;
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                CiError::NotInstalled
-            } else {
-                CiError::Other(format!("CI provider command failed: {error}"))
-            }
-        })?;
-    let Some(stdout) = child.stdout.take() else {
-        fallback_kill_reap(&mut child, "missing stdout pipe");
-        return Err(CiError::Other("provider stdout was not piped".into()));
-    };
-    let Some(stderr) = child.stderr.take() else {
-        fallback_kill_reap(&mut child, "missing stderr pipe");
-        return Err(CiError::Other("provider stderr was not piped".into()));
-    };
-
-    let (out_tx, out_rx) = mpsc::channel();
-    let output_reader = thegn_core::thread_name::try_spawn_named("thegn-ci-stdout", move || {
-        let mut stdout = stdout;
-        let result = consume(&mut stdout);
-        if let Err(error) = out_tx.send(result) {
-            tracing::debug!(target: "thegn::ci", %error, "failed to return provider stdout result");
-        }
-    })
-    .map_err(|error| {
-        fallback_kill_reap(&mut child, "stdout reader setup failed");
-        CiError::Other(format!("provider stdout reader setup failed: {error}"))
-    })?;
-    let (err_tx, err_rx) = mpsc::channel();
-    let max_stderr = limits.max_stderr;
-    let error_reader = match thegn_core::thread_name::try_spawn_named(
-        "thegn-ci-stderr",
-        move || {
-            let result = read_stderr_checked(stderr, max_stderr);
-            if let Err(error) = err_tx.send(result) {
-                tracing::debug!(target: "thegn::ci", %error, "failed to return provider stderr result");
-            }
-        },
-    ) {
-        Ok(reader) => reader,
-        Err(error) => {
-            fallback_kill_reap(&mut child, "stderr reader setup failed");
-            match out_rx.recv_timeout(FALLBACK_READER_GRACE) {
-                Ok(Ok(_)) => {}
-                Ok(Err(reader_error)) => {
-                    tracing::debug!(target: "thegn::ci", %reader_error, "stdout reader failed during fallback setup cleanup")
-                }
-                Err(receive_error) => {
-                    tracing::debug!(target: "thegn::ci", %receive_error, "stdout reader cleanup grace expired")
-                }
-            }
-            drop(output_reader);
-            return Err(CiError::Other(format!(
-                "provider stderr reader setup failed: {error}"
-            )));
-        }
-    };
-
-    let mut output = None;
-    let mut stderr = None;
-    let mut status = None;
-    let mut exited_at = None;
-    let mut terminal_error = None;
-    loop {
-        if output.is_none() {
-            match out_rx.try_recv() {
-                Ok(Ok(value)) => output = Some(value),
-                Ok(Err(error)) => terminal_error = Some(error),
-                Err(TryRecvError::Disconnected) => {
-                    terminal_error.get_or_insert_with(|| {
-                        CiError::Other("provider stdout reader stopped".into())
-                    });
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        if stderr.is_none() {
-            match err_rx.try_recv() {
-                Ok(Ok(value)) => stderr = Some(value),
-                Ok(Err(error)) => {
-                    terminal_error.get_or_insert(error);
-                }
-                Err(TryRecvError::Disconnected) => {
-                    terminal_error.get_or_insert_with(|| {
-                        CiError::Other("provider stderr reader stopped".into())
-                    });
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        if terminal_error.is_some() || cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
-        }
-        if status.is_none() {
-            match child.try_wait() {
-                Ok(Some(exit)) => {
-                    status = Some(exit);
-                    exited_at = Some(Instant::now());
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    terminal_error = Some(CiError::Other(format!(
-                        "provider process wait failed: {error}"
-                    )));
-                    break;
-                }
-            }
-        }
-        if status.is_some() && output.is_some() && stderr.is_some() {
-            break;
-        }
-        let now = Instant::now();
-        if now >= deadline || exited_at.is_some_and(|at| now >= at + FALLBACK_READER_GRACE) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    let cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed);
-    let timed_out = status.is_none() && terminal_error.is_none() && !cancelled;
-    if status.is_none() {
-        match fallback_terminate(&mut child) {
-            Ok(exit) => status = Some(exit),
-            Err(error) => terminal_error = Some(error),
-        }
-    }
-
-    let grace_deadline = Instant::now() + FALLBACK_READER_GRACE;
-    while (output.is_none() || stderr.is_none()) && Instant::now() < grace_deadline {
-        if output.is_none() {
-            match out_rx.try_recv() {
-                Ok(Ok(value)) => output = Some(value),
-                Ok(Err(error)) => terminal_error = Some(error),
-                Err(TryRecvError::Disconnected | TryRecvError::Empty) => {}
-            }
-        }
-        if stderr.is_none() {
-            match err_rx.try_recv() {
-                Ok(Ok(value)) => stderr = Some(value),
-                Ok(Err(error)) => terminal_error = Some(error),
-                Err(TryRecvError::Disconnected | TryRecvError::Empty) => {}
-            }
-        }
-        if output.is_none() || stderr.is_none() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    drop(output_reader);
-    drop(error_reader);
-    if cancelled {
-        return Err(CiError::Other("CI provider command cancelled".into()));
-    }
-    if timed_out {
-        return Err(CiError::Other("CI provider command timed out".into()));
-    }
-    if let Some(error) = terminal_error {
-        return Err(error);
-    }
-    let output =
-        output.ok_or_else(|| CiError::Other("provider stdout reader grace expired".into()))?;
-    let stderr =
-        stderr.ok_or_else(|| CiError::Other("provider stderr reader grace expired".into()))?;
-    let status =
-        status.ok_or_else(|| CiError::Other("provider process has no terminal status".into()))?;
-    Ok((output, status, stderr))
-}
-
-fn fallback_kill_reap(child: &mut std::process::Child, reason: &str) {
-    if let Err(error) = child.kill() {
-        tracing::debug!(target: "thegn::ci", %error, reason, "failed to kill fallback provider child");
-    }
-    let deadline = std::time::Instant::now() + FALLBACK_READER_GRACE;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
-            Ok(None) => {
-                tracing::debug!(target: "thegn::ci", reason, "fallback provider child reap grace expired");
-                return;
-            }
-            Err(error) => {
-                tracing::debug!(target: "thegn::ci", %error, reason, "failed to reap fallback provider child");
-                return;
-            }
-        }
-    }
-}
-
-fn fallback_terminate(
-    child: &mut std::process::Child,
-) -> Result<std::process::ExitStatus, CiError> {
-    if let Err(error) = child.kill() {
-        tracing::debug!(target: "thegn::ci", %error, "failed to kill fallback provider child");
-    }
-    let deadline = std::time::Instant::now() + FALLBACK_READER_GRACE;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
-            Ok(None) => return Err(CiError::Other("provider process reap grace expired".into())),
-            Err(error) => {
-                return Err(CiError::Other(format!(
-                    "provider process wait failed: {error}"
-                )));
-            }
-        }
-    }
-}
-
-fn read_stderr_checked<R: Read>(mut reader: R, max: usize) -> Result<String, CiError> {
-    let mut bytes = Vec::with_capacity(max.min(64 * 1024));
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = reader
-            .read(&mut chunk)
-            .map_err(|error| CiError::Other(format!("provider stderr read failed: {error}")))?;
-        if n == 0 {
-            return Ok(String::from_utf8_lossy(&bytes).into_owned());
-        }
-        let retained = n.min(max.saturating_sub(bytes.len()));
-        bytes.extend_from_slice(&chunk[..retained]);
-    }
-}
-
 /// Read no more than `max` bytes, probing one additional byte only to detect
 /// that the producer exceeded the limit.
 #[cfg(test)]
@@ -900,27 +744,15 @@ fn run_bounded_log_within(
     limits: crate::issue::gh_run::Limits,
     cancel: &AtomicBool,
 ) -> Result<CiLog, CiError> {
+    require_ci_process_tree_supervision()?;
     use crate::issue::gh_run::run_blocking_streaming;
-    use crate::plugin::proc::bounded_group_termination_supported;
-
     let secrets = command_secrets(&cmd);
-    if bounded_group_termination_supported() {
-        let mut collector = LogCollector::new();
-        run_blocking_streaming(cmd, limits, cancel, &mut |bytes: &[u8]| {
-            collector.feed(bytes);
-        })
-        .map_err(|error| ci_run_error(error, &secrets))?;
-        let (text, truncated) = collector.finish();
-        return Ok(CiLog { text, truncated });
-    }
-
-    let (log_result, status, stderr) =
-        run_fallback_bounded(cmd, limits, cancel, |reader| collect_log(reader))
-            .map_err(|error| redact_ci_error(error, &secrets))?;
-    if !status.success() {
-        return Err(redact_ci_error(classify_stderr(&stderr), &secrets));
-    }
-    let (text, truncated) = log_result;
+    let mut collector = LogCollector::new();
+    run_blocking_streaming(cmd, limits, cancel, &mut |bytes: &[u8]| {
+        collector.feed(bytes);
+    })
+    .map_err(|error| ci_run_error(error, &secrets))?;
+    let (text, truncated) = collector.finish();
     Ok(CiLog { text, truncated })
 }
 
@@ -1057,6 +889,7 @@ impl LogCollector {
 }
 
 /// Read fixed-size chunks into the push collector and finish it at EOF.
+#[cfg(test)]
 fn collect_log<R: Read>(mut reader: R) -> Result<(String, bool), CiError> {
     let mut bytes = [0u8; 8192];
     let mut collector = LogCollector::new();
@@ -1734,6 +1567,17 @@ impl CiProvider for GithubCi {
     fn system(&self) -> CiSystem {
         CiSystem::GithubActions
     }
+    fn authenticated_account(&self, loc: &GitLoc) -> Option<String> {
+        let output = run_account_probe(
+            self.command(loc, &["api", "user", "--jq", ".id"]).ok()?,
+            &self.cancel,
+            self.deadline,
+        )?;
+        let account = output.trim();
+        (!account.is_empty() && account.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| account.to_owned())
+    }
+
     fn runs(&self, loc: &GitLoc, branch: Option<&str>, limit: usize) -> Result<CiRunList, CiError> {
         if !loc.is_remote()
             && let Some(held) = crate::forge::native::poll_backoff_error()
@@ -2004,11 +1848,9 @@ pub fn parse_gh_workflows(json: &str) -> Result<Vec<CiWorkflow>, CiError> {
                 name: nonempty(v, "name")?,
                 path: nonempty(v, "path")?,
                 // `gh workflow list` exposes neither the trigger set nor the
-                // input schema. Only an active reported state is dispatchable;
-                // missing or unknown state is not evidence of a manual trigger.
-                dispatchable: nonempty(v, "state")
-                    .map(|s| s.eq_ignore_ascii_case("active"))
-                    .unwrap_or(false),
+                // input schema. Active state alone does not prove
+                // `workflow_dispatch`, so discovery must leave it unverified.
+                dispatchable: false,
                 inputs: Vec::new(),
             })
         })
@@ -2041,15 +1883,45 @@ impl std::fmt::Debug for GitlabCredential {
 }
 
 impl GitlabCredential {
+    /// Cache-only fingerprint of the selected credential generation. The
+    /// token itself never enters cache metadata or diagnostics.
+    fn cache_generation(&self) -> String {
+        match self {
+            // The account, when a context is emitted, is already represented
+            // by its separately probed principal component.
+            Self::CliManaged => "cli-managed".into(),
+            Self::Configured { token, explicit } => {
+                let mut digest = Sha256::new();
+                digest.update(b"thegn-ci-gitlab-credential-generation-v1\0");
+                digest.update([u8::from(*explicit)]);
+                digest.update(token.as_bytes());
+                let mut encoded = String::with_capacity(64);
+                for byte in digest.finalize() {
+                    use std::fmt::Write as _;
+                    let _ = write!(encoded, "{byte:02x}");
+                }
+                format!(
+                    "{}:{encoded}",
+                    if *explicit {
+                        "configured"
+                    } else {
+                        "legacy-env"
+                    }
+                )
+            }
+            Self::Unavailable => "unavailable".into(),
+        }
+    }
+
     fn mode_note(&self) -> &'static str {
         match self {
             Self::CliManaged => {
-                "credential: CLI-managed (`glab auth login`); [ci.gitlab] token unset or the default env:GITLAB_TOKEN is not set; remote/provider worktrees use the remote glab login"
+                "credential: CLI-managed (`glab auth login`); [ci.gitlab] token unset or the default env:GITLAB_TOKEN is not set; account identity is bound by the per-operation probe when available; remote/provider auth state is not verified by the local doctor"
             }
             Self::Configured {
                 explicit: false, ..
             } => {
-                "credential: env:GITLAB_TOKEN (shipped default) for local worktrees; remote/provider worktrees use the remote glab login"
+                "credential: env:GITLAB_TOKEN (shipped default) for local worktrees; remote/provider auth state is not verified"
             }
             Self::Configured { explicit: true, .. } => {
                 "credential: configured [ci.gitlab] token (resolved); refused for remote/provider worktrees"
@@ -2174,6 +2046,9 @@ impl GitlabCi {
         } else {
             loc.cli_command("glab", args)
         };
+        // CLI-managed auth means glab's own login. An inherited token must not
+        // silently select an unrelated account.
+        cmd.env_remove("GITLAB_TOKEN");
         if let GitlabCredential::Configured { token, explicit } = &self.credential
             && (!loc.is_remote() || *explicit)
         {
@@ -2215,6 +2090,21 @@ impl CiProvider for GitlabCi {
     fn system(&self) -> CiSystem {
         CiSystem::GitlabCi
     }
+    fn credential_generation(&self) -> Option<String> {
+        Some(self.credential.cache_generation())
+    }
+    fn authenticated_account(&self, loc: &GitLoc) -> Option<String> {
+        let remote = self.remote(loc).ok()?;
+        let output = run_account_probe(
+            self.command(loc, &remote, &["api", "user"]).ok()?,
+            &self.cancel,
+            self.deadline,
+        )?;
+        let user: serde_json::Value =
+            decode_provider_json(&output, "GitLab authenticated user").ok()?;
+        user.get("id")?.as_u64().map(|id| id.to_string())
+    }
+
     fn runs(&self, loc: &GitLoc, branch: Option<&str>, limit: usize) -> Result<CiRunList, CiError> {
         let remote = self.remote(loc)?;
         let project_segment = Self::project_seg(&remote);
@@ -2322,27 +2212,18 @@ impl CiProvider for GitlabCi {
 
     fn trigger(
         &self,
-        loc: &GitLoc,
+        _loc: &GitLoc,
         workflow: &str,
         inputs: &[(String, String)],
     ) -> Result<(), CiError> {
+        // Refuse malformed identifiers and inputs before reporting the
+        // provider limitation, so callers get the same validation errors on
+        // every provider.
         validate_workflow_selector(workflow)?;
         validate_trigger_inputs(inputs)?;
-        let remote = self.remote(loc)?;
-        let proj = Self::project_seg(&remote);
-        let mut args = vec!["api".to_string(), "-X".into(), "POST".into()];
-        args.push(format!("projects/{proj}/pipeline"));
-        for (k, v) in inputs {
-            args.push("-f".into());
-            args.push(format!("{k}={v}"));
-        }
-        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        run_cli(
-            self.command(loc, &remote, &argv)?,
-            &self.cancel,
-            self.deadline,
-        )
-        .map(|_| ())
+        Err(CiError::Unsupported(
+            "GitLab pipeline creation requires an explicit ref and structured inputs".into(),
+        ))
     }
 
     fn rerun(&self, loc: &GitLoc, run_id: &str, scope: RerunScope) -> Result<(), CiError> {
@@ -2355,6 +2236,12 @@ impl CiProvider for GitlabCi {
                     "GitLab cannot retry failed and canceled jobs here".into()
                 }
             }));
+        }
+        let detail = self.run_detail(loc, run_id)?;
+        if gitlab_retryable_job_ids(&detail)?.is_empty() {
+            return Err(CiError::Other(
+                "GitLab retry would be a no-op: no failed or canceled jobs".into(),
+            ));
         }
         let remote = self.remote(loc)?;
         let proj = Self::project_seg(&remote);
@@ -2385,7 +2272,7 @@ impl CiProvider for GitlabCi {
         CiCaps {
             logs: true,
             steps: false,
-            trigger: true,
+            trigger: false,
             rerun: true,
             rerun_all: false,
             rerun_failed: false,
@@ -2393,6 +2280,26 @@ impl CiProvider for GitlabCi {
             cancel: true,
         }
     }
+}
+
+/// Return the jobs that GitLab's pipeline retry operation can retry. A partial
+/// detail cannot establish that retry has work to do, so refuse it rather than
+/// reporting a successful no-op.
+fn gitlab_retryable_job_ids(detail: &CiRunDetail) -> Result<Vec<&str>, CiError> {
+    if !detail.is_complete() || detail.discarded_jobs > 0 {
+        return Err(CiError::Unsupported(
+            "GitLab retry refused because the pipeline job evidence is incomplete or malformed"
+                .into(),
+        ));
+    }
+    let retryable = detail
+        .run
+        .jobs
+        .iter()
+        .filter(|job| matches!(job.state, CiState::Fail | CiState::Cancelled))
+        .map(|job| job.id.as_str())
+        .collect::<Vec<_>>();
+    Ok(retryable)
 }
 
 enum GitlabJobPage {
@@ -2791,6 +2698,177 @@ mod tests {
     }
 
     #[test]
+    fn cache_context_for_account_separates_principals_on_the_same_project() {
+        let account_a = cache_context_for_account(
+            CiSystem::GithubActions,
+            "https://github.com/o/r.git",
+            "alice",
+        );
+        let account_b =
+            cache_context_for_account(CiSystem::GithubActions, "https://github.com/o/r.git", "bob");
+
+        assert_eq!(
+            account_a.as_deref(),
+            Some("github:github.com/o/r#account:alice")
+        );
+        assert_eq!(
+            account_b.as_deref(),
+            Some("github:github.com/o/r#account:bob")
+        );
+        assert_ne!(account_a, account_b);
+        assert_eq!(
+            cache_context_for_account(
+                CiSystem::GithubActions,
+                "https://github.com/o/r.git",
+                "  alice  "
+            ),
+            account_a
+        );
+        assert_eq!(
+            cache_context_for_account(
+                CiSystem::GithubActions,
+                "https://github.com/o/r.git",
+                "\nalice"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn gitlab_cache_generation_changes_on_token_rotation_without_exposing_token() {
+        let a = GitlabCredential::Configured {
+            token: "fixture-token-generation-a".into(),
+            explicit: true,
+        };
+        let b = GitlabCredential::Configured {
+            token: "fixture-token-generation-b".into(),
+            explicit: true,
+        };
+        let generation_a = a.cache_generation();
+        let generation_b = b.cache_generation();
+        assert_ne!(generation_a, generation_b);
+        assert!(generation_a.starts_with("configured:"));
+        assert!(!generation_a.contains("fixture-token-generation-a"));
+    }
+
+    #[test]
+    fn authenticated_account_switch_changes_provider_cache_context() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        // The fake `gh` reads the account from a file, so one PATH guard serves
+        // both probes (`EnvGuard` holds a non-reentrant lock: stacking two
+        // guards in one test deadlocks).
+        let account_file = temp.path().join("account");
+        let gh = bin.join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" api user \"*) cat '{}' ;; *) printf '[]\\n' ;; esac\n",
+                account_file.display()
+            ),
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _path = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        assert!(
+            thegn_core::util::git_cmd(&repo)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            thegn_core::util::git_cmd(&repo)
+                .args(["remote", "add", "origin", "https://github.com/o/r.git"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let loc = GitLoc::Local(repo);
+        let cfg = CiConfig::default();
+        std::fs::write(&account_file, "101\n").unwrap();
+        let (_, context_a) = provider_and_context_for(&loc, &cfg).unwrap();
+        std::fs::write(&account_file, "202\n").unwrap();
+        let (_, context_b) = provider_and_context_for(&loc, &cfg).unwrap();
+
+        assert_eq!(
+            context_a.as_deref(),
+            Some("github:github.com/o/r#account:101")
+        );
+        assert_eq!(
+            context_b.as_deref(),
+            Some("github:github.com/o/r#account:202")
+        );
+        assert_ne!(context_a, context_b);
+    }
+
+    #[test]
+    fn gitlab_cache_context_is_bound_to_resolved_token_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let glab = bin.join("glab");
+        std::fs::write(
+            &glab,
+            "#!/bin/sh\ncase \" $* \" in *\" api user \"*) printf '%s\\n' '{\"id\":41}' ;; *) printf '[]\\n' ;; esac\n",
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&glab).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _path = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        assert!(
+            thegn_core::util::git_cmd(&repo)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            thegn_core::util::git_cmd(&repo)
+                .args([
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://gitlab.example.test/group/repo.git"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let loc = GitLoc::Local(repo);
+        // A self-hosted `*.example.test` host is not auto-detected as GitLab.
+        let mut cfg = CiConfig {
+            provider: thegn_core::config::CiProviderKind::Gitlab,
+            ..CiConfig::default()
+        };
+        cfg.gitlab.token = "fixture-token-generation-a".into();
+        let (_, context_a) = provider_and_context_for(&loc, &cfg).unwrap();
+        cfg.gitlab.token = "fixture-token-generation-b".into();
+        let (_, context_b) = provider_and_context_for(&loc, &cfg).unwrap();
+
+        assert_ne!(context_a, context_b);
+        assert!(!context_a.unwrap().contains("fixture-token-generation-a"));
+    }
+
+    #[test]
     fn log_collector_matches_collect_log_for_any_chunking() {
         let mut many_lines = String::new();
         for n in 0..2100 {
@@ -2813,10 +2891,6 @@ mod tests {
         }
     }
 
-    fn shell_available() -> bool {
-        Command::new("sh").arg("-c").arg("sleep 0").output().is_ok()
-    }
-
     fn bounded_shell_available() -> bool {
         crate::plugin::proc::bounded_group_termination_supported()
             && Command::new("sh").arg("-c").arg("exit 0").output().is_ok()
@@ -2832,6 +2906,16 @@ mod tests {
 
     fn test_cancel() -> AtomicBool {
         AtomicBool::new(false)
+    }
+
+    #[test]
+    fn unsupported_platform_refuses_ci_subprocess_before_spawn() {
+        assert_eq!(
+            require_ci_process_tree_supervision_for(false),
+            Err(CiError::Unsupported(
+                "CI provider subprocess tree termination is unavailable on this platform".into()
+            ))
+        );
     }
 
     #[test]
@@ -2851,132 +2935,6 @@ mod tests {
         );
         assert!(
             matches!(result, Err(CiError::Other(message)) if message == "CI provider command timed out")
-        );
-        assert!(start.elapsed() < Duration::from_secs(5));
-    }
-
-    #[test]
-    fn fallback_runner_times_out_a_hung_provider() {
-        if !shell_available() {
-            return;
-        }
-        let start = std::time::Instant::now();
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 30"]);
-        let result = run_fallback_bounded(
-            cmd,
-            test_limits(Duration::from_millis(200), 1024),
-            &test_cancel(),
-            |reader| read_capped(reader, 1024),
-        );
-        assert!(
-            matches!(result, Err(CiError::Other(message)) if message == "CI provider command timed out")
-        );
-        assert!(start.elapsed() < Duration::from_secs(5));
-    }
-
-    #[test]
-    fn fallback_runner_succeeds_after_stdout_closes_before_exit() {
-        if !shell_available() {
-            return;
-        }
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "printf ok; exec 1>&-; sleep 0.2; echo err >&2"]);
-        let result = run_fallback_bounded(
-            cmd,
-            test_limits(Duration::from_secs(10), 1024),
-            &test_cancel(),
-            |reader| read_capped(reader, 1024),
-        );
-        let (stdout, status, stderr) = result.unwrap();
-        assert!(status.success());
-        assert_eq!(stdout, b"ok".to_vec());
-        assert_eq!(stderr, "err\n");
-    }
-
-    #[test]
-    fn fallback_runner_returns_nonzero_status_and_stderr() {
-        if !shell_available() {
-            return;
-        }
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "exec 1>&-; sleep 0.2; echo bad >&2; exit 3"]);
-        let result = run_fallback_bounded(
-            cmd,
-            test_limits(Duration::from_secs(10), 1024),
-            &test_cancel(),
-            |reader| read_capped(reader, 1024),
-        );
-        let (stdout, status, stderr) = result.unwrap();
-        assert!(stdout.is_empty());
-        assert!(!status.success());
-        assert_eq!(stderr, "bad\n");
-    }
-
-    #[test]
-    fn fallback_runner_collects_multiline_log_output() {
-        if !shell_available() {
-            return;
-        }
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "printf 'first\\nsecond\\n'"]);
-        let result = run_fallback_bounded(
-            cmd,
-            test_limits(Duration::from_secs(10), 1024),
-            &test_cancel(),
-            |reader| collect_log(reader),
-        );
-        let ((text, truncated), status, stderr) = result.unwrap();
-        assert!(status.success());
-        assert_eq!(text, "first\nsecond\n");
-        assert!(!truncated);
-        assert!(stderr.is_empty());
-    }
-
-    #[test]
-    fn fallback_runner_observes_cancellation() {
-        if !shell_available() {
-            return;
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let signal = Arc::clone(&cancel);
-        let start = std::time::Instant::now();
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                std::thread::sleep(Duration::from_millis(100));
-                signal.store(true, std::sync::atomic::Ordering::Relaxed);
-            });
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", "sleep 30"]);
-            let result = run_fallback_bounded(
-                cmd,
-                test_limits(Duration::from_secs(10), 1024),
-                &cancel,
-                |reader| read_capped(reader, 1024),
-            );
-            assert!(
-                matches!(result, Err(CiError::Other(message)) if message == "CI provider command cancelled")
-            );
-        });
-        assert!(start.elapsed() < Duration::from_secs(5));
-    }
-
-    #[test]
-    fn fallback_runner_bounds_a_descendant_holding_stdout() {
-        if !shell_available() {
-            return;
-        }
-        let start = std::time::Instant::now();
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 30 & echo ok"]);
-        let result = run_fallback_bounded(
-            cmd,
-            test_limits(Duration::from_secs(10), 1024),
-            &test_cancel(),
-            |reader| read_capped(reader, 1024),
-        );
-        assert!(
-            matches!(result, Err(CiError::Other(message)) if message == "provider stdout reader grace expired")
         );
         assert!(start.elapsed() < Duration::from_secs(5));
     }
@@ -5232,6 +5190,10 @@ esac
 
     #[test]
     fn gitlab_local_argv_is_unchanged_and_uses_env_host() {
+        let _ambient = thegn_core::testenv::EnvGuard::mutate_pairs(&[(
+            "GITLAB_TOKEN",
+            Some("ambient-unrelated-account-token"),
+        )]);
         let client = GitlabCi {
             credential: GitlabCredential::CliManaged,
             host: None,
@@ -5258,6 +5220,14 @@ esac
                 .map(|value| value.to_string_lossy().into_owned())
                 .as_deref(),
             Some("gitlab.example.test")
+        );
+        assert_eq!(
+            command
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new("GITLAB_TOKEN"))
+                .map(|(_, value)| value),
+            Some(None),
+            "CLI-managed auth must explicitly clear inherited token material"
         );
     }
 
@@ -5384,10 +5354,13 @@ esac
         let command = client
             .command(&provider_loc, &remote, &["api", "projects/g%2Fr/pipelines"])
             .unwrap();
+        // `env_remove` records the key with no value: the inherited token is
+        // cleared, never exported.
         assert!(
-            !command
+            command
                 .get_envs()
-                .any(|(key, _)| key == std::ffi::OsStr::new("GITLAB_TOKEN"))
+                .filter(|(key, _)| *key == std::ffi::OsStr::new("GITLAB_TOKEN"))
+                .all(|(_, value)| value.is_none())
         );
     }
 
@@ -5450,10 +5423,13 @@ esac
             project: "g/r".into(),
         };
         let command = client.command(&loc, &remote, &["api"]).unwrap();
+        // `env_remove` records the key with no value: the inherited token is
+        // cleared, never exported.
         assert!(
-            !command
+            command
                 .get_envs()
-                .any(|(key, _)| key == std::ffi::OsStr::new("GITLAB_TOKEN"))
+                .filter(|(key, _)| *key == std::ffi::OsStr::new("GITLAB_TOKEN"))
+                .all(|(_, value)| value.is_none())
         );
     }
 
@@ -5520,8 +5496,8 @@ esac
 
         let notes = credentials.map(|credential| credential.mode_note());
         assert!(notes.iter().all(|note| note.starts_with("credential: ")));
-        assert!(notes[0].contains("remote/provider worktrees use the remote glab login"));
-        assert!(notes[1].contains("remote/provider worktrees use the remote glab login"));
+        assert!(notes[0].contains("remote/provider auth state is not verified"));
+        assert!(notes[1].contains("remote/provider auth state is not verified"));
         assert!(notes[2].contains("refused for remote/provider worktrees"));
         assert!(notes[3].contains("every GitLab CI call is refused"));
         assert!(
@@ -5534,7 +5510,7 @@ esac
     #[test]
     fn gitlab_mode_notes_are_pinned_in_the_configuration_help() {
         let help = include_str!("../../../docs/help/configuration.md");
-        assert!(help.contains("the remote host's own glab login"));
+        assert!(help.contains("uses remote glab auth whose account is not verified"));
         assert!(help.contains("refused, never forwarded"));
         assert!(help.contains("--hostname"));
     }
@@ -5657,7 +5633,8 @@ esac
         let wfs = parse_gh_workflows(json).unwrap();
         assert_eq!(wfs.len(), 3);
         assert_eq!(wfs[0].id, "1");
-        assert!(wfs[0].dispatchable);
+        // An active workflow is not necessarily configured for manual dispatch.
+        assert!(!wfs[0].dispatchable);
         assert!(!wfs[1].dispatchable);
         assert!(!wfs[2].dispatchable);
     }
@@ -5862,6 +5839,14 @@ esac
             .rerun_failed_or_canceled
         );
         assert!(GitlabCi::default().caps().rerun_failed_or_canceled);
+        assert!(!GitlabCi::default().caps().trigger);
+    }
+
+    #[test]
+    fn gitlab_trigger_is_unsupported_before_provider_lookup() {
+        let loc = GitLoc::for_worktree(std::path::Path::new("/does/not/exist"));
+        let result = GitlabCi::default().trigger(&loc, "ignored-workflow", &[]);
+        assert!(matches!(result, Err(CiError::Unsupported(_))));
     }
 
     #[test]
@@ -5875,6 +5860,60 @@ esac
         assert!(matches!(
             provider.rerun(&loc, "123", RerunScope::Failed),
             Err(CiError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn gitlab_retry_requires_a_complete_job_list_and_selects_only_failed_or_canceled() {
+        let jobs = parse_gitlab_jobs(
+            r#"[
+              {"id":1,"name":"passed","status":"success"},
+              {"id":2,"name":"failed","status":"failed"},
+              {"id":3,"name":"canceled","status":"canceled"},
+              {"id":4,"name":"skipped","status":"skipped"}
+            ]"#,
+        )
+        .unwrap();
+        let detail = CiRunDetail {
+            run: CiRun {
+                jobs,
+                ..CiRun::default()
+            },
+            discarded_jobs: 0,
+            incomplete: None,
+        };
+
+        assert_eq!(gitlab_retryable_job_ids(&detail).unwrap(), ["2", "3"]);
+
+        let successful = CiRunDetail {
+            run: CiRun {
+                jobs: parse_gitlab_jobs(
+                    r#"[{"id":1,"status":"success"},{"id":2,"status":"skipped"}]"#,
+                )
+                .unwrap(),
+                ..CiRun::default()
+            },
+            discarded_jobs: 0,
+            incomplete: None,
+        };
+        assert!(gitlab_retryable_job_ids(&successful).unwrap().is_empty());
+
+        let incomplete = CiRunDetail {
+            incomplete: Some(CiDetailIncomplete::PageBudget { pages: 50 }),
+            ..detail
+        };
+        assert!(matches!(
+            gitlab_retryable_job_ids(&incomplete),
+            Err(CiError::Unsupported(message)) if message.contains("evidence is incomplete")
+        ));
+
+        let malformed = CiRunDetail {
+            discarded_jobs: 1,
+            ..successful
+        };
+        assert!(matches!(
+            gitlab_retryable_job_ids(&malformed),
+            Err(CiError::Unsupported(message)) if message.contains("evidence is incomplete or malformed")
         ));
     }
 
@@ -6049,7 +6088,7 @@ esac
         let log = fake.path().join("calls.log");
         std::fs::write(
             &glab,
-            format!("#!/bin/sh\nprintf '%s|%s|%s\\n' \"$GITLAB_HOST\" \"$GITLAB_TOKEN\" \"$*\" >> '{}'\nprintf '[]\\n'\n", log.display()),
+            format!("#!/bin/sh\nprintf '%s|%s|%s\\n' \"$GITLAB_HOST\" \"$GITLAB_TOKEN\" \"$*\" >> '{}'\ncase \"$*\" in *'api user'*) printf '{{\"id\":41}}\\n' ;; *) printf '[]\\n' ;; esac\n", log.display()),
         ).unwrap();
         if thegn_core::fsperm::make_executable_for_test(&glab).is_err() {
             return None;
@@ -6082,7 +6121,7 @@ esac
         let (client, context) = provider_and_context_for(&loc, &cfg).unwrap();
         assert_eq!(
             context.as_deref(),
-            Some("gitlab:gitlab.example.test/group/repo")
+            Some("gitlab:gitlab.example.test/group/repo#account:41#credential:cli-managed")
         );
         assert!(
             thegn_core::util::git_cmd(repo.path())
@@ -6215,6 +6254,9 @@ esac
         let mut cfg_b = cfg_a.clone();
         cfg_b.gitlab.token = "fixture-token-b".into();
         let _client_b = provider_and_context_for(&loc, &cfg_b).unwrap();
+        // Building a client probes its own account with its own token; only
+        // the calls made through `client_a` are under test.
+        std::fs::write(fake.path().join("calls.log"), "").unwrap();
         client_a.runs(&loc, None, 10).unwrap();
         let calls = std::fs::read_to_string(fake.path().join("calls.log")).unwrap();
         assert!(calls.contains("fixture-token-a"));
@@ -6338,7 +6380,9 @@ esac
                             .iter()
                             .find(|(key, _)| key == "GITLAB_TOKEN")
                             .and_then(|(_, value)| value.as_deref());
-                        let has_token_key = env.iter().any(|(key, _)| key == "GITLAB_TOKEN");
+                        let has_token_key = env
+                            .iter()
+                            .any(|(key, value)| key == "GITLAB_TOKEN" && value.is_some());
                         let host = env
                             .iter()
                             .find(|(key, _)| key == "GITLAB_HOST")

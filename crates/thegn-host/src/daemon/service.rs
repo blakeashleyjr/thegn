@@ -6,7 +6,7 @@
 //! there is no render loop in this process, but blocking a worker thread on
 //! SQLite still starves the executor under load).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
@@ -18,17 +18,73 @@ use thegn_core::control_wire::{EventFrame, LeaseEventKind, PairingState};
 use thegn_core::db::Db;
 use thegn_core::editor::EditorTarget;
 use thegn_core::graveyard::Graveyard;
+use thegn_core::shared_layout::{self, LayoutError, LayoutSeed, LayoutSnapshot, LayoutUpdate};
 use thegn_core::store::{ControlStore, IntentStore, LeaseRow, NotificationStore};
 use thegn_svc::control::{
     AttachKind, AttachReply, ControlApi, ControlError, ControlResult, DispatchPage, ForkSpec,
     GitFileStatus, IssueListGap, IssueListing, LOCAL_PRINCIPAL, LeadCaller, OpenSpec,
     PreviewFetchReply, PreviewFetchRequest, RecordSpec, RecordStatus, SessionActivityEvent,
-    SessionInfo, ToolRunRequest, WaitCondition, WaitOutcome, check_pty_size,
+    SessionInfo, SessionSearchHit, SessionSearchReply, TombstoneMatchLocator, TombstoneReplayTail,
+    TombstoneSearchHit, TombstoneSearchReply, ToolRunRequest, WaitCondition, WaitOutcome,
+    check_pty_size,
 };
 use thegn_svc::git::{CliGit, GitBackend};
 
 use super::session::{IdleTransition, LiveMeta, ProbeReply, SessionMeta, SessionMsg};
 use super::tombstone::Tombstone;
+
+const SESSION_SEARCH_MAX_RESULTS: usize = 1_000;
+const SESSION_SEARCH_MAX_BYTES: usize = 256 * 1024;
+const SESSION_SEARCH_JSON_RESERVE: usize = SESSION_SEARCH_MAX_RESULTS + 64;
+
+fn session_search_scope_matches(worktree: Option<&str>, session_worktree: Option<&str>) -> bool {
+    worktree.is_none_or(|path| {
+        session_worktree
+            .is_some_and(|session_path| std::path::Path::new(session_path).starts_with(path))
+    })
+}
+
+fn admit_session_search_hit(
+    hits: &mut Vec<SessionSearchHit>,
+    bytes: &mut usize,
+    hit: SessionSearchHit,
+) -> Result<bool, serde_json::Error> {
+    if hits.len() >= SESSION_SEARCH_MAX_RESULTS {
+        return Ok(false);
+    }
+    let hit_bytes = serde_json::to_vec(&hit)?.len();
+    if bytes
+        .saturating_add(hit_bytes)
+        .saturating_add(SESSION_SEARCH_JSON_RESERVE)
+        > SESSION_SEARCH_MAX_BYTES
+    {
+        return Ok(false);
+    }
+    *bytes += hit_bytes;
+    hits.push(hit);
+    Ok(true)
+}
+
+fn admit_tombstone_search_hit(
+    hits: &mut Vec<TombstoneSearchHit>,
+    bytes: &mut usize,
+    hit: TombstoneSearchHit,
+) -> Result<bool, serde_json::Error> {
+    if hits.len() >= SESSION_SEARCH_MAX_RESULTS {
+        return Ok(false);
+    }
+    let hit_bytes = serde_json::to_vec(&hit)?.len();
+    if bytes
+        .saturating_add(hit_bytes)
+        .saturating_add(SESSION_SEARCH_JSON_RESERVE)
+        > SESSION_SEARCH_MAX_BYTES
+    {
+        return Ok(false);
+    }
+    *bytes += hit_bytes;
+    hits.push(hit);
+    Ok(true)
+}
 
 /// Normal actor teardown needs about 300 ms of PTY TERM grace, 2 s for
 /// recording finish, and 500 ms of output drain; the rest is scheduling slack.
@@ -65,6 +121,10 @@ pub(crate) struct SessionEntry {
     /// a daemon restart, which fails closed (the Lead is refused). Cleared by
     /// the first non-Lead `sessions.input` (the user took the session over).
     pub lead_opener: Option<String>,
+    /// The user's unfinished draft in this pane, fed by the keystrokes the user
+    /// types (not by injected sends). Injected sends wait on it, see
+    /// `thegn_core::input_hold`. In memory only, like `lead_opener`.
+    pub draft: thegn_core::input_hold::DraftTracker,
 }
 
 /// What a session id resolves to.
@@ -212,8 +272,16 @@ impl Drop for CancelOnDrop {
 pub(crate) struct DaemonService {
     pub daemon_id: String,
     pub sessions: Arc<tokio::sync::Mutex<HashMap<String, SessionEntry>>>,
+    /// Volatile shared-layout authority. The daemon epoch is `daemon_id`; all
+    /// entries are disposable and are re-resolved from live sessions.
+    pub shared_layouts: Arc<Mutex<HashMap<String, LayoutSnapshot>>>,
+    /// `(session, client)` -> authenticated pairing id. Client ids alone are
+    /// not identities and never authorize a layout read or write.
+    pub layout_owners: Arc<Mutex<HashMap<(String, String), String>>>,
     /// Session actor receipts are retained and joined by graceful shutdown.
     pub actor_tasks: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    /// Serializes concurrent drain requests so every caller observes the same teardown.
+    pub shutdown_serial: tokio::sync::Mutex<()>,
     /// Once false, no new session may be admitted.
     pub accepting: std::sync::atomic::AtomicBool,
     /// Recently-exited sessions, kept briefly so a supervisor that polls a
@@ -283,6 +351,318 @@ impl DaemonService {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = endpoint;
     }
 
+    fn layout_error(error: LayoutError) -> ControlError {
+        match error {
+            LayoutError::Invalid(reason) => ControlError::InvalidArgument(reason),
+            LayoutError::NotOwner => ControlError::NoScope {
+                need: thegn_core::control::Scope::Write,
+            },
+            LayoutError::Expired => ControlError::FailedPrecondition(
+                "shared layout binding has expired; attach the live session again".into(),
+            ),
+            LayoutError::Stale => ControlError::Conflict(
+                "shared layout update is stale; read the current epoch and sequence".into(),
+            ),
+        }
+    }
+
+    fn layout_admin(ctx: &thegn_svc::control::auth::AuthCtx) -> bool {
+        ctx.pairing_id == "local"
+            && ctx.label == "local unix-socket peer"
+            && ctx.scopes.allows(thegn_core::control::Scope::Admin)
+    }
+
+    /// Resolve the workspace root and live pane roster without trusting paths
+    /// supplied by a layout client. A daemon session's worktree/cwd must sit
+    /// below a registered workspace row.
+    async fn live_layout_context(
+        &self,
+        session: &str,
+    ) -> ControlResult<(bool, Option<String>, BTreeMap<String, String>)> {
+        let (target_path, sessions) = {
+            let sessions = self.sessions.lock().await;
+            let target = sessions.get(session).map(|entry| {
+                entry
+                    .meta
+                    .worktree
+                    .clone()
+                    .or_else(|| entry.meta.cwd.clone())
+            });
+            let paths = sessions
+                .values()
+                .filter_map(|entry| {
+                    entry
+                        .meta
+                        .worktree
+                        .clone()
+                        .or_else(|| entry.meta.cwd.clone())
+                        .map(|path| (entry.meta.id.clone(), path))
+                })
+                .collect::<Vec<_>>();
+            (target, paths)
+        };
+        // A live session with neither worktree nor cwd is still live: it simply
+        // belongs to no registered workspace.
+        let Some(target_path) = target_path else {
+            return Ok((false, None, BTreeMap::new()));
+        };
+        let Some(target_path) = target_path else {
+            return Ok((true, None, BTreeMap::new()));
+        };
+        let registered = self
+            .with_db(move |db| {
+                use thegn_core::store::WorkspaceStore;
+                Ok(db
+                    .workspaces()?
+                    .into_iter()
+                    .map(|row| row.repo_path)
+                    .filter(|root| {
+                        std::path::Path::new(&target_path).starts_with(std::path::Path::new(root))
+                    })
+                    .max_by_key(|root| root.len()))
+            })
+            .await?;
+        let Some(root) = registered else {
+            return Ok((true, None, BTreeMap::new()));
+        };
+        let roster = sessions
+            .into_iter()
+            .filter(|(_, path)| std::path::Path::new(path).starts_with(std::path::Path::new(&root)))
+            .map(|(id, _)| (id, root.clone()))
+            .collect();
+        Ok((true, Some(root), roster))
+    }
+
+    fn layout_admitted(&self, ctx: &thegn_svc::control::auth::AuthCtx, session: &str) -> bool {
+        Self::layout_admin(ctx)
+            || self
+                .layout_owners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|((bound_session, _), owner)| {
+                    bound_session == session && owner == &ctx.pairing_id
+                })
+    }
+
+    fn layout_owner_error() -> ControlError {
+        ControlError::NoScope {
+            need: thegn_core::control::Scope::Write,
+        }
+    }
+
+    fn check_initial_layout_update(update: &LayoutUpdate, epoch: &str) -> ControlResult<()> {
+        if update.expected_epoch != epoch || update.expected_sequence != 0 {
+            return Err(ControlError::Conflict(
+                "shared layout update is stale; read the current epoch and sequence".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn admit_layout(
+        &self,
+        ctx: &thegn_svc::control::auth::AuthCtx,
+        client_id: &str,
+        session: &str,
+    ) -> ControlResult<()> {
+        ctx.require(thegn_core::control::Scope::Write)?;
+        let (live, _, _) = self.live_layout_context(session).await?;
+        if !live {
+            return Err(Self::not_found(session));
+        }
+        let mut owners = self
+            .layout_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (session.to_owned(), client_id.to_owned());
+        if owners
+            .get(&key)
+            .is_some_and(|owner| owner != &ctx.pairing_id)
+        {
+            return Err(ControlError::Conflict(
+                "client id is already admitted by another authenticated owner".into(),
+            ));
+        }
+        owners.insert(key, ctx.pairing_id.clone());
+        Ok(())
+    }
+
+    pub(crate) fn release_layout(
+        &self,
+        ctx: &thegn_svc::control::auth::AuthCtx,
+        client_id: &str,
+        session: &str,
+    ) {
+        let mut owners = self
+            .layout_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if owners
+            .get(&(session.to_owned(), client_id.to_owned()))
+            .is_some_and(|owner| owner == &ctx.pairing_id)
+        {
+            owners.remove(&(session.to_owned(), client_id.to_owned()));
+        }
+    }
+
+    async fn shared_layout_read(
+        &self,
+        ctx: &thegn_svc::control::auth::AuthCtx,
+        session: &str,
+    ) -> ControlResult<LayoutSnapshot> {
+        ctx.require(thegn_core::control::Scope::Read)?;
+        if !self.layout_admitted(ctx, session) {
+            return Err(Self::layout_owner_error());
+        }
+        let (live, workspace, roster) = self.live_layout_context(session).await?;
+        let mut layouts = self
+            .shared_layouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !layouts.contains_key(session) {
+            let root = workspace.clone().ok_or_else(|| {
+                if live {
+                    ControlError::FailedPrecondition(
+                        "session is not inside a registered workspace".into(),
+                    )
+                } else {
+                    Self::not_found(session)
+                }
+            })?;
+            let seed = LayoutSeed {
+                session_id: session.to_owned(),
+                workspace: root.clone(),
+                panes: vec![session.to_owned()],
+            };
+            let snapshot =
+                shared_layout::resolve(seed, &ctx.pairing_id, &self.daemon_id, &root, &roster)
+                    .map_err(Self::layout_error)?;
+            layouts.insert(session.to_owned(), snapshot);
+        }
+        let snapshot = layouts.get(session).ok_or_else(|| {
+            ControlError::Internal(anyhow::anyhow!(
+                "layout authority entry disappeared while locked"
+            ))
+        })?;
+        shared_layout::read(
+            snapshot,
+            &ctx.pairing_id,
+            Self::layout_admin(ctx),
+            live,
+            workspace.as_deref(),
+            &roster,
+        )
+        .map_err(Self::layout_error)
+    }
+
+    async fn shared_layout_write(
+        &self,
+        ctx: &thegn_svc::control::auth::AuthCtx,
+        update: LayoutUpdate,
+    ) -> ControlResult<LayoutSnapshot> {
+        ctx.require(thegn_core::control::Scope::Write)?;
+        if !self.layout_admitted(ctx, &update.session_id) {
+            return Err(Self::layout_owner_error());
+        }
+        let (live, workspace, roster) = self.live_layout_context(&update.session_id).await?;
+        let mut layouts = self
+            .shared_layouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !layouts.contains_key(&update.session_id) {
+            // Do not materialize a new snapshot for an update from an older
+            // daemon epoch (or a nonzero sequence). A failed stale write must
+            // leave the authority map unchanged.
+            Self::check_initial_layout_update(&update, &self.daemon_id)?;
+            let root = workspace.clone().ok_or_else(|| {
+                if live {
+                    ControlError::FailedPrecondition(
+                        "session is not inside a registered workspace".into(),
+                    )
+                } else {
+                    Self::not_found(&update.session_id)
+                }
+            })?;
+            let seed = LayoutSeed {
+                session_id: update.session_id.clone(),
+                workspace: root.clone(),
+                panes: vec![update.session_id.clone()],
+            };
+            let snapshot =
+                shared_layout::resolve(seed, &ctx.pairing_id, &self.daemon_id, &root, &roster)
+                    .map_err(Self::layout_error)?;
+            layouts.insert(update.session_id.clone(), snapshot);
+        }
+        let snapshot = layouts.get(&update.session_id).cloned().ok_or_else(|| {
+            ControlError::Internal(anyhow::anyhow!(
+                "layout authority entry disappeared while locked"
+            ))
+        })?;
+        let updated = shared_layout::apply(
+            snapshot,
+            update,
+            &ctx.pairing_id,
+            Self::layout_admin(ctx),
+            live,
+            workspace.as_deref(),
+            &roster,
+        )
+        .map_err(Self::layout_error)?;
+        layouts.insert(updated.binding.session_id.clone(), updated.clone());
+        Ok(updated)
+    }
+
+    async fn wait_for_injected_input(&self, session: &str) {
+        let held_since = std::time::Instant::now();
+        let mut held = false;
+        loop {
+            let remaining = {
+                let sessions = self.sessions.lock().await;
+                sessions.get(session).and_then(|entry| {
+                    entry.draft.hold_remaining(
+                        held_since,
+                        std::time::Instant::now(),
+                        &thegn_core::input_hold::HoldConfig {
+                            quiet: std::time::Duration::from_secs(
+                                self.config.daemon.input_hold_quiet_secs,
+                            ),
+                            cap: std::time::Duration::from_secs(
+                                self.config.daemon.input_hold_cap_secs,
+                            ),
+                        },
+                    )
+                })
+            };
+            let Some(wait) = remaining else {
+                return;
+            };
+            if !held {
+                tracing::info!(
+                    target: "thegn::daemon",
+                    session,
+                    "held injected input while the user was typing a draft"
+                );
+                held = true;
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    async fn send_input_unheld(&self, session: &str, bytes: Vec<u8>) -> ControlResult<()> {
+        // User input to an adopted pane, or any other non-Lead caller, takes
+        // the session over so a Lead may no longer type into it.
+        if let Some(entry) = self.sessions.lock().await.get_mut(session)
+            && entry.lead_opener.take().is_some()
+        {
+            tracing::info!(target: "thegn::daemon", session, "non-Lead input: Lead input to this session is now refused");
+        }
+        let tx = self.live_tx(session).await?;
+        tx.send(SessionMsg::Stdin(bytes))
+            .await
+            .map_err(|_| Self::not_found(session))
+    }
+
     /// Protect a retry reservation from the stale-spawning reaper. Construct
     /// before changing the row to `spawning`; dropping the guard releases it
     /// on every success, failure, and early-return path.
@@ -302,8 +682,12 @@ impl DaemonService {
     }
 
     async fn shutdown_sessions_within(&self, drain_deadline: std::time::Duration) {
+        let _shutdown = self.shutdown_serial.lock().await;
         self.accepting
             .store(false, std::sync::atomic::Ordering::Release);
+        // Registration holds this lock across session publication and task
+        // insertion, so the shutdown snapshot cannot miss an in-flight actor.
+        let mut registered_tasks = self.actor_tasks.lock().await;
         let sessions = self.sessions.lock().await;
         let ids = sessions.keys().cloned().collect::<Vec<_>>();
         let n = ids.len();
@@ -313,18 +697,18 @@ impl DaemonService {
             .map(|entry| entry.msg_tx.clone())
             .collect::<Vec<_>>();
         drop(sessions);
+        let mut tasks = std::mem::take(&mut *registered_tasks);
+        drop(registered_tasks);
         let deadline = tokio::time::Instant::now() + drain_deadline;
-        let mut tasks = Vec::new();
         let drain = tokio::time::timeout_at(deadline, async {
             for tx in senders {
                 if let Err(error) = tx.send(SessionMsg::Kill).await {
                     tracing::debug!(%error, "could not send session shutdown message");
                 }
             }
-            while !self.sessions.lock().await.is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            tasks = std::mem::take(&mut *self.actor_tasks.lock().await);
+            // Actor receipts are the completion notification for session
+            // teardown. Joining them avoids polling the session map while
+            // preserving the drain deadline for actors that do not exit.
             while let Some(task) = tasks.last_mut() {
                 if let Err(error) = task.await {
                     tracing::debug!(%error, "session actor task ended during shutdown");
@@ -427,6 +811,58 @@ impl DaemonService {
                 );
             }
             self.sessions.lock().await.clear();
+        }
+        let (residual_ids, residual) = {
+            let sessions = self.sessions.lock().await;
+            (
+                sessions.keys().cloned().collect::<Vec<_>>(),
+                sessions
+                    .iter()
+                    .filter_map(|(id, entry)| {
+                        entry.process.clone().map(|owner| (id.clone(), owner))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        if !residual_ids.is_empty() {
+            tracing::warn!(
+                ?residual_ids,
+                "session actors exited with live entries; reaping residual processes"
+            );
+            if !residual.is_empty() {
+                let reap = async {
+                    let mut tasks = tokio::task::JoinSet::new();
+                    for (id, owner) in residual {
+                        tasks.spawn(async move {
+                            let code = owner.terminate_and_reap_off_runtime().await;
+                            (id, code)
+                        });
+                    }
+                    while let Some(result) = tasks.join_next().await {
+                        match result {
+                            Ok((id, Some(_))) => {
+                                tracing::debug!(session_id = %id, "residual session process reaped")
+                            }
+                            Ok((id, None)) => {
+                                tracing::warn!(session_id = %id, "residual session process was not reaped")
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "residual session process reap task failed")
+                            }
+                        }
+                    }
+                };
+                if tokio::time::timeout(SHUTDOWN_REAP_DEADLINE, reap)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("residual session process reap deadline expired");
+                }
+            }
+            if !self.sessions.lock().await.is_empty() {
+                tracing::warn!("clearing residual session entries after process reap");
+                self.sessions.lock().await.clear();
+            }
         }
     }
 }
@@ -832,9 +1268,12 @@ fn map_dispatch_status_error(error: anyhow::Error) -> ControlError {
     ControlError::Internal(error)
 }
 
-/// `with_db` error mapping: a report refused because its run was republished
-/// is a precondition failure the worker can act on, not an internal error.
+/// `with_db` errors with caller-actionable refusal kinds stay conflicts or
+/// preconditions; other database details remain private internal failures.
 fn map_with_db_error(error: anyhow::Error) -> ControlError {
+    if error.downcast_ref::<MissingConfinedRoster>().is_some() {
+        return ControlError::Conflict(error.to_string());
+    }
     if error
         .downcast_ref::<thegn_core::db::ReportRunChanged>()
         .is_some()
@@ -955,6 +1394,60 @@ fn dispatch_row_of(spec: &OpenSpec) -> Option<Result<i64, String>> {
         .find(|(key, _)| key == thegn_core::issue::DISPATCH_ROW_ENV)
         .map(|(_, value)| value.parse::<i64>().map_err(|error| error.to_string()))
 }
+
+/// Lead-confined native launches need a daemon-created dispatch row before
+/// resolution or spawn. The row must own this agent/worktree pair. Initial
+/// stage launches carry the triggering event as their origin and have not yet
+/// recorded their automation rule; relaunches carry a `dispatch:` origin and
+/// must agree with the rule already stored on the row.
+fn validate_confined_agent_roster(db: &Db, spec: &OpenSpec) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let Some(agent) = spec.agent.as_ref() else {
+        return Ok(());
+    };
+    let worktree =
+        super::agent_open::spec_worktree(spec).context("confined native launch has no worktree")?;
+    let origin = spec
+        .automation_origin
+        .as_ref()
+        .context("confined native launch has no daemon roster binding")?;
+    let env_row = dispatch_row_of(spec)
+        .context("confined native launch has no daemon roster binding")?
+        .map_err(|error| anyhow::anyhow!("invalid dispatch row: {error}"))?;
+    anyhow::ensure!(
+        thegn_core::lead_confine::is_lead_rule_id(&origin.rule_id),
+        "confined native launch origin is not a Lead rule"
+    );
+    let dispatch = db.get_dispatch(env_row)?.ok_or(MissingConfinedRoster)?;
+    anyhow::ensure!(
+        dispatch.agent_name == agent.agent.trim() && dispatch.worktree_path == worktree,
+        "confined native launch roster row does not own this agent and worktree"
+    );
+    let (_, automation_rule) = db.dispatch_automation(env_row)?;
+    match automation_rule.as_deref() {
+        Some(rule) => anyhow::ensure!(
+            rule == origin.rule_id.as_str(),
+            "confined native launch origin does not match its roster rule"
+        ),
+        None => anyhow::ensure!(
+            dispatch.stage.is_some()
+                && dispatch.status == thegn_core::issue::AgentDispatchStatus::Queued,
+            "confined native launch roster row has no recorded automation rule"
+        ),
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct MissingConfinedRoster;
+
+impl std::fmt::Display for MissingConfinedRoster {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("confined native launch roster row is unavailable")
+    }
+}
+
+impl std::error::Error for MissingConfinedRoster {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BoundRowKind {
@@ -1294,27 +1787,49 @@ impl DaemonService {
     }
 }
 
-/// Plugin bridges live in the TUI process; the daemon cannot service these
-/// namespaced ids. Keep the refusal bounded like issue-router diagnostics.
-fn refuse_plugin_issue_id(id: &str) -> ControlResult<()> {
-    if id.starts_with("plugin:") {
-        let shown_id: String = id.chars().take(256).collect();
-        return Err(ControlError::FailedPrecondition(format!(
-            "plugin issue providers are served only by the TUI process hosting the plugin: {shown_id}"
-        )));
-    }
-    Ok(())
-}
-
 fn control_issue_ref(id: &str, account: &str) -> ControlResult<thegn_core::issue::IssueRef> {
     let shown_id: String = id.chars().take(256).collect();
-    let Some((provider, _)) = id.split_once(':') else {
+    let provider = if let Some(plugin_id_and_key) = id.strip_prefix("plugin:") {
+        let Some((plugin_id, _)) = plugin_id_and_key.split_once(':') else {
+            return Err(ControlError::InvalidArgument(format!(
+                "issues: an account-qualified issue id must be `<provider>:<key>`: {shown_id}"
+            )));
+        };
+        format!("plugin:{plugin_id}")
+    } else if let Some((provider, _)) = id.split_once(':') {
+        provider.to_string()
+    } else {
         return Err(ControlError::InvalidArgument(format!(
             "issues: an account-qualified issue id must be `<provider>:<key>`: {shown_id}"
         )));
     };
     thegn_core::issue::IssueRef::new(provider, account, id)
         .map_err(|error| ControlError::InvalidArgument(format!("issues: {error} for {shown_id}")))
+}
+
+fn plugin_issue_namespace(id: &str) -> Option<String> {
+    let rest = id.strip_prefix("plugin:")?;
+    let (plugin, _) = rest.split_once(':')?;
+    Some(format!("plugin:{plugin}"))
+}
+
+fn unavailable_plugin_issue(id: &str) -> ControlError {
+    let shown_id: String = id.chars().take(256).collect();
+    ControlError::FailedPrecondition(format!(
+        "issues: plugin issue provider is unavailable for {shown_id}"
+    ))
+}
+
+fn require_live_plugin_issue(
+    router: &thegn_svc::issue::IssueRouter,
+    id: &str,
+) -> ControlResult<()> {
+    if let Some(namespace) = plugin_issue_namespace(id)
+        && !router.provider_ids().contains(&namespace.as_str())
+    {
+        return Err(unavailable_plugin_issue(id));
+    }
+    Ok(())
 }
 
 /// Preserve typed client errors for router failures while keeping the
@@ -1537,6 +2052,25 @@ impl DaemonService {
         .map_err(|refusal| lead_refusal(caller, &worktree, &refusal))
     }
 
+    /// A Lead may open a worker in a registered worktree, but it cannot mutate
+    /// the daemon-owned worktree-to-agent binding as part of that open. Refuse
+    /// before agent resolution, which is where `bind_worktree` is applied.
+    fn lead_open_binding_precheck(spec: &OpenSpec, caller: &LeadCaller) -> ControlResult<()> {
+        if spec
+            .agent
+            .as_ref()
+            .is_some_and(|launch| launch.bind_worktree)
+        {
+            let worktree = super::agent_open::spec_worktree(spec).unwrap_or_default();
+            return Err(lead_refusal(
+                caller,
+                &worktree,
+                &thegn_core::lead_confine::ConfineRefusal::Field("bind_worktree"),
+            ));
+        }
+        Ok(())
+    }
+
     /// `sessions.open`, for every caller. `caller` is set for a Lead-confined
     /// transport call ([`ControlApi::open_confined`]); a Lead-authored
     /// automation rule's open is confined the same way, keyed off its
@@ -1547,6 +2081,20 @@ impl DaemonService {
         caller: Option<LeadCaller>,
     ) -> BoxFuture<'_, ControlResult<SessionInfo>> {
         Box::pin(async move {
+            if let Some(launch) = spec.agent.as_ref() {
+                thegn_core::identity::validate_path_identity_name(
+                    &launch.agent,
+                    "agent name",
+                    false,
+                )
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+                thegn_core::identity::validate_path_identity_name(
+                    launch.agent.trim(),
+                    "agent name",
+                    false,
+                )
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            }
             // Refuse an oversized geometry before any fence or registry work:
             // the emulator allocates rows x cols cells.
             check_pty_size(spec.rows, spec.cols)?;
@@ -1560,8 +2108,9 @@ impl DaemonService {
             // automation runtime already budgets and audits): THE-2196 counts
             // it against the automation budgets.
             let lead_manual = caller.is_some();
-            let confine = caller.or_else(|| lead_rule_caller(&spec));
+            let confine = caller.clone().or_else(|| lead_rule_caller(&spec));
             if let Some(caller) = &confine {
+                Self::lead_open_binding_precheck(&spec, caller)?;
                 // b155 (6f): while paused the Lead can read but not spawn.
                 self.refuse_while_paused().await?;
                 self.lead_open_precheck(&spec, caller).await?;
@@ -1591,6 +2140,117 @@ impl DaemonService {
             )
             .map_err(|error| ControlError::Conflict(error.to_string()))?;
 
+            // The in-memory launch registry handles a lost response only
+            // while this daemon lives. Once the stage row has a published
+            // session, its fenced run identity is durable and can recover a
+            // retry after daemon restart without opening another worker.
+            if spec
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.stage.is_some())
+                && matches!(super::stage_launch::launch_id_of(&spec), Some(Ok(_)))
+            {
+                let row = match dispatch_row_of(&spec) {
+                    Some(Ok(row)) => row,
+                    Some(Err(error)) => {
+                        return Err(ControlError::InvalidArgument(format!(
+                            "invalid stage dispatch row: {error}"
+                        )));
+                    }
+                    None => {
+                        return Err(ControlError::Conflict(
+                            "stage launch has no dispatch row identity".into(),
+                        ));
+                    }
+                };
+                let requested_worktree = spec.worktree.clone().unwrap_or_default();
+                let requested_stage = spec
+                    .agent
+                    .as_ref()
+                    .and_then(|agent| agent.stage.clone())
+                    .unwrap_or_default();
+                let requested_issuer = spec
+                    .agent
+                    .as_ref()
+                    .map(|agent| agent.agent.clone())
+                    .unwrap_or_default();
+                let lookup_row = row;
+                let row_stage = requested_stage.clone();
+                let row_issuer = requested_issuer.clone();
+                let row_worktree = requested_worktree.clone();
+                let identity = self
+                    .with_db(move |db| {
+                        let Some(dispatch) = db.get_dispatch(lookup_row)? else {
+                            anyhow::bail!("dispatch row {lookup_row} is missing");
+                        };
+                        let Some(run) = db.dispatch_run_ref(lookup_row)? else {
+                            anyhow::bail!("dispatch run {lookup_row} is missing");
+                        };
+                        if dispatch.stage.as_deref() != Some(row_stage.as_str())
+                            || dispatch.agent_name != row_issuer
+                            || dispatch.worktree_path != row_worktree
+                        {
+                            anyhow::bail!(
+                                "dispatch row {lookup_row} does not match stage issuer or worktree"
+                            );
+                        }
+                        // The daemon binds the server session id to the row
+                        // before returning from open; the client then publishes
+                        // the running status. A crash in that gap still leaves
+                        // a durable session association worth reconciling.
+                        let reconcile = super::stage_launch::should_reconcile_existing_run(
+                            dispatch.status,
+                            &run.session_id,
+                        );
+                        Ok((run, dispatch.agent_name, dispatch.worktree_path, reconcile))
+                    })
+                    .await
+                    .map_err(|error| {
+                        ControlError::Conflict(format!(
+                            "stage launch identity is ambiguous: {error:#}"
+                        ))
+                    })?;
+                if identity.3 {
+                    if identity.0.session_id.is_empty() {
+                        return Err(ControlError::Conflict(format!(
+                            "stage row {row} is no longer launchable without a session id"
+                        )));
+                    }
+                    let durable = super::stage_launch::DurableLaunchIdentity {
+                        row,
+                        run_gen: identity.0.run_gen,
+                        stage: requested_stage.clone(),
+                        issuer: identity.1,
+                        worktree: identity.2,
+                        session_id: identity.0.session_id,
+                    };
+                    if !durable.matches_request(
+                        row,
+                        &requested_stage,
+                        &requested_issuer,
+                        &requested_worktree,
+                    ) {
+                        return Err(ControlError::Conflict(format!(
+                            "stage launch {} does not match durable request {}",
+                            durable.session_id,
+                            durable.request_key()
+                        )));
+                    }
+                    let sessions = ControlApi::list_sessions(self).await?;
+                    if let Some(info) = sessions
+                        .into_iter()
+                        .find(|info| durable.matches_session(info))
+                    {
+                        return Ok(info);
+                    }
+                    return Err(ControlError::Conflict(format!(
+                        "stage request {} cannot verify session {}; refusing another spawn",
+                        durable.request_key(),
+                        durable.session_id
+                    )));
+                }
+            }
+
             let launch_guard = match super::stage_launch::launch_id_of(&spec) {
                 Some(Err(reason)) => {
                     return Err(ControlError::InvalidArgument(format!(
@@ -1598,6 +2258,9 @@ impl DaemonService {
                     )));
                 }
                 Some(Ok(id)) => {
+                    let request_fingerprint =
+                        super::stage_launch::request_fingerprint(&spec, caller.as_ref())
+                            .map_err(|error| ControlError::Internal(error.into()))?;
                     let admit = self
                         .launches
                         .lock()
@@ -1606,6 +2269,7 @@ impl DaemonService {
                             &id,
                             dispatch_row_of(&spec).and_then(Result::ok),
                             spec.worktree.as_deref(),
+                            request_fingerprint,
                             thegn_core::util::now_ms(),
                         );
                     match admit {
@@ -1641,7 +2305,7 @@ impl DaemonService {
                         }
                         super::stage_launch::LaunchAdmit::Mismatch => {
                             return Err(ControlError::Conflict(
-                                "stage launch id reused for a different dispatch row or worktree"
+                                "stage launch id reused for a different request or authority"
                                     .into(),
                             ));
                         }
@@ -1665,6 +2329,7 @@ impl DaemonService {
                     let snapshot = (*self.config).clone();
                     let mut launch = launch.clone();
                     let spec2 = spec.clone();
+                    let require_roster = confine.is_some();
                     // Live branch read happens before the DB lock is taken.
                     let branch =
                         super::agent_open::read_branch(super::agent_open::spec_worktree(&spec2))
@@ -1678,6 +2343,9 @@ impl DaemonService {
                         let fresh = crate::config_source::fresh(&snapshot)
                             .map_err(|error| anyhow::anyhow!("configuration refused: {error}"))?;
                         let cfg = fresh.as_ref().unwrap_or(&snapshot);
+                        if require_roster {
+                            validate_confined_agent_roster(db, &spec2)?;
+                        }
                         super::agent_open::ensure_configured_agent(cfg, &launch.agent)?;
                         // Assign BEFORE the recipe so it records the minted id,
                         // never the untrusted caller value.
@@ -2064,6 +2732,76 @@ impl DaemonService {
     }
 }
 
+impl DaemonService {
+    /// Enqueue a pipeline lane using the exact Lead proof captured at claim
+    /// time. The queue write validates it again under the enrollment
+    /// transaction, after any remote Git lookup has completed.
+    pub(crate) async fn merge_add_for_lead(
+        &self,
+        worktree: &str,
+        issue_id: &str,
+        lease_name: String,
+        lease_owner: String,
+        generation: i64,
+    ) -> ControlResult<String> {
+        let wt = worktree.to_owned();
+        let issue = issue_id.to_owned();
+        let cfg = self.config.clone();
+        let lookup = wt.clone();
+        let registered = self
+            .with_db(move |db| crate::merge_ops::registered_remote_worktree(db, &lookup))
+            .await?;
+        if let Some(registered) = registered {
+            let prepared = tokio::task::spawn_blocking({
+                let cfg = cfg.clone();
+                move || crate::merge_ops::prepare_remote_enqueue(&cfg, registered)
+            })
+            .await
+            .map_err(|e| ControlError::Internal(anyhow::anyhow!("merge task join: {e}")))?
+            .map_err(|_| {
+                ControlError::FailedPrecondition(
+                    "remote merge enqueue was refused; verify the worktree and repository state, then retry"
+                        .into(),
+                )
+            })?;
+            let cfg = cfg.clone();
+            return self
+                .with_db(move |db| {
+                    crate::merge_ops::commit_remote_enqueue_with_lead(
+                        &cfg,
+                        db,
+                        &prepared,
+                        &issue,
+                        thegn_core::db::LeadProof::Fenced {
+                            name: &lease_name,
+                            owner: &lease_owner,
+                            generation,
+                        },
+                    )
+                })
+                .await;
+        }
+        self.confine_worktree(worktree).await?;
+        tokio::task::spawn_blocking(move || {
+            let db = thegn_core::db::Db::open()?;
+            crate::merge_ops::enqueue_worktree_with_lead(
+                &cfg,
+                &db,
+                std::path::Path::new(&wt),
+                &issue,
+                thegn_core::db::LeadProof::Fenced {
+                    name: &lease_name,
+                    owner: &lease_owner,
+                    generation,
+                },
+            )
+        })
+        .await
+        .map_err(|e| ControlError::Internal(anyhow::anyhow!("merge task join: {e}")))?
+        .map_err(merge_queue_control_error)
+    }
+}
+
 impl ControlApi for DaemonService {
     fn search_query(
         &self,
@@ -2101,6 +2839,340 @@ impl ControlApi for DaemonService {
         req: thegn_svc::control::LaunchOpenReq,
     ) -> BoxFuture<'_, ControlResult<thegn_svc::control::LaunchOpenReply>> {
         Box::pin(self.native_launch_open(req))
+    }
+
+    fn admit_layout<'a>(
+        &'a self,
+        ctx: &'a thegn_svc::control::auth::AuthCtx,
+        client_id: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(self.admit_layout(ctx, client_id, session))
+    }
+
+    fn release_layout<'a>(
+        &'a self,
+        ctx: &'a thegn_svc::control::auth::AuthCtx,
+        client_id: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.release_layout(ctx, client_id, session);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn shared_layout<'a>(
+        &'a self,
+        ctx: &'a thegn_svc::control::auth::AuthCtx,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
+        Box::pin(self.shared_layout_read(ctx, session))
+    }
+
+    fn apply_shared_layout<'a>(
+        &'a self,
+        ctx: &'a thegn_svc::control::auth::AuthCtx,
+        update: LayoutUpdate,
+    ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
+        Box::pin(self.shared_layout_write(ctx, update))
+    }
+
+    fn search_sessions<'a>(
+        &'a self,
+        query: &'a str,
+        worktree: Option<&'a str>,
+        regex: bool,
+    ) -> BoxFuture<'a, ControlResult<SessionSearchReply>> {
+        Box::pin(async move {
+            let sessions = self.sessions.lock().await;
+            let targets: Vec<(String, Option<String>, mpsc::Sender<SessionMsg>)> = sessions
+                .values()
+                .filter(|entry| {
+                    session_search_scope_matches(worktree, entry.meta.worktree.as_deref())
+                })
+                .map(|entry| {
+                    (
+                        entry.meta.id.clone(),
+                        entry.meta.worktree.clone(),
+                        entry.msg_tx.clone(),
+                    )
+                })
+                .collect();
+            drop(sessions);
+
+            let mut hits = Vec::new();
+            let mut histories = Vec::new();
+            for (session_id, worktree, tx) in targets {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if tx
+                    .send(SessionMsg::SearchHistory { reply: reply_tx })
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                let history = match reply_rx.await {
+                    Ok(history) => history,
+                    Err(_) => continue,
+                };
+                histories.push((session_id, worktree, history, None));
+            }
+            // Tombstones already retain a small, bounded plain-text tail. Add
+            // that existing memory to the same off-loop matcher; do not read
+            // recordings or create any new persistent history here.
+            let tombstones: Vec<_> = self
+                .tombs
+                .lock()
+                .await
+                .iter(now_ms())
+                .filter(|(_, tomb)| {
+                    session_search_scope_matches(worktree, tomb.meta.worktree.as_deref())
+                })
+                .map(|(_, tomb)| {
+                    (
+                        tomb.meta.id.clone(),
+                        tomb.meta.worktree.clone(),
+                        tomb.exited_at_ms,
+                        tomb.history_tail.clone(),
+                    )
+                })
+                .collect();
+            let existing: std::collections::HashSet<String> =
+                histories.iter().map(|(id, _, _, _)| id.clone()).collect();
+            for (session_id, worktree, closed_at_ms, lines) in tombstones {
+                if existing.contains(&session_id) {
+                    continue;
+                }
+                let mut history = thegn_core::history::HistoryBuffer::new(lines.len().max(1));
+                for line in lines {
+                    // Tombstones do not retain per-line clocks. The result
+                    // reports the exact close time separately and omits the
+                    // unavailable capture time.
+                    history.push_line_at(line, std::time::SystemTime::UNIX_EPOCH);
+                }
+                histories.push((session_id, worktree, history, Some(closed_at_ms)));
+            }
+            let query = query.to_string();
+            let regex_mode = regex;
+            let max_results = self
+                .config
+                .search
+                .max_results
+                .clamp(1, SESSION_SEARCH_MAX_RESULTS);
+            tokio::task::spawn_blocking(move || {
+                let mut bytes = 0usize;
+                let mut metadata = Vec::with_capacity(histories.len());
+                let mut owned_sources = Vec::with_capacity(histories.len());
+                for (index, (session_id, worktree, history, closed_at_ms)) in
+                    histories.into_iter().enumerate()
+                {
+                    let Ok(pane_id) = u32::try_from(index) else {
+                        break;
+                    };
+                    let label = worktree.as_deref().unwrap_or("workspace").to_string();
+                    metadata.push((session_id, worktree, closed_at_ms));
+                    owned_sources.push((pane_id, label, history));
+                }
+                let sources: Vec<(u32, &str, &thegn_core::history::HistoryBuffer)> = owned_sources
+                    .iter()
+                    .map(|(id, label, history)| (*id, label.as_str(), history))
+                    .collect();
+                let mut engine = thegn_core::search::SearchEngine::new(
+                    thegn_core::search::SearchScope::Workspace,
+                    max_results,
+                );
+                if regex_mode {
+                    engine.queue_mode(thegn_core::search::MatchMode::Regex);
+                }
+                engine.set_query(&query, &sources);
+                if let Some(error) = engine.error() {
+                    return Err(ControlError::InvalidArgument(error.to_string()));
+                }
+                let mut truncated = engine.truncated();
+                for matched in engine.matches() {
+                    let Some((session_id, worktree, closed_at_ms)) =
+                        metadata.get(matched.pane_id as usize)
+                    else {
+                        continue;
+                    };
+                    let captured_at_ms = closed_at_ms
+                        .is_none()
+                        .then(|| {
+                            matched
+                                .captured_at
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .ok()
+                                .map(|duration| {
+                                    duration.as_millis().min(u128::from(u64::MAX)) as u64
+                                })
+                        })
+                        .flatten();
+                    let closed_at_ms = (*closed_at_ms).and_then(|ms| u64::try_from(ms).ok());
+                    let hit = SessionSearchHit {
+                        session_id: session_id.clone(),
+                        worktree: worktree.clone(),
+                        pane: session_id.clone(),
+                        line: redact_session_search_line(&matched.line),
+                        captured_at_ms,
+                        closed_at_ms,
+                    };
+                    if !admit_session_search_hit(&mut hits, &mut bytes, hit)
+                        .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?
+                    {
+                        truncated = true;
+                        break;
+                    }
+                }
+                Ok(SessionSearchReply { hits, truncated })
+            })
+            .await
+            .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?
+        })
+    }
+
+    fn search_tombstones<'a>(
+        &'a self,
+        query: &'a str,
+        worktree: Option<&'a str>,
+        regex: bool,
+    ) -> BoxFuture<'a, ControlResult<TombstoneSearchReply>> {
+        Box::pin(async move {
+            if let Some(worktree) = worktree {
+                self.confine_worktree(worktree).await?;
+            }
+            // A session actor buries its tombstone before removing its live
+            // entry. Hold both maps while taking this snapshot so that overlap
+            // is consistently treated as live and cannot produce an
+            // immediately-unresolvable search result.
+            let sessions = self.sessions.lock().await;
+            let tombstones: Vec<_> = self
+                .tombs
+                .lock()
+                .await
+                .iter(now_ms())
+                .filter(|(id, _)| !sessions.contains_key(*id))
+                .filter(|(_, tomb)| {
+                    session_search_scope_matches(worktree, tomb.meta.worktree.as_deref())
+                })
+                .filter_map(|(_, tomb)| {
+                    let closed_at_ms = u64::try_from(tomb.exited_at_ms).ok()?;
+                    Some((
+                        tomb.meta.id.clone(),
+                        tomb.meta.worktree.clone(),
+                        tomb.meta.program.clone(),
+                        closed_at_ms,
+                        tomb.history_tail.clone(),
+                    ))
+                })
+                .collect();
+            drop(sessions);
+            let query = query.to_string();
+            let regex_mode = regex;
+            let daemon_id = self.daemon_id.clone();
+            let max_results = self
+                .config
+                .search
+                .max_results
+                .clamp(1, SESSION_SEARCH_MAX_RESULTS);
+            tokio::task::spawn_blocking(move || {
+                let mut metadata = Vec::with_capacity(tombstones.len());
+                let mut owned_sources = Vec::with_capacity(tombstones.len());
+                for (index, (session_id, worktree, label, closed_at_ms, lines)) in
+                    tombstones.into_iter().enumerate()
+                {
+                    let Ok(pane_id) = u32::try_from(index) else {
+                        break;
+                    };
+                    let mut history =
+                        thegn_core::history::HistoryBuffer::new(lines.len().max(1));
+                    for line in lines {
+                        history.push_line_at(line, std::time::SystemTime::UNIX_EPOCH);
+                    }
+                    metadata.push((session_id, worktree, label, closed_at_ms));
+                    owned_sources.push((pane_id, history));
+                }
+                let sources: Vec<(u32, &str, &thegn_core::history::HistoryBuffer)> = owned_sources
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (id, history))| (*id, metadata[index].2.as_str(), history))
+                    .collect();
+                let mut engine = thegn_core::search::SearchEngine::new(
+                    thegn_core::search::SearchScope::Workspace,
+                    max_results,
+                );
+                if regex_mode {
+                    engine.queue_mode(thegn_core::search::MatchMode::Regex);
+                }
+                engine.set_query(&query, &sources);
+                if let Some(error) = engine.error() {
+                    return Err(ControlError::InvalidArgument(error.to_string()));
+                }
+                let mut hits = Vec::new();
+                let mut bytes = 0usize;
+                let mut truncated = engine.truncated();
+                for matched in engine.matches() {
+                    let Some((session_id, worktree, label, closed_at_ms)) =
+                        metadata.get(matched.pane_id as usize)
+                    else {
+                        continue;
+                    };
+                    let hit = TombstoneSearchHit {
+                        session_id: session_id.clone(),
+                        worktree: worktree.clone(),
+                        pane: session_id.clone(),
+                        label: label.clone(),
+                        line: redact_session_search_line(&matched.line),
+                        closed_at_ms: *closed_at_ms,
+                        locator: TombstoneMatchLocator {
+                            daemon_id: daemon_id.clone(),
+                            session_id: session_id.clone(),
+                            closed_at_ms: *closed_at_ms,
+                            line_index: matched.line_idx,
+                        },
+                    };
+                    if !admit_tombstone_search_hit(&mut hits, &mut bytes, hit)
+                        .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?
+                    {
+                        truncated = true;
+                        break;
+                    }
+                }
+                Ok(TombstoneSearchReply { hits, truncated })
+            })
+            .await
+            .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?
+        })
+    }
+
+    fn tombstone_replay_tail(
+        &self,
+        locator: TombstoneMatchLocator,
+    ) -> BoxFuture<'_, ControlResult<TombstoneReplayTail>> {
+        Box::pin(async move {
+            if locator.daemon_id != self.daemon_id {
+                return Err(DaemonService::not_found(&locator.session_id));
+            }
+            let sessions = self.sessions.lock().await;
+            if sessions.contains_key(&locator.session_id) {
+                return Err(DaemonService::not_found(&locator.session_id));
+            }
+            let tombstones = self.tombs.lock().await;
+            let Some(tombstone) = tombstones.get(&locator.session_id, now_ms()) else {
+                return Err(DaemonService::not_found(&locator.session_id));
+            };
+            let closed_at_ms = u64::try_from(tombstone.exited_at_ms)
+                .map_err(|_| DaemonService::not_found(&locator.session_id))?;
+            if closed_at_ms != locator.closed_at_ms
+                || locator.line_index >= tombstone.history_tail.len()
+            {
+                return Err(DaemonService::not_found(&locator.session_id));
+            }
+            Ok(TombstoneReplayTail {
+                session_id: locator.session_id,
+                closed_at_ms,
+                lines: tombstone.history_tail.clone(),
+                match_line_index: locator.line_index,
+            })
+        })
     }
 
     fn env_status<'a>(
@@ -2330,23 +3402,30 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn send_typed_input<'a>(
+        &'a self,
+        session: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(async move {
+            // The user's own keystrokes: record them so an injected send to
+            // this pane waits out an unfinished draft (`thegn_core::input_hold`).
+            let now = std::time::Instant::now();
+            if let Some(entry) = self.sessions.lock().await.get_mut(session) {
+                entry.draft.note_keys(&bytes, now);
+            }
+            self.send_input_unheld(session, bytes).await
+        })
+    }
+
     fn send_input<'a>(
         &'a self,
         session: &'a str,
         bytes: Vec<u8>,
     ) -> BoxFuture<'a, ControlResult<()>> {
         Box::pin(async move {
-            // A non-Lead input (the user typing in an adopted pane, or any other
-            // caller) takes the session over: the Lead may no longer type into it.
-            if let Some(entry) = self.sessions.lock().await.get_mut(session)
-                && entry.lead_opener.take().is_some()
-            {
-                tracing::info!(target: "thegn::daemon", session, "non-Lead input: Lead input to this session is now refused");
-            }
-            let tx = self.live_tx(session).await?;
-            tx.send(SessionMsg::Stdin(bytes))
-                .await
-                .map_err(|_| Self::not_found(session))
+            self.wait_for_injected_input(session).await;
+            self.send_input_unheld(session, bytes).await
         })
     }
 
@@ -2357,6 +3436,7 @@ impl ControlApi for DaemonService {
         caller: LeadCaller,
     ) -> BoxFuture<'a, ControlResult<()>> {
         Box::pin(async move {
+            self.wait_for_injected_input(session).await;
             let tx = self.lead_input_precheck(session, &bytes, &caller).await?;
             thegn_svc::control::http::audit_lead_allowed(
                 &caller.pairing_id,
@@ -2382,10 +3462,15 @@ impl ControlApi for DaemonService {
             // Same takeover rule as `send_input`: a sequenced input is never a
             // Lead-confined one, so the user typing through an attach stream
             // takes the session over and the Lead may no longer type into it.
-            if let Some(entry) = self.sessions.lock().await.get_mut(session)
-                && entry.lead_opener.take().is_some()
-            {
-                tracing::info!(target: "thegn::daemon", session, "non-Lead input: Lead input to this session is now refused");
+            // Attach-stream input is the user's own typing: record it so an
+            // injected send to this pane waits out an unfinished draft
+            // (`thegn_core::input_hold`), as `send_typed_input` does.
+            let now = std::time::Instant::now();
+            if let Some(entry) = self.sessions.lock().await.get_mut(session) {
+                entry.draft.note_keys(&bytes, now);
+                if entry.lead_opener.take().is_some() {
+                    tracing::info!(target: "thegn::daemon", session, "non-Lead input: Lead input to this session is now refused");
+                }
             }
             let tx = self.live_tx(session).await?;
             let (reply_tx, reply_rx) = oneshot::channel();
@@ -2510,9 +3595,15 @@ impl ControlApi for DaemonService {
     fn open_worktree<'a>(
         &'a self,
         repo: &'a str,
-        _branch: Option<&'a str>,
+        branch: Option<&'a str>,
     ) -> BoxFuture<'a, ControlResult<()>> {
         Box::pin(async move {
+            if let Some(branch) = branch {
+                thegn_core::identity::validate_path_identity_name(branch, "branch name", true)
+                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+                thegn_core::git_operand::branch_name(branch)
+                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            }
             // Same channel `thegn open` uses: the v37 intents mailbox, drained
             // by a running compositor (~1s). Branch selection is a compositor
             // concern; the intent carries the repo target.
@@ -2939,7 +4030,12 @@ impl ControlApi for DaemonService {
                 })
                 .await
                 .map_err(|e| ControlError::Internal(anyhow::anyhow!("merge task join: {e}")))?
-                .map_err(|e| ControlError::FailedPrecondition(format!("{e:#}")))?;
+                .map_err(|_| {
+                    ControlError::FailedPrecondition(
+                        "remote merge enqueue was refused; verify the worktree and repository state, then retry"
+                            .into(),
+                    )
+                })?;
                 return self
                     .with_db(move |db| crate::merge_ops::commit_remote_enqueue(&cfg, db, &prepared))
                     .await;
@@ -3095,17 +4191,22 @@ impl ControlApi for DaemonService {
                     "remote CI status is unavailable while its sandbox is suspended".into(),
                 ));
             }
-            let key = thegn_core::remote::GitLoc::worktree_cache_key(&path);
+            let worktree_key = thegn_core::remote::GitLoc::worktree_cache_key(&path);
             let branch_path = path.clone();
             let branch_location = location.clone();
             let branch_cfg = self.config.ci.clone();
-            let (branch, context, caps) = tokio::task::spawn_blocking(move || {
+            let (branch, context, caps, repo_root) = tokio::task::spawn_blocking(move || {
                 let loc = thegn_core::remote::GitLoc::from_db(
                     &branch_path.to_string_lossy(),
                     Some(&branch_location),
                 );
                 if loc.is_remote() && thegn_svc::bridge::for_loc(&loc).is_none() {
-                    return (None, None, thegn_svc::control::CiControlCaps::default());
+                    return (
+                        None,
+                        None,
+                        thegn_svc::control::CiControlCaps::default(),
+                        branch_path.clone(),
+                    );
                 }
                 let branch = loc
                     .git_out(&["rev-parse", "--abbrev-ref", "HEAD"])
@@ -3120,16 +4221,28 @@ impl ControlApi for DaemonService {
                         cancel: caps.cancel,
                     })
                     .unwrap_or_default();
-                (branch, context, caps)
+                let repo_root = thegn_core::repo::main_worktree(&branch_path)
+                    .unwrap_or_else(|| branch_path.clone());
+                (branch, context, caps, repo_root)
             })
             .await
             .map_err(|e| ControlError::Internal(anyhow::anyhow!("CI runs task join: {e}")))?;
+            let key = branch
+                .as_deref()
+                .filter(|branch| !branch.is_empty() && *branch != "HEAD")
+                .map(|branch| crate::ci_refresh::repo_branch_ci_cache_key(&repo_root, branch))
+                .unwrap_or_else(|| worktree_key.clone());
             let cached = self
                 .with_db({
                     let key = key.clone();
+                    let worktree_key = worktree_key.clone();
                     move |db| {
                         use thegn_core::store::CacheStore;
-                        db.get_ci_cache_entry(&key)
+                        match db.get_ci_cache_entry(&key)? {
+                            Some(entry) => Ok(Some(entry)),
+                            None if key != worktree_key => db.get_ci_cache_entry(&worktree_key),
+                            None => Ok(None),
+                        }
                     }
                 })
                 .await
@@ -3221,14 +4334,14 @@ impl ControlApi for DaemonService {
                     context: provider_context.clone().unwrap_or_default(),
                 })
             {
-                let key_for_write = key.clone();
+                let path_for_write = path.clone();
                 let branch_for_write = branch.clone();
                 let context_for_write = provider_context.clone();
                 let _ = self
                     .with_db(move |db| {
-                        crate::ci_refresh::put_ci_cache_with_context(
+                        crate::ci_refresh::put_ci_cache_write_through(
                             db,
-                            &key_for_write,
+                            &path_for_write,
                             branch_for_write
                                 .as_deref()
                                 .filter(|branch| !branch.is_empty() && *branch != "HEAD")
@@ -3699,6 +4812,16 @@ impl ControlApi for DaemonService {
                 })
                 .await
                 .map_err(|error| ControlError::Conflict(error.to_string()))?;
+            let source = if request.automation_origin.is_some() {
+                thegn_core::command_authority::Source::Automation
+            } else {
+                thegn_core::command_authority::Source::Mcp
+            };
+            let receipt = super::agent_open::admit_tool_launch(&worktree, &launch, source)
+                .map_err(|error| {
+                    ControlError::Conflict(format!("command admission refused: {error}"))
+                })?;
+            tracing::debug!(command_receipt = %receipt.key, "admitted configured tool launch");
             self.open(OpenSpec {
                 argv: launch.argv,
                 cwd: launch.cwd.map(|path| path.to_string_lossy().into_owned()),
@@ -3936,7 +5059,7 @@ impl ControlApi for DaemonService {
     ) -> BoxFuture<'a, ControlResult<IssueListing>> {
         Box::pin(async move {
             let issues_cfg = self.issue_config_for_repo(repo).await?;
-            let router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
+            let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
             if !router.is_configured() {
                 return Err(ControlError::Unimplemented(
                     "no issue tracker configured (set [issues] providers/accounts)",
@@ -3956,8 +5079,8 @@ impl ControlApi for DaemonService {
         Box::pin(async move {
             let shown_id: String = id.chars().take(256).collect();
             let issues_cfg = self.issue_config_for_repo(repo).await?;
-            refuse_plugin_issue_id(id)?;
-            let router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
+            let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
+            require_live_plugin_issue(&router, id)?;
             let result = match account {
                 Some(account) => {
                     let issue_ref = control_issue_ref(id, account)?;
@@ -3979,8 +5102,12 @@ impl ControlApi for DaemonService {
         Box::pin(async move {
             let shown_id: String = id.chars().take(256).collect();
             let issues_cfg = self.issue_config_for_repo(repo).await?;
-            refuse_plugin_issue_id(id)?;
-            let router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
+            if plugin_issue_namespace(id).is_some() {
+                return Err(ControlError::FailedPrecondition(
+                    "issues.update is not enabled for plugin providers".into(),
+                ));
+            }
+            let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
             match account {
                 Some(account) => {
                     let issue_ref = control_issue_ref(id, account)?;
@@ -4002,8 +5129,12 @@ impl ControlApi for DaemonService {
         Box::pin(async move {
             let shown_id: String = id.chars().take(256).collect();
             let issues_cfg = self.issue_config_for_repo(repo).await?;
-            refuse_plugin_issue_id(id)?;
-            let router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
+            if plugin_issue_namespace(id).is_some() {
+                return Err(ControlError::FailedPrecondition(
+                    "issues.comment is not enabled for plugin providers".into(),
+                ));
+            }
+            let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
             match account {
                 Some(account) => {
                     let issue_ref = control_issue_ref(id, account)?;
@@ -4059,6 +5190,14 @@ impl ControlApi for DaemonService {
         req: thegn_svc::control::DispatchPutReq,
     ) -> BoxFuture<'_, ControlResult<thegn_core::issue::AgentDispatch>> {
         Box::pin(async move {
+            thegn_core::identity::validate_path_identity_name(&req.agent_name, "agent name", false)
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            thegn_core::identity::validate_path_identity_name(
+                req.agent_name.trim(),
+                "agent name",
+                false,
+            )
+            .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
             if let Err(error) =
                 thegn_core::pipeline_report::dispatch_text_field("issue_id", &req.issue_id)
             {
@@ -4297,12 +5436,33 @@ impl ControlApi for DaemonService {
     ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeInfo>> {
         let cfg = self.config.clone();
         Box::pin(async move {
+            if let Some(branch) = req.branch.as_deref() {
+                thegn_core::identity::validate_path_identity_name(branch, "branch name", true)
+                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+                thegn_core::git_operand::branch_name(branch)
+                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            }
+            if let Some(env_name) = req.env_name.as_deref() {
+                thegn_core::identity::validate_path_identity_name(
+                    env_name,
+                    "execution env name",
+                    false,
+                )
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            }
+            if let Some(env_name) = req.env_name.as_deref()
+                && !cfg.env.contains_key(env_name)
+            {
+                return Err(ControlError::InvalidArgument(format!(
+                    "unknown execution env `{env_name}`"
+                )));
+            }
             // Resolve the branch to link/create up front: an issue id needs the
             // provider's `branch_hint`, which is an async router read, so it
             // cannot happen inside `spawn_blocking`.
             let issue = req.issue.clone().filter(|s| !s.is_empty());
             let seed = match (&req.branch, &issue) {
-                (Some(b), _) if !b.trim().is_empty() => b.trim().to_string(),
+                (Some(b), _) => b.to_string(),
                 (_, Some(id)) => {
                     // Repo-resolved issues, so the repo overlay's restrictions
                     // and pins (account filter, team id) apply. The overlay can
@@ -4325,10 +5485,13 @@ impl ControlApi for DaemonService {
                     .map_err(|e| {
                         ControlError::Internal(anyhow::anyhow!("worktrees.create: {e}"))
                     })?;
-                    refuse_plugin_issue_id(id)?;
-                    let router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
-                    let detail = router.get_issue(id).await.map_err(|e| {
-                        ControlError::Internal(anyhow::anyhow!("worktrees.create {id}: {e}"))
+                    let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
+                    require_live_plugin_issue(&router, id)?;
+                    let detail = router.get_issue(id).await.map_err(|e| match e {
+                        thegn_svc::issue::IssueError::NotConfigured => unavailable_plugin_issue(id),
+                        error => ControlError::Internal(anyhow::anyhow!(
+                            "worktrees.create {id}: {error}"
+                        )),
                     })?;
                     thegn_core::issue::issue_branch_seed(
                         detail.issue.branch_hint.as_deref(),
@@ -4341,6 +5504,8 @@ impl ControlApi for DaemonService {
                     ));
                 }
             };
+            thegn_core::git_operand::branch_name(&seed)
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
             let repo_hint = req.repo.clone();
             // The caller's `base`, else its template's: an unknown template is
             // refused before anything runs, and the ref is verified against the
@@ -4514,6 +5679,16 @@ impl ControlApi for DaemonService {
             // A new worktree changes what `worktrees` lists and which panel
             // ids exist, whether or not anyone follows `worktrees`.
             self.views.roster_changed();
+            if let Some(env_name) = req.env_name.as_deref() {
+                let path = wt_str.clone();
+                let env_name = env_name.to_string();
+                self.with_db(move |db| {
+                    use thegn_core::store::WorkspaceStore;
+                    db.set_worktree_env(&path, &env_name)?;
+                    Ok(())
+                })
+                .await?;
+            }
             Ok(thegn_svc::control::WorktreeInfo {
                 id: super::views::worktree_id(&wt_str),
                 path: wt_str,
@@ -4790,6 +5965,119 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn zone_list(
+        &self,
+        req: thegn_svc::control::ZoneListReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ZoneListReply>> {
+        Box::pin(async move {
+            let repo = match req.repo {
+                Some(repo) => {
+                    let path = std::path::PathBuf::from(&repo);
+                    if !path.is_absolute() {
+                        return Err(ControlError::InvalidArgument(
+                            "zones.list repo path must be absolute".into(),
+                        ));
+                    }
+                    Some(
+                        tokio::task::spawn_blocking(move || thegn_core::repo::main_worktree(&path))
+                            .await
+                            .map_err(|error| {
+                                ControlError::Internal(anyhow::anyhow!("zones.list: {error}"))
+                            })?
+                            .ok_or_else(|| {
+                                ControlError::NotFound("repo is not a git repository".into())
+                            })?
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                }
+                None => None,
+            };
+            self.with_db(move |db| {
+                use thegn_core::store::ZoneStore;
+                let zones = db.list_zones()?.into_iter().map(|row| row.name).collect();
+                let current = repo
+                    .as_deref()
+                    .map(|repo| {
+                        db.zone_of_workspace(repo)
+                            .map(|row| row.map(|row| row.name))
+                    })
+                    .transpose()?
+                    .flatten();
+                Ok(thegn_svc::control::ZoneListReply { zones, current })
+            })
+            .await
+        })
+    }
+
+    fn zone_assign(
+        &self,
+        req: thegn_svc::control::ZoneAssignReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ZoneAssignReply>> {
+        Box::pin(async move {
+            let zone = req.action()?.map(str::to_owned);
+            let path = std::path::PathBuf::from(&req.repo);
+            if !path.is_absolute() {
+                return Err(ControlError::InvalidArgument(
+                    "zones.assign repo path must be absolute".into(),
+                ));
+            }
+            let repo = tokio::task::spawn_blocking(move || thegn_core::repo::main_worktree(&path))
+                .await
+                .map_err(|error| ControlError::Internal(anyhow::anyhow!("zones.assign: {error}")))?
+                .ok_or_else(|| ControlError::NotFound("repo is not a git repository".into()))?
+                .to_string_lossy()
+                .into_owned();
+            let label = std::path::Path::new(&repo)
+                .file_name()
+                .map(|part| part.to_string_lossy().into_owned())
+                .unwrap_or_else(|| repo.clone());
+            let reply_repo = repo.clone();
+            let zone_for_write = zone.clone();
+            self.with_db(move |db| {
+                use thegn_core::store::{WorkspaceStore, ZoneStore};
+                db.transaction_immediate(|db| {
+                    let current = db.zone_of_workspace(&repo)?.map(|row| row.name);
+                    let plan =
+                        crate::zone_ui::assign_plan(current.as_deref(), zone_for_write.as_deref());
+                    if plan == crate::zone_ui::AssignPlan::MayWiden && !req.confirm_widen {
+                        anyhow::bail!("zone change may widen policy; confirm_widen must be true");
+                    }
+                    let zone_id = match zone_for_write.as_deref() {
+                        Some(zone) => Some(
+                            db.list_zones()?
+                                .into_iter()
+                                .find(|row| row.name == zone)
+                                .map(|row| row.zone_id)
+                                .ok_or_else(|| anyhow::anyhow!("zone {zone} no longer exists"))?,
+                        ),
+                        None => None,
+                    };
+                    if zone_id.is_some()
+                        && !db.workspaces()?.iter().any(|row| row.repo_path == repo)
+                    {
+                        db.put_workspace(&repo, &label, "repo")?;
+                    }
+                    db.assign_workspace_zone(&repo, zone_id)
+                })
+            })
+            .await
+            .map_err(|error| match error {
+                ControlError::Internal(inner) if inner.to_string().contains("confirm_widen") => {
+                    ControlError::FailedPrecondition(inner.to_string())
+                }
+                ControlError::Internal(inner) if inner.to_string().contains("no longer exists") => {
+                    ControlError::NotFound(inner.to_string())
+                }
+                other => other,
+            })?;
+            Ok(thegn_svc::control::ZoneAssignReply {
+                repo: reply_repo,
+                zone,
+            })
+        })
+    }
+
     /// `agent.sessions`: a bounded filesystem scan of each harness's local
     /// session store. Off the runtime's worker threads (`spawn_blocking`) — it
     /// reads potentially many transcript heads. The DB supplies the tracked
@@ -4934,9 +6222,374 @@ fn merge_queue_control_error(error: anyhow::Error) -> ControlError {
     }
 }
 
+fn redact_session_search_line(line: &str) -> String {
+    thegn_core::log_redact::redact_text_line(line)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn stale_initial_layout_update_is_rejected_before_snapshot_creation() {
+        let stale_epoch = LayoutUpdate {
+            session_id: "session".into(),
+            expected_epoch: "previous-daemon".into(),
+            expected_sequence: 0,
+            panes: vec!["session".into()],
+        };
+        assert!(matches!(
+            DaemonService::check_initial_layout_update(&stale_epoch, "current-daemon"),
+            Err(ControlError::Conflict(_))
+        ));
+
+        let stale_sequence = LayoutUpdate {
+            expected_epoch: "current-daemon".into(),
+            expected_sequence: 1,
+            ..stale_epoch.clone()
+        };
+        assert!(matches!(
+            DaemonService::check_initial_layout_update(&stale_sequence, "current-daemon"),
+            Err(ControlError::Conflict(_))
+        ));
+
+        let initial = LayoutUpdate {
+            expected_epoch: "current-daemon".into(),
+            expected_sequence: 0,
+            ..stale_epoch
+        };
+        assert!(DaemonService::check_initial_layout_update(&initial, "current-daemon").is_ok());
+    }
+
+    #[test]
+    fn session_search_scope_filters_worktree() {
+        assert!(session_search_scope_matches(None, Some("/one")));
+        assert!(session_search_scope_matches(Some("/one"), Some("/one")));
+        assert!(session_search_scope_matches(
+            Some("/one"),
+            Some("/one/subdir")
+        ));
+        assert!(!session_search_scope_matches(Some("/two"), Some("/one")));
+        assert!(!session_search_scope_matches(
+            Some("/one"),
+            Some("/one-other")
+        ));
+        assert!(!session_search_scope_matches(Some("/one"), None));
+    }
+
+    #[tokio::test]
+    async fn session_search_includes_recent_tombstone_history() {
+        let (svc, _) = service(0);
+        let mut tomb = super::super::tombstone::tests::tomb("closed-pane", Some(0));
+        tomb.exited_at_ms = now_ms();
+        tomb.history_tail = vec!["unique-marker-123".into()];
+        svc.tombs
+            .lock()
+            .await
+            .insert("closed-pane".into(), tomb, now_ms());
+
+        let reply = svc
+            .search_sessions("unique-marker-123", None, false)
+            .await
+            .expect("tombstone history search");
+
+        assert_eq!(reply.hits.len(), 1);
+        assert_eq!(reply.hits[0].session_id, "closed-pane");
+        assert_eq!(reply.hits[0].line, "unique-marker-123");
+        assert_eq!(reply.hits[0].captured_at_ms, None);
+        assert!(reply.hits[0].closed_at_ms.is_some());
+
+        let other_worktree = svc
+            .search_sessions("unique-marker-123", Some("/wt/other"), false)
+            .await
+            .expect("worktree-scoped tombstone search");
+        assert!(other_worktree.hits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tombstone_search_returns_a_locator_that_replays_at_the_match() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (svc, _) = service(0);
+        let session = svc
+            .open(OpenSpec {
+                argv: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "printf 'before marker\\nunique-marker-123\\nafter\\n'; exit 0".into(),
+                ],
+                rows: 24,
+                cols: 80,
+                ..Default::default()
+            })
+            .await
+            .expect("open marker pane");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let closed_at_ms = loop {
+            let closed_at_ms = {
+                let tombs = svc.tombs.lock().await;
+                tombs.get(&session.id, now_ms()).map(|tomb| {
+                    u64::try_from(tomb.exited_at_ms).expect("positive close timestamp")
+                })
+            };
+            if let Some(closed_at_ms) = closed_at_ms {
+                break closed_at_ms;
+            }
+            assert!(std::time::Instant::now() < deadline, "pane exits and is retained");
+            tokio::task::yield_now().await;
+        };
+
+        let reply = svc
+            .search_tombstones("unique-marker-123", None, false)
+            .await
+            .expect("tombstone history search");
+
+        assert_eq!(reply.hits.len(), 1);
+        let hit = &reply.hits[0];
+        assert_eq!(hit.session_id, session.id);
+        assert_eq!(hit.pane, session.id);
+        assert_eq!(hit.label, session.program);
+        assert_eq!(hit.line, "unique-marker-123");
+        assert_eq!(hit.closed_at_ms, closed_at_ms);
+        assert_eq!(hit.locator.closed_at_ms, hit.closed_at_ms);
+        let replay = svc
+            .tombstone_replay_tail(hit.locator.clone())
+            .await
+            .expect("retained replay tail");
+        assert_eq!(replay.lines[replay.match_line_index], hit.line);
+    }
+
+    #[tokio::test]
+    async fn tombstone_search_hides_live_overlap_then_resolves_after_removal() {
+        let (svc, _) = service(0);
+        let now = now_ms();
+        let mut tomb = super::super::tombstone::tests::tomb("closed-pane", Some(0));
+        tomb.exited_at_ms = now;
+        tomb.history_tail = vec!["overlap-marker".into()];
+        svc.tombs
+            .lock()
+            .await
+            .insert("closed-pane".into(), tomb, now);
+        let (msg_tx, _msg_rx) = mpsc::channel(1);
+        let mut live = shutdown_test_entry(msg_tx);
+        live.meta.id = "closed-pane".into();
+        svc.sessions
+            .lock()
+            .await
+            .insert("closed-pane".into(), live);
+        let locator = TombstoneMatchLocator {
+            daemon_id: svc.daemon_id.clone(),
+            session_id: "closed-pane".into(),
+            closed_at_ms: u64::try_from(now).expect("positive close timestamp"),
+            line_index: 0,
+        };
+
+        let overlap = svc
+            .search_tombstones("overlap-marker", None, false)
+            .await
+            .expect("search during the staged overlap");
+        assert!(overlap.hits.is_empty());
+        assert!(matches!(
+            svc.tombstone_replay_tail(locator).await,
+            Err(ControlError::NotFound(_))
+        ));
+
+        svc.sessions.lock().await.remove("closed-pane");
+        let closed = svc
+            .search_tombstones("overlap-marker", None, false)
+            .await
+            .expect("search after live removal");
+        let hit = closed.hits.first().expect("closed hit becomes visible");
+        let replay = svc
+            .tombstone_replay_tail(hit.locator.clone())
+            .await
+            .expect("returned locator resolves after live removal");
+        assert_eq!(replay.lines[replay.match_line_index], "overlap-marker");
+    }
+
+    #[tokio::test]
+    async fn tombstone_search_and_lookup_stay_inside_the_active_profile() {
+        let (mut profile_a, _) = service(0);
+        let (mut profile_b, _) = service(0);
+        profile_a.daemon_id = "daemon-a".into();
+        profile_b.daemon_id = "daemon-b".into();
+        let now = now_ms();
+        let closed_at_ms = u64::try_from(now).expect("positive wall clock");
+        let mut tomb_a = super::super::tombstone::tests::tomb("shared-pane", Some(0));
+        tomb_a.exited_at_ms = now;
+        tomb_a.history_tail = vec!["profile-a-marker".into()];
+        let mut tomb_b = super::super::tombstone::tests::tomb("shared-pane", Some(0));
+        tomb_b.exited_at_ms = now;
+        tomb_b.history_tail = vec!["profile-b-marker".into()];
+        profile_a
+            .tombs
+            .lock()
+            .await
+            .insert("shared-pane".into(), tomb_a, now);
+        profile_b
+            .tombs
+            .lock()
+            .await
+            .insert("shared-pane".into(), tomb_b, now);
+
+        let profile_a_hit = profile_a
+            .search_tombstones("profile-a-marker", None, false)
+            .await
+            .expect("search in profile A");
+        let profile_b_hit = profile_b
+            .search_tombstones("profile-b-marker", None, false)
+            .await
+            .expect("search in profile B");
+        assert_eq!(profile_a_hit.hits[0].closed_at_ms, closed_at_ms);
+        assert_eq!(profile_b_hit.hits[0].closed_at_ms, closed_at_ms);
+        assert_eq!(
+            profile_a_hit.hits[0].session_id,
+            profile_b_hit.hits[0].session_id
+        );
+        assert_eq!(
+            profile_a_hit.hits[0].locator.line_index,
+            profile_b_hit.hits[0].locator.line_index
+        );
+        assert_eq!(profile_b_hit.hits[0].line, "profile-b-marker");
+        let own_replay = profile_b
+            .tombstone_replay_tail(profile_b_hit.hits[0].locator.clone())
+            .await
+            .expect("profile B accepts its own locator");
+        assert_eq!(own_replay.lines[0], "profile-b-marker");
+        assert!(matches!(
+            profile_b
+                .tombstone_replay_tail(profile_a_hit.hits[0].locator.clone())
+                .await,
+            Err(ControlError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn tombstone_replay_lookup_refuses_expired_and_mismatched_locators() {
+        let (svc, _) = service(0);
+        let now = now_ms();
+        let mut tomb = super::super::tombstone::tests::tomb("expired-pane", Some(0));
+        tomb.exited_at_ms = now;
+        tomb.history_tail = vec!["expired-distinctive-marker".into()];
+        svc.tombs.lock().await.insert(
+            "expired-pane".into(),
+            tomb,
+            now - super::super::tombstone::TOMBSTONE_TTL_MS - 1,
+        );
+        let expired = TombstoneMatchLocator {
+            daemon_id: svc.daemon_id.clone(),
+            session_id: "expired-pane".into(),
+            closed_at_ms: u64::try_from(now).expect("positive wall clock"),
+            line_index: 0,
+        };
+        assert!(matches!(
+            svc.tombstone_replay_tail(expired).await,
+            Err(ControlError::NotFound(_))
+        ));
+        let expired_search = svc
+            .search_tombstones("expired-distinctive-marker", None, false)
+            .await
+            .expect("expired tombstones are omitted from search");
+        assert!(expired_search.hits.is_empty());
+
+        let mut tomb = super::super::tombstone::tests::tomb("changed-pane", Some(0));
+        tomb.exited_at_ms = now;
+        tomb.history_tail = vec!["retained line".into()];
+        svc.tombs
+            .lock()
+            .await
+            .insert("changed-pane".into(), tomb, now);
+        let mismatched = TombstoneMatchLocator {
+            daemon_id: svc.daemon_id.clone(),
+            session_id: "changed-pane".into(),
+            closed_at_ms: u64::try_from(now - 1).expect("positive wall clock"),
+            line_index: 0,
+        };
+        assert!(matches!(
+            svc.tombstone_replay_tail(mismatched).await,
+            Err(ControlError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn session_search_redacts_secret_shaped_text() {
+        let line = redact_session_search_line("Authorization: Bearer ghp_123456789012345678901234");
+        assert!(line.contains(thegn_core::log_redact::REDACTED));
+        assert!(!line.contains("ghp_123456789012345678901234"));
+    }
+
+    #[test]
+    fn session_search_output_is_bounded_and_reports_truncation() {
+        let mut hits = Vec::new();
+        let mut bytes = 0;
+        let mut truncated = false;
+        for index in 0..SESSION_SEARCH_MAX_RESULTS + 1 {
+            let hit = SessionSearchHit {
+                session_id: "s".into(),
+                worktree: None,
+                pane: "s".into(),
+                line: format!("line {index}"),
+                captured_at_ms: Some(1),
+                closed_at_ms: None,
+            };
+            if !admit_session_search_hit(&mut hits, &mut bytes, hit).unwrap() {
+                truncated = true;
+                assert_eq!(hits.len(), SESSION_SEARCH_MAX_RESULTS);
+                break;
+            }
+        }
+        assert_eq!(hits.len(), SESSION_SEARCH_MAX_RESULTS);
+        assert!(bytes <= SESSION_SEARCH_MAX_BYTES);
+        assert!(truncated);
+        let reply = SessionSearchReply {
+            hits: hits.clone(),
+            truncated,
+        };
+        let json = serde_json::to_value(reply).unwrap();
+        assert_eq!(json["truncated"], true);
+        assert_eq!(json["hits"][0]["session_id"], "s");
+        assert!(json["hits"][0].get("worktree").is_some());
+        assert!(json["hits"][0].get("pane").is_some());
+        assert!(json["hits"][0].get("line").is_some());
+        assert!(json["hits"][0].get("captured_at_ms").is_some());
+
+        assert!(
+            !admit_session_search_hit(
+                &mut hits,
+                &mut bytes,
+                SessionSearchHit {
+                    session_id: "s".into(),
+                    worktree: None,
+                    pane: "s".into(),
+                    line: "overflow".into(),
+                    captured_at_ms: None,
+                    closed_at_ms: None,
+                },
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn session_search_byte_limit_cuts_a_large_line() {
+        let mut hits = Vec::new();
+        let mut bytes = 0;
+        let admitted = admit_session_search_hit(
+            &mut hits,
+            &mut bytes,
+            SessionSearchHit {
+                session_id: "s".into(),
+                worktree: None,
+                pane: "s".into(),
+                line: "x".repeat(SESSION_SEARCH_MAX_BYTES),
+                captured_at_ms: None,
+                closed_at_ms: None,
+            },
+        )
+        .unwrap();
+        assert!(!admitted);
+        assert!(hits.is_empty());
+        assert_eq!(bytes, 0);
+    }
 
     #[test]
     fn taken_or_refuse_errors_on_non_repo() {
@@ -4966,7 +6619,52 @@ pub(crate) mod tests {
             recipe: None,
             process: None,
             lead_opener: None,
+            draft: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn typed_attach_input_opens_and_enter_clears_the_daemon_draft() {
+        let (svc, _rx) = service(0);
+        let (msg_tx, _msg_rx) = mpsc::channel(4);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), shutdown_test_entry(msg_tx));
+
+        svc.send_typed_input("s1", b"draft".to_vec()).await.unwrap();
+        assert!(svc.sessions.lock().await["s1"].draft.draft_open());
+
+        svc.send_typed_input("s1", b"\r".to_vec()).await.unwrap();
+        assert!(!svc.sessions.lock().await["s1"].draft.draft_open());
+    }
+
+    #[tokio::test]
+    async fn direct_injected_send_waits_for_draft_quiet() {
+        let mut config = thegn_core::config::Config::default();
+        config.daemon.input_hold_quiet_secs = 1;
+        let (svc, _rx) = service_with_config(0, config);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), shutdown_test_entry(msg_tx));
+
+        svc.send_typed_input("s1", b"draft".to_vec()).await.unwrap();
+        assert!(matches!(msg_rx.recv().await, Some(SessionMsg::Stdin(bytes)) if bytes == b"draft"));
+
+        let send = tokio::spawn(async move { svc.send_input("s1", b"injected".to_vec()).await });
+        assert!(matches!(
+            msg_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), msg_rx.recv())
+                .await
+                .unwrap(),
+            Some(SessionMsg::Stdin(bytes)) if bytes == b"injected"
+        ));
+        send.await.unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -5160,6 +6858,58 @@ pub(crate) mod tests {
         assert!(!svc.accepting.load(std::sync::atomic::Ordering::Acquire));
 
         svc.shutdown_sessions().await;
+        assert!(svc.sessions.lock().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_actor_registration_and_does_not_advance_the_clock() {
+        let (svc, _rx) = service(0);
+        let svc = Arc::new(svc);
+        let (msg_tx, mut msg_rx) = mpsc::channel(1);
+        let mut registration = svc.actor_tasks.lock().await;
+        svc.sessions
+            .lock()
+            .await
+            .insert("registering".into(), shutdown_test_entry(msg_tx));
+        let shutdown_service = Arc::clone(&svc);
+        let shutdown = tokio::spawn(async move { shutdown_service.shutdown_sessions().await });
+        tokio::task::yield_now().await;
+        assert!(
+            !shutdown.is_finished(),
+            "shutdown must wait for registration"
+        );
+        let sessions = Arc::clone(&svc.sessions);
+        let actor = tokio::spawn(async move {
+            if matches!(msg_rx.recv().await, Some(SessionMsg::Kill)) {
+                sessions.lock().await.remove("registering");
+            }
+        });
+        registration.push(actor);
+        drop(registration);
+
+        let started = tokio::time::Instant::now();
+        shutdown.await.expect("shutdown task completes");
+
+        assert_eq!(tokio::time::Instant::now(), started);
+        assert!(svc.sessions.lock().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_clears_a_live_entry_left_by_an_exited_actor() {
+        let (svc, _rx) = service(0);
+        let (msg_tx, mut msg_rx) = mpsc::channel(1);
+        svc.sessions
+            .lock()
+            .await
+            .insert("orphaned".into(), shutdown_test_entry(msg_tx));
+        svc.actor_tasks.lock().await.push(tokio::spawn(async move {
+            drop(msg_rx.recv().await);
+        }));
+
+        let started = tokio::time::Instant::now();
+        svc.shutdown_sessions().await;
+
+        assert_eq!(tokio::time::Instant::now(), started);
         assert!(svc.sessions.lock().await.is_empty());
     }
 
@@ -5388,6 +7138,7 @@ pub(crate) mod tests {
             worktree: Some(worktree.into()),
             agent: Some(thegn_svc::control::AgentLaunch {
                 agent: "coder".into(),
+                backend: None,
                 prompt: "review".into(),
                 headless: None,
                 bind_worktree: false,
@@ -5424,6 +7175,37 @@ pub(crate) mod tests {
             "/not/registered",
         );
         assert!(svc.list_sessions().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn lead_confined_dispatch_cannot_rebind_a_synthetic_worktree() {
+        use thegn_core::store::WorkspaceStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let worktree = repo.join("feature");
+        let svc = service_with_registered(&repo, &worktree).await;
+        let worktree = worktree.to_string_lossy().into_owned();
+        svc.with_db({
+            let worktree = worktree.clone();
+            move |db| db.set_worktree_agent(&worktree, "existing-owner")
+        })
+        .await
+        .unwrap();
+
+        let mut dispatch = lead_agent_spec(&worktree);
+        dispatch.agent.as_mut().unwrap().bind_worktree = true;
+        expect_lead_refusal(
+            svc.open_confined(dispatch, lead_caller()).await,
+            "bind_worktree",
+        );
+
+        assert!(svc.list_sessions().await.unwrap().is_empty());
+        let bound = svc
+            .with_db(move |db| db.worktree_agent(&worktree))
+            .await
+            .unwrap();
+        assert_eq!(bound.as_deref(), Some("existing-owner"));
     }
 
     #[tokio::test]
@@ -5718,6 +7500,30 @@ pub(crate) mod tests {
             run_id: "7".into(),
         });
         expect_lead_refusal(svc.open(spec).await, "/not/registered");
+        assert!(svc.list_sessions().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn lead_authored_native_open_without_roster_is_refused_before_spawn() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let worktree = repo.join("feature");
+        let svc = service_with_registered(&repo, &worktree).await;
+        let worktree = worktree.to_string_lossy().into_owned();
+        let mut spec = lead_agent_spec(&worktree);
+        spec.automation_origin = Some(thegn_svc::control::AutomationOrigin {
+            root_event_id: "event-1".into(),
+            rule_id: "lead:nightly".into(),
+            run_id: "run-1".into(),
+        });
+
+        let error = svc.open(spec).await.expect_err("roster is mandatory");
+        assert!(matches!(&error, ControlError::Conflict(_)), "{error:?}");
+        // The public conflict response is deliberately generic; the typed
+        // conflict plus the empty session list proves refusal happened before
+        // spawn without exposing roster/database details.
+        assert!(format!("{error:#}").contains("could not complete"));
         assert!(svc.list_sessions().await.unwrap().is_empty());
     }
 
@@ -6321,30 +8127,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_refuses_plugin_issue_ids_with_failed_precondition() {
-        let (svc, _rx) = service(0);
-        let patch = thegn_core::issue::IssuePatch::default();
-        for result in [
-            svc.issues_get("plugin:demo:1", None, None)
-                .await
-                .map(|_| ()),
-            svc.issues_update("plugin:demo:1", &patch, None, None)
-                .await
-                .map(|_| ()),
-            svc.issues_comment("plugin:demo:1", "hello", None, None)
-                .await,
-        ] {
-            match result.unwrap_err() {
-                ControlError::FailedPrecondition(message) => {
-                    assert!(message.contains("TUI process hosting the plugin"));
-                    assert!(message.contains("plugin:demo:1"));
-                }
-                error => panic!("expected plugin issue refusal, got {error:?}"),
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn issues_account_unknown_is_invalid_argument_without_a_backend_call() {
         let (svc, _rx) = service(0);
         let patch = thegn_core::issue::IssuePatch::default();
@@ -6385,13 +8167,21 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn issues_account_keeps_the_plugin_refusal_first() {
-        let (svc, _rx) = service(0);
-        let result = svc.issues_get("plugin:demo:1", None, Some("work")).await;
-        assert!(
-            matches!(result, Err(ControlError::FailedPrecondition(message)) if message.contains("TUI process hosting the plugin"))
-        );
+    #[test]
+    fn control_issue_ref_preserves_plugin_provider_namespace() {
+        let issue_ref = control_issue_ref("plugin:demo:issue-1", "plugin-demo").unwrap();
+        assert_eq!(issue_ref.provider, "plugin:demo");
+        assert_eq!(issue_ref.account, "plugin-demo");
+        assert_eq!(issue_ref.id, "plugin:demo:issue-1");
+    }
+
+    #[test]
+    fn unavailable_plugin_issue_keeps_default_precondition_error() {
+        assert!(matches!(
+            unavailable_plugin_issue("plugin:missing:issue-1"),
+            ControlError::FailedPrecondition(message)
+                if message.contains("plugin issue provider is unavailable")
+        ));
     }
 
     #[tokio::test]
@@ -6407,20 +8197,118 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn worktree_create_refuses_plugin_issue_ids_with_failed_precondition() {
+    async fn worktree_create_rejects_option_like_branch_before_repository_work() {
         let (svc, _rx) = service(0);
-        let req = thegn_svc::control::WorktreeCreateReq {
-            issue: Some("plugin:demo:1".into()),
-            ..Default::default()
-        };
+        let result = svc
+            .worktree_create(thegn_svc::control::WorktreeCreateReq {
+                branch: Some("--help".into()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(&result, Err(ControlError::InvalidArgument(message)) if message.contains("branch name")),
+            "option-like branch reached repository lookup: {result:?}"
+        );
+    }
 
-        match svc.worktree_create(req).await.unwrap_err() {
-            ControlError::FailedPrecondition(message) => {
-                assert!(message.contains("TUI process hosting the plugin"));
-                assert!(message.contains("plugin:demo:1"));
-            }
-            error => panic!("expected plugin issue refusal, got {error:?}"),
+    #[tokio::test]
+    async fn worktree_create_rejects_raw_malformed_branch_and_configured_unsafe_env() {
+        let mut config = thegn_core::config::Config::default();
+        config.env.insert("../build".into(), Default::default());
+        let (svc, _rx) = service_with_config(0, config);
+        for req in [
+            thegn_svc::control::WorktreeCreateReq {
+                branch: Some("\n".into()),
+                issue: Some("linear:THE-1".into()),
+                ..Default::default()
+            },
+            thegn_svc::control::WorktreeCreateReq {
+                env_name: Some("../build".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                svc.worktree_create(req).await,
+                Err(ControlError::InvalidArgument(_))
+            ));
         }
+    }
+
+    #[tokio::test]
+    async fn worktree_open_rejects_option_like_branch_before_writing_intent() {
+        let (svc, _rx) = service(0);
+        let result = svc.open_worktree("/repo", Some("-branch")).await;
+        assert!(
+            matches!(result, Err(ControlError::InvalidArgument(message)) if message.contains("branch name"))
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_put_rejects_unsafe_agent_name_before_storage() {
+        let (svc, _rx) = service(0);
+        for agent_name in ["../agent", " -agent"] {
+            let result = svc
+                .dispatch_put(thegn_svc::control::DispatchPutReq {
+                    agent_name: agent_name.into(),
+                    ..Default::default()
+                })
+                .await;
+            assert!(
+                matches!(result, Err(ControlError::InvalidArgument(message)) if message.contains("agent name"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture git command")]
+    async fn worktree_create_persists_the_selected_execution_env() {
+        use thegn_core::store::WorkspaceStore;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ][..],
+        ] {
+            let output = thegn_core::util::git_cmd(repo.path())
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let mut config = thegn_core::config::Config::default();
+        config.env.insert("build".into(), Default::default());
+        let (svc, _rx) = service_with_config(0, config);
+        let info = svc
+            .worktree_create(thegn_svc::control::WorktreeCreateReq {
+                repo: Some(repo.path().to_string_lossy().into_owned()),
+                branch: Some("env-selection-test".into()),
+                env_name: Some("build".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("create worktree");
+
+        assert_eq!(
+            svc.db.lock().unwrap().worktree_env(&info.path).unwrap(),
+            Some("build".into())
+        );
     }
 
     #[test]
@@ -6530,7 +8418,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn ci_logs_reply_reports_whether_the_redactor_changed_the_cached_text() {
-        let worktree = tempfile::tempdir().unwrap();
+        let worktree = github_origin_worktree();
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
         let (service, _) = service(0);
         let repo_path = worktree.path().display().to_string();
         let worktree_path = repo_path.clone();
@@ -6563,6 +8453,7 @@ pub(crate) mod tests {
             10,
         );
         changed.head_sha = "known-head".into();
+        changed.context = TEST_CI_CONTEXT.into();
         let mut unchanged = thegn_core::ci_log::CiLogEntry::new(
             cache_key.clone(),
             "1",
@@ -6574,6 +8465,7 @@ pub(crate) mod tests {
             10,
         );
         unchanged.head_sha = "known-head".into();
+        unchanged.context = TEST_CI_CONTEXT.into();
         service
             .with_db(move |db| {
                 use thegn_core::store::CacheStore;
@@ -6610,6 +8502,7 @@ pub(crate) mod tests {
             10,
         );
         legacy.head_sha = "known-head".into();
+        legacy.context = TEST_CI_CONTEXT.into();
         legacy.redaction_changed = None;
         service
             .with_db(move |db| {
@@ -6630,7 +8523,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn ci_logs_cache_hit_does_not_widen_past_configured_line_policy() {
-        let worktree = tempfile::tempdir().unwrap();
+        let worktree = github_origin_worktree();
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
         let config = thegn_core::config::Config {
             ci: thegn_core::config_ci::CiConfig {
                 log_tail_lines: 3,
@@ -6665,6 +8560,7 @@ pub(crate) mod tests {
         let mut entry =
             thegn_core::ci_log::CiLogEntry::new(cache_key, "1", "2", "job", &text, 8, 4096, 10);
         entry.head_sha = "known-head".into();
+        entry.context = TEST_CI_CONTEXT.into();
         service
             .with_db(move |db| {
                 use thegn_core::store::CacheStore;
@@ -6860,7 +8756,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn ci_logs_waits_for_an_inflight_fetch_then_serves_the_cache() {
-        let worktree = tempfile::tempdir().unwrap();
+        let worktree = github_origin_worktree();
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
         let config = thegn_core::config::Config {
             ci: thegn_core::config_ci::CiConfig {
                 log_tail_lines: 3,
@@ -6902,6 +8800,7 @@ pub(crate) mod tests {
         let mut entry =
             thegn_core::ci_log::CiLogEntry::new(cache_key, "1", "2", "job", &text, 8, 4096, 10);
         entry.head_sha = "known-head".into();
+        entry.context = TEST_CI_CONTEXT.into();
         let call = service.ci_logs(worktree.path().to_str().unwrap(), "1", "2", Some(20));
         tokio::pin!(call);
         assert!(
@@ -6928,6 +8827,29 @@ pub(crate) mod tests {
         );
     }
 
+    /// Provider context of the fixture origin below. Cached CI rows are served
+    /// only when the worktree's current provider context is known and equal.
+    const TEST_CI_CONTEXT: &str = "github:github.com/o/b#account:41";
+
+    /// A real git worktree whose `origin` is a GitHub URL, so the daemon can
+    /// resolve a provider context for it.
+    #[expect(clippy::disallowed_methods)] // deterministic real-Git fixture, test only
+    fn github_origin_worktree() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q", "-b", "feature"][..],
+            &["remote", "add", "origin", "https://github.com/o/b.git"][..],
+        ] {
+            let status = thegn_core::util::git_cmd(dir.path())
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        dir
+    }
+
     /// Build a service with an in-memory DB and no live sessions — enough to
     /// exercise the lease bookkeeping glue (`on_session_idle` / `on_session_busy`)
     /// in isolation from the PTY actors, which is exactly the untested seam.
@@ -6947,7 +8869,10 @@ pub(crate) mod tests {
         let svc = DaemonService {
             daemon_id: "d0".into(),
             sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            shared_layouts: Arc::new(Mutex::new(HashMap::new())),
+            layout_owners: Arc::new(Mutex::new(HashMap::new())),
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            shutdown_serial: tokio::sync::Mutex::new(()),
             accepting: std::sync::atomic::AtomicBool::new(true),
             tombs: Arc::new(tokio::sync::Mutex::new(Graveyard::new(
                 super::super::tombstone::MAX_TOMBSTONES,
@@ -7056,6 +8981,72 @@ pub(crate) mod tests {
             "x".into(),
         )]);
         assert!(matches!(dispatch_row_of(&invalid), Some(Err(_))));
+    }
+
+    #[test]
+    fn confined_native_launch_requires_a_matching_roster_owner() {
+        let db = Db::open_memory().unwrap();
+        let row = db
+            .put_agent_dispatch(thegn_core::issue::NewDispatch {
+                stage: Some("build"),
+                ..thegn_core::issue::NewDispatch::new(
+                    "linear:THE-2584",
+                    "/tmp/confined-roster",
+                    "coder",
+                )
+            })
+            .unwrap();
+        let mut spec = OpenSpec {
+            worktree: Some("/tmp/confined-roster".into()),
+            env: vec![(thegn_core::issue::DISPATCH_ROW_ENV.into(), row.to_string())],
+            agent: Some(thegn_svc::control::AgentLaunch {
+                agent: "coder".into(),
+                backend: None,
+                prompt: "task".into(),
+                headless: None,
+                bind_worktree: false,
+                resume: None,
+                continue_last: false,
+                stage: None,
+                permissions: Vec::new(),
+                widen_permissions: false,
+                fork: false,
+                native_session_id: None,
+            }),
+            ..OpenSpec::default()
+        };
+        spec.automation_origin = Some(thegn_svc::control::AutomationOrigin {
+            // Initial Lead pipeline stages retain the triggering event as
+            // their origin until a later retry/relaunch uses dispatch:<row>.
+            root_event_id: "event-1".into(),
+            rule_id: "lead:nightly".into(),
+            run_id: "run-1".into(),
+        });
+        validate_confined_agent_roster(&db, &spec).expect("matching daemon roster row");
+
+        spec.agent.as_mut().unwrap().agent = "other-agent".into();
+        assert!(
+            validate_confined_agent_roster(&db, &spec)
+                .unwrap_err()
+                .to_string()
+                .contains("does not own this agent and worktree")
+        );
+        spec.agent.as_mut().unwrap().agent = "coder".into();
+        db.set_dispatch_automation(row, "review", "lead:other")
+            .unwrap();
+        assert!(
+            validate_confined_agent_roster(&db, &spec)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match its roster rule")
+        );
+        spec.env.clear();
+        assert!(
+            validate_confined_agent_roster(&db, &spec)
+                .unwrap_err()
+                .to_string()
+                .contains("no daemon roster binding")
+        );
     }
 
     #[test]
@@ -8064,6 +10055,111 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs git init in a private temp repository"
+    )]
+    async fn zone_assign_matches_tui_state_and_requires_widening_confirmation() {
+        use thegn_core::store::ZoneStore;
+
+        let (svc, _rx) = service(0);
+        let repo = tempfile::tempdir().unwrap();
+        let init = thegn_core::util::git_cmd(repo.path())
+            .arg("init")
+            .arg("--quiet")
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let repo_path = repo.path().display().to_string();
+        {
+            let db = svc.db.lock().unwrap();
+            db.create_zone("zone-a", 1).unwrap();
+            db.create_zone("zone-b", 2).unwrap();
+        }
+
+        let choices = svc
+            .zone_list(thegn_svc::control::ZoneListReq {
+                repo: Some(repo_path.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(choices.zones, ["zone-a", "zone-b"]);
+        assert_eq!(choices.current, None);
+
+        let assigned = svc
+            .zone_assign(thegn_svc::control::ZoneAssignReq {
+                repo: repo_path.clone(),
+                zone: Some("zone-a".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(assigned.zone.as_deref(), Some("zone-a"));
+        let widening = svc
+            .zone_assign(thegn_svc::control::ZoneAssignReq {
+                repo: repo_path.clone(),
+                zone: Some("zone-b".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(widening, ControlError::FailedPrecondition(_)));
+        assert_eq!(
+            svc.zone_list(thegn_svc::control::ZoneListReq {
+                repo: Some(repo_path.clone()),
+            })
+            .await
+            .unwrap()
+            .current
+            .as_deref(),
+            Some("zone-a"),
+            "a refused widening request leaves the shared membership unchanged"
+        );
+
+        let moved = svc
+            .zone_assign(thegn_svc::control::ZoneAssignReq {
+                repo: repo_path.clone(),
+                zone: Some("zone-b".into()),
+                confirm_widen: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(moved.zone.as_deref(), Some("zone-b"));
+        assert_eq!(
+            svc.zone_list(thegn_svc::control::ZoneListReq {
+                repo: Some(repo_path.clone()),
+            })
+            .await
+            .unwrap()
+            .current
+            .as_deref(),
+            Some("zone-b"),
+            "the control API and TUI read the same persisted membership"
+        );
+
+        let cleared = svc
+            .zone_assign(thegn_svc::control::ZoneAssignReq {
+                repo: repo_path.clone(),
+                clear: true,
+                confirm_widen: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(cleared.zone, None);
+        assert_eq!(
+            svc.zone_list(thegn_svc::control::ZoneListReq {
+                repo: Some(repo_path),
+            })
+            .await
+            .unwrap()
+            .current,
+            None
+        );
+    }
+
     /// A supervisor waiting for a line the agent never printed still has to
     /// learn how the run ended. The actor buries the tombstone before dropping
     /// its matchers, so by the time the waiter sees a closed channel the exit
@@ -8096,6 +10192,7 @@ pub(crate) mod tests {
                 recipe: None,
                 process: None,
                 lead_opener: None,
+                draft: Default::default(),
             },
         );
 
@@ -9240,6 +11337,7 @@ pub(crate) mod tests {
         let error = anyhow::Error::new(crate::cmd::dispatch::DoneGateRefused {
             id: 7,
             reasons: vec!["x".into()],
+            evidence: vec![thegn_core::pipeline_run::VerifyRefusal::TrustedGateUnproven],
         });
         assert!(matches!(
             map_dispatch_status_error(error),
@@ -10212,6 +12310,7 @@ pub(crate) mod tests {
                 recipe: None,
                 process: None,
                 lead_opener: None,
+                draft: Default::default(),
             },
         );
         tokio::spawn(async move {
@@ -10576,6 +12675,12 @@ pub(crate) mod tests {
         });
 
         let client = ControlClient::new(ControlAddr::Unix(sock.clone()));
+        // A panicking executor worker must not take the daemon's control
+        // listener down; the request below is sent to this same service.
+        let failed_worker = tokio::spawn(async {
+            panic!("injected daemon worker panic");
+        });
+        assert!(failed_worker.await.is_err());
         // Resolve `cat` via PATH — `/bin/cat` doesn't exist on NixOS (no FHS
         // /bin except /bin/sh); this keeps the test portable across distros/CI.
         let cat = thegn_core::util::which_path("cat").unwrap_or_else(|| "/bin/cat".into());
@@ -11068,6 +13173,7 @@ pub(crate) mod tests {
         let mut boot = thegn_core::config::Config::default();
         boot.sandbox.enabled = false;
         boot.agents.push(thegn_core::config::NamedCommand {
+            backends: Vec::new(),
             drawer_scope: Default::default(),
             drawer_cwd: Default::default(),
             name: "worker".into(),
@@ -11094,6 +13200,7 @@ pub(crate) mod tests {
                 cols: 80,
                 agent: Some(thegn_svc::control::AgentLaunch {
                     agent: "worker".into(),
+                    backend: None,
                     prompt: String::new(),
                     headless: Some(false),
                     bind_worktree: false,
@@ -11238,11 +13345,9 @@ pub(crate) mod tests {
         assert_eq!(repeated.exited_at_ms, first.exited_at_ms);
     }
 
-    /// The transport-retry observer's contract (THE-86), driven as a stub: a
-    /// synthetic nonzero exit on a headless row's session, classified through
-    /// the real tombstone + db + pure core, with NO harness and NO relaunch.
-    /// Every outcome stamps `waiting_human` + a note; the observer NEVER
-    /// writes `done`/`failed` (it can park a row but never finish one).
+    /// The exit observer's contract (THE-86), driven as a stub: a synthetic
+    /// nonzero exit on a headless row's session. It ignores the terminal screen
+    /// and parks because the session event has no typed exit category.
     #[tokio::test]
     async fn transport_retry_observer_stamps_waiting_human_and_note_never_terminal() {
         use crate::daemon::pipeline_retry;
@@ -11254,17 +13359,21 @@ pub(crate) mod tests {
         // A headless pipeline row mid-flight, run by session "s-retry".
         let row_id = {
             let db = svc.db.lock().unwrap();
-            db.put_agent_dispatch(NewDispatch {
-                session_id: Some("s-retry"),
-                stage: Some("code"),
-                ..NewDispatch::new("linear:THE-86", "/wt/86", "aider")
-            })
-            .unwrap()
+            let id = db
+                .put_agent_dispatch(NewDispatch {
+                    session_id: Some("s-retry"),
+                    stage: Some("code"),
+                    ..NewDispatch::new("linear:THE-86", "/wt/86", "aider")
+                })
+                .unwrap();
+            // Mid-flight means running: a queued row cannot be parked (THE-242).
+            db.update_dispatch_status(id, thegn_core::issue::AgentDispatchStatus::Running)
+                .unwrap();
+            id
         };
 
-        // The corpse: a transport-failure final screen, nobody attached. (The
-        // agent is aider — no CONTINUE cap — so even a retry decision cannot
-        // reach the relaunch path; the stamps are what this test pins.)
+        // The corpse has transport-looking output, but the screen is untrusted
+        // and nobody was attached. The stamps and human-review park are pinned.
         let tomb = super::super::tombstone::Tombstone {
             attached: 0,
             final_screen: EventFrame::PaneSnapshot {
@@ -11281,7 +13390,7 @@ pub(crate) mod tests {
             .await
             .insert("s-retry".into(), tomb, now_ms());
 
-        // A LIMIT exit parks immediately, at any attempt — never relaunches.
+        // A limit-looking screen is ignored; absent typed evidence parks.
         let tomb = super::super::tombstone::Tombstone {
             final_screen: EventFrame::PaneSnapshot {
                 session: "s-retry".into(),
@@ -11294,12 +13403,16 @@ pub(crate) mod tests {
         };
         let limit_row = {
             let db = svc.db.lock().unwrap();
-            db.put_agent_dispatch(NewDispatch {
-                session_id: Some("s-limit"),
-                stage: Some("code"),
-                ..NewDispatch::new("linear:THE-86", "/wt/86", "aider")
-            })
-            .unwrap()
+            let id = db
+                .put_agent_dispatch(NewDispatch {
+                    session_id: Some("s-limit"),
+                    stage: Some("code"),
+                    ..NewDispatch::new("linear:THE-86", "/wt/86", "aider")
+                })
+                .unwrap();
+            db.update_dispatch_status(id, thegn_core::issue::AgentDispatchStatus::Running)
+                .unwrap();
+            id
         };
         svc.tombs
             .lock()
@@ -11307,10 +13420,10 @@ pub(crate) mod tests {
             .insert("s-limit".into(), tomb, now_ms());
 
         // Drive both synthetic exits through the observer's real path.
-        pipeline_retry::handle_exit(&svc, "s-retry", 1, None)
+        pipeline_retry::handle_exit(&svc, "s-retry", Some(1), None)
             .await
             .expect("transport exit handled");
-        pipeline_retry::handle_exit(&svc, "s-limit", 1, None)
+        pipeline_retry::handle_exit(&svc, "s-limit", Some(1), None)
             .await
             .expect("limit exit handled");
 
@@ -11331,17 +13444,14 @@ pub(crate) mod tests {
                 .note
                 .as_deref()
                 .unwrap_or_default()
-                .starts_with("limit: ")
+                .contains("final screen is untrusted")
         );
     }
 
-    /// A verdict the Lead writes on the row DURING the backoff sleep is newer
-    /// than the retry plan and must win: the observer re-reads the row after
-    /// the sleep, skips the relaunch, and never forces the row back to
-    /// `running` (THE-86 review fix — the pre-fix race let a `done` stamped in
-    /// the backoff window be clobbered into a second agent).
+    /// A concurrent human verdict wins after unknown exit evidence parks
+    /// the row; the observer does not launch or overwrite the verdict.
     #[tokio::test]
-    async fn transport_retry_relaunch_skips_a_row_re_driven_during_backoff() {
+    async fn unknown_exit_preserves_a_row_closed_concurrently_after_park() {
         use crate::daemon::pipeline_retry;
         use thegn_core::control_wire::EventFrame;
         use thegn_core::issue::{AgentDispatchStatus as St, NewDispatch};
@@ -11350,16 +13460,20 @@ pub(crate) mod tests {
         let mut cfg = thegn_core::config::Config::default();
         cfg.pipeline.transport_retry.backoff_ms = 150;
         let (svc, _rx) = service_with_config(0, cfg);
-        // claude carries the CONTINUE cap, so a transport exit reaches the
-        // Retry arm (park → sleep → re-check → relaunch) for real.
+        // A screen hint is not consulted and cannot reach an automatic retry.
         let row_id = {
             let db = svc.db.lock().unwrap();
-            db.put_agent_dispatch(NewDispatch {
-                session_id: Some("s-race"),
-                stage: Some("code"),
-                ..NewDispatch::new("linear:THE-86", "/wt/86", "claude")
-            })
-            .unwrap()
+            let id = db
+                .put_agent_dispatch(NewDispatch {
+                    session_id: Some("s-race"),
+                    stage: Some("code"),
+                    ..NewDispatch::new("linear:THE-86", "/wt/86", "claude")
+                })
+                .unwrap();
+            // A queued row cannot be parked (THE-242): the exiting run was running.
+            db.update_dispatch_status(id, thegn_core::issue::AgentDispatchStatus::Running)
+                .unwrap();
+            id
         };
         let tomb = super::super::tombstone::Tombstone {
             attached: 0,
@@ -11377,9 +13491,7 @@ pub(crate) mod tests {
             .await
             .insert("s-race".into(), tomb, now_ms());
 
-        // The concurrent verdict: the instant the observer parks the row, the
-        // Lead closes it `done`. The park IS the signal the backoff sleep has
-        // begun.
+        // The concurrent verdict wins as soon as the observer parks the row.
         let flipper = {
             let db_handle = svc.db.clone();
             tokio::spawn(async move {
@@ -11401,7 +13513,7 @@ pub(crate) mod tests {
             })
         };
 
-        pipeline_retry::handle_exit(&svc, "s-race", 1, None)
+        pipeline_retry::handle_exit(&svc, "s-race", Some(1), None)
             .await
             .expect("transport exit handled");
         flipper.await.unwrap();
@@ -11417,11 +13529,11 @@ pub(crate) mod tests {
                 .unwrap()
                 .dispatch_retry_attempt(row_id)
                 .unwrap(),
-            Some(1),
-            "the Lead took the row after this exit spent one durable attempt"
+            Some(0),
+            "missing typed evidence did not spend a durable attempt"
         );
         let note = row.note.unwrap_or_default();
-        assert!(note.starts_with("transport: "), "{note}");
+        assert!(note.contains("final screen is untrusted"), "{note}");
         assert!(!note.contains("relaunch failed"), "{note}");
     }
 
@@ -11487,6 +13599,11 @@ pub(crate) mod tests {
                     ..NewDispatch::new("linear:THE-265", "/wt/n2", "aider")
                 })
                 .unwrap();
+            // A queued row cannot be parked (THE-242): the exiting runs were running.
+            for id in [cur, other] {
+                db.update_dispatch_status(id, thegn_core::issue::AgentDispatchStatus::Running)
+                    .unwrap();
+            }
             (cur, other)
         };
         for (sid, native) in [("s-cur", "native-cur"), ("s-old-run", "native-old")] {
@@ -11504,12 +13621,12 @@ pub(crate) mod tests {
             };
             svc.tombs.lock().await.insert(sid.into(), t, now_ms());
         }
-        pipeline_retry::handle_exit(&svc, "s-cur", 1, None)
+        pipeline_retry::handle_exit(&svc, "s-cur", Some(1), None)
             .await
             .unwrap();
         // The row `other` has moved on to "s-new-run"; "s-old-run" is stale.
         // (No row carries it, so there is nothing to record against.)
-        pipeline_retry::handle_exit(&svc, "s-old-run", 1, None)
+        pipeline_retry::handle_exit(&svc, "s-old-run", Some(1), None)
             .await
             .unwrap();
         let db = svc.db.lock().unwrap();
@@ -11541,15 +13658,18 @@ pub(crate) mod tests {
         let ids: Vec<i64> = ["a", "b"]
             .iter()
             .map(|n| {
-                svc.db
-                    .lock()
-                    .unwrap()
+                let db = svc.db.lock().unwrap();
+                let id = db
                     .put_agent_dispatch(NewDispatch {
                         session_id: Some(&format!("s-{n}")),
                         stage: Some("code"),
                         ..NewDispatch::new("linear:THE-266", &format!("/wt/{n}"), "claude")
                     })
-                    .unwrap()
+                    .unwrap();
+                // A queued row cannot be parked (THE-242): the exiting run was running.
+                db.update_dispatch_status(id, thegn_core::issue::AgentDispatchStatus::Running)
+                    .unwrap();
+                id
             })
             .collect();
         for n in ["a", "b"] {

@@ -737,7 +737,7 @@ mod tests {
         assert_eq!(req.key, "mise.env");
         assert_eq!(
             req.canonical(),
-            r#"{"key":"mise.env","value":{"files":[".tool-versions","mise.toml"],"hash":"abc123"}}"#
+            r#"{"key":"mise.env","value":{"hash":"abc123","files":[".tool-versions","mise.toml"]}}"#
         );
         assert!(!req.canonical().contains("TOKEN"));
     }

@@ -31,9 +31,13 @@ thegn::perf  perf rollup  wakes_per_s renders_per_s render_skips_per_s
 ```
 
 At `debug`, one `perf source` line per active wake source (`Model`, `Watcher`,
-`Stats`, …). Wake-source attribution works by counting messages at each of the
-~24 channel-drain sites (the `TerminalWaker` carries no reason), and CPU is the
-_thread's own_ `CLOCK_THREAD_CPUTIME_ID` charged per subsystem via RAII
+`Stats`, `Input`, `Timer`, `Waker`, …), with both `wakeups_per_s` and
+`items_per_s`. Channel wakeups count distinct loop turns that drained that
+source; multiple sources may coalesce into one turn. A `TerminalWaker` return
+(`InputEvent::Wake`) is reported as `Waker`, terminal input as `Input`, and an
+empty poll return with an armed deadline as `Timer`. Channel item counts remain
+available to find which drain site produced work. CPU is the _thread's own_
+`CLOCK_THREAD_CPUTIME_ID` charged per subsystem via RAII
 `perf::measure(Subsys::…)` guards — so an I/O-blocked git fan-out reports the CPU
 it burned, not the wall-clock it waited.
 
@@ -66,6 +70,12 @@ Recipes:
 - `just bench-idle` — asserts idle `cores_total` ≤ a **fixed** ceiling (the 0%-idle
   invariant, finally a test). The ceiling is a constant, not the baseline, so a
   regressed baseline can't raise the bar.
+- `just bench-idle-many-worktrees` — seeds 1,000 linked worktrees into the isolated
+  state registry, settles for 10s, then measures an 8s idle window. It gates host
+  CPU at 0.12 cores and the maximum event-loop wake rate at 20/s. Its verification
+  launch also requires every logged sidebar hydration to report `scanned <= 2`,
+  proving THE-2778's bounded scan behavior at scale. All fixture, config, and state
+  data live below the temporary perf directory; the real HOME is not used.
 - `just bench-idle-record` — record this machine's baseline (`test/perf/baselines/
 <host-tag>.idle.json`; host-tag = arch + cpu-model hash, so machine dependence is
   explicit).
@@ -107,7 +117,14 @@ Recipes:
   or an idle rollup whose p50 exceeds budget is reported as a stall and fails
   the proof, even when wake rate is quiet. The rollup is piggy-backed on the
   benchmark's existing shutdown wake. Fixed resource ceilings apply to every
-  non-debug procfs run; the CPU ceiling applies to non-debug idle runs.
+  non-debug procfs run; the CPU ceiling applies to non-debug idle runs. The daemon thread-growth window starts after its thread count has
+  stayed constant for five one-second samples, so lazy Tokio worker creation
+  from initial pane traffic is treated as warm-up; ongoing growth remains gated.
+  In `soak-daemon`, the growth gate measures only the daemon and defaults to the
+  online CPU count, because its Tokio worker pool can add workers lazily up to
+  that parallelism. Other scenarios retain the fixed host thread-growth
+  ceiling. `claim-run.sh` records each stage's exit status in `manifest.json`
+  and `summary.md`, including ceiling failures that do not abort data collection.
   Cleanup signals a process group only while its tracked launcher is still a
   child of the harness, and only for groups registered by the harness; it does
   not signal a launcher group after that child has been reaped. Fixture cleanup
@@ -122,6 +139,13 @@ Recipes:
   bash test/perf/cpu-sample.sh --scenario soak --worktrees 3 --json 2>/dev/null |
     python3 -c 'import json,sys; json.load(sys.stdin)'
   ```
+
+- Flood correctness waits for each quiet-pane marker's exact file append before
+  sending the next marker. This prevents a fixed input cadence from making a
+  slow VM look like dropped keys. The rendered-stream check allows a bounded
+  delay after command acknowledgment because PTY transcript capture can lag
+  while flood output drains. `claim-run.sh` writes a failure manifest and
+  summary naming the failed stage when any bounded stage exits nonzero.
 
 The fixture (`lib/fixture.sh`) and the Rust bench fixture
 (`crates/thegn-svc/benches/support/fixture.rs`) build the same layout — keep

@@ -12,8 +12,9 @@
 //!   moment its route lands (the route-coverage tests force that moment).
 //!
 //! `{placeholders}` in the path template are filled from params (and removed
-//! from the body); remaining params ride the query string on `GET`/`DELETE`
-//! and the JSON body on `POST`. Streaming caps (`WS`) are not callable here —
+//! from the body); remaining params ride the query string on `GET`/`DELETE`,
+//! declared query params ride it on every method, and other params ride the
+//! JSON body on `POST`. Streaming caps (`WS`) are not callable here —
 //! use `thegn attach` / the events endpoints.
 
 use anyhow::{Context, Result};

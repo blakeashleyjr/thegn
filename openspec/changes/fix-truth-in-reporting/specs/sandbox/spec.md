@@ -139,6 +139,9 @@ kind lowers the lists to a provider policy API and reads them back, and `unmanag
 enforcement matrix MUST describe hostname rules as advisory and MUST NOT describe them as enforced DNS
 filtering. Where hostname rules are configured and nothing enforces them, thegn SHALL warn at launch, at
 provision, in `thegn config validate` and in `thegn doctor`, and MUST NOT describe the rules as enforced egress.
+An explicitly configured hostname allow/block rule under the sealed security profile SHALL instead be
+refused before backend setup, because sealed's forced offline network must not turn a DNS-only rule
+into an implied egress guarantee.
 
 #### Scenario: Lists on a local OCI backend are unmanaged
 

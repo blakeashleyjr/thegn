@@ -6,6 +6,25 @@ Per-pane time-travel recording with an Alt+r scrub and search overlay, vim regis
 
 ## Requirements
 
+### Requirement: Replay is enabled by default on stable
+
+The default and starter configurations SHALL enable bounded per-pane replay
+history, and the stable-channel clamp MUST preserve that setting. The default
+`Alt+r` action SHALL open replay for a pane with recorded output.
+
+#### Scenario: Fresh stable install opens replay
+
+- **WHEN** a fresh install loads its starter config, starts on stable, and a
+  pane has emitted output
+- **THEN** replay is enabled and `Alt+r` opens the overlay at the pane's live
+  tail
+
+#### Scenario: Stable clamp keeps replay while removing dev-only options
+
+- **WHEN** the stable clamp processes a config with replay enabled and a
+  dev-only option enabled
+- **THEN** replay stays enabled and the dev-only option is neutralised
+
 ### Requirement: Bounded per-pane recording that is free when disabled
 
 When `[replay] enabled` is true, thegn SHALL record each pane's byte stream as timestamped events with periodic keyframe markers, bounded by both a byte and a duration budget (evicting oldest events and orphaned keyframes); when disabled it MUST impose zero cost (no allocation, a single null check in `feed`).
@@ -20,6 +39,17 @@ When `[replay] enabled` is true, thegn SHALL record each pane's byte stream as t
 - **WHEN** a pane's recording exceeds its byte or duration budget
 - **THEN** oldest events are dropped, and any keyframe whose byte range no longer
   exists is dropped with them
+
+The age budget SHALL also apply when a pane becomes idle. Opening replay after
+the newest retained event has aged beyond the configured duration MUST report
+that history has expired. A zero duration continues to disable age eviction.
+
+#### Scenario: Idle history expires before replay opens
+
+- **WHEN** a pane produces no output for longer than its configured replay age
+  budget and the user opens replay
+- **THEN** replay reports expired history and does not present the old tail as
+  current
 
 ### Requirement: Seek discloses history loss
 
@@ -58,6 +88,24 @@ Time-search SHALL reconstruct frames over the recording and test grid text read 
 - **WHEN** the user searches for a string that appeared only inside a full-screen
   app (never in scrollback)
 - **THEN** time-search locates the frame where it appeared
+
+#### Scenario: Reject an oversized pane geometry
+
+- **WHEN** retained resize history requests a grid above the replay search cell
+  ceiling
+- **THEN** search reports incomplete without allocating that grid
+
+Replay reconstruction and forward playback SHALL use the same bounded grid
+accounting as search, including the columns allocated for scrollback. If the
+retained baseline or a recorded pane geometry exceeds the bound, replay MUST
+disclose partial or unavailable output without allocating that geometry.
+
+#### Scenario: Reject oversized retained replay geometry
+
+- **WHEN** the retained baseline or a later recorded pane geometry exceeds the
+  replay allocation bound
+- **THEN** replay reports partial or unavailable history and does not allocate
+  the requested scratch grid
 
 ### Requirement: Persisted named registers
 
@@ -125,3 +173,30 @@ remain unaffected.
 
 - **WHEN** whole-session recording is enabled while a corner pin is active
 - **THEN** whole-session recording continues independently of per-pane replay
+
+### Requirement: The whole-session recorder reports start, finalization, and failure
+
+The native `toggle-recorder` action SHALL report when a whole-session
+asciicast recording starts and when it has been flushed and finalized. A
+recording write or finalization failure SHALL stop the recorder and be shown
+to the user in a transient status message. Each start SHALL create a fresh
+recording file.
+
+#### Scenario: Start and stop produce a playable recording
+
+- **WHEN** the user invokes `toggle-recorder` to start, records output, then
+  invokes it again
+- **THEN** the UI reports that recording started, flushes the cast, and
+  reports the finalized path
+
+#### Scenario: A recording can be repeated
+
+- **WHEN** the user completes a recording and invokes `toggle-recorder` twice
+  again
+- **THEN** the second recording has a distinct path and is independently
+  playable
+
+#### Scenario: Recording failure is visible
+
+- **WHEN** writing or finalizing a cast fails
+- **THEN** the recorder stops and the UI reports the failure

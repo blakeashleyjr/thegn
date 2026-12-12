@@ -500,16 +500,16 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     impl crate::gpu_nvml::NvmlApi for FakeNvml {
-        fn init(&mut self) -> Result<(), ()> {
+        fn init(&mut self) -> Result<(), crate::gpu_nvml::NvmlError> {
             if self.hang {
                 std::thread::sleep(Duration::from_secs(2));
             }
             Ok(())
         }
-        fn device_count(&mut self) -> Result<u32, ()> {
+        fn device_count(&mut self) -> Result<u32, crate::gpu_nvml::NvmlError> {
             Ok(1)
         }
-        fn handle_by_index(&mut self, _: u32) -> Result<usize, ()> {
+        fn handle_by_index(&mut self, _: u32) -> Result<usize, crate::gpu_nvml::NvmlError> {
             Ok(1)
         }
         fn utilization(&mut self, _: usize) -> Option<u32> {

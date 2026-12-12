@@ -1,0 +1,5 @@
+- [x] Add pipeline default and per-stage `exec_env` config fields.
+- [x] Validate configured env names and refuse envs dropped by the active channel.
+- [x] Pass the effective stage env through the standard worktree creation path.
+- [x] Add config and pipeline-start placement tests.
+- [x] Document remote stage report handoff and config keys.

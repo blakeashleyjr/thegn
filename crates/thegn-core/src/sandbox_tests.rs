@@ -1,6 +1,28 @@
 use super::*;
 use crate::sandbox_mounts::{host_toolchain_mounts, parse_mount};
 
+#[test]
+fn stable_mount_plan_is_reused_and_changed_inputs_rebuild_it() {
+    let cache = std::sync::Mutex::new(StableMountPlanCache::default());
+    let mut builds = 0;
+    let first = cached_stable_mount_plan(&cache, "home-a|standard".into(), || {
+        builds += 1;
+        vec![]
+    });
+    let warm = cached_stable_mount_plan(&cache, "home-a|standard".into(), || {
+        builds += 1;
+        vec![]
+    });
+    let changed = cached_stable_mount_plan(&cache, "home-b|standard".into(), || {
+        builds += 1;
+        vec![]
+    });
+
+    assert_eq!(first, warm);
+    assert_eq!(warm, changed);
+    assert_eq!(builds, 2, "warm plans reuse work, changed inputs rebuild");
+}
+
 #[cfg(unix)]
 fn private_tempdir() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
@@ -490,6 +512,21 @@ fn spec(backend: Backend) -> SandboxSpec {
 }
 
 #[test]
+fn memory_limit_on_macos_local_host_warns_not_refuses() {
+    // Backend::None is the existing local host path; this tree has no distinct
+    // Seatbelt backend yet. The unavailable availability cap is advisory.
+    let mut s = spec(Backend::None);
+    s.limits.memory = Some("4g".into());
+    s.pids_limit = Some(256);
+    let warnings = local_resource_limit_warnings(&s, crate::sandbox_backend::HostOs::MacOs);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("memory limit not enforceable"));
+    assert!(warnings[1].contains("pids limit not enforceable"));
+    assert!(warnings[1].contains("use `podman` for a pids ceiling"));
+    assert!(local_resource_limit_warnings(&s, crate::sandbox_backend::HostOs::Linux).is_empty());
+}
+
+#[test]
 fn oci_prefix_injects_remote_daemon_connection() {
     // Local daemon (default): plain prefix.
     let mut s = spec(Backend::Podman);
@@ -827,6 +864,7 @@ fn refusal_constructor_preserves_each_class_and_field() {
         RefusalClass::VolumeOwner,
         RefusalClass::TunnelUnenforced,
         RefusalClass::MountDrift,
+        RefusalClass::MountAttestationUnsupported,
         RefusalClass::ControlSocketReachable,
         RefusalClass::StrictUnsupported,
         RefusalClass::ContainerOwner,
@@ -866,6 +904,7 @@ fn refusal_remediation_every_class_has_label_and_text() {
         RefusalClass::VolumeOwner,
         RefusalClass::TunnelUnenforced,
         RefusalClass::MountDrift,
+        RefusalClass::MountAttestationUnsupported,
         RefusalClass::ControlSocketReachable,
         RefusalClass::StrictUnsupported,
         RefusalClass::ContainerOwner,
@@ -1093,6 +1132,7 @@ fn foreign_or_unknown_owner_refuses_and_keeps_the_container() {
     let spec = spec(Backend::Docker);
     for verdict in [
         OwnerVerdict::Foreign("v1-other".into()),
+        OwnerVerdict::Legacy,
         OwnerVerdict::Unknown,
     ] {
         let error = foreign_owner_refusal(&spec, &verdict)
@@ -1110,7 +1150,6 @@ fn foreign_or_unknown_owner_refuses_and_keeps_the_container() {
         }
     }
     assert_eq!(foreign_owner_refusal(&spec, &OwnerVerdict::Ours), None);
-    assert_eq!(foreign_owner_refusal(&spec, &OwnerVerdict::Legacy), None);
 }
 
 #[test]
@@ -1628,7 +1667,10 @@ fn mosh_wraps_backend_over_ssh() {
         TransportKind::Mosh,
     ));
     let argv = enter_argv(&s, "${SHELL:-/bin/sh} -l").expect("valid volume names");
-    assert_eq!(argv[0], "mosh");
+    assert_eq!(
+        argv[4], "mosh",
+        "mosh argv rides the fallback wrapper: {argv:?}"
+    );
     assert!(argv.iter().any(|a| a.starts_with("--ssh=")));
     assert!(argv.iter().any(|a| a.contains("-p 2222")));
     assert!(argv.contains(&"user@box".to_string()));
@@ -1833,6 +1875,100 @@ fn sealed_systemd_argv_uses_protecthome_tmpfs_and_binds_back_only_the_allowlist(
 }
 
 #[test]
+fn systemd_readonly_pin_overrides_nested_writable_agent_config_carve() {
+    let mut s = spec(Backend::Systemd);
+    s.read_only_root = true;
+    s.mounts = vec![
+        Mount {
+            host: "/home/user/.claude".into(),
+            dest: "/home/user/.claude".into(),
+            ro: false,
+            cache: false,
+        },
+        Mount {
+            host: "/home/user/.claude/settings.json".into(),
+            dest: "/home/user/.claude/settings.json".into(),
+            ro: true,
+            cache: false,
+        },
+    ];
+    let props = systemd_mount_props_with_carveouts(&s, &[]).unwrap();
+    assert!(
+        props
+            .iter()
+            .any(|p| p == "ReadWritePaths=/home/user/.claude")
+    );
+    assert!(
+        props
+            .iter()
+            .any(|p| p == "ReadOnlyPaths=/home/user/.claude/settings.json")
+    );
+}
+
+#[test]
+fn bwrap_and_oci_keep_agent_exec_config_pins_after_writable_parent() {
+    let config_dir = "/home/user/.claude";
+    let settings = format!("{config_dir}/settings.json");
+    let hooks = format!("{config_dir}/hooks");
+    for backend in [Backend::Bwrap, Backend::Podman] {
+        let mut s = spec(backend);
+        s.mounts.extend([
+            Mount {
+                host: config_dir.into(),
+                dest: config_dir.into(),
+                ro: false,
+                cache: false,
+            },
+            Mount {
+                host: settings.clone(),
+                dest: settings.clone(),
+                ro: true,
+                cache: false,
+            },
+            Mount {
+                host: hooks.clone(),
+                dest: hooks.clone(),
+                ro: true,
+                cache: false,
+            },
+        ]);
+
+        // OCI binds are emitted at container create, not by `podman exec`.
+        let argv = match backend {
+            Backend::Podman => oci_create_opts(&s).expect("valid volume names"),
+            _ => backend_enter_argv(&s, "true").unwrap(),
+        };
+        match backend {
+            Backend::Bwrap => {
+                let parent = argv
+                    .windows(3)
+                    .position(|args| args == ["--bind", config_dir, config_dir])
+                    .unwrap();
+                let settings_pin = argv
+                    .windows(3)
+                    .position(|args| args == ["--ro-bind", settings.as_str(), settings.as_str()])
+                    .unwrap();
+                let hooks_pin = argv
+                    .windows(3)
+                    .position(|args| args == ["--ro-bind", hooks.as_str(), hooks.as_str()])
+                    .unwrap();
+                assert!(parent < settings_pin && settings_pin < hooks_pin);
+            }
+            Backend::Podman => {
+                let parent = format!("{config_dir}:{config_dir}");
+                let settings_pin = format!("{settings}:{settings}:ro");
+                let hooks_pin = format!("{hooks}:{hooks}:ro");
+                let parent_index = argv.iter().position(|arg| arg == &parent).unwrap();
+                let settings_index = argv.iter().position(|arg| arg == &settings_pin).unwrap();
+                let hooks_index = argv.iter().position(|arg| arg == &hooks_pin).unwrap();
+                assert!(parent_index < settings_index && settings_index < hooks_index);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
 fn named_volume_admission_reports_pair_index_without_host_fallback() {
     let mut s = spec(Backend::Podman);
     s.volumes = vec![
@@ -1882,7 +2018,7 @@ fn ensure_preserves_typed_refusal_before_oci_side_effects() {
 }
 
 #[test]
-fn compose_refusal_tracks_only_unenforced_restrictions() {
+fn compose_refusal_tracks_unenforced_policy_and_requested_features() {
     let mut base = spec(Backend::Docker);
     base.compose = Some("compose.yml".into());
     base.ports.clear();
@@ -1902,6 +2038,10 @@ fn compose_refusal_tracks_only_unenforced_restrictions() {
         (
             "drop_capabilities",
             Box::new(|s| s.drop_capabilities.push("ALL".into())),
+        ),
+        (
+            "add_capabilities",
+            Box::new(|s| s.add_capabilities.push("NET_ADMIN".into())),
         ),
         (
             "seal_home",
@@ -1943,6 +2083,20 @@ fn compose_refusal_tracks_only_unenforced_restrictions() {
         ),
         ("cpu", Box::new(|s| s.limits.cpu = Some("1".into()))),
         ("memory", Box::new(|s| s.limits.memory = Some("1g".into()))),
+        (
+            "memory_high",
+            Box::new(|s| s.limits.memory_high = Some("1g".into())),
+        ),
+        (
+            "memory_swap",
+            Box::new(|s| s.limits.memory_swap = Some("1g".into())),
+        ),
+        ("ports", Box::new(|s| s.ports.push("8080:80".into()))),
+        ("gpu", Box::new(|s| s.gpu = Some("all".into()))),
+        (
+            "volumes",
+            Box::new(|s| s.volumes.push(("data".into(), "/data".into()))),
+        ),
     ] {
         let mut candidate = base.clone();
         set(&mut candidate);
@@ -1963,22 +2117,18 @@ fn compose_refusal_tracks_only_unenforced_restrictions() {
     );
     for (field, set) in [
         (
-            "ports",
-            Box::new(|s: &mut SandboxSpec| s.ports.push("8080:80".into()))
+            "memory_high_off",
+            Box::new(|s: &mut SandboxSpec| s.limits.memory_high = Some("off".into()))
                 as Box<dyn Fn(&mut SandboxSpec)>,
         ),
-        ("gpu", Box::new(|s| s.gpu = Some("all".into()))),
         (
-            "volumes",
-            Box::new(|s| s.volumes.push(("data".into(), "/data".into()))),
-        ),
-        (
-            "add_capabilities",
-            Box::new(|s| s.add_capabilities.push("NET_ADMIN".into())),
+            "memory_swap_off",
+            Box::new(|s| s.limits.memory_swap = Some("off".into())),
         ),
         (
             "cpu_total_off",
-            Box::new(|s| s.limits.cpu_total = Some("off".into())),
+            Box::new(|s: &mut SandboxSpec| s.limits.cpu_total = Some("off".into()))
+                as Box<dyn Fn(&mut SandboxSpec)>,
         ),
         (
             "memory_total",
@@ -2977,7 +3127,10 @@ fn remote_none_bare_shell_cds_and_moshes() {
         TransportKind::Mosh,
     ));
     let argv = enter_argv(&s, "${SHELL:-/bin/sh} -l").expect("valid volume names");
-    assert_eq!(argv[0], "mosh");
+    assert_eq!(
+        argv[4], "mosh",
+        "mosh argv rides the fallback wrapper: {argv:?}"
+    );
     let body = argv.last().unwrap();
     assert!(body.contains("cd /wt/feat"));
     assert!(body.contains("exec ${SHELL:-/bin/sh} -l"));
@@ -3073,6 +3226,9 @@ fn cfg_mounts_covered_by_parent_are_skipped() {
         // Use a file inside $HOME — it may or may not exist, the coverage check
         // must fire regardless (covered by the parent home bind).
         mounts: vec![format!("{}/.gitconfig:ro", home)],
+        // These assert mount/network resolution, not the missing-backend policy
+        // (the built-in default is now `fail`, which halts on a host without the backend).
+        on_missing: crate::config::OnMissing::Warn,
         ..Default::default()
     };
     let loc = crate::remote::GitLoc::from_db("/wt/x", None);
@@ -3106,6 +3262,9 @@ fn resolve_mounts_keeps_existing_and_skips_missing_sources() {
         backend: crate::config::SandboxBackend::Bwrap,
         backend_chain: vec!["bwrap".into()],
         mounts: vec![existing.clone()],
+        // These assert mount/network resolution, not the missing-backend policy
+        // (the built-in default is now `fail`, which halts on a host without the backend).
+        on_missing: crate::config::OnMissing::Warn,
         ..Default::default()
     };
     let Some(resolved) = resolve(&cfg, &loc, "test") else {
@@ -3145,6 +3304,9 @@ fn host_toolchain_mounts_injected_for_oci_not_bwrap() {
         // are present; avoids depending on whether $HOME/.gitconfig exists in the
         // test environment.
         mounts: vec![],
+        // These assert mount/network resolution, not the missing-backend policy
+        // (the built-in default is now `fail`, which halts on a host without the backend).
+        on_missing: crate::config::OnMissing::Warn,
         ..Default::default()
     };
     let loc = crate::remote::GitLoc::from_db("/wt/x", None);
@@ -3340,7 +3502,8 @@ fn remote_enter_argv_wraps_with_mosh() {
     // With a real image + OCI backend on a remote, enter_argv should
     // produce a mosh wrapper.
     let argv = enter_argv(&s, "bash -l").expect("valid volume names");
-    assert_eq!(argv[0], "mosh", "outer command must be mosh: {argv:?}");
+    assert_eq!(argv[0], "/bin/sh", "local fallback wrapper: {argv:?}");
+    assert_eq!(argv[4], "mosh", "mosh argv rides the wrapper: {argv:?}");
     // The remote host must appear in the argv.
     assert!(argv.iter().any(|a| a == "devbox"), "host missing: {argv:?}");
 }
@@ -3831,6 +3994,10 @@ fn oci_local_secrets_go_to_env_file_not_argv() {
     // tests use it as a SYNTHETIC inline pair, so its ambient presence would
     // divert it to the env-file and break the assertion. Hermetic under nextest
     // AND in-process `cargo test`.
+    if !cfg!(unix) {
+        // Non-Unix local creates still write a 0600 env-file; Unix feeds stdin.
+        return;
+    }
     let state = tempfile::tempdir().unwrap();
     let state_home = state.path().to_string_lossy().into_owned();
     let _env = crate::testenv::EnvGuard::mutate_pairs(&[
@@ -3852,17 +4019,19 @@ fn oci_local_secrets_go_to_env_file_not_argv() {
         "secret leaked onto OCI argv: {j}"
     );
     assert!(!j.contains("-e GH_TOKEN"), "secret rode -e: {j}");
-    // It rode an --env-file instead, and that file is 0600.
+    // It rode an --env-file instead. A local create feeds that file over the
+    // control process's stdin (`--env-file /dev/stdin`), so no secret file
+    // exists on disk at all; the payload carries the token.
     let i = opts
         .iter()
         .position(|a| a == "--env-file")
         .expect("env-file");
-    let path = std::path::PathBuf::from(&opts[i + 1]);
-    let mode = crate::fsperm::mode_bits(&path).unwrap();
-    if cfg!(unix) {
-        assert_eq!(mode, Some(0o600), "env-file must be 0600");
-    }
-    let body = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(opts[i + 1], "/dev/stdin", "secrets ride stdin: {j}");
+    let stdin_secrets = stdin_oci_secret_env(&s);
+    let (argv, stdin) =
+        oci_create_argv_and_stdin(&s, opts.clone(), &stdin_secrets).expect("stdin payload");
+    assert!(!argv.join(" ").contains("ghp_secret"), "argv: {argv:?}");
+    let body = String::from_utf8(stdin.expect("secret payload on stdin")).unwrap();
     assert!(
         body.contains("GH_TOKEN=ghp_secret"),
         "env-file body: {body}"
@@ -3872,7 +4041,6 @@ fn oci_local_secrets_go_to_env_file_not_argv() {
         j.contains("-e THEGN_SANDBOX=1"),
         "synthetic pair inline: {j}"
     );
-    let _ = std::fs::remove_file(&path); // best-effort: test cleanup: scratch removal must never fail the test
 }
 
 #[test]
@@ -4340,8 +4508,8 @@ fn remote_oci_sends_host_secrets_on_stdin_and_keeps_synthetic_env_inline() {
         false,
         TransportKind::Ssh,
     ));
-    let secret_env = remote_stdin_oci_secret_env(&s);
-    let opts = oci_create_opts_with_remote_stdin_secrets(&s, &secret_env).unwrap();
+    let secret_env = stdin_oci_secret_env(&s);
+    let opts = oci_create_opts_with_stdin_secrets(&s, &secret_env).unwrap();
     let (argv, input) = oci_create_argv_and_stdin(&s, opts, &secret_env).unwrap();
     let j = argv.join(" ");
     assert!(!j.contains("ghp_secret"), "remote argv leaked secret: {j}");
@@ -4375,6 +4543,85 @@ fn remote_oci_sends_host_secrets_on_stdin_and_keeps_synthetic_env_inline() {
 }
 
 #[test]
+fn local_oci_sends_host_secrets_on_stdin_without_creating_an_env_file() {
+    let state = tempfile::tempdir().unwrap();
+    let state_home = state.path().to_string_lossy().into_owned();
+    let _env = crate::testenv::EnvGuard::mutate_pairs(&[
+        ("GH_TOKEN", Some("local-fd-canary")),
+        ("THEGN_SANDBOX", None),
+        ("XDG_STATE_HOME", Some(&state_home)),
+    ]);
+    let mut s = spec(Backend::Podman);
+    s.env = vec![
+        ("GH_TOKEN".into(), "local-fd-canary".into()),
+        ("THEGN_SANDBOX".into(), "1".into()),
+    ];
+    let secret_env = stdin_oci_secret_env(&s);
+    let opts = oci_create_opts_with_stdin_secrets(&s, &secret_env).unwrap();
+    let (argv, input) = oci_create_argv_and_stdin(&s, opts, &secret_env).unwrap();
+    let joined = argv.join(" ");
+
+    assert!(
+        joined.contains("--env-file /dev/stdin"),
+        "stdin env-file: {joined}"
+    );
+    assert!(
+        !joined.contains("local-fd-canary"),
+        "argv leaked secret: {joined}"
+    );
+    assert!(
+        joined.contains("-e THEGN_SANDBOX=1"),
+        "synthetic env inline: {joined}"
+    );
+    assert_eq!(
+        String::from_utf8(input.expect("local host secret stdin")).unwrap(),
+        "GH_TOKEN=local-fd-canary\n"
+    );
+    assert!(
+        !state.path().join("thegn/sandbox-env").exists(),
+        "local OCI stdin delivery must not leave a path-addressed env-file"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_oci_stdin_secret_has_no_file_after_spawn_failure_or_child_exit() {
+    let state = tempfile::tempdir().unwrap();
+    let state_home = state.path().to_string_lossy().into_owned();
+    let _env = crate::testenv::EnvGuard::mutate_pairs(&[
+        ("GH_TOKEN", Some("fd-lifetime-canary")),
+        ("XDG_STATE_HOME", Some(&state_home)),
+    ]);
+    let mut s = spec(Backend::Podman);
+    s.env = vec![("GH_TOKEN".into(), "fd-lifetime-canary".into())];
+    let secret_env = stdin_oci_secret_env(&s);
+    let opts = oci_create_opts_with_stdin_secrets(&s, &secret_env).unwrap();
+    let (argv, payload) = oci_create_argv_and_stdin(&s, opts, &secret_env).unwrap();
+    let payload = payload.expect("host secret uses stdin");
+    assert!(!argv.join(" ").contains("fd-lifetime-canary"));
+
+    let child = vec![
+        "sh".into(),
+        "-c".into(),
+        "IFS= read -r record && test \"$record\" = 'GH_TOKEN=fd-lifetime-canary'".into(),
+    ];
+    let (success, stderr) =
+        stderr_with_timeout_stdin(&child, Duration::from_secs(2), payload.clone())
+            .expect("child starts and exits");
+    assert!(success, "stdin payload was not delivered: {stderr}");
+
+    let missing = vec!["/no/such/thegn-runtime".into()];
+    assert!(
+        stderr_with_timeout_stdin(&missing, Duration::from_secs(2), payload).is_none(),
+        "failed process creation must be reported"
+    );
+    assert!(
+        !state.path().join("thegn/sandbox-env").exists(),
+        "neither successful exit nor failed spawn leaves a secret env-file"
+    );
+}
+
+#[test]
 fn k8s_oci_sends_host_secrets_on_stdin_and_keeps_synthetic_env_inline() {
     let state = tempfile::tempdir().unwrap();
     let state_home = state.path().to_string_lossy().into_owned();
@@ -4397,8 +4644,8 @@ fn k8s_oci_sends_host_secrets_on_stdin_and_keeps_synthetic_env_inline() {
         pod_template: None,
         image: None,
     });
-    let secret_env = remote_stdin_oci_secret_env(&s);
-    let opts = oci_create_opts_with_remote_stdin_secrets(&s, &secret_env).unwrap();
+    let secret_env = stdin_oci_secret_env(&s);
+    let opts = oci_create_opts_with_stdin_secrets(&s, &secret_env).unwrap();
     let (argv, input) = oci_create_argv_and_stdin(&s, opts, &secret_env).unwrap();
     let joined = argv.join(" ");
     assert!(
@@ -4449,9 +4696,9 @@ fn provider_oci_omits_host_secrets_without_stdin() {
 
     // A provider transport has no stdin carrier, so the secret must be omitted
     // rather than inlined into the create argv.
-    let secret_env = remote_stdin_oci_secret_env(&s);
+    let secret_env = stdin_oci_secret_env(&s);
     assert!(secret_env.is_empty(), "provider must not claim stdin");
-    let opts = oci_create_opts_with_remote_stdin_secrets(&s, &secret_env).unwrap();
+    let opts = oci_create_opts_with_stdin_secrets(&s, &secret_env).unwrap();
     let (argv, input) = oci_create_argv_and_stdin(&s, opts, &secret_env).unwrap();
     let joined = argv.join(" ");
     assert!(
@@ -4529,24 +4776,24 @@ fn remote_systemd_omits_host_secret_without_argv_or_local_file() {
 }
 
 #[test]
-fn remote_oci_secret_env_payload_rejects_invalid_records_without_echoing_values() {
+fn oci_secret_env_payload_rejects_invalid_records_without_echoing_values() {
     let key = "GOOD".to_string();
     let value = "value".to_string();
     let good = [(&key, &value)];
     assert_eq!(
-        remote_oci_secret_env_payload(&good).unwrap(),
+        oci_secret_env_payload(&good).unwrap(),
         Some(b"GOOD=value\n".to_vec())
     );
 
     let bad_key = "BAD-KEY".to_string();
-    let err = remote_oci_secret_env_payload(&[(&bad_key, &value)])
+    let err = oci_secret_env_payload(&[(&bad_key, &value)])
         .unwrap_err()
         .to_string();
     assert!(err.contains("invalid record"), "{err}");
     assert!(!err.contains("value"), "error leaked a value: {err}");
 
     let multiline = "line1\nline2".to_string();
-    let err = remote_oci_secret_env_payload(&[(&key, &multiline)])
+    let err = oci_secret_env_payload(&[(&key, &multiline)])
         .unwrap_err()
         .to_string();
     assert!(err.contains("invalid record"), "{err}");
@@ -4554,20 +4801,18 @@ fn remote_oci_secret_env_payload_rejects_invalid_records_without_echoing_values(
 }
 
 #[test]
-fn remote_oci_secret_env_payload_enforces_variable_and_byte_limits() {
+fn oci_secret_env_payload_enforces_variable_and_byte_limits() {
     let value = "v".to_string();
-    let keys: Vec<String> = (0..=MAX_REMOTE_OCI_SECRET_ENV_VARS)
+    let keys: Vec<String> = (0..=MAX_OCI_SECRET_ENV_VARS)
         .map(|i| format!("KEY_{i}"))
         .collect();
     let pairs: Vec<(&String, &String)> = keys.iter().map(|key| (key, &value)).collect();
-    let err = remote_oci_secret_env_payload(&pairs)
-        .unwrap_err()
-        .to_string();
+    let err = oci_secret_env_payload(&pairs).unwrap_err().to_string();
     assert!(err.contains("variable limit"), "{err}");
 
     let key = "BIG".to_string();
-    let huge = "x".repeat(MAX_REMOTE_OCI_SECRET_ENV_BYTES);
-    let err = remote_oci_secret_env_payload(&[(&key, &huge)])
+    let huge = "x".repeat(MAX_OCI_SECRET_ENV_BYTES);
+    let err = oci_secret_env_payload(&[(&key, &huge)])
         .unwrap_err()
         .to_string();
     assert!(err.contains("byte limit"), "{err}");
@@ -4597,6 +4842,59 @@ fn stderr_with_timeout_stdin_redacts_payload_and_reports_child_failure() {
     assert!(
         !stderr.contains("canary"),
         "secret leaked in stderr: {stderr}"
+    );
+}
+
+/// Spawn a live process whose command line carries the REAL remote OCI create
+/// argv (as `sh` positional parameters) while the real secret payload goes to
+/// its stdin, then read that command line back from `ps`: the canary must be
+/// absent from the live argv, and the argv must still be what `ps` printed.
+#[cfg(unix)]
+#[test]
+fn remote_oci_create_keeps_canary_out_of_live_process_argv() {
+    let state = tempfile::tempdir().unwrap();
+    let state_home = state.path().to_string_lossy().into_owned();
+    let _env = crate::testenv::EnvGuard::mutate_pairs(&[
+        ("GH_TOKEN", Some("live-process-canary")),
+        ("THEGN_SANDBOX", None),
+        ("XDG_STATE_HOME", Some(&state_home)),
+    ]);
+    let mut s = spec(Backend::Podman);
+    s.env = vec![("GH_TOKEN".into(), "live-process-canary".into())];
+    s.placement = Placement::Ssh(SshPlacement::plain(
+        "box".into(),
+        22,
+        false,
+        TransportKind::Ssh,
+    ));
+    let secret_env = stdin_oci_secret_env(&s);
+    let opts = oci_create_opts_with_stdin_secrets(&s, &secret_env).unwrap();
+    let (create, input) = oci_create_argv_and_stdin(&s, opts, &secret_env).unwrap();
+    let input = input.expect("SSH host secret stdin");
+    assert!(
+        String::from_utf8_lossy(&input).contains("live-process-canary"),
+        "precondition: the payload carries the canary"
+    );
+    // `; :` keeps `sh` from exec-ing `ps` in place, so `$$` still names the
+    // process whose argv holds the create command.
+    let mut argv: Vec<String> = vec![
+        "sh".into(),
+        "-c".into(),
+        "ps -ww -o command= -p $$ >&2; :".into(),
+        "sh".into(),
+    ];
+    argv.extend(create);
+    let (success, stderr) = stderr_with_timeout_stdin(&argv, Duration::from_secs(5), input)
+        .expect("process listing completes");
+
+    assert!(success, "process listing failed: {stderr}");
+    assert!(
+        stderr.contains("/dev/stdin"),
+        "ps must print the live create argv: {stderr}"
+    );
+    assert!(
+        !stderr.contains("live-process-canary") && !stderr.contains("[REDACTED]"),
+        "secret appeared in live process argv: {stderr}"
     );
 }
 
@@ -5657,12 +5955,62 @@ fn universal_block_lowers_to_network_none() {
         network_block: vec!["*".into()],
         isolation_floor: Some(crate::config::IsolationFloor::Off),
         on_floor_miss: crate::config::OnFloorMiss::Degrade,
+        // These assert mount/network resolution, not the missing-backend policy
+        // (the built-in default is now `fail`, which halts on a host without the backend).
+        on_missing: crate::config::OnMissing::Warn,
         ..Default::default()
     };
     let loc = crate::remote::GitLoc::from_db("/wt/x", None);
     if let Some(resolved) = resolve(&cfg, &loc, "test") {
         assert_eq!(resolved.network, Network::None);
     }
+}
+
+#[test]
+fn allowlist_network_resolves_fail_closed_as_none() {
+    let cfg = crate::config::SandboxConfig {
+        enabled: true,
+        backend: crate::config::SandboxBackend::None,
+        network: Network::Allowlist,
+        isolation_floor: Some(crate::config::IsolationFloor::Off),
+        on_floor_miss: crate::config::OnFloorMiss::Degrade,
+        ..Default::default()
+    };
+    let loc = crate::remote::GitLoc::from_db("/wt/x", None);
+    let placement = Placement::Ssh(SshPlacement::plain(
+        "host".into(),
+        22,
+        false,
+        TransportKind::Ssh,
+    ));
+    let resolved = resolve_placed_exact(
+        &cfg,
+        &loc,
+        "test",
+        SandboxProfile::Hardened,
+        placement.clone(),
+    )
+    .expect("explicit remote host backend resolves without probing");
+    assert_eq!(resolved.network, Network::None);
+    assert!(resolved.egress_requested);
+    let mut oci = spec(Backend::Podman);
+    oci.network = resolved.network;
+    let opts = oci_create_opts(&oci).expect("valid volume names");
+    assert!(
+        opts.windows(2)
+            .any(|pair| pair[0] == "--network" && pair[1] == "none"),
+        "{opts:?}"
+    );
+
+    let nat = crate::config::SandboxConfig {
+        network: Network::Nat,
+        ..cfg
+    };
+    let resolved_nat =
+        resolve_placed_exact(&nat, &loc, "test", SandboxProfile::Hardened, placement)
+            .expect("explicit remote host backend resolves without probing");
+    assert_eq!(resolved_nat.network, Network::Nat);
+    assert!(!resolved_nat.egress_requested);
 }
 
 #[test]
@@ -6748,6 +7096,9 @@ fn control_socket_compose_spec_mount_covering_a_control_dir_is_refused() {
     let control_dir = temp.path().join("run/thegn");
     std::fs::create_dir_all(&control_dir).unwrap();
     let mut sandbox = spec(Backend::Docker);
+    // Compose cannot enforce port mappings (THE-250), which would be refused as
+    // a policy gap before the control-socket guard this test targets.
+    sandbox.ports.clear();
     sandbox.mounts.push(Mount {
         host: temp.path().display().to_string(),
         dest: temp.path().display().to_string(),
@@ -7241,6 +7592,7 @@ fn git_probe(fx: &GitFixture, branch: &str, target: Option<&str>) -> GitProbe {
         target: target.map(str::to_string),
         default: Some("main".to_string()),
         identity: Default::default(),
+        ..Default::default()
     }
 }
 
@@ -7318,6 +7670,88 @@ fn git_policy_commit_only_binds_common_ro_then_lane_carve_outs() {
 }
 
 #[test]
+fn alternates_pinned_ro() {
+    use crate::config::SandboxGitMode;
+    let fx = git_fixture();
+    // No `objects/info/`: the pin must create it rather than skip the bind.
+    assert!(!fx.common.join("objects/info").exists());
+    for mode in [
+        SandboxGitMode::CommitOnly,
+        SandboxGitMode::PushLane,
+        SandboxGitMode::Full,
+    ] {
+        let (mounts, _) = git_policy_mounts(
+            &git_cfg(mode),
+            &fx.wt,
+            &git_probe(&fx, "tg/lane", Some("main")),
+        );
+        let argv = bwrap_git_argv(&fx, mounts.clone());
+        let objects = triple_at(&argv, "--bind", &fx.common.join("objects")).expect("objects rw");
+        for name in ["alternates", "http-alternates"] {
+            let path = fx.common.join("objects/info").join(name);
+            // Created empty so the read-only bind has a target.
+            assert!(path.exists(), "{name}");
+            let pin = triple_at(&argv, "--ro-bind", &path).unwrap_or_else(|| panic!("{name}"));
+            assert!(
+                objects < pin,
+                "{name} pinned after the rw objects bind: {argv:?}"
+            );
+            // The mount list (lowered unchanged by OCI `:ro` and systemd
+            // `ReadOnlyPaths`/`BindReadOnlyPaths`) carries it read-only.
+            assert!(
+                mounts
+                    .iter()
+                    .any(|m| m.ro && std::path::Path::new(&m.dest) == path),
+                "{name}: {mounts:?}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_object_store_reads_alternates_symlinks_and_commondir() {
+    let fx = git_fixture();
+    let clean = probe_object_store(&fx.common, Some(&fx.admin));
+    assert_eq!(clean, (vec![], false, false));
+    std::fs::create_dir_all(fx.common.join("objects/info")).unwrap();
+    std::fs::write(
+        fx.common.join("objects/info/alternates"),
+        "# comment\n\n/shared/objects\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("/tmp", fx.common.join("objects/aa")).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(
+        fx.admin.join("commondir"),
+        format!("{}\n", other.path().display()),
+    )
+    .unwrap();
+    let (alts, symlinks, outside) = probe_object_store(&fx.common, Some(&fx.admin));
+    assert_eq!(alts, vec!["/shared/objects".to_string()]);
+    assert!(symlinks && outside);
+    // git resolves `--git-common-dir` FROM `commondir`, so the launch path
+    // probes with the planted dir as `common`; the admin dir's own location
+    // still exposes the redirect.
+    let (_, _, outside) = probe_object_store(other.path(), Some(&fx.admin));
+    assert!(
+        outside,
+        "a redirected commondir is outside the admin dir's repo"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_object_store_flags_a_symlinked_objects_dir() {
+    let fx = git_fixture();
+    let real = tempfile::tempdir().unwrap();
+    std::fs::remove_dir_all(fx.common.join("objects")).unwrap();
+    std::os::unix::fs::symlink(real.path(), fx.common.join("objects")).unwrap();
+    let (alts, symlinks, outside) = probe_object_store(&fx.common, Some(&fx.admin));
+    assert!(alts.is_empty() && symlinks && !outside);
+}
+
+#[test]
 fn git_policy_read_only_makes_the_worktree_ro() {
     use crate::config::SandboxGitMode;
     let fx = git_fixture();
@@ -7332,6 +7766,15 @@ fn git_policy_read_only_makes_the_worktree_ro() {
     assert!(triple_at(&argv, "--ro-bind", &fx.wt).is_some(), "{argv:?}");
     assert!(
         triple_at(&argv, "--ro-bind", &fx.common).is_some(),
+        "{argv:?}"
+    );
+    // Planting pin targets in the main git dir would break host git (an
+    // empty `commondir` is fatal); a missing `info` must not become a file.
+    for planted in ["commondir", "gitdir", "config.worktree", "info"] {
+        assert!(!fx.common.join(planted).exists(), "{planted} was created");
+    }
+    assert!(
+        triple_at(&argv, "--ro-bind", &fx.common.join("hooks")).is_some(),
         "{argv:?}"
     );
 }
@@ -7397,6 +7840,7 @@ fn git_policy_main_checkout_gets_a_read_only_git_dir() {
         target: Some("main".into()),
         default: Some("main".into()),
         identity: Default::default(),
+        ..Default::default()
     };
     let (mounts, warning) = git_policy_mounts(&git_cfg(SandboxGitMode::CommitOnly), &main, &probe);
     assert!(warning.expect("warns").contains("main checkout"));
@@ -7681,6 +8125,7 @@ fn default_spec_is_inert() {
     assert!(spec.env_overrides.is_empty());
     assert!(spec.env_block.is_empty());
     assert_eq!(spec.network, Network::default());
+    assert!(!spec.egress_requested);
     assert!(spec.network_allow.is_empty());
     assert!(spec.network_block.is_empty());
     assert!(!spec.read_only_root);
@@ -7872,7 +8317,7 @@ fn hidden_paths_bwrap_keep_an_explicitly_mounted_path() {
 }
 
 #[test]
-fn hidden_paths_oci_masks_local_podman_only() {
+fn hidden_paths_oci_masks_local_oci_backends() {
     let (_temp, home, sandbox) = hidden_paths_fixture(Backend::Podman);
     let argv = oci_create_opts_in(&sandbox, &[], None).unwrap();
     let h = home.display().to_string();
@@ -7898,6 +8343,24 @@ fn hidden_paths_oci_masks_local_podman_only() {
 }
 
 #[test]
+fn hidden_paths_oci_masks_local_apple_container() {
+    let (_temp, home, sandbox) = hidden_paths_fixture(Backend::Apple);
+    let argv = oci_create_opts_in(&sandbox, &[], None).unwrap();
+    let h = home.display().to_string();
+    let aws = format!("{h}/.aws");
+    let netrc = format!("/dev/null:{h}/.netrc:ro");
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--tmpfs", aws.as_str()]),
+        "{argv:?}"
+    );
+    assert!(
+        argv.windows(2).any(|pair| pair == ["-v", netrc.as_str()]),
+        "{argv:?}"
+    );
+}
+
+#[test]
 fn hidden_paths_systemd_are_inaccessible_unless_they_hold_the_worktree() {
     let (_temp, home, mut sandbox) = hidden_paths_fixture(Backend::Systemd);
     sandbox.read_only_root = true;
@@ -7912,4 +8375,367 @@ fn hidden_paths_systemd_are_inaccessible_unless_they_hold_the_worktree() {
         !argv.iter().any(|arg| arg == "InaccessiblePaths=-/wt"),
         "{argv:?}"
     );
+}
+
+/// The seven control pins of `fx` as a linked worktree, in every backend argv.
+fn seven_pins(fx: &GitFixture) -> Vec<std::path::PathBuf> {
+    vec![
+        fx.common.join("hooks"),
+        fx.common.join("config"),
+        fx.common.join("info"),
+        fx.admin.join("config.worktree"),
+        fx.admin.join("commondir"),
+        fx.admin.join("gitdir"),
+        fx.wt.join(".git"),
+    ]
+}
+
+fn pin_fixture_files(fx: &GitFixture) {
+    std::fs::create_dir_all(fx.common.join("info")).unwrap();
+    std::fs::write(fx.admin.join("config.worktree"), "").unwrap();
+}
+
+fn argv_for(backend: Backend, fx: &GitFixture, mounts: Vec<Mount>) -> Vec<String> {
+    let mut s = spec(backend);
+    s.worktree = fx.wt.clone();
+    s.mounts = mounts;
+    backend_enter_argv_with_env(&s, "true", SandboxArgvEnv::default())
+        .unwrap_or_else(|e| panic!("{backend:?}: {e:?}"))
+}
+
+#[test]
+fn every_git_pin_is_read_only_on_every_backend() {
+    use crate::config::SandboxGitMode;
+    for mode in [
+        SandboxGitMode::ReadOnly,
+        SandboxGitMode::CommitOnly,
+        SandboxGitMode::PushLane,
+        SandboxGitMode::Full,
+    ] {
+        let fx = git_fixture();
+        pin_fixture_files(&fx);
+        let (mounts, _) = git_policy_mounts(
+            &git_cfg(mode),
+            &fx.wt,
+            &git_probe(&fx, "tg/lane", Some("main")),
+        );
+        let legacy = legacy_git_mounts(&fx.wt, Some(&fx.common), Some(&fx.admin), true);
+        for (label, mounts) in [("policy", mounts), ("legacy", legacy)] {
+            let bwrap = argv_for(Backend::Bwrap, &fx, mounts.clone());
+            let oci = {
+                let mut s = spec(Backend::Podman);
+                s.worktree = fx.wt.clone();
+                s.mounts = mounts.clone();
+                oci_create_opts(&s).expect("oci opts")
+            };
+            let props = {
+                let mut s = spec(Backend::Systemd);
+                s.worktree = fx.wt.clone();
+                s.mounts = mounts;
+                systemd_mount_props(&s).unwrap()
+            };
+            for pin in seven_pins(&fx) {
+                // `read-only` has no per-worktree admin dir (the plan treats the
+                // common dir as its own admin dir).
+                if mode == SandboxGitMode::ReadOnly
+                    && label == "policy"
+                    && pin.starts_with(&fx.admin)
+                {
+                    continue;
+                }
+                let p = pin.display().to_string();
+                assert!(
+                    triple_at(&bwrap, "--ro-bind", &pin).is_some(),
+                    "{mode:?}/{label}: bwrap {p}"
+                );
+                assert!(
+                    oci.iter().any(|a| a == &format!("{p}:{p}:ro")),
+                    "{mode:?}/{label}: oci {p}: {oci:?}"
+                );
+                assert!(
+                    props.contains(&format!("ReadOnlyPaths={p}")),
+                    "{mode:?}/{label}: systemd {p}: {props:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn systemd_common_outside_home_is_readonly() {
+    use crate::config::SandboxGitMode;
+    let fx = git_fixture();
+    pin_fixture_files(&fx);
+    let (mounts, _) = git_policy_mounts(
+        &git_cfg(SandboxGitMode::CommitOnly),
+        &fx.wt,
+        &git_probe(&fx, "tg/lane", Some("main")),
+    );
+    let mut s = spec(Backend::Systemd);
+    s.worktree = fx.wt.clone();
+    s.mounts = mounts;
+    s.read_only_root = false;
+    let props = systemd_mount_props(&s).unwrap();
+    let common = fx.common.display().to_string();
+    assert!(
+        props.contains(&format!("ReadOnlyPaths={common}")),
+        "{props:?}"
+    );
+    for rw in [
+        "objects",
+        "worktrees/lane",
+        "refs/heads/tg",
+        "logs/refs/heads/tg",
+    ] {
+        assert!(
+            props.contains(&format!("ReadWritePaths={common}/{rw}")),
+            "{rw}: {props:?}"
+        );
+    }
+}
+
+/// `fx`'s worktree with `.claude/`, `.envrc` and `.mcp.json` present (no
+/// `.vscode/tasks.json`), bound writable and then host-exec pinned.
+fn host_exec_fixture_mounts(fx: &GitFixture, profile: SandboxProfile) -> Vec<Mount> {
+    std::fs::create_dir_all(fx.wt.join(".claude")).unwrap();
+    std::fs::write(fx.wt.join(".claude/settings.json"), "{}").unwrap();
+    std::fs::write(fx.wt.join(".envrc"), "").unwrap();
+    std::fs::write(fx.wt.join(".mcp.json"), "{}").unwrap();
+    let mut mounts = vec![path_mount(&fx.wt, false)];
+    mounts.extend(host_exec_mounts(&fx.wt, profile));
+    mounts
+}
+
+#[test]
+fn bwrap_host_exec_files_ro_after_worktree() {
+    let fx = git_fixture();
+    let mounts = host_exec_fixture_mounts(&fx, SandboxProfile::Hardened);
+    assert!(mounts[1..].iter().all(|m| m.ro), "{mounts:?}");
+    let argv = argv_for(Backend::Bwrap, &fx, mounts);
+    let wt = triple_at(&argv, "--bind", &fx.wt).expect("worktree");
+    for name in [".claude", ".envrc", ".mcp.json"] {
+        let at =
+            triple_at(&argv, "--ro-bind", &fx.wt.join(name)).unwrap_or_else(|| panic!("{name}"));
+        assert!(wt < at, "{name} after worktree: {argv:?}");
+    }
+    assert!(
+        triple_at(&argv, "--ro-bind", &fx.wt.join(".vscode/tasks.json")).is_none(),
+        "missing entries are not pinned"
+    );
+}
+
+#[test]
+fn open_profile_does_not_pin_host_exec_files() {
+    let fx = git_fixture();
+    let mounts = host_exec_fixture_mounts(&fx, SandboxProfile::Open);
+    assert_eq!(mounts.len(), 1, "{mounts:?}");
+    let argv = argv_for(Backend::Bwrap, &fx, mounts);
+    assert!(triple_at(&argv, "--ro-bind", &fx.wt.join(".envrc")).is_none());
+    // Sealed is above standard: pinned too.
+    let sealed = host_exec_mounts(&fx.wt, SandboxProfile::Sealed);
+    assert!(
+        sealed.iter().any(|m| m.ro && m.dest.ends_with("/.envrc")),
+        "{sealed:?}"
+    );
+}
+
+#[test]
+fn claude_dir_pinned_as_directory() {
+    let fx = git_fixture();
+    let mounts = host_exec_fixture_mounts(&fx, SandboxProfile::Hardened);
+    let claude = fx.wt.join(".claude").display().to_string();
+    let settings = fx.wt.join(".claude/settings.json").display().to_string();
+    assert!(
+        mounts.iter().any(|m| m.ro && m.dest == claude),
+        "{mounts:?}"
+    );
+    assert!(!mounts.iter().any(|m| m.dest == settings), "{mounts:?}");
+}
+
+#[test]
+fn systemd_emits_readonlypaths_for_every_ro_pin() {
+    use crate::config::SandboxGitMode;
+    let fx = git_fixture();
+    pin_fixture_files(&fx);
+    std::fs::create_dir_all(fx.wt.join(".claude")).unwrap();
+    std::fs::write(fx.wt.join(".envrc"), "").unwrap();
+    let (mut mounts, _) = git_policy_mounts(
+        &git_cfg(SandboxGitMode::CommitOnly),
+        &fx.wt,
+        &git_probe(&fx, "tg/lane", Some("main")),
+    );
+    mounts.extend(host_exec_mounts(&fx.wt, SandboxProfile::Hardened));
+    let mut s = spec(Backend::Systemd);
+    s.worktree = fx.wt.clone();
+    s.mounts = mounts;
+    let props = systemd_mount_props(&s).unwrap();
+    for pin in seven_pins(&fx)
+        .into_iter()
+        .chain([fx.wt.join(".claude"), fx.wt.join(".envrc")])
+    {
+        let p = pin.display().to_string();
+        assert!(
+            props.contains(&format!("ReadOnlyPaths={p}")),
+            "{p}: {props:?}"
+        );
+    }
+}
+
+#[test]
+fn oci_pins_are_ro_volumes() {
+    let fx = git_fixture();
+    pin_fixture_files(&fx);
+    let mut mounts = legacy_git_mounts(&fx.wt, Some(&fx.common), Some(&fx.admin), true);
+    std::fs::write(fx.wt.join(".envrc"), "").unwrap();
+    mounts.extend(host_exec_mounts(&fx.wt, SandboxProfile::Hardened));
+    let mut s = spec(Backend::Podman);
+    s.worktree = fx.wt.clone();
+    s.mounts = mounts;
+    let oci = oci_create_opts(&s).expect("oci opts");
+    for pin in seven_pins(&fx).into_iter().chain([fx.wt.join(".envrc")]) {
+        let p = pin.display().to_string();
+        assert!(
+            oci.iter().any(|a| a == &format!("{p}:{p}:ro")),
+            "{p}: {oci:?}"
+        );
+    }
+}
+
+#[test]
+fn merge_guard_hook_visible_ro() {
+    // thegn's `pre-merge-commit` guard lives in the shared hooks dir on the
+    // host; the sandbox sees it (no hide) but read-only, so it still fires
+    // and cannot be removed or rewritten.
+    let fx = git_fixture();
+    std::fs::write(fx.common.join("hooks/pre-merge-commit"), "#!/bin/sh\n").unwrap();
+    let (mounts, _) = git_policy_mounts(
+        &git_cfg(crate::config::SandboxGitMode::CommitOnly),
+        &fx.wt,
+        &git_probe(&fx, "tg/lane", Some("main")),
+    );
+    let argv = argv_for(Backend::Bwrap, &fx, mounts);
+    let hooks = triple_at(&argv, "--ro-bind", &fx.common.join("hooks")).expect("hooks ro");
+    let common = triple_at(&argv, "--ro-bind", &fx.common).expect("common ro");
+    assert!(common < hooks, "{argv:?}");
+    let hooks_dest = fx.common.join("hooks").display().to_string();
+    assert!(
+        !argv
+            .windows(2)
+            .any(|w| w[0] == "--tmpfs" && w[1] == hooks_dest),
+        "{argv:?}"
+    );
+}
+
+#[test]
+fn legacy_mounts_pin_hooks_and_config_worktree() {
+    let fx = git_fixture();
+    // No `config.worktree` yet: the writable common dir would let the sandbox
+    // plant one, so the legacy path creates it empty and pins it.
+    let cw = fx.admin.join("config.worktree");
+    assert!(!cw.exists());
+    let mounts = legacy_git_mounts(&fx.wt, Some(&fx.common), Some(&fx.admin), true);
+    assert!(cw.is_file());
+    let common = fx.common.display().to_string();
+    let at = |dest: &std::path::Path| {
+        let dest = dest.display().to_string();
+        mounts.iter().position(|m| m.ro && m.dest == dest)
+    };
+    let common_at = mounts
+        .iter()
+        .position(|m| !m.ro && m.dest == common)
+        .expect("common rw");
+    for pin in seven_pins(&fx) {
+        let pin_at = at(&pin).unwrap_or_else(|| panic!("{}: {mounts:?}", pin.display()));
+        assert!(common_at < pin_at, "{} after common", pin.display());
+    }
+}
+
+#[test]
+fn full_fallback_pins_hooks() {
+    use crate::config::SandboxGitMode;
+    let fx = git_fixture();
+    // A top-level branch cannot be confined: `full` falls back to the legacy
+    // read-write common dir, which still pins every control file.
+    let (mounts, warning) = git_policy_mounts(
+        &git_cfg(SandboxGitMode::Full),
+        &fx.wt,
+        &git_probe(&fx, "lane", Some("main")),
+    );
+    assert!(warning.is_some_and(|w| w.contains("read-write")));
+    let argv = argv_for(Backend::Bwrap, &fx, mounts);
+    assert!(triple_at(&argv, "--bind", &fx.common).is_some(), "{argv:?}");
+    for pin in seven_pins(&fx) {
+        assert!(
+            triple_at(&argv, "--ro-bind", &pin).is_some(),
+            "{}: {argv:?}",
+            pin.display()
+        );
+    }
+}
+
+#[test]
+fn remote_placement_pins_hooks() {
+    let common = std::path::Path::new("/remote/repo/.git");
+    let admin = common.join("worktrees/lane");
+    let wt = std::path::Path::new("/remote/wt");
+    let mounts = legacy_git_mounts(wt, Some(common), Some(&admin), false);
+    for pin in [
+        common.join("hooks"),
+        common.join("config"),
+        common.join("info"),
+        admin.join("config.worktree"),
+        admin.join("commondir"),
+        admin.join("gitdir"),
+        wt.join(".git"),
+    ] {
+        let dest = pin.display().to_string();
+        assert!(mounts.iter().any(|m| m.ro && m.dest == dest), "{dest}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_symlinked_hooks_fail_closed_to_a_read_only_common_dir() {
+    let fx = git_fixture();
+    pin_fixture_files(&fx);
+    std::fs::remove_dir_all(fx.common.join("hooks")).unwrap();
+    std::os::unix::fs::symlink(&fx.wt, fx.common.join("hooks")).unwrap();
+    let mounts = legacy_git_mounts(&fx.wt, Some(&fx.common), Some(&fx.admin), true);
+    let common = fx.common.display().to_string();
+    assert!(
+        mounts.iter().any(|m| m.dest == common && m.ro),
+        "{mounts:?}"
+    );
+}
+
+#[test]
+fn background_entry_never_requests_a_tty() {
+    let mut oci: Vec<String> = [
+        "docker",
+        "exec",
+        "-it",
+        "--workdir",
+        "/w",
+        "box",
+        "/bin/sh",
+        "-lc",
+        "true",
+    ]
+    .map(String::from)
+    .to_vec();
+    super::detach_background_tty(&mut oci);
+    assert_eq!(oci[1..3], ["exec".to_string(), "-i".to_string()]);
+    let mut compose: Vec<String> = [
+        "docker", "compose", "-p", "p", "exec", "-it", "--index", "1", "svc",
+    ]
+    .map(String::from)
+    .to_vec();
+    super::detach_background_tty(&mut compose);
+    assert_eq!(compose[4..6], ["exec".to_string(), "-T".to_string()]);
+    let mut bwrap: Vec<String> = ["bwrap", "--ro-bind", "/", "/", "sh"]
+        .map(String::from)
+        .to_vec();
+    let before = bwrap.clone();
+    super::detach_background_tty(&mut bwrap);
+    assert_eq!(bwrap, before, "non-OCI argv is untouched");
 }

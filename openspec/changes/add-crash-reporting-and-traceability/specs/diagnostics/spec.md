@@ -8,13 +8,14 @@ The panic hook SHALL be installed unconditionally at process start,
 independent of `THEGN_LOG` and of any tracing subscriber. While the
 compositor owns the raw/alternate screen it MUST register an idempotent,
 non-panicking terminal-restore callback with the hook (and clear it on
-normal teardown); on a main-thread panic the hook MUST run that callback
-first — before logging, report writing, or delegating — using only writes
-that cannot themselves panic, and MUST NOT rely on any type's `Drop` running
-during unwind to restore the terminal. After restoring, the hook SHALL print
-a one-line crash notice naming the crash-report path to the original
-(pre-redirect) stderr so the user sees it in their terminal. Worker-thread
-panics skip terminal restore but still report.
+normal teardown); only a panic on the UI thread that owns the terminal may run
+that callback. The hook MUST run it before report writing or output, using
+fallible writes, and MUST NOT rely on any type's `Drop` running during unwind
+to restore the terminal. After restoring, the hook SHALL print a concise,
+sanitized crash notice naming the crash-report path to the original
+(pre-redirect) stderr, falling back to stderr when no host notice writer is
+registered. Worker-thread panics skip terminal restore and interactive terminal
+output but still report.
 
 #### Scenario: Mid-frame panic leaves a usable terminal
 
@@ -44,9 +45,15 @@ under a dedicated crash directory in the state dir, containing: thegn
 version, channel and build metadata, OS/platform, the process kind and run
 id, the panicking thread's name, the panic message and location, a
 backtrace captured regardless of the `RUST_BACKTRACE` environment variable,
-and the tail of the in-memory warning ring. Report writing MUST NOT itself
-panic or deadlock (degrading to a partial report instead), MUST work with
-`THEGN_LOG` unset, and retention MUST be bounded (oldest reports pruned).
+and the tail of the in-memory warning ring. The crash directory and report
+file MUST be owner-only before report content is written; failure to establish
+those permissions MUST stop persistence. Report writing MUST NOT itself panic
+or deadlock, MUST work with `THEGN_LOG` unset, and retention MUST be bounded
+(oldest reports pruned). Before the hook reports or prints panic text, it MUST
+scrub secret values. It MUST restore terminal state only for its owning UI
+thread before reporting or printing. Panic output MUST NOT delegate to the
+previous hook or tracing subscriber, and a failure while restoring, reporting,
+or printing MUST NOT recursively invoke the hook or replace the original panic.
 The next compositor launch SHALL surface an unacknowledged crash report via
 a notification naming the report path, and `thegn doctor` SHALL list recent
 reports.
@@ -56,6 +63,27 @@ reports.
 - **WHEN** thegn panics in a session where `THEGN_LOG` is unset
 - **THEN** a crash report file exists containing the version, run id, panic
   message and location, and a captured backtrace
+
+#### Scenario: Panic notice output fails
+
+- **WHEN** the host notice writer returns an I/O error
+- **THEN** the panic is reported, the original panic continues, and no recursive
+  hook invocation occurs
+
+#### Scenario: Panic text contains a secret
+
+- **WHEN** the panic payload contains a recognized secret value
+- **THEN** neither the crash report nor the stderr notice contains that value
+
+#### Scenario: Report privacy setup fails
+
+- **WHEN** the crash directory or report file cannot be restricted to the owner
+- **THEN** no report content is persisted
+
+#### Scenario: A daemon worker panics
+
+- **WHEN** a daemon worker panics while the daemon is serving control requests
+- **THEN** the daemon continues to serve a subsequent control request
 
 #### Scenario: Next launch surfaces the crash
 

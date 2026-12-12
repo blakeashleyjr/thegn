@@ -1,18 +1,70 @@
 use super::*;
+use crate::hydrate::load_or_seed_session;
+
+#[test]
+fn host_minimum_frame_survives_damage_and_normal_frame_returns_after_resize() {
+    let mut undersized = Surface::new(12, 6);
+    assert!(render_minimum_size_frame(&mut undersized, 12, 6));
+    undersized.add_change(termwiz::surface::Change::CursorPosition {
+        x: termwiz::surface::Position::Absolute(0),
+        y: termwiz::surface::Position::Absolute(0),
+    });
+    undersized.add_change(termwiz::surface::Change::Text("overlay damage".into()));
+    assert!(render_minimum_size_frame(&mut undersized, 12, 6));
+    assert!(undersized.screen_chars_to_string().contains("Terminal"));
+    assert!(!undersized.screen_chars_to_string().contains("overlay"));
+
+    let mut resized = Surface::new(20, 5);
+    assert!(!render_minimum_size_frame(&mut resized, 20, 5));
+    let rendered = resized.screen_chars_to_string();
+    assert!(!rendered.contains("Terminal too small"));
+    assert!(rendered.trim().is_empty());
+}
+
+#[test]
+fn terminal_input_loss_distinguishes_eof_from_retryable_errors() {
+    let eof = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+    assert!(terminal_input_was_lost(&eof));
+
+    let interrupted = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::Interrupted));
+    assert!(!terminal_input_was_lost(&interrupted));
+}
+
+#[test]
+fn poll_wake_source_distinguishes_terminal_waker_from_input_and_timers() {
+    assert_eq!(
+        classify_poll_wake_source(Some(&InputEvent::Wake), false),
+        crate::perf::WakeSource::Waker
+    );
+    assert_eq!(
+        classify_poll_wake_source(Some(&mk_key(KeyCode::Char('x'))), false),
+        crate::perf::WakeSource::Input
+    );
+    assert_eq!(
+        classify_poll_wake_source(None, true),
+        crate::perf::WakeSource::Timer
+    );
+}
 
 #[test]
 fn submodule_scan_coalesces_refreshes_and_ignores_completion_after_reset() {
     let mut scans = ScanCoalescer::default();
     let first = scans.request().unwrap();
     assert_eq!(scans.request(), None);
-    assert_eq!(scans.request(), None);
+    for _ in 0..16 {
+        assert_eq!(scans.request(), None);
+    }
     assert!(scans.complete(first));
     let successor = scans.request().unwrap();
 
-    assert_eq!(scans.request(), None);
+    for _ in 0..16 {
+        assert_eq!(scans.request(), None);
+    }
+    assert!(scans.complete(successor));
+    let latest = scans.request().unwrap();
     scans.reset();
     let current = scans.request().unwrap();
-    assert!(!scans.complete(successor));
+    assert!(!scans.complete(latest));
     assert_eq!(scans.request(), None);
     assert!(scans.complete(current));
 }
@@ -197,6 +249,51 @@ impl Drop for XdgGuard {
         }
     }
 }
+
+/// Isolate config and launcher overrides for a test that loads the host model.
+/// The caller holds `ENV_LOCK` for this guard's lifetime.
+struct HydrationEnvironment(Vec<(std::ffi::OsString, Option<std::ffi::OsString>)>);
+impl HydrationEnvironment {
+    fn new(home: &std::path::Path, config_home: &std::path::Path) -> Self {
+        let mut keys: Vec<std::ffi::OsString> = std::env::vars_os()
+            .filter_map(|(key, _)| {
+                key.to_str()
+                    .is_some_and(|key| key.starts_with("THEGN_"))
+                    .then_some(key)
+            })
+            .collect();
+        keys.extend(["HOME", "XDG_CONFIG_HOME"].map(std::ffi::OsString::from));
+        keys.sort();
+        keys.dedup();
+
+        let mut restore = Vec::with_capacity(keys.len());
+        for key in keys {
+            let previous = std::env::var_os(&key);
+            // SAFETY: the caller holds ENV_LOCK, serializing this process-wide environment update.
+            unsafe { std::env::remove_var(&key) };
+            restore.push((key, previous));
+        }
+        // SAFETY: the caller holds ENV_LOCK for this guard's whole lifetime.
+        unsafe {
+            std::env::set_var("HOME", home);
+            std::env::set_var("XDG_CONFIG_HOME", config_home);
+        }
+        Self(restore)
+    }
+}
+impl Drop for HydrationEnvironment {
+    fn drop(&mut self) {
+        // SAFETY: ENV_LOCK remains held until this guard has been dropped.
+        unsafe {
+            for (key, previous) in self.0.drain(..) {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
 use crate::center::CenterTree;
 use crate::drawer_state::DrawerPool;
 use crate::hydrate::build_model;
@@ -296,6 +393,9 @@ fn first_hydration_refusal_is_explicit_and_mutating_actions_fail_closed() {
     assert!(banner.contains("rebuild/reinstall"), "{banner}");
     assert!(banner.contains("restart host/daemon"), "{banner}");
     assert!(!action_allowed_during_schema_refusal(&Action::NewWorktree));
+    assert!(!action_allowed_during_schema_refusal(
+        &Action::BranchFromIssue
+    ));
     assert!(action_allowed_during_schema_refusal(&Action::Help));
     assert!(action_allowed_during_schema_refusal(&Action::Quit));
 }
@@ -1286,21 +1386,8 @@ fn resurrect_orders_worktrees_by_persisted_position() {
     db.put_worktree("app/beta", &repo_s, &beta_s, "beta", None, None)
         .unwrap();
 
-    // home leads the raw vec; registered branches trail it in creation
-    // order (alpha before beta). A newly-registered branch therefore always
-    // appends at the bottom rather than jumping above older worktrees.
-    let r = Session::resurrect(&db, &repo_s).unwrap();
-    assert_eq!(
-        r.worktrees
-            .iter()
-            .map(|g| g.name.as_str())
-            .collect::<Vec<_>>(),
-        vec!["app/home", "app/alpha", "app/beta"]
-    );
-
-    // A manual reorder (swap positions) survives resurrect: beta now
-    // precedes alpha.
-    db.swap_worktree_positions(&alpha_s, &beta_s).unwrap();
+    // home leads the raw vec; registered branches trail it newest first
+    // (beta before alpha), directly below the main checkout.
     let r = Session::resurrect(&db, &repo_s).unwrap();
     assert_eq!(
         r.worktrees
@@ -1308,6 +1395,18 @@ fn resurrect_orders_worktrees_by_persisted_position() {
             .map(|g| g.name.as_str())
             .collect::<Vec<_>>(),
         vec!["app/home", "app/beta", "app/alpha"]
+    );
+
+    // A manual reorder (swap positions) survives resurrect: alpha now
+    // precedes beta.
+    db.swap_worktree_positions(&alpha_s, &beta_s).unwrap();
+    let r = Session::resurrect(&db, &repo_s).unwrap();
+    assert_eq!(
+        r.worktrees
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["app/home", "app/alpha", "app/beta"]
     );
 
     let _ = std::fs::remove_dir_all(&root); // best-effort: test cleanup: scratch removal must never fail the test
@@ -1549,6 +1648,61 @@ fn rebuild_reanchors_focused_cursor_by_identity_across_a_resort() {
     sb.focused = false;
     sb.rebuild(&mut model, &session);
     assert_eq!(sb.cursor, visible_index_of_active(&model));
+}
+
+#[test]
+fn home_and_up_reach_a_removed_projects_fallback_header() {
+    // Startup after removing the current project reconstructs a transient
+    // workspace entry from the live session. THE-2378's fixture includes the
+    // recovered root from ef25cedd90, so this exercises keyboard navigation
+    // with the same top fallback row that the user reported.
+    let session = Session {
+        id: "/tmp/removed-app".into(),
+        worktrees: vec![WorktreeGroup::new(
+            "removed-app/home",
+            GroupKind::Home,
+            "/tmp/removed-app",
+        )],
+        active: 0,
+    };
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    db.tombstone_workspace("/tmp/removed-app").unwrap();
+    assert!(db.workspaces().unwrap().is_empty());
+    let mut model = build_initial_model(&session, Some(&db));
+    // The startup workspace list must keep this tombstoned project transient
+    // while carrying the root recovered by ef25cedd90.
+    assert!(db.workspace_tombstoned("/tmp/removed-app").unwrap());
+    assert_eq!(model.sidebar_workspaces.len(), 1);
+    assert_eq!(model.sidebar_workspaces[0].3, "/tmp/removed-app");
+    let mut sb = focused_state(&mut model, &session);
+    let fallback = model
+        .sidebar_rows
+        .iter()
+        .find(|row| row.kind == crate::sidebar::RowKind::Workspace)
+        .expect("startup fallback workspace row is present");
+    assert_eq!(fallback.pin_key, "removed-app");
+    assert_eq!(fallback.worktree_path.as_deref(), Some("/tmp/removed-app"));
+    assert_eq!(
+        model
+            .sidebar_rows
+            .iter()
+            .filter(|row| row.visible)
+            .position(|row| row.pin_key == "removed-app"),
+        Some(0),
+        "the fallback is the first visible row"
+    );
+
+    sb.handle_key(&KeyCode::Home, Modifiers::NONE, &mut model, &session);
+    assert_eq!(sb.cursor, 0, "Home lands on the fallback project row");
+    assert_eq!(sb.selected_row(&model).unwrap().pin_key, "removed-app");
+
+    // From the active home worktree immediately below its project header,
+    // Up must visit that header rather than skipping over it.
+    sb.cursor = 1;
+    sb.sync(&mut model);
+    sb.handle_key(&KeyCode::UpArrow, Modifiers::NONE, &mut model, &session);
+    assert_eq!(sb.cursor, 0, "Up lands on the fallback project row");
+    assert_eq!(sb.selected_row(&model).unwrap().pin_key, "removed-app");
 }
 
 /// The freeze arms on the focus edge and is held by focus, and `rebuild`'s lazy
@@ -2201,6 +2355,9 @@ fn load_or_seed_session_reports_fresh_seed() {
 #[test]
 fn hydration_worker_loads_real_workspaces_into_sidebar() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let config_home = home.path().join("config");
+    std::fs::create_dir_all(&config_home).unwrap();
     let state_home =
         std::env::temp_dir().join(format!("test_db_sidebar_{}_state", std::process::id()));
     let db_path = state_home.join("thegn/thegn.db");
@@ -2212,7 +2369,8 @@ fn hydration_worker_loads_real_workspaces_into_sidebar() {
     std::thread::sleep(std::time::Duration::from_millis(10));
     let _ = db.put_workspace("/tmp/repo2", "repo2", "repo"); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
 
-    // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
+    let _config = HydrationEnvironment::new(home.path(), &config_home);
+    // SAFETY: test holds ENV_LOCK; sets/restores XDG_STATE_HOME around calls.
     let _xdg = XdgGuard::set(&state_home);
 
     let (session, _) =
@@ -2353,6 +2511,7 @@ fn removing_workspace_drops_its_rows_without_a_hydration() {
         env_degraded: false,
         sandbox_profile: None,
         external: false,
+        folder_gone: false,
     }];
 
     // The synchronous prune the RemoveWorkspace handler performs (same code).
@@ -2730,8 +2889,10 @@ fn drain_drag_keeps_only_the_latest_position() {
     // should survive, and the release is handed back to requeue.
     let mut q: std::collections::VecDeque<InputEvent> =
         [mk_drag(5, 5), mk_drag(7, 9), mk_release(7, 9)].into();
-    let (last, leftover) = drain_drag_events(first_drag(2, 2), || q.pop_front());
+    let (last, leftover, crossed_slop) =
+        drain_drag_events(first_drag(2, 2), Some((1, 1)), || q.pop_front());
     assert_eq!((last.x, last.y), (7, 9), "latest drag wins");
+    assert!(crossed_slop, "movement beyond one cell crosses drag slop");
     assert!(
         matches!(&leftover, Some(InputEvent::Mouse(m)) if !m.mouse_buttons.contains(termwiz::input::MouseButtons::LEFT)),
         "the release stops the drain and is returned"
@@ -2741,9 +2902,11 @@ fn drain_drag_keeps_only_the_latest_position() {
 
 #[test]
 fn drain_drag_empty_queue_returns_first() {
-    let (last, leftover) = drain_drag_events(first_drag(3, 4), || None);
+    let (last, leftover, crossed_slop) =
+        drain_drag_events(first_drag(3, 4), Some((2, 3)), || None);
     assert_eq!((last.x, last.y), (3, 4));
     assert!(leftover.is_none());
+    assert!(!crossed_slop, "the press position stays within slop");
 }
 
 #[test]
@@ -2751,9 +2914,11 @@ fn drain_drag_stops_on_non_drag_event() {
     // A keypress mid-drag interrupts coalescing and is returned.
     let mut q: std::collections::VecDeque<InputEvent> =
         [mk_drag(6, 6), mk_key(KeyCode::Char('x'))].into();
-    let (last, leftover) = drain_drag_events(first_drag(1, 1), || q.pop_front());
+    let (last, leftover, crossed_slop) =
+        drain_drag_events(first_drag(1, 1), Some((0, 0)), || q.pop_front());
     assert_eq!((last.x, last.y), (6, 6));
     assert!(matches!(leftover, Some(InputEvent::Key(_))));
+    assert!(crossed_slop);
 }
 
 #[test]
@@ -3225,6 +3390,46 @@ fn collect_window_titles_covers_active_and_parked_workspaces() {
 }
 
 #[test]
+fn title_source_focus_change_refreshes_sidebar_without_osc_event() {
+    let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+    let mut panes = Panes::new(tx);
+    let mut group = titled_group(&mut panes, "a/home", "/r/a", 1, "first-title");
+    group.tabs.push(group.tabs[0].clone());
+    group.tabs[1].center = CenterTree::Leaf(2);
+    group.tabs[1].focused_pane = 2;
+    panes.insert_test_pane(2);
+    panes
+        .table
+        .get_mut(&2)
+        .expect("just inserted")
+        .repaint_scrollback("\x1b]2;second-title\x07");
+    let session = Session {
+        id: "/r/a".into(),
+        worktrees: vec![group],
+        active: 0,
+    };
+    let pool = WorkspacePool::default();
+
+    let before = collect_window_titles(&session, &pool, &panes);
+    let sources_before = window_title_sources(&session, &pool);
+    assert_eq!(before.get("/r/a").map(String::as_str), Some("first-title"));
+
+    let mut session = session;
+    session.worktrees[0].active_tab = 1;
+    let sources_after = window_title_sources(&session, &pool);
+    assert_ne!(
+        sources_before, sources_after,
+        "selected title source changed"
+    );
+    assert!(window_titles_need_refresh(
+        false,
+        sources_before != sources_after
+    ));
+    let after = collect_window_titles(&session, &pool, &panes);
+    assert_eq!(after.get("/r/a").map(String::as_str), Some("second-title"));
+}
+
+#[test]
 fn workspace_pool_limit_zero_reaps_on_every_stash() {
     let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
     let mut panes = Panes::new(tx);
@@ -3444,6 +3649,34 @@ fn new_tab_stays_within_the_worktree_and_tabbar_scopes_to_it() {
     refresh_tab_model(&mut model, &session, &mut sb);
     assert_eq!(model.worktree, "app/home");
     assert_eq!(model.active_tab, 1);
+}
+
+#[test]
+fn preset_tab_creation_updates_the_live_tab_strip_before_redraw() {
+    let mut session = two_worktree_session();
+    let mut model = build_initial_model(&session, None);
+    let mut sb = SidebarState::default();
+
+    for _ in 0..3 {
+        add_preset_tab(&mut session, &mut model, &mut sb);
+    }
+
+    assert_eq!(model.worktree, "app/home");
+    assert_eq!(
+        model.tabs,
+        vec![
+            "1".to_string(),
+            "2".to_string(),
+            "3".to_string(),
+            "4".to_string(),
+        ]
+    );
+    assert_eq!(model.active_tab, 3);
+    assert_eq!(
+        session.active_group().unwrap().active_tab,
+        model.active_tab,
+        "the focused live tab is the highlighted tab"
+    );
 }
 
 #[test]

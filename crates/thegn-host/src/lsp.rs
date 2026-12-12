@@ -86,8 +86,11 @@ impl StartCell {
     }
 
     fn finish(&self, result: Result<Arc<LspClient>, LspError>) {
-        *self.result.lock().unwrap() = Some(result);
-        self.ready.notify_all();
+        let mut current = self.result.lock().unwrap();
+        if current.is_none() {
+            *current = Some(result);
+            self.ready.notify_all();
+        }
     }
 
     fn wait(&self) -> Result<Arc<LspClient>, LspError> {
@@ -142,6 +145,8 @@ impl Drop for StartGuard<'_> {
 
 const LSP_RESTART_STABILITY: Duration = Duration::from_secs(10);
 
+/// Maximum live or starting language-server processes across the host.
+const MAX_TOTAL_INSTANCES: usize = 64;
 /// Most simultaneously live-or-starting servers of ONE registry key across every root.
 // TODO(pin): primary sets this from a measurement
 const MAX_INSTANCES_PER_LANGUAGE: usize = 16;
@@ -196,7 +201,6 @@ pub enum LspSlotState {
 
 /// A non-blocking snapshot of the live LSP resource footprint.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[allow(dead_code)] // THE-335: resource-count consumer pending (aggregate policy is owner/design); exercised by tests
 pub struct LspResourceCounts {
     /// Live clients and clients whose subprocess startup is in flight.
     pub total_clients: u32,
@@ -505,6 +509,17 @@ impl LspInner {
                 }
             }
             let root_known = state.map.keys().any(|(existing, _)| existing == root);
+            if state
+                .map
+                .values()
+                .filter(|slot| {
+                    matches!(slot, ClientSlot::Live { .. } | ClientSlot::Starting { .. })
+                })
+                .count()
+                >= MAX_TOTAL_INSTANCES
+            {
+                return Err(LspError::Bounded("LSP total instance limit reached".into()));
+            }
             if !root_known
                 && state
                     .map
@@ -668,8 +683,9 @@ impl LspInner {
                 self.diag_tx.retire(root, key, generation);
                 teardown_off_loop(vec![client]);
             }
-            Some(ClientSlot::Starting { generation, .. }) => {
+            Some(ClientSlot::Starting { cell, generation }) => {
                 self.diag_tx.retire(root, key, generation);
+                cell.finish(Err(LspError::NotAvailable));
             }
             _ => {}
         }
@@ -812,7 +828,6 @@ impl LspInner {
     /// Read-only, NON-BLOCKING resource counts from the same client-map lock
     /// as the per-root snapshots. Failed and unavailable cache entries do not
     /// own a client or a root resource, so they are omitted.
-    #[allow(dead_code)] // THE-335: resource-count consumer pending (aggregate policy is owner/design); exercised by tests
     pub fn resource_counts(&self) -> Option<LspResourceCounts> {
         let state = self.clients.try_lock().ok()?;
         let mut counts = LspResourceCounts::default();
@@ -838,6 +853,7 @@ impl LspInner {
     /// many slots were released.
     pub fn reconcile_roots(&self, epoch: u64, live_roots: HashSet<PathBuf>) -> usize {
         let mut teardown = Vec::new();
+        let mut cancelled = Vec::new();
         let mut released = 0usize;
         if let Ok(mut state) = self.clients.lock() {
             if state.live.is_some() && epoch <= state.epoch {
@@ -862,13 +878,17 @@ impl LspInner {
                         self.diag_tx.retire(&map_key.0, &map_key.1, generation);
                         teardown.push(client);
                     }
-                    ClientSlot::Starting { generation, .. } => {
+                    ClientSlot::Starting { cell, generation } => {
                         self.diag_tx.retire(&map_key.0, &map_key.1, generation);
+                        cancelled.push(cell);
                     }
                     _ => {}
                 }
             }
             state.live = Some(live_roots);
+        }
+        for cell in cancelled {
+            cell.finish(Err(LspError::NotAvailable));
         }
         teardown_off_loop(teardown);
         released
@@ -885,6 +905,7 @@ impl LspInner {
     ) -> usize {
         let next = Registry::build(servers);
         let mut teardown = Vec::new();
+        let mut cancelled = Vec::new();
         let mut released = 0usize;
         let mut state = match self.clients.lock() {
             Ok(state) => state,
@@ -919,13 +940,17 @@ impl LspInner {
                     self.diag_tx.retire(&map_key.0, &map_key.1, generation);
                     teardown.push(client);
                 }
-                ClientSlot::Starting { generation, .. } => {
+                ClientSlot::Starting { cell, generation } => {
                     self.diag_tx.retire(&map_key.0, &map_key.1, generation);
+                    cancelled.push(cell);
                 }
                 ClientSlot::Unavailable | ClientSlot::Failed { .. } => {}
             }
         }
         drop(state);
+        for cell in cancelled {
+            cell.finish(Err(LspError::NotAvailable));
+        }
         teardown_off_loop(teardown);
         released
     }
@@ -1253,6 +1278,8 @@ pub struct LspDiagnostics {
     slot_counts: HashMap<PathBuf, LspSlotCounts>,
     /// Bounded per-root slot states, refreshed with `slot_counts`.
     slot_states: HashMap<PathBuf, Vec<(String, LspSlotState)>>,
+    /// Latest host-wide live/starting footprint, rendered near the host cap.
+    resource_counts: Option<LspResourceCounts>,
 }
 
 #[derive(Debug, Default)]
@@ -1455,7 +1482,7 @@ impl LspDiagnostics {
         if pd.root.as_os_str().is_empty()
             || pd.root.as_os_str().as_encoded_bytes().len() > limits::MAX_IDENTITY_BYTES
             || pd.server_identity.len() > limits::MAX_IDENTITY_BYTES
-            || pd.path.len() > limits::MAX_IDENTITY_BYTES
+            || pd.path.as_os_str().as_encoded_bytes().len() > limits::MAX_IDENTITY_BYTES
         {
             self.health.invalid = self.health.invalid.saturating_add(1);
             return None;
@@ -1640,11 +1667,20 @@ impl LspDiagnostics {
                 .iter()
                 .any(|(_, state)| !matches!(state, LspSlotState::Ready))
         });
-        if self.slot_counts.contains_key(root) || states_need_row {
+        let host_pressure = self
+            .resource_counts
+            .is_some_and(|counts| counts.total_clients as usize >= MAX_TOTAL_INSTANCES * 3 / 4);
+        if self.slot_counts.contains_key(root) || states_need_row || host_pressure {
             let mut message = format!(
                 "LSP servers: {} running, {} starting, {} backing off",
                 counts.live, counts.starting, counts.backing_off
             );
+            if host_pressure && let Some(host) = self.resource_counts {
+                message.push_str(&format!(
+                    "; host capacity {}/{} across {} worktree roots",
+                    host.total_clients, MAX_TOTAL_INSTANCES, host.roots
+                ));
+            }
             if let Some(states) = states {
                 let mut detail = String::new();
                 for (key, state) in states.iter().take(MAX_SERVER_ROWS) {
@@ -1839,6 +1875,7 @@ impl LspDiagnostics {
             && self.servers.is_empty()
             && self.slot_counts.is_empty()
             && self.slot_states.is_empty()
+            && self.resource_counts.is_none()
     }
 
     pub fn record_health(&mut self, health: LspHealth) {
@@ -1884,6 +1921,15 @@ impl LspDiagnostics {
         } else {
             self.slot_states.insert(root.to_path_buf(), states);
         }
+    }
+
+    /// Refresh the host-wide footprint used to explain an approaching instance cap.
+    pub fn set_resource_counts(&mut self, counts: Option<LspResourceCounts>) -> bool {
+        if self.resource_counts == counts {
+            return false;
+        }
+        self.resource_counts = counts;
+        true
     }
 
     /// Documents whose latest publication the bus had to drop (health was
@@ -2110,11 +2156,12 @@ fn to_panel_item(file: &str, d: thegn_svc::lsp::LspDiagnostic) -> DiagnosticItem
 }
 
 /// Strip `root` from `path` when `path` is under it; otherwise return `path`.
-fn relativize(path: &str, root: &Path) -> String {
-    if let Ok(rel) = Path::new(path).strip_prefix(root) {
+fn relativize(path: impl AsRef<Path>, root: &Path) -> String {
+    let path = path.as_ref();
+    if let Ok(rel) = path.strip_prefix(root) {
         return rel.to_string_lossy().into_owned();
     }
-    path.to_string()
+    path.to_string_lossy().into_owned()
 }
 
 #[cfg(test)]
@@ -2139,7 +2186,7 @@ mod tests {
     fn pd(root: &str, path: &str, diags: Vec<LspDiagnostic>) -> PublishedDiagnostics {
         PublishedDiagnostics {
             root: PathBuf::from(root),
-            path: path.to_string(),
+            path: PathBuf::from(path),
             scope: thegn_svc::lsp::LocationScope::InWorktree,
             diagnostics: diags,
             server_identity: "test".into(),
@@ -2609,6 +2656,60 @@ mod tests {
     }
 
     #[test]
+    fn retiring_start_wakes_same_key_waiters_before_initializer_returns() {
+        let (inner, _rx) = enabled_inner();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let starter_inner = inner.clone();
+        let starter = std::thread::spawn(move || {
+            starter_inner.client_with(
+                Path::new("/retired"),
+                "rust",
+                move |root, key, tx, generation| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    fake_client(root, key, tx, generation)
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        let cell = {
+            let state = inner.clients.lock().unwrap();
+            let ClientSlot::Starting { cell, .. } = state
+                .map
+                .get(&(PathBuf::from("/retired"), "rust".into()))
+                .unwrap()
+            else {
+                panic!("initializer should own a starting slot")
+            };
+            cell.clone()
+        };
+        let waiter_inner = inner.clone();
+        let waiter = std::thread::spawn(move || {
+            waiter_inner.client_with(Path::new("/retired"), "rust", |_, _, _, _| {
+                panic!("coalesced waiter must not start another client")
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while cell.waiters.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(cell.waiters.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        assert_eq!(inner.reconcile_roots(1, HashSet::new()), 1);
+        assert_eq!(
+            waiter.join().unwrap().err(),
+            Some(LspError::NotAvailable),
+            "retiring the slot releases its coalesced callers immediately"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(starter.join().unwrap().err(), Some(LspError::NotAvailable));
+    }
+
+    #[test]
     fn closed_cached_client_restarts_with_a_new_generation() {
         let (inner, _rx) = enabled_inner();
         let starts = std::sync::atomic::AtomicUsize::new(0);
@@ -2814,6 +2915,61 @@ mod tests {
             Err(LspError::Bounded(message)) if message == "LSP per-language instance limit reached"
         ));
         assert_eq!(clients.len(), MAX_INSTANCES_PER_LANGUAGE);
+    }
+
+    #[test]
+    fn global_instance_cap_counts_live_and_starting_slots_and_frees_on_close() {
+        let (inner, _rx) = enabled_inner();
+        for index in 0..MAX_TOTAL_INSTANCES - 1 {
+            let root = format!("/global/{}", index / 2);
+            let key = format!("lang{index}");
+            inner
+                .client_with(Path::new(&root), &key, fake_client)
+                .unwrap();
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let starter_inner = inner.clone();
+        let starter = std::thread::spawn(move || {
+            starter_inner.client_with(
+                Path::new("/global/31"),
+                &format!("lang{}", MAX_TOTAL_INSTANCES - 1),
+                move |root, key, diagnostics, generation| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    fake_client(root, key, diagnostics, generation)
+                },
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("last server start entered its initializer");
+
+        assert!(matches!(
+            inner.client_with(Path::new("/global/0"), "extra", |_, _, _, _| {
+                panic!("a refused global start must not run")
+            }),
+            Err(LspError::Bounded(message)) if message == "LSP total instance limit reached"
+        ));
+
+        release_tx.send(()).unwrap();
+        starter.join().unwrap().unwrap();
+        assert_eq!(
+            inner.resource_counts().unwrap().total_clients as usize,
+            MAX_TOTAL_INSTANCES
+        );
+
+        inner.close(Path::new("/global/0"), "lang0");
+        assert!(
+            inner
+                .client_with(Path::new("/global/0"), "extra", fake_client)
+                .is_ok()
+        );
+        assert_eq!(
+            inner.resource_counts().unwrap().total_clients as usize,
+            MAX_TOTAL_INSTANCES
+        );
     }
 
     #[test]
@@ -3720,7 +3876,7 @@ mod tests {
                 root: PathBuf::from("/p"),
                 server_identity: "rust".into(),
                 generation: 1,
-                path: format!("/p/{long}{index}.rs"),
+                path: PathBuf::from(format!("/p/{long}{index}.rs")),
             };
             store.mark_incomplete([key], Path::new("/p"));
             marked += 1;
@@ -4689,6 +4845,47 @@ mod tests {
         assert_eq!(dst[warning_index].severity, Severity::Warning);
         assert_eq!(dst[info_index].severity, Severity::Info);
         assert!(warning_index < info_index);
+    }
+
+    #[test]
+    fn host_capacity_pressure_is_visible_in_the_active_roots_health_row() {
+        let root = Path::new("/active");
+        let mut store = LspDiagnostics::new();
+        assert!(store.set_resource_counts(Some(LspResourceCounts {
+            total_clients: (MAX_TOTAL_INSTANCES * 3 / 4) as u32,
+            roots: 11,
+        })));
+        assert!(!store.set_resource_counts(Some(LspResourceCounts {
+            total_clients: (MAX_TOTAL_INSTANCES * 3 / 4) as u32,
+            roots: 11,
+        })));
+
+        let mut dst = Vec::new();
+        store.merge_into(root, &mut dst);
+        let row = dst
+            .iter()
+            .find(|item| item.code.as_deref() == Some(SERVER_COUNT_CODE))
+            .expect("host capacity pressure gets an info row");
+        assert!(
+            row.message
+                .contains("host capacity 48/64 across 11 worktree roots")
+        );
+        assert_eq!(
+            dst.iter()
+                .filter(|item| item.code.as_deref() == Some(SERVER_COUNT_CODE))
+                .count(),
+            1
+        );
+
+        assert!(store.set_resource_counts(Some(LspResourceCounts {
+            total_clients: 10,
+            roots: 3,
+        })));
+        store.merge_into(root, &mut dst);
+        assert!(
+            !dst.iter()
+                .any(|item| item.message.contains("host capacity"))
+        );
     }
 
     #[test]

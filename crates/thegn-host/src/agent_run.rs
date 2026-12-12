@@ -6,8 +6,7 @@
 //! which are the same regardless of what is being fixed:
 //!
 //! * cwd is the work's **own worktree** — never the canonical checkout;
-//! * a login shell, so an npm-global `claude` is on PATH with the user's creds,
-//!   exactly like an interactive agent pane;
+//! * a login shell, so an npm-global `claude` is on PATH;
 //! * its own process group/job, so completion is defined over the agent's whole
 //!   tree and the deadline reaps it (`bounded`, unix only);
 //! * stdout/stderr are drained on the calling thread by `thegn_proc`'s poll
@@ -379,10 +378,10 @@ pub(crate) struct AgentTaskRun<'a> {
     /// Deadline for this invocation, in seconds. 0 is not "unbounded": it maps
     /// to a finite ceiling ([`bounded::AGENT_CEILING`]).
     pub timeout_secs: u64,
-    /// When `Some`, run the agent command INSIDE this resolved sandbox (the
-    /// queue's opt-in isolation floor). `None` keeps the default host + shared
-    /// slice posture. The floor decision itself is made by [`agent_floor_gate`]
-    /// before this run — a fail-closed miss never reaches here.
+    /// When `Some`, run the agent command INSIDE this resolved sandbox. `None`
+    /// is reserved for an explicit, audited host opt-out. The floor decision
+    /// itself is made by [`agent_floor_gate`] before this run — a fail-closed
+    /// miss never reaches here.
     pub sandbox: Option<thegn_core::sandbox::SandboxSpec>,
     /// Run with a credential-free environment. Every autonomous handoff
     /// (autopilot and queue agents) must not inherit the launcher's credentials.
@@ -390,7 +389,7 @@ pub(crate) struct AgentTaskRun<'a> {
     pub credential_free: bool,
 }
 
-/// How a queue's opt-in agent floor resolves for one dispatch — the attribution
+/// How the autonomous worker floor resolves for one dispatch — the attribution
 /// split. A fail-closed miss (or an unbuildable sandbox under a demanded floor)
 /// is [`InfraHold`](AgentDispatch::InfraHold): the queue entry is held, never the
 /// branch/PR marked failed (the merge-guard doctrine). A runnable spec is also
@@ -435,6 +434,10 @@ impl AgentRunVerdict {
             Self::Exited(_) | Self::Interrupted(_) => None,
         }
     }
+
+    fn is_infrastructure(&self) -> bool {
+        matches!(self, Self::Interrupted(_) | Self::NotStarted(_))
+    }
 }
 
 /// Give each queue agent a thegn-owned OCI name derived from its full worktree
@@ -447,10 +450,74 @@ fn scope_agent_spec(
     credential_free_spec(spec)
 }
 
-const RESET_CREDENTIAL_HELPER: [(&str, &str); 3] = [
-    ("GIT_CONFIG_COUNT", "1"),
+const AGENT_GIT_CONFIG: [(&str, &str); 10] = [
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_COUNT", "3"),
     ("GIT_CONFIG_KEY_0", "credential.helper"),
     ("GIT_CONFIG_VALUE_0", ""),
+    ("GIT_CONFIG_KEY_1", "gc.auto"),
+    ("GIT_CONFIG_VALUE_1", "0"),
+    ("GIT_CONFIG_KEY_2", "maintenance.auto"),
+    ("GIT_CONFIG_VALUE_2", "false"),
+];
+
+// These are harmless commit metadata, not credentials. The resolver validates
+// them from the repository's effective Git identity because a sealed HOME
+// cannot read the host's global gitconfig.
+const AUTONOMOUS_ENV_BLOCK: [&str; 51] = [
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GPG_AGENT_INFO",
+    "GNUPGHOME",
+    "GPG_TTY",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "GITLAB_TOKEN",
+    "GL_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "NPM_TOKEN",
+    "NODE_AUTH_TOKEN",
+    "VAULT_TOKEN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "AZURE_ACCESS_TOKEN",
+    "AZURE_CLIENT_SECRET",
+    "AZURE_CONFIG_DIR",
+    "GH_CONFIG_DIR",
+    "DOCKER_CONFIG",
+    "DOCKER_AUTH_CONFIG",
+    "KUBECONFIG",
+    "NETRC",
+    "CARGO_NETRC",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DBUS_SYSTEM_BUS_ADDRESS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "ftp_proxy",
+    "THEGN_CONTROL_SOCKET",
+    "THEGN_DAEMON_SOCKET",
+    "THEGN_STATE_DIR",
+    "THEGN_RUNTIME_DIR",
 ];
 
 /// Remove credential-bearing mounts and environment from an autonomous agent's
@@ -466,11 +533,16 @@ fn credential_free_spec_at(
     mut spec: thegn_core::sandbox::SandboxSpec,
     home: Option<&std::path::Path>,
 ) -> thegn_core::sandbox::SandboxSpec {
-    spec.env
-        .retain(|(key, _)| !credential_shaped(key) && !credential_locator(key));
-    for (key, value) in RESET_CREDENTIAL_HELPER {
+    spec.env = credential_free_env(spec.env);
+    spec.env_overrides.clear();
+    for (key, value) in AGENT_GIT_CONFIG {
         spec.env.retain(|(existing, _)| existing != key);
         spec.env.push((key.to_string(), value.to_string()));
+    }
+    for key in AUTONOMOUS_ENV_BLOCK {
+        if !spec.env_block.iter().any(|blocked| blocked == key) {
+            spec.env_block.push(key.to_string());
+        }
     }
     if let Some(home) = home {
         let identity_dests = thegn_core::ssh_creds::identity_mounts_at(home, &[])
@@ -479,8 +551,6 @@ fn credential_free_spec_at(
             .collect::<Vec<_>>();
         strip_credential_mounts(&mut spec.mounts, home, &identity_dests);
     }
-    let worktree = spec.worktree.clone();
-    pin_git_control_read_only(&mut spec.mounts, &worktree);
     spec
 }
 
@@ -493,6 +563,14 @@ fn strip_credential_mounts(
         home.join(".ssh"),
         home.join(".gnupg"),
         home.join(".config/gh"),
+        home.join(".config/git"),
+        home.join(".config/gcloud"),
+        home.join(".aws"),
+        home.join(".azure"),
+        home.join(".docker"),
+        home.join(".kube"),
+        home.join(".netrc"),
+        home.join(".npmrc"),
     ];
     mounts.retain(|mount| {
         let dest = std::path::Path::new(&mount.dest);
@@ -503,142 +581,10 @@ fn strip_credential_mounts(
     });
 }
 
-fn pin_git_control_read_only(
-    mounts: &mut Vec<thegn_core::sandbox::Mount>,
-    worktree: &std::path::Path,
-) {
-    let Some(common_index) = mounts.iter().position(|mount| {
-        !mount.ro
-            && mounts
-                .iter()
-                .any(|config| config.ro && config.host == format!("{}/config", mount.host))
-    }) else {
-        return;
-    };
-    let common = mounts[common_index].host.clone();
-    let hooks = format!("{common}/hooks");
-    let hooks_metadata = match std::fs::symlink_metadata(&hooks) {
-        Ok(metadata) if metadata.file_type().is_dir() => Some(metadata),
-        Ok(_) => None,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::create_dir(&hooks) {
-                Ok(()) => std::fs::symlink_metadata(&hooks).ok(),
-                Err(_) => None,
-            }
-        }
-        Err(_) => None,
-    };
-    if !hooks_metadata.is_some_and(|metadata| metadata.file_type().is_dir()) {
-        mounts[common_index].ro = true;
-        tracing::warn!(
-            target: "thegn::sandbox",
-            path = %hooks,
-            "git hooks dir is not a real directory; git dir mounted read-only for this agent"
-        );
-        return;
-    }
-    if let Some(existing) = mounts.iter_mut().find(|mount| mount.dest == hooks) {
-        existing.ro = true;
-    } else {
-        mounts.push(thegn_core::sandbox::Mount {
-            host: hooks.clone(),
-            dest: hooks,
-            ro: true,
-            cache: false,
-        });
-    }
-
-    let Some(worktree_git_dir) = thegn_core::git_memo::git_dir(worktree) else {
-        tracing::debug!(
-            target: "thegn::sandbox",
-            worktree = %worktree.display(),
-            "per-worktree git dir is unavailable; config.worktree was not pinned"
-        );
-        return;
-    };
-    let canonical_common = match std::fs::canonicalize(&common) {
-        Ok(path) => path,
-        Err(error) => {
-            tracing::debug!(
-                target: "thegn::sandbox",
-                path = %common,
-                %error,
-                "git common dir could not be canonicalized; config.worktree was not pinned"
-            );
-            return;
-        }
-    };
-    let canonical_worktree_git_dir = match std::fs::canonicalize(&worktree_git_dir) {
-        Ok(path) => path,
-        Err(error) => {
-            tracing::debug!(
-                target: "thegn::sandbox",
-                path = %worktree_git_dir.display(),
-                %error,
-                "per-worktree git dir could not be canonicalized; config.worktree was not pinned"
-            );
-            return;
-        }
-    };
-    let Ok(relative_git_dir) = canonical_worktree_git_dir.strip_prefix(&canonical_common) else {
-        tracing::debug!(
-            target: "thegn::sandbox",
-            worktree_git_dir = %canonical_worktree_git_dir.display(),
-            common = %canonical_common.display(),
-            "per-worktree git dir is outside the git common dir; config.worktree was not pinned"
-        );
-        return;
-    };
-    let spelled_git_dir = if relative_git_dir.as_os_str().is_empty() {
-        std::path::PathBuf::from(&common)
-    } else {
-        std::path::Path::new(&common).join(relative_git_dir)
-    };
-    let config_worktree = spelled_git_dir.join("config.worktree");
-    let config_metadata = match std::fs::symlink_metadata(&config_worktree) {
-        Ok(metadata) if metadata.file_type().is_file() => Some(metadata),
-        Ok(_) => None,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&config_worktree)
-            {
-                Ok(_) => std::fs::symlink_metadata(&config_worktree).ok(),
-                Err(_) => None,
-            }
-        }
-        Err(_) => None,
-    };
-    if !config_metadata.is_some_and(|metadata| metadata.file_type().is_file()) {
-        mounts[common_index].ro = true;
-        tracing::warn!(
-            target: "thegn::sandbox",
-            path = %config_worktree.display(),
-            "worktree config is not a real file; git dir mounted read-only for this agent"
-        );
-        return;
-    }
-    let config_worktree = config_worktree.to_string_lossy().into_owned();
-    if let Some(existing) = mounts
-        .iter_mut()
-        .find(|mount| mount.dest == config_worktree)
-    {
-        existing.ro = true;
-    } else {
-        mounts.push(thegn_core::sandbox::Mount {
-            host: config_worktree.clone(),
-            dest: config_worktree,
-            ro: true,
-            cache: false,
-        });
-    }
-}
-
 /// Provision a resolved dispatch target before a queue can claim its work.
 /// VPN attachment is not yet supported for queued agents, so a requested VPN
 /// fails closed instead of entering a sandbox without its required network.
-fn provision_dispatch(
+pub(crate) fn provision_dispatch(
     dispatch: AgentDispatch,
     provision: &dyn Fn(&thegn_core::sandbox::SandboxSpec) -> Result<Option<String>, String>,
 ) -> AgentDispatch {
@@ -674,6 +620,25 @@ fn provision_dispatch(
         (Some(warning), None) => AgentDispatch::RunDegraded(Some(spec), warning),
         (None, Some(warning)) => AgentDispatch::RunDegraded(Some(spec), warning),
         (None, None) => AgentDispatch::Run(Some(spec)),
+    }
+}
+
+/// Apply a resolver-specific refusal after floor admission but before a
+/// dispatch can provision its sandbox or run a preflight.
+pub(crate) fn check_dispatch_before_provision(
+    dispatch: AgentDispatch,
+    check: impl FnOnce(&thegn_core::sandbox::SandboxSpec) -> Option<String>,
+) -> AgentDispatch {
+    match dispatch {
+        AgentDispatch::Run(Some(spec)) => match check(&spec) {
+            Some(reason) => AgentDispatch::InfraHold(reason),
+            None => AgentDispatch::Run(Some(spec)),
+        },
+        AgentDispatch::RunDegraded(Some(spec), warning) => match check(&spec) {
+            Some(reason) => AgentDispatch::InfraHold(reason),
+            None => AgentDispatch::RunDegraded(Some(spec), warning),
+        },
+        other => other,
     }
 }
 
@@ -754,9 +719,9 @@ fn compose_unverified_warning(
 }
 
 /// Resolve a queue agent task's sandbox + floor into a dispatch decision. With
-/// the opt-in off, the `[sandbox]` floor still applies: a fail-closed floor
-/// holds the queue entry, explicit degrade labels `RunDegraded(None, ..)`, and
-/// an off floor permits `Run(None)` (host + slice).
+/// the sandbox opt-out, the `[sandbox]` floor still applies: fail-closed floors
+/// hold, explicit degrade labels the dispatch, and an explicit off/host choice
+/// runs only as a credential-free, audited degraded host path.
 /// With the opt-in on, the worktree's sandbox is resolved and its honest class
 /// compared against at least the `[sandbox]` floor in force (default:
 /// shared-kernel, refusing on a miss), via the pure
@@ -772,14 +737,75 @@ pub(crate) fn agent_floor_gate(
     on_miss: thegn_core::config::OnFloorMiss,
 ) -> AgentDispatch {
     if !sandbox_on {
+        return agent_floor_gate_with_profile(
+            full,
+            worktree,
+            false,
+            floor,
+            on_miss,
+            Some(thegn_core::config::SandboxProfile::Sealed),
+        );
+    }
+    let effective = effective_queue_fixer_sandbox(full, worktree).map(|sandbox| {
+        require_sandbox_profile(sandbox, Some(thegn_core::config::SandboxProfile::Sealed))
+    });
+    agent_floor_gate_with_effective_check(full, worktree, floor, on_miss, effective, |_| None)
+}
+
+/// Resolve a queued agent sandbox while requiring a particular profile. Used
+/// by merge gates, whose isolation policy is independent of the worktree's
+/// ordinary sandbox profile.
+pub(crate) fn agent_floor_gate_with_profile(
+    full: &thegn_core::config::Config,
+    worktree: &str,
+    sandbox_on: bool,
+    floor: thegn_core::config::IsolationFloor,
+    on_miss: thegn_core::config::OnFloorMiss,
+    required_profile: Option<thegn_core::config::SandboxProfile>,
+) -> AgentDispatch {
+    agent_floor_gate_with_profile_check(
+        full,
+        worktree,
+        sandbox_on,
+        floor,
+        on_miss,
+        required_profile,
+        |_| None,
+    )
+}
+
+/// Resolve a queued sandbox and run `check` after its isolation floor passes,
+/// but before provisioning or preflight. Merge gates use this to reject
+/// backends they cannot safely use before those backends can create resources.
+pub(crate) fn agent_floor_gate_with_profile_check(
+    full: &thegn_core::config::Config,
+    worktree: &str,
+    sandbox_on: bool,
+    floor: thegn_core::config::IsolationFloor,
+    on_miss: thegn_core::config::OnFloorMiss,
+    required_profile: Option<thegn_core::config::SandboxProfile>,
+    check: impl FnOnce(&thegn_core::sandbox::SandboxSpec) -> Option<String>,
+) -> AgentDispatch {
+    if !sandbox_on {
         let (effective, profile_known) = match effective_uncontained_agent_sandbox(full, worktree) {
             Ok(effective) => effective,
             Err(reason) => return AgentDispatch::InfraHold(reason),
         };
         return uncontained_agent_gate(&effective, Some(worktree), profile_known);
     }
-    let effective = effective_agent_sandbox(full, worktree);
-    agent_floor_gate_with_effective(full, worktree, floor, on_miss, effective)
+    let effective = effective_agent_sandbox(full, worktree)
+        .map(|effective| require_sandbox_profile(effective, required_profile));
+    agent_floor_gate_with_effective_check(full, worktree, floor, on_miss, effective, check)
+}
+
+fn require_sandbox_profile(
+    mut sandbox: thegn_core::config::SandboxConfig,
+    required_profile: Option<thegn_core::config::SandboxProfile>,
+) -> thegn_core::config::SandboxConfig {
+    if let Some(profile) = required_profile {
+        sandbox.profile = profile;
+    }
+    sandbox
 }
 
 /// Resolve the sandbox an uncontained (`agent_sandbox = false`) queue agent
@@ -855,7 +881,10 @@ fn uncontained_agent_gate(
         ));
     }
     if floor.required_rank().is_none() {
-        return AgentDispatch::Run(None);
+        return AgentDispatch::RunDegraded(
+            None,
+            "queue agent running credential-free on the host because the trusted operator explicitly opted out of sandbox isolation (agent_sandbox = false or isolation_floor = \"off\")".into(),
+        );
     }
     match thegn_core::sandbox_floor::miss_policy_in_force(sb) {
         OnFloorMiss::Fail => AgentDispatch::InfraHold(format!(
@@ -918,12 +947,51 @@ fn effective_agent_sandbox_at(
     Ok(env.sandbox)
 }
 
+/// Resolve the queue fixer's sandbox. The Git write exception is applied only
+/// to this dispatch path; panes and sealed gates retain the configured policy.
+fn effective_queue_fixer_sandbox(
+    full: &thegn_core::config::Config,
+    worktree: &str,
+) -> Result<thegn_core::config::SandboxConfig, String> {
+    let worktree_path = std::path::Path::new(worktree);
+    let repo_root = crate::merge_ops::repo_root_of(worktree_path)
+        .ok_or_else(|| format!("could not resolve the repository root for {worktree}"))?;
+    effective_queue_fixer_sandbox_at(full, &repo_root, worktree_path)
+}
+
+fn effective_queue_fixer_sandbox_at(
+    full: &thegn_core::config::Config,
+    repo_root: &std::path::Path,
+    worktree: &std::path::Path,
+) -> Result<thegn_core::config::SandboxConfig, String> {
+    let mut sandbox = effective_agent_sandbox_at(full, repo_root, worktree)?;
+    // Queue fixers commit the repair on the queued branch themselves. Keep
+    // the repo's sandbox placement, profile, network and other policy, while
+    // allowing this worker to update git metadata (including top-level refs).
+    sandbox.git.mode = thegn_core::config::SandboxGitMode::Full;
+    sandbox.git.credential = thegn_core::config::GitCredential::None;
+    sandbox.git.deploy_key.clear();
+    Ok(sandbox)
+}
+
+#[cfg(test)]
 fn agent_floor_gate_with_effective(
     full: &thegn_core::config::Config,
     worktree: &str,
     floor: thegn_core::config::IsolationFloor,
     on_miss: thegn_core::config::OnFloorMiss,
     effective: Result<thegn_core::config::SandboxConfig, String>,
+) -> AgentDispatch {
+    agent_floor_gate_with_effective_check(full, worktree, floor, on_miss, effective, |_| None)
+}
+
+fn agent_floor_gate_with_effective_check(
+    full: &thegn_core::config::Config,
+    worktree: &str,
+    floor: thegn_core::config::IsolationFloor,
+    on_miss: thegn_core::config::OnFloorMiss,
+    effective: Result<thegn_core::config::SandboxConfig, String>,
+    check: impl FnOnce(&thegn_core::sandbox::SandboxSpec) -> Option<String>,
 ) -> AgentDispatch {
     use thegn_core::sandbox_floor::{AgentGate, queue_agent_gate};
     let effective = match effective {
@@ -988,6 +1056,7 @@ fn agent_floor_gate_with_effective(
         AgentGate::RunDegraded(w) => AgentDispatch::RunDegraded(Some(spec), w),
         AgentGate::InfraHold(r) => AgentDispatch::InfraHold(r),
     };
+    let dispatch = check_dispatch_before_provision(dispatch, check);
     hold_unready_worker(provision_dispatch(dispatch, &|spec| {
         let report =
             thegn_core::sandbox::ensure_attested(spec, &crate::daemon::compose_guard(&full.daemon))
@@ -1123,9 +1192,12 @@ pub(crate) fn run_outcome_cancellable(
     // one thing on the box with no ceiling. When the queue opted into the sandbox
     // (floor already cleared by `agent_floor_gate`), run the command INSIDE the
     // resolved sandbox first, then join the slice on top.
-    let (inner_argv, _secret_env_file) = match &task.sandbox {
+    let (inner_argv, _secret_env_file, scrubbed_bus) = match &task.sandbox {
         Some(spec) => match thegn_core::sandbox::enter_argv_guarded_background(spec, &command) {
-            Ok(guarded) => guarded.into_parts(),
+            Ok(guarded) => {
+                let (argv, env_file) = guarded.into_parts();
+                (argv, env_file, true)
+            }
             Err(error) => {
                 let reason = format!(
                     "{}; refusing queued agent sandbox launch ({error})",
@@ -1142,16 +1214,19 @@ pub(crate) fn run_outcome_cancellable(
         None => (
             vec![util::shell(), "-lc".to_string(), command.clone()],
             None,
+            false,
         ),
     };
     // Keep a secret env-file until the bounded runner has waited for the child.
-    let argv = thegn_core::sandbox_cpucap::wrap_background_argv_tagged(
-        inner_argv,
-        &thegn_core::sandbox_cpucap::ScopeTag {
-            kind: thegn_core::sandbox_cpucap::ScopeKind::Agent,
-            worktree: task.worktree.to_string(),
-        },
-    );
+    let tag = thegn_core::sandbox_cpucap::ScopeTag {
+        kind: thegn_core::sandbox_cpucap::ScopeKind::Agent,
+        worktree: task.worktree.to_string(),
+    };
+    let argv = if scrubbed_bus {
+        thegn_core::sandbox_cpucap::wrap_background_argv_tagged_scrubbed(inner_argv, &tag)
+    } else {
+        thegn_core::sandbox_cpucap::wrap_background_argv_tagged(inner_argv, &tag)
+    };
 
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
@@ -1172,7 +1247,7 @@ pub(crate) fn run_outcome_cancellable(
         for (key, value) in credential_free_env(std::env::vars()) {
             cmd.env(key, value);
         }
-        for (key, value) in RESET_CREDENTIAL_HELPER {
+        for (key, value) in AGENT_GIT_CONFIG {
             cmd.env(key, value);
         }
         // Re-add the task context after clearing the inherited environment.
@@ -1215,6 +1290,8 @@ pub(crate) fn run_outcome_cancellable(
         }
         _ => None,
     };
+    let verdict =
+        bounded::verdict_for_run(&argv, outcome, &result.stderr.bytes, task.sandbox.is_some());
     match outcome {
         bounded::AgentRunOutcome::TimedOut
         | bounded::AgentRunOutcome::Unsettled
@@ -1224,7 +1301,7 @@ pub(crate) fn run_outcome_cancellable(
             kind = %task.kind,
             outcome = ?outcome,
             error = error.as_deref().unwrap_or(""),
-            infrastructure = outcome.is_infrastructure(),
+            infrastructure = verdict.is_infrastructure(),
             stdout_bytes = result.stdout.total,
             stdout_truncated = result.stdout.truncated,
             stderr_bytes = result.stderr.total,
@@ -1237,7 +1314,7 @@ pub(crate) fn run_outcome_cancellable(
             kind = %task.kind,
             outcome = ?outcome,
             error = error.as_deref().unwrap_or(""),
-            infrastructure = outcome.is_infrastructure(),
+            infrastructure = verdict.is_infrastructure(),
             stdout_bytes = result.stdout.total,
             stdout_truncated = result.stdout.truncated,
             stderr_bytes = result.stderr.total,
@@ -1246,7 +1323,7 @@ pub(crate) fn run_outcome_cancellable(
             "agent run finished"
         ),
     }
-    bounded::verdict(&result.outcome, task.sandbox.is_some())
+    verdict
 }
 
 /// Run the agent to completion and preserve whether it started, exited, or was interrupted.
@@ -1351,6 +1428,7 @@ pub(crate) mod bounded {
 
         /// Not a verdict on the agent's work: the run was cut short, or could
         /// not be supervised. Callers must re-check the world, not blame code.
+        #[cfg(test)]
         pub(crate) fn is_infrastructure(&self) -> bool {
             !matches!(self, Self::Exited(_))
         }
@@ -1381,6 +1459,60 @@ pub(crate) mod bounded {
                 AgentRunVerdict::Interrupted(format!("could not reap: {error}"))
             }
         }
+    }
+
+    /// A systemd user-scope bus failure happens before the agent starts, so it
+    /// is an infrastructure hold even though `systemd-run` exits nonzero.
+    pub(crate) fn scope_bus_failure(
+        argv: &[String],
+        outcome: &AgentRunOutcome,
+        stderr: &[u8],
+    ) -> Option<String> {
+        let status = match outcome {
+            AgentRunOutcome::Exited(status) if !status.success() => status,
+            _ => return None,
+        };
+        let wrapper = argv
+            .iter()
+            .position(|word| word == "systemd-run")
+            .is_some_and(|index| {
+                (argv[..index]
+                    .iter()
+                    .any(|word| word.starts_with("XDG_RUNTIME_DIR="))
+                    || argv[..index]
+                        .iter()
+                        .any(|word| word.starts_with("DBUS_SESSION_BUS_ADDRESS=")))
+                    && argv[index..].iter().any(|word| word == "--scope")
+            });
+        let stderr = String::from_utf8_lossy(stderr);
+        let wrapper_error = [
+            "Failed to connect to bus:",
+            "Failed to start transient scope unit:",
+            "Failed to start scope:",
+        ]
+        .iter()
+        .any(|diagnostic| stderr.contains(diagnostic));
+        if !wrapper || !wrapper_error {
+            return None;
+        }
+        Some(format!(
+            "systemd scope could not start the agent (exit {}): {}",
+            status
+                .code()
+                .map_or_else(|| "signal".to_string(), |code| code.to_string()),
+            stderr.trim()
+        ))
+    }
+
+    pub(crate) fn verdict_for_run(
+        argv: &[String],
+        outcome: &AgentRunOutcome,
+        stderr: &[u8],
+        sandboxed: bool,
+    ) -> super::AgentRunVerdict {
+        scope_bus_failure(argv, outcome, stderr)
+            .map(super::AgentRunVerdict::NotStarted)
+            .unwrap_or_else(|| verdict(outcome, sandboxed))
     }
 
     #[derive(Debug)]
@@ -1566,6 +1698,66 @@ pub(crate) mod bounded {
                 verdict(&AgentRunOutcome::Spawn(std::io::Error::other("x")), false),
                 super::super::AgentRunVerdict::NotStarted(_)
             ));
+        }
+
+        #[test]
+        fn systemd_bus_bringup_failure_is_infrastructure() {
+            let status = std::process::ExitStatus::from_raw(1 << 8);
+            let outcome = AgentRunOutcome::Exited(status);
+            let argv = [
+                "env",
+                "XDG_RUNTIME_DIR=/runtime/test",
+                "DBUS_SESSION_BUS_ADDRESS=unix:path=/runtime/test/bus",
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--",
+                "env",
+                "-u",
+                "XDG_RUNTIME_DIR",
+                "-u",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "bwrap",
+            ]
+            .map(str::to_owned);
+            let verdict = verdict_for_run(
+                &argv,
+                &outcome,
+                b"Failed to connect to bus: No medium found\n",
+                true,
+            );
+            let reason = verdict.not_started().expect("scope setup failure is held");
+            assert!(reason.contains("Failed to connect to bus"), "{reason}");
+            assert_eq!(
+                verdict.not_started(),
+                Some(
+                    "systemd scope could not start the agent (exit 1): Failed to connect to bus: No medium found"
+                )
+            );
+            let refused = verdict_for_run(
+                &argv,
+                &outcome,
+                b"Failed to start transient scope unit: unit refused\n",
+                true,
+            );
+            assert!(
+                refused
+                    .not_started()
+                    .is_some_and(|why| why.contains("unit refused"))
+            );
+            assert!(matches!(
+                verdict_for_run(
+                    &["agent".into()],
+                    &outcome,
+                    b"Failed to connect to bus: No medium found\n",
+                    true,
+                ),
+                super::super::AgentRunVerdict::Exited(Some(1))
+            ));
+            assert!(
+                scope_bus_failure(&["agent".into()], &outcome, b"Failed to connect to bus")
+                    .is_none()
+            );
         }
 
         const MIB2: usize = 2 << 20;
@@ -1920,36 +2112,110 @@ fn prompt_env<'a>(task: &'a AgentTaskRun<'_>) -> Option<(&'static str, &'a str)>
     Some(("THEGN_TASK_PROMPT", task.prompt))
 }
 
-/// Environment passed to an untrusted issue worker. Keep the same harmless
-/// infrastructure allowlist used by fresh panes, then remove credential names
-/// and locators. XDG_RUNTIME_DIR stays so the outer systemd-run --user scope and
-/// rootless podman can reach the user manager; /run/user is not mounted into the
-/// sandbox by default. GIT_CONFIG_GLOBAL stays for commit identity; the runner
-/// resets git's credential helpers separately.
+/// Environment passed to an autonomous worker. Keep only terminal/locale/PATH
+/// plumbing; the launcher itself supplies the private sandbox runtime outside
+/// this environment. Git config is re-added explicitly as `/dev/null` below,
+/// with credential helpers disabled.
 fn credential_free_env<I>(vars: I) -> Vec<(String, String)>
 where
     I: IntoIterator<Item = (String, String)>,
 {
-    let resolver_markers = ["THEGN_SANDBOX".to_string()];
-    thegn_core::util::filter_host_env(vars, &resolver_markers)
+    // The git author/committer identity is not a credential: it is the name and
+    // email stamped on commits, and `credential_free_key` admits exactly it.
+    let identity = [
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ]
+    .map(String::from);
+    thegn_core::util::filter_host_env(vars, &identity)
         .into_iter()
-        .filter(|(key, _)| !credential_shaped(key) && !credential_locator(key))
+        .filter(|(key, _)| credential_free_key(key))
         .collect()
 }
 
 fn credential_free_sandbox(
     mut sb: thegn_core::config::SandboxConfig,
 ) -> thegn_core::config::SandboxConfig {
-    sb.env_passthrough
-        .retain(|name| !credential_shaped(name) && !credential_locator(name));
+    // Autonomous workers use a separate profile from interactive panes:
+    // user mounts, caches, setup hooks, dotfiles, and runtime sockets are all
+    // content/credential channels and are removed before resolving the spec.
+    sb.profile = thegn_core::config::SandboxProfile::Sealed;
+    sb.file_access = thegn_core::config::FileAccess::Worktree;
+    sb.devcontainer = thegn_core::config::DevcontainerMode::Off;
+    sb.network = thegn_core::config::Network::None;
+    sb.mounts.clear();
+    sb.volumes.clear();
+    sb.build = None;
+    sb.volume_owners.clear();
+    sb.auto_caches = false;
+    sb.compiler_cache = thegn_core::config::SandboxCompilerCache::Off;
+    sb.devenv = false;
+    sb.inject_devshell = false;
+    sb.devshell.clear();
+    sb.nix_daemon = Some(false);
+    sb.shell = "/bin/sh".into();
+    sb.prepare.clear();
+    sb.init_script.clear();
+    sb.ports.clear();
+    sb.gpu = None;
+    sb.compose = None;
+    sb.network_allow.clear();
+    sb.network_block.clear();
+    sb.vpn = thegn_core::config::VpnConfig::default();
+    sb.home = thegn_core::config::HomeConfig::default();
+    sb.home.strategy = thegn_core::config::ShellStrategy::Clean;
+    sb.env_passthrough.retain(|name| credential_free_key(name));
     sb
+}
+
+fn credential_free_key(key: &str) -> bool {
+    matches!(
+        key,
+        "PATH"
+            | "TERM"
+            | "COLORTERM"
+            | "LANG"
+            | "LANGUAGE"
+            | "TZ"
+            | "THEGN_SANDBOX"
+            | "GIT_AUTHOR_NAME"
+            | "GIT_AUTHOR_EMAIL"
+            | "GIT_COMMITTER_NAME"
+            | "GIT_COMMITTER_EMAIL"
+    ) || (key.starts_with("LC_") && !credential_shaped(key) && !credential_locator(key))
 }
 
 fn credential_locator(key: &str) -> bool {
     matches!(
         key,
-        "GH_CONFIG_DIR" | "GNUPGHOME" | "GIT_SSH_COMMAND" | "GPG_TTY" | "DBUS_SESSION_BUS_ADDRESS"
-    ) || (key.starts_with("THEGN_") && key != "THEGN_SANDBOX")
+        "HOME"
+            | "XDG_RUNTIME_DIR"
+            | "SSH_AUTH_SOCK"
+            | "GH_CONFIG_DIR"
+            | "GNUPGHOME"
+            | "GIT_SSH_COMMAND"
+            | "GPG_TTY"
+            | "GIT_CONFIG_GLOBAL"
+            | "GIT_CONFIG_SYSTEM"
+            | "GIT_CONFIG_NOSYSTEM"
+            | "NETRC"
+            | "CARGO_NETRC"
+            | "DOCKER_CONFIG"
+            | "KUBECONFIG"
+            | "AWS_SHARED_CREDENTIALS_FILE"
+            | "AWS_CONFIG_FILE"
+            | "GOOGLE_APPLICATION_CREDENTIALS"
+            | "AZURE_CONFIG_DIR"
+            | "DBUS_SESSION_BUS_ADDRESS"
+    ) || key.starts_with("DBUS_")
+        || key.starts_with("XDG_RUNTIME_")
+        || key.starts_with("HTTP_PROXY")
+        || key.starts_with("HTTPS_PROXY")
+        || key.starts_with("ALL_PROXY")
+        || key.starts_with("NO_PROXY")
+        || (key.starts_with("THEGN_") && key != "THEGN_SANDBOX")
 }
 
 fn credential_shaped(key: &str) -> bool {
@@ -1970,6 +2236,7 @@ fn credential_shaped(key: &str) -> bool {
     .iter()
     .any(|suffix| upper.ends_with(suffix))
         || upper == "GPG_AGENT_INFO"
+        || upper.ends_with("_SOCKET")
 }
 
 /// Windows stub: the command template is composed with POSIX `sh_quote` and run
@@ -2053,6 +2320,21 @@ mod tests {
     }
 
     #[test]
+    fn required_gate_profile_does_not_change_the_normal_sandbox_default() {
+        let full = thegn_core::config::Config::default();
+        let gate = require_sandbox_profile(
+            full.sandbox.clone(),
+            Some(thegn_core::config::SandboxProfile::Sealed),
+        );
+
+        assert_eq!(gate.profile, thegn_core::config::SandboxProfile::Sealed);
+        assert_eq!(
+            full.sandbox.profile,
+            thegn_core::config::SandboxProfile::Hardened
+        );
+    }
+
+    #[test]
     fn queue_agent_sandbox_honours_a_repo_network_none_overlay() {
         let _state = crate::testenv::IsolatedState::new();
         let repo = tempfile::tempdir().unwrap();
@@ -2067,6 +2349,7 @@ mod tests {
                 enabled = true
                 backend = "none"
                 network = "nat"
+                profile = "standard"
             "#,
         )
         .unwrap();
@@ -2082,8 +2365,42 @@ mod tests {
         );
         assert!(matches!(
             dispatch,
-            AgentDispatch::InfraHold(reason) if reason.contains("never fall back to the host")
+            AgentDispatch::InfraHold(reason) if reason.contains("requires a sandbox that hides $HOME")
         ));
+    }
+
+    #[test]
+    fn queue_fixer_git_exception_uses_trusted_config_and_keeps_repo_network_policy() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join(".thegn.toml"),
+            "[sandbox]\nnetwork = \"none\"\n",
+        )
+        .unwrap();
+        let full: thegn_core::config::Config = toml::from_str(
+            r#"
+                [sandbox]
+                enabled = true
+                backend = "none"
+                network = "nat"
+                [sandbox.git]
+                mode = "commit-only"
+                credential = "deploy-key"
+                deploy_key = "~/.ssh/id_ed25519"
+            "#,
+        )
+        .unwrap();
+
+        let effective = effective_queue_fixer_sandbox_at(&full, repo.path(), repo.path()).unwrap();
+
+        assert_eq!(effective.network, thegn_core::config::Network::None);
+        assert_eq!(effective.git.mode, thegn_core::config::SandboxGitMode::Full);
+        assert_eq!(
+            effective.git.credential,
+            thegn_core::config::GitCredential::None
+        );
+        assert!(effective.git.deploy_key.is_empty());
     }
 
     #[test]
@@ -2208,7 +2525,10 @@ mod tests {
         let worktree = fixture.worktree.to_string_lossy().into_owned();
         assert!(matches!(
             uncontained_agent_gate(
-                &thegn_core::config::SandboxConfig::default(),
+                &thegn_core::config::SandboxConfig {
+                    profile: thegn_core::config::SandboxProfile::Hardened,
+                    ..thegn_core::config::SandboxConfig::default()
+                },
                 None,
                 true,
             ),
@@ -2273,7 +2593,7 @@ mod tests {
                 thegn_core::config::IsolationFloor::Off,
                 thegn_core::config::OnFloorMiss::Fail,
             ),
-            AgentDispatch::Run(None)
+            AgentDispatch::RunDegraded(None, warning) if warning.contains("explicitly opted out")
         ));
 
         // A sealed PIN refuses the uncontained dispatch, regardless of floor.
@@ -2347,6 +2667,7 @@ mod tests {
         let sandbox = thegn_core::config::SandboxConfig {
             isolation_floor: Some(thegn_core::config::IsolationFloor::SharedKernel),
             on_floor_miss: thegn_core::config::OnFloorMiss::Degrade,
+            profile: thegn_core::config::SandboxProfile::Hardened,
             ..thegn_core::config::SandboxConfig::default()
         };
         assert!(matches!(
@@ -2376,11 +2697,12 @@ mod tests {
         let worktree = fixture.worktree.to_string_lossy().into_owned();
         let explicit_off = thegn_core::config::SandboxConfig {
             isolation_floor: Some(thegn_core::config::IsolationFloor::Off),
+            profile: thegn_core::config::SandboxProfile::Hardened,
             ..thegn_core::config::SandboxConfig::default()
         };
         assert!(matches!(
             uncontained_agent_gate(&explicit_off, None, true),
-            AgentDispatch::Run(None)
+            AgentDispatch::RunDegraded(None, warning) if warning.contains("explicitly opted out")
         ));
         let full = thegn_core::config::Config {
             sandbox: explicit_off,
@@ -2394,15 +2716,18 @@ mod tests {
                 thegn_core::config::IsolationFloor::SharedKernel,
                 thegn_core::config::OnFloorMiss::Fail,
             ),
-            AgentDispatch::Run(None)
+            AgentDispatch::RunDegraded(None, warning) if warning.contains("explicitly opted out")
         ));
         let disabled = thegn_core::config::SandboxConfig {
             enabled: false,
+            // A disabled sandbox is only a deliberate host choice under the
+            // compatibility profile; `sealed` (the default) refuses the host.
+            profile: thegn_core::config::SandboxProfile::Hardened,
             ..thegn_core::config::SandboxConfig::default()
         };
         assert!(matches!(
             uncontained_agent_gate(&disabled, None, true),
-            AgentDispatch::Run(None)
+            AgentDispatch::RunDegraded(None, warning) if warning.contains("explicitly opted out")
         ));
         let full = thegn_core::config::Config {
             sandbox: disabled,
@@ -2416,15 +2741,16 @@ mod tests {
                 thegn_core::config::IsolationFloor::SharedKernel,
                 thegn_core::config::OnFloorMiss::Fail,
             ),
-            AgentDispatch::Run(None)
+            AgentDispatch::RunDegraded(None, warning) if warning.contains("explicitly opted out")
         ));
         let host_backend = thegn_core::config::SandboxConfig {
             backend: thegn_core::config::SandboxBackend::None,
+            profile: thegn_core::config::SandboxProfile::Hardened,
             ..thegn_core::config::SandboxConfig::default()
         };
         assert!(matches!(
             uncontained_agent_gate(&host_backend, None, true),
-            AgentDispatch::Run(None)
+            AgentDispatch::RunDegraded(None, warning) if warning.contains("explicitly opted out")
         ));
     }
 
@@ -3227,6 +3553,8 @@ mod tests {
             ("GITHUB_TOKEN".into(), "secret".into()),
             ("AWS_SECRET_ACCESS_KEY".into(), "secret".into()),
             ("SSH_AUTH_SOCK".into(), "/run/agent.sock".into()),
+            ("HOME".into(), "/home/worker".into()),
+            ("HTTP_PROXY".into(), "http://proxy.invalid".into()),
             ("LANG".into(), "C".into()),
         ]);
         assert_eq!(
@@ -3239,6 +3567,10 @@ mod tests {
     fn credential_free_environment_drops_credential_locators() {
         let env = credential_free_env([
             ("PATH".into(), "/bin".into()),
+            ("GIT_AUTHOR_NAME".into(), "Ada".into()),
+            ("GIT_AUTHOR_EMAIL".into(), "ada@example.invalid".into()),
+            ("GIT_COMMITTER_NAME".into(), "Ada".into()),
+            ("GIT_COMMITTER_EMAIL".into(), "ada@example.invalid".into()),
             ("GH_CONFIG_DIR".into(), "/home/u/.config/gh".into()),
             ("GNUPGHOME".into(), "/home/u/.gnupg".into()),
             ("GIT_SSH_COMMAND".into(), "ssh -i /key".into()),
@@ -3258,9 +3590,11 @@ mod tests {
             env,
             vec![
                 ("PATH".into(), "/bin".into()),
+                ("GIT_AUTHOR_NAME".into(), "Ada".into()),
+                ("GIT_AUTHOR_EMAIL".into(), "ada@example.invalid".into()),
+                ("GIT_COMMITTER_NAME".into(), "Ada".into()),
+                ("GIT_COMMITTER_EMAIL".into(), "ada@example.invalid".into()),
                 ("THEGN_SANDBOX".into(), "1".into()),
-                ("XDG_RUNTIME_DIR".into(), "/run/user/1".into()),
-                ("GIT_CONFIG_GLOBAL".into(), "/tmp/identity".into()),
                 ("LANG".into(), "C".into()),
             ]
         );
@@ -3308,7 +3642,6 @@ mod tests {
         _root: tempfile::TempDir,
         worktree: std::path::PathBuf,
         common: std::path::PathBuf,
-        config_worktree: std::path::PathBuf,
     }
 
     #[expect(
@@ -3358,151 +3691,7 @@ mod tests {
             _root: root,
             worktree,
             common,
-            config_worktree,
         }
-    }
-
-    fn git_control_mounts(fixture: &GitControlFixture) -> Vec<thegn_core::sandbox::Mount> {
-        let common = fixture.common.to_string_lossy().into_owned();
-        vec![
-            thegn_core::sandbox::Mount {
-                host: fixture.worktree.to_string_lossy().into_owned(),
-                dest: fixture.worktree.to_string_lossy().into_owned(),
-                ro: false,
-                cache: false,
-            },
-            thegn_core::sandbox::Mount {
-                host: common.clone(),
-                dest: common.clone(),
-                ro: false,
-                cache: false,
-            },
-            thegn_core::sandbox::Mount {
-                host: format!("{common}/config"),
-                dest: format!("{common}/config"),
-                ro: true,
-                cache: false,
-            },
-        ]
-    }
-
-    #[test]
-    fn git_control_pins_hooks_and_worktree_config_read_only() {
-        let fixture = git_control_fixture();
-        let common = fixture.common.to_string_lossy().into_owned();
-        let hooks = format!("{common}/hooks");
-        let config_worktree = fixture.config_worktree.to_string_lossy().into_owned();
-        let mut spec = sandbox_spec();
-        spec.worktree = fixture.worktree.clone();
-        spec.mounts = git_control_mounts(&fixture);
-
-        let spec = credential_free_spec_at(spec, None);
-        let common_index = spec
-            .mounts
-            .iter()
-            .position(|mount| mount.dest == common)
-            .unwrap();
-        assert!(
-            !spec.mounts[common_index].ro,
-            "common git dir stays writable for commits"
-        );
-        for dest in [&hooks, &config_worktree] {
-            let index = spec
-                .mounts
-                .iter()
-                .position(|mount| &mount.dest == dest)
-                .unwrap();
-            assert!(spec.mounts[index].ro, "{dest} must be mounted read-only");
-            assert!(
-                index > common_index,
-                "{dest} override must follow its writable parent"
-            );
-        }
-    }
-
-    #[test]
-    fn git_control_pin_creates_a_missing_hooks_dir() {
-        let fixture = git_control_fixture();
-        let hooks = fixture.common.join("hooks");
-        std::fs::remove_dir_all(&hooks).unwrap();
-        let mut mounts = git_control_mounts(&fixture);
-
-        pin_git_control_read_only(&mut mounts, &fixture.worktree);
-
-        assert!(hooks.is_dir());
-        let hooks = hooks.to_string_lossy().into_owned();
-        let hook_mount = mounts.iter().find(|mount| mount.dest == hooks).unwrap();
-        assert!(hook_mount.ro);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn git_control_pin_fails_closed_for_symlinked_hooks_dir() {
-        use std::os::unix::fs::symlink;
-
-        let fixture = git_control_fixture();
-        let hooks = fixture.common.join("hooks");
-        std::fs::remove_dir_all(&hooks).unwrap();
-        let target = tempfile::tempdir().unwrap();
-        symlink(target.path(), &hooks).unwrap();
-        let mut mounts = git_control_mounts(&fixture);
-
-        pin_git_control_read_only(&mut mounts, &fixture.worktree);
-
-        let common = fixture.common.to_string_lossy();
-        let common_mount = mounts.iter().find(|mount| mount.dest == common).unwrap();
-        assert!(
-            common_mount.ro,
-            "a symlinked hooks entry must make the common git dir read-only"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn git_control_pin_fails_closed_for_symlinked_worktree_config() {
-        use std::os::unix::fs::symlink;
-
-        let fixture = git_control_fixture();
-        std::fs::remove_file(&fixture.config_worktree).unwrap();
-        let target = tempfile::NamedTempFile::new().unwrap();
-        symlink(target.path(), &fixture.config_worktree).unwrap();
-        let mut mounts = git_control_mounts(&fixture);
-
-        pin_git_control_read_only(&mut mounts, &fixture.worktree);
-
-        let common = fixture.common.to_string_lossy();
-        let common_mount = mounts.iter().find(|mount| mount.dest == common).unwrap();
-        assert!(
-            common_mount.ro,
-            "a symlinked config.worktree must make the common git dir read-only"
-        );
-    }
-
-    #[test]
-    fn git_control_pin_creates_and_pins_a_missing_worktree_config() {
-        let fixture = git_control_fixture();
-        std::fs::remove_file(&fixture.config_worktree).unwrap();
-        let mut mounts = git_control_mounts(&fixture);
-
-        pin_git_control_read_only(&mut mounts, &fixture.worktree);
-
-        assert!(fixture.config_worktree.is_file());
-        assert!(std::fs::read(&fixture.config_worktree).unwrap().is_empty());
-        let config_worktree = fixture.config_worktree.to_string_lossy();
-        let config_mount = mounts
-            .iter()
-            .find(|mount| mount.dest == config_worktree)
-            .unwrap();
-        assert!(
-            config_mount.ro,
-            "new config.worktree must be pinned read-only"
-        );
-        let common = fixture.common.to_string_lossy();
-        let common_mount = mounts.iter().find(|mount| mount.dest == common).unwrap();
-        assert!(
-            !common_mount.ro,
-            "creating config.worktree keeps git writable"
-        );
     }
 
     #[test]
@@ -3525,32 +3714,11 @@ mod tests {
     fn autonomous_agent_bwrap_sandbox_cannot_write_a_git_hook() {
         let _state = crate::testenv::IsolatedState::new();
         let fixture = git_control_fixture();
-        let Some(path) = std::env::var_os("PATH") else {
-            assert!(!thegn_core::testenv::require_or_skip(
-                "bwrap on PATH",
-                false
-            ));
-            return;
-        };
-        let Some(bwrap) = std::env::split_paths(&path)
-            .map(|dir| dir.join("bwrap"))
-            .find(|candidate| candidate.is_file())
-        else {
-            assert!(!thegn_core::testenv::require_or_skip(
-                "bwrap on PATH",
-                false
-            ));
-            return;
-        };
-        let mut probe = std::process::Command::new(&bwrap);
-        probe
-            .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
-            .current_dir(&fixture.worktree);
-        if !run_git_control_command(&mut probe).status.success() {
-            assert!(!thegn_core::testenv::require_or_skip(
-                "bwrap with user namespaces",
-                false
-            ));
+        if !thegn_core::testenv::require_or_skip(
+            "bwrap with user namespaces",
+            thegn_core::sandbox_userns::status()
+                == thegn_core::sandbox_userns::UsernsStatus::Available,
+        ) {
             return;
         }
 
@@ -3623,32 +3791,11 @@ mod tests {
     fn autonomous_agent_bwrap_sandbox_commits_in_its_worktree_and_cannot_write_outside() {
         let _state = crate::testenv::IsolatedState::new();
         let fixture = git_control_fixture();
-        let Some(path) = std::env::var_os("PATH") else {
-            assert!(!thegn_core::testenv::require_or_skip(
-                "bwrap on PATH",
-                false
-            ));
-            return;
-        };
-        let Some(bwrap) = std::env::split_paths(&path)
-            .map(|dir| dir.join("bwrap"))
-            .find(|candidate| candidate.is_file())
-        else {
-            assert!(!thegn_core::testenv::require_or_skip(
-                "bwrap on PATH",
-                false
-            ));
-            return;
-        };
-        let mut probe = std::process::Command::new(&bwrap);
-        probe
-            .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
-            .current_dir(&fixture.worktree);
-        if !run_git_control_command(&mut probe).status.success() {
-            assert!(!thegn_core::testenv::require_or_skip(
-                "bwrap with user namespaces",
-                false
-            ));
+        if !thegn_core::testenv::require_or_skip(
+            "bwrap with user namespaces",
+            thegn_core::sandbox_userns::status()
+                == thegn_core::sandbox_userns::UsernsStatus::Available,
+        ) {
             return;
         }
 
@@ -3784,7 +3931,7 @@ mod tests {
                 .iter()
                 .any(|(key, value)| key == "THEGN_SANDBOX" && value == "1")
         );
-        for (key, value) in RESET_CREDENTIAL_HELPER {
+        for (key, value) in AGENT_GIT_CONFIG {
             assert!(
                 spec.env
                     .iter()
@@ -3795,9 +3942,30 @@ mod tests {
     }
 
     #[test]
-    fn credential_free_launcher_keeps_xdg_runtime_dir() {
+    fn managed_agent_git_disables_automatic_maintenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_value = |key: &str| {
+            let output = run_git_control_command(
+                thegn_core::util::git_cmd(dir.path())
+                    .args(["config", "--get", key])
+                    .envs(AGENT_GIT_CONFIG),
+            );
+            assert!(output.status.success(), "git config should resolve {key}");
+            String::from_utf8(output.stdout)
+                .expect("git config output should be UTF-8")
+                .trim()
+                .to_string()
+        };
+
+        assert_eq!(git_value("credential.helper"), "");
+        assert_eq!(git_value("gc.auto"), "0");
+        assert_eq!(git_value("maintenance.auto"), "false");
+    }
+
+    #[test]
+    fn credential_free_launcher_drops_runtime_dir() {
         let env = credential_free_env([("XDG_RUNTIME_DIR".into(), "/run/user/7".into())]);
-        assert_eq!(env, vec![("XDG_RUNTIME_DIR".into(), "/run/user/7".into())]);
+        assert!(env.is_empty());
     }
 
     #[test]
@@ -3862,6 +4030,7 @@ mod tests {
                 enabled = true
                 backend = "none"
                 isolation_floor = "off"
+                profile = "standard"
             "#,
         )
         .unwrap();
@@ -3875,14 +4044,47 @@ mod tests {
         );
         assert!(matches!(
             dispatch,
-            AgentDispatch::InfraHold(reason) if reason.contains("never fall back to the host")
+            AgentDispatch::InfraHold(reason) if reason.contains("requires a sandbox that hides $HOME")
         ));
+    }
+
+    /// A sandbox whose `env_passthrough` lists the credential names a user may
+    /// grant explicitly, spelled out so the credential-stripping tests do not
+    /// depend on the built-in allowlist.
+    fn listed_credential_sandbox() -> thegn_core::config::SandboxConfig {
+        thegn_core::config::SandboxConfig {
+            env_passthrough: [
+                "SSH_AUTH_SOCK",
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "ANTHROPIC_API_KEY",
+                "TERM",
+                "COLORTERM",
+                "GPG_AGENT_INFO",
+                "GNUPGHOME",
+                "GPG_TTY",
+                "GIT_CONFIG_GLOBAL",
+                "GH_CONFIG_DIR",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..Default::default()
+        }
     }
 
     #[test]
     fn credential_free_sandbox_drops_credential_passthrough() {
-        let env =
-            credential_free_sandbox(thegn_core::config::SandboxConfig::default()).env_passthrough;
+        let env = credential_free_sandbox(listed_credential_sandbox()).env_passthrough;
+        let safe = credential_free_sandbox(listed_credential_sandbox());
+        assert_eq!(safe.profile, thegn_core::config::SandboxProfile::Sealed);
+        assert_eq!(safe.file_access, thegn_core::config::FileAccess::Worktree);
+        assert_eq!(safe.devcontainer, thegn_core::config::DevcontainerMode::Off);
+        assert_eq!(safe.network, thegn_core::config::Network::None);
+        assert!(safe.mounts.is_empty());
+        assert!(safe.volumes.is_empty());
+        assert!(safe.build.is_none());
+        assert!(safe.volume_owners.is_empty());
+        assert!(!safe.auto_caches);
         for name in [
             "SSH_AUTH_SOCK",
             "GH_TOKEN",
@@ -3895,12 +4097,13 @@ mod tests {
                 "retained {name}"
             );
         }
-        for name in ["TERM", "COLORTERM", "GIT_CONFIG_GLOBAL"] {
+        for name in ["TERM", "COLORTERM"] {
             assert!(
                 env.iter().any(|candidate| candidate == name),
                 "dropped {name}"
             );
         }
+        assert!(!env.iter().any(|candidate| candidate == "GIT_CONFIG_GLOBAL"));
         for name in ["GNUPGHOME", "GPG_TTY", "GH_CONFIG_DIR"] {
             assert!(
                 !env.iter().any(|candidate| candidate == name),
@@ -3910,16 +4113,46 @@ mod tests {
     }
 
     #[test]
+    fn credential_free_spec_blocks_image_credentials_and_runtime_channels() {
+        let mut spec = sandbox_spec();
+        spec.env_block = vec!["EXISTING_BLOCK".into()];
+        spec.env_overrides
+            .insert("OPENAI_API_KEY".into(), "ambient-secret".into());
+        let spec = credential_free_spec_at(spec, None);
+        assert!(spec.env_overrides.is_empty());
+        for key in AUTONOMOUS_ENV_BLOCK {
+            assert!(
+                spec.env_block.iter().any(|blocked| blocked == key),
+                "missing autonomous env block for {key}"
+            );
+        }
+        for key in [
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM",
+        ] {
+            assert!(
+                !spec.env_block.iter().any(|blocked| blocked == key),
+                "safe explicit Git setting must not be unset: {key}"
+            );
+        }
+        assert!(
+            spec.env_block
+                .iter()
+                .any(|blocked| blocked == "EXISTING_BLOCK")
+        );
+    }
+
+    #[test]
     fn credential_free_sandbox_drops_credential_locators_from_passthrough() {
-        let env =
-            credential_free_sandbox(thegn_core::config::SandboxConfig::default()).env_passthrough;
+        let env = credential_free_sandbox(listed_credential_sandbox()).env_passthrough;
         for name in ["GNUPGHOME", "GPG_TTY", "GH_CONFIG_DIR", "GIT_SSH_COMMAND"] {
             assert!(
                 !env.iter().any(|candidate| candidate == name),
                 "retained {name}"
             );
         }
-        for name in ["TERM", "COLORTERM", "GIT_CONFIG_GLOBAL"] {
+        for name in ["TERM", "COLORTERM"] {
             assert!(
                 env.iter().any(|candidate| candidate == name),
                 "dropped {name}"
@@ -3938,18 +4171,13 @@ mod tests {
                 "unix:path=/run/dbus".into(),
             ),
         ]);
-        assert_eq!(
-            env,
-            vec![
-                ("PATH".into(), "/bin".into()),
-                ("XDG_RUNTIME_DIR".into(), "/run/user/1".into()),
-            ]
-        );
+        assert_eq!(env, vec![("PATH".into(), "/bin".into()),]);
     }
 
     #[test]
     fn queue_handoffs_run_credential_free() {
         let sources = [
+            include_str!("autopilot_driver.rs"),
             include_str!("merge_driver.rs"),
             include_str!("pr_driver.rs"),
             include_str!("ci_autofix.rs"),

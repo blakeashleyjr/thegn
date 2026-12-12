@@ -51,7 +51,9 @@ this guarantee unless a durable generation is separately implemented.
 
 Automatic collection SHALL NOT mutate source, target or other branch refs.
 When physical removal succeeds but branch deletion was requested, it SHALL
-retain a typed queue hold without changing the original landing timestamp.
+retain a typed queue hold without changing the original landing timestamp and
+report that automatic cleanup cannot atomically prove direct source and target
+ref identity.
 
 #### Scenario: A source or target becomes a symbolic ref
 
@@ -63,6 +65,7 @@ retain a typed queue hold without changing the original landing timestamp.
 - **WHEN** generic cache pruning or a later sweep observes the absent worktree
 - **THEN** the recognized landed hold survives until explicit queue dismissal
 - **AND** it is not counted as newly collected or cleared.
+- **AND** subsequent sweeps report the hold without repeating cleanup.
 
 ### Requirement: Collection reports actual outcomes
 

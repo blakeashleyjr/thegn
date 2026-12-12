@@ -45,6 +45,23 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
             "add worktree",
             "create worktree",
             "checkout",
+            "wt new",
+        ],
+    },
+    ActionSpec {
+        id: "branch-from-issue",
+        label: "New worktree from selected issue",
+        message_key: "action-branch-from-issue",
+        hint: "worktree from issue",
+        default_chords: &[],
+        palette: true,
+        keywords: &[
+            "branch from issue",
+            "worktree from issue",
+            "wt new --from-issue",
+            "from issue",
+            "issue branch",
+            "issue worktree",
         ],
     },
     ActionSpec {
@@ -655,6 +672,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
             "prune worktree",
             "drop worktree",
             "from disk",
+            "wt rm",
         ],
     },
     ActionSpec {
@@ -1081,6 +1099,36 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         ],
     },
     ActionSpec {
+        id: "rotate-split-cw",
+        label: "Rotate split clockwise",
+        message_key: "action-rotate-split-cw",
+        hint: "rotate↻",
+        default_chords: &["Alt ]"],
+        palette: true,
+        keywords: &[
+            "rotate split",
+            "flip split",
+            "move pane below",
+            "move pane beside",
+            "change split direction",
+        ],
+    },
+    ActionSpec {
+        id: "rotate-split-ccw",
+        label: "Rotate split counterclockwise",
+        message_key: "action-rotate-split-ccw",
+        hint: "rotate↺",
+        default_chords: &["Alt ["],
+        palette: true,
+        keywords: &[
+            "rotate split",
+            "flip split",
+            "move pane below",
+            "move pane beside",
+            "change split direction",
+        ],
+    },
+    ActionSpec {
         id: "move-tab-left",
         label: "Move tab left",
         message_key: "action-move-tab-left",
@@ -1443,6 +1491,33 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
             "checks",
             "workflows",
             "builds",
+            "trigger",
+            // The CI panel owns the selected run's rerun/cancel keys. Keep
+            // those actions searchable from the command palette even though
+            // selection remains in the panel itself.
+            "rerun",
+            "retry",
+            "cancel",
+        ],
+    },
+    ActionSpec {
+        id: "open-repo-map",
+        label: "Repo map in Symbols",
+        message_key: "action-open-repo-map",
+        hint: "map",
+        default_chords: &[],
+        palette: true,
+        keywords: &[
+            "map",
+            "repo map",
+            "semantic.map",
+            "thegn map",
+            "--worktree",
+            "--budget",
+            "--file",
+            "--json",
+            "symbols",
+            "outline",
         ],
     },
     ActionSpec {
@@ -1481,6 +1556,47 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
             "sandbox backend",
             "settings source",
             "stats",
+        ],
+    },
+    ActionSpec {
+        id: "placement-plan",
+        label: "Placement plan for selected worktree",
+        message_key: "action-placement-plan",
+        hint: "placement plan",
+        default_chords: &[],
+        palette: true,
+        keywords: &["placement", "plan", "capacity", "eligible host", "dry run"],
+    },
+    ActionSpec {
+        id: "placement-explain",
+        label: "Last placement decision for selected worktree",
+        message_key: "action-placement-explain",
+        hint: "placement decision",
+        default_chords: &[],
+        palette: true,
+        keywords: &[
+            "placement",
+            "decision",
+            "reason",
+            "why",
+            "history",
+            "explain",
+        ],
+    },
+    ActionSpec {
+        id: "mark-unread",
+        label: "Mark worktree unread",
+        message_key: "action-mark-unread",
+        hint: "unread",
+        default_chords: &[],
+        palette: true,
+        keywords: &[
+            "unread",
+            "seen",
+            "hollow dot",
+            "flag",
+            "attention",
+            "activity",
         ],
     },
     ActionSpec {
@@ -1692,6 +1808,41 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         ],
     },
     ActionSpec {
+        id: "open-keys",
+        label: "Open System keybindings",
+        message_key: "action-open-keys",
+        hint: "keys",
+        default_chords: &[],
+        palette: true,
+        keywords: &[
+            "keys",
+            "keys list",
+            "keys validate",
+            "keys hints",
+            "keybindings",
+            "bindings",
+            "shortcuts",
+            "system keys",
+        ],
+    },
+    ActionSpec {
+        id: "open-logs",
+        label: "Open System diagnostic logs",
+        message_key: "action-open-logs",
+        hint: "logs",
+        default_chords: &[],
+        palette: true,
+        keywords: &[
+            "logs",
+            "logs tail",
+            "logs count",
+            "log",
+            "diagnostics",
+            "system logs",
+            "log viewer",
+        ],
+    },
+    ActionSpec {
         id: "palette",
         label: "Command palette",
         message_key: "action-palette",
@@ -1707,6 +1858,38 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
             "actions",
             "run command",
             "search commands",
+        ],
+    },
+    ActionSpec {
+        id: "palette-files",
+        label: "Go to file — fuzzy-open a file by path",
+        message_key: "action-palette-files",
+        hint: "go to file",
+        default_chords: &[],
+        palette: true,
+        keywords: &[
+            "go to file",
+            "quick open",
+            "open file",
+            "file picker",
+            "find file",
+            "file names",
+        ],
+    },
+    ActionSpec {
+        id: "palette-content",
+        label: "Find in path — search file contents in this worktree",
+        message_key: "action-palette-content",
+        hint: "find in path",
+        default_chords: &[],
+        palette: true,
+        keywords: &[
+            "find in path",
+            "find in files",
+            "grep",
+            "search contents",
+            "file contents",
+            "content search",
         ],
     },
     ActionSpec {
@@ -1981,7 +2164,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
     },
     ActionSpec {
         id: "search-global",
-        label: "Search across all panes (worktree scope)",
+        label: "Search across all panes in the active worktree",
         message_key: "action-search-global",
         hint: "search all",
         default_chords: &["Ctrl /"],
@@ -2474,6 +2657,18 @@ mod tests {
                 "action `{}` has an empty/whitespace keyword",
                 spec.id
             );
+        }
+    }
+
+    #[test]
+    fn placement_views_are_searchable_palette_actions() {
+        for id in ["placement-plan", "placement-explain"] {
+            let spec = ACTION_SPECS
+                .iter()
+                .find(|spec| spec.id == id)
+                .unwrap_or_else(|| panic!("missing placement palette action `{id}`"));
+            assert!(spec.palette);
+            assert!(!spec.keywords.is_empty());
         }
     }
 

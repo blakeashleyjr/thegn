@@ -117,8 +117,10 @@ impl NotificationStore for Db {
         while let Some(row) = rows.next()? {
             let status: String = row.get(0)?;
             let pending: Option<String> = row.get(1)?;
+            let status = crate::issue::AgentDispatchStatus::parse(&status);
             if pending.as_deref() == Some(worktree_path)
-                || !crate::issue::AgentDispatchStatus::parse(&status).is_terminal()
+                || status == crate::issue::AgentDispatchStatus::Keep
+                || !status.is_terminal()
             {
                 return Ok(true);
             }
@@ -361,8 +363,20 @@ impl NotificationStore for Db {
             r#"INSERT INTO attention_acks(worktree_path,reason,since,episode,acked_at)
                VALUES(?1,?2,?3,?4,?5)
                ON CONFLICT(worktree_path,reason) DO UPDATE SET
-                 since=excluded.since, episode=excluded.episode, acked_at=excluded.acked_at"#,
-            params![worktree_path, reason, since, episode as i64, util::now()],
+                 since=excluded.since, episode=excluded.episode, acked_at=excluded.acked_at
+               WHERE attention_acks.since IS NOT excluded.since
+                  OR attention_acks.episode IS NOT excluded.episode
+                  OR (excluded.since IS NULL AND excluded.episode = 0
+                      AND attention_acks.acked_at > 0
+                      AND ?5 - attention_acks.acked_at > ?6)"#,
+            params![
+                worktree_path,
+                reason,
+                since,
+                episode as i64,
+                util::now(),
+                crate::attention::IDENTITYLESS_ACK_TTL_SECS
+            ],
         )?;
         Ok(())
     }
@@ -416,7 +430,11 @@ impl NotificationStore for Db {
                VALUES(?1,?2,?3,?4,?5)
                ON CONFLICT(session) DO UPDATE SET
                  worktree_path=excluded.worktree_path, title=excluded.title,
-                 body=excluded.body, since=excluded.since"#,
+                 body=excluded.body, since=excluded.since
+               WHERE session_attention.worktree_path IS NOT excluded.worktree_path
+                  OR session_attention.title IS NOT excluded.title
+                  OR session_attention.body IS NOT excluded.body
+                  OR session_attention.since IS NOT excluded.since"#,
             params![a.session, a.worktree_path, a.title, a.body, a.since],
         )?;
         Ok(())
@@ -528,29 +546,60 @@ impl NotificationStore for Db {
         } else {
             "plain"
         };
-        self.conn().execute(
-            r#"INSERT INTO agent_dispatches
-                 (issue_id,worktree_path,agent_name,dispatched_at_ms,status,
-                  stage,parent_id,session_id,artifact_path,chunk_path,dispatch_kind)
-               VALUES(?1,?2,?3,?4,'queued',?5,?6,?7,?8,?9,?10)"#,
-            params![
-                new.issue_id,
-                new.worktree_path,
-                new.agent_name,
-                // MILLISECONDS: the column is `dispatched_at_ms` and every
-                // reader treats it as such (the board's age, the sidebar's
-                // blocked-since). `util::now()` here stored seconds, which made
-                // a fresh row read as dispatched in 1970.
-                util::now_ms(),
-                new.stage,
-                new.parent_id,
-                new.session_id,
-                new.artifact_path,
-                new.chunk_path,
-                kind,
-            ],
-        )?;
-        Ok(self.conn().last_insert_rowid())
+        // The default handoff path contains the allocated row id. Keep its
+        // assignment in the same savepoint as insertion so every caller,
+        // including low-level daemon/API paths, creates a publishable stage
+        // identity rather than a permanently artifactless stage row. This
+        // savepoint also composes with callers that already own a transaction.
+        self.conn()
+            .execute_batch("SAVEPOINT put_dispatch_artifact")?;
+        let inserted = (|| -> Result<i64> {
+            self.conn().execute(
+                r#"INSERT INTO agent_dispatches
+                     (issue_id,worktree_path,agent_name,dispatched_at_ms,status,
+                      stage,parent_id,session_id,artifact_path,chunk_path,dispatch_kind)
+                   VALUES(?1,?2,?3,?4,'queued',?5,?6,?7,?8,?9,?10)"#,
+                params![
+                    new.issue_id,
+                    new.worktree_path,
+                    new.agent_name,
+                    // MILLISECONDS: the column is `dispatched_at_ms` and every
+                    // reader treats it as such (the board's age, the sidebar's
+                    // blocked-since). `util::now()` here stored seconds, which made
+                    // a fresh row read as dispatched in 1970.
+                    util::now_ms(),
+                    new.stage,
+                    new.parent_id,
+                    new.session_id,
+                    new.artifact_path,
+                    new.chunk_path,
+                    kind,
+                ],
+            )?;
+            let id = self.conn().last_insert_rowid();
+            if let Some(stage) = new.stage
+                && new.artifact_path.is_none()
+            {
+                let artifact = crate::pipeline_run::artifact_path(new.issue_id, stage, id);
+                self.conn().execute(
+                    "UPDATE agent_dispatches SET artifact_path=?1 WHERE id=?2",
+                    params![artifact, id],
+                )?;
+            }
+            Ok(id)
+        })();
+        match inserted {
+            Ok(id) => {
+                self.conn().execute_batch("RELEASE put_dispatch_artifact")?;
+                Ok(id)
+            }
+            Err(error) => {
+                self.conn().execute_batch(
+                    "ROLLBACK TO put_dispatch_artifact; RELEASE put_dispatch_artifact",
+                )?;
+                Err(error)
+            }
+        }
     }
 
     /// Update the status of a dispatch. Stores the typed status's canonical
@@ -899,7 +948,30 @@ impl Db {
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
-        self.dispatches_with_status_ordered(statuses, limit, false)
+        self.dispatches_with_status_ordered(statuses, limit, false, false, false)
+    }
+
+    /// List bounded dispatch status rows without reading report or note bodies.
+    /// The truncation flag is part of the safety contract: consumers that need
+    /// the complete active set must refuse or report an incomplete result.
+    pub fn list_roster_dispatches_with_status(
+        &self,
+        statuses: &[crate::issue::AgentDispatchStatus],
+        limit: usize,
+    ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
+        self.dispatches_with_status_ordered(statuses, limit, false, true, false)
+    }
+
+    /// List bounded reaper candidates with the report prefix needed for
+    /// classification. Reports accepted by the write path are capped at
+    /// `REPORT_MAX_CHARS`; applying the same cap in SQL also bounds legacy or
+    /// manually-written rows. Notes are never read by the reaper.
+    pub fn reap_dispatches_with_status(
+        &self,
+        statuses: &[crate::issue::AgentDispatchStatus],
+        limit: usize,
+    ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
+        self.dispatches_with_status_ordered(statuses, limit, false, true, true)
     }
 
     /// The newest plain (stage-less) dispatch for `worktree` by `agent`, read
@@ -950,7 +1022,7 @@ impl Db {
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
-        self.dispatches_with_status_ordered(statuses, limit, true)
+        self.dispatches_with_status_ordered(statuses, limit, true, false, false)
     }
 
     fn dispatches_with_status_ordered(
@@ -958,6 +1030,8 @@ impl Db {
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
         newest_first: bool,
+        roster_projection: bool,
+        reap_projection: bool,
     ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
         if statuses.is_empty() {
             return Ok((Vec::new(), false));
@@ -977,8 +1051,28 @@ impl Db {
         } else {
             "dispatched_at_ms ASC, id ASC"
         };
+        let columns = if reap_projection {
+            format!(
+                "id, issue_id, worktree_path, agent_name, dispatched_at_ms, status, \
+                 stage, parent_id, session_id, artifact_path, chunk_path, \
+                 substr(report, 1, {}), exit_code, exited_at_ms",
+                crate::pipeline_report::REPORT_MAX_CHARS
+            )
+        } else if roster_projection {
+            ROSTER_DISPATCH_COLS.to_owned()
+        } else {
+            DISPATCH_COLS.to_owned()
+        };
+        let mapper: fn(&rusqlite::Row<'_>) -> rusqlite::Result<crate::issue::AgentDispatch> =
+            if reap_projection {
+                map_reap_dispatch
+            } else if roster_projection {
+                map_roster_dispatch
+            } else {
+                map_dispatch
+            };
         let sql = format!(
-            "SELECT {DISPATCH_COLS} FROM agent_dispatches \
+            "SELECT {columns} FROM agent_dispatches \
              WHERE status IN ({placeholders}) \
              ORDER BY {ordering} LIMIT ?{limit_placeholder}"
         );
@@ -991,7 +1085,7 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt
-            .query_map(params_from_iter(values), map_dispatch)?
+            .query_map(params_from_iter(values), mapper)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let truncated = rows.len() > limit;
         rows.truncate(limit);
@@ -1164,6 +1258,33 @@ impl Db {
             &transition.worktree_path,
         )
     }
+
+    /// One-time boot sweep (THE-2732): mark read every unread `agent_attention`
+    /// row whose cause went away while thegn was down, so an old backlog clears
+    /// on upgrade. A row's worktree counts as gone only when no worktree row
+    /// is registered for the path and the directory is missing, so a remote
+    /// worktree with no local tree keeps its rows. `session_live` decides the
+    /// session-raised rows; a boot with an empty session map passes `|_| false`.
+    /// Blocking: call it off the render loop. Returns how many rows resolved.
+    pub fn resolve_orphan_attention(&self, session_live: impl Fn(&str) -> bool) -> Result<usize> {
+        use crate::store::WorkspaceStore;
+        let registered: std::collections::HashSet<String> =
+            self.worktrees()?.into_iter().map(|w| w.worktree).collect();
+        let mut resolved = 0;
+        for n in self.get_unread_notifications()? {
+            if n.kind != crate::notification::NotificationKind::AgentAttention {
+                continue;
+            }
+            let gone = !n.worktree_path.is_empty()
+                && !registered.contains(&n.worktree_path)
+                && !std::path::Path::new(&n.worktree_path).exists();
+            if n.orphaned(gone, &session_live) {
+                self.mark_notification_read(n.id)?;
+                resolved += 1;
+            }
+        }
+        Ok(resolved)
+    }
 }
 
 /// The explicit column list every `AgentDispatch` read selects, paired with
@@ -1201,6 +1322,15 @@ fn map_roster_dispatch(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::issue::
     dispatch.chunk_path = r.get(10)?;
     dispatch.exit_code = r.get(11)?;
     dispatch.exited_at_ms = r.get(12)?;
+    Ok(dispatch)
+}
+
+fn map_reap_dispatch(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::issue::AgentDispatch> {
+    let mut dispatch = map_dispatch_base(r)?;
+    dispatch.chunk_path = r.get(10)?;
+    dispatch.report = r.get(11)?;
+    dispatch.exit_code = r.get(12)?;
+    dispatch.exited_at_ms = r.get(13)?;
     Ok(dispatch)
 }
 
@@ -1285,6 +1415,96 @@ impl Db {
 mod tests {
     use super::*;
     use crate::store::NotificationStore;
+
+    #[test]
+    fn unchanged_attention_state_does_not_rewrite_rows() {
+        let db = Db::open_memory().unwrap();
+        db.put_attention_ack("/wt/a", "ci", Some(10), 7).unwrap();
+        db.put_session_attention(&crate::osc_attention::SessionAttention {
+            session: "session-a".into(),
+            worktree_path: "/wt/a".into(),
+            title: "Need input".into(),
+            body: "Choose a deploy target".into(),
+            since: 10,
+        })
+        .unwrap();
+        db.conn()
+            .execute("UPDATE attention_acks SET acked_at=-123", [])
+            .unwrap();
+        db.conn()
+            .execute("UPDATE session_attention SET since=10", [])
+            .unwrap();
+
+        db.put_attention_ack("/wt/a", "ci", Some(10), 7).unwrap();
+        let changes_before: i64 = db
+            .conn()
+            .query_row("SELECT total_changes()", [], |row| row.get(0))
+            .unwrap();
+        db.put_session_attention(&crate::osc_attention::SessionAttention {
+            session: "session-a".into(),
+            worktree_path: "/wt/a".into(),
+            title: "Need input".into(),
+            body: "Choose a deploy target".into(),
+            since: 10,
+        })
+        .unwrap();
+        let changes_after: i64 = db
+            .conn()
+            .query_row("SELECT total_changes()", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(changes_after, changes_before);
+
+        db.put_session_attention(&crate::osc_attention::SessionAttention {
+            session: "session-a".into(),
+            worktree_path: "/wt/a".into(),
+            title: "Need input".into(),
+            body: "Choose a deploy target".into(),
+            since: 11,
+        })
+        .unwrap();
+
+        let acked_at: i64 = db
+            .conn()
+            .query_row("SELECT acked_at FROM attention_acks", [], |row| row.get(0))
+            .unwrap();
+        let since: i64 = db
+            .conn()
+            .query_row("SELECT since FROM session_attention", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(acked_at, -123);
+        assert_eq!(since, 11);
+    }
+
+    #[test]
+    fn direct_notification_store_put_assigns_stage_artifact_identity() {
+        let db = Db::open_memory().unwrap();
+        let stage = db
+            .put_agent_dispatch(crate::issue::NewDispatch {
+                stage: Some("code"),
+                ..crate::issue::NewDispatch::new("linear:LOW-LEVEL", "/wt/stage", "coder")
+            })
+            .unwrap();
+        let plain = db
+            .put_agent_dispatch(crate::issue::NewDispatch::new(
+                "linear:LOW-LEVEL-PLAIN",
+                "/wt/plain",
+                "coder",
+            ))
+            .unwrap();
+        let expected = crate::pipeline_run::artifact_path("linear:LOW-LEVEL", "code", stage);
+
+        assert_eq!(
+            db.get_dispatch(stage)
+                .unwrap()
+                .unwrap()
+                .artifact_path
+                .as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(db.dispatch_kind(stage).unwrap().as_deref(), Some("stage"));
+        assert_eq!(db.get_dispatch(plain).unwrap().unwrap().artifact_path, None);
+        assert_eq!(db.dispatch_kind(plain).unwrap().as_deref(), Some("plain"));
+    }
 
     #[test]
     fn repeated_identical_notification_collapses_with_count() {
@@ -1738,6 +1958,98 @@ mod tests {
         let (empty, truncated) = db.list_dispatches_with_status(&[], 1).unwrap();
         assert!(empty.is_empty());
         assert!(!truncated);
+    }
+
+    #[test]
+    fn roster_status_projection_is_bounded_and_omits_report_and_note() {
+        use crate::issue::{AgentDispatchStatus as S, NewDispatch};
+
+        let db = Db::open_memory().unwrap();
+        let mut ids = Vec::new();
+        for path in ["/wt/old", "/wt/new"] {
+            let id = db
+                .put_agent_dispatch(NewDispatch {
+                    issue_id: "THE-259",
+                    worktree_path: path,
+                    agent_name: "codex",
+                    stage: Some("code"),
+                    parent_id: None,
+                    session_id: Some(path),
+                    artifact_path: None,
+                    chunk_path: None,
+                })
+                .unwrap();
+            db.update_dispatch_status(id, S::Running).unwrap();
+            db.set_dispatch_report(id, "wide report").unwrap();
+            db.stamp_dispatch_note(id, "wide note").unwrap();
+            ids.push(id);
+        }
+
+        let (rows, truncated) = db
+            .list_roster_dispatches_with_status(&[S::Running], 1)
+            .unwrap();
+        assert!(truncated);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, ids[0]);
+        assert_eq!(rows[0].session_id.as_deref(), Some("/wt/old"));
+        assert!(rows[0].report.is_none());
+        assert!(rows[0].note.is_none());
+
+        let (rows, truncated) = db
+            .list_roster_dispatches_with_status(&[S::Running], 2)
+            .unwrap();
+        assert!(!truncated);
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|row| row.report.is_none() && row.note.is_none())
+        );
+    }
+
+    #[test]
+    fn reaper_status_projection_caps_legacy_report_and_omits_note() {
+        use crate::issue::{AgentDispatchStatus as S, NewDispatch};
+
+        let db = Db::open_memory().unwrap();
+        let id = db
+            .put_agent_dispatch(NewDispatch {
+                issue_id: "THE-259",
+                worktree_path: "/wt/reaper",
+                agent_name: "codex",
+                stage: Some("code"),
+                parent_id: None,
+                session_id: Some("reaper-session"),
+                artifact_path: Some("handoff.md"),
+                chunk_path: None,
+            })
+            .unwrap();
+        db.update_dispatch_status(id, S::Running).unwrap();
+        let oversized = format!(
+            "PASS\n{}",
+            "é".repeat(crate::pipeline_report::REPORT_MAX_CHARS)
+        );
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET report=?1, note=?2 WHERE id=?3",
+                rusqlite::params![oversized, "unneeded note", id],
+            )
+            .unwrap();
+
+        let (rows, truncated) = db.reap_dispatches_with_status(&[S::Running], 1).unwrap();
+        assert!(!truncated);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+        assert_eq!(rows[0].status, S::Running);
+        assert!(rows[0].note.is_none());
+        let report = rows[0].report.as_deref().unwrap();
+        assert_eq!(
+            report.chars().count(),
+            crate::pipeline_report::REPORT_MAX_CHARS
+        );
+        assert_eq!(
+            crate::pipeline_report::verdict_of(Some(report)),
+            crate::pipeline_report::Verdict::Pass
+        );
     }
 
     #[test]

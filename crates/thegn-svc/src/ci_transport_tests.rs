@@ -120,8 +120,11 @@ fn non_local_locations() -> Vec<(&'static str, GitLoc)> {
     ]
 }
 
+/// Keys exported with a value. `env_remove` also lists its key (value `None`):
+/// that clears an inherited variable and exports nothing.
 fn env_keys(cmd: &Command) -> Vec<String> {
     cmd.get_envs()
+        .filter(|(_, value)| value.is_some())
         .map(|(key, _)| key.to_string_lossy().into_owned())
         .collect()
 }
@@ -270,6 +273,9 @@ fn transport_cli_managed_mode_exports_no_token_env_and_still_calls() {
         },
     )
     .unwrap();
+    // Building the client probes the authenticated account (`api user`);
+    // this test asserts on the pipelines call alone.
+    fake.reset_log();
     client.runs(&loc, None, 10).unwrap();
     let calls = fake.calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
@@ -297,6 +303,8 @@ fn transport_failing_cli_error_text_never_contains_the_token() {
     let _env = fake.path_guard(&[("GITLAB_TOKEN", None)]);
     let (_repo, loc) = repo_with_origin(&format!("https://{HOST_A}/group/repo.git"));
     let (client, _) = provider_and_context_for(&loc, &gitlab_cfg(TOKEN_A)).unwrap();
+    // The account probe at construction also ran the fake; count only `runs`.
+    fake.reset_log();
     let error = client.runs(&loc, None, 10).expect_err("fake glab exits 1");
     let rendered = error.to_string();
     let debug = format!("{error:?}");

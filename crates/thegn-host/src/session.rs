@@ -218,6 +218,37 @@ impl Tab {
         }
     }
 
+    /// Apply a layout or focus operation through the host's typed session
+    /// boundary. Clients may translate their input into these operations while
+    /// the pane processes remain owned by the host.
+    pub(crate) fn apply_op(&mut self, op: &SessionOp) -> bool {
+        match *op {
+            SessionOp::SplitPane { pane, dir, new } => {
+                if self.center.pane_ids().contains(&new) || !self.center.split(pane, dir, new) {
+                    return false;
+                }
+                self.focus_pane(new);
+                true
+            }
+            SessionOp::FocusPane { pane } => {
+                if !self.center.pane_ids().contains(&pane) {
+                    return false;
+                }
+                self.center.activate_stack_member(pane);
+                self.focus_pane(pane);
+                true
+            }
+        }
+    }
+
+    /// Split the currently focused pane. Resolve the anchor at commit time so
+    /// multiple input events drained in one compositor turn observe earlier
+    /// split/focus operations instead of a frame-start focus snapshot.
+    pub(crate) fn split_focused(&mut self, dir: crate::center::Dir, new: u32) -> bool {
+        let pane = self.focused_pane;
+        self.apply_op(&SessionOp::SplitPane { pane, dir, new })
+    }
+
     /// Remove `pane` from the tree and move focus per `after_pane_closed`. The
     /// single entry point for every close path (explicit close, pane exit).
     /// Returns whether the tree dropped the pane.
@@ -240,6 +271,21 @@ impl Tab {
         if live.contains(&closed) {
             return false;
         }
+        self.pane_cwds.remove(&closed);
+        self.pane_cmds.remove(&closed);
+        self.pane_sessions.remove(&closed);
+        self.pane_scrollback.remove(&closed);
+        self.repair_focus_after_pane_removal(closed, live)
+    }
+
+    /// Repair focus after moving a live pane to another tab. Its persisted
+    /// launch and scrollback hints remain owned by the destination tab.
+    fn after_pane_moved(&mut self, moved: u32) -> bool {
+        let live = self.center.pane_ids();
+        self.repair_focus_after_pane_removal(moved, live)
+    }
+
+    fn repair_focus_after_pane_removal(&mut self, closed: u32, live: Vec<u32>) -> bool {
         self.focus_history
             .retain(|pane| *pane != closed && live.contains(pane));
         // Closing a pane that was not focused leaves focus where it is.
@@ -324,6 +370,21 @@ impl Tab {
             },
         }
     }
+}
+
+/// Structural operations accepted by the session model. This intentionally
+/// covers the split/focus slice; tab, group, close, and remote operations can
+/// extend the enum as their clients move onto this boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionOp {
+    SplitPane {
+        pane: u32,
+        dir: crate::center::Dir,
+        new: u32,
+    },
+    FocusPane {
+        pane: u32,
+    },
 }
 
 /// One worktree in the session: what the sidebar lists and what the tabbar
@@ -695,18 +756,16 @@ impl Session {
             }
         }
 
-        // Order worktrees in three tiers so a freshly-created worktree always
-        // lands at the bottom. The bug this guards against: a new worktree gets
-        // a low registry `position` (e.g. 0 on a fresh registry), while a
-        // pre-existing branch that predates position tracking has none — so
-        // ordering naively by position (treating "none" as +∞) floated the new
-        // one *above* the old one. Tiers, stable within each:
+        // Order worktrees in three tiers. A registered new worktree sorts by
+        // its persisted position (newest first by default); a branch from an
+        // older session that has no registry row stays ahead of registered
+        // worktrees. Tiers, stable within each:
         //   0. `home` — first in the raw vec (the sidebar floats it first at
         //      display time anyway; keeping it first keeps worktree cycling sane).
         //   1. legacy/unregistered branches — predate position tracking, so
         //      they're the oldest; a stable sort preserves their prior order.
         //   2. registered worktrees, by their persistent registry `position`
-        //      (creation order by default, user-reorderable via Shift+Alt+↑/↓).
+        //      (newest-first insertion by default, user-reorderable).
         worktrees.sort_by_key(|g| {
             if g.kind == GroupKind::Home {
                 (0, 0)
@@ -904,11 +963,29 @@ impl Session {
         self.worktrees.get_mut(gi).and_then(|g| g.tabs.get_mut(ti))
     }
 
-    /// Append a worktree group and focus it (its first tab); returns its index.
+    /// Append a group and focus it (its first tab); returns its index.
+    #[cfg(test)]
     pub fn add_group(&mut self, group: WorktreeGroup) -> usize {
         self.worktrees.push(group);
         self.active = self.worktrees.len() - 1;
         self.active
+    }
+
+    /// Insert a newly created branch worktree directly after its workspace's
+    /// home group, ahead of older branches, and focus it. If the workspace has
+    /// no home group in this session, append it.
+    pub fn add_new_worktree_group(&mut self, group: WorktreeGroup) -> usize {
+        let insert_at = crate::sidebar::split_tab(&group.name)
+            .map(|(slug, _)| thegn_core::repo::home_tab(&slug))
+            .and_then(|home| {
+                self.worktrees
+                    .iter()
+                    .position(|existing| existing.name == home)
+            })
+            .map_or(self.worktrees.len(), |home| home + 1);
+        self.worktrees.insert(insert_at, group);
+        self.active = insert_at;
+        insert_at
     }
 
     /// A clone for handing to background hydration / CI workers, WITHOUT the
@@ -1047,8 +1124,8 @@ impl Session {
     /// **not** re-run the three-tier sort, because `self.active` is an *index*
     /// into `self.worktrees` — re-sorting a live session would silently move the
     /// user's focus to a different worktree and reorder tabs under their hands.
-    /// Appending also matches resurrect's own tier-2 intent, where a
-    /// newly-registered worktree lands at the bottom.
+    /// Sidebar display order comes from the registry, where a newly registered
+    /// worktree is inserted first within its workspace.
     ///
     /// The workspace slug is resolved from `self.id`, guarded on it being an
     /// absolute path: a non-path session id (the legacy `"default"`, or an empty
@@ -1345,7 +1422,7 @@ impl Session {
         if !src.center.pane_ids().contains(&pane) || !src.center.remove(pane) {
             return false;
         }
-        src.after_pane_closed(pane);
+        src.after_pane_moved(pane);
         src.grow = crate::center::Grow::Tiled;
         let mut tab = Tab::new((ai + 2).to_string());
         tab.center = CenterTree::Leaf(pane);
@@ -1388,7 +1465,7 @@ impl Session {
         } else {
             (&mut hi[0], &mut lo[di])
         };
-        src.after_pane_closed(pane);
+        src.after_pane_moved(pane);
         src.grow = crate::center::Grow::Tiled;
         dst.grow = crate::center::Grow::Tiled;
         let anchor = dst.focused_pane;
@@ -1460,6 +1537,63 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(p.parent().unwrap()); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
         Db::open_at(&p).unwrap()
+    }
+
+    #[test]
+    fn split_session_op_updates_layout_and_focus_atomically() {
+        let mut tab = Tab::new("1");
+        tab.center = CenterTree::Leaf(1);
+        let op = SessionOp::SplitPane {
+            pane: 1,
+            dir: Dir::Row,
+            new: 2,
+        };
+
+        assert!(tab.apply_op(&op));
+        assert_eq!(tab.center.pane_ids(), vec![1, 2]);
+        assert_eq!(tab.focused_pane, 2);
+        assert!(!tab.apply_op(&op), "reusing a pane id must be rejected");
+    }
+
+    #[test]
+    fn rapid_split_focus_split_uses_focus_at_each_operation() {
+        let mut tab = Tab::new("1");
+        tab.center = CenterTree::Leaf(1);
+        tab.focused_pane = 1;
+
+        assert!(tab.split_focused(Dir::Row, 2));
+        assert!(tab.apply_op(&SessionOp::FocusPane { pane: 1 }));
+        assert!(tab.split_focused(Dir::Col, 3));
+
+        // Pane 1 was focused for the second split, so pane 3 nests beside it
+        // inside the first child; pane 2 stays the root's second child.
+        assert_eq!(tab.center.pane_ids(), vec![1, 3, 2]);
+        assert_eq!(tab.focused_pane, 3);
+        let CenterTree::Split {
+            dir: Dir::Row,
+            children,
+        } = &tab.center
+        else {
+            panic!("the first split remains the root");
+        };
+        assert!(matches!(
+            &children[0].child,
+            CenterTree::Split { dir: Dir::Col, .. }
+        ));
+    }
+
+    #[test]
+    fn focus_session_op_activates_stack_member() {
+        let mut tab = Tab::new("1");
+        tab.center = CenterTree::Stack {
+            panes: vec![1, 2],
+            active: 0,
+        };
+
+        assert!(tab.apply_op(&SessionOp::FocusPane { pane: 2 }));
+        assert_eq!(tab.focused_pane, 2);
+        assert!(matches!(tab.center, CenterTree::Stack { active: 1, .. }));
+        assert!(!tab.apply_op(&SessionOp::FocusPane { pane: 99 }));
     }
 
     #[test]
@@ -1956,6 +2090,48 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_pane_releases_its_persisted_metadata() {
+        let mut tab = tab_with_panes(&[1, 2], 2);
+        tab.pane_cwds.insert(2, "/repo/wt".into());
+        tab.pane_cmds.insert(
+            2,
+            PaneCmd {
+                argv: vec!["editor".into()],
+                cwd: Some("/repo/wt".into()),
+            },
+        );
+        tab.pane_sessions.insert(
+            2,
+            ProviderSession {
+                provider: "test".into(),
+                id: "sandbox".into(),
+                session: "session".into(),
+            },
+        );
+        tab.pane_scrollback.insert(2, "recent output".into());
+
+        assert!(tab.remove_pane_and_refocus(2));
+        assert!(!tab.pane_cwds.contains_key(&2));
+        assert!(!tab.pane_cmds.contains_key(&2));
+        assert!(!tab.pane_sessions.contains_key(&2));
+        assert!(!tab.pane_scrollback.contains_key(&2));
+    }
+
+    #[test]
+    fn refusing_to_close_the_last_pane_keeps_its_metadata() {
+        let mut tab = Tab::new("1");
+        tab.center = CenterTree::Leaf(1);
+        tab.focused_pane = 1;
+        tab.pane_scrollback.insert(1, "still live".into());
+
+        assert!(!tab.remove_pane_and_refocus(1));
+        assert_eq!(
+            tab.pane_scrollback.get(&1).map(String::as_str),
+            Some("still live")
+        );
+    }
+
+    #[test]
     fn closing_a_stack_member_before_the_active_one_keeps_the_focused_member_shown() {
         let mut tab = Tab::new("1");
         tab.center = CenterTree::Stack {
@@ -2169,6 +2345,41 @@ mod tests {
         // The new worktree must stay at the BOTTOM, below the pre-existing
         // (positionless) "old" branch — home leads, registered worktrees trail.
         assert_eq!(names, vec!["app/home", "app/old", "app/new"]);
+    }
+
+    #[test]
+    fn manual_registry_order_survives_session_resurrection() {
+        let db = temp_db();
+        let session = Session {
+            id: "/r".to_string(),
+            worktrees: vec![
+                WorktreeGroup::new("app/home", GroupKind::Home, "/r"),
+                WorktreeGroup::new("app/a", GroupKind::Branch, "/wt/a"),
+                WorktreeGroup::new("app/b", GroupKind::Branch, "/wt/b"),
+                WorktreeGroup::new("app/c", GroupKind::Branch, "/wt/c"),
+            ],
+            active: 0,
+        };
+        session.persist(&db, "/r", 1234).unwrap();
+        db.put_workspace("/r", "app", "repo").unwrap();
+        for (tab, path) in [("app/a", "/wt/a"), ("app/b", "/wt/b"), ("app/c", "/wt/c")] {
+            db.put_worktree(tab, "/r", path, "branch", None, None)
+                .unwrap();
+        }
+        let manual_order = vec![
+            "/wt/c".to_string(),
+            "/wt/a".to_string(),
+            "/wt/b".to_string(),
+        ];
+        db.set_worktree_order(&manual_order).unwrap();
+
+        let restored = Session::resurrect(&db, "/r").unwrap();
+        let names: Vec<&str> = restored
+            .worktrees
+            .iter()
+            .map(|group| group.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["r/home", "app/c", "app/a", "app/b"]);
     }
 
     #[test]
@@ -3038,9 +3249,7 @@ mod tests {
     #[test]
     fn break_pane_to_tab_keeps_the_pane_id() {
         let mut s = rearrange_session();
-        s.worktrees[0].tabs[0]
-            .pane_cwds
-            .insert(2, "/tmp/app/sub".into());
+        seed_pane_hints(&mut s.worktrees[0].tabs[0], 2);
         assert!(s.break_pane_to_tab(2));
         assert_eq!(tab_panes(&s), vec![vec![1], vec![2], vec![3], vec![4]]);
         assert_eq!(s.worktrees[0].active_tab, 1);
@@ -3048,6 +3257,27 @@ mod tests {
         assert_eq!(
             s.worktrees[0].tabs[1].pane_cwds.get(&2).map(String::as_str),
             Some("/tmp/app/sub")
+        );
+        assert_eq!(
+            s.worktrees[0].tabs[1]
+                .pane_cmds
+                .get(&2)
+                .and_then(|cmd| cmd.cwd.as_deref()),
+            Some("/tmp/app/sub")
+        );
+        assert_eq!(
+            s.worktrees[0].tabs[1]
+                .pane_sessions
+                .get(&2)
+                .map(|session| session.session.as_str()),
+            Some("session-2")
+        );
+        assert_eq!(
+            s.worktrees[0].tabs[1]
+                .pane_scrollback
+                .get(&2)
+                .map(String::as_str),
+            Some("scrollback-2")
         );
         assert!(s.worktrees[0].tabs[0].pane_cwds.is_empty());
         // A tab's only pane cannot be broken out.
@@ -3057,6 +3287,7 @@ mod tests {
     #[test]
     fn move_pane_to_adjacent_tab_keeps_the_pane_id() {
         let mut s = rearrange_session();
+        seed_pane_hints(&mut s.worktrees[0].tabs[0], 2);
         assert!(
             !s.move_pane_to_adjacent_tab(2, false),
             "no tab before the first"
@@ -3065,10 +3296,56 @@ mod tests {
         assert_eq!(tab_panes(&s), vec![vec![1], vec![3, 2], vec![4]]);
         assert_eq!(s.worktrees[0].active_tab, 1);
         assert_eq!(s.worktrees[0].tabs[1].focused_pane, 2);
+        assert_eq!(
+            s.worktrees[0].tabs[1].pane_cwds.get(&2).map(String::as_str),
+            Some("/tmp/app/sub")
+        );
+        assert_eq!(
+            s.worktrees[0].tabs[1]
+                .pane_cmds
+                .get(&2)
+                .and_then(|cmd| cmd.cwd.as_deref()),
+            Some("/tmp/app/sub")
+        );
+        assert_eq!(
+            s.worktrees[0].tabs[1]
+                .pane_sessions
+                .get(&2)
+                .map(|session| session.session.as_str()),
+            Some("session-2")
+        );
+        assert_eq!(
+            s.worktrees[0].tabs[1]
+                .pane_scrollback
+                .get(&2)
+                .map(String::as_str),
+            Some("scrollback-2")
+        );
         // Moving back left leaves tab 1 with its original pane.
         assert!(s.move_pane_to_adjacent_tab(2, false));
         assert_eq!(tab_panes(&s), vec![vec![1, 2], vec![3], vec![4]]);
         // A tab's last pane stays put.
         assert!(!s.move_pane_to_adjacent_tab(4, false));
+    }
+
+    fn seed_pane_hints(tab: &mut Tab, pane: u32) {
+        tab.pane_cwds.insert(pane, "/tmp/app/sub".into());
+        tab.pane_cmds.insert(
+            pane,
+            PaneCmd {
+                argv: vec!["editor".into()],
+                cwd: Some("/tmp/app/sub".into()),
+            },
+        );
+        tab.pane_sessions.insert(
+            pane,
+            ProviderSession {
+                provider: "test".into(),
+                id: "sandbox".into(),
+                session: format!("session-{pane}"),
+            },
+        );
+        tab.pane_scrollback
+            .insert(pane, format!("scrollback-{pane}"));
     }
 }

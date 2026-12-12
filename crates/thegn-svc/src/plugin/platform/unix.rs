@@ -448,12 +448,6 @@ pub(crate) fn platform_non_utf8_path_for_test(
     Some(parent.join(std::ffi::OsStr::from_bytes(b"src-\xff.rs")))
 }
 
-pub(crate) fn platform_os_string_from_bytes(bytes: Vec<u8>) -> Option<std::ffi::OsString> {
-    use std::os::unix::ffi::OsStringExt;
-
-    Some(std::ffi::OsString::from_vec(bytes))
-}
-
 pub(crate) fn platform_is_transient_accept_resource_error(raw_os_error: Option<i32>) -> bool {
     matches!(
         raw_os_error,
@@ -567,6 +561,7 @@ impl Prepared {
                 notice,
                 identity_lost,
                 status: None,
+                killed: false,
                 #[cfg(test)]
                 signal_override: None,
                 #[cfg(test)]
@@ -654,6 +649,10 @@ pub(crate) struct Leader {
     notice: ExitNotice,
     identity_lost: bool,
     status: Option<ExitStatus>,
+    /// A SIGKILL already reached this leader or its group. macOS answers EPERM
+    /// (not ESRCH) for a process that is exiting but not yet a zombie, so a
+    /// repeat terminate during that window has nothing left to do (THE-2774).
+    killed: bool,
     #[cfg(test)]
     signal_override: Option<Box<dyn FnMut(libc::pid_t) -> io::Result<()> + Send>>,
     #[cfg(test)]
@@ -742,7 +741,17 @@ impl Leader {
             }
         };
         let group = -(child.id() as libc::pid_t);
-        let group_result = self.signal_group(group);
+        let mut group_result = self.signal_group(group);
+        // macOS and the BSDs fail kill(-pgid) with EPERM rather than ESRCH when
+        // every remaining member is a zombie, this exited-but-unreaped leader
+        // included. That means nothing is left to signal.
+        let zombie_group = group_result
+            .as_ref()
+            .is_err_and(|error| error.raw_os_error() == Some(libc::EPERM))
+            && matches!(self.exited_without_reaping(), Ok(true));
+        if zombie_group {
+            group_result = Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
         // Group success does not prove the leader still belonged to that
         // group. Ensure this exclusively owned, unreaped child terminates too;
         // never discover or signal its potentially changed process group.
@@ -750,8 +759,40 @@ impl Leader {
             .child
             .as_mut()
             .expect("unreaped child ownership")
-            .kill();
+            .kill()
+            // A leader already observed exited needs no signal; how a platform
+            // reports signalling its zombie does not matter.
+            .or_else(|error| if zombie_group { Ok(()) } else { Err(error) });
+        // A SIGKILL from an earlier terminate means the leader is dead or dying.
+        // macOS reports EPERM for a process that is exiting but not yet a
+        // zombie, so a repeat call in that window is not a failure (THE-2774).
+        let already_killed = self.killed;
+        if !zombie_group && (group_result.is_ok() || leader_result.is_ok()) {
+            self.killed = true;
+        }
         kill_tracked(&tracked);
+        // macOS answers EPERM (not ESRCH) when signalling a group or pid whose only
+        // member is an exited-but-unreaped zombie. The leader is unreaped here, so
+        // a still-observable exit means there is nothing left to signal.
+        let saw_eperm = [&group_result, &leader_result]
+            .iter()
+            .any(|r| matches!(r, Err(e) if e.raw_os_error() == Some(libc::EPERM)));
+        let leader_gone = cfg!(target_os = "macos")
+            && saw_eperm
+            && matches!(self.exited_without_reaping(), Ok(true));
+        let eperm_is_gone = |error: &io::Error| {
+            cfg!(target_os = "macos")
+                && (leader_gone || already_killed)
+                && error.raw_os_error() == Some(libc::EPERM)
+        };
+        let group_result = match group_result {
+            Err(error) if eperm_is_gone(&error) => Ok(()),
+            other => other,
+        };
+        let leader_result = match leader_result {
+            Err(error) if eperm_is_gone(&error) => Ok(()),
+            other => other,
+        };
         match (group_result, leader_result) {
             (Ok(()), leader) => leader,
             (Err(group), leader) if group.raw_os_error() == Some(libc::ESRCH) => leader,
@@ -1146,6 +1187,43 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(runtime.block_on(process.settle_pipes(Instant::now())));
     }
+
+    #[test]
+    fn resident_unix_repeat_terminate_eperm_after_a_delivered_kill_is_not_an_error() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sleep");
+        command
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered);
+        // An earlier terminate already delivered SIGKILL; macOS now answers
+        // EPERM for the exiting, not-yet-zombie group (THE-2774).
+        process.leader.killed = true;
+        process.leader.signal_override =
+            Some(Box::new(|_| Err(io::Error::from_raw_os_error(libc::EPERM))));
+        let result = process.leader.terminate();
+        if cfg!(target_os = "macos") {
+            result.unwrap();
+        } else {
+            // Only macOS reports an exiting process as EPERM; elsewhere it stays an error.
+            assert!(result.is_err());
+        }
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        process.leader.reap().unwrap();
+    }
+
     #[test]
     fn resident_unix_final_process_drop_terminates_owned_fixture_without_blocking() {
         let runtime = tokio::runtime::Builder::new_current_thread()

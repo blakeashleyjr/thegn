@@ -42,6 +42,28 @@ live rendering: same folders, sort order, pin behavior, and gutter alignment.
 - **THEN** no worktree row appears for that checkout while the creation is in
   flight, and cancelling leaves no row behind
 
+### Requirement: Missing local worktree folders remain recoverable
+
+Sidebar hydration SHALL retain a local worktree registry row when its checkout
+is absent and Git no longer lists it, and SHALL also mark a `.git`-less remnant
+as gone even when Git still has a stale registration. It SHALL render a dimmed `folder gone`
+badge after normal worktrees in that workspace. The check SHALL run during
+background hydration; rendering SHALL NOT perform filesystem I/O. Rows whose
+location or effective environment is remote SHALL never be marked gone by a
+local filesystem check.
+
+#### Scenario: An externally removed local worktree stays visible
+
+- **WHEN** a local worktree's folder is absent and Git no longer lists it
+- **THEN** hydration marks the row `folder_gone` and the sidebar renders it at
+  the bottom of its workspace with a dimmed `folder gone` badge
+
+#### Scenario: Remote worktrees are exempt from local folder checks
+
+- **WHEN** a registered worktree has a remote location or an effective remote
+  environment
+- **THEN** its missing local path does not mark it `folder_gone`
+
 ### Requirement: Manual ordering independent of recency
 
 Workspace ordering in the sidebar SHALL default to an explicit persisted
@@ -100,25 +122,42 @@ A worktree with no agent MUST NOT show any awaiting state (see the
 - **THEN** the row's indication changes to the seen form while keeping the same
   finished-versus-blocked distinction, and is not cleared
 
+#### Scenario: Mark unread
+
+- **WHEN** the user marks a worktree row whose indication is the seen form as unread
+- **THEN** the row returns to its filled awaiting form, ranks up in the attention
+  sort, and stays so until the tab is focused again; a row with no awaiting
+  indication is unchanged, and every marked row is flipped together
+
 #### Scenario: A plain terminal never demands attention
 
 - **WHEN** a worktree with no agent goes busy and then quiet
 - **THEN** its row shows the working indication and then none, never an awaiting
   one
 
-### Requirement: Worktrees default to stable creation order
+### Requirement: Worktrees default to newest-first insertion
 
-Within a workspace, the manual arrangement SHALL be a stable creation-order
-sequence with explicit, persisted manual reordering — and Manual SHALL be
-the default display sort: the tree never reorders itself unless the user
-picks a computed sort. Urgency still surfaces at the default through
+Within a workspace, the main checkout (`home`) SHALL remain anchored first.
+Each newly registered worktree SHALL be inserted directly below `home`, ahead
+of older worktrees, so the most recently added worktree is first. Insertion
+MUST preserve the relative order of all existing worktrees, including a
+manually arranged order. Manual ordering SHALL persist explicitly, and Manual
+SHALL be the default display sort: the tree never reorders itself unless the
+user picks a computed sort. Urgency still surfaces at the default through
 activity dots, the statusbar needs-you chip, and the attention jump key.
 
-#### Scenario: Default order without signals is creation order
+#### Scenario: New worktrees appear below home, newest first
 
-- **WHEN** worktrees are listed with no attention signals and no manual
-  reordering
-- **THEN** they appear in stable creation order
+- **WHEN** worktrees are added to a workspace
+- **THEN** the home checkout remains first and the newest worktree appears
+  immediately after it, ahead of older worktrees
+
+#### Scenario: Adding a worktree preserves the existing manual order
+
+- **WHEN** a worktree is added after the user has manually reordered existing
+  worktrees
+- **THEN** it appears immediately after home and the existing worktrees retain
+  their relative order
 
 #### Scenario: Attention signals alone do not reorder the default
 
@@ -474,6 +513,13 @@ ambiguous and ignored. A lane that resolves to no project SHALL contribute no
 rows to the tree; it remains on the pipeline board, which is the complete view
 of the roster.
 
+Within an attributed lane, a worktree leaf with no live-session or registered
+worktree target SHALL be omitted when every dispatch row in that lane naming
+the path has a terminal status. An unresolved leaf with any nonterminal or
+unknown row SHALL remain visible and inert. Empty lane and `Pipelines` headers
+left by omitted leaves SHALL also be omitted, with child counts reflecting the
+remaining rows.
+
 The flat layout has no project rows to nest under and SHALL therefore emit no
 pipeline rows.
 
@@ -491,6 +537,19 @@ The pipeline board SHALL remain reachable independently of any sidebar row, via
 - **WHEN** a lane's only worktree is not in the session or the database, but
   sits in the directory holding that project's registered worktrees
 - **THEN** the lane files under that project
+
+#### Scenario: A finished unresolved worktree is hidden
+
+- **WHEN** a lane's worktree has no live-session or registered target and all
+  dispatch rows naming that path are terminal
+- **THEN** its leaf is omitted, along with any now-empty lane or `Pipelines`
+  headers
+
+#### Scenario: An unsettled unresolved worktree stays visible
+
+- **WHEN** a lane's worktree has no live-session or registered target and at
+  least one dispatch row naming that path is nonterminal or unknown
+- **THEN** its inert leaf remains visible
 
 #### Scenario: An unattributable lane is left out of the tree
 
@@ -639,6 +698,13 @@ confirmation config. Removing a workspace MUST pre-select the keep-files arm,
 and an unprompted workspace removal MUST NOT delete files from disk. Deleting
 a folder MUST move its worktrees back to the workspace root without touching
 disk.
+
+Deleting a remote worktree MUST identify its provider sandbox or SSH host and
+path. The confirmation MUST explain that the normal delete pulls back sandbox
+commits before destroying the sandbox, while the keep-running choice cancels
+the delete and leaves the sandbox in place. If provider results are marked as
+not pulled back, the dialog MUST warn about those commits; the force choice
+MUST say that it skips the pull-back.
 
 #### Scenario: d on a clean worktree defaults to the safe close
 

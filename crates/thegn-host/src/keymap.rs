@@ -31,6 +31,8 @@ impl Mode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     NewWorktree,
+    /// Create a worktree from the issue selected in Issues or My Work.
+    BranchFromIssue,
     NewWorkspace,
     DeleteWorkspace,
     NewTerminal,
@@ -141,6 +143,9 @@ pub enum Action {
     SwapPaneRight,
     SwapPaneUp,
     SwapPaneDown,
+    /// Turn the focused pane's innermost split clockwise or counterclockwise.
+    RotateSplitCw,
+    RotateSplitCcw,
     /// Reorder the active tab one slot left / right in its worktree strip.
     MoveTabLeft,
     MoveTabRight,
@@ -206,6 +211,8 @@ pub enum Action {
     ToggleNotifications,
     /// Open the right panel to the Work ▸ CI section and focus it (AV group).
     OpenCi,
+    /// Open the active worktree's ranked, line-budgeted repo map in Symbols.
+    OpenRepoMap,
     /// Open the right panel to the Work ▸ Merge queue section (fold-actor).
     OpenMergeQueue,
     OpenPrQueue,
@@ -216,6 +223,12 @@ pub enum Action {
     OpenUsage,
     /// Open the Info screen for the sidebar row under the cursor, else the active worktree.
     OpenInfo,
+    /// Show a read-only placement plan for the selected worktree.
+    PlacementPlan,
+    /// Show the last recorded placement decision for the selected worktree.
+    PlacementExplain,
+    /// Return a seen (hollow) activity dot to its filled unread state.
+    MarkUnread,
     /// Open the tabbed system monitor.
     OpenMonitor,
     /// Open the system monitor straight onto the agent-pipeline board.
@@ -233,6 +246,10 @@ pub enum Action {
     StopWorktreeShare,
     /// Open the right panel to the System ▸ Share section and focus it.
     OpenShares,
+    /// Open the System ▸ Keys section and focus it.
+    OpenKeys,
+    /// Open the System ▸ Logs section and focus it.
+    OpenLogs,
     /// Batch-fold the queued worktree branches into the repo's target branch
     /// (`[merge_queue]`, the fold-actor). No agent — the batch path.
     Integrate,
@@ -242,6 +259,12 @@ pub enum Action {
     /// dispatching the configured headless agent on conflicts/red gates.
     DrainMergeQueue,
     OpenPalette,
+    /// Open the command palette already in its `>` mode: fuzzy file-path
+    /// search (the IDE "go to file" / quick open).
+    PaletteFiles,
+    /// Open the command palette already in its `/` mode: file-contents search
+    /// in the focused worktree (the IDE "find in path").
+    PaletteContent,
     /// The runtime launch menu: a dedicated picker of presets, then agents,
     /// tools, and `shell`, launched into the active worktree.
     LaunchMenu,
@@ -575,6 +598,7 @@ impl Action {
     pub fn key(&self) -> &str {
         match self {
             Action::NewWorktree => "new-worktree",
+            Action::BranchFromIssue => "branch-from-issue",
             Action::NewWorkspace => "new-project",
             Action::ConnectRoot => "connect-root",
             Action::CloneOpen => "clone-open",
@@ -631,6 +655,8 @@ impl Action {
             Action::SwapPaneRight => "swap-pane-right",
             Action::SwapPaneUp => "swap-pane-up",
             Action::SwapPaneDown => "swap-pane-down",
+            Action::RotateSplitCw => "rotate-split-cw",
+            Action::RotateSplitCcw => "rotate-split-ccw",
             Action::MoveTabLeft => "move-tab-left",
             Action::MoveTabRight => "move-tab-right",
             Action::BreakPaneToTab => "break-pane-to-tab",
@@ -660,6 +686,7 @@ impl Action {
             Action::FocusSidebar => "focus-sidebar",
             Action::FocusPanel => "focus-panel",
             Action::OpenCi => "open-ci",
+            Action::OpenRepoMap => "open-repo-map",
             Action::OpenMergeQueue => "open-merge-queue",
             Action::OpenPrQueue => "open-pr-queue",
             Action::PrQueueAdd => "pr-queue-add",
@@ -667,17 +694,24 @@ impl Action {
             Action::PrReviewTaskHandle => "pr-review-task-handle",
             Action::OpenUsage => "open-usage",
             Action::OpenInfo => "open-info",
+            Action::PlacementPlan => "placement-plan",
+            Action::PlacementExplain => "placement-explain",
+            Action::MarkUnread => "mark-unread",
             Action::OpenMonitor => "open-monitor",
             Action::OpenPipelineBoard => "open-pipeline-board",
             Action::OpenCalendar => "open-calendar",
             Action::ShareWorktreePort => "share-worktree-port",
             Action::StopWorktreeShare => "stop-worktree-share",
             Action::OpenShares => "open-shares",
+            Action::OpenKeys => "open-keys",
+            Action::OpenLogs => "open-logs",
             Action::ToggleNotifications => "toggle-notifications",
             Action::Integrate => "integrate",
             Action::SweepMerged => "sweep-merged",
             Action::DrainMergeQueue => "merge-drain",
             Action::OpenPalette => "palette",
+            Action::PaletteFiles => "palette-files",
+            Action::PaletteContent => "palette-content",
             Action::LaunchMenu => "launch-menu",
             Action::Help => "help",
             Action::Lazygit => "lazygit",
@@ -742,6 +776,7 @@ impl Action {
     pub fn from_key(key: &str) -> Option<Action> {
         Some(match key {
             "new-worktree" => Action::NewWorktree,
+            "branch-from-issue" => Action::BranchFromIssue,
             "new-project" | "new-workspace" => Action::NewWorkspace,
             "connect-root" => Action::ConnectRoot,
             "clone-open" => Action::CloneOpen,
@@ -798,6 +833,8 @@ impl Action {
             "swap-pane-right" => Action::SwapPaneRight,
             "swap-pane-up" => Action::SwapPaneUp,
             "swap-pane-down" => Action::SwapPaneDown,
+            "rotate-split-cw" => Action::RotateSplitCw,
+            "rotate-split-ccw" => Action::RotateSplitCcw,
             "move-tab-left" => Action::MoveTabLeft,
             "move-tab-right" => Action::MoveTabRight,
             "break-pane-to-tab" => Action::BreakPaneToTab,
@@ -827,6 +864,7 @@ impl Action {
             "focus-sidebar" => Action::FocusSidebar,
             "focus-panel" => Action::FocusPanel,
             "open-ci" => Action::OpenCi,
+            "open-repo-map" | "repo-map" | "map" | "semantic.map" => Action::OpenRepoMap,
             "open-merge-queue" => Action::OpenMergeQueue,
             "open-pr-queue" => Action::OpenPrQueue,
             "pr-queue-add" => Action::PrQueueAdd,
@@ -834,17 +872,24 @@ impl Action {
             "pr-review-task-handle" | "review-task-handle" => Action::PrReviewTaskHandle,
             "open-usage" => Action::OpenUsage,
             "open-info" | "info" => Action::OpenInfo,
+            "placement-plan" => Action::PlacementPlan,
+            "placement-explain" => Action::PlacementExplain,
+            "mark-unread" => Action::MarkUnread,
             "open-monitor" => Action::OpenMonitor,
             "open-pipeline-board" | "pipeline-board" => Action::OpenPipelineBoard,
             "open-calendar" => Action::OpenCalendar,
             "share-worktree-port" => Action::ShareWorktreePort,
             "stop-worktree-share" => Action::StopWorktreeShare,
             "open-shares" => Action::OpenShares,
+            "open-keys" => Action::OpenKeys,
+            "open-logs" => Action::OpenLogs,
             "toggle-notifications" => Action::ToggleNotifications,
             "integrate" => Action::Integrate,
             "sweep-merged" => Action::SweepMerged,
             "merge-drain" => Action::DrainMergeQueue,
             "palette" | "menu" => Action::OpenPalette,
+            "palette-files" | "go-to-file" => Action::PaletteFiles,
+            "palette-content" | "find-in-path" => Action::PaletteContent,
             "launch-menu" | "launch" => Action::LaunchMenu,
             "help" => Action::Help,
             "lazygit" | "tool-lazygit" => Action::Lazygit,
@@ -1614,6 +1659,8 @@ pub fn default_keymap() -> KeyMap {
     map.insert_all("Alt L", Action::SwapPaneRight).unwrap();
     map.insert_all("Alt K", Action::SwapPaneUp).unwrap();
     map.insert_all("Alt J", Action::SwapPaneDown).unwrap();
+    map.insert_all("Alt ]", Action::RotateSplitCw).unwrap();
+    map.insert_all("Alt [", Action::RotateSplitCcw).unwrap();
     // Tab/pane rearranging (zellij parity): Shift+Alt+←/→ reorders the active
     // tab; Ctrl+Alt+Shift+←/→ sends the focused pane to the previous / next tab
     // and Ctrl+Alt+Shift+b breaks it out into its own tab.
@@ -1820,17 +1867,18 @@ pub fn default_keymap_with_config(cfg: &thegn_core::config::Config) -> KeyMap {
 pub fn apply_keymap_preset(map: &mut KeyMap, preset: &str) {
     let binds: &[(&str, Action)] = match preset.trim().to_ascii_lowercase().as_str() {
         "vscode" | "vs-code" | "code" => &[
-            ("Ctrl p", Action::OpenPalette), // quick open; palette's All mode includes files
-            ("Ctrl Shift p", Action::OpenPalette), // command palette
-            ("Ctrl b", Action::ToggleSidebar), // toggle side bar
-            ("Ctrl Shift e", Action::FocusSidebar), // explorer focus
-            ("Ctrl Shift g", Action::FocusPanel), // source-control panel
+            ("Ctrl p", Action::PaletteFiles),         // quick open: go to file
+            ("Ctrl Shift p", Action::OpenPalette),    // command palette
+            ("Ctrl Shift f", Action::PaletteContent), // find in files
+            ("Ctrl b", Action::ToggleSidebar),        // toggle side bar
+            ("Ctrl Shift e", Action::FocusSidebar),   // explorer focus
+            ("Ctrl Shift g", Action::FocusPanel),     // source-control panel
         ],
         "jetbrains" | "intellij" | "idea" => &[
-            ("Ctrl Shift a", Action::OpenPalette),   // Find Action
-            ("Ctrl e", Action::OpenPalette),         // Recent Files via the palette
-            ("Ctrl Shift f", Action::SearchReplace), // Find in Path; workspace Search & Replace
-            ("Alt 1", Action::ToggleSidebar),        // Project tool window
+            ("Ctrl Shift a", Action::OpenPalette),    // Find Action
+            ("Ctrl e", Action::OpenPalette),          // Recent Files: All mode lists them first
+            ("Ctrl Shift f", Action::PaletteContent), // Find in Path: palette content mode
+            ("Alt 1", Action::ToggleSidebar),         // Project tool window
         ],
         _ => return,
     };
@@ -2365,6 +2413,24 @@ mod tests {
     }
 
     #[test]
+    fn unbound_key_changes_nothing() {
+        let mut map = default_keymap();
+        map.reset();
+        let model = crate::chrome::FrameModel::default();
+        let before_frame = format!("{model:?}");
+        let result = map.dispatch(
+            Mode::Normal,
+            Key::modified(KeyCode::Char('§'), Modifiers::NONE),
+        );
+        assert!(matches!(result, MatchResult::None));
+        assert_eq!(
+            format!("{model:?}"),
+            before_frame,
+            "an unbound key leaves the host frame unchanged"
+        );
+    }
+
+    #[test]
     fn action_keys_match_palette_item_keys() {
         // The palette and keymap must agree on dispatch keys.
         assert_eq!(Action::NewWorktree.key(), "new-worktree");
@@ -2823,7 +2889,7 @@ mod tests {
     }
 
     #[test]
-    fn vscode_preset_ctrl_p_opens_the_palette() {
+    fn vscode_preset_ctrl_p_opens_file_search() {
         let cfg = thegn_core::config::Config {
             keymap_preset: "vscode".into(),
             ..Default::default()
@@ -2831,7 +2897,7 @@ mod tests {
         let mut map = default_keymap_for(&cfg, None, None);
         assert_eq!(
             map.dispatch(Mode::Normal, Key::ctrl('p')),
-            MatchResult::Matched(Action::OpenPalette)
+            MatchResult::Matched(Action::PaletteFiles)
         );
         assert_eq!(
             map.dispatch(Mode::Normal, Key::ctrl('b')),
@@ -2886,7 +2952,7 @@ mod tests {
     }
 
     #[test]
-    fn jetbrains_preset_find_in_path_opens_search_replace() {
+    fn jetbrains_preset_find_in_path_opens_content_search() {
         let cfg = thegn_core::config::Config {
             keymap_preset: "jetbrains".into(),
             ..Default::default()
@@ -2897,7 +2963,23 @@ mod tests {
                 Mode::Normal,
                 Key::modified(KeyCode::Char('f'), Modifiers::CTRL | Modifiers::SHIFT)
             ),
-            MatchResult::Matched(Action::SearchReplace)
+            MatchResult::Matched(Action::PaletteContent)
+        );
+    }
+
+    #[test]
+    fn vscode_preset_find_in_files_opens_content_search() {
+        let cfg = thegn_core::config::Config {
+            keymap_preset: "vscode".into(),
+            ..Default::default()
+        };
+        let mut map = default_keymap_for(&cfg, None, None);
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('f'), Modifiers::CTRL | Modifiers::SHIFT)
+            ),
+            MatchResult::Matched(Action::PaletteContent)
         );
     }
 
@@ -2907,7 +2989,7 @@ mod tests {
             keymap_preset: "vscode".into(),
             ..Default::default()
         };
-        // A user rebind of Ctrl+p must win over the preset's SearchGlobal.
+        // A user rebind of Ctrl+p must win over the preset's PaletteFiles.
         cfg.keybinds.insert("toggle-panel".into(), "Ctrl p".into());
         let mut map = default_keymap_for(&cfg, None, None);
         assert_eq!(

@@ -231,7 +231,7 @@ pub fn cache_key(repo_root: &Path) -> Option<String> {
         }
         None => hash.update([0]),
     }
-    Some(format!("{:x}", hash.finalize()))
+    Some(crate::util::hex_lower(hash.finalize()))
 }
 
 fn hash_field(hash: &mut Sha256, value: &[u8]) {

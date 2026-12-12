@@ -38,6 +38,8 @@ pub mod tile;
 #[cfg(feature = "standalone")]
 pub mod standalone;
 
-pub use input::{InputEvent, InputResult, Key, Modifiers};
+pub use input::{
+    InputEvent, InputResult, Key, Modifiers, TouchFrame, TouchGesture, TouchPoint, TouchReducer,
+};
 pub use theme::{Rgb, Theme, Tok};
 pub use tile::{AppTile, ChangeHook};

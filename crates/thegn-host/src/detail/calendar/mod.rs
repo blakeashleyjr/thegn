@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use chrono_tz::Tz;
-use thegn_core::calendar::{CalCursor, CalEvent, ClockFormat, ResolvedClock};
+use thegn_core::calendar::{CalCursor, CalEvent, ClockFormat, ResolvedClock, event_status_policy};
 
 use crate::calendar_docs::{CalUiCfg, CalendarDocs, CalendarViewError, WxUiCfg};
 use crate::chrome::FrameModel;
@@ -96,7 +96,10 @@ impl CalState {
     pub fn has_events(&self, date: NaiveDate) -> bool {
         self.ui.show_markers
             && self.loaded.contains(&(date.year(), date.month()))
-            && self.events.get(&date).is_some_and(|v| !v.is_empty())
+            && self.events.get(&date).is_some_and(|v| {
+                v.iter()
+                    .any(|event| event_status_policy(event.status).marker)
+            })
     }
 }
 
@@ -222,6 +225,7 @@ pub(super) fn open(
         pending_ci: None,
         live_ci: None,
         ci_autofix: None,
+        notif: None,
     })
 }
 
@@ -488,6 +492,7 @@ mod request_tests {
             monitor_tab: None,
             live_ci: None,
             ci_autofix: None,
+            notif: None,
         }
     }
 

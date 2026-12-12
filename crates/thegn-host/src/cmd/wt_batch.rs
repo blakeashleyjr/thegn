@@ -60,6 +60,20 @@ pub(crate) fn run(
     let text = read_batch(&path)?;
     let lanes = thegn_core::wt_batch::parse_batch(&text)
         .with_context(|| format!("parsing batch file {}", path.display()))?;
+    for lane in &lanes {
+        thegn_core::identity::validate_path_identity_name(&lane.name, "worktree name", true)
+            .map_err(|error| lane_error(lane, error))?;
+        if let Some(lane_base) = lane.base.as_deref() {
+            thegn_core::git_operand::revision(lane_base)
+                .map_err(|error| lane_error(lane, error))?;
+        }
+    }
+    if let Some(env_name) = env.as_deref() {
+        thegn_core::identity::validate_path_identity_name(env_name, "execution env name", false)?;
+    }
+    if let Some(base) = base.as_deref() {
+        thegn_core::git_operand::revision(base)?;
+    }
     let root = resolve_root(repo.as_deref())?;
     let validation_options = ValidationOptions {
         base: base.as_deref(),
@@ -86,6 +100,7 @@ pub(crate) fn run(
                 env: env.clone(),
                 profile: profile.clone(),
                 from_issue: None,
+                account: None,
                 exact_branch,
                 folder: folder.clone(),
             },
@@ -170,23 +185,24 @@ fn validate_names(
     if let Some(folder) = options.folder {
         wt::validate_folder_name(folder).map_err(|error| lane_error(first_lane, error))?;
     }
-    if let Some(env) = options.env
-        && env != "default"
-        && !cfg.env.contains_key(env)
-    {
-        let mut known: Vec<&str> = cfg.env.keys().map(String::as_str).collect();
-        known.sort_unstable();
-        return Err(lane_error(
-            first_lane,
-            format!(
-                "no [env.{env}] defined (known: default{}{})",
-                if known.is_empty() { "" } else { ", " },
-                known.join(", ")
-            ),
-        ));
+    if let Some(env) = options.env {
+        thegn_core::identity::validate_path_identity_name(env, "execution env name", false)
+            .map_err(|error| lane_error(first_lane, error))?;
+        if env != "default" && !cfg.env.contains_key(env) {
+            let mut known: Vec<&str> = cfg.env.keys().map(String::as_str).collect();
+            known.sort_unstable();
+            return Err(lane_error(
+                first_lane,
+                format!(
+                    "no [env.{env}] defined (known: default{}{})",
+                    if known.is_empty() { "" } else { ", " },
+                    known.join(", ")
+                ),
+            ));
+        }
     }
 
-    let default_base = match options.base.filter(|base| !base.trim().is_empty()) {
+    let default_base = match options.base {
         Some(base) => base.to_string(),
         None => thegn_core::worktree::resolve_base_checked(root, cfg)
             .map_err(|error| lane_error(first_lane, error))?,
@@ -194,6 +210,8 @@ fn validate_names(
     let mut checked_bases = std::collections::HashSet::new();
     for lane in lanes {
         let effective_base = lane.base.as_deref().unwrap_or(&default_base);
+        thegn_core::git_operand::revision(effective_base)
+            .map_err(|error| lane_error(lane, error))?;
         if checked_bases.insert(effective_base)
             && !wt::base_has_commits(root, effective_base)
                 .map_err(|error| lane_error(lane, error))?
@@ -547,6 +565,34 @@ mod tests {
             assert!(error.starts_with("line 1: lane:"), "{error}");
         }
         drop(state);
+    }
+
+    #[test]
+    fn batch_names_and_base_options_are_refused_before_repository_lookup() {
+        for (contents, base, expected) in [
+            ("../topic\n", None, "worktree name"),
+            ("topic\n", Some("--help"), "revision"),
+        ] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), contents).unwrap();
+            let error = run(
+                &Config::default(),
+                &file.path().display().to_string(),
+                BatchOptions {
+                    repo: Some("/".into()),
+                    base: base.map(str::to_string),
+                    env: None,
+                    profile: None,
+                    exact_branch: true,
+                    folder: None,
+                    json: false,
+                },
+                Path::new("."),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[test]

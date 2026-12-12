@@ -8,6 +8,62 @@ explains empty or capped result sets.
 
 ## Requirements
 
+### Requirement: Search daemon session history through operator surfaces
+
+The capability `sessions.search` SHALL search retained terminal output in the
+daemon using the same matcher as the in-app terminal search. The CLI SHALL
+provide `thegn session search <query>` with `worktree|workspace` scope, regex
+mode, and JSON output. The local HTTP and gRPC control APIs SHALL expose the
+same operation.
+Replies SHALL include session id, worktree, pane, matching line and capture
+time; hits from retained tombstones SHALL include their close time and omit
+the unavailable per-line capture time. Search SHALL include the daemon's
+bounded recent tombstone tails as well as live histories. Result count and
+serialized output bytes SHALL be bounded, and replies SHALL indicate
+truncation. Matching SHALL use rendered terminal history and
+the same core matcher as the overlay. Output lines SHALL pass through the
+existing log redactor. MCP exposure SHALL require `[mcp] terminal_search =
+true` and a client with `read` scope; it is disabled by default.
+
+The control service SHALL also provide a tombstone-only query for the current
+daemon profile. Each match SHALL include the closed pane identity, display
+label, close time and a stable locator made from the daemon id, session id,
+close time and retained-tail line index. A replay-tail lookup SHALL return
+only that unexpired tombstone's retained lines and match index; expired,
+replaced, live or other-daemon identities SHALL resolve as not found. These
+operations SHALL reuse the existing graveyard limits and SHALL NOT add
+persisted history.
+
+#### Scenario: Worktree search excludes other sessions
+
+- **WHEN** a search is scoped to one worktree
+- **THEN** sessions associated with other worktrees are not searched
+
+#### Scenario: Search output is bounded
+
+- **WHEN** matching output exceeds the result or byte limit
+- **THEN** the response is cut and reports `truncated: true`
+
+#### Scenario: Recent exited-session output remains searchable
+
+- **WHEN** a session exits while its tombstone is retained and a matching
+  line is searched
+- **THEN** the result identifies the session, includes its close time, and
+  does not claim a per-line capture time
+
+#### Scenario: Closed-pane match opens retained history at its line
+
+- **WHEN** a tombstone-only search returns a locator for a retained line
+- **THEN** replay-tail lookup returns the retained tail and the exact matched
+  line index
+
+#### Scenario: Closed-pane lookup is profile and retention bound
+
+- **WHEN** a locator belongs to another daemon profile, has changed identity,
+  or its tombstone has expired
+- **THEN** search in the active profile returns no other-profile content and
+  replay-tail lookup reports not found
+
 ### Requirement: Query controls and session history
 
 Terminal history search SHALL expose literal, regex and fuzzy matching plus
@@ -42,10 +98,44 @@ be recallable with `Ctrl+r`.
 - **THEN** the overlay shows an inline regex error instead of an empty-results
   state
 
+#### Scenario: Opening the overlay lists recent lines
+
+- **WHEN** the overlay opens over a pane that has printed output
+- **THEN** its most recent lines are listed before the user types anything
+
+#### Scenario: Scope cycle has no profile step
+
+- **WHEN** the user presses `Tab` repeatedly
+- **THEN** the scope cycles pane, tab, worktree, workspace, then back to pane, with no `profile` scope
+
 #### Scenario: Recent query is recalled
 
 - **WHEN** the user reopens terminal search and presses `Ctrl+r`
 - **THEN** the most recent non-empty query from this session is restored
+
+### Requirement: Category filters identify errors and agent panes
+
+The history overlay SHALL provide `all`, `errors`, `agents` and `commands`
+category chips. `Alt+e` SHALL toggle error lines, including common build error
+prefixes and the existing agent error signatures; `Alt+a` SHALL toggle output
+from panes whose configured program is an agent CLI. Commands SHALL be shown as
+unavailable with the reason `OSC 133` until prompt-mark capture is supported.
+
+#### Scenario: Error filter finds failed build lines
+
+- **WHEN** the user selects errors in a pane containing compiler output
+- **THEN** matching error lines are listed and ordinary output is excluded
+
+#### Scenario: Agent filter excludes plain shells
+
+- **WHEN** the user selects agents in a scope containing agent and shell panes
+- **THEN** only lines from configured agent CLI panes are listed
+
+#### Scenario: Commands explain missing shell integration
+
+- **WHEN** shell prompt marks are unavailable
+- **THEN** the commands chip is visibly unavailable and names `OSC 133` as the
+  missing capability
 
 ### Requirement: Search feedback explains empty and capped results
 

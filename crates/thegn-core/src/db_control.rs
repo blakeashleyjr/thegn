@@ -83,8 +83,8 @@ pub(crate) fn verify_v68_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v119: persist per-pairing user-level view grants.
-pub(crate) fn migrate_v119(conn: &Connection) -> Result<()> {
+/// v125: persist per-pairing user-level view grants.
+pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
     let has_allow_topics: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pairings') WHERE name = 'allow_topics')",
         [],
@@ -99,13 +99,13 @@ pub(crate) fn migrate_v119(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn verify_v119_schema(conn: &Connection) -> Result<()> {
+pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
     conn.prepare("SELECT allow_topics FROM pairings LIMIT 0")?;
     Ok(())
 }
 
-/// v120: durable idempotency claims and replayable control API responses.
-pub(crate) fn migrate_v120(conn: &Connection) -> Result<()> {
+/// v126: durable idempotency claims and replayable control API responses.
+pub(crate) fn migrate_v126(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS control_idempotency (
@@ -139,7 +139,7 @@ pub(crate) fn migrate_v120(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn verify_v120_schema(conn: &Connection) -> Result<()> {
+pub(crate) fn verify_v126_schema(conn: &Connection) -> Result<()> {
     conn.prepare(
         "SELECT principal, key, capability, fingerprint, state, status, code, body, \
                 body_truncated, epoch, created_ms, completed_ms \
@@ -292,6 +292,28 @@ impl ControlStore for Db {
         let mut stmt = self.conn().prepare(&newest_in_scope_sql())?;
         let rows = stmt.query_map(
             params![scope, i64::try_from(limit).unwrap_or(i64::MAX)],
+            daemon_row,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn expired_daemons_in_scope(
+        &self,
+        scope: &str,
+        heartbeat_before: i64,
+        limit: usize,
+    ) -> Result<Vec<DaemonRow>> {
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {DAEMON_COLS} FROM daemons INDEXED BY idx_daemons_scope_heartbeat \
+             WHERE scope = ?1 AND heartbeat_at < ?2 \
+             ORDER BY heartbeat_at ASC, rowid ASC LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(
+            params![
+                scope,
+                heartbeat_before,
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
             daemon_row,
         )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -792,20 +814,20 @@ mod tests {
     }
 
     #[test]
-    fn v120_creates_the_idempotency_table_idempotently() {
+    fn v126_creates_the_idempotency_table_idempotently() {
         let conn = Connection::open_in_memory().unwrap();
-        migrate_v120(&conn).unwrap();
-        migrate_v120(&conn).unwrap();
-        verify_v120_schema(&conn).unwrap();
+        migrate_v126(&conn).unwrap();
+        migrate_v126(&conn).unwrap();
+        verify_v126_schema(&conn).unwrap();
 
-        const { assert!(crate::db::SCHEMA_VERSION >= 120) };
+        const { assert!(crate::db::SCHEMA_VERSION >= 126) };
         let db = Db::open_memory().unwrap();
         let version: i64 = db
             .conn()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, crate::db::SCHEMA_VERSION);
-        verify_v120_schema(db.conn()).unwrap();
+        verify_v126_schema(db.conn()).unwrap();
     }
 
     #[test]
@@ -1168,16 +1190,16 @@ mod tests {
     }
 
     #[test]
-    fn v119_adds_an_empty_grant_to_existing_pairing_rows_idempotently() {
+    fn v125_adds_an_empty_grant_to_existing_pairing_rows_idempotently() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE pairings (pairing_id TEXT PRIMARY KEY); \
              INSERT INTO pairings(pairing_id) VALUES ('legacy');",
         )
         .unwrap();
-        migrate_v119(&conn).unwrap();
-        migrate_v119(&conn).unwrap();
-        verify_v119_schema(&conn).unwrap();
+        migrate_v125(&conn).unwrap();
+        migrate_v125(&conn).unwrap();
+        verify_v125_schema(&conn).unwrap();
         let grant: String = conn
             .query_row(
                 "SELECT allow_topics FROM pairings WHERE pairing_id='legacy'",
@@ -1330,6 +1352,56 @@ mod tests {
             .unwrap();
         let details = stmt
             .query_map(params!["/mine", 5_i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(details.contains("idx_daemons_scope_heartbeat"), "{details}");
+        assert!(!details.contains("TEMP B-TREE"), "{details}");
+    }
+
+    #[test]
+    fn expired_daemons_in_scope_is_indexed_scoped_and_bounded() {
+        let db = Db::open_memory().unwrap();
+        db.conn().execute_batch("BEGIN").unwrap();
+        for n in 0..2_000 {
+            db.put_daemon(&daemon(&format!("expired{n:04}"), "/mine", n))
+                .unwrap();
+        }
+        db.put_daemon(&daemon("boundary", "/mine", 2_000)).unwrap();
+        db.put_daemon(&daemon("other", "/other", 0)).unwrap();
+        db.conn().execute_batch("COMMIT").unwrap();
+
+        let rows = db.expired_daemons_in_scope("/mine", 2_000, 3).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.daemon_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["expired0000", "expired0001", "expired0002"]
+        );
+        assert!(
+            db.expired_daemons_in_scope("/mine", 2_000, 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.expired_daemons_in_scope("/other", 2_000, 3).unwrap()[0].daemon_id,
+            "other"
+        );
+
+        let sql = format!(
+            "SELECT {DAEMON_COLS} FROM daemons INDEXED BY idx_daemons_scope_heartbeat \
+             WHERE scope = ?1 AND heartbeat_at < ?2 \
+             ORDER BY heartbeat_at ASC, rowid ASC LIMIT ?3"
+        );
+        let mut stmt = db
+            .conn()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let details = stmt
+            .query_map(params!["/mine", 2_000_i64, 3_i64], |row| {
+                row.get::<_, String>(3)
+            })
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap()

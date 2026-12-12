@@ -365,7 +365,7 @@ fn run_fetch(loc: &GitLoc, remote: &str) -> Result<(), String> {
         ],
     );
     // off-loop: every caller is inside `sched::spawn_bg` (a spawn_blocking task).
-    thegn_core::util::note_core_git_spawn();
+    thegn_core::util::note_core_git_spawn_at_site();
     #[expect(clippy::disallowed_methods)]
     let out = cmd.output().map_err(|e| e.to_string())?;
     if out.status.success() {

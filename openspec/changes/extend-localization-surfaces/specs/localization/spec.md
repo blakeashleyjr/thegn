@@ -2,6 +2,27 @@
 
 ## ADDED Requirements
 
+### Requirement: Help overlay chrome uses the embedded catalog
+
+The help overlay's own title, search placeholder, empty-result message, table
+of contents overflow label, generated backlink label, and keyboard hint labels
+SHALL render through the embedded localization catalog; their en-US values MUST
+preserve the existing English output.
+
+#### Scenario: Help chrome follows the active locale
+
+- **WHEN** the help overlay is rendered with a shipped locale active
+- **THEN** its title, search affordance, empty-result message, table of
+  contents overflow label, generated backlink label, and keyboard hints use
+  that locale's catalog values
+
+#### Scenario: Help chrome keeps the English baseline
+
+- **WHEN** the help overlay is rendered with `en-US` active
+- **THEN** its title, search affordance, empty-result message, table of
+  contents overflow label, generated backlink label, and keyboard hints retain
+  their existing English text
+
 ### Requirement: Translations are compiled in with zero runtime I/O
 
 Shipped translation sources SHALL be compiled into the binary, and the active

@@ -11,6 +11,7 @@ use thegn_core::store::{WorkspaceStore, WorktreeAuxStore};
 
 fn registry_projection(fixture: &Fixture) -> ProjectionSpec {
     ProjectionSpec {
+        environment_name: "default".into(),
         mode: DataMode::Sshfs,
         placement: thegn_core::placement::Placement::Ssh(
             thegn_core::placement::SshPlacement::plain(

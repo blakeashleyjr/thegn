@@ -349,7 +349,8 @@ pub(crate) fn validate_api_base(raw: &str) -> Result<String> {
     Ok(base)
 }
 
-pub(crate) fn authority_key(base: &str) -> Result<String> {
+/// Return the credential-free `scheme://host:port` identity of an API base.
+pub fn authority_key(base: &str) -> Result<String> {
     let url = reqwest::Url::parse(base).map_err(|_| anyhow!("invalid provider api_base"))?;
     let host = url
         .host_str()
@@ -2303,15 +2304,58 @@ fn reconcile_action(
     }
 }
 
+/// Whether a provider-listed name is the repository's `.git`, compared
+/// ASCII-case-insensitively (THE-155): on a case-insensitive volume (macOS
+/// default) a remote `.GIT` would otherwise land on the worktree's own `.git`
+/// pointer or directory and redirect the next host `git` at planted config.
+fn is_dotgit_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".git")
+}
+
 fn valid_remote_component(name: &str) -> bool {
+    let windows_stem = name.split('.').next().unwrap_or(name);
+    let windows_reserved = ["CON", "PRN", "AUX", "NUL"]
+        .into_iter()
+        .any(|reserved| windows_stem.eq_ignore_ascii_case(reserved))
+        || ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"]
+            .into_iter()
+            .any(|number| {
+                windows_stem.eq_ignore_ascii_case(&format!("COM{number}"))
+                    || windows_stem.eq_ignore_ascii_case(&format!("LPT{number}"))
+            });
     !name.is_empty()
         && name != "."
         && name != ".."
         && !name.chars().any(|ch| matches!(ch, '/' | '\\' | '\0'))
         && !name.chars().any(char::is_control)
-        && !(name.len() >= 2
-            && name.as_bytes()[0].is_ascii_alphabetic()
-            && name.as_bytes()[1] == b':')
+        && !name
+            .chars()
+            .any(|ch| matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        && !name
+            .chars()
+            .last()
+            .is_some_and(|ch| matches!(ch, '.' | ' '))
+        && !windows_reserved
+}
+
+/// A conservative collision key for names that alias on common host filesystems.
+/// Compatibility normalization and case folding catch canonically equivalent,
+/// compatibility-equivalent, and case-insensitive aliases. Names are still
+/// preserved verbatim when published.
+fn remote_component_collision_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+
+    let mut key = String::new();
+    for ch in name.nfkc().flat_map(char::to_lowercase) {
+        match ch {
+            // Unicode default case folding maps both forms to small sigma and
+            // expands sharp s. Rust's lowercase mapping alone does neither.
+            '\u{03c2}' => key.push('\u{03c3}'),
+            '\u{00df}' => key.push_str("ss"),
+            _ => key.push(ch),
+        }
+    }
+    key
 }
 
 /// Join a remote base dir and a relative path into a clean remote path.
@@ -2454,7 +2498,7 @@ pub trait ProviderFiles: Send + Sync {
                 let listing = self.list_dir(id, &join_remote(remote, &rel)).await?;
                 let mut siblings = std::collections::HashSet::new();
                 for e in &listing {
-                    if e.name == ".git" {
+                    if is_dotgit_name(&e.name) {
                         continue;
                     }
                     anyhow::ensure!(
@@ -2462,7 +2506,7 @@ pub trait ProviderFiles: Send + Sync {
                         "provider returned an unsafe path component"
                     );
                     anyhow::ensure!(
-                        siblings.insert(e.name.clone()),
+                        siblings.insert(remote_component_collision_key(&e.name)),
                         "provider returned a duplicate directory entry"
                     );
                     let child = if rel.is_empty() {
@@ -2481,7 +2525,7 @@ pub trait ProviderFiles: Send + Sync {
                     );
                 }
                 for e in listing {
-                    if e.name == ".git" {
+                    if is_dotgit_name(&e.name) {
                         continue;
                     }
                     let child = if rel.is_empty() {
@@ -2510,11 +2554,11 @@ pub trait ProviderFiles: Send + Sync {
                             total_bytes <= DOWNLOAD_MAX_TOTAL_BYTES,
                             "provider transfer exceeded total byte limit"
                         );
-                        if actual_size != e.size {
-                            tracing::warn!(target: "thegn::provider", path = %child,
-                                listed_size = e.size, actual_size, "provider file changed between listing and read; entry skipped");
-                            continue;
-                        }
+                        anyhow::ensure!(
+                            actual_size == e.size,
+                            "provider file changed between listing and read: {child} (listed {}, read {actual_size} bytes)",
+                            e.size
+                        );
                         dir.publish_file(&e.name, &data).with_context(|| {
                             format!(
                                 "publish download destination {}",
@@ -2605,7 +2649,7 @@ pub(crate) async fn download_reconciled<F: ProviderFiles + ?Sized>(
         let listing = files.list_dir(id, &join_remote(remote, &rel)).await?;
         let mut siblings = std::collections::HashSet::new();
         for entry in &listing {
-            if entry.name == ".git" {
+            if is_dotgit_name(&entry.name) {
                 continue;
             }
             anyhow::ensure!(
@@ -2613,7 +2657,7 @@ pub(crate) async fn download_reconciled<F: ProviderFiles + ?Sized>(
                 "provider returned an unsafe path component"
             );
             anyhow::ensure!(
-                siblings.insert(entry.name.clone()),
+                siblings.insert(remote_component_collision_key(&entry.name)),
                 "provider returned a duplicate directory entry"
             );
             let child = if rel.is_empty() {
@@ -2632,7 +2676,7 @@ pub(crate) async fn download_reconciled<F: ProviderFiles + ?Sized>(
             );
         }
         for entry in listing {
-            if entry.name == ".git" {
+            if is_dotgit_name(&entry.name) {
                 continue;
             }
             let child = if rel.is_empty() {
@@ -2668,11 +2712,11 @@ pub(crate) async fn download_reconciled<F: ProviderFiles + ?Sized>(
                 total_bytes <= DOWNLOAD_MAX_TOTAL_BYTES,
                 "provider transfer exceeded total byte limit"
             );
-            if actual_size != entry.size {
-                tracing::warn!(target: "thegn::provider", path = %child,
-                    listed_size = entry.size, actual_size, "provider file changed between listing and read; entry skipped");
-                continue;
-            }
+            anyhow::ensure!(
+                actual_size == entry.size,
+                "provider file changed between listing and read: {child} (listed {}, read {actual_size} bytes)",
+                entry.size
+            );
             let remote_digest: [u8; 32] = Sha256::digest(&data).into();
             let local_data = match &dir {
                 Some(dir) => dir
@@ -3108,7 +3152,7 @@ pub fn exec_api_by_name(provider: &str) -> bool {
 
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(data))
+    thegn_core::util::hex_lower(sha2::Sha256::digest(data))
 }
 
 const INSTALL_LEASE_TTL_MINUTES: &str = "5";
@@ -8872,6 +8916,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn drive_exec_tty_preserves_line_endings_across_text_frames() {
+        use tokio_tungstenite::tungstenite::Message;
+
+        for (first, second) in [("/dev/pts/0\n", "ok\n"), ("/dev/pts/0\r\n", "ok\r\n")] {
+            let expected = [first.as_bytes(), second.as_bytes()].concat();
+            let (frames, fault, _) = drive_exec_messages(
+                true,
+                vec![
+                    Message::Text(first.into()),
+                    Message::Text(second.into()),
+                    Message::Text(r#"{"type":"exit","exit_code":0}"#.into()),
+                ],
+                false,
+            )
+            .await;
+            let output: Vec<u8> = frames
+                .iter()
+                .filter_map(|frame| match frame {
+                    ExecFrame::Stdout(bytes) => Some(bytes.as_slice()),
+                    ExecFrame::Exit(_) => None,
+                })
+                .flatten()
+                .copied()
+                .collect();
+
+            assert_eq!(output, expected);
+            assert_eq!(frames.last(), Some(&ExecFrame::Exit(0)));
+            assert_eq!(fault, None);
+        }
+    }
+
+    #[tokio::test]
     async fn drive_exec_non_tty_refuses_non_json_text_frames() {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::{Message, protocol::Role};
@@ -9837,6 +9913,8 @@ mod tests {
             "\\\\server\\share",
             "bad\0name",
             "bad\nname",
+            // THE-155: `:` is an NTFS stream separator, refused everywhere.
+            "foo:bar.txt",
         ] {
             assert!(
                 !valid_remote_component(name),
@@ -9846,7 +9924,6 @@ mod tests {
         assert!(valid_remote_component("nested-file.txt"));
         assert!(valid_remote_component("λ.txt"));
         assert!(valid_remote_component("~tilde.txt"));
-        assert!(valid_remote_component("foo:bar.txt"));
     }
 
     #[test]
@@ -10003,6 +10080,26 @@ mod tests {
                 is_dir: false,
                 size: 4,
             }],
+            vec![FileEntry {
+                name: "dir\\file".into(),
+                is_dir: false,
+                size: 4,
+            }],
+            vec![FileEntry {
+                name: "CON.txt".into(),
+                is_dir: false,
+                size: 4,
+            }],
+            vec![FileEntry {
+                name: "COM¹.txt".into(),
+                is_dir: false,
+                size: 4,
+            }],
+            vec![FileEntry {
+                name: "trailing.".into(),
+                is_dir: false,
+                size: 4,
+            }],
             vec![
                 FileEntry {
                     name: "same".into(),
@@ -10015,6 +10112,30 @@ mod tests {
                     size: 4,
                 },
             ],
+            vec![
+                FileEntry {
+                    name: "Makefile".into(),
+                    is_dir: false,
+                    size: 4,
+                },
+                FileEntry {
+                    name: "makefile".into(),
+                    is_dir: false,
+                    size: 4,
+                },
+            ],
+            vec![
+                FileEntry {
+                    name: "é".into(),
+                    is_dir: false,
+                    size: 4,
+                },
+                FileEntry {
+                    name: "e\u{301}".into(),
+                    is_dir: false,
+                    size: 4,
+                },
+            ],
         ] {
             let temp = tempfile::tempdir().unwrap();
             let provider = ListingProvider::new(entries, Vec::new());
@@ -10023,8 +10144,62 @@ mod tests {
         }
     }
 
+    /// THE-155: a case variant of `.git` is never pulled back, so a remote cannot
+    /// overwrite the worktree's gitdir pointer on a case-insensitive volume.
     #[tokio::test]
-    async fn download_dir_accepts_case_distinct_linux_names() {
+    async fn download_dir_skips_case_variants_of_dot_git() {
+        assert!(is_dotgit_name(".git"));
+        assert!(is_dotgit_name(".GIT"));
+        assert!(is_dotgit_name(".Git"));
+        assert!(!is_dotgit_name(".gitignore"));
+        assert!(!is_dotgit_name("git"));
+        let temp = tempfile::tempdir().unwrap();
+        let provider = ListingProvider::new(
+            vec![
+                FileEntry {
+                    name: ".GIT".into(),
+                    is_dir: false,
+                    size: 4,
+                },
+                FileEntry {
+                    name: "keep".into(),
+                    is_dir: false,
+                    size: 4,
+                },
+            ],
+            Vec::new(),
+        );
+        provider.download_dir("id", "/", temp.path()).await.unwrap();
+        assert!(temp.path().join("keep").exists());
+        let names: Vec<String> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["keep".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn sync_reconcile_skips_case_variants_of_dot_git() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        let files = TreeFiles::new();
+        files.set("/w/.GIT", b"gitdir: /planted");
+        files.set("/w/keep.txt", b"k");
+
+        download_reconciled(&files, "id", "/w", temp.path(), &SyncBaseline::new())
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(temp.path().join("keep.txt")).unwrap(), b"k");
+        let names: Vec<String> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["keep.txt".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn download_dir_rejects_case_aliases_even_when_host_filesystem_is_case_sensitive() {
         let temp = tempfile::tempdir().unwrap();
         let provider = ListingProvider::new(
             vec![
@@ -10041,15 +10216,67 @@ mod tests {
             ],
             Vec::new(),
         );
-        provider.download_dir("id", "/", temp.path()).await.unwrap();
-        assert_eq!(
-            std::fs::read(temp.path().join("Makefile")).unwrap(),
-            b"data"
+        assert!(provider.download_dir("id", "/", temp.path()).await.is_err());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn remote_component_rejects_windows_path_and_device_variants() {
+        for name in [
+            "C:\\escape",
+            "\\\\server\\share",
+            "NUL",
+            "COM1.txt",
+            "COM¹.txt",
+            "x:stream",
+        ] {
+            assert!(!valid_remote_component(name), "accepted {name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_reconcile_fails_when_file_changes_between_listing_and_read() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        let files = ListingProvider::new(
+            vec![FileEntry {
+                name: "short.txt".into(),
+                is_dir: false,
+                size: 10,
+            }],
+            Vec::new(),
         );
-        assert_eq!(
-            std::fs::read(temp.path().join("makefile")).unwrap(),
-            b"data"
-        );
+
+        let result =
+            download_reconciled(&files, "id", "/", temp.path(), &SyncBaseline::new()).await;
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn sync_reconcile_rejects_case_and_unicode_aliases_before_publish() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        for names in [["A", "a"], ["é", "e\u{301}"], ["σ", "ς"], ["ß", "SS"]] {
+            let temp = tempfile::tempdir().unwrap();
+            let provider = ListingProvider::new(
+                names
+                    .into_iter()
+                    .map(|name| FileEntry {
+                        name: name.into(),
+                        is_dir: false,
+                        size: 4,
+                    })
+                    .collect(),
+                Vec::new(),
+            );
+
+            let result =
+                download_reconciled(&provider, "id", "/", temp.path(), &SyncBaseline::new()).await;
+
+            assert!(result.is_err());
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+        }
     }
 
     #[tokio::test]
@@ -10388,7 +10615,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_dir_skips_size_drift_using_actual_bytes() {
+    async fn download_dir_fails_on_size_drift_using_actual_bytes() {
         let temp = tempfile::tempdir().unwrap();
         let provider = ListingProvider::new(
             vec![FileEntry {
@@ -10398,7 +10625,8 @@ mod tests {
             }],
             Vec::new(),
         );
-        provider.download_dir("id", "/", temp.path()).await.unwrap();
+        // THE-155: a listing/read size mismatch aborts the download.
+        assert!(provider.download_dir("id", "/", temp.path()).await.is_err());
         assert!(!temp.path().join("file").exists());
     }
 

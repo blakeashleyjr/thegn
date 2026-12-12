@@ -340,4 +340,11 @@ mod tests {
             assert_eq!(duration_millis(seconds), i64::MAX);
         }
     }
+
+    #[test]
+    fn time_policy_deadline_boundaries_reject_overflow() {
+        assert_eq!(deadline_seconds(i64::MAX - 1, 1), Some(i64::MAX));
+        assert_eq!(deadline_millis(i64::MAX - 1, 1), Some(i64::MAX));
+        assert_eq!(deadline_millis(i64::MAX, 1), None);
+    }
 }

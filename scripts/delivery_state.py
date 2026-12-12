@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -827,6 +828,22 @@ def command_report(args: argparse.Namespace) -> int:
     return 1 if drift else 0
 
 
+def issue_handoff_dir(root: Path, issue: str, state_home: Path | None = None) -> Path:
+    """Return the issue handoff directory outside this specific worktree."""
+    if state_home is None:
+        configured = os.environ.get("XDG_STATE_HOME")
+        if not configured and os.name == "nt":
+            configured = os.environ.get("LOCALAPPDATA")
+        configured_path = Path(configured) if configured else None
+        state_home = (
+            configured_path
+            if configured_path is not None and configured_path.is_absolute()
+            else Path.home() / ("AppData/Local" if os.name == "nt" else ".local/state")
+        )
+    worktree_id = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()
+    return state_home / "thegn/worktrees" / worktree_id / "pipeline" / issue
+
+
 def command_context(args: argparse.Namespace) -> int:
     """Locate one issue's checked-in evidence without contacting its tracker."""
     issue = args.issue.upper()
@@ -845,17 +862,26 @@ def command_context(args: argparse.Namespace) -> int:
         print(f"Project: {row['project']}")
         if "no_spec_rationale" in row:
             print(row["no_spec_rationale"])
+    legacy_handoffs: list[Path] = []
     for entry in entries:
         if any(owner["issue"] == issue for owner in entry["owners"]):
             directory = entry.get("archive_path") or f"openspec/changes/{entry['change']}"
             print(f"{entry['lifecycle']}: {directory.rstrip('/')}/ — {entry['summary']}")
+            legacy = Path(directory) / "handoff.md"
+            if (args.root / legacy).is_file():
+                legacy_handoffs.append(legacy)
             for spec in sorted((args.root / directory / "specs").glob("*/spec.md")):
                 canonical = Path("openspec/specs") / spec.parent.name / "spec.md"
                 if (args.root / canonical).is_file():
                     print(f"  contract: {canonical}")
-    handoffs = Path(".thegn/pipeline") / issue
-    if (args.root / handoffs).is_dir():
-        print(f"Handoffs: {handoffs}/")
+    handoffs = issue_handoff_dir(args.root, issue)
+    print(f"Handoffs (per-worktree state; write new notes here): {handoffs}/")
+
+    legacy_dir = Path(".thegn/pipeline") / issue
+    if (args.root / legacy_dir).is_dir():
+        print(f"Legacy handoffs: {legacy_dir}/")
+    for legacy in legacy_handoffs:
+        print(f"Legacy handoff: {legacy}")
     if not row:
         print("Outside the reviewed active inventory. Look up the issue in Linear.")
     return 0

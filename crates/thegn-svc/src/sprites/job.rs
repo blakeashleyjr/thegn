@@ -167,68 +167,11 @@ pub const LAUNCH_FAILED_MARKER: &str = "thegn-job-launch-failed";
 /// executors' launch scripts set it literally.
 pub const SELECTED_JOB_ENV: &str = "THEGN_SELECTED_JOB";
 
-/// Directory names a snapshot never carries, at any depth: version control,
-/// thegn's own state, and agent/provider/cloud credentials. A directory is
-/// pruned with its whole subtree.
-const DENIED_DIRS: [&str; 10] = [
-    ".git", ".thegn", ".ssh", ".aws", ".gnupg", ".claude", ".codex", ".kube", ".docker", ".direnv",
-];
-
-/// File names a snapshot never carries, at any depth.
-const DENIED_NAMES: [&str; 8] = [
-    ".env",
-    ".netrc",
-    ".npmrc",
-    ".pypirc",
-    ".pgpass",
-    ".dockercfg",
-    ".git-credentials",
-    "credentials.json",
-];
-
-/// SSH private keys by pattern: `id_rsa`, `id_ed25519_sk`, `id_ecdsa`, `id_dsa`
-/// and any other `id_*` file (case-insensitive) except a `.pub` public key.
-fn is_ssh_key_name(part: &str) -> bool {
-    let lower = part.to_ascii_lowercase();
-    lower.starts_with("id_") && !lower.ends_with(".pub")
-}
-
-/// Secret-shaped file names by pattern, case-insensitive: private keys and
-/// certificates, direnv files, Terraform variables and state, and service
-/// account key files.
-fn is_secret_shaped_name(part: &str) -> bool {
-    let lower = part.to_ascii_lowercase();
-    [".pem", ".key", ".p12", ".pfx", ".tfvars"]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix))
-        || lower.starts_with(".envrc")
-        || lower.contains(".tfstate")
-        || (lower.starts_with("service-account") && lower.ends_with(".json"))
-}
-
 /// True when `rel` is content a job snapshot must never carry. Every component
 /// is checked, so `services/api/.env` and `pkg/.claude/x` are denied exactly
 /// like their root-level forms.
 fn denied_path(rel: &str) -> bool {
-    let parts: Vec<&str> = rel.split('/').collect();
-    for (index, part) in parts.iter().enumerate() {
-        if DENIED_DIRS.contains(part)
-            || DENIED_NAMES.contains(part)
-            || is_ssh_key_name(part)
-            || is_secret_shaped_name(part)
-            || (part.starts_with(".env.") && part.len() > ".env.".len())
-        {
-            return true;
-        }
-        let next = parts.get(index + 1).copied();
-        if *part == ".cargo" && next.is_some_and(|name| name.starts_with("credentials")) {
-            return true;
-        }
-        if *part == ".config" && next == Some("gh") {
-            return true;
-        }
-    }
-    false
+    thegn_core::builder_tree::is_protected_path(rel)
 }
 
 /// Validate a repo-relative path: relative, no traversal, no control bytes, a
@@ -1739,15 +1682,46 @@ cwd=$2
 home=$3
 cache=$4
 shift 4
-rustup_home=${RUSTUP_HOME:-${HOME:-}/.rustup}
 command -v setsid >/dev/null 2>&1 || fail setsid
 [ -n "${PATH:-}" ] || fail path
 mkdir -p -- "${pidfile%/*}" "$home/tmp" "$cache/cargo/bin" "$cache/target" || fail dirs
-# The job's CARGO_HOME is a per-project cache with no toolchain; rustup-style
-# shims (`/.sprite/bin/cargo`) exec `$CARGO_HOME/bin/cargo`, so link the real
-# cargo home's binaries in.
-real_cargo=${CARGO_HOME:-${HOME:-}/.cargo}
-if [ "$real_cargo" != "$cache/cargo" ] && [ -d "$real_cargo/bin" ]; then
+# The job's CARGO_HOME is a per-project cache with no toolchain, and the sprite's
+# `/.sprite/bin/cargo` shim execs `$CARGO_HOME/bin/cargo` after defaulting
+# CARGO_HOME to /.sprite/languages/rust/cargo. Resolve the real toolchain home
+# (the caller's CARGO_HOME, the sprite default, ~/.cargo, then the directory of
+# the first real `cargo` on PATH), put its bin first on PATH so the shim is
+# bypassed, and link its binaries into the cache for anything that still execs
+# through `$CARGO_HOME/bin`.
+real_cargo=
+for c in "${CARGO_HOME:-}" /.sprite/languages/rust/cargo "${HOME:-}/.cargo"; do
+    if [ -n "$c" ] && [ "$c" != "$cache/cargo" ] && [ -x "$c/bin/cargo" ]; then
+        real_cargo=$c
+        break
+    fi
+done
+if [ -z "$real_cargo" ]; then
+    old_ifs=$IFS
+    IFS=:
+    for d in $PATH; do
+        [ -n "$d" ] && [ "$d" != "$cache/cargo/bin" ] && [ -x "$d/cargo" ] || continue
+        case $(head -c 2 "$d/cargo" 2>/dev/null) in '#!') continue ;; esac
+        real_cargo=${d%/bin}
+        break
+    done
+    IFS=$old_ifs
+fi
+rustup_home=${RUSTUP_HOME:-}
+if [ -z "$rustup_home" ]; then
+    for r in /.sprite/languages/rust/rustup "${HOME:-}/.rustup"; do
+        if [ -d "$r/toolchains" ]; then
+            rustup_home=$r
+            break
+        fi
+    done
+fi
+[ -n "$rustup_home" ] || rustup_home=${HOME:-}/.rustup
+if [ -n "$real_cargo" ] && [ -d "$real_cargo/bin" ]; then
+    PATH="$real_cargo/bin:$PATH"
     for b in "$real_cargo"/bin/*; do
         [ -e "$b" ] || continue
         ln -sf -- "$b" "$cache/cargo/bin/${b##*/}" 2>/dev/null
@@ -3581,6 +3555,23 @@ mod tests {
     }
 
     #[test]
+    fn captured_job_snapshot_never_contains_ssh_private_keys() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".ssh")).unwrap();
+        std::fs::create_dir_all(root.path().join("tools")).unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join(".ssh/id_ed25519"), "private key").unwrap();
+        std::fs::write(root.path().join("tools/id_rsa"), "private key").unwrap();
+        std::fs::write(root.path().join(".ssh/id_ed25519.pub"), "public key").unwrap();
+        std::fs::write(root.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let snapshot = DirSnapshot::new(root.path()).capture().unwrap();
+        let files: Vec<_> = snapshot.files().map(|(path, _)| path).collect();
+
+        assert_eq!(files, ["src/main.rs"]);
+    }
+
+    #[test]
     fn tail_keeps_the_last_cap_bytes_and_the_total() {
         let mut tail = Tail::new(8);
         tail.push(b"12345");
@@ -3655,6 +3646,28 @@ mod tests {
         assert!(LAUNCH_SCRIPT.contains("setsid"));
         assert!(LAUNCH_SCRIPT.contains(LAUNCH_FAILED_MARKER));
         assert!(!LAUNCH_SCRIPT.contains("$HOME/.claude"));
+    }
+
+    #[test]
+    fn the_launcher_resolves_the_real_toolchain_past_the_sprite_shim() {
+        assert!(LAUNCH_SCRIPT.contains("/.sprite/languages/rust/cargo"));
+        assert!(LAUNCH_SCRIPT.contains("/.sprite/languages/rust/rustup"));
+        assert!(LAUNCH_SCRIPT.contains("PATH=\"$real_cargo/bin:$PATH\""));
+        assert!(LAUNCH_SCRIPT.contains("RUSTUP_HOME=\"$rustup_home\""));
+    }
+
+    #[test]
+    fn the_launcher_script_parses_as_posix_sh() {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-n", "-c", LAUNCH_SCRIPT])
+            .output();
+        if let Ok(out) = out {
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[test]

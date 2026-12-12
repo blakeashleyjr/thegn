@@ -4,12 +4,53 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Mutex;
 
+use sha2::{Digest, Sha256};
 use thegn_svc::control::client::ControlRequestError;
 use thegn_svc::control::{OpenSpec, SessionInfo};
 
 use super::tombstone::{MAX_TOMBSTONES, TOMBSTONE_TTL_MS};
 
 pub(crate) const STAGE_LAUNCH_ENV: &str = "THEGN_STAGE_LAUNCH";
+
+pub(crate) fn should_reconcile_existing_run(
+    status: thegn_core::issue::AgentDispatchStatus,
+    session_id: &str,
+) -> bool {
+    !session_id.is_empty() || !status.is_active()
+}
+
+/// A stage run that the dispatch ledger has already published. A retry after
+/// daemon restart can recover only this committed identity; prepublication
+/// launches still require a durable intent record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DurableLaunchIdentity {
+    pub(crate) row: i64,
+    pub(crate) run_gen: i64,
+    pub(crate) stage: String,
+    pub(crate) issuer: String,
+    pub(crate) worktree: String,
+    pub(crate) session_id: String,
+}
+
+impl DurableLaunchIdentity {
+    pub(crate) fn request_key(&self) -> String {
+        format!("dispatch:{}:run:{}", self.row, self.run_gen)
+    }
+
+    pub(crate) fn matches_request(
+        &self,
+        row: i64,
+        stage: &str,
+        issuer: &str,
+        worktree: &str,
+    ) -> bool {
+        self.row == row && self.stage == stage && self.issuer == issuer && self.worktree == worktree
+    }
+
+    pub(crate) fn matches_session(&self, session: &SessionInfo) -> bool {
+        session.id == self.session_id && session.worktree.as_deref() == Some(&self.worktree)
+    }
+}
 
 pub(crate) fn mint_launch_id() -> Option<String> {
     let mut bytes = [0_u8; 16];
@@ -40,6 +81,17 @@ pub(crate) fn launch_id_of(spec: &OpenSpec) -> Option<Result<String, String>> {
     }
 }
 
+/// Fingerprint the complete authenticated open request without retaining its
+/// prompt, environment, or other potentially sensitive contents in the replay
+/// registry.
+pub(crate) fn request_fingerprint(
+    spec: &OpenSpec,
+    caller: Option<&thegn_svc::control::LeadCaller>,
+) -> Result<[u8; 32], serde_json::Error> {
+    let authority = caller.map(|caller| (caller.pairing_id.as_str(), caller.label.as_str()));
+    Ok(Sha256::digest(serde_json::to_vec(&(spec, authority))?).into())
+}
+
 #[derive(Default)]
 pub(crate) struct LaunchRegistry {
     entries: HashMap<String, LaunchEntry>,
@@ -48,6 +100,7 @@ pub(crate) struct LaunchRegistry {
 struct LaunchEntry {
     row: Option<i64>,
     worktree: Option<String>,
+    request_fingerprint: [u8; 32],
     at_ms: i64,
     state: LaunchState,
 }
@@ -80,6 +133,7 @@ impl LaunchRegistry {
         id: &str,
         row: Option<i64>,
         worktree: Option<&str>,
+        request_fingerprint: [u8; 32],
         now_ms: i64,
     ) -> LaunchAdmit {
         self.entries.retain(|_, entry| {
@@ -87,7 +141,10 @@ impl LaunchRegistry {
                 || now_ms.saturating_sub(entry.at_ms) <= TOMBSTONE_TTL_MS
         });
         if let Some(entry) = self.entries.get(id) {
-            if entry.row != row || entry.worktree.as_deref() != worktree {
+            if entry.row != row
+                || entry.worktree.as_deref() != worktree
+                || entry.request_fingerprint != request_fingerprint
+            {
                 return LaunchAdmit::Mismatch;
             }
             return match &entry.state {
@@ -114,6 +171,7 @@ impl LaunchRegistry {
             LaunchEntry {
                 row,
                 worktree: worktree.map(str::to_string),
+                request_fingerprint,
                 at_ms: now_ms,
                 state: LaunchState::Opening,
             },

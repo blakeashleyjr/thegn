@@ -25,7 +25,18 @@ writes two entries into the MCP settings of every agent you configured in
 - `thegn-serve` runs `thegn mcp serve`: the agent can search thegn's help
   pages, read your configuration with secrets masked, and list sessions,
   worktrees and the merge queue. Its scopes come from `[mcp.serve] scopes`
-  (read-only when unset) each time the agent starts it.
+  (read-only when unset) each time the agent starts it. With `git` scope it
+  can create worktrees; with `write` scope it can dispatch a configured agent
+  to a worktree. An explicit `env` or `exec_env` is accepted only when its
+  `[env.<name>]` is listed in `[mcp.serve] allowed_envs`; the default is empty.
+  Searching pane output is disabled by default because it can contain private
+  text. Enable `[mcp] terminal_search = true` to expose `sessions_search`;
+  calls still require `read` scope, and matching lines pass through the log
+  redactor and the daemon's result limits. State tools that accept a worktree
+  are limited to the worktree where `thegn mcp serve` starts; other targets
+  are denied. Session listings and searches show only that worktree's
+  sessions. State results also use the standard MCP text response, mask
+  secret fields, and flag payloads over the response limit.
 - `thegn` runs `thegn mcp proxy`, the hub for the third-party servers you opt
   in under `[mcp_servers.<name>.proxy]`. See [[cli]].
 
@@ -92,11 +103,28 @@ helper agent (`thegn agent run`), and what the sandbox will refuse. See
 
 A Sprites or Vercel environment installs Claude Code, Codex, pi and Hermes and
 carries their logins and settings from this machine, so an agent there starts
-signed in. Once the agents are installed and synced, thegn wires the same two
-MCP entries inside the environment and seeds the `thegn` skill into each
-agent's own skill folder (`[skills] enabled = true`). The entries do not use
-this machine's `thegn` path: they run `thegn` from the environment's `PATH`,
-or the `thegn` that the connection pushes there, and report plainly when
-neither exists. Re-provisioning or restoring a snapshot changes nothing that is
-already in place, and an entry or skill you wrote yourself is never replaced.
-See [[environments]].
+signed in. Provisioning removes thegn-managed MCP entries from the synced agent
+settings and seeds the `thegn` skill into each agent's own skill folder
+(`[skills] enabled = true`). The resident bridge is managed by the host and
+does not give an in-environment agent an authenticated control endpoint, so
+those agents cannot use thegn MCP to report back or dispatch. The host remains
+the orchestrator; use host-side `thegn agent run`, pipeline dispatch, or the
+other host controls to start and track remote work. A user-owned MCP entry is
+left untouched. Re-provisioning or restoring a snapshot preserves user-owned
+settings and skills. See [[environments]].
+
+## Ordered backends
+
+An agent role can document ordered alternatives under `[[agents.backends]]`.
+Each entry describes a harness, optional model and harness-specific environment
+overlay; `account` can bind it to a usage key or credential-home path. The
+`agent list` command shows names and non-secret launch metadata, while
+`agent backends` reports current usage headroom and reset time. `agent run`
+selects the first backend with known headroom; `--backend <name>` pins one.
+With `agent run --wait`, a recognized Claude, Codex or Pi quota response
+retries once on the next configured backend with known headroom. When the usage
+tracker reports a reset time for the account that hit the limit, later
+automatic runs skip that backend until the reset; `agent backends` labels it
+`cooldown`. A pinned backend is never switched. Tracked runs record the backend
+that ultimately ran in dispatch history, and the pipeline board shows it on the
+dispatch row.

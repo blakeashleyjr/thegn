@@ -323,6 +323,10 @@ enum PickupEntry {
 /// Run the pickup/implement/PR path for one successful provider refresh.
 /// `from_assignee_me` is provenance from the authenticated provider filter;
 /// it is deliberately not inferred from display names in an issue payload.
+#[expect(
+    dead_code,
+    reason = "tracker-refresh pickup is superseded by the autopilot.run rule action (THE-2196, fold-autopilot-into-rules)"
+)]
 pub(crate) fn pickup(
     cfg: &Config,
     repo_root: &Path,
@@ -350,6 +354,10 @@ pub(crate) fn pickup(
 /// CAS still makes a racing pickup a no-op. The worker keeps the sealed
 /// autopilot sandbox (`sealed_autopilot_sandbox`), exactly like the UI entry.
 /// Every pickup passes the automation pause and budgets ([`admit_pickup`]).
+#[expect(
+    dead_code,
+    reason = "tracker-refresh pickup is superseded by the autopilot.run rule action (THE-2196, fold-autopilot-into-rules)"
+)]
 pub(crate) fn pickup_from_daemon(
     cfg: &Config,
     repo_root: &Path,

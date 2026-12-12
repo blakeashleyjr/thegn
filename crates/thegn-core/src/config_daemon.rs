@@ -138,6 +138,13 @@ pub struct DaemonConfig {
     /// (THE-2208). Off by default; even when on, a producer is armed only
     /// when a rule, autopilot or the PR queue needs it. Read at daemon start.
     pub headless_producers: bool,
+    /// Seconds without user input before an injected send may enter an unfinished draft.
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub input_hold_quiet_secs: u64,
+    /// Maximum seconds an injected send can wait for a draft to become quiet.
+    /// Kept below the control client's long request deadline.
+    #[schemars(range(max = "crate::input_hold::MAX_CAP_SECS"))]
+    pub input_hold_cap_secs: u64,
 }
 
 impl Default for DaemonConfig {
@@ -149,6 +156,8 @@ impl Default for DaemonConfig {
             lease_grace_secs: 0,
             stream_gap_window_secs: 600,
             headless_producers: false,
+            input_hold_quiet_secs: 3,
+            input_hold_cap_secs: 60,
         }
     }
 }
@@ -342,6 +351,10 @@ pub struct ServeConfig {
     /// thin client — it presents a `tgc1_` token and answers to the same
     /// `required_scope` table; there is no cookie/session or second auth path.
     pub cors_origins: Vec<String>,
+    /// Optional directory containing the static browser client bundle served
+    /// by `thegn serve`. Empty disables public asset serving. Invalid paths
+    /// refuse startup rather than silently leaving the browser client broken.
+    pub browser_bundle_dir: String,
 }
 
 impl Default for ServeConfig {
@@ -355,6 +368,7 @@ impl Default for ServeConfig {
             require_approval: false,
             local_admin: true,
             cors_origins: Vec::new(),
+            browser_bundle_dir: String::new(),
         }
     }
 }
@@ -469,6 +483,8 @@ mod tests {
         );
         assert_eq!(d.stream_gap_window_secs, 600);
         assert!(!d.headless_producers, "headless producers are opt-in");
+        assert_eq!(d.input_hold_quiet_secs, 3);
+        assert_eq!(d.input_hold_cap_secs, 60);
     }
 
     #[test]
@@ -478,6 +494,16 @@ mod tests {
                 .unwrap();
         assert!(config.daemon.headless_producers);
         assert!(!crate::config::Config::default().daemon.headless_producers);
+    }
+
+    #[test]
+    fn input_hold_delays_parse_from_daemon_config() {
+        let config = toml::from_str::<crate::config::Config>(
+            "[daemon]\ninput_hold_quiet_secs = 5\ninput_hold_cap_secs = 90\n",
+        )
+        .unwrap();
+        assert_eq!(config.daemon.input_hold_quiet_secs, 5);
+        assert_eq!(config.daemon.input_hold_cap_secs, 90);
     }
 
     #[test]

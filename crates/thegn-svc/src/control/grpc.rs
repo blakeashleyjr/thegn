@@ -56,6 +56,10 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn response_encoding_error() -> Status {
+    Status::internal("could not encode the response; retry the request")
+}
+
 impl From<ControlError> for Status {
     fn from(e: ControlError) -> Status {
         match &e {
@@ -384,6 +388,48 @@ impl Control for GrpcControl {
         Ok(Response::new(proto::ListSessionsReply {
             sessions: sessions.iter().map(info_to_proto).collect(),
         }))
+    }
+
+    async fn search_sessions(
+        &self,
+        req: Request<proto::SearchSessionsRequest>,
+    ) -> Result<Response<proto::SessionSearchReply>, Status> {
+        self.authed(&req, Verb::SearchSessions)?;
+        let request = req.into_inner();
+        let query = bounded_string(request.query, "query")?;
+        if query.trim().is_empty() {
+            return Err(Status::invalid_argument("query must not be empty"));
+        }
+        let scope = if request.scope.is_empty() {
+            "workspace"
+        } else {
+            request.scope.as_str()
+        };
+        let worktree = match scope {
+            "workspace" if request.worktree.is_empty() => None,
+            "worktree" if !request.worktree.is_empty() => {
+                Some(bounded_string(request.worktree, "worktree")?)
+            }
+            "workspace" => {
+                return Err(Status::invalid_argument(
+                    "workspace scope does not take worktree",
+                ));
+            }
+            "worktree" => {
+                return Err(Status::invalid_argument("worktree scope requires worktree"));
+            }
+            _ => {
+                return Err(Status::invalid_argument(
+                    "scope must be worktree or workspace",
+                ));
+            }
+        };
+        let reply = self
+            .api
+            .search_sessions(&query, worktree.as_deref(), request.regex)
+            .await
+            .map_err(Status::from)?;
+        Ok(Response::new(session_search_to_proto(reply)))
     }
 
     type AttachStream = EventStream;
@@ -824,8 +870,7 @@ impl Control for GrpcControl {
             .merge_list(&r.worktree)
             .await
             .map_err(Status::from)?;
-        let rows_json =
-            serde_json::to_string(&rows).map_err(|e| Status::internal(e.to_string()))?;
+        let rows_json = serde_json::to_string(&rows).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::MergeListReply { rows_json }))
     }
 
@@ -871,7 +916,7 @@ impl Control for GrpcControl {
             .await
             .map_err(Status::from)?;
         let events_json =
-            serde_json::to_string(&reply.events).map_err(|e| Status::internal(e.to_string()))?;
+            serde_json::to_string(&reply.events).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::CalendarEventsReply {
             events_json,
             skipped_rows: reply.skipped_rows,
@@ -885,8 +930,7 @@ impl Control for GrpcControl {
     ) -> Result<Response<proto::CalendarClocksReply>, Status> {
         self.authed(&req, Verb::CalendarClocks)?;
         let clocks = self.api.calendar_clocks().await.map_err(Status::from)?;
-        let clocks_json =
-            serde_json::to_string(&clocks).map_err(|e| Status::internal(e.to_string()))?;
+        let clocks_json = serde_json::to_string(&clocks).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::CalendarClocksReply { clocks_json }))
     }
 
@@ -897,7 +941,9 @@ impl Control for GrpcControl {
         self.authed(&req, Verb::CalendarIngest)?;
         let r = req.into_inner();
         let events: Vec<thegn_core::calendar::CalEvent> = serde_json::from_str(&r.events_json)
-            .map_err(|e| Status::invalid_argument(format!("events_json: {e}")))?;
+            .map_err(|_| {
+                Status::invalid_argument("events_json is invalid; check the event fields and retry")
+            })?;
         let stored = self
             .api
             .calendar_ingest(&r.account, events)
@@ -1047,8 +1093,7 @@ impl Control for GrpcControl {
     ) -> Result<Response<proto::McpProxyStatusReply>, Status> {
         self.authed(&req, Verb::McpProxyStatus)?;
         let status = self.api.mcp_proxy_status().await.map_err(Status::from)?;
-        let status_json =
-            serde_json::to_string(&status).map_err(|error| Status::internal(error.to_string()))?;
+        let status_json = serde_json::to_string(&status).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::McpProxyStatusReply { status_json }))
     }
 
@@ -1058,8 +1103,7 @@ impl Control for GrpcControl {
     ) -> Result<Response<proto::McpProxyReloadReply>, Status> {
         self.authed(&req, Verb::McpProxyReload)?;
         let report = self.api.mcp_proxy_reload().await.map_err(Status::from)?;
-        let report_json =
-            serde_json::to_string(&report).map_err(|error| Status::internal(error.to_string()))?;
+        let report_json = serde_json::to_string(&report).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::McpProxyReloadReply { report_json }))
     }
 
@@ -1069,12 +1113,17 @@ impl Control for GrpcControl {
     ) -> Result<Response<proto::IssuesListReply>, Status> {
         self.authed(&req, Verb::IssuesList)?;
         let request = req.into_inner();
+        let statuses = request
+            .status
+            .iter()
+            .map(|status| super::http::parse_issue_statuses(status))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Status::invalid_argument)?
+            .into_iter()
+            .flatten()
+            .collect();
         let filter = thegn_core::issue::IssueFilter {
-            statuses: request
-                .status
-                .iter()
-                .flat_map(|status| super::http::parse_issue_statuses(status))
-                .collect(),
+            statuses,
             project_id: (!request.project.is_empty()).then_some(request.project),
             query: (!request.query.is_empty()).then_some(request.query),
             limit: request.limit as usize,
@@ -1086,7 +1135,7 @@ impl Control for GrpcControl {
             .await
             .map_err(Status::from)?;
         let listing_json =
-            serde_json::to_string(&listing).map_err(|error| Status::internal(error.to_string()))?;
+            serde_json::to_string(&listing).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::IssuesListReply { listing_json }))
     }
 
@@ -1107,8 +1156,7 @@ impl Control for GrpcControl {
             )
             .await
             .map_err(Status::from)?;
-        let detail_json =
-            serde_json::to_string(&detail).map_err(|error| Status::internal(error.to_string()))?;
+        let detail_json = serde_json::to_string(&detail).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::IssuesGetReply { detail_json }))
     }
 
@@ -1135,8 +1183,7 @@ impl Control for GrpcControl {
             )
             .await
             .map_err(Status::from)?;
-        let issue_json =
-            serde_json::to_string(&issue).map_err(|error| Status::internal(error.to_string()))?;
+        let issue_json = serde_json::to_string(&issue).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::IssuesUpdateReply { issue_json }))
     }
 
@@ -1185,8 +1232,8 @@ impl Control for GrpcControl {
             .dispatches_list(request.before, limit)
             .await
             .map_err(Status::from)?;
-        let dispatches_json = serde_json::to_string(&page.dispatches)
-            .map_err(|error| Status::internal(error.to_string()))?;
+        let dispatches_json =
+            serde_json::to_string(&page.dispatches).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::DispatchesListReply {
             dispatches_json,
             truncated: page.truncated,
@@ -1214,8 +1261,7 @@ impl Control for GrpcControl {
             })
             .await
             .map_err(Status::from)?;
-        let dispatch_json =
-            serde_json::to_string(&row).map_err(|error| Status::internal(error.to_string()))?;
+        let dispatch_json = serde_json::to_string(&row).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::DispatchesPutReply { dispatch_json }))
     }
 
@@ -1274,8 +1320,7 @@ impl Control for GrpcControl {
     ) -> Result<Response<proto::AutomationsListReply>, Status> {
         self.authed(&req, Verb::AutomationsList)?;
         let rules = self.api.automations_list().await.map_err(Status::from)?;
-        let rules_json =
-            serde_json::to_string(&rules).map_err(|error| Status::internal(error.to_string()))?;
+        let rules_json = serde_json::to_string(&rules).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::AutomationsListReply { rules_json }))
     }
 
@@ -1285,8 +1330,9 @@ impl Control for GrpcControl {
     ) -> Result<Response<proto::AutomationsTestReply>, Status> {
         self.authed(&req, Verb::AutomationsTest)?;
         let request = req.into_inner();
-        let event = serde_json::from_str(&request.event_json)
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let event = serde_json::from_str(&request.event_json).map_err(|_| {
+            Status::invalid_argument("event is invalid; check its fields and retry")
+        })?;
         let reply = self
             .api
             .automations_test(super::AutomationTestRequest {
@@ -1400,6 +1446,7 @@ impl Control for GrpcControl {
                 repo: bounded_optional(request.repo, "repo")?,
                 issue: bounded_optional(request.issue, "issue")?,
                 branch: bounded_optional(request.branch, "branch")?,
+                env_name: None,
                 ..Default::default()
             })
             .await
@@ -1442,6 +1489,7 @@ where
 /// in `SURFACE_GAPS` (and a mirrored one must have its excuse removed).
 pub const GRPC_CAPS: &[&str] = &[
     "sessions.list",
+    "sessions.search",
     "sessions.attach",
     "sessions.detach",
     "sessions.open",
@@ -1487,6 +1535,26 @@ pub const GRPC_CAPS: &[&str] = &[
     "agent.sessions",
     "worktrees.create",
 ];
+
+fn session_search_to_proto(reply: super::SessionSearchReply) -> proto::SessionSearchReply {
+    proto::SessionSearchReply {
+        hits: reply
+            .hits
+            .into_iter()
+            .map(|hit| proto::SessionSearchHit {
+                session_id: hit.session_id,
+                worktree: hit.worktree.unwrap_or_default(),
+                pane: hit.pane,
+                line: hit.line,
+                captured_at_ms: hit.captured_at_ms.unwrap_or_default(),
+                has_captured_at_ms: hit.captured_at_ms.is_some(),
+                closed_at_ms: hit.closed_at_ms.unwrap_or_default(),
+                has_closed_at_ms: hit.closed_at_ms.is_some(),
+            })
+            .collect(),
+        truncated: reply.truncated,
+    }
+}
 
 const MAX_CONTROL_FIELD_BYTES: usize = 64 * 1024;
 
@@ -1564,6 +1632,58 @@ mod tests {
 
     use super::*;
     use thegn_core::control_wire::Hello;
+
+    #[test]
+    fn grpc_internal_status_hides_sensitive_error_chain() {
+        let error = ControlError::Internal(anyhow::anyhow!(
+            "SQL failure for /home/foreign-user/state.db: rusqlite::Error {{ token: SENTINEL_TOKEN }}"
+        ));
+        let status = Status::from(error);
+        assert_eq!(status.code(), tonic::Code::Internal);
+        for forbidden in [
+            "Error {",
+            "rusqlite",
+            "SQL failure",
+            "foreign-user",
+            "SENTINEL_TOKEN",
+        ] {
+            assert!(!status.message().contains(forbidden));
+        }
+        assert!(status.message().contains("retry"));
+    }
+
+    #[test]
+    fn grpc_response_encoding_status_is_safe() {
+        let status = response_encoding_error();
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(
+            status.message(),
+            "could not encode the response; retry the request"
+        );
+    }
+
+    #[test]
+    fn session_search_reply_maps_sources_time_and_truncation() {
+        let reply = session_search_to_proto(super::super::SessionSearchReply {
+            hits: vec![super::super::SessionSearchHit {
+                session_id: "session-a".into(),
+                worktree: Some("/worktree".into()),
+                pane: "session-a".into(),
+                line: "error: linker".into(),
+                captured_at_ms: Some(42),
+                closed_at_ms: Some(100),
+            }],
+            truncated: true,
+        });
+        assert_eq!(reply.hits[0].session_id, "session-a");
+        assert_eq!(reply.hits[0].worktree, "/worktree");
+        assert_eq!(reply.hits[0].line, "error: linker");
+        assert_eq!(reply.hits[0].captured_at_ms, 42);
+        assert!(reply.hits[0].has_captured_at_ms);
+        assert_eq!(reply.hits[0].closed_at_ms, 100);
+        assert!(reply.hits[0].has_closed_at_ms);
+        assert!(reply.truncated);
+    }
 
     #[test]
     fn tonic_request_carries_listener_peer_identity() {

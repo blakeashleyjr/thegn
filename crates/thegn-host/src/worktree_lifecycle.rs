@@ -13,7 +13,7 @@ use thegn_core::config_resolve::Approvals;
 use thegn_core::db::Db;
 use thegn_core::git_run::GitOutcome;
 use thegn_core::hooks::{HookContext, HookEvent, HookExecutionMode, ResolvedHooks};
-use thegn_core::store::{RepoTrustStore, WorkspaceStore};
+use thegn_core::store::{NotificationStore, RepoTrustStore, WorkspaceStore};
 
 static NOTIFY_STATE: OnceLock<Arc<crate::notify::NotifyState>> = OnceLock::new();
 static REFRESH_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<crate::hydrate::RefreshKind>> =
@@ -926,7 +926,7 @@ pub(crate) fn destroy_one(
     mode: HookExecutionMode,
     db: Option<&Db>,
 ) -> (bool, String) {
-    destroy_one_checked(
+    destroy_one_with_loss(
         cfg,
         repo_root,
         worktree,
@@ -935,6 +935,35 @@ pub(crate) fn destroy_one(
         keep_files,
         delete_branch,
         mode,
+        accept_loss(mode),
+        db,
+    )
+}
+
+/// Remove a worktree with sandbox loss authorization independent of hook mode.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn destroy_one_with_loss(
+    cfg: &Config,
+    repo_root: &Path,
+    worktree: &Path,
+    branch: &str,
+    workspace: &str,
+    keep_files: bool,
+    delete_branch: bool,
+    mode: HookExecutionMode,
+    discard_sandbox: bool,
+    db: Option<&Db>,
+) -> (bool, String) {
+    destroy_one_checked_with_loss(
+        cfg,
+        repo_root,
+        worktree,
+        branch,
+        workspace,
+        keep_files,
+        delete_branch,
+        mode,
+        discard_sandbox,
         db,
         &|| Ok(()),
         None,
@@ -959,14 +988,53 @@ pub(crate) fn destroy_one_checked(
     remove: Option<&dyn Fn() -> Result<(), String>>,
     automatic_teardown: Option<&dyn Fn() -> Result<(), String>>,
 ) -> (bool, String) {
+    destroy_one_checked_with_loss(
+        cfg,
+        repo_root,
+        worktree,
+        branch,
+        workspace,
+        keep_files,
+        delete_branch,
+        mode,
+        accept_loss(mode),
+        db,
+        guard,
+        remove,
+        automatic_teardown,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn destroy_one_checked_with_loss(
+    cfg: &Config,
+    repo_root: &Path,
+    worktree: &Path,
+    branch: &str,
+    workspace: &str,
+    keep_files: bool,
+    delete_branch: bool,
+    mode: HookExecutionMode,
+    discard_sandbox: bool,
+    db: Option<&Db>,
+    guard: &dyn Fn() -> Result<(), String>,
+    remove: Option<&dyn Fn() -> Result<(), String>>,
+    automatic_teardown: Option<&dyn Fn() -> Result<(), String>>,
+) -> (bool, String) {
     // This function runs only on workers/CLI paths. Physical-path resolution
     // must not be moved into the loop-side lexical scheduling claim.
+    // Taking ownership of pane stops is deliberate: on refusal below, dropping
+    // them unsignalled leaves those panes running.
+    let handed_stops = take_pane_stops(worktree);
     let Some(_physical_claim) = try_physical_destroy_path(worktree) else {
         return (
             false,
             "physical worktree cleanup is already in progress".into(),
         );
     };
+    if let Some(reason) = thegn_core::worktree::removal_refusal(repo_root, worktree) {
+        return (false, reason);
+    }
     // Cross-process admission (THE-728): non-blocking exclusive lock held for
     // the whole removal. A pane open elsewhere holding it, or an unusable lock,
     // refuses the destroy; nothing has been touched yet.
@@ -1010,6 +1078,9 @@ pub(crate) fn destroy_one_checked(
     if pre.blocked() {
         return (false, pre.message());
     }
+    // The vetoing hook has passed: stop the worktree's programs and wait for
+    // them before any teardown can delete the folder under them.
+    let stop_note = stop_worktree_processes(worktree, handed_stops);
 
     let tip_before = (delete_branch && !branch.is_empty())
         .then(|| local_branch_tip(repo_root, branch))
@@ -1021,12 +1092,13 @@ pub(crate) fn destroy_one_checked(
 
     let notes = match automatic_teardown {
         Some(teardown) => teardown().map(|()| Vec::new()),
-        None => teardown_runtime(cfg, repo_root, worktree, &location, db, mode),
+        None => teardown_runtime(cfg, repo_root, worktree, &location, db, discard_sandbox),
     };
-    let notes = match notes {
+    let mut notes = match notes {
         Ok(notes) => notes,
         Err(error) => return (false, error),
     };
+    notes.extend(stop_note);
 
     let moved = delete_branch
         && !branch.is_empty()
@@ -1084,7 +1156,11 @@ pub(crate) fn destroy_one_checked(
             delete_branch,
         ) {
             Ok(()) => {
-                thegn_core::worktree::purge_worktree_files(&location);
+                if let Err(error) = thegn_core::worktree::purge_worktree_files(&location) {
+                    thegn_core::msg::warn(&format!(
+                        "local worktree was removed, but remote cleanup did not complete: {error}"
+                    ));
+                }
                 !worktree.exists()
             }
             Err(why) => {
@@ -1104,6 +1180,7 @@ pub(crate) fn destroy_one_checked(
     if !is_remote {
         note_worktree_removed(worktree);
     }
+    resolve_removed_worktree_attention(worktree, db);
     // Removal is finished; hooks after this no longer need the admission hold.
     drop(admission);
 
@@ -1155,29 +1232,28 @@ fn sandbox_pull_guard(
     cfg: &Config,
     worktree: &str,
     accept_loss: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, bool), String> {
     let sandbox = match crate::provider_git::bound_offline(cfg, worktree) {
-        Ok(crate::provider_git::OfflineBinding::Unbound) => return Ok(Vec::new()),
+        Ok(crate::provider_git::OfflineBinding::Unbound) => return Ok((Vec::new(), false)),
         Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => sandbox,
         Ok(crate::provider_git::OfflineBinding::BoundUnknown) => "of this worktree".into(),
         Err(error) if !accept_loss => {
             return Err(format!(
-                "cannot tell whether {worktree} has a provider sandbox ({error:#}); nothing was removed — retry, or force the delete"
+                "cannot tell whether {worktree} has a provider sandbox ({error:#}); nothing was removed — retry, or use this command's explicit sandbox-loss override"
             ));
         }
         Err(error) => {
             let note = format!(
-                "cannot tell whether {worktree} has a provider sandbox ({error:#}); removing it anyway (forced)"
+                "cannot tell whether {worktree} has a provider sandbox ({error:#}); removing it \
+                 anyway under the explicit sandbox-loss override"
             );
             thegn_core::msg::warn(&note);
-            return Ok(vec![note]);
+            return Ok((vec![note], false));
         }
     };
-    let notes = crate::provider_git::destroy_guard(
-        crate::provider_git::pull_before_destroy(cfg, worktree),
-        &sandbox,
-        accept_loss,
-    )?;
+    let pre = crate::provider_git::pull_before_destroy(cfg, worktree);
+    let gone = matches!(&pre, Ok(crate::provider_git::BeforeDestroy::Gone));
+    let notes = crate::provider_git::destroy_guard(pre, &sandbox, accept_loss)?;
     let notes = notes
         .into_iter()
         .map(|note| {
@@ -1189,7 +1265,7 @@ fn sandbox_pull_guard(
             note.text
         })
         .collect();
-    Ok(notes)
+    Ok((notes, gone))
 }
 
 fn local_branch_tip(repo_root: &Path, branch: &str) -> Option<String> {
@@ -1219,7 +1295,7 @@ fn teardown_runtime(
     worktree: &Path,
     loc: &thegn_core::remote::GitLoc,
     db: Option<&Db>,
-    mode: HookExecutionMode,
+    discard_sandbox: bool,
 ) -> Result<Vec<String>, String> {
     #[cfg(test)]
     teardown_fixture::refuse_observed_path(worktree)?;
@@ -1241,7 +1317,6 @@ fn teardown_runtime(
         },
     );
     let path = worktree.to_string_lossy().into_owned();
-    let loss_ok = accept_loss(mode);
     let mut guard_notes: Vec<String> = Vec::new();
     let mut refused: Option<String> = None;
     let mut failures = Vec::new();
@@ -1262,33 +1337,49 @@ fn teardown_runtime(
         if let Err(error) = crate::remote_enqueue_auth::revoke_for_ssh(&target, &path) {
             failures.push(format!("SSH route credential: {error:#}"));
         }
+        if let Err((remote_path, error)) =
+            reap_ssh_sessions_for_teardown(&env.placement, loc, "ssh")
+        {
+            let note = format!("could not reap remote SSH sessions for {remote_path}: {error}");
+            thegn_core::msg::warn(&note);
+            guard_notes.push(note);
+        }
     }
+    let mut sync_failure = None;
     let sync_succeeded = match crate::agent::deprovision_sync(&path) {
         Ok(()) => true,
         Err(error) => {
-            failures.push(format!("provider sync {}: {error}", env.name));
+            sync_failure = Some(format!("provider sync {}: {error}", env.name));
             false
         }
     };
     let is_provider = env.placement.is_provider();
+    let mut sandbox_gone = false;
+    if is_provider {
+        match sandbox_pull_guard(cfg, &path, discard_sandbox) {
+            Ok((notes, gone)) => {
+                guard_notes.extend(notes);
+                sandbox_gone = gone;
+            }
+            Err(reason) => {
+                refused = Some(reason.clone());
+                failures.push(reason);
+            }
+        }
+    }
+    if sandbox_gone {
+        sync_failure = None;
+    }
+    if let Some(error) = sync_failure {
+        failures.push(error);
+    }
     failures.extend(provider_destroy_step(
         matches!(loc, thegn_core::remote::GitLoc::Provider { .. }),
         &env.placement,
         &env.name,
         &path,
-        sync_succeeded,
-        &mut || {
-            if is_provider {
-                match sandbox_pull_guard(cfg, &path, loss_ok) {
-                    Ok(notes) => guard_notes.extend(notes),
-                    Err(r) => {
-                        refused = Some(r.clone());
-                        return Err(r);
-                    }
-                }
-            }
-            crate::agent_teardown::destroy_provider_sandbox_with(cfg, &path, &env.name)
-        },
+        sync_succeeded && !sandbox_gone && refused.is_none(),
+        &mut || crate::agent_teardown::destroy_provider_sandbox_with(cfg, &path, &env.name),
     ));
     if refused.is_some() {
         return Err(failures.join("; "));
@@ -1308,6 +1399,172 @@ fn teardown_runtime(
         Ok(guard_notes)
     } else {
         Err(failures.join("; "))
+    }
+}
+
+/// Stop dtach/mosh masters whose command tree belongs to this remote worktree.
+/// This is intentionally bounded: a dead host must not hold up local removal.
+fn reap_ssh_sessions_for_teardown(
+    placement: &thegn_core::placement::Placement,
+    loc: &thegn_core::remote::GitLoc,
+    program: &str,
+) -> Result<(), (String, String)> {
+    if !matches!(placement, thegn_core::placement::Placement::Ssh(_)) {
+        return Ok(());
+    }
+    let thegn_core::remote::GitLoc::Remote {
+        ssh: remote_ssh,
+        path: remote_path,
+        ..
+    } = loc
+    else {
+        return Ok(());
+    };
+    reap_ssh_worktree_sessions_with_program(remote_ssh, remote_path, program)
+        .map_err(|error| (remote_path.clone(), error))
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded 3 s ssh call on the removal path; wait() only reaps a child already killed"
+)]
+pub(crate) fn reap_ssh_worktree_sessions_with_program(
+    target: &thegn_core::remote::SshTarget,
+    remote_path: &str,
+    program: &str,
+) -> Result<(), String> {
+    let mut command =
+        crate::remote_session_reaper::ssh_command_with_program(target, remote_path, program);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("could not start ssh: {error}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("ssh exited with {status}")),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Ok(None) => {
+                child
+                    .kill()
+                    .map_err(|error| format!("ssh timed out and could not be stopped: {error}"))?;
+                child
+                    .wait()
+                    .map_err(|error| format!("ssh timed out and could not be reaped: {error}"))?;
+                return Err("ssh timed out after 3 seconds".into());
+            }
+            Err(error) => return Err(format!("could not check ssh status: {error}")),
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod remote_session_reaper_tests {
+    use super::reap_ssh_sessions_for_teardown;
+    use std::os::unix::fs::PermissionsExt;
+    use thegn_core::remote::SshTarget;
+
+    #[test]
+    fn reap_on_wt_rm_kills_dtach_and_removes_socket() {
+        let scratch = tempfile::tempdir().unwrap();
+        let log = scratch.path().join("ssh.log");
+        let fake_ssh = scratch.path().join("ssh");
+        std::fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n",
+                thegn_core::util::sh_quote(&log.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&fake_ssh).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&fake_ssh, permissions).unwrap();
+
+        let target = SshTarget::plain("test-host.invalid".into(), 22, false);
+        let loc = thegn_core::remote::GitLoc::Remote {
+            ssh: target,
+            path: "/srv/work/feature".into(),
+        };
+        let placement =
+            thegn_core::placement::Placement::Ssh(thegn_core::placement::SshPlacement::plain(
+                "test-host.invalid".into(),
+                22,
+                false,
+                thegn_core::placement::TransportKind::Ssh,
+            ));
+        reap_ssh_sessions_for_teardown(&placement, &loc, fake_ssh.to_str().unwrap()).unwrap();
+
+        let arguments = std::fs::read_to_string(log).unwrap();
+        assert!(arguments.contains("test-host.invalid\n"), "{arguments}");
+        assert!(arguments.contains("/srv/work/feature"), "{arguments}");
+        assert!(arguments.contains("(dtach|mosh-server)"), "{arguments}");
+        assert!(arguments.contains("kill -TERM \"$pid\""), "{arguments}");
+        assert!(
+            arguments.contains(".cache/thegn/dtach/*) rel="),
+            "{arguments}"
+        );
+        assert!(arguments.contains("*/*|.|.."), "{arguments}");
+    }
+
+    #[test]
+    fn reap_on_env_teardown_covers_all_worktrees() {
+        let scratch = tempfile::tempdir().unwrap();
+        let log = scratch.path().join("ssh.log");
+        let fake_ssh = scratch.path().join("ssh");
+        std::fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\n",
+                thegn_core::util::sh_quote(&log.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&fake_ssh).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&fake_ssh, permissions).unwrap();
+
+        for path in ["/srv/work/alpha", "/srv/work/beta"] {
+            let target = SshTarget::plain("test-host.invalid".into(), 22, false);
+            super::reap_ssh_worktree_sessions_with_program(
+                &target,
+                path,
+                fake_ssh.to_str().unwrap(),
+            )
+            .unwrap();
+        }
+
+        let arguments = std::fs::read_to_string(log).unwrap();
+        for path in ["/srv/work/alpha", "/srv/work/beta"] {
+            assert!(arguments.contains(path), "{arguments}");
+        }
+        assert_eq!(
+            arguments.matches("(dtach|mosh-server)").count(),
+            2,
+            "{arguments}"
+        );
+        assert_eq!(arguments.matches("rm -f --").count(), 4, "{arguments}");
+    }
+
+    #[test]
+    fn reap_ignores_other_worktrees_sockets() {
+        let command = crate::remote_session_reaper::ssh_command_with_program(
+            &SshTarget::plain("test-host.invalid".into(), 22, false),
+            "/srv/work/feature",
+            "ssh",
+        );
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(args.contains("worktree_command"), "{args}");
+        assert!(args.contains("length(worktree)"), "{args}");
+        assert!(args.contains("suffix == \"/\""), "{args}");
+        assert!(args.contains(".cache/thegn/dtach/*"), "{args}");
+        assert!(args.contains("*/*|.|.."), "{args}");
     }
 }
 
@@ -1693,6 +1950,20 @@ fn physical_destroy_in_progress(key: &Path) -> bool {
     })
 }
 
+/// A removed worktree has nobody left to answer its `agent_attention` rows:
+/// mark them read on the removal itself (THE-2732). Worker/CLI thread only.
+fn resolve_removed_worktree_attention(worktree: &Path, db: Option<&Db>) {
+    let path = worktree.to_string_lossy();
+    let kind = thegn_core::notification::NotificationKind::AgentAttention.as_str();
+    let resolved = match db {
+        Some(db) => db.mark_kind_read_for_worktree(kind, &path),
+        None => Db::open().and_then(|db| db.mark_kind_read_for_worktree(kind, &path)),
+    };
+    if let Err(error) = resolved {
+        tracing::debug!(target: "thegn::db", %error, "could not resolve a removed worktree's attention rows");
+    }
+}
+
 /// Bound on remembered removals; the oldest entry is dropped first.
 const REMOVED_WORKTREES_CAP: usize = 1024;
 
@@ -2058,6 +2329,98 @@ fn end_session_before_destroy(
     }
 }
 
+/// A pane process a delete-from-disk stops before the folder goes (THE-2736).
+pub(crate) enum PaneStop {
+    /// A PTY pane's child: bounded TERM, grace, KILL and reap through its owner.
+    Owned(crate::pane_pty::PtyProcessOwner),
+    /// A daemon-backed pane's session child, which leads its own process group.
+    Group(u32),
+}
+
+/// How long a delete waits for programs in the worktree to exit after their
+/// panes were stopped, before it deletes anyway and says so.
+const PROCESS_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn pane_stops() -> &'static Mutex<HashMap<PathBuf, Vec<PaneStop>>> {
+    static STOPS: OnceLock<Mutex<HashMap<PathBuf, Vec<PaneStop>>>> = OnceLock::new();
+    STOPS.get_or_init(Default::default)
+}
+
+/// Hand the panes' processes to the destroy worker for `worktree` (keyed by
+/// the lexical path the worker receives). Loop-side and I/O-free: it only
+/// stores handles; the worker signals and waits.
+pub(crate) fn register_pane_stops(worktree: &Path, stops: Vec<PaneStop>) {
+    if stops.is_empty() {
+        return;
+    }
+    pane_stops()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(worktree.to_path_buf(), stops);
+}
+
+/// Take (and so unregister) the stops handed over for `worktree`.
+pub(crate) fn take_pane_stops(worktree: &Path) -> Vec<PaneStop> {
+    pane_stops()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .remove(worktree)
+        .unwrap_or_default()
+}
+
+/// Stop the panes' processes, then wait (bounded) until no other process has
+/// its working directory inside `worktree`. The directory scan only sees
+/// anything on Linux; elsewhere the pane stop alone applies. Returns a note
+/// naming what outlived the wait; the delete then goes ahead as before.
+fn stop_worktree_processes(worktree: &Path, stops: Vec<PaneStop>) -> Option<String> {
+    if stops.is_empty() {
+        return None;
+    }
+    let groups: Vec<crate::platform::GroupHandle> = stops
+        .iter()
+        .filter_map(|stop| match stop {
+            PaneStop::Group(pid) => i32::try_from(*pid)
+                .ok()
+                .map(crate::platform::GroupHandle::from_pid),
+            PaneStop::Owned(_) => None,
+        })
+        .collect();
+    for group in &groups {
+        group.terminate();
+    }
+    for stop in &stops {
+        if let PaneStop::Owned(owner) = stop {
+            owner.terminate_and_reap();
+        }
+    }
+    if !groups.is_empty() {
+        std::thread::sleep(crate::platform::pty_term_grace());
+        for group in &groups {
+            group.kill();
+        }
+    }
+    let own = std::process::id();
+    let deadline = std::time::Instant::now() + PROCESS_EXIT_TIMEOUT;
+    loop {
+        let left: Vec<String> = crate::platform::proc::pids_with_cwd_under(worktree)
+            .into_iter()
+            .filter(|&pid| pid != own)
+            .map(|pid| pid.to_string())
+            .collect();
+        if left.is_empty() {
+            return None;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Some(format!(
+                "{} process(es) not started by thegn still use the folder (pid {})",
+                left.len(),
+                left.join(", ")
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// End a worktree session when the pane that just exited was its last live
 /// process. The exited pane is still present in the session tree until the
 /// drain reconciles it, so callers pass its id explicitly.
@@ -2290,7 +2653,10 @@ mod tests {
         let root = dir.path().join("acme");
         std::fs::create_dir(&root).unwrap();
         let mut cfg = Config::default();
-        let mut ws = thegn_core::config::WorkspaceConfig::default();
+        let mut ws = thegn_core::config::WorkspaceConfig {
+            repo_path: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
         ws.hooks.post_create = vec![thegn_core::hooks::HookEntry::Command("echo trusted".into())];
         cfg.workspace.insert("acme".into(), ws);
         assert_eq!(
@@ -2765,6 +3131,113 @@ mod tests {
         assert!(report.message().contains("injected post-create failure"));
     }
 
+    /// A repo at `base/repo` with a linked worktree `base/feature` on branch
+    /// `feature`, plus a `sleep` running in that worktree in its own group.
+    fn feature_worktree_with_sleep(base: &Path) -> (PathBuf, PathBuf, std::process::Child) {
+        let root = base.join("repo");
+        let worktree = base.join("feature");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.name", "test"]);
+        git(&root, &["config", "user.email", "test@example.com"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        git(&root, &["commit", "--allow-empty", "-q", "-m", "base"]);
+        let wt = worktree.to_str().unwrap();
+        git(&root, &["worktree", "add", "-q", "-b", "feature", wt]);
+        let mut sleep = std::process::Command::new("sleep");
+        sleep.arg("60").current_dir(&worktree);
+        let (child, _group) = crate::platform::spawn_grouped(&mut sleep).unwrap();
+        (root, worktree, child)
+    }
+
+    fn exited_within(child: &mut std::process::Child, limit: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        while std::time::Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn destroy_stops_the_worktrees_programs_before_deleting_it() {
+        if !cfg!(unix) {
+            return;
+        }
+        let _state = crate::testenv::IsolatedState::new();
+        let base = tempfile::tempdir().unwrap();
+        let (root, worktree, mut sleep) = feature_worktree_with_sleep(base.path());
+        register_pane_stops(&worktree, vec![PaneStop::Group(sleep.id())]);
+
+        let (success, message) = destroy_one(
+            &Config::default(),
+            &root,
+            &worktree,
+            "feature",
+            "repo",
+            false,
+            false,
+            HookExecutionMode::Force,
+            None,
+        );
+
+        assert!(success, "destroy failed: {message}");
+        assert!(
+            exited_within(&mut sleep, std::time::Duration::from_secs(5)),
+            "the worktree's program outlived its removal"
+        );
+        assert!(!worktree.exists(), "the worktree folder must be gone");
+        assert!(thegn_core::worktree::branch_exists(&root, "feature"));
+        assert!(take_pane_stops(&worktree).is_empty());
+    }
+
+    #[test]
+    fn destroy_refuses_main_and_locked_worktrees_without_stopping_anything() {
+        if !cfg!(unix) {
+            return;
+        }
+        let _state = crate::testenv::IsolatedState::new();
+        let base = tempfile::tempdir().unwrap();
+        let (root, worktree, mut sleep) = feature_worktree_with_sleep(base.path());
+        let wt = worktree.to_str().unwrap();
+        git(&root, &["worktree", "lock", "--reason", "in use", wt]);
+        let destroy = |target: &Path| {
+            register_pane_stops(target, vec![PaneStop::Group(sleep.id())]);
+            destroy_one(
+                &Config::default(),
+                &root,
+                target,
+                "feature",
+                "repo",
+                false,
+                false,
+                HookExecutionMode::Force,
+                None,
+            )
+        };
+
+        let (locked_ok, locked) = destroy(&worktree);
+        let (main_ok, main) = destroy(&root);
+
+        assert!(
+            !locked_ok && locked.contains("is locked (in use)"),
+            "{locked}"
+        );
+        assert!(!main_ok && main.contains("main checkout"), "{main}");
+        assert!(worktree.exists() && root.join(".git").is_dir());
+        assert!(thegn_core::worktree::branch_exists(&root, "feature"));
+        assert!(
+            sleep.try_wait().unwrap().is_none(),
+            "a refused delete must not stop the worktree's programs"
+        );
+        assert!(take_pane_stops(&worktree).is_empty() && take_pane_stops(&root).is_empty());
+        let _ = sleep.kill(); // best-effort: test cleanup: the sleep is still running
+        #[expect(clippy::disallowed_methods)]
+        let _ = sleep.wait(); // best-effort: test cleanup: reap the killed sleep
+    }
+
     #[test]
     fn destroy_waits_for_detached_session_end_before_removing_worktree() {
         let _state = crate::testenv::IsolatedState::new();
@@ -3089,6 +3562,7 @@ mod tests {
                 sandbox_profile: None,
                 env_degraded: false,
                 external: false,
+                folder_gone: false,
             }],
             ..Default::default()
         };

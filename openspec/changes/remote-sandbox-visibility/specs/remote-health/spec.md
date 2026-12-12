@@ -63,12 +63,13 @@ sandbox's lifetime has less than an hour left.
 
 ### Requirement: A background sampler watches running sandboxes
 
-thegn SHALL probe each running remote worktree sandbox about once a minute
-while a client is attached, store the latest and previous reading in the state
-DB, and MUST NOT probe a sandbox the provider reports cold, warm, stopped or of
-unknown state. A probe that fails or times out MUST store no sample and back
-that sandbox off for 5 minutes. Restart and OOM events, and a lifetime under
-one hour, SHALL each raise one notification and one `remote_events` journal row
+thegn SHALL probe each running remote worktree sandbox about once every five
+minutes while a client is attached, store the latest and previous reading in
+the state DB, and MUST NOT probe a sandbox the provider reports cold, warm,
+stopped or of unknown state. A probe that fails or times out MUST store no
+sample and back that sandbox off for 5 minutes. Restart and OOM events, and a
+lifetime under one hour, SHALL each raise one notification and one
+`remote_events` journal row
 (500 rows and 30 days per sandbox). A restart whose cause is otherwise unknown
 SHALL be named from provider facts: idle sleep when the provider showed the
 sandbox cold between samples, lifetime expiry when it is past

@@ -534,6 +534,7 @@ mod tests {
         let mut c = Config::default();
         for (name, resume) in agents {
             c.agents.push(thegn_core::config::NamedCommand {
+                backends: Vec::new(),
                 name: (*name).into(),
                 command: (*name).into(),
                 hints: Vec::new(),
@@ -552,6 +553,10 @@ mod tests {
         c.sandbox.backend_chain = vec!["host".to_string()];
         // host-semantics fixture: the THE-419 default floor would refuse this chain-host landing
         c.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+        // ...and a `sealed` profile refuses any host landing.
+        c.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
+        // ...and `on_missing = warn` keeps a runner with no backend from halting.
+        c.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         c
     }
 
@@ -626,6 +631,7 @@ mod tests {
         with_state("remembered-agent", |_| {
             let mut cfg = cfg_with(&[("claude", false)]);
             cfg.tools.push(thegn_core::config::NamedCommand {
+                backends: Vec::new(),
                 name: "yazi".into(),
                 command: "yazi".into(),
                 hints: Vec::new(),
@@ -659,6 +665,7 @@ mod tests {
         with_state("tool-record", |_| {
             let mut cfg = cfg_with(&[("claude", false)]);
             cfg.tools.push(thegn_core::config::NamedCommand {
+                backends: Vec::new(),
                 name: "yazi".into(),
                 command: "yazi".into(),
                 hints: Vec::new(),

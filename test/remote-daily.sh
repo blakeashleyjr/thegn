@@ -246,12 +246,13 @@ setup_overlay() {
     OVERLAY_CONFIG=""
     return 0
   fi
-  if ! cat >>"$OVERLAY_CONFIG" <<'OVERLAY'; then
+  if ! cat >>"$OVERLAY_CONFIG" <<'OVERLAY'
 
 [[agents]]
 name = "hold-test"
 command = "sleep 420 && date > rd-hold.txt && git add rd-hold.txt && git -c user.name=rd -c user.email=rd@example.invalid -c commit.gpgsign=false commit -q -m rd-hold && :"
 OVERLAY
+  then
     echo "SKIP overlay: could not append hold-test to the copied config" >&2
     OVERLAY_CONFIG=""
     return 0

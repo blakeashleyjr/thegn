@@ -10,6 +10,37 @@ as pure unit tests that CI does run.
 
 ## Requirements
 
+### Requirement: Daemon idle resources are bounded and recovered after sessions
+
+The default Linux daemon SHALL document its idle process thread bound, including
+the main thread, Tokio worker floor, blocking-worker keep-alive, and background
+threads outside Tokio. The documented inventory SHALL distinguish idle resources
+from per-session resources. After a PTY session exits naturally or is explicitly
+killed, its reader/writer threads, PTY descriptors, and child process SHALL return
+to the pre-session baseline within a bounded settling interval. Daemon termination
+and reader joins SHALL make progress even when ordinary blocking work is queued.
+
+#### Scenario: Idle daemon reaches its documented bound
+
+- **WHEN** the default daemon has completed startup and blocking workers have
+  passed their keep-alive interval
+- **THEN** its process thread count is within the documented idle bound
+- **AND** the inventory identifies the main, Tokio, and daemon-owned background
+  thread classes included in that bound
+
+#### Scenario: Session exits naturally
+
+- **WHEN** a live PTY session's child exits naturally
+- **THEN** the daemon observes session teardown
+- **AND** after bounded settling, thread and fd counts return to their baseline
+
+#### Scenario: Session is explicitly killed
+
+- **WHEN** a live PTY session receives an explicit kill request
+- **THEN** the daemon completes process termination and reader cleanup despite
+  queued blocking work
+- **AND** after bounded settling, thread and fd counts return to their baseline
+
 ### Requirement: The runtime self-profiler is free when off
 
 Profiling SHALL be gated (e.g. `THEGN_PERF` / a build feature) so it imposes zero cost when disabled, and when enabled it MUST emit a `thegn::perf` rollup with wake-source and per-subsystem CPU attribution plus a wake-storm warning.
@@ -73,6 +104,100 @@ neither SHALL claim physical display or application-response acknowledgement.
 - **THEN** submission and successful completion are measured independently
 - **AND** failed writes and out-of-band output do not count as successful frames
 
+### Requirement: Published release claim runs retain raw measurements
+
+The release claim harness SHALL measure an existing binary without building it,
+retain raw launch and harness JSON for every run, and write a manifest and summary.
+Its manifest SHALL identify the version/tag, platform class, OS, CPU, terminal,
+geometry, worktree counts, cache state, and sample counts. Flood latency
+percentiles SHALL disclose their rollup sample counts and be marked insufficient
+when fewer than 100 samples were collected.
+
+#### Scenario: Measuring a published release
+
+- **WHEN** the release claim harness runs against a published binary
+- **THEN** it reports cold and warm first-frame launches, idle cores, flood
+  switch/input latency, and host/daemon RSS for 1, 8, and 32 worktrees
+- **AND** it writes raw JSON and a paste-ready Markdown summary
+- **AND** it does not claim histogram lower bucket edges are exact timings
+
+#### Scenario: Flood commands start in a large worktree fixture
+
+- **WHEN** the flood harness launches each flood command
+- **THEN** it waits for that pane's command acknowledgment before navigating away
+- **AND** it waits for the quiet pane's shell acknowledgment before sending markers
+- **AND** it does not report a low-throughput run when a flood command never started
+
+#### Scenario: Flood correctness fails during a claim run
+
+- **WHEN** the bounded flood stage exits nonzero after writing its measurements
+- **THEN** the claim run preserves the flood exit status and measurement output
+- **AND** it continues to write the manifest and summary with the gate failure
+- **AND** it stops the daemon in its isolated state directory on exit
+
+#### Scenario: A claim stage fails
+
+- **WHEN** a preflight or bounded measurement stage exits nonzero
+- **THEN** the harness writes `manifest.json` and `summary.md` before exiting
+- **AND** both artifacts name the failed stage and preserve the original exit status
+- **AND** a completed run marks every nonzero recorded stage as failed in both artifacts
+
+### Requirement: The perf harness isolates agent homes and disables token scans
+
+The perf harness SHALL redirect provider-specific agent home variables into
+its temporary tree and SHALL disable usage token rollups in its default config.
+An opt-in token-rollup run MAY enable them explicitly with
+`TG_PERF_TOKEN_ROLLUPS=1`.
+
+#### Scenario: Ambient agent-home variables are set
+
+- **WHEN** the perf harness starts with `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or
+  another supported agent-home variable inherited from the caller
+- **THEN** each variable points inside the harness temporary directory
+- **AND** no usage scan reads transcripts from the caller's home
+
+#### Scenario: Default idle measurement starts
+
+- **WHEN** the perf harness writes its default configuration
+- **THEN** `[usage] token_rollups` is false
+
+#### Scenario: Token rollup measurement is requested
+
+- **WHEN** `TG_PERF_TOKEN_ROLLUPS=1` is set for a perf run
+- **THEN** `[usage] token_rollups` is true and the harness can measure that work
+
+### Requirement: Flood correctness checks tolerate slow command handling
+
+The flood harness SHALL wait for each quiet-pane marker's exact file append
+before sending the next marker, while retaining the byte-exact history and
+rendered-stream correctness gates. It SHALL allow a bounded delay for the
+rendered echo to reach the captured PTY transcript after the command is
+acknowledged. A failed marker gate SHALL identify the
+target pane and first missing or corrupted marker, and include expected and
+observed marker history.
+
+#### Scenario: Quiet-pane shell handles commands slowly
+
+- **WHEN** a marker command is delayed but eventually appends its expected line
+- **THEN** the harness waits for that append before sending the next marker
+- **AND** it still fails if the final history is missing, reordered, or not rendered
+- **AND** a delayed transcript echo inside the bounded wait passes
+
+### Requirement: Daemon thread growth excludes initial lazy worker startup
+
+For `soak-daemon`, the daemon thread-growth baseline SHALL be taken after its
+live thread count is stable for five one-second samples, with a bounded wait.
+The daemon-only growth ceiling SHALL default to the host's online CPU count,
+allowing for lazy Tokio worker creation, and an explicit ceiling MAY override
+it. The UI host's thread growth SHALL not be used for this daemon scenario.
+
+#### Scenario: Tokio workers start lazily on initial pane traffic
+
+- **WHEN** the daemon adds workers during initial pane traffic and then stabilizes
+- **THEN** those startup workers are included in the baseline, not counted as soak growth
+- **AND** any growth during the subsequent measurement window remains gated
+- **AND** the gate counts daemon threads only, against the online-CPU ceiling
+
 ### Requirement: Input and CPU accounting preserve observed work
 
 The earliest pending input observation SHALL survive dispatch and coalescing.
@@ -104,3 +229,46 @@ window, with initial view snapshots completed before measurement starts.
   resource window, holds the stream through that window, and reports the daemon
   database descriptor counts, Git starts, process starts, CPU and read activity
 - **AND** the native stream is stopped before the isolated daemon is torn down
+
+### Requirement: Large-worktree idle regressions have fixed budgets
+
+The opt-in idle bench SHALL seed 1,000 worktrees in its isolated state directory,
+verify that each sidebar hydration scans at most two worktrees, and measure host
+CPU and event-loop wakeups over a fixed window against fixed ceilings.
+
+#### Scenario: Idle host starts with 1,000 registered worktrees
+
+- **WHEN** `just bench-idle-many-worktrees` runs
+- **THEN** the isolated registry contains all 1,000 fixture worktrees before the
+  measured launch
+- **AND** sidebar hydration reports no more than two scanned worktrees
+- **AND** the fixed CPU and wake-rate budgets are enforced over the idle window
+- **AND** no real HOME state is read or written
+
+### Requirement: Idle client budgets are gated by the default idle bench
+
+The default idle bench SHALL sample a settled client for at least one minute
+and enforce CPU below 0.02 cores, event-loop wakeups below 20 per second,
+client-wide context switches below 20 per second, and at most one observed WAL
+metadata update during the sample window.
+
+#### Scenario: Default idle bench measures a settled client
+
+- **WHEN** `just bench-idle` runs on Linux
+- **THEN** it samples a settled idle window of at least 60 seconds
+- **AND** it fails when any configured CPU, wake, context-switch, or WAL-update
+  budget is exceeded
+
+### Requirement: Idle event-loop expiry uses the shared deadline
+
+The client SHALL fold live toast expiry into the event loop's existing earliest
+poll deadline. Removing or replacing a toast SHALL remove its obsolete expiry
+from that calculation, and a live toast SHALL still expire and repaint at its
+deadline. An idle host-heal check SHALL not wake the event loop when no
+retryable failed host is eligible for work.
+
+#### Scenario: Toast stack evicts its earliest entry
+
+- **WHEN** a toast is evicted before its expiry
+- **THEN** the event loop SHALL have no deadline for that removed toast
+- **AND** the remaining live toast deadlines SHALL still be observed

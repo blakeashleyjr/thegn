@@ -2,43 +2,21 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "JobResult",
   "type": "object",
-  "required": [
-    "artifacts",
-    "cache",
-    "cost",
-    "diagnostics",
-    "failures",
-    "jobId",
-    "logTail",
-    "logs",
-    "placement",
-    "shards",
-    "status",
-    "summary",
-    "timings",
-    "truncated"
-  ],
   "properties": {
-    "artifacts": {
+    "jobId": {
+      "type": "string"
+    },
+    "status": {
+      "$ref": "#/definitions/JobStatus"
+    },
+    "shards": {
       "type": "array",
       "items": {
-        "$ref": "#/definitions/Artifact"
+        "$ref": "#/definitions/ShardResult"
       }
     },
-    "cache": {
-      "type": "object",
-      "additionalProperties": {
-        "$ref": "#/definitions/CacheStats"
-      }
-    },
-    "cost": {
-      "$ref": "#/definitions/Cost"
-    },
-    "diagnostics": {
-      "type": "array",
-      "items": {
-        "$ref": "#/definitions/Diagnostic"
-      }
+    "summary": {
+      "$ref": "#/definitions/TestSummary"
     },
     "failures": {
       "type": "array",
@@ -46,8 +24,14 @@
         "$ref": "#/definitions/Failure"
       }
     },
-    "jobId": {
-      "type": "string"
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Diagnostic"
+      }
+    },
+    "truncated": {
+      "$ref": "#/definitions/Truncation"
     },
     "logTail": {
       "type": "string"
@@ -58,551 +42,151 @@
         "$ref": "#/definitions/LogRef"
       }
     },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Artifact"
+      }
+    },
+    "timings": {
+      "$ref": "#/definitions/Timings"
+    },
+    "cache": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/definitions/CacheStats"
+      }
+    },
     "placement": {
       "type": "array",
       "items": {
         "$ref": "#/definitions/PlacementRecord"
       }
     },
-    "shards": {
-      "type": "array",
-      "items": {
-        "$ref": "#/definitions/ShardResult"
-      }
-    },
-    "status": {
-      "$ref": "#/definitions/JobStatus"
-    },
-    "summary": {
-      "$ref": "#/definitions/TestSummary"
-    },
-    "timings": {
-      "$ref": "#/definitions/Timings"
-    },
-    "truncated": {
-      "$ref": "#/definitions/Truncation"
+    "cost": {
+      "$ref": "#/definitions/Cost"
     }
   },
+  "required": [
+    "jobId",
+    "status",
+    "shards",
+    "summary",
+    "failures",
+    "diagnostics",
+    "truncated",
+    "logTail",
+    "logs",
+    "artifacts",
+    "timings",
+    "cache",
+    "placement",
+    "cost"
+  ],
   "definitions": {
-    "Artifact": {
-      "type": "object",
-      "required": [
-        "digest",
-        "path",
-        "runId",
-        "shard"
-      ],
-      "properties": {
-        "contentType": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "digest": {
-          "$ref": "#/definitions/Digest"
-        },
-        "path": {
-          "type": "string"
-        },
-        "runId": {
-          "type": "string"
-        },
-        "shard": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 1.0
-        }
-      }
-    },
-    "AttemptTimings": {
-      "type": "object",
-      "required": [
-        "steps"
-      ],
-      "properties": {
-        "cacheRestoreMs": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0.0
-        },
-        "cacheSaveMs": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0.0
-        },
-        "placementMs": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0.0
-        },
-        "steps": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/StepTiming"
-          }
-        },
-        "syncMs": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0.0
-        },
-        "uploadMs": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0.0
-        },
-        "wakeMs": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0.0
-        }
-      }
-    },
-    "CacheStats": {
-      "type": "object",
-      "required": [
-        "hits",
-        "misses"
-      ],
-      "properties": {
-        "hits": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0.0
-        },
-        "misses": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0.0
-        }
-      }
-    },
-    "Cost": {
-      "description": "Monetary amounts are integer millionths of the named currency.",
-      "type": "object",
-      "required": [
-        "currency"
-      ],
-      "properties": {
-        "computeMicros": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0.0
-        },
-        "currency": {
-          "type": "string"
-        },
-        "egressMicros": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0.0
-        },
-        "estimateSource": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "storageMicros": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0.0
-        }
-      }
-    },
-    "Diagnostic": {
-      "type": "object",
-      "required": [
-        "level",
-        "message"
-      ],
-      "properties": {
-        "code": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "file": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "level": {
-          "type": "string"
-        },
-        "line": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 1.0
-        },
-        "message": {
-          "type": "string"
-        }
-      }
-    },
-    "Digest": {
-      "type": "object",
-      "required": [
-        "hash",
-        "sizeBytes"
-      ],
-      "properties": {
-        "hash": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
-        },
-        "sizeBytes": {
-          "type": "integer",
-          "format": "int64",
-          "minimum": 0.0
-        }
-      },
-      "additionalProperties": false
-    },
-    "Exit": {
-      "oneOf": [
-        {
-          "type": "object",
-          "required": [
-            "code"
-          ],
-          "properties": {
-            "code": {
-              "type": "integer",
-              "format": "int32"
-            }
-          },
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "required": [
-            "signal"
-          ],
-          "properties": {
-            "signal": {
-              "type": "integer",
-              "format": "int32"
-            }
-          },
-          "additionalProperties": false
-        }
-      ]
-    },
-    "Failure": {
-      "type": "object",
-      "required": [
-        "excerpt",
-        "message",
-        "testId"
-      ],
-      "properties": {
-        "excerpt": {
-          "type": "string"
-        },
-        "file": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "line": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 1.0
-        },
-        "message": {
-          "type": "string"
-        },
-        "suite": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "testId": {
-          "type": "string"
-        }
-      }
-    },
-    "Isolation": {
-      "type": "string",
-      "enum": [
-        "none",
-        "process",
-        "container",
-        "gvisor",
-        "microvm",
-        "dedicated-host"
-      ]
-    },
     "JobStatus": {
       "oneOf": [
         {
           "type": "object",
-          "required": [
-            "kind"
-          ],
           "properties": {
             "kind": {
               "type": "string",
-              "enum": [
-                "Succeeded"
-              ]
+              "const": "Succeeded"
             }
-          }
+          },
+          "required": [
+            "kind"
+          ]
         },
         {
           "type": "object",
-          "required": [
-            "kind",
-            "reason"
-          ],
           "properties": {
             "kind": {
               "type": "string",
-              "enum": [
-                "Failed"
-              ]
+              "const": "Failed"
             },
             "reason": {
               "type": "string"
             }
-          }
-        },
-        {
-          "type": "object",
-          "required": [
-            "kind"
-          ],
-          "properties": {
-            "kind": {
-              "type": "string",
-              "enum": [
-                "Cancelled"
-              ]
-            }
-          }
-        },
-        {
-          "type": "object",
-          "required": [
-            "kind"
-          ],
-          "properties": {
-            "kind": {
-              "type": "string",
-              "enum": [
-                "TimedOut"
-              ]
-            }
-          }
-        },
-        {
-          "type": "object",
+          },
           "required": [
             "kind",
-            "missingCapabilities",
             "reason"
-          ],
+          ]
+        },
+        {
+          "type": "object",
           "properties": {
             "kind": {
               "type": "string",
-              "enum": [
-                "Rejected"
-              ]
+              "const": "Cancelled"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "TimedOut"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "Rejected"
+            },
+            "reason": {
+              "type": "string"
             },
             "missingCapabilities": {
               "type": "array",
               "items": {
                 "type": "string"
               }
-            },
-            "reason": {
-              "type": "string"
             }
-          }
+          },
+          "required": [
+            "kind",
+            "reason",
+            "missingCapabilities"
+          ]
         },
         {
           "type": "object",
-          "required": [
-            "kind",
-            "reason"
-          ],
           "properties": {
             "kind": {
               "type": "string",
-              "enum": [
-                "Indeterminate"
-              ]
+              "const": "Indeterminate"
             },
             "reason": {
               "type": "string"
             }
-          }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ]
         }
       ]
-    },
-    "LogRef": {
-      "type": "object",
-      "required": [
-        "digest",
-        "runId"
-      ],
-      "properties": {
-        "digest": {
-          "$ref": "#/definitions/Digest"
-        },
-        "runId": {
-          "type": "string"
-        }
-      }
-    },
-    "Outcome": {
-      "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "Preempted",
-            "LeaseExpired",
-            "Fenced",
-            "Cancelled",
-            "TimedOut"
-          ]
-        },
-        {
-          "type": "object",
-          "required": [
-            "Exited"
-          ],
-          "properties": {
-            "Exited": {
-              "$ref": "#/definitions/Exit"
-            }
-          },
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "required": [
-            "InfrastructureFailure"
-          ],
-          "properties": {
-            "InfrastructureFailure": {
-              "type": "string"
-            }
-          },
-          "additionalProperties": false
-        }
-      ]
-    },
-    "PlacementRecord": {
-      "type": "object",
-      "required": [
-        "isolation",
-        "provider",
-        "runId",
-        "shape",
-        "spot"
-      ],
-      "properties": {
-        "isolation": {
-          "$ref": "#/definitions/Isolation"
-        },
-        "pool": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "provider": {
-          "type": "string"
-        },
-        "region": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "runId": {
-          "type": "string"
-        },
-        "shape": {
-          "type": "string"
-        },
-        "spot": {
-          "type": "boolean"
-        }
-      }
-    },
-    "RunAttempt": {
-      "type": "object",
-      "required": [
-        "epoch",
-        "outcome",
-        "runId",
-        "workerId"
-      ],
-      "properties": {
-        "epoch": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 1.0
-        },
-        "outcome": {
-          "$ref": "#/definitions/Outcome"
-        },
-        "runId": {
-          "type": "string"
-        },
-        "workerId": {
-          "type": "string"
-        }
-      }
     },
     "ShardResult": {
       "type": "object",
-      "required": [
-        "attempts",
-        "index"
-      ],
       "properties": {
+        "index": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
         "attempts": {
           "type": "array",
           "items": {
@@ -618,85 +202,317 @@
               "type": "null"
             }
           ]
-        },
-        "index": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 1.0
         }
-      }
-    },
-    "StepTiming": {
-      "type": "object",
+      },
       "required": [
-        "durationMs",
-        "name"
-      ],
+        "index",
+        "attempts"
+      ]
+    },
+    "RunAttempt": {
+      "type": "object",
       "properties": {
-        "durationMs": {
+        "runId": {
+          "type": "string"
+        },
+        "workerId": {
+          "type": "string"
+        },
+        "epoch": {
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 1
         },
-        "name": {
-          "type": "string"
+        "outcome": {
+          "$ref": "#/definitions/Outcome"
         }
-      }
+      },
+      "required": [
+        "runId",
+        "workerId",
+        "epoch",
+        "outcome"
+      ]
+    },
+    "Outcome": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "Preempted",
+            "LeaseExpired",
+            "Fenced",
+            "Cancelled",
+            "TimedOut"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Exited": {
+              "$ref": "#/definitions/Exit"
+            }
+          },
+          "required": [
+            "Exited"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "InfrastructureFailure": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "InfrastructureFailure"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Exit": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "required": [
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "signal": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "required": [
+            "signal"
+          ],
+          "additionalProperties": false
+        }
+      ]
     },
     "TestSummary": {
       "type": "object",
-      "required": [
-        "failed",
-        "flaky",
-        "incomplete",
-        "passed",
-        "skipped"
-      ],
       "properties": {
+        "passed": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "flaky": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
         "durationMs": {
           "type": [
             "integer",
             "null"
           ],
           "format": "uint64",
-          "minimum": 0.0
-        },
-        "failed": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0.0
-        },
-        "flaky": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         },
         "incomplete": {
           "type": "boolean"
-        },
-        "passed": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0.0
-        },
-        "skipped": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0.0
         }
-      }
+      },
+      "required": [
+        "passed",
+        "failed",
+        "skipped",
+        "flaky",
+        "incomplete"
+      ]
+    },
+    "Failure": {
+      "type": "object",
+      "properties": {
+        "testId": {
+          "type": "string"
+        },
+        "suite": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "message": {
+          "type": "string"
+        },
+        "excerpt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "testId",
+        "message",
+        "excerpt"
+      ]
+    },
+    "Diagnostic": {
+      "type": "object",
+      "properties": {
+        "level": {
+          "type": "string"
+        },
+        "code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "level",
+        "message"
+      ]
+    },
+    "Truncation": {
+      "type": "object",
+      "properties": {
+        "failures": {
+          "type": "boolean"
+        },
+        "diagnostics": {
+          "type": "boolean"
+        },
+        "logTail": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "failures",
+        "diagnostics",
+        "logTail"
+      ]
+    },
+    "LogRef": {
+      "type": "object",
+      "properties": {
+        "runId": {
+          "type": "string"
+        },
+        "digest": {
+          "$ref": "#/definitions/Digest"
+        }
+      },
+      "required": [
+        "runId",
+        "digest"
+      ]
+    },
+    "Digest": {
+      "type": "object",
+      "properties": {
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "hash",
+        "sizeBytes"
+      ]
+    },
+    "Artifact": {
+      "type": "object",
+      "properties": {
+        "shard": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "runId": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "digest": {
+          "$ref": "#/definitions/Digest"
+        },
+        "contentType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "shard",
+        "runId",
+        "path",
+        "digest"
+      ]
     },
     "Timings": {
       "type": "object",
-      "required": [
-        "attempts"
-      ],
       "properties": {
-        "attempts": {
-          "type": "object",
-          "additionalProperties": {
-            "$ref": "#/definitions/AttemptTimings"
-          }
+        "wallMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         },
         "queuedMs": {
           "type": [
@@ -704,36 +520,208 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         },
-        "wallMs": {
+        "attempts": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/AttemptTimings"
+          }
+        }
+      },
+      "required": [
+        "attempts"
+      ]
+    },
+    "AttemptTimings": {
+      "type": "object",
+      "properties": {
+        "placementMs": {
           "type": [
             "integer",
             "null"
           ],
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
+        },
+        "wakeMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "syncMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cacheRestoreMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/StepTiming"
+          }
+        },
+        "cacheSaveMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "uploadMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         }
-      }
-    },
-    "Truncation": {
-      "type": "object",
+      },
       "required": [
-        "diagnostics",
-        "failures",
-        "logTail"
-      ],
+        "steps"
+      ]
+    },
+    "StepTiming": {
+      "type": "object",
       "properties": {
-        "diagnostics": {
-          "type": "boolean"
+        "name": {
+          "type": "string"
         },
-        "failures": {
-          "type": "boolean"
+        "durationMs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "name",
+        "durationMs"
+      ]
+    },
+    "CacheStats": {
+      "type": "object",
+      "properties": {
+        "hits": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
         },
-        "logTail": {
+        "misses": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "hits",
+        "misses"
+      ]
+    },
+    "PlacementRecord": {
+      "type": "object",
+      "properties": {
+        "runId": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "pool": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "region": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shape": {
+          "type": "string"
+        },
+        "isolation": {
+          "$ref": "#/definitions/Isolation"
+        },
+        "spot": {
           "type": "boolean"
         }
-      }
+      },
+      "required": [
+        "runId",
+        "provider",
+        "shape",
+        "isolation",
+        "spot"
+      ]
+    },
+    "Isolation": {
+      "type": "string",
+      "enum": [
+        "none",
+        "process",
+        "container",
+        "gvisor",
+        "microvm",
+        "dedicated-host"
+      ]
+    },
+    "Cost": {
+      "description": "Monetary amounts are integer millionths of the named currency.",
+      "type": "object",
+      "properties": {
+        "currency": {
+          "type": "string"
+        },
+        "computeMicros": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "storageMicros": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "egressMicros": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "estimateSource": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "currency"
+      ]
     }
   }
 }

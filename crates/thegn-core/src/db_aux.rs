@@ -56,6 +56,7 @@ fn merge_queue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MergeQueueRow> {
         // NULL (pre-v44 / unregistered worktree) = local / same store.
         location: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
         agent_attempts: row.get::<_, Option<u32>>(10)?.unwrap_or_default(),
+        isolated: row.get::<_, bool>(11)?,
     })
 }
 
@@ -87,7 +88,7 @@ fn merge_outcome_observation(conn: &Connection, worktree: &str) -> Result<MergeO
     let queue = conn
         .query_row(
             "SELECT worktree,branch,target_branch,status,queued_at,updated_at,\
-                    result_oid,conflict_paths,error_detail,location,agent_attempts \
+                    result_oid,conflict_paths,error_detail,location,agent_attempts,isolated \
              FROM merge_queue WHERE worktree=?1",
             [worktree],
             |row| Ok((merge_queue_row(row)?, row.get::<_, Option<String>>(9)?)),
@@ -217,10 +218,9 @@ fn mint_claim_token() -> String {
         .map_or(0, |duration| duration.as_nanos());
     let first = state.hash_one((std::process::id(), nanos, counter));
     let second = state.hash_one((counter, nanos, std::process::id()));
-    format!(
-        "{:x}",
-        Sha256::digest(format!("{first}:{second}:{nanos}:{counter}").as_bytes())
-    )
+    crate::util::hex_lower(Sha256::digest(
+        format!("{first}:{second}:{nanos}:{counter}").as_bytes(),
+    ))
 }
 
 fn valid_claim_text(value: &str, max: usize) -> bool {
@@ -366,6 +366,10 @@ fn write_merge_status_claimed(
     target_base_oid: Option<&str>,
 ) -> Result<MergeClaim> {
     ensure_known_merge_status(status)?;
+    let error_detail = fields
+        .error_detail
+        .as_deref()
+        .map(crate::log_redact::redact_text);
     anyhow::ensure!(
         status != "landed"
             || fields
@@ -397,12 +401,13 @@ fn write_merge_status_claimed(
         };
     let changed = tx.execute(
         "UPDATE merge_queue SET status=?1,updated_at=?2,result_oid=?3,conflict_paths=?4,error_detail=?5, \
-         landed_source_oid=?10,landed_target_base_oid=?11 \
+         landed_source_oid=?10,landed_target_base_oid=?11,isolated=?12 \
          WHERE worktree=?6 AND claim_owner=?7 AND claim_generation=?8 \
          AND (claim_phase='settled' OR \
               (claim_phase='claimed_no_child' AND claim_lease_until_ms>=?9))",
-        params![status, util::now(), fields.result_oid, fields.conflict_paths, fields.error_detail,
-            claim.worktree, claim.owner_token, claim.generation, now, landed_source, landed_base],
+        params![status, util::now(), fields.result_oid, fields.conflict_paths, error_detail,
+            claim.worktree, claim.owner_token, claim.generation, now, landed_source, landed_base,
+            fields.isolated],
     )?;
     anyhow::ensure!(changed == 1, MERGE_CLAIM_LOST);
     if let Some((old_status, old_updated_at, candidate_oid)) = prior
@@ -510,9 +515,54 @@ impl Db {
         location: &str,
         target_branch: &str,
     ) -> Result<bool> {
+        self.enqueue_merge_if_worktree_matches_inner(
+            worktree,
+            branch,
+            repo_root,
+            location,
+            target_branch,
+            None,
+        )
+    }
+
+    /// Remotely enqueue a prepared worktree while atomically validating the
+    /// pipeline lane identity and its generation-fenced Lead proof.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_merge_if_worktree_matches_with_lead(
+        &self,
+        worktree: &str,
+        branch: &str,
+        repo_root: &str,
+        location: &str,
+        target_branch: &str,
+        issue_id: &str,
+        proof: crate::db::LeadProof<'_>,
+    ) -> Result<bool> {
+        self.enqueue_merge_if_worktree_matches_inner(
+            worktree,
+            branch,
+            repo_root,
+            location,
+            target_branch,
+            Some((issue_id, proof)),
+        )
+    }
+
+    fn enqueue_merge_if_worktree_matches_inner(
+        &self,
+        worktree: &str,
+        branch: &str,
+        repo_root: &str,
+        location: &str,
+        target_branch: &str,
+        lead: Option<(&str, crate::db::LeadProof<'_>)>,
+    ) -> Result<bool> {
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<bool> {
+            if let Some((issue_id, proof)) = lead {
+                crate::db_dispatch::validate_issue_lead_proof(conn, issue_id, worktree, proof)?;
+            }
             let matches: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM worktrees \
                  WHERE worktree=?1 AND COALESCE(branch,'')=?2 \
@@ -535,6 +585,7 @@ impl Db {
                      branch=?2, target_branch=?3, status='queued',
                      queued_at=?4, updated_at=?4,
                      result_oid=NULL, conflict_paths=NULL, error_detail=NULL,
+                     isolated=0,
                      landed_source_oid=NULL, landed_target_base_oid=NULL,
                      agent_attempts=CASE WHEN merge_queue.status IN
                        ('queued','folding','verifying','agent_running')
@@ -594,6 +645,7 @@ fn enqueue_merge_row(
              branch=?2, target_branch=?3, status='queued',
              queued_at=?4, updated_at=?4,
              result_oid=NULL, conflict_paths=NULL, error_detail=NULL,
+             isolated=0,
              landed_source_oid=NULL, landed_target_base_oid=NULL,
              agent_attempts=CASE WHEN merge_queue.status IN
                    ('queued','folding','verifying','agent_running')
@@ -902,6 +954,45 @@ impl WorktreeAuxStore for Db {
         )
     }
 
+    fn enqueue_merge_candidate_with_identity_and_lead(
+        &self,
+        worktree: &str,
+        branch: &str,
+        target_branch: &str,
+        candidate: &MergeCandidate,
+        identity: &MergeEnqueueIdentity,
+        issue_id: &str,
+        proof: crate::db::LeadProof<'_>,
+    ) -> Result<()> {
+        Self::validate_merge_candidate(branch, candidate)?;
+        anyhow::ensure!(
+            valid_claim_text(&identity.common_dir, 4096)
+                && valid_claim_text(&identity.admin_dir, 4096),
+            "invalid merge enqueue identity"
+        );
+        let conn = self.conn();
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<()> {
+            crate::db_dispatch::validate_issue_lead_proof(conn, issue_id, worktree, proof)?;
+            enqueue_merge_row(
+                self,
+                worktree,
+                branch,
+                target_branch,
+                Some(candidate),
+                Some(identity),
+            )
+        })();
+        match result {
+            Ok(()) => conn.execute_batch("COMMIT")?,
+            Err(error) => {
+                conn.execute_batch("ROLLBACK")?;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     fn merge_enqueue_identity(&self, worktree: &str) -> Result<Option<MergeEnqueueIdentity>> {
         let pair = self
             .conn()
@@ -986,6 +1077,7 @@ impl WorktreeAuxStore for Db {
         outcome: &MergeFinalOutcome<'_>,
     ) -> Result<MergeOutcomeWrite> {
         validate_merge_outcome(observed, outcome)?;
+        let error_detail = outcome.error_detail.map(crate::log_redact::redact_text);
         let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
         let has_claim_owner: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('merge_queue') WHERE name = 'claim_owner')",
@@ -1063,29 +1155,31 @@ impl WorktreeAuxStore for Db {
                 "INSERT INTO merge_queue \
                     (worktree,branch,target_branch,status,queued_at,updated_at,\
                      result_oid,conflict_paths,landed_source_oid,landed_target_base_oid,\
-                     error_detail,location,agent_attempts) \
-                 VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,?10,?11,0) \
+                     error_detail,location,agent_attempts,isolated) \
+                 VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,?10,?11,0,?12) \
                  ON CONFLICT(worktree) DO UPDATE SET \
                     branch=excluded.branch,target_branch=excluded.target_branch,\
                     status=excluded.status,updated_at=excluded.updated_at,\
                     result_oid=excluded.result_oid,conflict_paths=excluded.conflict_paths,\
                     landed_source_oid=excluded.landed_source_oid,\
                     landed_target_base_oid=excluded.landed_target_base_oid,\
-                    error_detail=excluded.error_detail,location=excluded.location \
+                    error_detail=excluded.error_detail,location=excluded.location,\
+                    isolated=excluded.isolated \
                  WHERE merge_queue.claim_owner IS NULL"
             } else {
                 "INSERT INTO merge_queue \
                     (worktree,branch,target_branch,status,queued_at,updated_at,\
                      result_oid,conflict_paths,landed_source_oid,landed_target_base_oid,\
-                     error_detail,location,agent_attempts) \
-                 VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,?10,?11,0) \
+                     error_detail,location,agent_attempts,isolated) \
+                 VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,?10,?11,0,?12) \
                  ON CONFLICT(worktree) DO UPDATE SET \
                     branch=excluded.branch,target_branch=excluded.target_branch,\
                     status=excluded.status,updated_at=excluded.updated_at,\
                     result_oid=excluded.result_oid,conflict_paths=excluded.conflict_paths,\
                     landed_source_oid=excluded.landed_source_oid,\
                     landed_target_base_oid=excluded.landed_target_base_oid,\
-                    error_detail=excluded.error_detail,location=excluded.location"
+                    error_detail=excluded.error_detail,location=excluded.location,\
+                    isolated=excluded.isolated"
             };
             tx.execute(
                 upsert,
@@ -1099,34 +1193,37 @@ impl WorktreeAuxStore for Db {
                     outcome.conflict_paths,
                     landed_source_oid,
                     landed_target_base_oid,
-                    outcome.error_detail,
+                    error_detail,
                     location,
+                    outcome.isolated,
                 ],
             )?
         } else {
             let upsert = if has_claim_owner {
                 "INSERT INTO merge_queue \
                     (worktree,branch,target_branch,status,queued_at,updated_at,\
-                     result_oid,conflict_paths,error_detail,location,agent_attempts) \
-                 VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,0) \
+                     result_oid,conflict_paths,error_detail,location,agent_attempts,isolated) \
+                 VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,0,?10) \
                  ON CONFLICT(worktree) DO UPDATE SET \
                     branch=excluded.branch,target_branch=excluded.target_branch,\
                     status=excluded.status,updated_at=excluded.updated_at,\
                     result_oid=excluded.result_oid,conflict_paths=excluded.conflict_paths,\
                     landed_source_oid=NULL,landed_target_base_oid=NULL,\
-                    error_detail=excluded.error_detail,location=excluded.location \
+                    error_detail=excluded.error_detail,location=excluded.location,\
+                    isolated=excluded.isolated \
                  WHERE merge_queue.claim_owner IS NULL"
             } else {
                 "INSERT INTO merge_queue \
                     (worktree,branch,target_branch,status,queued_at,updated_at,\
-                     result_oid,conflict_paths,error_detail,location,agent_attempts) \
-                 VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,0) \
+                     result_oid,conflict_paths,error_detail,location,agent_attempts,isolated) \
+                 VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,0,?10) \
                  ON CONFLICT(worktree) DO UPDATE SET \
                     branch=excluded.branch,target_branch=excluded.target_branch,\
                     status=excluded.status,updated_at=excluded.updated_at,\
                     result_oid=excluded.result_oid,conflict_paths=excluded.conflict_paths,\
                     landed_source_oid=NULL,landed_target_base_oid=NULL,\
-                    error_detail=excluded.error_detail,location=excluded.location"
+                    error_detail=excluded.error_detail,location=excluded.location,\
+                    isolated=excluded.isolated"
             };
             tx.execute(
                 upsert,
@@ -1138,8 +1235,9 @@ impl WorktreeAuxStore for Db {
                     util::now(),
                     outcome.result_oid,
                     outcome.conflict_paths,
-                    outcome.error_detail,
+                    error_detail,
                     location,
+                    outcome.isolated,
                 ],
             )?
         };
@@ -1186,6 +1284,10 @@ impl WorktreeAuxStore for Db {
         fields: &MergeStatusFields,
     ) -> Result<()> {
         ensure_known_merge_status(status)?;
+        let error_detail = fields
+            .error_detail
+            .as_deref()
+            .map(crate::log_redact::redact_text);
         anyhow::ensure!(
             status != "landed"
                 || fields
@@ -1197,7 +1299,7 @@ impl WorktreeAuxStore for Db {
         let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE merge_queue SET status=?2, updated_at=?3, result_oid=?4, \
-             conflict_paths=?5, error_detail=?6, landed_source_oid=NULL, \
+             conflict_paths=?5, error_detail=?6, isolated=?7, landed_source_oid=NULL, \
              landed_target_base_oid=NULL WHERE worktree=?1 AND claim_owner IS NULL",
             params![
                 worktree,
@@ -1205,7 +1307,8 @@ impl WorktreeAuxStore for Db {
                 util::now(),
                 fields.result_oid,
                 fields.conflict_paths,
-                fields.error_detail
+                error_detail,
+                fields.isolated
             ],
         )?;
         if changed == 0 {
@@ -1231,6 +1334,7 @@ impl WorktreeAuxStore for Db {
         error_detail: Option<&str>,
     ) -> Result<()> {
         ensure_known_merge_status(status)?;
+        let error_detail = error_detail.map(crate::log_redact::redact_text);
         let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
         if status == "landed" {
             anyhow::ensure!(
@@ -1261,6 +1365,7 @@ impl WorktreeAuxStore for Db {
             r#"UPDATE merge_queue SET
                  status=?2, updated_at=?3,
                  result_oid=COALESCE(?4, result_oid),
+                 isolated=0,
                  landed_source_oid=CASE WHEN ?2='landed' THEN landed_source_oid ELSE NULL END,
                  landed_target_base_oid=CASE WHEN ?2='landed' THEN landed_target_base_oid ELSE NULL END,
                  conflict_paths=COALESCE(?5, conflict_paths),
@@ -1331,18 +1436,6 @@ impl WorktreeAuxStore for Db {
             ensure_unclaimed(conn, worktree)?;
         }
         Ok(())
-    }
-
-    fn retry_merge_entry(&self, worktree: &str) -> Result<bool> {
-        let n = self.conn().execute(
-            r#"UPDATE merge_queue SET
-                 status='queued', agent_attempts=0, updated_at=?2,
-                 result_oid=NULL, conflict_paths=NULL, error_detail=NULL,
-                 landed_source_oid=NULL, landed_target_base_oid=NULL
-               WHERE worktree=?1 AND claim_owner IS NULL"#,
-            params![worktree, util::now()],
-        )?;
-        Ok(n > 0)
     }
 
     fn retry_held_merge_entry(&self, worktree: &str) -> Result<MergeRetryOutcome> {
@@ -1430,7 +1523,7 @@ impl WorktreeAuxStore for Db {
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "UPDATE merge_queue SET status='queued', agent_attempts=0, updated_at=?2, \
+            "UPDATE merge_queue SET status='queued', agent_attempts=0, isolated=0, updated_at=?2, \
              result_oid=NULL, conflict_paths=NULL, error_detail=NULL, \
              landed_source_oid=NULL, landed_target_base_oid=NULL \
              WHERE worktree=?1 AND claim_owner IS NULL AND status IN ({held})"
@@ -1670,7 +1763,7 @@ impl WorktreeAuxStore for Db {
     fn list_merge_queue(&self) -> Result<Vec<MergeQueueRow>> {
         let mut stmt = self.conn().prepare(
             r#"SELECT worktree,branch,target_branch,status,queued_at,updated_at,
-                      result_oid,conflict_paths,error_detail,location,agent_attempts
+                      result_oid,conflict_paths,error_detail,location,agent_attempts,isolated
                FROM merge_queue ORDER BY queued_at"#,
         )?;
         let rows = stmt.query_map([], merge_queue_row)?;
@@ -2490,7 +2583,9 @@ impl WorktreeAuxStore for Db {
         self.conn().execute(
             r#"INSERT INTO worktree_disk(worktree,size_bytes,target_bytes,fetched_at)
                VALUES(?1,?2,?3,?4)
-               ON CONFLICT(worktree) DO UPDATE SET size_bytes=?2, target_bytes=?3, fetched_at=?4"#,
+               ON CONFLICT(worktree) DO UPDATE SET size_bytes=?2, target_bytes=?3, fetched_at=?4
+               WHERE worktree_disk.size_bytes IS NOT excluded.size_bytes
+                  OR worktree_disk.target_bytes IS NOT excluded.target_bytes"#,
             params![worktree, size_bytes, target_bytes, util::now()],
         )?;
         Ok(())
@@ -2545,10 +2640,19 @@ impl WorktreeAuxStore for Db {
         self.conn().execute(
             r#"INSERT INTO issue_links(worktree_path,issue_id,linked_at)
                VALUES(?1,?2,?3)
-               ON CONFLICT(worktree_path,issue_id) DO UPDATE SET linked_at=?3"#,
+               ON CONFLICT(worktree_path,issue_id) DO UPDATE SET
+                 linked_at=?3"#,
             params![worktree_path, issue_id, util::now()],
         )?;
         Ok(())
+    }
+
+    fn link_issue_if_absent(&self, worktree_path: &str, issue_id: &str) -> Result<bool> {
+        let changed = self.conn().execute(
+            "INSERT INTO issue_links(worktree_path,issue_id,linked_at) VALUES(?1,?2,?3) ON CONFLICT(worktree_path,issue_id) DO NOTHING",
+            params![worktree_path, issue_id, util::now()],
+        )?;
+        Ok(changed == 1)
     }
 
     /// Remove a worktree↔issue association.
@@ -2602,6 +2706,85 @@ impl WorktreeAuxStore for Db {
         Ok(())
     }
 
+    fn link_issue_ref_if_absent(
+        &self,
+        worktree_path: &str,
+        issue_ref: &crate::issue::IssueRef,
+    ) -> Result<bool> {
+        issue_ref
+            .validate()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let changed = self.conn().execute(
+            "INSERT INTO issue_links(worktree_path,issue_id,linked_at,provider,account) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(worktree_path,issue_id) DO NOTHING",
+            params![worktree_path, issue_ref.id, util::now(), issue_ref.provider, issue_ref.account],
+        )?;
+        Ok(changed == 1)
+    }
+
+    fn replace_issue_link_ref_if_matches(
+        &self,
+        worktree_path: &str,
+        issue_id: &str,
+        issue_ref: &crate::issue::IssueRef,
+        expected: Option<&crate::issue::IssueRef>,
+    ) -> Result<bool> {
+        issue_ref
+            .validate()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let changed = if let Some(expected) = expected {
+            self.conn().execute(
+                "UPDATE issue_links SET linked_at=?1,provider=?2,account=?3 WHERE worktree_path=?4 AND issue_id=?5 AND provider=?6 AND account=?7",
+                params![util::now(), issue_ref.provider, issue_ref.account, worktree_path, issue_id, expected.provider, expected.account],
+            )?
+        } else {
+            self.conn().execute(
+                "UPDATE issue_links SET linked_at=?1,provider=?2,account=?3 WHERE worktree_path=?4 AND issue_id=?5 AND provider IS NULL AND account IS NULL",
+                params![util::now(), issue_ref.provider, issue_ref.account, worktree_path, issue_id],
+            )?
+        };
+        Ok(changed == 1)
+    }
+
+    fn replace_issue_link_legacy_if_matches(
+        &self,
+        worktree_path: &str,
+        issue_id: &str,
+        expected: Option<&crate::issue::IssueRef>,
+    ) -> Result<bool> {
+        let changed = if let Some(expected) = expected {
+            self.conn().execute(
+                "UPDATE issue_links SET linked_at=?1,provider=NULL,account=NULL WHERE worktree_path=?2 AND issue_id=?3 AND provider=?4 AND account=?5",
+                params![util::now(), worktree_path, issue_id, expected.provider, expected.account],
+            )?
+        } else {
+            self.conn().execute(
+                "UPDATE issue_links SET linked_at=?1,provider=NULL,account=NULL WHERE worktree_path=?2 AND issue_id=?3 AND provider IS NULL AND account IS NULL",
+                params![util::now(), worktree_path, issue_id],
+            )?
+        };
+        Ok(changed == 1)
+    }
+
+    fn unlink_issue_ref_if_matches(
+        &self,
+        worktree_path: &str,
+        issue_id: &str,
+        expected: Option<&crate::issue::IssueRef>,
+    ) -> Result<bool> {
+        let changed = if let Some(expected) = expected {
+            self.conn().execute(
+                "DELETE FROM issue_links WHERE worktree_path=?1 AND issue_id=?2 AND provider=?3 AND account=?4",
+                params![worktree_path, issue_id, expected.provider, expected.account],
+            )?
+        } else {
+            self.conn().execute(
+                "DELETE FROM issue_links WHERE worktree_path=?1 AND issue_id=?2 AND provider IS NULL AND account IS NULL",
+                params![worktree_path, issue_id],
+            )?
+        };
+        Ok(changed == 1)
+    }
+
     fn linked_issue_refs(
         &self,
         worktree_path: &str,
@@ -2646,6 +2829,61 @@ impl WorktreeAuxStore for Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    fn issue_links_for_repo(
+        &self,
+        repo_root: &str,
+        active_worktree: &str,
+    ) -> Result<Vec<crate::store::RepoIssueLink>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT l.worktree_path, l.issue_id, l.provider, l.account, l.linked_at
+             FROM issue_links l
+             LEFT JOIN worktrees w ON w.worktree=l.worktree_path
+             WHERE w.repo_path=?1 OR l.worktree_path=?2 OR l.worktree_path=?3
+             ORDER BY l.linked_at DESC",
+        )?;
+        let rows = stmt.query_map(params![repo_root, active_worktree, repo_root], |row| {
+            let worktree = row.get::<_, String>(0)?;
+            let id = row.get::<_, String>(1)?;
+            let provider = row.get::<_, Option<String>>(2)?;
+            let account = row.get::<_, Option<String>>(3)?;
+            let linked_at = row.get::<_, i64>(4)?;
+            let issue_ref = match (provider, account) {
+                (Some(provider), Some(account)) => Some(
+                    crate::issue::IssueRef::new(provider, account, id.clone()).map_err(
+                        |error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                1,
+                                rusqlite::types::Type::Text,
+                                Box::new(error),
+                            )
+                        },
+                    )?,
+                ),
+                (None, None) => None,
+                (None, Some(_)) => {
+                    return Err(rusqlite::Error::InvalidColumnType(
+                        2,
+                        "account".to_string(),
+                        rusqlite::types::Type::Null,
+                    ));
+                }
+                (Some(_), None) => {
+                    return Err(rusqlite::Error::InvalidColumnType(
+                        1,
+                        "provider".to_string(),
+                        rusqlite::types::Type::Null,
+                    ));
+                }
+            };
+            Ok((worktree, id, issue_ref, linked_at))
+        })?;
+        let mut links = Vec::new();
+        for link in rows.flatten() {
+            links.push(link);
+        }
+        Ok(links)
+    }
+
     // --- reflog-undo bookkeeping (which resets are OURS, per worktree) ------
     /// Record a reset target we are about to create, pruning each worktree's
     /// mark set to the freshest 100 (the undo planner only reads ~100 reflog
@@ -2671,7 +2909,7 @@ impl WorktreeAuxStore for Db {
             .conn()
             .prepare("SELECT sha FROM undo_marks WHERE worktree=?1 ORDER BY ts DESC")?;
         let rows = stmt.query_map(params![worktree], |r| r.get::<_, String>(0))?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Record a sandbox event (exec, network, dns, orphan_gc) in the audit log.

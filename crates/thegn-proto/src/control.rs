@@ -326,6 +326,8 @@ pub fn resolve_serve_scopes(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Verb {
     ListSessions,
+    /// Search retained terminal output across daemon sessions.
+    SearchSessions,
     /// Read the provider-backed fleet inventory and estimate.
     FleetList,
     /// Read one worktree's remote sandbox health (provider state, lifetime,
@@ -343,6 +345,8 @@ pub enum Verb {
     SendInput,
     Resize,
     Snapshot,
+    LayoutRead,
+    LayoutWrite,
     KillSession,
     OpenWorktree,
     /// Queue a validated worktree/file target for the owning compositor to
@@ -470,6 +474,8 @@ pub enum Verb {
     DispatchesPut,
     /// Launch and durably track one configured worker through the native agent path.
     AgentDispatch,
+    /// Launch one headless sandboxed worker and record its dispatch row.
+    AgentRun,
     /// Advance a dispatch's status on the roster.
     DispatchesSetStatus,
     /// Report whether a roster row's handoff artifact is real — exists in the
@@ -494,6 +500,10 @@ pub enum Verb {
     WorktreeSandboxProfile,
     /// Pin or clear a worktree's sandbox profile (host-owned; admin only).
     WorktreeSandboxProfileSet,
+    /// List configured zones and the selected workspace's current membership.
+    ZonesList,
+    /// Assign or clear a workspace's zone.
+    ZoneAssign,
     /// Run a workspace text/structural search (read-only; `thegn search`).
     SearchQuery,
     /// Apply a workspace search-and-replace through the guarded write path
@@ -642,6 +652,7 @@ impl Verb {
     /// against the enum.
     pub const ALL: &'static [Verb] = &[
         Verb::ListSessions,
+        Verb::SearchSessions,
         Verb::FleetList,
         Verb::EnvStatus,
         Verb::MigrateSession,
@@ -653,6 +664,8 @@ impl Verb {
         Verb::SendInput,
         Verb::Resize,
         Verb::Snapshot,
+        Verb::LayoutRead,
+        Verb::LayoutWrite,
         Verb::KillSession,
         Verb::OpenWorktree,
         Verb::OpenEditor,
@@ -716,6 +729,7 @@ impl Verb {
         Verb::DispatchesList,
         Verb::DispatchesPut,
         Verb::AgentDispatch,
+        Verb::AgentRun,
         Verb::DispatchesSetStatus,
         Verb::DispatchesVerify,
         Verb::DispatchesWait,
@@ -726,6 +740,8 @@ impl Verb {
         Verb::FolderAssign,
         Verb::WorktreeSandboxProfile,
         Verb::WorktreeSandboxProfileSet,
+        Verb::ZonesList,
+        Verb::ZoneAssign,
         Verb::SearchQuery,
         Verb::SearchReplace,
         Verb::HostDiscover,
@@ -798,11 +814,14 @@ impl Verb {
 pub fn required_scope(verb: Verb) -> Scope {
     match verb {
         Verb::ListSessions
+        | Verb::SearchSessions
         | Verb::FleetList
         | Verb::EnvStatus
         | Verb::ListWorktrees
         | Verb::WorktreeSandboxProfile
+        | Verb::ZonesList
         | Verb::Snapshot
+        | Verb::LayoutRead
         | Verb::Events
         | Verb::ViewsSubscribe
         | Verb::ViewsGet
@@ -878,6 +897,7 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::Attach
         | Verb::Detach
         | Verb::SendInput
+        | Verb::LayoutWrite
         | Verb::Resize
         | Verb::KillSession
         | Verb::OpenWorktree
@@ -894,6 +914,7 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::IssuesComment
         | Verb::DispatchesPut
         | Verb::AgentDispatch
+        | Verb::AgentRun
         | Verb::DispatchesSetStatus
         | Verb::DispatchesReport
         | Verb::DispatchesNote
@@ -943,6 +964,7 @@ pub fn required_scope(verb: Verb) -> Scope {
         // never `write` and never the worktree-bound `merge_add`.
         | Verb::PrQueueAdd
         | Verb::PrQueueRefresh => Scope::Git,
+        Verb::ZoneAssign => Scope::Git,
         // Draining the queue folds already-enqueued branches: the same narrow
         // grant as enqueueing one.
         Verb::MergeAdd | Verb::MergeDrain => Scope::MergeAdd,
@@ -1327,6 +1349,7 @@ mod tests {
         use Verb::*;
         let read = [
             ListSessions,
+            SearchSessions,
             FleetList,
             EnvStatus,
             ListWorktrees,
@@ -1358,6 +1381,7 @@ mod tests {
             DispatchesWait,
             DispatchesStatus,
             WorktreeSandboxProfile,
+            ZonesList,
             SearchQuery,
             HostDiscover,
             ContainersList,
@@ -1384,6 +1408,7 @@ mod tests {
             BindingsList,
             WorkspacesList,
             InfoGet,
+            LayoutRead,
         ];
         let write = [
             OpenSession,
@@ -1409,6 +1434,7 @@ mod tests {
             IssuesComment,
             DispatchesPut,
             AgentDispatch,
+            AgentRun,
             DispatchesSetStatus,
             DispatchesReport,
             DispatchesNote,
@@ -1431,6 +1457,7 @@ mod tests {
             NotifyMarkRead,
             NotifyMarkAllRead,
             ActionsInvoke,
+            LayoutWrite,
         ];
         let git = [
             SearchReplace,
@@ -1447,6 +1474,7 @@ mod tests {
             WorktreeRename,
             PrQueueAdd,
             PrQueueRefresh,
+            ZoneAssign,
         ];
         let merge_add = [MergeAdd, MergeDrain];
         let exec = [LaunchPreset, LaunchOpen, ToolsRun, CiRerun, CiCancel];

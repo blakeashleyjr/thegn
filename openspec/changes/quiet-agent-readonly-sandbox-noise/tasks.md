@@ -1,0 +1,4 @@
+- [x] Disable optional Git auto maintenance in managed agent processes.
+- [x] Add a regression test for the effective managed-agent Git settings.
+- [x] Keep optional Docker link creation quiet when the home mount is read-only.
+- [x] Add a regression test for read-only link and directory creation failures.

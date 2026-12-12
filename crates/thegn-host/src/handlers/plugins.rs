@@ -185,6 +185,9 @@ impl PluginsState {
             self.active_app = active_app.to_owned();
         }
         self.modal_owns_input = modal_owns_input;
+        if let Some(inbox) = &self.inbox {
+            inbox.set_active_app(active_app);
+        }
     }
 
     pub(crate) fn next_app_deadline(&self) -> Option<std::time::Instant> {
@@ -334,23 +337,34 @@ pub(crate) fn host_call_check(spec: &PluginSpec, cap: &str) -> Result<(), RpcErr
         ));
     }
     let need = thegn_core::control::required_scope(row.verb);
-    if spec.scope_set().allows(need) {
-        if row.verb == thegn_core::control::Verb::MergeAdd
-            && !thegn_core::control::route_to_host_token_allows_worktree(spec.scope_set(), "", "")
-        {
-            // An empty label means there is no route binding; the worktree
-            // argument is unused by this pure scope predicate.
-            return Err(RpcError::new(
-                RpcErrorCode::Denied,
-                "merge.add requires a worktree-bound route-to-host grant; plugins need the git scope",
-            ));
-        }
-        Ok(())
-    } else {
-        Err(RpcError::new(
+    if !spec.scope_set().allows(need) {
+        return Err(RpcError::new(
             RpcErrorCode::Denied,
             format!("{cap} requires the {need:?} scope, which this plugin was not granted"),
+        ));
+    }
+    if !spec
+        .manifest
+        .capabilities
+        .iter()
+        .any(|declared| declared.kind() == "control" && declared.target() == cap)
+    {
+        Err(RpcError::new(
+            RpcErrorCode::Denied,
+            format!("{cap} was not declared as a control capability by this plugin"),
         ))
+    } else if row.verb == thegn_core::control::Verb::MergeAdd {
+        // Plugin host.call dispatch uses the local control client, whose
+        // daemon credential is local-admin. Until the daemon accepts a
+        // non-forgeable plugin/session entitlement bound to a canonical
+        // worktree and branch, forwarding merge.add would widen this
+        // plugin grant to local-admin authority.
+        Err(RpcError::new(
+            RpcErrorCode::Denied,
+            "plugin merge.add is disabled until the daemon can authorize a canonical worktree and branch for this plugin session",
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -1159,7 +1173,9 @@ fn drain_with_responder(
                     continue;
                 }
                 match event {
-                    SessionEvent::Message(m) => damage.merge(apply_message(state, &plugin, m)),
+                    SessionEvent::Message(m) => {
+                        damage.merge(apply_message_with(state, &plugin, m, &mut *responder))
+                    }
                     SessionEvent::Response(r) => {
                         let accepted = is_current
                             && state.plugins.get(&plugin).is_some_and(|entry| {
@@ -1202,7 +1218,7 @@ fn drain_with_responder(
                         tracing::warn!(target: "thegn::plugin", plugin = %plugin, "one-shot output truncated");
                     }
                     for m in run.messages {
-                        damage.merge(apply_message(state, &plugin, m));
+                        damage.merge(apply_message_with(state, &plugin, m, &mut *responder));
                     }
                 }
                 Err(e) => {
@@ -1635,7 +1651,19 @@ fn parse_register_contribution(params: serde_json::Value) -> Result<Contribution
 
 /// Apply one verb from a plugin. Lifecycle/contribution changes are structural;
 /// view updates are classified once the entire drain has been coalesced.
+#[cfg(test)]
 fn apply_message(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> PluginDamage {
+    apply_message_with(state, plugin, msg, &mut respond)
+}
+
+/// Apply one plugin verb with an explicit response sink, so a drain's responder sees
+/// every answer (the production sink writes to the plugin's session).
+fn apply_message_with(
+    state: &mut PluginsState,
+    plugin: &str,
+    msg: RpcMessage,
+    responder: &mut dyn FnMut(&PluginEntry, RpcResponse),
+) -> PluginDamage {
     let Some(verb) = HostVerb::ALL
         .iter()
         .copied()
@@ -1643,7 +1671,7 @@ fn apply_message(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> Plu
     else {
         tracing::debug!(target: "thegn::plugin", plugin = %plugin, method = %msg.method, "unknown method");
         if let (Some(id), Some(entry)) = (msg.id, state.plugins.get(plugin)) {
-            respond(
+            responder(
                 entry,
                 RpcResponse::err(
                     id,
@@ -1663,14 +1691,14 @@ fn apply_message(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> Plu
     if let Err(error) = host_verb_check(&entry.plugin.spec, verb) {
         tracing::debug!(target: "thegn::plugin", plugin = %plugin, verb = verb.method_name(), error = %error.message, "verb rejected by support contract");
         if let Some(id) = msg.id {
-            respond(entry, RpcResponse::err(id, error));
+            responder(entry, RpcResponse::err(id, error));
         }
         return PluginDamage::None;
     }
     // host.call needs `&mut state` for the lazy dispatcher, so it is handled
     // before the per-entry borrow below.
     if verb == HostVerb::HostCall {
-        return apply_host_call(state, plugin, msg);
+        return apply_host_call_with(state, plugin, msg, responder);
     }
     let pid = PluginId::new(plugin);
     if verb == HostVerb::Update && params_has_rows(&msg.params) {
@@ -1689,7 +1717,7 @@ fn apply_message(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> Plu
                 Ok(_) => RpcResponse::ok(id, serde_json::Value::Null),
                 Err(error) => RpcResponse::err(id, error),
             };
-            respond(entry, response);
+            responder(entry, response);
         }
         return damage;
     }
@@ -1777,7 +1805,7 @@ fn apply_message(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> Plu
                 Ok(value) => RpcResponse::ok(id, value),
                 Err(error) => RpcResponse::err(id, error),
             };
-            respond(entry, response);
+            responder(entry, response);
         }
         return PluginDamage::None;
     }
@@ -1836,8 +1864,17 @@ fn apply_message(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> Plu
                 .map(serde_json::from_value)
                 .unwrap_or_else(|| Ok(Vec::new()));
             match kinds {
-                Ok(kinds) => subscribe_kinds(&mut entry.runtime, pid, kinds)
-                    .map(|()| serde_json::Value::Null),
+                Ok(kinds) => {
+                    let can_receive_scan = entry.contributions.iter().any(|contribution| {
+                        contribution.extension_point == ExtensionPoint::WorktreeField
+                            && serde_json::from_value::<WorktreeFieldCaps>(
+                                contribution.caps.clone(),
+                            )
+                            .is_ok()
+                    });
+                    subscribe_kinds(&mut entry.runtime, pid, kinds, can_receive_scan)
+                        .map(|()| serde_json::Value::Null)
+                }
                 Err(e) => Err(RpcError::new(
                     RpcErrorCode::Invalid,
                     format!("bad events list: {e}"),
@@ -1943,7 +1980,7 @@ fn apply_message(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> Plu
             Ok(v) => RpcResponse::ok(id, v),
             Err(e) => RpcResponse::err(id, e),
         };
-        respond(entry, resp);
+        responder(entry, resp);
     } else if let Err(e) = outcome {
         tracing::debug!(target: "thegn::plugin", plugin = %plugin, verb = verb.method_name(), error = %e.message, "verb failed");
     }
@@ -1962,12 +1999,33 @@ fn subscribe_kinds(
     runtime: &mut PluginRuntime,
     plugin: PluginId,
     kinds: Vec<EventKind>,
+    can_receive_scan: bool,
 ) -> Result<(), RpcError> {
+    if kinds.is_empty() {
+        return Err(RpcError::new(
+            RpcErrorCode::Invalid,
+            "subscribe requires at least one supported event",
+        ));
+    }
     if kinds.len() > MAX_SUBSCRIPTIONS_PER_PLUGIN {
         return Err(RpcError::new(
             RpcErrorCode::RateLimited,
             format!("subscription list exceeds {MAX_SUBSCRIPTIONS_PER_PLUGIN} events"),
         ));
+    }
+    for kind in &kinds {
+        if kind != &EventKind::Custom(thegn_core::plugin_api::WORKTREE_SCANNED_EVENT.into()) {
+            return Err(RpcError::new(
+                RpcErrorCode::Unsupported,
+                "subscribe only supports host event thegn.worktree_scanned",
+            ));
+        }
+        if !can_receive_scan {
+            return Err(RpcError::new(
+                RpcErrorCode::Denied,
+                "thegn.worktree_scanned requires an accepted WorktreeField contribution",
+            ));
+        }
     }
     for kind in kinds {
         if !runtime
@@ -1989,7 +2047,17 @@ fn subscribe_kinds(
 
 /// `host.call`: scope-check on the loop, dispatch on the dispatcher thread,
 /// answer directly through the plugin's writer.
+#[cfg(test)]
 fn apply_host_call(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> PluginDamage {
+    apply_host_call_with(state, plugin, msg, &mut respond)
+}
+
+fn apply_host_call_with(
+    state: &mut PluginsState,
+    plugin: &str,
+    msg: RpcMessage,
+    responder: &mut dyn FnMut(&PluginEntry, RpcResponse),
+) -> PluginDamage {
     let feed_admission = (param_str(&msg.params, "cap").as_deref() == Some("events.subscribe"))
         .then(|| feed_subscription_admission(state, plugin));
     let Some(entry) = state.plugins.get_mut(plugin) else {
@@ -2005,7 +2073,7 @@ fn apply_host_call(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> P
         return PluginDamage::None;
     };
     let Some(cap) = param_str(&msg.params, "cap") else {
-        respond(
+        responder(
             entry,
             RpcResponse::err(id, RpcError::new(RpcErrorCode::Invalid, "missing cap")),
         );
@@ -2018,7 +2086,7 @@ fn apply_host_call(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> P
         .unwrap_or(serde_json::Value::Null);
     if let Err(e) = authorize_host_call(entry, &cap, &params) {
         tracing::debug!(target: "thegn::plugin", plugin = %plugin, cap = %cap, error = %e.message, "host.call denied");
-        respond(entry, RpcResponse::err(id, e));
+        responder(entry, RpcResponse::err(id, e));
         return PluginDamage::None;
     }
     let audit = (entry.runtime.generation(), entry.runtime.last_audit_seq());
@@ -2027,11 +2095,11 @@ fn apply_host_call(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> P
     // notifications, and the host.call itself is acknowledged immediately.
     if cap == "events.subscribe" {
         match feed_admission.expect("events.subscribe admission was computed") {
-            Ok(false) => respond(
+            Ok(false) => responder(
                 entry,
                 RpcResponse::ok(id, serde_json::json!({ "subscribed": true })),
             ),
-            Err(error) => respond(entry, RpcResponse::err(id, error)),
+            Err(error) => responder(entry, RpcResponse::err(id, error)),
             Ok(true) => {
                 let subscription = if claim_feed_subscription(entry) {
                     let sink = Box::new(move |payload: &serde_json::Value| {
@@ -2047,7 +2115,7 @@ fn apply_host_call(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> P
                     });
                     state.feed_hub.subscribe(sink)
                 } else {
-                    respond(
+                    responder(
                         entry,
                         RpcResponse::ok(id, serde_json::json!({ "subscribed": true })),
                     );
@@ -2056,12 +2124,12 @@ fn apply_host_call(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> P
                 match subscription {
                     Ok(subscription) => {
                         entry.feed_sub = Some(subscription);
-                        respond(
+                        responder(
                             entry,
                             RpcResponse::ok(id, serde_json::json!({ "subscribed": true })),
                         );
                     }
-                    Err(crate::plugins::feed_hub::SubscribeError::Full) => respond(
+                    Err(crate::plugins::feed_hub::SubscribeError::Full) => responder(
                         entry,
                         RpcResponse::err(
                             id,
@@ -2073,7 +2141,7 @@ fn apply_host_call(state: &mut PluginsState, plugin: &str, msg: RpcMessage) -> P
                     ),
                     Err(crate::plugins::feed_hub::SubscribeError::Spawn(error)) => {
                         tracing::warn!(target: "thegn::plugin", plugin = %plugin, %error, "feed hub could not start");
-                        respond(
+                        responder(
                             entry,
                             RpcResponse::err(
                                 id,
@@ -2717,8 +2785,32 @@ mod tests {
         )
         .expect("resident fixture starts");
 
-        let mut state = state_with(vec![spec("p", Vec::new(), vec![Scope::Read])]);
+        let mut state = state_with(vec![spec("p", Vec::new(), vec![Scope::Read, Scope::Git])]);
         state.plugins.get_mut("p").expect("plugin entry").writer = Some(session.writer());
+
+        assert!(matches!(
+            apply_host_call(
+                &mut state,
+                "p",
+                RpcMessage {
+                    id: Some(0),
+                    method: "host.call".into(),
+                    params: serde_json::json!({
+                        "cap": "merge.add",
+                        "params": { "worktree": "wt-a", "branch": "feature" }
+                    }),
+                },
+            ),
+            PluginDamage::None
+        ));
+        assert!(
+            state.dispatcher.is_none(),
+            "denied merge.add must not start the generic control dispatcher"
+        );
+        let audit = state.plugins["p"].runtime.audit_log().last().unwrap();
+        assert_eq!(audit.decision, AuditDecision::Denied);
+        assert_eq!(audit.target.as_deref(), Some("wt-a"));
+        assert_eq!(audit.session, Some(1));
 
         for id in [1, 2] {
             assert!(matches!(
@@ -3501,6 +3593,19 @@ mod tests {
                     .and_then(Capability::parse)
             })
             .collect::<Vec<_>>();
+        capabilities.extend(
+            thegn_core::capability::CATALOG
+                .iter()
+                .filter(|row| {
+                    row.surfaces
+                        .contains(thegn_core::capability::Surface::Plugin)
+                })
+                .filter(|row| {
+                    thegn_core::control::ScopeSet::of(&scopes)
+                        .allows(thegn_core::control::required_scope(row.verb))
+                })
+                .filter_map(|row| Capability::parse(&format!("control:{}", row.id))),
+        );
         capabilities.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         capabilities.dedup();
         PluginSpec {
@@ -3782,37 +3887,36 @@ mod tests {
     }
 
     #[test]
-    fn subscribe_verb_caps_custom_kinds_per_plugin() {
-        let mut state = state_with(vec![seg_spec("p")]);
-        let mut model = FrameModel::default();
-        for start in [0, 40] {
-            let events = (start..start + 40)
-                .map(|i| serde_json::to_value(EventKind::Custom(format!("custom-{i}"))).unwrap())
-                .collect::<Vec<_>>();
-            drain_one(
-                &mut state,
-                &mut model,
-                PluginMsg::Event {
-                    session: 1,
-                    plugin: "p".into(),
-                    event: SessionEvent::Message(msg(
-                        "subscribe",
-                        serde_json::json!({ "events": events }),
-                    )),
-                },
-            );
-        }
-        assert_eq!(
-            state.plugins["p"].runtime.subscriptions().len(),
-            MAX_SUBSCRIPTIONS_PER_PLUGIN
-        );
+    fn subscribe_only_accepts_supported_host_scan_event_for_eligible_plugins() {
+        let spec = row_spec("p", "branch");
+        let negotiated = thegn_svc::plugin::loader::negotiate(&spec).unwrap();
+        let mut runtime = PluginRuntime::new(negotiated);
+        let plugin = PluginId::new("p");
+        let scan = EventKind::Custom(thegn_core::plugin_api::WORKTREE_SCANNED_EVENT.into());
 
-        subscribe_kinds(
-            &mut state.plugins.get_mut("p").unwrap().runtime,
-            PluginId::new("p"),
-            vec![EventKind::Custom("custom-0".into())],
-        )
-        .expect("an existing subscription is accepted at the cap");
+        subscribe_kinds(&mut runtime, plugin.clone(), vec![scan.clone()], true)
+            .expect("eligible row plugin can subscribe to host scan events");
+        subscribe_kinds(&mut runtime, plugin.clone(), vec![scan.clone()], true)
+            .expect("duplicate subscription is idempotent");
+        assert_eq!(runtime.subscriptions().len(), 1);
+        assert_eq!(
+            subscribe_kinds(&mut runtime, plugin.clone(), vec![EventKind::Timer], true)
+                .unwrap_err()
+                .code,
+            RpcErrorCode::Unsupported
+        );
+        assert_eq!(
+            subscribe_kinds(&mut runtime, plugin.clone(), vec![scan.clone()], false)
+                .unwrap_err()
+                .code,
+            RpcErrorCode::Denied
+        );
+        assert_eq!(
+            subscribe_kinds(&mut runtime, plugin, Vec::new(), true)
+                .unwrap_err()
+                .code,
+            RpcErrorCode::Invalid
+        );
     }
 
     fn subscribe_scanned(state: &mut PluginsState, plugin: &str) {
@@ -3836,6 +3940,51 @@ mod tests {
             )),
             "a plain string event name subscribes the custom kind"
         );
+    }
+
+    #[test]
+    fn subscribe_wire_request_accepts_only_an_eligible_host_event() {
+        let mut state = state_with(vec![row_spec("row", "branch"), seg_spec("plain")]);
+        let mut model = FrameModel::default();
+        let (tx, mut rx) = crate::plugins::plugin_channel();
+        for (plugin, line) in [
+            (
+                "row",
+                r#"{"id":51,"method":"subscribe","params":{"events":["thegn.worktree_scanned"]}}"#,
+            ),
+            (
+                "plain",
+                r#"{"id":52,"method":"subscribe","params":{"events":["thegn.worktree_scanned"]}}"#,
+            ),
+        ] {
+            tx.send(PluginMsg::Event {
+                session: 1,
+                plugin: plugin.into(),
+                event: SessionEvent::Message(
+                    serde_json::from_str(line).expect("public subscribe wire request"),
+                ),
+            })
+            .unwrap();
+        }
+        drop(tx);
+
+        let mut responses = Vec::new();
+        drain_with_responder(&mut rx, &mut state, &mut model, None, &mut |_, response| {
+            responses.push(response)
+        });
+
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0].id, 51);
+        assert!(responses[0].error.is_none());
+        assert!(state.plugins["row"].runtime.subscriptions().contains(&(
+            PluginId::new("row"),
+            EventKind::Custom(WORKTREE_SCANNED_EVENT.into())
+        )));
+        assert_eq!(responses[1].id, 52);
+        let error = responses[1].error.as_ref().expect("typed denial");
+        assert_eq!(error.code, RpcErrorCode::Denied);
+        assert!(error.message.contains("WorktreeField"));
+        assert!(state.plugins["plain"].runtime.subscriptions().is_empty());
     }
 
     /// Models the svc writer's keyed replacement (owned and tested by
@@ -3938,7 +4087,19 @@ mod tests {
         for id in ["a", "b"] {
             state.plugins.get_mut(id).unwrap().writer = Some(session.writer());
         }
-        subscribe_scanned(&mut state, "b");
+        // The wire refuses a subscription without a WorktreeField contribution,
+        // so install it on the runtime directly to exercise the host's own
+        // eligibility filter.
+        state
+            .plugins
+            .get_mut("b")
+            .unwrap()
+            .runtime
+            .subscribe(
+                PluginId::new("b"),
+                EventKind::Custom(WORKTREE_SCANNED_EVENT.into()),
+            )
+            .unwrap();
         let mut queue = KeyedQueue::new(8);
 
         assert!(!has_scan_subscriber(&state));
@@ -4607,6 +4768,18 @@ mod tests {
             ]));
             assert_eq!(apply_row_update(&mut state, "p", &ok), Ok(true));
         }
+    }
+
+    #[test]
+    fn api_06_plugin_localized_row_text_survives_runtime_update() {
+        let mut state = state_with(vec![row_spec("p", "ci")]);
+        let supplied_text = "作業完了: 100%";
+        let update = row_params(serde_json::json!([
+            {"worktree": "main", "text": supplied_text, "role": "Good"}
+        ]));
+
+        assert_eq!(apply_row_update(&mut state, "p", &update), Ok(true));
+        assert_eq!(row_value(&state, "main").unwrap().text, supplied_text);
     }
 
     #[test]
@@ -5514,7 +5687,7 @@ mod tests {
     }
 
     #[test]
-    fn scope_check_denies_dispatches_and_flags_unknown_caps() {
+    fn host_call_authorization_checks_scopes_capabilities_and_surfaces() {
         // No scopes → Denied.
         let bare = seg_spec("p");
         let err = host_call_check(&bare, "sessions.list").unwrap_err();
@@ -5541,6 +5714,23 @@ mod tests {
         // A write cap needs the write scope: denied for a read-only plugin.
         let err = host_call_check(&read, "sessions.kill").unwrap_err();
         assert_eq!(err.code, RpcErrorCode::Denied);
+        let mut undeclared = read.clone();
+        undeclared
+            .manifest
+            .capabilities
+            .retain(|cap| cap.as_str() != "control:sessions.list");
+        assert!(undeclared.scope_set().allows(Scope::Read));
+        let err = host_call_check(&undeclared, "sessions.list").unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::Denied);
+        assert!(err.message.contains("was not declared"), "{err:?}");
+        let (mut entry, _) = build_entry(loaded_state(undeclared));
+        let err =
+            authorize_host_call(&mut entry, "sessions.list", &serde_json::Value::Null).unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::Denied);
+        assert_eq!(
+            entry.runtime.audit_log().last().unwrap().decision,
+            AuditDecision::Denied
+        );
         // Exec is independent from both write and surface capabilities.
         for scopes in [vec![Scope::Read], vec![Scope::Write], vec![Scope::Git]] {
             let without_exec = spec("p", Vec::new(), scopes);
@@ -5568,19 +5758,19 @@ mod tests {
     }
 
     #[test]
-    fn merge_add_audit_records_only_its_worktree_target_for_allowed_and_denied_calls() {
+    fn merge_add_audit_records_only_its_worktree_target_when_denied() {
         let target = serde_json::json!({ "worktree": "wt-a" });
         let git = spec("p", Vec::new(), vec![Scope::Git]);
-        let (mut allowed, _) = build_entry(loaded_state(git));
-        authorize_host_call(&mut allowed, "merge.add", &target).unwrap();
-        let audit = allowed.runtime.audit_log().last().unwrap();
-        assert_eq!(audit.decision, AuditDecision::Granted);
+        let (mut denied, _) = build_entry(loaded_state(git));
+        assert!(authorize_host_call(&mut denied, "merge.add", &target).is_err());
+        let audit = denied.runtime.audit_log().last().unwrap();
+        assert_eq!(audit.decision, AuditDecision::Denied);
         assert_eq!(audit.target.as_deref(), Some("wt-a"));
 
         let bare = seg_spec("p");
-        let (mut denied, _) = build_entry(loaded_state(bare));
-        assert!(authorize_host_call(&mut denied, "merge.add", &target).is_err());
-        let audit = denied.runtime.audit_log().last().unwrap();
+        let (mut under_scoped, _) = build_entry(loaded_state(bare));
+        assert!(authorize_host_call(&mut under_scoped, "merge.add", &target).is_err());
+        let audit = under_scoped.runtime.audit_log().last().unwrap();
         assert_eq!(audit.decision, AuditDecision::Denied);
         assert_eq!(audit.target.as_deref(), Some("wt-a"));
 
@@ -5596,14 +5786,16 @@ mod tests {
     }
 
     #[test]
-    fn merge_add_requires_git_scope_not_naked_merge_scope() {
+    fn plugin_merge_add_is_denied_even_with_git_or_merge_scope() {
         let merge = spec("p", Vec::new(), vec![Scope::MergeAdd]);
         assert_eq!(
             host_call_check(&merge, "merge.add").unwrap_err().code,
             RpcErrorCode::Denied
         );
         let git = spec("p", Vec::new(), vec![Scope::Git]);
-        assert!(host_call_check(&git, "merge.add").is_ok());
+        let error = host_call_check(&git, "merge.add").unwrap_err();
+        assert_eq!(error.code, RpcErrorCode::Denied);
+        assert!(error.message.contains("canonical worktree and branch"));
     }
 
     #[test]
@@ -5618,37 +5810,42 @@ mod tests {
             serde_json::json!({ "Worktree": "wt-a" }),
             serde_json::json!(null),
         ] {
-            authorize_host_call(&mut entry, "merge.add", &params).unwrap();
+            assert!(authorize_host_call(&mut entry, "merge.add", &params).is_err());
             let audit = entry.runtime.audit_log().last().unwrap();
-            assert_eq!(audit.decision, AuditDecision::Granted);
-            assert_eq!(audit.target, None);
+            assert_eq!(audit.decision, AuditDecision::Denied);
+            assert_eq!(
+                audit.target.as_deref(),
+                params.get("worktree").and_then(serde_json::Value::as_str)
+            );
         }
     }
 
     #[test]
-    fn merge_add_ambient_two_worktrees_audit_their_own_targets_in_order() {
+    fn plugin_merge_add_denial_audits_explicit_targets_without_dispatching() {
         let git = spec("p", Vec::new(), vec![Scope::Git]);
         let (mut entry, _) = build_entry(loaded_state(git));
+        entry.session = Some(7);
 
-        authorize_host_call(
-            &mut entry,
-            "merge.add",
-            &serde_json::json!({ "worktree": "wt-a", "cwd": "/wt-b" }),
-        )
-        .unwrap();
-        authorize_host_call(
-            &mut entry,
-            "merge.add",
-            &serde_json::json!({ "worktree": "wt-b", "cwd": "/wt-a" }),
-        )
-        .unwrap();
+        for (worktree, ambient_focus) in [("wt-a", "wt-b"), ("wt-b", "wt-a")] {
+            let error = authorize_host_call(
+                &mut entry,
+                "merge.add",
+                &serde_json::json!({ "worktree": worktree, "active": ambient_focus }),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, RpcErrorCode::Denied);
+        }
 
         let log = entry.runtime.audit_log();
         let n = log.len();
-        assert_eq!(log[n - 2].decision, AuditDecision::Granted);
-        assert_eq!(log[n - 1].decision, AuditDecision::Granted);
+        assert_eq!(log[n - 2].decision, AuditDecision::Denied);
+        assert_eq!(log[n - 1].decision, AuditDecision::Denied);
         assert_eq!(log[n - 2].target.as_deref(), Some("wt-a"));
         assert_eq!(log[n - 1].target.as_deref(), Some("wt-b"));
+        assert_eq!(log[n - 2].plugin.as_str(), "p");
+        assert_eq!(log[n - 1].plugin.as_str(), "p");
+        assert_eq!(log[n - 2].session, Some(7));
+        assert_eq!(log[n - 1].session, Some(7));
         assert!(log[n - 2].seq < log[n - 1].seq);
     }
 
@@ -5658,12 +5855,14 @@ mod tests {
         let (mut entry, _) = build_entry(loaded_state(git));
         entry.session = Some(7);
 
-        authorize_host_call(
-            &mut entry,
-            "merge.add",
-            &serde_json::json!({ "worktree": "wt-a" }),
-        )
-        .unwrap();
+        assert!(
+            authorize_host_call(
+                &mut entry,
+                "merge.add",
+                &serde_json::json!({ "worktree": "wt-a" }),
+            )
+            .is_err()
+        );
         assert_eq!(entry.runtime.audit_log().last().unwrap().session, Some(7));
 
         entry.session = Some(8);
@@ -5680,36 +5879,39 @@ mod tests {
         let git = spec("p", Vec::new(), vec![Scope::Git]);
         let (mut entry, _) = build_entry(loaded_state(git));
 
-        authorize_host_call(
-            &mut entry,
-            "merge.add",
-            &serde_json::json!({ "worktree": "wt-a" }),
-        )
-        .unwrap();
+        assert!(
+            authorize_host_call(
+                &mut entry,
+                "merge.add",
+                &serde_json::json!({ "worktree": "wt-a" }),
+            )
+            .is_err()
+        );
 
         assert_eq!(entry.runtime.audit_log().last().unwrap().session, None);
     }
 
     #[test]
-    fn merge_add_ambient_route_forwards_the_plugin_params_unchanged() {
-        let (method, path, body) = crate::cmd::api::resolve_call(
-            "merge.add",
-            serde_json::json!({ "worktree": "wt-b", "cwd": "/ambient" }),
-        )
-        .unwrap();
-        assert_eq!(method, "POST");
-        assert_eq!(path, "/v1/merge/add");
-        assert_eq!(
-            body,
-            Some(serde_json::json!({ "worktree": "wt-b", "cwd": "/ambient" }))
-        );
+    fn plugin_merge_add_targets_are_denied_including_stale_or_missing_targets() {
+        let git = spec("p", Vec::new(), vec![Scope::Git]);
+        let (mut entry, _) = build_entry(loaded_state(git));
 
-        let (_, _, body) =
-            crate::cmd::api::resolve_call("merge.add", serde_json::json!({})).unwrap();
-        assert_eq!(body, Some(serde_json::json!({})));
-        assert!(
-            crate::cmd::api::resolve_call("merge.add", serde_json::json!("not an object")).is_err()
-        );
+        for params in [
+            serde_json::json!({ "worktree": "/deleted/worktree", "branch": "feature" }),
+            serde_json::json!({ "worktree": "/registered/worktree", "branch": "feature" }),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(
+                authorize_host_call(&mut entry, "merge.add", &params)
+                    .unwrap_err()
+                    .code,
+                RpcErrorCode::Denied
+            );
+            assert_eq!(
+                entry.runtime.audit_log().last().unwrap().decision,
+                AuditDecision::Denied
+            );
+        }
     }
 
     #[test]
@@ -5791,28 +5993,77 @@ mod tests {
     }
 
     #[test]
-    fn io_request_is_refused_at_dispatch_without_an_audit_entry() {
+    fn reserved_host_value_verb_is_refused_with_a_reserved_reason() {
+        // Nothing seeds host values, so the verb must not answer `null` as if
+        // it had looked something up.
+        let refusal = host_verb_check(&seg_spec("p"), HostVerb::HostValue)
+            .expect_err("reserved host.value must be refused before dispatch");
+        assert_eq!(refusal.code, RpcErrorCode::Unsupported);
+        assert!(refusal.message.contains("host.value"));
+        assert!(refusal.message.contains("reserved"));
+    }
+
+    #[test]
+    fn emit_wire_request_is_refused_without_a_success_shaped_noop() {
         let mut state = state_with(vec![seg_spec("p")]);
         let mut model = FrameModel::default();
         let (tx, mut rx) = crate::plugins::plugin_channel();
+        let line = r#"{"id":41,"method":"emit","params":{"kind":"Timer","payload":{"tick":1}}}"#;
+        let request: RpcMessage = serde_json::from_str(line).expect("public wire request");
         tx.send(PluginMsg::Event {
             session: 1,
             plugin: "p".into(),
-            event: SessionEvent::Message(RpcMessage {
-                id: Some(31),
-                method: "io".into(),
-                params: serde_json::json!({
-                    "scheme": "network",
-                    "target": "https://example.com",
-                    "payload": null
-                }),
-            }),
+            event: SessionEvent::Message(request),
         })
         .unwrap();
         drop(tx);
 
-        drain_with_responder(&mut rx, &mut state, &mut model, None, &mut |_, _| {});
+        let mut responses = Vec::new();
+        drain_with_responder(&mut rx, &mut state, &mut model, None, &mut |_, response| {
+            responses.push(response)
+        });
 
+        assert_eq!(responses.len(), 1);
+        let error = responses[0].error.as_ref().expect("typed refusal");
+        assert_eq!(error.code, RpcErrorCode::Unsupported);
+        assert!(error.message.contains("emit"));
+        assert!(error.message.contains("reserved"));
+        assert!(state.plugins["p"].runtime.events().is_empty());
+    }
+
+    #[test]
+    fn reserved_io_and_host_value_wire_requests_return_typed_unsupported() {
+        let mut state = state_with(vec![seg_spec("p")]);
+        let mut model = FrameModel::default();
+        let (tx, mut rx) = crate::plugins::plugin_channel();
+        for line in [
+            r#"{"id":31,"method":"io","params":{"scheme":"network","target":"https://example.com","payload":null}}"#,
+            r#"{"id":32,"method":"host.value","params":{"key":"worktree.path"}}"#,
+        ] {
+            tx.send(PluginMsg::Event {
+                session: 1,
+                plugin: "p".into(),
+                event: SessionEvent::Message(
+                    serde_json::from_str(line).expect("public reserved-verb wire request"),
+                ),
+            })
+            .unwrap();
+        }
+        drop(tx);
+
+        let mut responses = Vec::new();
+        drain_with_responder(&mut rx, &mut state, &mut model, None, &mut |_, response| {
+            responses.push(response)
+        });
+
+        assert_eq!(responses.len(), 2);
+        for (response, (id, verb)) in responses.iter().zip([(31, "io"), (32, "host.value")]) {
+            assert_eq!(response.id, id);
+            let error = response.error.as_ref().expect("typed unsupported error");
+            assert_eq!(error.code, RpcErrorCode::Unsupported);
+            assert!(error.message.contains(verb));
+            assert!(error.message.contains("reserved"));
+        }
         assert!(state.plugins["p"].runtime.audit_log().is_empty());
     }
 
@@ -6777,11 +7028,12 @@ pub(crate) mod app_tests {
                 .len(),
             1
         );
-        assert!(
+        assert_eq!(
             app.lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .next_deadline()
-                .is_some()
+                .next_deadline(),
+            None,
+            "a hidden app request does not contribute a terminal poll deadline"
         );
         stop_test_session(&runtime, &supervisor, session);
         drop(_guard);

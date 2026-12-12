@@ -149,6 +149,9 @@ pub struct VpsRecord {
     /// Credential-free provider-account fingerprint; empty means legacy/unknown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub account: String,
+    /// Local worktree path associated with this sandbox, when known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worktree: String,
 }
 
 /// Whether `name` is a bake source name: the fixed prefix and exactly sixteen
@@ -514,8 +517,8 @@ pub fn reserve_at(
 /// [`reserve_at`] with an extra refusal `check` on the existing record, run
 /// under the same lock and against the same single strict read as the owner
 /// and account checks (so a caller's check cannot race a concurrent writer).
-/// The existing record is read (and `check` called) only when `rec` carries an
-/// owner or account; a `check` error is [`ReserveError::Store`].
+/// The existing record is read strictly once, and `check` is called when a
+/// record exists; a `check` error is [`ReserveError::Store`].
 pub fn reserve_checked_at(
     d: &Path,
     rec: &VpsRecord,
@@ -532,7 +535,7 @@ pub fn reserve_checked_at(
             ))
         })?;
     let _lock = lock_ledger(&root).map_err(ReserveError::Store)?;
-    if !rec.owner.is_empty() || !rec.account.is_empty() {
+    {
         let field = if rec.owner.is_empty() {
             "account"
         } else {
@@ -545,7 +548,6 @@ pub fn reserve_checked_at(
             )))
         })?;
         if let Some(existing) = existing {
-            check(&existing).map_err(ReserveError::Store)?;
             if !rec.owner.is_empty() && !existing.owner.is_empty() && existing.owner != rec.owner {
                 return Err(ReserveError::OwnedByOther {
                     name: rec.name.clone(),
@@ -559,6 +561,7 @@ pub fn reserve_checked_at(
                     name: rec.name.clone(),
                 });
             }
+            check(&existing).map_err(ReserveError::Store)?;
         }
     }
     let occupied = occupied_at(&root, scope, &rec.account).map_err(ReserveError::Store)?;
@@ -567,6 +570,32 @@ pub fn reserve_checked_at(
     }
     // Same lock still held: re-taking it from a second descriptor would self-deadlock.
     write_locked(&root, rec).map_err(ReserveError::Store)
+}
+
+/// Reserve capacity for a new provider create, refusing to replace any record
+/// already using the resource name. This keeps retries after an ambiguous
+/// provider response from issuing a second billable create under the same name.
+pub fn reserve_new_at(
+    d: &Path,
+    rec: &VpsRecord,
+    cap: usize,
+    scope: ReserveScope,
+) -> std::result::Result<(), ReserveError> {
+    reserve_checked_at(d, rec, cap, scope, |existing| {
+        anyhow::bail!(
+            "resource name {} already has a {} reservation; reconcile or destroy it before retrying",
+            existing.name,
+            existing.state
+        )
+    })
+}
+
+pub fn reserve_new(
+    rec: &VpsRecord,
+    cap: usize,
+    scope: ReserveScope,
+) -> std::result::Result<(), ReserveError> {
+    reserve_new_at(&dir(), rec, cap, scope)
 }
 
 /// A stable, versioned digest of the exact worktree path bytes.
@@ -827,6 +856,7 @@ mod tests {
             created_at: 1_700_000_000,
             owner: String::new(),
             account: String::new(),
+            worktree: String::new(),
         }
     }
 
@@ -1514,6 +1544,38 @@ mod tests {
         assert_eq!(reserved, 3);
         assert_eq!(refused, 9);
         assert_eq!(list_at(&dir).len(), 3);
+    }
+
+    #[test]
+    fn new_create_reservation_refuses_an_existing_ambiguous_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = rec("tg-a-x1", "creating");
+        reserve_new_at(tmp.path(), &first, 5, ReserveScope::All).unwrap();
+
+        let retry = rec("tg-a-x1", "creating");
+        let error = reserve_new_at(tmp.path(), &retry, 5, ReserveScope::All)
+            .expect_err("an unresolved create must not be overwritten");
+        assert!(matches!(error, ReserveError::Store(_)));
+        assert_eq!(read_at(tmp.path(), "tg-a-x1"), Some(first));
+    }
+
+    #[test]
+    fn new_create_reservation_reports_owner_conflicts_before_duplicate_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing = VpsRecord {
+            owner: worktree_owner(b"/worktree/owner-a"),
+            ..rec("tg-a-x1", "creating")
+        };
+        reserve_new_at(tmp.path(), &existing, 5, ReserveScope::All).unwrap();
+
+        let candidate = VpsRecord {
+            owner: worktree_owner(b"/worktree/owner-b"),
+            ..rec("tg-a-x1", "creating")
+        };
+        assert!(matches!(
+            reserve_new_at(tmp.path(), &candidate, 5, ReserveScope::All),
+            Err(ReserveError::OwnedByOther { name }) if name == "tg-a-x1"
+        ));
     }
 
     #[test]

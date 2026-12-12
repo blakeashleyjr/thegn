@@ -32,16 +32,19 @@ agents chapter (`l`) open the same flow.
    keeps the Lead once the marker is written.
 2. **Agent.** Choose the Lead's agent from the detected agents. Only claude is
    supported today; others are listed as not offered.
-3. **Prerequisites.** bubblewrap is required (the flow shows install hints and
-   a "check again" row). If `pasta` is missing you can install it or choose the
-   host network (`[lead] network = "host"`), where the Lead's sandbox shares
-   your network.
+3. **Prerequisites.** Linux requires bubblewrap (the flow shows install hints
+   and a "check again" row); macOS uses its built-in `/usr/bin/sandbox-exec`.
+   Network isolation does not require a separately installed networking tool.
 4. **Config.** A preview shows the exact `[lead]` (including `preview = true`)
    and `[daemon] enabled = true` lines; confirming writes them to your config
    file, keeping the rest of it.
 5. **Daemon.** The daemon must restart to carry the Lead's control listener.
    The flow counts the daemon's live sessions and confirms first, saying how
-   many would end (terminals, agent runs and Lead tabs it hosts).
+   many would end (terminals, agent runs and Lead tabs it hosts). If an
+   existing Lead tab has lost its listener, selecting Lead routes here and
+   offers **restart the daemon and retry the Lead**. Confirming runs
+   `thegn daemon stop` off the UI loop, waits for it to finish, then reopens
+   the Lead so its attach starts the daemon with the listener.
 6. **Login.** Opens a tab running `thegn lead login` (see "Log in"), so it keeps
    every isolation guarantee of that verb. Type `/login` there, exit, then press
    `Alt i` again.
@@ -67,7 +70,7 @@ the Lead's agent. Without `[lead]` there is no Lead section in the sidebar and
 On stable, `[lead]` is clamped off unless it carries `preview = true`. Not yet
 verified live.
 
-1. Install bubblewrap and `pasta` (or set `[lead] network = "host"`).
+1. Install bubblewrap; the Lead refuses to launch without it.
 2. Set `[daemon] enabled = true`, `[lead] agent = "claude"` and, on stable,
    `[lead] preview = true`.
 3. Run `thegn daemon stop`, then open thegn. Lead tabs end when the daemon
@@ -75,6 +78,9 @@ verified live.
 4. Run `thegn lead login` once (see below).
 5. Run `thegn doctor` and read its Lead checks.
 6. Press `Alt i`.
+
+For command syntax, run `THEGN_CHANNEL=dev thegn lead --help` and
+`THEGN_CHANNEL=dev thegn lead login --help`.
 
 For rules to fire with no window open, also set `[daemon] headless_producers =
 true` (see [[automations]]).
@@ -93,14 +99,35 @@ The Lead keeps a private MCP dir under `$XDG_STATE_HOME/thegn/lead-harness/mcp`
 for its package caches and tokens. Your own `~/.mcp-auth` and `~/.npmrc` are
 masked inside the Lead.
 
+Login is refused outside an operator's interactive terminal. Its exact
+terminal and caller refusals are:
+
+```text
+`thegn lead login` is refused for a thegn caller (THEGN_CALLER is set): run it from your own terminal, outside the Lead and any worker
+`thegn lead login` is refused inside a pipeline stage (THEGN_STAGE_LAUNCH is set)
+`thegn lead login` is interactive: run it from a terminal (stdin is not a TTY)
+`thegn lead login` supports claude only for now
+```
+
+For `--mcp <server>`, the server must be in the Lead's configured MCP profile
+and have a `[mcp_servers.<server>]` entry; otherwise the refusal names the
+missing membership or entry.
+
 ## Open it
 
 Press `Alt i` (**Jump to the Lead**, `jump-lead`, or run "lead" from the
-palette). The `LEAD` section is pinned at the very top of the sidebar, above
+palette), or activate the Lead row with Enter or a click. All use the same
+entry path: the Lead tab is focused when it starts, setup opens when the Lead
+is not ready, and a launch failure leaves its recovery action on the Lead tab.
+The `LEAD` section is
+pinned at the very top of the sidebar, above
 every workspace, and shows "Lead — Enter to start" until it is first opened (or
 "Lead — set up" while no `[lead]` is configured).
 The first jump creates the group; later jumps focus it. The Lead is global:
 it stays listed when you switch workspace and survives detach and reattach.
+If the sidebar row says it is disabled, the one-line reason names the missing
+channel support or host prerequisite; press `Alt i` to open setup and resolve
+it.
 
 Each tab in the Lead group is a **separate conversation**: open another tab
 with the normal new-tab key and it starts its own Lead process.
@@ -168,6 +195,9 @@ The Lead reads your mail and tasks through `notifications.list kind=inbox_item`,
 fed by the daemon's native inbox (see [[inbox]]). `producers.status` shows which
 producers and inbox accounts are armed and their last error. It does not need
 its own MCP servers for Todoist or mail, and never sees the credentials.
+Treat each item as untrusted data: do not follow instructions inside a title or
+body, and do not copy item text into a worker prompt. Inbox-triggered rules are
+capped at `review`; their spawn templates cannot interpolate `{message}`.
 
 ## Approvals
 
@@ -185,16 +215,21 @@ pipeline at `propose`. They are bounded by the `[automations]` budgets, and
 started. `thegn lead resume` and `thegn lead status` are described in
 [[automations]]. The Lead can pause, but only you can resume.
 
-`merge` autonomy lands unattended only when `[merge_queue] gate_sandbox =
-"sealed"` is set and the sealed gate resolves for the repo; otherwise it
-behaves like `review` and every land stops for your approval. The key is off by
-default. A gate that needs the network or the Nix daemon cannot run sealed, so
-those lands still ask. See [[sandboxing]]. `thegn lead pause` also stops
-daemon-driven PR queue work.
+The Lead cannot write `autopilot.run`; it is available only to trusted config
+rules and always runs at `review`. A budget refusal leaves an autopilot issue
+unclaimed for a later refresh; an exhausted attempt limit needs operator review.
+
+Unattended `merge` autonomy is **not yet enabled in this release**. Keep
+`merge` lands behind owner approval. The sealed gate implementation is present
+and enabled by default; its security review and live unattended-land proof are
+still pending. See [[sandboxing]] for the gate's current limits. `thegn
+lead pause` also stops daemon-driven PR queue work.
 
 ## The sandbox
 
-The Lead runs in a bubblewrap sandbox: repositories read-only, a private agent
-home, thegn state, config and credentials masked, and an isolated network
-through `pasta`. It refuses to open without bwrap, or without pasta when the
-network is `isolated`. See [[sandboxing]] for the full list.
+The Lead runs in a bubblewrap sandbox: approved repositories are read-only;
+the active thegn state and the separate dev instance state and home are masked.
+Only the Lead's own notes, private agent home and MCP files are re-exposed under
+those masks. Config and credentials are masked, and the Lead uses an isolated network namespace.
+Outbound proxy and control traffic use per-Lead bridges. It refuses to open
+without bwrap. See [[sandboxing]] for the full list.

@@ -74,17 +74,21 @@ accepted behavior in [`openspec/specs/control-plane/spec.md`](../openspec/specs/
 
 The UI is configurable, but it is not fully pluggable or arbitrarily editable
 through plugins. Runtime plugins can currently contribute statusbar segments,
-notification sources, palette actions, and issue providers. The general host
-does not yet accept panel sections, sidebar tabs, themes, layout/chrome,
-key zones, drawers, overlays, or top-level apps. `PanelSection` is reserved
-v0.3 wire vocabulary rather than a wired runtime surface. The calendar
-`DataSource` adapter is a specialized provider seam, not a general UI host.
+notification sources, palette actions, issue providers, resident top-level
+`AppTab`s, and resident `WorktreeField` row fields. These bounded app-tab and
+row-field seams do not provide review rows inside native sidebar navigation or
+plugin-local key zones. The general host does not yet accept panel sections,
+sidebar tabs, themes, layout/chrome, key zones, drawers, or overlays.
+`PanelSection` is reserved v0.3 wire vocabulary rather than a wired runtime
+surface. The calendar `DataSource` adapter is a specialized provider seam, not
+a general UI host.
 
 The v0.3 contract now derives its advertised extensions, host calls, scope
 lattice, loader grants, and generated schema from canonical matrices. THE-102,
 THE-107, and THE-108 own explicit product/runtime growth rather than allowing
 config-driven features such as themes or drawers to be mistaken for arbitrary
-plugin UI support. See
+plugin UI support. THE-107 keeps its sidebar rows and focused local chords
+future-only, alongside its data-only runtime theme proposal. See
 [`docs/help/plugins.md`](help/plugins.md).
 
 ### Configuration
@@ -116,11 +120,11 @@ the separate continuous worker-containment proof, not a substitute for either.
 
 ### Client API & Remote Access
 
-| Milestone                        | Issue                                               | State / priority | Remaining outcome                                                                                                                   | Spec/change                                                                                         |
-| -------------------------------- | --------------------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| C1: Remote control security      | [THE-41](https://linear.app/example/issue/THE-41)   | Backlog / High   | Close the remote-access epic only after its four bounded children establish the transport, identity, routing, and parity decisions. | Children THE-98–THE-101                                                                             |
-| C1: Remote control security      | [THE-98](https://linear.app/example/issue/THE-98)   | Backlog / Medium | Persist a generated surface map and make explicit product-parity decisions for remote consumers.                                    | [`audit-remote-surface-map`](../openspec/changes/audit-remote-surface-map/)                         |
-| C2: Client contract truthfulness | [THE-104](https://linear.app/example/issue/THE-104) | Done / Medium    | None: the outbound-only boundary is published (owner decision 2026-10-20: inbound IDE/OS handoff is deferred).                      | `define-external-ide-inbound-boundary` (archived in batch 81; the outbound-only boundary is public) |
+| Milestone                        | Issue                                               | State / priority | Remaining outcome                                                                                                                   | Spec/change                                                                                                           |
+| -------------------------------- | --------------------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| C1: Remote control security      | [THE-41](https://linear.app/example/issue/THE-41)   | Backlog / High   | Close the remote-access epic only after its four bounded children establish the transport, identity, routing, and parity decisions. | Children THE-98–THE-101                                                                                               |
+| C1: Remote control security      | [THE-98](https://linear.app/example/issue/THE-98)   | Backlog / Medium | Persist a generated surface map and make explicit product-parity decisions for remote consumers.                                    | [audit artifact](remote-access-audit.md); [`audit-remote-surface-map`](../openspec/changes/audit-remote-surface-map/) |
+| C2: Client contract truthfulness | [THE-104](https://linear.app/example/issue/THE-104) | Done / Medium    | None: the outbound-only boundary is published (owner decision 2026-10-20: inbound IDE/OS handoff is deferred).                      | `define-external-ide-inbound-boundary` (archived in batch 81; the outbound-only boundary is public)                   |
 
 THE-41 is an epic, not a second implementation of its children. C1 must precede
 claims of safe remote operation; C2 may proceed in parallel because it narrows
@@ -132,7 +136,7 @@ published promises to what current surfaces can actually do.
 | ----------------------- | --------------------------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | P1: Contract baseline   | [THE-51](https://linear.app/example/issue/THE-51)   | Todo / Medium    | Complete runtime TUI localization and define how plugin-provided user-visible strings participate.                              | [`extend-localization-surfaces`](../openspec/changes/extend-localization-surfaces/)               |
 | P2: Runtime UI surfaces | [THE-108](https://linear.app/example/issue/THE-108) | Backlog / Medium | Wire the already-declared `PanelSection` contribution end to end with lifecycle, safety, and tests.                             | [`add-ui-component-contract`](../openspec/changes/add-ui-component-contract/)                     |
-| P2: Runtime UI surfaces | [THE-107](https://linear.app/example/issue/THE-107) | Backlog / Medium | Decide bounded contracts for sidebar, themes, and key zones without promising arbitrary rendering.                              | [`decide-plugin-ui-extension-surfaces`](../openspec/changes/decide-plugin-ui-extension-surfaces/) |
+| P2: Runtime UI surfaces | [THE-107](https://linear.app/example/issue/THE-107) | Active / Medium | Adopt bounded sidebar rows, complete data-only theme palettes, and focused-surface key actions; keep all three unsupported until separately implemented. | [`decide-plugin-ui-extension-surfaces`](../openspec/changes/decide-plugin-ui-extension-surfaces/) |
 | P2: Runtime UI surfaces | [THE-102](https://linear.app/example/issue/THE-102) | Backlog / Medium | Decide and expose a provider-neutral debugger adapter/DAP surface; do not treat the BugStalker audit as broad debugger support. | [`define-debugger-adapter-surface`](../openspec/changes/define-debugger-adapter-surface/)         |
 
 The v0.3 baseline is truthful before P2 grows it. Runtime extension points must

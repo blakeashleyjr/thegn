@@ -10,13 +10,13 @@
 //! client mirrors `LspClient` (atomic id + `HashMap<id,Sender>` correlation +
 //! reader thread). The protocol is intentionally tiny: a generic `exec`
 //! (the workhorse — git/gh/cli/tasks all ride it, host-side parsers unchanged),
-//! plus `proc.list` and the streaming `fs.watch` (added next).
+//! plus bounded `fs.read`, `proc.list` and streaming `fs.watch`.
 
 use anyhow::{Context, Result, anyhow, bail};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,6 +30,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 
 use crate::lsp::framing::{self, FramedReader};
 use thegn_core::remote::GitLoc;
+
+mod git_owner;
+pub use git_owner::{GitOwnerCapability, Registration};
 
 /// Maximum concurrent stateless bridge RPCs across all connections.
 const MAX_BRIDGE_WORK: usize = 8;
@@ -47,6 +50,9 @@ const MAX_ARGV_ITEMS: usize = 256;
 const MAX_ARGV_BYTES: usize = 256 * 1024;
 const MAX_ENV_PAIRS: usize = 128;
 const MAX_ENV_BYTES: usize = 64 * 1024;
+/// Keep proc.list's worst-case escaped path map below half of the 64 MiB frame cap.
+const MAX_PROC_PATHS: usize = 1024;
+const MAX_PROC_PATH_BYTES: usize = 4 * 1024 * 1024;
 /// Per-process client backlog: 256 × 8 KiB output chunks (about 2 MiB).
 const PROC_EVENT_DEPTH: usize = 256;
 /// Stateful notification producers are bounded per connection.
@@ -218,21 +224,49 @@ pub struct ExecParams {
     pub env: Vec<(String, String)>,
 }
 
-/// The captured result of an `exec`. `stdout`/`stderr` are UTF-8 (lossy for any
-/// non-UTF-8 bytes — git/text tooling output, incl. `-z` NUL separators which are
-/// valid UTF-8, round-trips exactly). Stderr is redacted with the core secret
+/// The captured result of an `exec`. `stdout` is retained as display text for
+/// existing callers; `stdout_b64` is the authoritative, byte-exact stream for
+/// protocols such as Git metadata. Stderr is redacted with the core secret
 /// scrubber before it leaves the bridge agent. Each stream is capped; its
 /// corresponding `*_truncated` flag is true when additional bytes were drained
 /// and discarded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecResult {
     pub stdout: String,
+    /// Exact stdout bytes, base64 encoded in the bridge JSON envelope.
+    /// Optional only so old peers deserialize; callers requiring exact bytes
+    /// reject a response without it.
+    #[serde(default)]
+    pub stdout_b64: Option<String>,
     pub stderr: String,
     pub exit: i32,
     #[serde(default)]
     pub stdout_truncated: bool,
     #[serde(default)]
     pub stderr_truncated: bool,
+}
+
+impl ExecResult {
+    /// Return exact stdout bytes, rejecting old peers and malformed encoding.
+    pub fn stdout_bytes(&self) -> Result<Vec<u8>> {
+        let encoded = self
+            .stdout_b64
+            .as_deref()
+            .context("bridge response is missing byte-exact stdout")?;
+        let max_encoded = MAX_CAPTURE_BYTES.div_ceil(3) * 4;
+        anyhow::ensure!(
+            encoded.len() <= max_encoded,
+            "bridge response byte-exact stdout exceeds the capture limit"
+        );
+        let bytes = B64
+            .decode(encoded)
+            .context("bridge response has malformed base64 stdout")?;
+        anyhow::ensure!(
+            bytes.len() <= MAX_CAPTURE_BYTES,
+            "bridge response byte-exact stdout exceeds the capture limit"
+        );
+        Ok(bytes)
+    }
 }
 
 /// A filesystem change streamed from an `fs.watch` subscription.
@@ -259,6 +293,21 @@ struct WatchParams {
     watch_id: u64,
 }
 #[derive(Serialize, Deserialize)]
+struct ReadParams {
+    path: String,
+    offset: u64,
+    length: usize,
+}
+/// One bounded byte range read from the filesystem owned by this bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsChunk {
+    pub offset: u64,
+    pub total_len: u64,
+    /// Change hint for this opened file; not a unique file or placement id.
+    pub modified_ns: Option<u128>,
+    pub bytes: Vec<u8>,
+}
+#[derive(Serialize, Deserialize)]
 struct ProcParams {
     paths: Vec<String>,
 }
@@ -277,6 +326,9 @@ struct FsEventNote {
 const FS_EVENT_WINDOW: Duration = Duration::from_millis(500);
 const MAX_FS_EVENT_PATHS: usize = 256;
 const MAX_FS_EVENT_PATH_BYTES: usize = 64 * 1024;
+/// One `fs.read` reply is small enough for a browser range request and bounded
+/// even when a caller asks for more.
+pub const MAX_FS_READ_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 struct PendingFsEvent {
@@ -733,6 +785,35 @@ impl BridgeClient {
         Ok(result)
     }
 
+    /// Register and verify one exact remote Git worktree on this authenticated
+    /// bridge connection. The bridge retains the mutation lock until release
+    /// or connection teardown; this RPC never accepts arbitrary Git commands.
+    pub fn acquire_git_owner(&self, worktree: &str) -> Result<Registration> {
+        let params = serde_json::to_value(git_owner::AcquireParams {
+            worktree: worktree.to_owned(),
+        })?;
+        Ok(serde_json::from_value(
+            self.call("git.owner.acquire", params)?,
+        )?)
+    }
+
+    pub fn verify_git_owner(&self, capability: &str) -> Result<Registration> {
+        let params = serde_json::to_value(git_owner::VerifyParams {
+            capability: git_owner::GitOwnerCapability::from_token(capability)?,
+        })?;
+        Ok(serde_json::from_value(
+            self.call("git.owner.verify", params)?,
+        )?)
+    }
+
+    pub fn release_git_owner(&self, capability: &str) -> Result<()> {
+        let params = serde_json::to_value(git_owner::VerifyParams {
+            capability: git_owner::GitOwnerCapability::from_token(capability)?,
+        })?;
+        let _: serde_json::Value = self.call("git.owner.release", params)?;
+        Ok(())
+    }
+
     /// Run several commands in the env in **one** round-trip, returning each one's
     /// captured output in order. Semantically N sequential [`exec`](Self::exec)s
     /// (same shared `env`, no per-command cwd — pass `git -C <path> …` argv), but a
@@ -750,10 +831,22 @@ impl BridgeClient {
         // Read-only glyph fan-out — bound by the shorter interactive deadline.
         let mut results: Vec<ExecResult> =
             serde_json::from_value(self.call_within("exec.batch", params, self.read_timeout)?)?;
+        anyhow::ensure!(
+            results.len() == cmds.len(),
+            "bridge exec.batch returned {} results for {} commands",
+            results.len(),
+            cmds.len()
+        );
         for result in &mut results {
-            if result.stdout_truncated || result.stderr_truncated {
-                result.exit = -1;
-                result.stderr = "bridge output exceeded capture limit".into();
+            anyhow::ensure!(
+                !result.stdout_truncated && !result.stderr_truncated,
+                "bridge exec.batch output exceeded the {MAX_CAPTURE_BYTES}-byte capture limit"
+            );
+            match result.stdout_bytes().and_then(|bytes| {
+                String::from_utf8(bytes).context("bridge stdout is not valid UTF-8")
+            }) {
+                Ok(stdout) => result.stdout = stdout,
+                Err(error) => return Err(error.context("decode bridge exec.batch stdout")),
             }
         }
         Ok(results)
@@ -787,6 +880,24 @@ impl BridgeClient {
             return Err(e);
         }
         Ok(rx)
+    }
+
+    /// Read one byte range from the exact filesystem served by this bridge.
+    /// A disconnected bridge errors; callers must not retry against a local
+    /// path with the same spelling. The response includes the opened file's
+    /// length and modification timestamp as a change hint; the timestamp is
+    /// not a unique file identity.
+    pub fn read_range(&self, path: &str, offset: u64, length: usize) -> Result<FsChunk> {
+        if length == 0 || length > MAX_FS_READ_BYTES {
+            bail!("bridge fs.read range must be between 1 and {MAX_FS_READ_BYTES} bytes");
+        }
+        let params = serde_json::to_value(ReadParams {
+            path: path.to_string(),
+            offset,
+            length,
+        })?;
+        serde_json::from_value(self.call_within("fs.read", params, self.read_timeout)?)
+            .context("decode bridge fs.read result")
     }
 
     /// Spawn a long-lived process in the env with streaming stdio — the
@@ -1041,6 +1152,71 @@ pub fn for_loc(loc: &GitLoc) -> Option<Arc<BridgeClient>> {
     registry().lock().unwrap().get(&key).cloned()
 }
 
+/// Resolve a remote placement through the existing location registry, then
+/// bind its authenticated bridge to Git's canonical registered worktree.
+pub fn acquire_git_owner_for_worktree(
+    worktree: &Path,
+) -> Result<(Arc<BridgeClient>, Registration)> {
+    let loc = GitLoc::for_worktree_op(worktree, "remote Git transaction owner")
+        .map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        loc.is_remote(),
+        "remote Git owner requires a remote placement"
+    );
+    let bridge = for_loc(&loc)
+        .context("remote Git transaction owner requires an authenticated connected bridge")?;
+    let expected = loc.path();
+    let registration = bridge.acquire_git_owner(&expected)?;
+    let capability = registration.capability.as_str().to_owned();
+    let result = validate_owner_admission(&bridge, &loc, &expected, &registration, &capability);
+    if result.is_err() {
+        // Admission acquired the remote lock before the host-side route checks.
+        // Do not leave a failed admission holding that lock until disconnect.
+        let _ = bridge.release_git_owner(&capability);
+    }
+    result.map(|()| (bridge, registration))
+}
+
+fn validate_owner_admission(
+    bridge: &Arc<BridgeClient>,
+    loc: &GitLoc,
+    expected: &str,
+    registration: &Registration,
+    capability: &str,
+) -> Result<()> {
+    ensure_owner_route(expected, registration)?;
+    let verified = bridge.verify_git_owner(capability)?;
+    ensure_owner_registration(expected, registration, &verified)?;
+    anyhow::ensure!(
+        for_loc(loc).is_some_and(|current| Arc::ptr_eq(bridge, &current)),
+        "authenticated bridge owner changed during transaction admission"
+    );
+    Ok(())
+}
+
+fn ensure_owner_route(expected: &str, registration: &Registration) -> Result<()> {
+    anyhow::ensure!(
+        registration.worktree == expected,
+        "remote Git bridge registered a sibling worktree; refusing transaction owner"
+    );
+    Ok(())
+}
+
+fn ensure_owner_registration(
+    expected: &str,
+    admitted: &Registration,
+    verified: &Registration,
+) -> Result<()> {
+    ensure_owner_route(expected, admitted)?;
+    anyhow::ensure!(
+        verified.worktree == expected
+            && verified.capability == admitted.capability
+            && verified.generation == admitted.generation,
+        "remote Git owner registration changed during verification"
+    );
+    Ok(())
+}
+
 fn reader_loop(
     reader: impl Read,
     pending: Pending,
@@ -1293,6 +1469,7 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
     let mut watchers: Vec<RecommendedWatcher> = Vec::new();
     // Live streaming processes (proc.spawn), keyed by channel id.
     let procs: ProcRegistry = Arc::new(Mutex::new(HashMap::new()));
+    let git_owners = Arc::new(Mutex::new(git_owner::Owners::default()));
     let cancel = Arc::new(AtomicBool::new(false));
     let mut reader = FramedReader::new(reader);
     loop {
@@ -1309,6 +1486,70 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
                 continue;
             };
             match req.method.as_str() {
+                "git.owner.acquire" | "git.owner.verify" | "git.owner.release" => {
+                    let (w, owners) = (writer.clone(), git_owners.clone());
+                    let req_id = req.id;
+                    let expiry_writer = w.clone();
+                    let method = req.method.clone();
+                    let result = bridge_admission().submit_expiring(
+                        cancel.clone(),
+                        move || {
+                            let response = (|| -> Result<serde_json::Value> {
+                                let mut owners =
+                                    owners.lock().unwrap_or_else(PoisonError::into_inner);
+                                match method.as_str() {
+                                    "git.owner.acquire" => {
+                                        Ok(serde_json::to_value(owners.acquire(
+                                            serde_json::from_value::<git_owner::AcquireParams>(
+                                                req.params,
+                                            )?,
+                                        )?)?)
+                                    }
+                                    "git.owner.verify" => {
+                                        Ok(serde_json::to_value(owners.verify(
+                                            serde_json::from_value::<git_owner::VerifyParams>(
+                                                req.params,
+                                            )?,
+                                        )?)?)
+                                    }
+                                    _ => {
+                                        owners.release(serde_json::from_value::<
+                                            git_owner::VerifyParams,
+                                        >(
+                                            req.params
+                                        )?)?;
+                                        Ok(serde_json::json!({"released": true}))
+                                    }
+                                }
+                            })();
+                            let response = match response {
+                                Ok(value) => resp_ok(req_id, value),
+                                Err(error) => resp_err(req_id, format!("{error:#}")),
+                            };
+                            write_frame(&w, &response);
+                        },
+                        move || {
+                            write_frame(
+                                &expiry_writer,
+                                &resp_err(
+                                    req_id,
+                                    "bridge busy: queued past admission deadline".into(),
+                                ),
+                            )
+                        },
+                    );
+                    match result {
+                        Ok(()) => {}
+                        Err(AdmissionError::Busy) => write_frame(
+                            &writer,
+                            &resp_err(req_id, "bridge busy: execution capacity exhausted".into()),
+                        ),
+                        Err(AdmissionError::Spawn(error)) => write_frame(
+                            &writer,
+                            &resp_err(req_id, format!("spawn Git owner worker: {error}")),
+                        ),
+                    }
+                }
                 // Stateless + potentially slow: run off the read loop so concurrent
                 // host requests parallelize (restores the pre-bridge parallel-
                 // subprocess behavior instead of serializing every git read
@@ -1329,7 +1570,7 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
                         );
                     }
                 }
-                "exec" | "exec.batch" | "proc.list" => {
+                "exec" | "exec.batch" | "proc.list" | "fs.read" => {
                     let (w, worker_cancel) = (writer.clone(), cancel.clone());
                     let req_id = req.id;
                     let expiry_writer = w.clone();
@@ -1339,7 +1580,8 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
                             let resp = match req.method.as_str() {
                                 "exec" => exec_response(&req, &worker_cancel),
                                 "exec.batch" => exec_batch_response(&req, &worker_cancel),
-                                _ => proc_response(&req),
+                                "proc.list" => proc_response(&req),
+                                _ => read_response(&req),
                             };
                             write_frame(&w, &resp);
                         },
@@ -1383,6 +1625,10 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
         }
     }
     cancel.store(true, Ordering::Release);
+    git_owners
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
     // Connection closed: terminate and reap every owned process tree, bounded.
     teardown_procs(&procs);
 }
@@ -1778,6 +2024,7 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
             )
             .unwrap_or_else(|_error| ExecResult {
                 stdout: String::new(),
+                stdout_b64: Some(String::new()),
                 stderr: "bridge exec failed".into(),
                 exit: -1,
                 stdout_truncated: false,
@@ -1788,16 +2035,86 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
     resp_ok(req.id, results)
 }
 
+fn read_response(req: &Request) -> Response {
+    let params: ReadParams = match serde_json::from_value(req.params.clone()) {
+        Ok(params) => params,
+        Err(error) => return resp_err(req.id, format!("bad fs.read params: {error}")),
+    };
+    if params.length == 0 || params.length > MAX_FS_READ_BYTES {
+        return resp_err(
+            req.id,
+            format!("fs.read length must be between 1 and {MAX_FS_READ_BYTES} bytes"),
+        );
+    }
+    let result = (|| -> Result<FsChunk> {
+        let mut file = thegn_core::fsperm::open_regular_file_nofollow(Path::new(&params.path))
+            .with_context(|| format!("open remote file for fs.read: {}", params.path))?;
+        let before = file.metadata().context("stat opened fs.read file")?;
+        let total_len = before.len();
+        if params.offset > total_len {
+            bail!("fs.read offset exceeds file length");
+        }
+        let modified_ns = before
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos());
+        file.seek(SeekFrom::Start(params.offset))?;
+        let available = total_len.saturating_sub(params.offset);
+        let count = params
+            .length
+            .min(usize::try_from(available).unwrap_or(usize::MAX));
+        let mut bytes = vec![0; count];
+        file.read_exact(&mut bytes)
+            .context("read remote fs.read range")?;
+        let after = file.metadata().context("restat opened fs.read file")?;
+        let after_modified_ns = after
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos());
+        if after.len() != total_len || after_modified_ns != modified_ns {
+            bail!("fs.read file changed while its range was being read");
+        }
+        Ok(FsChunk {
+            offset: params.offset,
+            total_len,
+            modified_ns,
+            bytes,
+        })
+    })();
+    match result {
+        Ok(chunk) => resp_ok(req.id, chunk),
+        Err(error) => resp_err(req.id, format!("fs.read failed: {error:#}")),
+    }
+}
+
 fn proc_response(req: &Request) -> Response {
     match serde_json::from_value::<ProcParams>(req.params.clone()) {
-        Ok(p) => resp_ok(
-            req.id,
-            ProcResult {
-                jiffies: thegn_core::activity::cpu_jiffies_by_path(&p.paths),
-            },
-        ),
-        Err(e) => resp_err(req.id, format!("bad proc.list params: {e}")),
+        Ok(p) => match check_proc_paths(&p.paths) {
+            Ok(()) => resp_ok(
+                req.id,
+                ProcResult {
+                    jiffies: thegn_core::activity::cpu_jiffies_by_path(&p.paths),
+                },
+            ),
+            Err(error) => resp_err(req.id, format!("bad proc.list params: {error}")),
+        },
+        // Deserializer diagnostics can contain the offending string value.
+        // Keep caller paths and other parameter contents out of bridge errors.
+        Err(_) => resp_err(req.id, "bad proc.list params".into()),
     }
+}
+
+/// Bound both the work requested and the largest map `proc.list` can return.
+fn check_proc_paths(paths: &[String]) -> Result<()> {
+    let path_bytes = paths.iter().try_fold(0usize, |total, path| {
+        total.checked_add(path.len().saturating_add(1))
+    });
+    if paths.len() > MAX_PROC_PATHS || path_bytes.is_none_or(|bytes| bytes > MAX_PROC_PATH_BYTES) {
+        bail!("paths exceed bridge limits");
+    }
+    Ok(())
 }
 
 fn watch_response(
@@ -2144,6 +2461,7 @@ fn output_bounded(
     }
     Ok(ExecResult {
         stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
+        stdout_b64: Some(B64.encode(&stdout.bytes)),
         stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
         exit: status.and_then(|s| s.code()).unwrap_or(-1),
         stdout_truncated: stdout.truncated,
@@ -2186,6 +2504,26 @@ mod tests {
 
     const TOKEN: &str = "ghp_aaaaaaaaaaaaaaaaaaaaaaaa";
     const SECRET_OUTPUT_SCRIPT: &str = "printf '%s\\n' 'fatal: GITHUB_TOKEN=ghp_aaaaaaaaaaaaaaaaaaaaaaaa' 'remote: https://user:hunter2pass@example.com/x.git' >&2; printf '%s\\n' 'ghp_aaaaaaaaaaaaaaaaaaaaaaaa'";
+
+    #[test]
+    fn owner_rpc_uses_the_supported_duplex_bridge_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let client = connect();
+        client
+            .exec(&["git", "init", "-q"], Some(&path), &[])
+            .unwrap();
+        let registration = client.acquire_git_owner(&path).unwrap();
+        assert_eq!(
+            client
+                .verify_git_owner(registration.capability.as_str())
+                .unwrap(),
+            registration
+        );
+        client
+            .release_git_owner(registration.capability.as_str())
+            .unwrap();
+    }
 
     #[test]
     fn fs_coalescer_emits_leading_and_trailing_notes_with_bounded_paths() {
@@ -2645,6 +2983,96 @@ mod tests {
     }
 
     #[test]
+    fn exec_roundtrip_preserves_arbitrary_stdout_bytes() {
+        let c = connect();
+        let result = c
+            .exec(&["sh", "-c", "printf '\\000\\037\\377\\n'"], None, &[])
+            .unwrap();
+        assert_eq!(result.stdout_bytes().unwrap(), [0x00, 0x1f, 0xff, b'\n']);
+        assert_eq!(result.stdout, "\0\u{1f}\u{fffd}\n");
+
+        let batch = c
+            .exec_batch(
+                &[vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "printf 'left\\037right\\000next\\n'".into(),
+                ]],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(batch[0].exit, 0);
+        assert_eq!(batch[0].stdout.as_bytes(), b"left\x1fright\0next\n");
+
+        let malformed_batch = c.exec_batch(
+            &[vec![
+                "sh".into(),
+                "-c".into(),
+                "printf '\\000\\037\\377\\n'".into(),
+            ]],
+            &[],
+        );
+        assert!(
+            format!("{:#}", malformed_batch.unwrap_err()).contains("not valid UTF-8"),
+            "invalid UTF-8 must reject the whole batch"
+        );
+    }
+
+    #[test]
+    fn exec_result_rejects_missing_or_malformed_byte_protocol() {
+        let missing: ExecResult = serde_json::from_value(serde_json::json!({
+            "stdout": "old peer", "stderr": "", "exit": 0
+        }))
+        .unwrap();
+        assert!(
+            missing
+                .stdout_bytes()
+                .unwrap_err()
+                .to_string()
+                .contains("missing byte-exact")
+        );
+
+        let malformed = ExecResult {
+            stdout_b64: Some("!".into()),
+            ..missing
+        };
+        assert!(
+            malformed
+                .stdout_bytes()
+                .unwrap_err()
+                .to_string()
+                .contains("malformed base64")
+        );
+    }
+
+    #[test]
+    fn fs_read_range_roundtrip_preserves_binary_bytes_and_rejects_unsafe_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("document.bin");
+        std::fs::write(&file, [0, 255, 1, 2, 3, 4]).unwrap();
+        let client = connect();
+        let chunk = client.read_range(file.to_str().unwrap(), 2, 3).unwrap();
+        assert_eq!(chunk.offset, 2);
+        assert_eq!(chunk.total_len, 6);
+        assert_eq!(chunk.bytes, [1, 2, 3]);
+        assert!(chunk.modified_ns.is_some());
+        assert!(client.read_range(file.to_str().unwrap(), 7, 1).is_err());
+        assert!(client.read_range(file.to_str().unwrap(), 0, 0).is_err());
+        assert!(
+            client
+                .read_range(file.to_str().unwrap(), 0, MAX_FS_READ_BYTES + 1)
+                .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link.bin");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(client.read_range(link.to_str().unwrap(), 0, 1).is_err());
+        }
+    }
+
+    #[test]
     fn exec_rejects_oversized_argv_before_spawning() {
         let marker = std::env::temp_dir().join(format!("tg-bridge-shape-{}", std::process::id()));
         match std::fs::remove_file(&marker) {
@@ -2868,6 +3296,55 @@ mod tests {
     }
 
     #[test]
+    fn proc_list_rejects_path_vectors_that_could_exceed_response_budget() {
+        let too_many = Request {
+            id: 1,
+            method: "proc.list".into(),
+            params: serde_json::json!({
+                "paths": vec!["/worktree".to_string(); MAX_PROC_PATHS + 1],
+            }),
+        };
+        assert_eq!(
+            proc_response(&too_many).err.as_deref(),
+            Some("bad proc.list params: paths exceed bridge limits")
+        );
+
+        let too_many_bytes = Request {
+            id: 2,
+            method: "proc.list".into(),
+            params: serde_json::json!({
+                "paths": vec!["x".repeat(MAX_PROC_PATH_BYTES / 2); 3],
+            }),
+        };
+        assert_eq!(
+            proc_response(&too_many_bytes).err.as_deref(),
+            Some("bad proc.list params: paths exceed bridge limits")
+        );
+    }
+
+    #[test]
+    fn proc_list_parameter_errors_do_not_echo_supplied_values() {
+        let req = Request {
+            id: 1,
+            method: "proc.list".into(),
+            params: serde_json::json!({"paths": "sensitive-path"}),
+        };
+        assert_eq!(
+            proc_response(&req).err.as_deref(),
+            Some("bad proc.list params")
+        );
+    }
+
+    #[test]
+    fn proc_list_path_bounds_accept_exact_limits() {
+        let count_limit = vec![String::new(); MAX_PROC_PATHS];
+        assert!(check_proc_paths(&count_limit).is_ok());
+
+        let byte_limit = vec!["x".repeat(MAX_PROC_PATH_BYTES - 1)];
+        assert!(check_proc_paths(&byte_limit).is_ok());
+    }
+
+    #[test]
     fn unknown_method_is_an_error_not_a_hang() {
         let c = connect();
         let e = c.call("nope", serde_json::Value::Null).unwrap_err();
@@ -2931,14 +3408,19 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
 
         std::fs::write(dir.join("hello.rs"), b"fn main(){}").unwrap();
-        let ev = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("an fs.event for the new file");
-        assert!(
-            ev.paths.iter().any(|p| p.ends_with("hello.rs")),
-            "event paths: {:?}",
-            ev.paths
-        );
+        // FSEvents (macOS) can replay setup events (the temp dir, `.git/`) ahead of the
+        // write, so skip events until the one naming the new file arrives.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen: Vec<Vec<String>> = Vec::new();
+        loop {
+            let ev = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|_| panic!("an fs.event for the new file; saw {seen:?}"));
+            if ev.paths.iter().any(|p| p.ends_with("hello.rs")) {
+                break;
+            }
+            seen.push(ev.paths);
+        }
     }
 
     #[test]
@@ -3772,9 +4254,11 @@ mod tests {
     }
 
     #[test]
-    fn client_exec_batch_marks_truncated_entries_as_failed() {
+    fn client_exec_batch_rejects_truncated_entries() {
+        // The server marks the truncated entry failed; the client refuses to
+        // return a partial batch (a Git-mutation bridge must not act on it).
         let client = connect();
-        let results = client
+        let error = client
             .exec_batch(
                 &[vec![
                     "sh".into(),
@@ -3783,11 +4267,13 @@ mod tests {
                 ]],
                 &[],
             )
-            .unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].exit, -1);
-        assert_eq!(results[0].stderr, "bridge output exceeded capture limit");
-        assert!(results[0].stdout_truncated);
+            .expect_err("a truncated batch entry must not be returned as complete");
+        assert!(
+            error
+                .to_string()
+                .contains("exec.batch output exceeded the 1048576-byte capture limit"),
+            "{error}"
+        );
     }
 
     #[test]

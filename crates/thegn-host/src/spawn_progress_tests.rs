@@ -124,14 +124,7 @@ fn url_userinfo_and_query_tokens_are_redacted_before_drawing() {
     assert!(!line.contains("tok@"), "{line}");
     assert!(!line.contains("user:"), "{line}");
     assert!(!line.contains("token=abc"), "{line}");
-    assert!(line.contains("https://***@host/x"), "{line}");
-}
-
-#[test]
-fn userinfo_mask_leaves_plain_urls_alone() {
-    assert_eq!(mask_url_userinfo("https://host/a@b"), "https://host/a@b");
-    assert_eq!(mask_url_userinfo("ssh://git@host/r"), "ssh://***@host/r");
-    assert_eq!(mask_url_userinfo("plain"), "plain");
+    assert!(line.contains("https://***redacted***@host/x"), "{line}");
 }
 
 #[test]

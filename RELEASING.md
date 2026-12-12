@@ -124,8 +124,15 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
    `LICENSE-APACHE`, and `README.md`. Third-party notices travel as a separate
    asset until the archive layout contract is extended.
 
-   windows-msvc is still out: that CI job has never executed. Add a target only
-   once its CI job is green. Check the package job's
+   windows-msvc is still out of the release matrix. Run 45091904082 passed the
+   workspace check but failed to compile the service test target before IPC
+   assertions; the Unix-only callers were gated in `7bfff6e660`. Run
+   the later attempt recorded in `677e917975` passed named-pipe and Job-Object
+   tests but timed out during release linking with the former 40-minute
+   producer budget. The current
+   producer budget is 90 minutes. Add a target only after the complete CI
+   producer-and-consumer gate and interactive Windows validation are green.
+   Check the package job's
    summary for its exact outputs and target/checksum mapping. The
    `verify-manifest` job is the completeness proof: it checks the exact asset
    set, then requires every release asset to match the digest output of its
@@ -152,8 +159,17 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
    > use the original run for retries. Do not publish a draft from the GitHub
    > UI during normal release work. Manual UI publication is break-glass only:
    > stop every queued or running workflow for that tag first, then never
-   > resume or dispatch a producer against that draft. A published release is
-   > never deleted; cut a new tag to rebuild a published version.
+   > resume or dispatch a producer against that draft. Ordinary release work
+   > never deletes or demotes a published release; cut a new tag to rebuild a
+   > published version.
+
+   **Emergency release retraction.** Retraction is a separate audited
+   [`retire-release`](.github/workflows/retire-release.yml) workflow. Dispatch
+   it from `main`, enter the published tag, and type `RETRACT <tag>` exactly.
+   The `release-retirement` environment must have required reviewers configured;
+   the workflow refuses drafts and removes only the GitHub Release and its
+   assets, retaining the Git tag. Do not use this path for routine retries or
+   replacement builds.
 
    **Moving the owner's stable instance.** Once the release is PUBLISHED (not a
    draft: `releasePackage` fetches the published gnu archive), bump the tag in
@@ -171,15 +187,18 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
    existing state.
 
 7. **Publish generated external metadata only after the draft is published.**
-   In Actions, dispatch the `release` workflow from `main`, enter the already
-   published tag, and choose `publish-external`. This operation is isolated
-   from `create-release`, so it cannot change any release asset. Each
-   publisher refuses to proceed unless the release manifest is present, its
-   attestation verifies, it names the requested tag, and its formula or
-   `PKGBUILD` entry matches the downloaded file's digest. Approve the
-   protected `package-publication-homebrew` and `package-publication-aur`
-   environments when prompted. Each has a required reviewer and only its
-   matching deploy key.
+   The `publish-release` dispatch above automatically runs the Homebrew
+   publisher after the verified release is published and pushes the formula to
+   `blakeashleyjr/homebrew-thegn` when its protected environment is approved.
+   The AUR remains a separate `publish-external` dispatch; that path also
+   retries Homebrew idempotently so the cross-target receipt saga stays complete.
+   These operations are isolated from `create-release`, so they cannot change
+   any release asset. Each publisher refuses to proceed unless the release
+   manifest is present, its attestation verifies, it names the requested tag,
+   and its formula or `PKGBUILD` entry matches the downloaded file's digest.
+   Approve the `package-publication-homebrew` environment for Homebrew when
+   prompted (and `package-publication-aur` when publishing AUR). Each has a
+   required reviewer and only its matching deploy key.
 
    The credential-free `aur-srcinfo` job downloads `PKGBUILD` from the
    published release and runs `makepkg --printsrcinfo`, then passes `PKGBUILD`
@@ -205,6 +224,8 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
      `package-publication-aur`, each with a required reviewer. Store only
      `HOMEBREW_TAP_DEPLOY_KEY` in the Homebrew environment and only
      `AUR_DEPLOY_KEY` in the AUR environment.
+   - Create the `release-retirement` environment with required reviewers. Do
+     not grant its approval role to routine release automation.
    - Set `HOMEBREW_TAP_REPOSITORY` to `<owner>/homebrew-thegn` in the
      `package-publication-homebrew` environment, but leave
      `PACKAGE_PUBLICATION_ENABLED` unset.
@@ -215,7 +236,9 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
      checking it against the fingerprints published on the AUR home page with
      `ssh-keygen -lf`.
    - Only after the rehearsal passes, set repository variable
-     `PACKAGE_PUBLICATION_ENABLED=true` and dispatch `publish-external`.
+     `PACKAGE_PUBLICATION_ENABLED=true`. Homebrew then runs from
+     `publish-release`; dispatch `publish-external` only when publishing AUR
+     metadata.
 
    If any flag, repository, or credential is absent, the workflow emits an
    explicit warning containing this setup checklist and pushes nothing. It
@@ -228,11 +251,11 @@ install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
    tap and copy the generated release asset into it:
 
    ```sh
-   brew tap-new blakeashleyjr/tap                     # scaffolds Formula/
+   brew tap-new blakeashleyjr/thegn                   # scaffolds Formula/
    cp thegn-v<version>-homebrew.rb \
-     "$(brew --repository blakeashleyjr/tap)/Formula/thegn.rb"
-   brew install blakeashleyjr/tap/thegn
-   brew uninstall thegn && brew untap blakeashleyjr/tap   # when done
+     "$(brew --repository blakeashleyjr/thegn)/Formula/thegn.rb"
+   brew install blakeashleyjr/thegn/thegn
+   brew uninstall thegn && brew untap blakeashleyjr/thegn   # when done
    ```
 
 ## Release notes template
@@ -250,10 +273,10 @@ CHANGELOG entries rather than copying them.
 
 ## Channel
 
-| Channel statement | Details                                                                                                                                                                                         |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| This build        | **stable** channel                                                                                                                                                                              |
-| Experimental      | Remote worktrees, cloud providers, placement, and voice are compiled in but off unless you opt into the dev channel via `.#dev` or `THEGN_CHANNEL=dev`. Observe and plugin app tabs are stable. |
+| Channel statement | Details                                                                                                                                                                                                                                                                             |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| This build        | **stable** channel                                                                                                                                                                                                                                                                  |
+| Experimental      | Remote worktrees, cloud providers, and placement are compiled in but off unless you opt into the dev channel via `.#dev` or `THEGN_CHANNEL=dev`. Plugin app tabs and voice are stable (voice is opt-in; native dictation ships in the Nix package and macOS release only). |
 
 ## Platforms
 
@@ -261,7 +284,7 @@ CHANGELOG entries rather than copying them.
 | --------------------------------------------- | ---------------------------------------------------------------- |
 | Linux x86_64 GNU and musl tarballs; Nix flake | Supported                                                        |
 | aarch64-apple-darwin tarball; Homebrew tap    | Supported (tarball unsigned; see the macOS first-launch command) |
-| Windows                                       | Deferred; no binary is provided                                  |
+| Windows                                       | Deferred; no binary is provided. An opt-in CI candidate artifact is not a release asset. |
 
 ## Install
 
@@ -294,7 +317,14 @@ See [CHANGELOG.md](CHANGELOG.md).
 - [ ] The draft has the exact asset set, including `SHA256SUMS` and `thegn-<tag>-THIRD_PARTY_NOTICES.md`.
 - [ ] `sha256sum -c SHA256SUMS` passes in a clean download directory.
 - [ ] `gh attestation verify` passes for one archive and for the manifest.
-- [ ] Clean-host rehearsals are recorded for the GNU tarball, musl tarball, and Nix flake, covering install, first launch, upgrade over the previous alpha, and uninstall.
+- [ ] Clean-host rehearsals are recorded for the GNU tarball, musl tarball, and Nix flake, covering install, first launch, upgrade over the previous alpha, and uninstall. The macOS batteries Finder evidence belongs to [the `add-batteries-included-bundles` change](openspec/changes/add-batteries-included-bundles/tasks.md) and is tracked in [the macOS rehearsal record](docs/release/macos-finder-rehearsal.md); run its smoke check with `bash test/macos/batteries-finder-smoke.sh` on macOS.
+- [ ] Linux batteries rehearsal is recorded from a clean x86_64 Linux VM for
+      `nix run github:blakeashleyjr/thegn/<tag>#batteries` and
+      `./install.sh --batteries`, including a previous-tag upgrade, launch,
+      uninstall, the selected terminal/font/config inputs, and byte-for-byte
+      preservation of a pre-existing Alacritty config. Use
+      `test/clean-batteries-vm.sh <tag> <previous-tag>` from a checkout exactly
+      at `<tag>`; attach its complete output to the release record.
 - [ ] `bash scripts/first-run-net-trace.sh` (or `just net-trace`) ran on the release binary and its summary is attached.
 - [ ] Release notes are written from the template above.
 - [ ] The `release-admission` environment and the `v*` tag ruleset are confirmed.
@@ -303,6 +333,83 @@ See [CHANGELOG.md](CHANGELOG.md).
 A published tag is never moved or deleted: a mistake gets a new tag.
 
 ## Install paths this enables
+
+### Linux batteries clean-VM evidence
+
+The batteries VM rehearsal is a release gate and has not been performed by this
+change. Do not record either Linux batteries path as clean-host verified until
+the smoke script passes on the release pair being published. Use a disposable
+x86_64 Linux VM with Nix flakes enabled (`nix-command` and `flakes`), `gh`,
+`git`, `sha256sum`, `tar`, `python3`, Fontconfig (`fc-cache`, `fc-match`),
+`xvfb-run`, and Xvfb. Install the VM's normal Alacritty build prerequisites
+(Rust/Cargo, CMake, pkg-config, Fontconfig, FreeType, and xkbcommon development
+packages) if no host Alacritty is available. Before isolating HOME, run
+`gh auth login` in the VM and verify `gh auth status`; the account needs access
+to download the draft release assets and verify their attestations. The script
+preserves the ordinary GitHub CLI config path through `GH_CONFIG_DIR` while it
+uses a private HOME for all install effects. Use credentials with read/download
+access for the draft release and attestation verification only; publication or
+asset-write access is not needed.
+
+Run from a clean checkout exactly at the release tag, with the previous tag's
+commit available locally for staging its installer and configuration:
+
+```sh
+git checkout --detach v<version>
+VM_IMAGE=<exact-vm-image-id> test/clean-batteries-vm.sh v<version> v<previous-version>
+```
+
+The script verifies both generation manifests and their attestations, checks the
+GNU archive and checksum sidecar digest and size against each manifest, then
+verifies each archive's provenance against that generation. Nix resolves each
+flake by the verified commit. The standalone path stages `install.sh` and
+`config/` from each verified source commit and invokes
+`install.sh --batteries --verified-binary <archive-binary>`, which must install
+the exact supplied archive bytes without building Thegn. The script launches
+both generations before and after upgrade, records their child versions and
+selected terminal/font/config paths, and compares valid pre-existing Alacritty
+and Fontconfig fixtures byte-for-byte after installation, launch, upgrade, and
+uninstall. It also checks that removal deletes the Nix profile launcher and the
+standalone launchers, battery marker, and owned font files. Its complete output
+records both release generations, the VM image, distro, exact commands, and
+observed components. No clean-VM transcript is recorded yet.
+
+The commands exercised by the script are:
+
+```sh
+nix flake metadata github:blakeashleyjr/thegn/<verified-previous-commit> --json
+nix flake metadata github:blakeashleyjr/thegn/<verified-current-commit> --json
+nix build github:blakeashleyjr/thegn/<verified-previous-commit>#batteries --no-link --print-out-paths
+nix build github:blakeashleyjr/thegn/<verified-current-commit>#batteries --no-link --print-out-paths
+xvfb-run -a nix run github:blakeashleyjr/thegn/<verified-previous-commit>#batteries -- --version
+xvfb-run -a nix run github:blakeashleyjr/thegn/<verified-current-commit>#batteries -- --version
+nix profile install --profile <profile> github:blakeashleyjr/thegn/<verified-previous-commit>#batteries
+xvfb-run -a <profile>/bin/thegn-batteries --version
+nix profile remove --profile <profile> --all
+nix profile install --profile <profile> github:blakeashleyjr/thegn/<verified-current-commit>#batteries
+xvfb-run -a nix run github:blakeashleyjr/thegn/<verified-current-commit>#batteries -- --version
+xvfb-run -a <profile>/bin/thegn-batteries --version
+nix profile remove --profile <profile> --all
+nix build github:blakeashleyjr/thegn/<verified-current-commit>#batteries --no-link --print-out-paths
+(cd <previous-generation-checkout> && ./install.sh --batteries --verified-binary <previous-attested-archive-binary> "$HOME/.local/bin")
+xvfb-run -a "$HOME/.local/bin/thegn" --version
+xvfb-run -a "$HOME/.local/bin/tg" --standalone --version
+(cd <current-generation-checkout> && ./install.sh --batteries --verified-binary <current-attested-archive-binary> "$HOME/.local/bin")
+xvfb-run -a "$HOME/.local/bin/thegn" --version
+xvfb-run -a "$HOME/.local/bin/tg" --standalone --version
+(cd <staged-release-checkout> && ./install.sh --uninstall "$HOME/.local/bin")
+```
+
+For the upgrade leg, the script first installs the verified previous archive,
+launches it, and then installs the verified current archive through the same
+verified-binary entry point. The Nix path bundles `thegn`, Alacritty,
+Fira Code Nerd Font, and generated Fontconfig state, and creates a writable
+user-local Alacritty config only when absent. The non-Nix path reuses host
+Alacritty or installs pinned Alacritty user-locally, installs Fira Code Nerd
+Font under user data, and creates its user-local Alacritty config only when
+absent; host build dependencies remain delegated. The smoke output, rather
+than this component declaration, is the evidence of what a specific release
+actually launched.
 
 On the supported x86_64 Linux platform, the advertised install paths are Nix,
 source installation, and the x86_64 Linux release archives. Nix and source

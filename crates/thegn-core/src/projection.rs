@@ -23,6 +23,8 @@ use std::collections::BTreeSet;
 /// Pure data; the bring-up/teardown lives in `thegn-svc::projection`.
 #[derive(Debug, Clone)]
 pub struct ProjectionSpec {
+    /// The selected environment/profile name, used to isolate named environments.
+    pub environment_name: String,
     /// The data mode this plan realizes (`Sshfs`, later `Sync`).
     pub mode: DataMode,
     /// The placement — carries the ssh knobs (host/port/identity/jump) the
@@ -42,7 +44,7 @@ impl ProjectionSpec {
     /// and the final local path. See [`mountpoint`] for the coalescing contract.
     pub fn identity_digest(&self) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(b"thegn/projection-identity/v1");
+        hasher.update(b"thegn/projection-identity/v2");
         let mode = match self.mode {
             DataMode::InEnv => "in_env",
             DataMode::LocalExec => "local_exec",
@@ -50,6 +52,11 @@ impl ProjectionSpec {
             DataMode::Sync => "sync",
         };
         hash_projection_field(&mut hasher, b"mode", mode.as_bytes());
+        hash_projection_field(
+            &mut hasher,
+            b"environment_name",
+            self.environment_name.as_bytes(),
+        );
         if let Placement::Ssh(ssh) = &self.placement {
             hash_projection_field(&mut hasher, b"host", ssh.host.as_bytes());
             hash_projection_field(&mut hasher, b"port", &ssh.port.to_be_bytes());
@@ -104,9 +111,9 @@ impl ProjectionSpec {
 }
 
 /// A stable local mountpoint under `<thegn_dir>/mounts/<readable-prefix>--<digest>`.
-/// The default SSH placement (`port == 22`, no jump host, identity, or ssh
-/// config) retains the v1 host/path hash. Otherwise the digest also includes
-/// those four tagged placement values. Its coalescing contract is shared with
+/// The digest includes the selected environment name and, for non-default SSH
+/// placements, the port, jump host, identity, and ssh config values. Its
+/// coalescing contract is shared with
 /// [`ProjectionSpec::identity_digest`]: transport kind (`ssh` vs `mosh`) and
 /// agent forwarding coalesce in both mountpoint and identity because sshfs and
 /// rsync use plain batch SSH and never forward the agent. Data mode and SSH
@@ -114,10 +121,20 @@ impl ProjectionSpec {
 /// manifest refuses a second projection with `Mismatch` before any mount,
 /// pull, or push. Host, remote path, and the `ssh_config`/`identity` paths
 /// compare as exact bytes; DNS aliases, path normalization, and config-file
-/// contents do not coalesce. Worktree, profile, and generation are not yet
-/// part of the identity (THE-508).
+/// contents do not coalesce. Environment name is part of the v2
+/// mountpoint key. Worktree and lifecycle generation remain follow-up work
+/// because the resolved environment does not carry worktree identity.
 pub fn mountpoint(placement: &SshPlacement, remote_path: &str) -> String {
-    let component = projection_component(placement, remote_path);
+    mountpoint_for_environment("default", placement, remote_path)
+}
+
+/// Build a local mountpoint isolated by the selected environment/profile name.
+pub fn mountpoint_for_environment(
+    environment_name: &str,
+    placement: &SshPlacement,
+    remote_path: &str,
+) -> String {
+    let component = projection_component(environment_name, placement, remote_path);
     crate::util::thegn_dir()
         .join("mounts")
         .join(component)
@@ -170,10 +187,18 @@ fn projection_component_v1(host: &str, remote_path: &str) -> String {
     projection_component_from_digest(host, remote_path, hasher)
 }
 
-fn projection_component(placement: &SshPlacement, remote_path: &str) -> String {
+fn projection_component(
+    environment_name: &str,
+    placement: &SshPlacement,
+    remote_path: &str,
+) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"thegn/projection-mountpoint/v1");
-    for part in [placement.host.as_bytes(), remote_path.as_bytes()] {
+    hasher.update(b"thegn/projection-mountpoint/v2");
+    for part in [
+        environment_name.as_bytes(),
+        placement.host.as_bytes(),
+        remote_path.as_bytes(),
+    ] {
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part);
     }
@@ -310,8 +335,9 @@ pub fn for_environment(env: &Environment) -> Option<ProjectionSpec> {
             if remote_dir.is_empty() {
                 return None;
             }
-            let mountpoint = mountpoint(s, &remote_dir);
+            let mountpoint = mountpoint_for_environment(&env.name, s, &remote_dir);
             Some(ProjectionSpec {
+                environment_name: env.name.clone(),
                 mode: env.data,
                 placement: env.placement.clone(),
                 remote_dir,
@@ -381,7 +407,11 @@ mod tests {
         assert_eq!(spec.mode, DataMode::Sshfs);
         assert_eq!(spec.remote_dir, "/srv/work");
         // Deterministic: recomputing from the same inputs matches.
-        assert_eq!(spec.mountpoint, mountpoint(&ssh_placement(), "/srv/work"));
+        assert_eq!(
+            spec.mountpoint,
+            mountpoint_for_environment(&env.name, &ssh_placement(), "/srv/work")
+        );
+        assert_eq!(spec.environment_name, "remote");
         assert!(spec.mountpoint.contains("mounts"));
     }
 
@@ -413,7 +443,7 @@ mod tests {
     fn sshfs_spec_exposes_legacy_mountpoints() {
         let env = ssh_env(DataMode::Sshfs, "/srv/work");
         let spec = for_environment(&env).expect("sshfs spec");
-        assert_eq!(spec.legacy_mountpoints().len(), 1);
+        assert_eq!(spec.legacy_mountpoints().len(), 2);
 
         let mut local_spec = spec;
         local_spec.placement = Placement::Local;
@@ -436,6 +466,7 @@ mod tests {
             .iter()
             .map(|(host, path)| {
                 projection_component(
+                    "default",
                     &SshPlacement::plain((*host).into(), 22, false, TransportKind::Ssh),
                     path,
                 )
@@ -453,6 +484,7 @@ mod tests {
     #[test]
     fn projection_mountpoint_component_is_bounded_safe_and_never_empty() {
         let component = projection_component(
+            "default",
             &SshPlacement::plain("x".repeat(100_000), 22, false, TransportKind::Ssh),
             &"/".repeat(100_000),
         );
@@ -470,6 +502,7 @@ mod tests {
         );
 
         let punctuation_only = projection_component(
+            "default",
             &SshPlacement::plain("///".into(), 22, false, TransportKind::Ssh),
             "\\\\",
         );
@@ -486,36 +519,34 @@ mod tests {
     }
 
     #[test]
-    fn default_placement_keeps_v1_mountpoint_and_nondefault_knobs_separate() {
+    fn environment_and_placement_values_separate_mountpoints() {
         let default = ssh_placement();
-        assert_eq!(
-            projection_component(&default, "/srv/work"),
-            "dev-box-srv-work--eac76ad6c9ad2796ac78198144530994"
-        );
-        assert_eq!(
-            mountpoint(&default, "/srv/work"),
-            mountpoint_v1("dev-box", "/srv/work")
+        let component = projection_component("default", &default, "/srv/work");
+        assert_eq!(component.split_once("--").unwrap().0, "dev-box-srv-work");
+        assert_ne!(
+            mountpoint_for_environment("default", &default, "/srv/work"),
+            mountpoint_for_environment("staging", &default, "/srv/work")
         );
         let mut port_2222 = SshPlacement::plain("dev-box".into(), 2222, false, TransportKind::Ssh);
         let mut port_2223 = port_2222.clone();
         port_2223.port = 2223;
         assert_ne!(
-            projection_component(&port_2222, "/srv/work"),
-            projection_component(&port_2223, "/srv/work")
+            projection_component("default", &port_2222, "/srv/work"),
+            projection_component("default", &port_2223, "/srv/work")
         );
         assert_ne!(
-            projection_component(&default, "/srv/work"),
-            projection_component(&port_2222, "/srv/work")
+            projection_component("default", &default, "/srv/work"),
+            projection_component("default", &port_2222, "/srv/work")
         );
 
         port_2222.jump_host = Some("bastion".into());
-        let jump = projection_component(&port_2222, "/srv/work");
+        let jump = projection_component("default", &port_2222, "/srv/work");
         port_2222.jump_host = None;
         port_2222.identity = Some("/keys/id".into());
-        let identity = projection_component(&port_2222, "/srv/work");
+        let identity = projection_component("default", &port_2222, "/srv/work");
         port_2222.identity = None;
         port_2222.ssh_config = Some("/cfg/ssh".into());
-        let config = projection_component(&port_2222, "/srv/work");
+        let config = projection_component("default", &port_2222, "/srv/work");
         assert_ne!(jump, identity);
         assert_ne!(identity, config);
     }
@@ -531,7 +562,7 @@ mod tests {
         assert_eq!(spec.legacy_mountpoints().len(), 2);
         assert!(
             spec.legacy_mountpoints()
-                .contains(&mountpoint(&ssh_placement(), "/srv/work"))
+                .contains(&mountpoint_v1("dev-box", "/srv/work"))
         );
     }
 
@@ -585,6 +616,7 @@ mod tests {
     #[test]
     fn projection_identity_digest_is_stable_and_covers_identity_fields() {
         let base = ProjectionSpec {
+            environment_name: "default".into(),
             mode: DataMode::Sync,
             placement: Placement::Ssh(ssh_placement()),
             remote_dir: "/srv/work".into(),
@@ -602,6 +634,9 @@ mod tests {
         variants.push(changed);
         let mut changed = base.clone();
         changed.mode = DataMode::Sshfs;
+        variants.push(changed);
+        let mut changed = base.clone();
+        changed.environment_name = "staging".into();
         variants.push(changed);
         let mut changed = base.clone();
         changed.remote_dir.push_str("-other");
@@ -637,6 +672,7 @@ mod tests {
     #[test]
     fn projection_identity_digest_covers_extra_args() {
         let base = ProjectionSpec {
+            environment_name: "default".into(),
             mode: DataMode::Sync,
             placement: Placement::Ssh(ssh_placement()),
             remote_dir: "/srv/work".into(),
@@ -662,6 +698,7 @@ mod tests {
     fn projection_identity_digest_coalesces_pane_transport_and_agent_forwarding() {
         // Positive control: these pane-only settings already coalesce at base.
         let base = ProjectionSpec {
+            environment_name: "default".into(),
             mode: DataMode::Sync,
             placement: Placement::Ssh(ssh_placement()),
             remote_dir: "/srv/work".into(),
@@ -689,8 +726,15 @@ mod tests {
             for_environment(&ssh_env(DataMode::Sshfs, "/srv/work")).expect("sshfs projection spec");
         let sync =
             for_environment(&ssh_env(DataMode::Sync, "/srv/work")).expect("sync projection spec");
+        let staging = for_environment(&Environment {
+            name: "staging".into(),
+            ..ssh_env(DataMode::Sshfs, "/srv/work")
+        })
+        .expect("staging projection spec");
 
         assert_eq!(sshfs.mountpoint, sync.mountpoint);
+        assert_ne!(sshfs.mountpoint, staging.mountpoint);
         assert_ne!(sshfs.identity_digest(), sync.identity_digest());
+        assert_ne!(sshfs.identity_digest(), staging.identity_digest());
     }
 }

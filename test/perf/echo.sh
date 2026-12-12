@@ -135,8 +135,8 @@ RESULT="$(python3 -I "$HERE/lib/echo_pty.py" \
   --sha "$GIT_SHA" \
   --host "$HOST_TAG" \
   ${PRELUDE[@]+"${PRELUDE[@]}"} ${JSON_FLAG[@]+"${JSON_FLAG[@]}"})" || {
-  echo "echo: PTY driver failed for tool=$TOOL" >&2
-  exit 1
-}
+    echo "echo: PTY driver failed for tool=$TOOL" >&2
+    exit 1
+  }
 
 printf '%s\n' "$RESULT"

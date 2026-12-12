@@ -1,0 +1,8 @@
+- [ ] Add ten-pane flooding soak with small caps, successive DB/WAL, log-directory, host RSS, and daemon RSS windows; assert plateau, oldest-first eviction, and retained-tail Alt+r.
+- [ ] Enforce finite size and age retention for container events and CI log rows across inactive worktrees, off the event loop; cover existing databases, recent over-budget data, and expired data.
+- [ ] Enforce running-session size and age retention for log writers and bound aggregate sandbox-cache footprint while preserving active mounts.
+- [ ] Share scratch-allocation limits across replay search and overlay reconstruction/seeks, including scrollback columns; disclose partial or unavailable replay and test baseline plus resize rejection with an injected limit.
+- [ ] Expire idle replay history with controlled time and no PTY output; preserve zero-duration behavior.
+- [ ] Bound per-cell combining-character memory on live pane feeds and add a sustained ordinary-geometry regression.
+- [ ] Publish compiler fallback diagnostics atomically and read bounded regular-file content without following links; isolate wrapper regression fixtures.
+- [ ] Record final verification evidence, including the ten-pane soak and focused regressions.

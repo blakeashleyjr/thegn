@@ -32,13 +32,21 @@ and to non-interactive CLI verbs so a user sees one consistent view.
 
 In the `stable` channel thegn SHALL neutralise every experimental subsystem at
 config load so an experimental key left in a user's config is inert rather than
-half-active. The gated set is: remote worktrees (`[sandbox.remote]`), execution
-providers (`[host.*]`), the LLM proxy (`[llm_proxy]`), the Observe dashboards
-(`[observe]`), the placement engine (`[placement]`), and voice mode (`[voice]`).
-Issue trackers (`[issues]`: Linear/Jira/Kaneo/GitHub) and GitHub PR/issue
-viewing MUST remain available in both channels, and the `[[agents]]` launcher
-list (which includes the plain-shell entry) MUST NOT be cleared. In the `dev`
-channel the clamp MUST be a no-op.
+half-active. The gated set includes remote worktrees (`[sandbox.remote]`),
+execution providers (`[host.*]`), the LLM proxy (`[llm_proxy]`), the Observe
+dashboards (`[observe]`), and the placement engine (`[placement]`). Observe is
+experimental until its screen is redesigned, so stable MUST hide its app tab,
+palette entry points, tab-switch shortcut, and help entry points. Voice mode
+(`[voice]`) is stable and opt-in: it MUST NOT be clamped, and defaults to
+disabled. Issue trackers (`[issues]`: Linear/Jira/Kaneo/GitHub) and GitHub
+PR/issue viewing MUST remain available in both channels, and the `[[agents]]`
+launcher list (which includes the plain-shell entry) MUST NOT be cleared. In
+the `dev` channel the clamp MUST be a no-op and Observe stays available.
+
+SSH placements are stable. When a stable config has `[env.<name>] placement =
+"ssh"` and `host = "<alias>"` referencing an SSH `[host.<alias>]` table, the
+clamp SHALL copy that table's SSH connection settings into the env before
+dropping the managed host pool, so env resolution retains a non-empty target.
 
 #### Scenario: Stable clamps experimental toggles
 
@@ -52,6 +60,18 @@ channel the clamp MUST be a no-op.
 
 - **WHEN** a dev binary (or `THEGN_CHANNEL=dev`) loads that same config
 - **THEN** every toggle is honoured unchanged
+
+#### Scenario: Observe has no stable-channel entry points
+
+- **GIVEN** the app tab strip contains only the built-in Work tab
+- **WHEN** a stable binary loads `[observe] enabled = true`
+- **THEN** Observe is clamped off, its app tab and palette navigation are
+  absent, and the second-tab shortcut is not claimed
+
+#### Scenario: Observe remains available on dev
+
+- **WHEN** a dev binary loads `[observe] enabled = true`
+- **THEN** the Observe app tab remains available
 
 #### Scenario: Linear trackers remain available in stable
 
@@ -83,3 +103,22 @@ silently doing nothing. In the `dev` channel those verbs MUST run normally.
 - **WHEN** the user runs `thegn proxy status` in the stable channel
 - **THEN** the command exits with an error explaining it is a dev-channel
   feature and how to enable it, without contacting the proxy
+
+### Requirement: Sprites and Vercel environments are available in the stable channel
+
+`thegn job` and `thegn fleet list|cost|inspect` SHALL NOT be refused in the
+stable channel; `thegn fleet` SHALL read only Sprites and Vercel environments
+there. `thegn host` and `thegn placement` SHALL remain refused. The "New
+environment…" wizard SHALL offer only the kinds the current channel allows:
+`local`, `ssh`, `sprites` and `vercel` on stable (SSH added by `ship-ssh-clientserver-on-stable`).
+
+#### Scenario: Fleet runs on stable
+
+- **WHEN** the user runs `thegn fleet list` in the stable channel
+- **THEN** it lists Sprites and Vercel sandboxes and does not exit with the
+  dev-channel error
+
+#### Scenario: Wizard offers stable kinds only
+
+- **WHEN** the user opens "New environment…" in the stable channel
+- **THEN** the kind cycle contains only `local`, `ssh`, `sprites` and `vercel`

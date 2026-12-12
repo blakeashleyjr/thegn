@@ -20,7 +20,7 @@ const IDENTITY_DOMAIN: &[u8] = b"tgproxy-identity-v1:";
 /// HMAC proof for the local daemon identity challenge.
 pub fn identity_proof(secret: &[u8], challenge: &str) -> String {
     let mut mac =
-        <HmacSha256 as hmac::Mac>::new_from_slice(secret).expect("HMAC accepts any key length");
+        <HmacSha256 as hmac::KeyInit>::new_from_slice(secret).expect("HMAC accepts any key length");
     mac.update(IDENTITY_DOMAIN);
     mac.update(challenge.as_bytes());
     hex_encode(&mac.finalize().into_bytes())
@@ -32,7 +32,7 @@ pub fn verify_identity_proof(secret: &[u8], challenge: &str, proof: &str) -> boo
         return false;
     };
     let mut mac =
-        <HmacSha256 as hmac::Mac>::new_from_slice(secret).expect("HMAC accepts any key length");
+        <HmacSha256 as hmac::KeyInit>::new_from_slice(secret).expect("HMAC accepts any key length");
     mac.update(IDENTITY_DOMAIN);
     mac.update(challenge.as_bytes());
     mac.verify_slice(&bytes).is_ok()
@@ -44,6 +44,18 @@ pub enum AttrError {
     BadSignature,
     Expired,
 }
+
+impl std::fmt::Display for AttrError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Malformed => f.write_str("malformed attribution token"),
+            Self::BadSignature => f.write_str("attribution token signature is invalid"),
+            Self::Expired => f.write_str("attribution token has expired"),
+        }
+    }
+}
+
+impl std::error::Error for AttrError {}
 
 /// The caller scope a virtual key carries. The proxy rolls spend up `scope →
 /// agent → workspace → zone → global`.
@@ -80,7 +92,7 @@ pub fn encode_signed(scope: &AttributionScope, secret: &[u8], expires_ms: i64) -
     let json = serde_json::to_vec(&payload).unwrap_or_default();
     let body = hex_encode(&json);
     let mut mac =
-        <HmacSha256 as hmac::Mac>::new_from_slice(secret).expect("HMAC accepts any key length");
+        <HmacSha256 as hmac::KeyInit>::new_from_slice(secret).expect("HMAC accepts any key length");
     mac.update(ATTR_DOMAIN);
     mac.update(body.as_bytes());
     format!(
@@ -97,7 +109,7 @@ pub fn verify(token: &str, secret: &[u8], now_ms: i64) -> Result<AttributionScop
     let (body, signature) = token.split_once('.').ok_or(AttrError::Malformed)?;
     let signature = hex_decode(signature).ok_or(AttrError::Malformed)?;
     let mut mac =
-        <HmacSha256 as hmac::Mac>::new_from_slice(secret).expect("HMAC accepts any key length");
+        <HmacSha256 as hmac::KeyInit>::new_from_slice(secret).expect("HMAC accepts any key length");
     mac.update(ATTR_DOMAIN);
     mac.update(body.as_bytes());
     mac.verify_slice(&signature)
@@ -248,7 +260,7 @@ mod tests {
         assert!(!verify_identity_proof(secret, "other", &proof));
 
         let body = hex_encode(br#"{"scope":"scope"}"#);
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(secret).unwrap();
+        let mut mac = <HmacSha256 as hmac::KeyInit>::new_from_slice(secret).unwrap();
         mac.update(ATTR_DOMAIN);
         mac.update(body.as_bytes());
         let no_expiry = format!(
@@ -262,7 +274,7 @@ mod tests {
         );
         assert_eq!(verify("mpk2_ab", secret, 1), Err(AttrError::Malformed));
         let invalid_body = "zz";
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(secret).unwrap();
+        let mut mac = <HmacSha256 as hmac::KeyInit>::new_from_slice(secret).unwrap();
         mac.update(ATTR_DOMAIN);
         mac.update(invalid_body.as_bytes());
         let invalid_body_token = format!(
@@ -274,7 +286,7 @@ mod tests {
             Err(AttrError::Malformed)
         );
         let invalid_json = hex_encode(b"not json");
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(secret).unwrap();
+        let mut mac = <HmacSha256 as hmac::KeyInit>::new_from_slice(secret).unwrap();
         mac.update(ATTR_DOMAIN);
         mac.update(invalid_json.as_bytes());
         let invalid_json_token = format!(

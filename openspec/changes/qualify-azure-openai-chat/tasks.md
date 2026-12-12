@@ -1,0 +1,6 @@
+- [x] Add explicit Azure OpenAI kind and validate endpoint, API version, and key SecretRef.
+- [x] Route Azure Chat Completions through deployment-scoped URL and `api-key` auth.
+- [x] Pin a request fixture revision and exercise the native request path and auth header.
+- [ ] Qualify regional account identity, retention, brokered workload identity/renewal, and pre-transmission eligibility.
+- [ ] Add Azure quota/error/stream/receipt/pricing evidence and publish bounded smoke evidence.
+- [ ] Implement and qualify AI Studio, Vertex, and Bedrock as separate native adapters.

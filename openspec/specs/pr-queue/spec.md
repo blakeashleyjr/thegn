@@ -303,11 +303,44 @@ SHALL never merge when configured to stop at ready.
 Every direct or auto-merge SHALL be fenced to the evaluated PR head; a forge
 that cannot fence the head SHALL refuse the merge.
 
+The queue SHALL report a server merge-queue acceptance separately from a
+pending direct request, an armed auto-merge, an unknown result, and a confirmed
+merge. The `merged` JSON field SHALL contain only confirmed completions; the
+additive `confirmed` field mirrors it for callers that prefer an explicit name.
+UI and inbox merge notifications SHALL likewise report a PR as merged only
+after the same PR identity is observed merged at the reviewed head. Pending
+requests, armed auto-merge, and server-queue acceptance SHALL remain pending
+notifications or status text.
+
 #### Scenario: A head that moved before the merge is not merged
 
 - **WHEN** the PR head changes after evaluation and before the merge
 - **THEN** the PR is not merged, the row returns to watching, and thegn reports
   that the head moved before the merge and is refreshing
+
+#### Scenario: Server merge queue accepts the reviewed head
+
+- **WHEN** a merge request is accepted and the same PR still reports the
+  reviewed head with merge state `QUEUED`
+- **THEN** the queue reports it under `queued`, leaves it pending confirmation,
+  and does not count it as merged or as a generic direct request
+
+#### Scenario: An ambiguous merge result stays unknown
+
+- **WHEN** a merge request may have reached the forge but no matching outcome
+  can be read
+- **THEN** the queue reports it under `merge_unknown` and does not count it as
+  requested or merged
+
+#### Scenario: A pending merge does not send a merged notification
+
+- **WHEN** auto-merge is armed but the PR remains open
+- **THEN** the inbox records the ready/pending state without a merged notification
+
+#### Scenario: A confirmed merge sends a merged notification
+
+- **WHEN** a later poll observes the same PR merged at the reviewed head
+- **THEN** the inbox records a merged notification for that PR
 
 ### Requirement: The PR queue is driven from the CLI and visible in the UI
 

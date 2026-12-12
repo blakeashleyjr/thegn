@@ -107,7 +107,15 @@ impl Fixture {
         let script = format!("#!/bin/sh\necho fired >> '{}'\n", sentinel.display());
         for hook_dir in [repo.join(".git/hooks"), hooks.clone()] {
             std::fs::create_dir_all(&hook_dir).unwrap();
-            for hook in ["post-checkout", "post-merge"] {
+            for hook in [
+                "post-checkout",
+                "pre-commit",
+                "post-commit",
+                "pre-merge-commit",
+                "post-merge",
+                "pre-rebase",
+                "post-rewrite",
+            ] {
                 let path = hook_dir.join(hook);
                 std::fs::write(&path, &script).unwrap();
                 make_executable(&path);
@@ -188,6 +196,154 @@ fn fenced_worktree_add_does_not_fire_hooks() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the fence test runs fenced git synchronously in an isolated fixture repo"
+)]
+fn fenced_checkout_commit_and_rebase_do_not_fire_hooks() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["checkout", "--detach", "HEAD"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!fixture.sentinel.exists(), "checkout hook fired");
+
+    std::fs::write(fixture.repo.join("fenced-commit.txt"), "fenced\n").unwrap();
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["add", "fenced-commit.txt"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["commit", "-m", "fenced commit"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!fixture.sentinel.exists(), "commit hook fired");
+
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["checkout", "-q", "feat"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!fixture.sentinel.exists(), "branch checkout hook fired");
+    let rebase = super::cmd(&fixture.repo)
+        .args(["rebase", "main"])
+        .status()
+        .unwrap();
+    assert!(!rebase.success(), "fixture rebase should conflict");
+    assert!(!fixture.sentinel.exists(), "rebase hook fired");
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["rebase", "--abort"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!fixture.sentinel.exists(), "rebase cleanup hook fired");
+
+    // A clean rebase exercises post-rewrite, which the conflicting rebase above
+    // cannot reach. Advance main after branching so the rebase rewrites a commit.
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["checkout", "-q", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["checkout", "-qb", "clean"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(fixture.repo.join("clean-branch.txt"), "clean branch\n").unwrap();
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["add", "clean-branch.txt"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["commit", "-m", "clean branch"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["checkout", "-q", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(fixture.repo.join("main-advance.txt"), "advance main\n").unwrap();
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["add", "main-advance.txt"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["commit", "-m", "advance main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["checkout", "-q", "clean"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["rebase", "main"])
+            .status()
+            .unwrap()
+            .success(),
+        "clean fixture rebase should succeed"
+    );
+    assert!(!fixture.sentinel.exists(), "successful rebase hook fired");
+
+    // Rebase leaves a non-fast-forward branch, so this executes merge hooks.
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["checkout", "-q", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        super::cmd(&fixture.repo)
+            .args(["merge", "--no-ff", "clean", "-m", "clean merge"])
+            .status()
+            .unwrap()
+            .success(),
+        "clean fixture merge should succeed"
+    );
+    assert!(!fixture.sentinel.exists(), "merge hook fired");
+}
+
+#[test]
 fn driver_merge_does_not_fire_hooks() {
     let Some(fixture) = Fixture::new() else {
         return;
@@ -221,7 +377,7 @@ fn regenerate_merge_does_not_fire_hooks() {
         "true",
         Duration::from_secs(30),
         &[],
-        Default::default(),
+        thegn_core::config::GateSandbox::Off,
     );
     assert!(result.is_some());
     assert!(!fixture.sentinel.exists());
@@ -238,6 +394,7 @@ fn fence_args_precede_the_subcommand() {
         .collect::<Vec<_>>();
     let expected = ["-C", fixture.repo.to_str().unwrap()]
         .into_iter()
+        .chain(["-c", "core.fsmonitor=false"])
         .chain(HOST_GIT_FENCE)
         .map(std::ffi::OsString::from)
         .collect::<Vec<_>>();

@@ -4,7 +4,115 @@
 //! outer terminal (the mouse-drag / keyboard-cursor UX that *builds* a selection
 //! is the terminal-verified layer on top).
 
+use crate::emulator::GridCell;
 use crate::emulator::PaneEmulator;
+
+/// A press/release within one cell per axis and this interval is a click.
+pub const MOUSE_CLICK_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Whether a pane press should be treated as a click rather than a selection.
+pub fn is_mouse_click(
+    press: (usize, usize),
+    release: (usize, usize),
+    elapsed: std::time::Duration,
+) -> bool {
+    press.0.abs_diff(release.0) <= 1
+        && press.1.abs_diff(release.1) <= 1
+        && elapsed <= MOUSE_CLICK_THRESHOLD
+}
+
+/// Whether a pane press has crossed from a click candidate into a drag.
+pub fn should_start_mouse_drag(
+    press: (usize, usize),
+    point: (usize, usize),
+    elapsed: std::time::Duration,
+    crossed_slop: bool,
+) -> bool {
+    crossed_slop
+        || press.0.abs_diff(point.0) > 1
+        || press.1.abs_diff(point.1) > 1
+        || (press != point && elapsed > MOUSE_CLICK_THRESHOLD)
+}
+
+/// Whether releasing a pane gesture should enter the copy side-effect path.
+pub fn should_copy_mouse_release(is_click: bool, has_selection: bool) -> bool {
+    !is_click && has_selection
+}
+
+/// The visible, styled cells captured when a mouse drag begins.
+#[derive(Debug, Clone)]
+pub struct MouseFreeze {
+    pub rows: usize,
+    pub cols: usize,
+    pub display_offset: usize,
+    pub cells: Vec<GridCell>,
+}
+
+impl MouseFreeze {
+    /// Capture the current visible grid without interrupting the emulator.
+    pub fn capture(emu: &dyn PaneEmulator) -> Option<Self> {
+        let rows = emu.size().0 as usize;
+        let cols = emu.size().1 as usize;
+        let (grid, display_offset) = emu.grid_snapshot_with_offset()?;
+        let cells: Vec<GridCell> = grid
+            .into_iter()
+            .flatten()
+            .take(rows.saturating_mul(cols))
+            .collect();
+        (cells.len() == rows.saturating_mul(cols)).then_some(Self {
+            rows,
+            cols,
+            display_offset,
+            cells,
+        })
+    }
+
+    /// Cell from the frozen visible grid.
+    pub fn cell(&self, row: usize, col: usize) -> Option<&GridCell> {
+        (row < self.rows && col < self.cols).then(|| &self.cells[row * self.cols + col])
+    }
+
+    /// Extract text using the same inclusive selection bounds as live copy.
+    pub fn extract(&self, sel: &Selection) -> String {
+        let (mut sr, sc, mut er, ec) = sel.bounds();
+        sr += self.display_offset as i32;
+        er += self.display_offset as i32;
+        if sr < 0 || er < 0 || er as usize >= self.rows || sc as usize >= self.cols {
+            return String::new();
+        }
+        let mut lines = Vec::new();
+        for row in sr as usize..=er as usize {
+            let (from, to) = if sr == er {
+                (sc as usize, ec.saturating_add(1) as usize)
+            } else if row == sr as usize {
+                (sc as usize, self.cols)
+            } else if row == er as usize {
+                (0, ec.saturating_add(1) as usize)
+            } else {
+                (0, self.cols)
+            };
+            let mut line = String::new();
+            let mut skip_spacer = false;
+            for col in from..to.min(self.cols) {
+                if skip_spacer {
+                    skip_spacer = false;
+                    continue;
+                }
+                match self.cell(row, col) {
+                    Some(cell) if !cell.text.is_empty() => {
+                        if unicode_width::UnicodeWidthStr::width(cell.text.as_str()) > 1 {
+                            skip_spacer = true;
+                        }
+                        line.push_str(&cell.text);
+                    }
+                    _ => line.push(' '),
+                }
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        lines.join("\n")
+    }
+}
 
 /// A half-open-free inclusive cell selection. The row is an **absolute grid
 /// line** (alacritty `Line`: 0 = top of the live screen, negative = scrollback
@@ -180,6 +288,115 @@ mod tests {
         assert!(selection_is_stale(size, size, false));
         // The pane closed: no emulator to measure.
         assert!(selection_is_stale(size, None, true));
+    }
+
+    #[test]
+    fn a_one_cell_jitter_within_the_click_window_is_a_click() {
+        assert!(is_mouse_click(
+            (4, 8),
+            (4, 8),
+            std::time::Duration::from_millis(0)
+        ));
+        assert!(is_mouse_click(
+            (4, 8),
+            (5, 7),
+            std::time::Duration::from_millis(250)
+        ));
+        assert!(!is_mouse_click(
+            (4, 8),
+            (6, 8),
+            std::time::Duration::from_millis(250)
+        ));
+        assert!(!is_mouse_click(
+            (4, 8),
+            (5, 8),
+            MOUSE_CLICK_THRESHOLD + std::time::Duration::from_millis(1)
+        ));
+        assert!(!should_copy_mouse_release(true, true));
+        assert!(should_copy_mouse_release(false, true));
+    }
+
+    #[test]
+    fn drag_transition_latches_excursions_and_allows_a_slow_one_cell_drag() {
+        assert!(should_start_mouse_drag(
+            (4, 8),
+            (4, 9),
+            MOUSE_CLICK_THRESHOLD + std::time::Duration::from_millis(1),
+            false,
+        ));
+        assert!(should_start_mouse_drag(
+            (4, 8),
+            (4, 8),
+            std::time::Duration::from_millis(10),
+            true,
+        ));
+        assert!(!should_start_mouse_drag(
+            (4, 8),
+            (5, 9),
+            std::time::Duration::from_millis(250),
+            false,
+        ));
+    }
+
+    #[test]
+    fn a_mouse_freeze_keeps_the_copied_text_when_the_emulator_redraws() {
+        let mut emu = AlacrittyEmulator::new(2, 20, 10);
+        emu.advance(b"under drag");
+        let freeze = MouseFreeze::capture(&emu).expect("alacritty exposes a grid snapshot");
+        let selection = Selection {
+            anchor: (0, 0),
+            cursor: (0, 9),
+        };
+        emu.advance(b"\x1b[2J\x1b[3J\x1b[Hchanged");
+        assert_eq!(freeze.extract(&selection), "under drag");
+        assert_ne!(extract(&emu, &selection), "under drag");
+    }
+
+    #[test]
+    fn a_mouse_freeze_keeps_text_when_output_appends_lines() {
+        let mut emu = AlacrittyEmulator::new(2, 20, 10);
+        emu.advance(b"drag text");
+        let freeze = MouseFreeze::capture(&emu).expect("alacritty exposes a grid snapshot");
+        let selection = Selection {
+            anchor: (0, 0),
+            cursor: (0, 8),
+        };
+        emu.advance(b"\r\nnew output\r\nmore output");
+        assert_eq!(freeze.extract(&selection), "drag text");
+    }
+
+    #[test]
+    fn a_mouse_freeze_keeps_text_when_the_app_rewrites_a_row() {
+        let mut emu = AlacrittyEmulator::new(2, 20, 10);
+        emu.advance(b"selected row");
+        let freeze = MouseFreeze::capture(&emu).expect("alacritty exposes a grid snapshot");
+        let selection = Selection {
+            anchor: (0, 0),
+            cursor: (0, 11),
+        };
+        emu.advance(b"\r\x1b[2Krewritten row");
+        assert_eq!(freeze.extract(&selection), "selected row");
+        assert_ne!(extract(&emu, &selection), "selected row");
+    }
+
+    #[test]
+    fn a_mouse_freeze_keeps_the_pressed_scrollback_frame_after_history_changes() {
+        let mut emu = AlacrittyEmulator::new(3, 20, 100);
+        for i in 1..=8 {
+            emu.advance(format!("line{i}\r\n").as_bytes());
+        }
+        emu.scroll_up(1);
+        let expected = emu.row_text(0).unwrap_or_default().trim_end().to_string();
+        let freeze = MouseFreeze::capture(&emu).expect("alacritty exposes a grid snapshot");
+        let row = -(freeze.display_offset as i32);
+        let selection = Selection {
+            anchor: (row, 0),
+            cursor: (row, 19),
+        };
+        assert_eq!(freeze.extract(&selection), expected);
+
+        emu.advance(b"\r\nnew output\r\nmore output\x1b[3J\x1b[Hrewritten");
+        assert_eq!(freeze.extract(&selection), expected);
     }
 
     #[test]

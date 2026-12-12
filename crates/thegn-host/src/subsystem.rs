@@ -10,13 +10,14 @@
 //! - its **storage handle** (its own DB *file*, so teardown is a clean handle
 //!   drop, never closing the shared profile DB),
 //! - its **active subprofile**,
-//! - its **pane-id set** — it does not own `&mut Panes`; [`Subsystem::teardown`]
-//!   *returns* the pane ids for the event loop to reap, avoiding borrow fights.
+//! - its **pane-id set** — it does not own `&mut Panes`; binding transitions
+//!   carry pane ids for the event loop to reap, avoiding borrow fights.
 //!
 //! A subprofile switch prepares and validates the new storage before committing
-//! it, then returns the old pane ids for the event loop to reap. It does **no
-//! polling**; any periodic work a real subsystem needs rides the existing
-//! `TerminalWaker` (0%-idle). Every binding carries a monotonic **generation**:
+//! it, then returns the old binding for the event loop to reap its panes. It
+//! does **no polling**; any periodic work a real subsystem needs rides the
+//! existing `TerminalWaker` (0%-idle). Every binding carries a monotonic
+//! **generation**:
 //! `prepare` stamps it and `commit` refuses a prepared binding from an older
 //! generation, so a stale `PreparedBinding` or pane adoption racing a later
 //! switch/teardown can never be committed over the newer binding.
@@ -37,6 +38,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use thegn_core::db::Db;
+use unicode_normalization::UnicodeNormalization;
 
 pub const SUBPROFILE_NAME_MAX_BYTES: usize = 128;
 pub const RESERVED_SUBPROFILE_NAMES: &[&str] = &["default"];
@@ -70,7 +72,9 @@ pub enum SubprofileStorageRefusal {
     Symlink { file: String },
     ForeignOwner { file: String },
     HardLinked { file: String },
+    LegacySubsystemRoot { directory: String },
     LegacySlugDatabase { file: String },
+    LegacyDigestDatabase { file: String },
 }
 
 impl fmt::Display for SubprofileStorageRefusal {
@@ -92,9 +96,17 @@ impl fmt::Display for SubprofileStorageRefusal {
                 f,
                 "subprofile database `{file}` has multiple hard links; move it aside and retry"
             ),
+            Self::LegacySubsystemRoot { directory } => write!(
+                f,
+                "legacy subsystem storage directory `{directory}` exists; it is not opened or migrated automatically"
+            ),
             Self::LegacySlugDatabase { file } => write!(
                 f,
                 "a pre-digest subprofile database `{file}` exists in this root; its name collided across subprofiles, so it is not opened or migrated automatically: move it aside after checking which subprofile it belongs to"
+            ),
+            Self::LegacyDigestDatabase { file } => write!(
+                f,
+                "a subprofile database `{file}` uses the previous display-name-derived identity; it is not opened or migrated automatically"
             ),
         }
     }
@@ -136,23 +148,58 @@ fn check_db_leaf(dir: &Path, file: &str, subprofile: &str) -> Result<()> {
         Ok(_) => {}
     }
 
-    let legacy = format!("{}.db", thegn_core::util::slugify(subprofile));
-    if legacy != file {
-        match std::fs::symlink_metadata(dir.join(&legacy)) {
-            Ok(_) => {
-                return Err(SubprofileStorageRefusal::LegacySlugDatabase { file: legacy }.into());
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("checking legacy subprofile database `{legacy}`"));
-            }
+    let legacy_slug = format!("{}.db", thegn_core::util::slugify(subprofile));
+    if legacy_slug != file && entry_exists_nofollow(dir, &legacy_slug)? {
+        return Err(SubprofileStorageRefusal::LegacySlugDatabase { file: legacy_slug }.into());
+    }
+    let legacy_digest = legacy_subprofile_db_file_name(subprofile);
+    if legacy_digest != file && entry_exists_nofollow(dir, &legacy_digest)? {
+        return Err(SubprofileStorageRefusal::LegacyDigestDatabase {
+            file: legacy_digest,
         }
+        .into());
     }
     Ok(())
 }
 
-fn subprofile_db_file_name(name: &str) -> String {
+fn entry_exists_nofollow(dir: &Path, file: &str) -> Result<bool> {
+    match std::fs::symlink_metadata(dir.join(file)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("checking legacy database `{file}`")),
+    }
+}
+
+fn check_legacy_subsystem_root(dir: &Path, subsystem: &str) -> Result<()> {
+    let Some(parent) = dir.parent() else {
+        return Ok(());
+    };
+    let legacy_component = Path::new(subsystem);
+    // Subsystem names are normally fixed single path components. Never interpret
+    // a malformed name as a path while checking for the prior layout.
+    let mut components = legacy_component.components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Ok(());
+    }
+    let legacy = parent.join(legacy_component);
+    if legacy == dir {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(&legacy) {
+        Ok(_) => Err(SubprofileStorageRefusal::LegacySubsystemRoot {
+            directory: subsystem.to_string(),
+        }
+        .into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("checking legacy subsystem directory `{subsystem}`"))
+        }
+    }
+}
+
+fn legacy_subprofile_db_file_name(name: &str) -> String {
     let slug = thegn_core::util::slugify(name);
     let prefix = slug
         .get(..slug.len().min(32))
@@ -162,8 +209,32 @@ fn subprofile_db_file_name(name: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(b"thegn-subprofile-v1\0");
     digest.update(name.as_bytes());
-    let hex = format!("{:x}", digest.finalize());
-    format!("{prefix}--{hex}.db")
+    format!(
+        "{prefix}--{}.db",
+        thegn_core::util::hex_lower(digest.finalize())
+    )
+}
+
+/// Stable storage ID for a human-readable subsystem or subprofile name.
+/// NFC makes canonically equivalent Unicode spellings identify the same scope;
+/// the domain and version prevent IDs from being reused across namespaces or
+/// future identity schemes.
+fn storage_identity_id(domain: &str, name: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"thegn-storage-identity-v1\0");
+    digest.update(domain.as_bytes());
+    digest.update([0]);
+    let canonical_name: String = name.nfc().collect();
+    digest.update(canonical_name.as_bytes());
+    format!("v1-{}", thegn_core::util::hex_lower(digest.finalize()))
+}
+
+fn subsystem_storage_component(name: &str) -> String {
+    storage_identity_id("subsystem", name)
+}
+
+fn subprofile_db_file_name(name: &str) -> String {
+    format!("{}.db", storage_identity_id("subprofile", name))
 }
 
 /// Storage opened and validated before a subprofile binding is committed.
@@ -173,6 +244,45 @@ pub struct PreparedBinding {
     /// a prepared binding whose generation no longer matches (another switch or
     /// teardown intervened).
     generation: u64,
+}
+
+/// Resources from the previous binding remain owned together while its panes
+/// are being reaped. Keep this value until cleanup for `generation` completes;
+/// dropping it closes that generation's storage handle.
+#[must_use = "keep the draining binding until its panes have been reaped"]
+pub struct DrainingBinding {
+    subprofile: String,
+    generation: u64,
+    panes: Vec<u32>,
+    db: Option<Db>,
+}
+
+impl DrainingBinding {
+    pub fn subprofile(&self) -> &str {
+        &self.subprofile
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn pane_ids(&self) -> &[u32] {
+        &self.panes
+    }
+
+    #[cfg(test)]
+    fn storage_is_open(&self) -> bool {
+        self.db.is_some()
+    }
+}
+
+/// Result of an atomic binding commit. The new generation is active, while the
+/// optional previous binding remains owned by `draining` until the caller
+/// finishes reaping its panes.
+#[must_use = "inspect and drain the previous generation after a subprofile switch"]
+pub struct SubprofileTransition {
+    pub active_generation: u64,
+    pub draining: Option<DrainingBinding>,
 }
 
 /// A refused binding operation: the prepared binding (or pane adoption) was
@@ -252,20 +362,22 @@ pub trait Subsystem {
         self.adopt_pane(id);
         Ok(())
     }
-    /// Rebind to `subprofile`: (re)open its storage and reset the pane set. Must
-    /// not poll. Errors if the subsystem does not support subprofiles.
-    fn bind(&mut self, subprofile: &str) -> Result<()>;
+    /// Rebind to `subprofile`: (re)open its storage and return the previous
+    /// binding for caller-managed draining. Must not poll. Errors if the
+    /// subsystem does not support subprofiles.
+    fn bind(&mut self, subprofile: &str) -> Result<SubprofileTransition>;
     /// Open and validate storage for a prospective binding without changing
     /// this subsystem's current identity, storage, or panes.
     fn prepare(&self, subprofile: &str) -> Result<PreparedBinding>;
-    /// Install a prepared binding and return the old pane ids for reaping.
+    /// Install a prepared binding and return the previous generation, storage,
+    /// and pane ids together for draining.
     /// Refused with [`BindingRefusal::StalePrepared`] when the binding was
     /// prepared against an older generation.
     fn commit(
         &mut self,
         subprofile: &str,
         prepared: PreparedBinding,
-    ) -> Result<Vec<u32>, BindingRefusal>;
+    ) -> Result<SubprofileTransition, BindingRefusal>;
     /// Relinquish this subsystem's live resources: drop its storage handle and
     /// return the pane ids the caller must reap (the loop kills them). Idempotent.
     fn teardown(&mut self) -> Vec<u32>;
@@ -298,7 +410,7 @@ impl Subsystem for WorkspaceSubsystem {
     fn storage_is_open(&self) -> bool {
         false
     }
-    fn bind(&mut self, _subprofile: &str) -> Result<()> {
+    fn bind(&mut self, _subprofile: &str) -> Result<SubprofileTransition> {
         anyhow::bail!("workspace does not support subprofiles")
     }
     fn prepare(&self, _subprofile: &str) -> Result<PreparedBinding> {
@@ -308,8 +420,11 @@ impl Subsystem for WorkspaceSubsystem {
         &mut self,
         _subprofile: &str,
         _prepared: PreparedBinding,
-    ) -> Result<Vec<u32>, BindingRefusal> {
-        Ok(Vec::new())
+    ) -> Result<SubprofileTransition, BindingRefusal> {
+        Ok(SubprofileTransition {
+            active_generation: 0,
+            draining: None,
+        })
     }
     fn teardown(&mut self) -> Vec<u32> {
         Vec::new()
@@ -334,7 +449,11 @@ pub struct StubSubsystem {
 impl StubSubsystem {
     /// A stub rooted at the active profile's `<name>/` storage dir.
     pub fn new(name: &str) -> Self {
-        let db_root = Some(thegn_core::profile::active().root.join(name));
+        let db_root = Some(
+            thegn_core::profile::active()
+                .root
+                .join(subsystem_storage_component(name)),
+        );
         Self {
             name: name.to_string(),
             db_root,
@@ -405,15 +524,15 @@ impl Subsystem for StubSubsystem {
         self.adopt_pane(id);
         Ok(())
     }
-    fn bind(&mut self, subprofile: &str) -> Result<()> {
+    fn bind(&mut self, subprofile: &str) -> Result<SubprofileTransition> {
         let prepared = self.prepare(subprofile)?;
-        self.commit(subprofile, prepared)?;
-        Ok(())
+        Ok(self.commit(subprofile, prepared)?)
     }
     fn prepare(&self, subprofile: &str) -> Result<PreparedBinding> {
         validate_subprofile_name(subprofile)?;
         let db = match &self.db_root {
             Some(dir) => {
+                check_legacy_subsystem_root(dir, &self.name)?;
                 thegn_core::fsperm::ensure_private_dir(dir)?;
                 let file = subprofile_db_file_name(subprofile);
                 check_db_leaf(dir, &file, subprofile)?;
@@ -430,17 +549,30 @@ impl Subsystem for StubSubsystem {
         &mut self,
         subprofile: &str,
         prepared: PreparedBinding,
-    ) -> Result<Vec<u32>, BindingRefusal> {
+    ) -> Result<SubprofileTransition, BindingRefusal> {
         if prepared.generation != self.generation {
             return Err(BindingRefusal::StalePrepared {
                 prepared_for: prepared.generation,
                 current: self.generation,
             });
         }
-        self.db = Some(prepared.db);
+        let previous_db = self.db.replace(prepared.db);
+        let previous_subprofile = self.active.clone();
+        let previous_generation = self.generation;
+        let previous_panes = std::mem::take(&mut self.panes);
         self.active = subprofile.to_string();
         self.generation += 1;
-        Ok(std::mem::take(&mut self.panes))
+        let draining =
+            (previous_db.is_some() || !previous_panes.is_empty()).then_some(DrainingBinding {
+                subprofile: previous_subprofile,
+                generation: previous_generation,
+                panes: previous_panes,
+                db: previous_db,
+            });
+        Ok(SubprofileTransition {
+            active_generation: self.generation,
+            draining,
+        })
     }
     fn teardown(&mut self) -> Vec<u32> {
         if self.db.is_some() {
@@ -480,10 +612,14 @@ impl Subsystems {
     }
 
     /// Switch `name` to `subprofile`, in-process: prepare its storage, then
-    /// commit (returning the old pane ids the caller must kill). Every OTHER
-    /// subsystem — notably `workspace` — is untouched. Errors if the subsystem
-    /// is unknown or does not support subprofiles.
-    pub fn switch_subprofile(&mut self, name: &str, subprofile: &str) -> Result<Vec<u32>> {
+    /// commit (returning the previous generation for caller-managed draining).
+    /// Every other subsystem — notably `workspace` — is untouched. Errors if
+    /// the subsystem is unknown or does not support subprofiles.
+    pub fn switch_subprofile(
+        &mut self,
+        name: &str,
+        subprofile: &str,
+    ) -> Result<SubprofileTransition> {
         let sub = self
             .get_mut(name)
             .ok_or_else(|| anyhow::anyhow!("unknown subsystem {name:?}"))?;
@@ -491,8 +627,7 @@ impl Subsystems {
             anyhow::bail!("subsystem {name:?} does not support subprofiles");
         }
         let prepared = sub.prepare(subprofile)?;
-        let doomed = sub.commit(subprofile, prepared)?;
-        Ok(doomed)
+        Ok(sub.commit(subprofile, prepared)?)
     }
 }
 
@@ -516,15 +651,24 @@ mod tests {
     fn stub_bind_opens_storage_and_teardown_drops_it() {
         let mut s = StubSubsystem::in_memory("comms");
         assert!(!s.has_storage());
-        s.bind("work").unwrap();
+        let first = s.bind("work").unwrap();
+        assert!(first.draining.is_none());
         assert!(s.has_storage());
         assert_eq!(s.active_subprofile(), "work");
         s.adopt_pane(7);
         s.adopt_pane(9);
         assert_eq!(s.pane_ids(), vec![7, 9]);
-        // Teardown returns the panes for the loop to reap and drops storage.
+        let transition = s.bind("home").unwrap();
+        let draining = transition.draining.expect("previous binding drains");
+        assert_eq!(draining.subprofile(), "work");
+        assert_eq!(draining.pane_ids(), &[7, 9]);
+        assert!(draining.storage_is_open());
+        assert_eq!(s.active_subprofile(), "home");
+        assert!(s.has_storage());
+        s.adopt_pane(11);
+        // Teardown returns current panes for the loop to reap and drops storage.
         let doomed = s.teardown();
-        assert_eq!(doomed, vec![7, 9]);
+        assert_eq!(doomed, vec![11]);
         assert!(!s.has_storage());
         assert!(s.pane_ids().is_empty());
     }
@@ -532,7 +676,7 @@ mod tests {
     #[test]
     fn teardown_leaves_no_active_subprofile() {
         let mut subsystem = StubSubsystem::in_memory("comms");
-        subsystem.bind("work").unwrap();
+        let _initial = subsystem.bind("work").unwrap();
         subsystem.adopt_pane(7);
 
         assert_eq!(subsystem.teardown(), vec![7]);
@@ -544,7 +688,7 @@ mod tests {
     fn status_reports_active_only_with_open_storage() {
         let mut subsystem = StubSubsystem::in_memory("comms");
         assert_eq!(subsystem.status(), SubprofileStatus::Unbound);
-        subsystem.bind("work").unwrap();
+        let _initial = subsystem.bind("work").unwrap();
         // Positive control: a successful bind reports the open binding.
         assert_eq!(subsystem.status(), SubprofileStatus::Active("work".into()));
 
@@ -556,7 +700,7 @@ mod tests {
             subsystems.get_mut("comms").unwrap().status(),
             SubprofileStatus::Active("work".into())
         );
-        subsystems.switch_subprofile("comms", "home").unwrap();
+        let _first = subsystems.switch_subprofile("comms", "home").unwrap();
         assert_eq!(
             subsystems.get_mut("comms").unwrap().status(),
             SubprofileStatus::Active("home".into())
@@ -577,16 +721,17 @@ mod tests {
             ],
         };
         // Bind comms to work + give it panes.
-        subs.switch_subprofile("comms", "work").unwrap();
+        let _first = subs.switch_subprofile("comms", "work").unwrap();
         subs.get_mut("comms").unwrap().adopt_pane(3);
         subs.get_mut("comms").unwrap().adopt_pane(4);
-        // Switching to personal reaps work's panes and rebinds.
-        let doomed = subs.switch_subprofile("comms", "personal").unwrap();
-        assert_eq!(
-            doomed,
-            vec![3, 4],
-            "old subprofile's panes are returned for reaping"
-        );
+        // Switching to personal returns work's binding for draining and rebinds.
+        let transition = subs.switch_subprofile("comms", "personal").unwrap();
+        assert_eq!(transition.active_generation, 2);
+        let draining = transition.draining.expect("previous binding drains");
+        assert_eq!(draining.subprofile(), "work");
+        assert_eq!(draining.generation(), 1);
+        assert_eq!(draining.pane_ids(), &[3, 4]);
+        assert!(draining.storage_is_open());
         assert_eq!(
             subs.get_mut("comms").unwrap().active_subprofile(),
             "personal"
@@ -619,7 +764,7 @@ mod tests {
                 generation: 0,
             })],
         };
-        subs.switch_subprofile("comms", "work").unwrap();
+        let _first = subs.switch_subprofile("comms", "work").unwrap();
         subs.get_mut("comms").unwrap().adopt_pane(3);
         subs.get_mut("comms").unwrap().adopt_pane(4);
         let broken = root
@@ -642,7 +787,7 @@ mod tests {
         let distinct: std::collections::HashSet<_> = files.iter().collect();
         assert_eq!(distinct.len(), names.len());
         assert!(files.iter().all(|file| file.ends_with(".db")));
-        assert!(files.iter().all(|file| file.starts_with("work-a--")));
+        assert!(files.iter().all(|file| file.starts_with("v1-")));
 
         let root = private_temp_root();
         let db_root = root.path().join("comms");
@@ -654,11 +799,67 @@ mod tests {
             panes: Vec::new(),
             generation: 0,
         };
-        comms.bind(names[0]).unwrap();
-        comms.bind(names[1]).unwrap();
+        let _first = comms.bind(names[0]).unwrap();
+        let _second = comms.bind(names[1]).unwrap();
         assert!(db_root.join(&files[0]).is_file());
         assert!(db_root.join(&files[1]).is_file());
         assert_ne!(files[0], files[1]);
+    }
+
+    #[test]
+    fn unicode_canonical_equivalents_share_one_subprofile_identity() {
+        // U+00E9 and U+0065 U+0301 are canonically equivalent under NFC.
+        let composed = "caf\u{e9}";
+        let decomposed = "cafe\u{301}";
+        assert_ne!(composed, decomposed);
+        assert_eq!(
+            subprofile_db_file_name(composed),
+            subprofile_db_file_name(decomposed)
+        );
+    }
+
+    #[test]
+    fn subsystem_storage_components_are_opaque_and_domain_separated() {
+        let unsafe_label = "../../outside/comms";
+        let component = subsystem_storage_component(unsafe_label);
+        assert!(component.starts_with("v1-"));
+        assert!(!component.contains('/'));
+        assert_ne!(component, storage_identity_id("subprofile", unsafe_label));
+        assert_eq!(
+            subsystem_storage_component("caf\u{e9}"),
+            subsystem_storage_component("cafe\u{301}")
+        );
+    }
+
+    #[test]
+    fn previous_display_name_subsystem_root_is_refused() {
+        let root = private_temp_root();
+        let legacy_root = root.path().join("comms");
+        std::fs::create_dir(&legacy_root).unwrap();
+        thegn_core::fsperm::restrict_dir_to_owner(&legacy_root).unwrap();
+        std::fs::write(legacy_root.join("work.db"), b"legacy data").unwrap();
+
+        let current_root = root.path().join(subsystem_storage_component("comms"));
+        let mut comms = StubSubsystem {
+            name: "comms".into(),
+            db_root: Some(current_root.clone()),
+            active: "default".into(),
+            db: None,
+            panes: Vec::new(),
+            generation: 0,
+        };
+
+        let result = comms.bind("work");
+        assert!(matches!(
+            result
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<SubprofileStorageRefusal>()),
+            Some(SubprofileStorageRefusal::LegacySubsystemRoot { directory })
+                if directory == "comms"
+        ));
+        assert!(!current_root.exists());
+        assert!(legacy_root.join("work.db").is_file());
     }
 
     #[test]
@@ -666,7 +867,7 @@ mod tests {
         let mut subs = Subsystems {
             subsystems: vec![Box::new(StubSubsystem::in_memory("comms"))],
         };
-        subs.switch_subprofile("comms", "work").unwrap();
+        let _first = subs.switch_subprofile("comms", "work").unwrap();
         subs.get_mut("comms").unwrap().adopt_pane(3);
         subs.get_mut("comms").unwrap().adopt_pane(4);
 
@@ -685,7 +886,7 @@ mod tests {
         let mut subs = Subsystems {
             subsystems: vec![Box::new(StubSubsystem::in_memory("comms"))],
         };
-        subs.switch_subprofile("comms", "work").unwrap();
+        let _first = subs.switch_subprofile("comms", "work").unwrap();
         subs.get_mut("comms").unwrap().adopt_pane(3);
         subs.get_mut("comms").unwrap().adopt_pane(4);
 
@@ -761,6 +962,33 @@ mod tests {
     }
 
     #[test]
+    fn previous_digest_database_is_refused() {
+        let root = private_temp_root();
+        let db_root = root.path().join("comms");
+        std::fs::create_dir(&db_root).unwrap();
+        thegn_core::fsperm::restrict_dir_to_owner(&db_root).unwrap();
+        let legacy = legacy_subprofile_db_file_name("work");
+        std::fs::write(db_root.join(&legacy), b"previous identity format").unwrap();
+
+        let mut comms = StubSubsystem {
+            name: "comms".into(),
+            db_root: Some(db_root),
+            active: "default".into(),
+            db: None,
+            panes: Vec::new(),
+            generation: 0,
+        };
+        let result = comms.bind("work");
+        assert!(matches!(
+            result
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<SubprofileStorageRefusal>()),
+            Some(SubprofileStorageRefusal::LegacyDigestDatabase { file }) if file == &legacy
+        ));
+    }
+
+    #[test]
     fn hard_linked_database_leaf_is_refused() {
         let root = private_temp_root();
         let db_root = root.path().join("comms");
@@ -804,7 +1032,7 @@ mod tests {
             panes: Vec::new(),
             generation: 0,
         };
-        comms.bind("work").unwrap();
+        let _initial = comms.bind("work").unwrap();
         if let Some(mode) = thegn_core::fsperm::mode_bits(&db_root).unwrap() {
             assert_eq!(mode & 0o077, 0);
         }
@@ -830,33 +1058,33 @@ mod tests {
     fn generation_advances_on_commit_and_effective_teardown_only() {
         let mut s = StubSubsystem::in_memory("comms");
         assert_eq!(s.generation(), 0);
-        s.bind("work").unwrap();
+        let _first = s.bind("work").unwrap();
         assert_eq!(s.generation(), 1);
         s.teardown();
         assert_eq!(s.generation(), 2);
         // Teardown is idempotent: a second teardown bumps nothing.
         s.teardown();
         assert_eq!(s.generation(), 2);
-        s.bind("home").unwrap();
+        let _second = s.bind("home").unwrap();
         assert_eq!(s.generation(), 3);
     }
 
     #[test]
     fn generation_stale_prepared_binding_is_refused_and_changes_nothing() {
         let mut s = StubSubsystem::in_memory("comms");
-        s.bind("work").unwrap();
+        let _first = s.bind("work").unwrap();
         s.adopt_pane(7);
         let prepared = s.prepare("home").unwrap(); // stamped generation 1
         // Another switch intervenes (generation 2)…
-        s.bind("other").unwrap();
+        let _second = s.bind("other").unwrap();
         // …so committing the stale prepared binding is refused.
-        assert_eq!(
+        assert!(matches!(
             s.commit("home", prepared),
             Err(BindingRefusal::StalePrepared {
                 prepared_for: 1,
                 current: 2
             })
-        );
+        ));
         assert_eq!(s.active_subprofile(), "other");
         assert_eq!(s.status(), SubprofileStatus::Active("other".into()));
         assert_eq!(s.pane_ids(), Vec::<u32>::new());
@@ -866,27 +1094,28 @@ mod tests {
     #[test]
     fn generation_stale_prepared_after_teardown_is_refused() {
         let mut s = StubSubsystem::in_memory("comms");
-        s.bind("work").unwrap();
+        let _first = s.bind("work").unwrap();
         let prepared = s.prepare("home").unwrap(); // stamped generation 1
         s.teardown(); // generation 2, storage closed
-        assert_eq!(
+        assert!(matches!(
             s.commit("home", prepared),
             Err(BindingRefusal::StalePrepared {
                 prepared_for: 1,
                 current: 2
             })
-        );
+        ));
         assert_eq!(s.status(), SubprofileStatus::Unbound);
     }
 
     #[test]
     fn generation_pane_adoption_is_fenced() {
         let mut s = StubSubsystem::in_memory("comms");
-        s.bind("work").unwrap(); // generation 1
+        let _first = s.bind("work").unwrap(); // generation 1
         assert!(s.adopt_pane_in_generation(1, 5).is_ok());
         assert_eq!(s.pane_ids(), vec![5]);
         // Switching to another subprofile reaps pane 5 and bumps to 2.
-        assert_eq!(s.commit("home", s.prepare("home").unwrap()), Ok(vec![5]));
+        let transition = s.commit("home", s.prepare("home").unwrap()).unwrap();
+        assert_eq!(transition.draining.as_ref().unwrap().pane_ids(), &[5]);
         assert!(s.pane_ids().is_empty());
         // A pane spawned against generation 1 is refused under generation 2.
         assert_eq!(

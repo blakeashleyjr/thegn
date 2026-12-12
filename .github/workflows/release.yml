@@ -3,7 +3,8 @@
 # Trigger: push a `v*` tag (e.g. `v0.1.0-alpha.1`). Builds the `thegn` binary for
 # the supported targets and attaches per-target archives, checksums, provenance,
 # rendered manager metadata, and standalone Linux packages to a GitHub Release.
-# Release publication and external manager repositories are protected manual operations.
+# Release publication is protected manual; Homebrew publication follows it
+# automatically, while the AUR remains a separate protected manual operation.
 # Uses taiki-e/upload-rust-binary-action, whose archive
 # naming (`thegn-<tag>-<target>.{tar.gz,zip}`) matches the `[package.metadata.
 # binstall]` pkg-url in crates/thegn-host/Cargo.toml, so a future `cargo binstall`
@@ -20,8 +21,15 @@
 # runnable again on a lean dev shell (opt-in per run, `extras: true`), so the
 # target is no longer unproven — though nothing is enforced until someone
 # dispatches it. x86_64-apple-darwin stays out: the pinned nixpkgs dropped it
-# and no Intel Mac is available to prove it. windows-msvc also stays out — that
-# job has still never executed; see openspec/changes/add-windows-native-compile.
+# and no Intel Mac is available to prove it. windows-msvc stays out: its
+# First opt-in run 45091904082 failed to compile the service test target before
+# IPC assertions; the Unix-only test callers were gated in 7bfff6e660. A later
+# attempt recorded in 677e917975 passed named-pipe and Job-Object tests
+# but timed out during release linking with the old 40-minute budget. The
+# current producer budget is 90 minutes; the producer-and-consumer gate and
+# interactive Windows validation
+# must both pass before this target enters the release matrix. See
+# openspec/changes/add-windows-ci-distribution.
 #
 # GATEKEEPER. These archives are UNSIGNED. A macOS binary downloaded through a
 # browser carries `com.apple.quarantine` and is refused on first launch until the
@@ -43,7 +51,7 @@ on:
         required: true
         type: string
       operation:
-        description: "Build a draft, publish the verified release, or publish external metadata"
+        description: "Build a draft, publish the verified release and Homebrew, or publish AUR metadata"
         required: true
         type: choice
         default: build
@@ -84,7 +92,7 @@ jobs:
             echo "::error::invalid release tag"
             exit 1
           }
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/heads/main
           fetch-depth: 0
@@ -204,7 +212,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.admit.outputs.sha }}
           persist-credentials: false
@@ -216,8 +224,8 @@ jobs:
         run: |
           set -euo pipefail
           rustup target add x86_64-unknown-linux-musl
-          cargo build --release --locked --target x86_64-unknown-linux-musl \
-            -p thegn-host --bin thegn
+          cargo build --release --locked --no-default-features \
+            --target x86_64-unknown-linux-musl -p thegn-host --bin thegn
           mkdir -p "$RUNNER_TEMP/bridge"
           install -m755 target/x86_64-unknown-linux-musl/release/thegn \
             "$RUNNER_TEMP/bridge/thegn-musl"
@@ -225,7 +233,7 @@ jobs:
             echo "::error::bridge is not a static binary"
             exit 1
           }
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bridge-binary
           path: ${{ runner.temp }}/bridge/thegn-musl
@@ -252,10 +260,15 @@ jobs:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
           # Apple silicon is a native build; darwin cannot be cross-compiled from Linux.
+          # Only this leg ships native voice (CoreAudio + Metal Whisper): both Linux
+          # legs build `--no-default-features` because a zigbuild/musl binary cannot
+          # link ALSA and would otherwise gain a hard libasound.so.2 dependency that
+          # breaks start-up on headless hosts. They report voice as not built in.
           - target: aarch64-apple-darwin
             os: macos-15
+            voice: true
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.admit.outputs.sha }}
           persist-credentials: false
@@ -286,12 +299,18 @@ jobs:
           cargo install cargo-zigbuild --version 0.19.8 --locked
           echo "$(python3 -m site --user-base)/bin" >> "$GITHUB_PATH"
       - name: Fetch the resident bridge
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bridge-binary
           path: ${{ github.workspace }}/bridge
       - name: Mark the bridge executable
         run: chmod 755 "$GITHUB_WORKSPACE/bridge/thegn-musl"
+      - name: Set the macOS floor for native voice
+        if: matrix.voice
+        run: |
+          set -euo pipefail
+          # Metal's Whisper needs macOS 14.2 APIs; set for the build below.
+          echo "MACOSX_DEPLOYMENT_TARGET=14.2" >> "$GITHUB_ENV"
       - id: upload
         uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1.30.2
         with:
@@ -304,6 +323,8 @@ jobs:
           manifest-path: crates/thegn-host/Cargo.toml
           # Release binaries include the optional call-home transport (THE-672).
           features: iroh
+          # Native voice (default feature) ships on darwin only; see the matrix.
+          no-default-features: ${{ !matrix.voice }}
           archive: thegn-$tag-${{ matrix.target }}
           # Both licenses and the README are included, plus the resident bridge as
           # `thegn-musl` (include copies by basename). Keep both binaries at the
@@ -349,7 +370,7 @@ jobs:
           out="$RUNNER_TEMP/out"
           mkdir -p "$out"
           cp -- "$archive" "$checksum" "$out/"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-archive-${{ matrix.target }}
           path: ${{ runner.temp }}/out/
@@ -367,11 +388,11 @@ jobs:
     outputs:
       asset_digests: ${{ steps.record.outputs.asset_digests }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.admit.outputs.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           merge-multiple: true
@@ -515,7 +536,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.admit.outputs.sha }}
           persist-credentials: false
@@ -527,7 +548,7 @@ jobs:
         with:
           toolchain: stable
       - name: Build thegn
-        run: cargo build --release --locked -p thegn-host --bin thegn
+        run: cargo build --release --locked --no-default-features -p thegn-host --bin thegn
       - name: Generate completions
         env:
           TAG: ${{ needs.admit.outputs.tag }}
@@ -576,7 +597,7 @@ jobs:
           mkdir -p "$out"
           cp -- "thegn-$TAG-completions.tar.gz" \
             "thegn-$TAG-completions.tar.gz.sha256" "$out/"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-completions
           path: ${{ runner.temp }}/out/
@@ -591,7 +612,7 @@ jobs:
     outputs:
       package_digests: ${{ steps.packages.outputs.package_digests }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.admit.outputs.sha }}
           persist-credentials: false
@@ -861,7 +882,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.admit.outputs.sha }}
           persist-credentials: false
@@ -996,7 +1017,7 @@ jobs:
             echo "::error::Release publication must be dispatched from the protected main branch."
             exit 1
           fi
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.admit.outputs.workflow_sha }}
           fetch-depth: 0
@@ -1071,11 +1092,11 @@ jobs:
             echo "::error::invalid release tag"
             exit 1
           }
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: DeterminateSystems/nix-installer-action@e50d5f73bfe71c2dd0aa4218de8f4afa59f8f81d # v16
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
       - name: Check AUR metadata generation enablement
         id: srcinfo
         env:
@@ -1141,7 +1162,7 @@ jobs:
       - name: Upload AUR metadata and digest sidecar
         id: upload-metadata
         if: steps.srcinfo.outputs.enabled == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: aur-metadata-${{ github.run_attempt }}
           path: ${{ runner.temp }}/aur-artifact/
@@ -1158,7 +1179,11 @@ jobs:
             fi
           done
   publish-homebrew:
-    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'publish-external'
+    if: |
+      always() && github.event_name == 'workflow_dispatch' &&
+      (inputs.operation == 'publish-external' ||
+      (inputs.operation == 'publish-release' && needs.publish-release.result == 'success'))
+    needs: publish-release
     runs-on: ubuntu-latest
     environment: package-publication-homebrew
     outputs:
@@ -1175,7 +1200,7 @@ jobs:
           DISPATCH_REF: ${{ github.ref }}
         run: |
           if [ "$DISPATCH_REF" != refs/heads/main ]; then
-            echo "::error::External publication must be dispatched from the main branch."
+            echo "::error::Homebrew publication must be dispatched from the main branch."
             exit 1
           fi
       - name: Validate release tag syntax
@@ -1186,7 +1211,7 @@ jobs:
             echo "::error::invalid release tag"
             exit 1
           }
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -1201,12 +1226,12 @@ jobs:
           missing=()
           [ "$ENABLED" = true ] || missing+=("PACKAGE_PUBLICATION_ENABLED=true")
           [[ "$TAP_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
-            || missing+=("HOMEBREW_TAP_REPOSITORY=<owner>/homebrew-tap")
+            || missing+=("HOMEBREW_TAP_REPOSITORY=<owner>/homebrew-thegn")
           [ -n "$TAP_DEPLOY_KEY" ] || missing+=("HOMEBREW_TAP_DEPLOY_KEY")
           if [ "${#missing[@]}" -ne 0 ]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
             echo "::warning title=Homebrew publication pending::Nothing was pushed; missing: ${missing[*]}"
-            checklist="Setup checklist: (1) create public homebrew-tap;"
+            checklist="Setup checklist: (1) create public homebrew-thegn;"
             checklist+=" (2) add its write-scoped deploy key to package-publication-homebrew"
             checklist+=" with a required reviewer; (3) set HOMEBREW_TAP_REPOSITORY;"
             checklist+=" (4) set PACKAGE_PUBLICATION_ENABLED=true."
@@ -1442,7 +1467,7 @@ jobs:
       - name: Upload Homebrew publication receipt
         id: upload-receipt
         if: steps.receipt.outcome == 'success'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-publication-homebrew-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/release-publication-homebrew.json
@@ -1478,7 +1503,7 @@ jobs:
             echo "::error::invalid release tag"
             exit 1
           }
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -1505,7 +1530,7 @@ jobs:
             exit 0
           fi
           echo "ready=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.publication.outputs.ready == 'true'
         with:
           artifact-ids: ${{ needs.aur-srcinfo.outputs.metadata_artifact_id }}
@@ -1790,7 +1815,7 @@ jobs:
       - name: Upload AUR publication receipt
         id: upload-receipt
         if: steps.receipt.outcome == 'success'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-publication-aur-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/release-publication-aur.json
@@ -1804,7 +1829,7 @@ jobs:
       actions: read
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -1815,7 +1840,7 @@ jobs:
       - name: Download Homebrew receipt by immutable artifact ID
         if: needs.publish-homebrew.outputs.receipt_artifact_id != ''
         continue-on-error: true
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.publish-homebrew.outputs.receipt_artifact_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -1824,7 +1849,7 @@ jobs:
       - name: Download AUR receipt by immutable artifact ID
         if: needs.publish-aur.outputs.receipt_artifact_id != ''
         continue-on-error: true
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.publish-aur.outputs.receipt_artifact_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -1867,7 +1892,7 @@ jobs:
             --summary "$GITHUB_STEP_SUMMARY"
       - name: Upload durable cross-target saga ledger
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-publication-saga-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/publication-saga/ledger.json

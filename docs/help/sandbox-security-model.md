@@ -13,14 +13,16 @@ it is not true yet.
 
 ## Read this first
 
-- `standard` hides `~/.ssh` private keys, cloud credentials, the `gh` token
-  and the repositories beside the worktree. The rest of home, including agent
-  logins, stays readable, and the network is open.
+- `standard` (the default) hides `~/.ssh` private keys, cloud credentials, the
+  `gh` token and the repositories beside the worktree. The rest of home,
+  including agent logins, stays readable, and the network is open.
 - `sealed` hides `$HOME` and the network but shares toolchain caches read-only.
-- Interactive worktree panes are sandboxed. Headless agent runs, the queue, the
-  merge gate, tests and language servers run on the host (see the table below).
-- Network allow and block lists are advisory except on Sprites and Vercel (dev
-  channel).
+- Interactive worktree panes and the merge gate are sandboxed. The gate runs
+  sealed by default with local bwrap; OCI backends are refused before
+  provisioning. Headless agent runs, the queue, tests and language servers run
+  on the host (see the table below).
+- Network allow and block lists are advisory except on Sprites and Vercel,
+  which translate them to their policy APIs.
 
 ## Posture
 
@@ -112,20 +114,32 @@ sibling repositories listed in [[sandboxing]], and keeps agent settings in
   metadata endpoints.
 - The network namespace on bwrap. With `network = "nat"` it is the host's, so
   abstract unix sockets and localhost TCP are reachable.
-- ⚠ Shared read-write toolchain caches that your host later executes (`.rustup`,
-  the cargo registry and git caches, pre-commit caches).
-- ⚠ Writable `~/.keychain` (sourced by host login shells) and
-  `~/.claude-profiles` (agent settings, hooks and credentials).
+- ⚠ Shared read-only toolchain and package caches (`.rustup`, the cargo
+  registry and git caches) may contain artifacts your host later executes.
 - ⚠ A shared `.git` that stays writable in some launches (see Git and landing).
+- ⚠ Local bind admission is not bound to the inode consumed by the backend.
+  bwrap and systemd resolve source pathnames during launch. For OCI launches,
+  thegn refuses writable sources whose final component is a symlink and compares
+  host identities before and after creation. A same-UID process can still swap
+  a non-symlink path while the engine resolves it and restore it before that check.
+  A writable mount containing another mount's source increases exposure; the
+  default plan has no such overlap. Do not treat these binds as race-safe.
 
 `sealed` lists the shared kernel as its limit. Its gaps:
 
-- ⚠ Today sealed profiles share the host's read-write toolchain and package
-  caches (`.rustup`, the cargo registry and git caches, pre-commit and nix
-  caches), which your host later executes. Local tools work; the caches are warm
-  and not private.
+- ⚠ Today sealed profiles share the host's read-only toolchain and package
+  caches (`.rustup`, the cargo registry and git caches, and nix caches), which
+  your host later executes. Hook and compiler caches are private to each
+  sandbox. Local tools work; the shared package caches are warm and not private.
 - ⚠ In linked mode a sandbox can rewrite the shared object store.
 - ⚠ There is no private copy of the workspace yet.
+- ⚠ Local bind admission is not bound to the inode consumed by the backend.
+  bwrap and systemd resolve source pathnames during launch. For OCI launches,
+  thegn refuses writable sources whose final component is a symlink and compares
+  host identities before and after creation. A same-UID process can still swap
+  a non-symlink path while the engine resolves it and restore it before that check.
+  A writable mount containing another mount's source increases exposure; the
+  default plan has no such overlap. Do not treat these binds as race-safe.
 
 Process limits and privilege locking vary by backend:
 
@@ -152,7 +166,8 @@ Further tiers (Landlock, Seatbelt, MXC, microVMs, WSL) are not available yet. Se
 - Allow and block lists are advisory, except on Sprites and Vercel, which
   translate them to their own policy APIs.
 - A VPN sidecar is not an exclusive route.
-- ⚠ There is no allowlist proxy yet.
+- ⚠ There is no allowlist proxy yet. `network = "allowlist"` launches offline,
+  as `none`, until one exists.
 
 See [[sandbox-network]].
 
@@ -171,7 +186,10 @@ hooks read-only.
 
 ## Terminal channels
 
-⚠ A pane can set your clipboard with OSC 52.
+Pane output cannot read the outer clipboard with OSC 52. Pane writes are denied
+by default; `[clipboard] allow_pane_writes = true` is explicit consent to let
+pane output change the outer clipboard. Host copy actions send their own write
+after an explicit user gesture.
 
 ## Documented residual risks
 
@@ -179,8 +197,8 @@ hooks read-only.
 - Data can leave to any destination the network policy allows.
 - In `standard`, every file in your home directory outside the hidden
   credential locations and sibling repositories is readable.
-- Code from a sandboxed branch runs on your host when it is landed and gated,
-  tested, or built there.
+- Code from a sandboxed branch runs on your host when it is landed, tested, or
+  built there. A gate run with `gate_sandbox = "off"` also runs on the host.
 - Terminal channels, as above.
 - Providers and remote hosts are trusted with what you send them.
 
@@ -189,27 +207,34 @@ hooks read-only.
 Your interactive panes (worktree shells, interactive agent panes, terminal tabs,
 tools you start yourself) use `standard` by default. That is an accident guard.
 Untrusted and headless launches are the untrusted classes of the sandbox security
-programme ([THE-791](https://linear.app/example/issue/THE-791/sandbox-security-programme-private-workspaces-enforceable-policy)).
+programme (THE-791).
 
 The target default for every untrusted class is `sealed`, private copy, private
 home, `offline` (or the `agent` preset for agents), and no credentials. A later change
 flips the defaults. Until then each class below runs as the W1 column says.
 
-| Launch class                                          | W1 state                                                                     | Target after the flip                               |
-| ----------------------------------------------------- | ---------------------------------------------------------------------------- | --------------------------------------------------- |
-| `InteractiveOwner` (your panes)                       | Sandboxed, default `standard`.                                               | Unchanged: default stays `standard`.                |
-| `QueueAgent`                                          | ⚠ Held on the host by default. Runs on the host only if you lower the floor. | Sealed, private copy, private home, `agent` preset. |
-| `Autopilot`                                           | ⚠ Runs on the host.                                                          | Sealed, private copy, private home, `agent` preset. |
-| `AgentRun` (`thegn agent run`, headless session open) | ⚠ Runs on the host.                                                          | Sealed, private copy, private home, `agent` preset. |
-| `MergeGate` (`gate_command`)                          | ⚠ Runs on the host under a CPU and memory slice only.                        | Sealed, private copy, private home, `offline`.      |
-| `Regenerate`                                          | ⚠ Runs on the host.                                                          | Sealed, private copy, private home, `offline`.      |
-| `TestDiscovery`                                       | ⚠ Runs on the host.                                                          | Sealed, private copy, private home, `offline`.      |
-| `TestRun` (Tests panel)                               | ⚠ Runs on the host.                                                          | Sealed, private copy, private home, `offline`.      |
-| `RepoLifecycle` (repo lifecycle scripts)              | ⚠ Runs on the host.                                                          | Sealed, private copy, private home, `offline`.      |
-| `HeadlessTool` (headless configured tools)            | ⚠ Runs on the host.                                                          | Sealed, private copy, private home, `offline`.      |
-| `Lsp` (language servers)                              | ⚠ Runs on the host under a CPU and memory slice only.                        | Sealed, private copy, private home, `offline`.      |
-| `ProviderExec` (headless provider exec)               | ⚠ Runs outside the sandbox policy.                                           | Sealed, private copy, private home, `offline`.      |
-| `Plugin` (untrusted plugins)                          | ⚠ Native, unsandboxed process.                                               | Sealed, private copy, private home, `offline`.      |
+| Launch class                                          | W1 state                                                                                                                                                                                                       | Target after the flip                               |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| `InteractiveOwner` (your panes)                       | Sandboxed, default `standard`.                                                                                                                                                                                 | Unchanged: default stays `standard`.                |
+| `QueueAgent`                                          | ⚠ Held on the host by default. Runs on the host only if you lower the floor.                                                                                                                                   | Sealed, private copy, private home, `agent` preset. |
+| `Autopilot`                                           | ⚠ Runs on the host.                                                                                                                                                                                            | Sealed, private copy, private home, `agent` preset. |
+| `AgentRun` (`thegn agent run`, headless session open) | ⚠ Runs on the host.                                                                                                                                                                                            | Sealed, private copy, private home, `agent` preset. |
+| `MergeGate` (`gate_command`, `gate_setup_command`)    | Sealed by default (`[merge_queue] gate_sandbox = "sealed"`), network none. Uses local bwrap; OCI backends are refused because their mounts are fixed before the gate workspace exists. `off` runs on the host. | Sealed, private copy, private home, `offline`.      |
+| `Regenerate`                                          | Sealed by default with the merge gate. Runs on the host only if the gate is `off`.                                                                                                                             | Sealed, private copy, private home, `offline`.      |
+| `TestDiscovery`                                       | ⚠ Runs on the host.                                                                                                                                                                                            | Sealed, private copy, private home, `offline`.      |
+| `TestRun` (Tests panel)                               | ⚠ Runs on the host.                                                                                                                                                                                            | Sealed, private copy, private home, `offline`.      |
+| `RepoLifecycle` (repo lifecycle scripts)              | ⚠ Runs on the host.                                                                                                                                                                                            | Sealed, private copy, private home, `offline`.      |
+| `HeadlessTool` (headless configured tools)            | ⚠ Runs on the host.                                                                                                                                                                                            | Sealed, private copy, private home, `offline`.      |
+| `Lsp` (language servers)                              | ⚠ Runs on the host under a CPU and memory slice only.                                                                                                                                                          | Sealed, private copy, private home, `offline`.      |
+| `ProviderExec` (headless provider exec)               | ⚠ Runs outside the sandbox policy.                                                                                                                                                                             | Sealed, private copy, private home, `offline`.      |
+| `Plugin` (untrusted plugins)                          | Sandboxed: bwrap on Linux, generated `sandbox-exec` profile on macOS. Refused if it cannot be enforced, unless `trusted_native`.                                                                               | Sealed, private copy, private home, `offline`.      |
+
+For plugin capability grants, admission decisions, and inspection commands, see
+[[plugin-sandboxing]].
+
+The plugin process boundary is its containment: bwrap on Linux or a generated
+Seatbelt profile through `sandbox-exec` on macOS. Plugin protocol capabilities
+and scopes separately limit requests made through the host.
 
 These host-trust exceptions run on the host as explicit user-owned trust, by
 design:

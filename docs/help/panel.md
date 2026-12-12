@@ -19,7 +19,7 @@ contexts:
     panel:telemetry,
     panel:keys#share-forward-media-telemetry-keys,
   ]
-actions: [focus-panel, toggle-panel]
+actions: [focus-panel, toggle-panel, open-repo-map, open-keys, open-logs]
 ---
 
 # Right panel
@@ -29,13 +29,20 @@ rightmost pane) focuses it; `Ctrl-Alt-p` hides it. It is a tabbed
 accordion — four tabs, one open section at a time:
 
 - **git** — changes (diff), commits, branches, stash, files
-- **work** — mine (your unified work feed), across (cross-worktree
-  attention), the branch's PR + the repo's open PRs, CI runs, the merge
+- **work** — mine (your unified work feed), attention (failing CI in your
+  other worktrees), the branch's PR + the repo's open PRs, CI runs, the merge
   queue, the PR queue, issues, problems, jobs, tests, symbols
 - **system** — notifications, logs, sandbox, hosts, environments, shares,
   port forwards, telemetry, keys, media, usage
 - **help** — this documentation, docked (a scrollable reader alongside the
   `F1` overlay)
+
+Outside a Git work tree, the Git tab is omitted and a remembered Git selection
+falls back to Work. Git rows marked unavailable are reserved for read failures
+inside a repository. The panel starts hidden in plain terminals; use
+`Ctrl-Alt-p` to open it. `[panel] plain_terminal` chooses the default: `hidden`,
+`collapsed` (visible at the resting width), or `shown` (visible at half width).
+An explicit toggle is remembered for that terminal directory across restarts.
 
 When the panel is narrow the tab strip compacts its labels first (`gt wk sy
 hp`, then `g w s h`) and only then hides tabs, marking the hidden ones with a
@@ -58,8 +65,12 @@ KEYS** for the drawer, **BAR KEYS** for the masthead or statusbar, and
 **NAVIGATE** while the panel itself has focus. They are the same keys the
 statusbar lists, as many as fit (up to 12), and a chord already in the Layout
 keys block is not repeated. The block shrinks as panel content grows and
-hides when there is no room. The sidebar keeps its own footer. Set
+hides when there is no room. Each row puts a bold action on the left and its
+keybind in a right-aligned keycap; at narrow widths the action shortens first.
+The colors follow the active theme. The sidebar keeps its own footer. Set
 `[panel] context_hints = false` to show only the panel's NAVIGATE block.
+These reference blocks appear only when the panel has no substantive rows or
+when the Help tab is active, so they do not take space from section content.
 
 ## Keys
 
@@ -112,21 +123,25 @@ off banner when its feature is unavailable.
 | `stash`    | stash entries                  |
 | `files`    | the worktree tree              |
 
+The `files` body reads `loading files…` until the tracked-file listing
+arrives (it is fetched only while `files` is open), and `no tracked files` only
+when git lists none.
+
 **work**
 
-| Section    | Shows                                                                |
-| ---------- | -------------------------------------------------------------------- |
-| `mine`     | one feed of everything assigned to you: issues, review requests, PRs |
-| `across`   | failing CI for the active project (`a` widens), grouped by worktree  |
-| `pr`       | PR state, CI check rollup, review decision for this branch           |
-| `ci`       | run history and per-run state across providers                       |
-| `merge`    | the local merge queue — per-branch land/defer status                 |
-| `prq`      | PR queue (hidden until `[pr_queue] enabled = true`)                  |
-| `issues`   | tracker issues                                                       |
-| `problems` | compiler, linter, and test diagnostics                               |
-| `jobs`     | configured shell jobs (build, test, run)                             |
-| `tests`    | test results and the pass/fail rollup                                |
-| `symbols`  | the LSP / tree-sitter outline for the file you edit or pick          |
+| Section     | Shows                                                                                |
+| ----------- | ------------------------------------------------------------------------------------ |
+| `mine`      | one feed of everything assigned to you: issues, review requests, PRs                 |
+| `attention` | failing CI in your worktrees, grouped by worktree (this project; `a` = all projects) |
+| `pr`        | PR state, CI check rollup, review decision for this branch                           |
+| `ci`        | run history and per-run state across providers                                       |
+| `merge`     | the local merge queue — per-branch land/defer status                                 |
+| `prq`       | PR queue (hidden until `[pr_queue] enabled = true`)                                  |
+| `issues`    | tracker issues                                                                       |
+| `problems`  | compiler, linter, and test diagnostics                                               |
+| `jobs`      | configured shell jobs (build, test, run)                                             |
+| `tests`     | test results and the pass/fail rollup                                                |
+| `symbols`   | the LSP / tree-sitter outline for the file you edit or pick                          |
 
 **system**
 
@@ -150,13 +165,15 @@ show; entries with a legacy or unbound worktree tag appear only when widened,
 and the detail view labels them (legacy tag, not tied to any worktree; unbound,
 path too long to identify).
 
+Use the command palette to search `keys` or `logs` to open the corresponding
+System section directly (`open-keys` and `open-logs`).
+
 The header's error and warning counts use the same scope as the rows shown, so
 another worktree's errors no longer appear in this worktree's header. Widened to
 all worktrees, they count every row.
 
-On the stable channel, `hosts` and `environments` are hidden unless named in
-`[panel] sections`; when named, each shows a one-line off banner and has no
-live keys. They are available on the dev channel; see [[release-channels]].
+The `hosts` and `environments` sections are available on the stable channel;
+see [[release-channels]].
 
 The merge queue drives the local fold-actor, and the PR queue shepherds
 pull requests on the forge — see [[merge-queue]] and [[pr-queue]] for
@@ -178,6 +195,8 @@ those workflows.
 - **`[panel] layout_hints`** — show (default) or hide the Layout keys block.
 - **`[panel] context_hints`** — show (default) or hide the focused zone's keys
   in the panel's blank rows.
+- **`[panel] plain_terminal`** — choose whether the panel is hidden, at resting
+  width, or half width when the active terminal is outside a Git work tree.
 - **`[panel] width` / `half_ratio`** — the resting column count and the
   half-screen fraction are configurable (see the configuration reference).
 - **Drag** — at the resting width, drag the panel's left separator to resize;
@@ -194,7 +213,9 @@ The working diff, hunk by hunk, for the focused worktree. Binary and
 mode-only changes say so instead of showing hunks. If git cannot produce a
 file's diff, the preview says `diff unavailable (git failed)`. `↵` on a file
 opens line-level **staging** at every width; at Normal width it widens to Half,
-and Esc retracts that drill. At Half, the inline preview follows the cursor.
+and Esc retracts that drill. At Half, the inline preview follows the cursor;
+rapid selection follows the latest row, and results from a previous worktree
+are discarded.
 `space` stages, and `e` cycles panel width. Untracked files preview as all
 additions and are intent-added (`add -N`) only on the first stage. In staging,
 line discard is refused in the STAGED pane (unstage with `space`) and on an
@@ -281,18 +302,31 @@ for a PR in this repo, otherwise the browser. `b` branches only from issue
 rows and refuses when there is no local checkout, including in all-repos
 scope.
 
+Tracker issues use this repo's effective `[issues]` overlay when configured.
+Otherwise, the section infers exact issue references from linked issues, local
+Git branch refs that match listed tracker issues, and Linear integration
+attachments whose repository identity matches this repo's `origin`. A branch
+prefix by itself does not scope unrelated tracker rows. If there is no evidence,
+it shows issues from all accounts and suggests setting `[issues] accounts` in
+`.thegn.toml`.
+
 {{keys:mine}}
 
 If the repo has no `origin` remote the repo-scoped PR search cannot run;
 the section says so rather than silently searching every repo.
 
-### across — cross-worktree attention
+### attention — failing CI in your worktrees
 
-A read-mostly stream of things needing attention in your _other_
-worktrees — currently each worktree's failing CI (latest run per
-workflow), grouped by worktree. Scoped to the active project by
-default; `a` widens to every project. `↵` jumps to that worktree's tab,
+A read-only list of what needs you across your worktrees. Right now that
+is each worktree's failing CI (the latest run per workflow), grouped by
+worktree. The hint line reads `(this project · a = all projects)`: the
+list covers the active project by default, and `a` switches it to every
+project. Press `a` again to go back. `↵` jumps to that worktree's tab,
 or opens the registered worktree if it has no open tab.
+
+The section was called `across` before; that name still works as the
+`[panel] sections` key, and keybindings and help contexts still use
+`across`.
 
 {{keys:across}}
 
@@ -303,6 +337,10 @@ decision, and unresolved review threads. Below it, **OPEN PRS** lists the
 repo's other open PRs (`◈` = that branch already has a local worktree),
 so the section answers "what's open on this repo", not only "what's open
 on this branch".
+
+The open-PR list is shared by the repository's worktrees and refreshes at most
+once per `[watch].pr_interval_secs` while a worktree from that repository is
+focused. Branch-specific PR details keep their own worktree cache.
 
 OPEN PRS rows are selectable. Enter on one jumps to its worktree when
 available, or opens a read-only view of that PR; write actions are refused
@@ -357,17 +395,17 @@ and a message starting `no-provider:`. `ci.runs` never serves a cached list
 for a worktree with no provider.
 
 Cached run lists are shown when their recorded provider context matches the
-worktree's current context. A different or unknown cached context shows
-"refresh pending (g)" until refresh; when local origin context is unavailable,
-including for remote worktrees, the cached display is kept. CI autofix gives
+worktree's current context. A different cached context shows "refresh pending
+(g)" until refresh; when current provider context is unavailable, cached rows
+are withheld from current-state summaries. CI autofix gives
 the PR-queue agent a redacted log excerpt starting 20 lines before the first
 recognised failure, or the newest lines if none is found; omitted lines are
 marked.
 Sidebar attention follows the same provider-context rule: a cached CI
 failure from another context does not mark a worktree for attention, while an
-unknown current context keeps the cached failure.
+unknown current context does not count a cached failure as current.
 It also skips runs cached for another branch, or with no recorded branch, in
-the sidebar and **across**; when the current branch is unknown, cached runs
+the sidebar and **attention**; when the current branch is unknown, cached runs
 still count.
 Background log ingestion reuses a cached job log as evidence only when it
 was fetched for the worktree's current provider context
@@ -452,6 +490,23 @@ for two accounts stay separate. With
 its PR merges raises an `automation_failed` inbox notification with the error
 redacted; the same issue and error are reported once.
 
+The list is scoped to one team by default: the team of the issue linked to
+the active worktree, else the team with the most issues. The scope shows in
+the header (`[team THE]`) and `T` cycles each team, then all teams. A
+configured Linear `team_id` already limits what is fetched. `↵` opens a
+detail page for the issue: state, assignee, labels, priority, project,
+blockers and link, with the description and comments rendered as light
+markdown. The page shows the cached fields at once and fetches the full
+issue from the tracker; a failed fetch says so and keeps the cached fields.
+`↵` again returns to the list, and while the page is open `l`, `o` and `b`
+act on that issue. `l` asks for confirmation before linking an issue and shows
+its target path, tracker account, and any warning about an account or team with
+no link history in this repository. Team history is kept separate by tracker
+account. The main worktree is identified in the prompt. Issue detail shows the
+stored link account and time, including legacy unscoped links. Press `l` on a
+link from a different account to confirm replacement; `l` on the matching link
+removes it (`◈` marks linked rows). `o` opens the issue in the browser.
+
 {{keys:issues}}
 
 ### problems — diagnostics
@@ -512,8 +567,14 @@ you or root, is refused on Unix. For languages with a tree-sitter grammar, the
 outline falls back to the tree-sitter parse when the server cannot start.
 The server executable is checked again just before it starts; if it was
 replaced, retargeted or had its mode changed, it is refused. Paths that are not
-valid UTF-8 are refused rather than sent as lossy names to a language server;
-with a tree-sitter grammar, the outline falls back to that parse.
+valid UTF-8 round-trip losslessly to and from the language server, so files
+with such names get outline, hover and references like any other.
+
+Search for **map**, **repo map**, or **semantic.map** in the command palette to
+open the ranked, line-budgeted map for the selected worktree. In map view, `f`
+scopes to the selected row's file, `o` returns to all files, `y` copies the
+structured JSON result, `Enter` opens the selected entity at its source line,
+and `Esc` returns to the per-file outline.
 
 {{keys:symbols}}
 
@@ -575,8 +636,16 @@ while `l` still opens their logs. Actions on owned containers ask first.
 `g` scopes the full table too; Half-width `g` rows are selectable.
 When sandboxing is off, a one-line banner says so. See [[sandboxing]]. **hosts** manages `[host.*]`
 machines: `n` adds one, `p` provisions, `r` re-probes, `m` opens the
-action menu (which holds removal), `c` grants install consent, `x`
-forgets cached state. **environments** lists `[env.*]`: `↵` (re)binds the
+action menu (which holds removal), `c` allows thegn to install a container
+runtime, `x` forgets cached state. The selected host expands to show its
+address (and jump host), OS, architecture and runtime once probed, whether
+it was reached and when it was last probed, its provisioning state with a
+one-line reason and the next key to press, what uses it (envs bound with
+`host = "<name>"` and the `[jobs]` runner), its base image, and install
+consent in plain words. Consent `never (config)` means the host's config
+sets `install_runtime = "never"`: thegn will never install a runtime there,
+and `c` cannot override it; install one yourself or change the setting to
+`"ask"`. Long values wrap under their label. See also `thegn host status`. **environments** lists `[env.*]`: `↵` (re)binds the
 env to this worktree. If placement changes, it asks first; new panes move
 to the new placement while running panes stay where they are. A same-placement
 bind is immediate. `t` tests provider env tokens only, `n` adds, `x` removes

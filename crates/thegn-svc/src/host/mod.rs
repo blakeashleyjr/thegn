@@ -72,6 +72,13 @@ pub trait HostRunner: Send {
     fn probe_headroom(&mut self) -> Result<thegn_core::host_probe::Headroom, ClassifiedErr> {
         Err("headroom probe unsupported for this reach".into())
     }
+    /// Probe headroom and the SSH runner queue in one round trip. Unsupported
+    /// reaches cannot refresh a builder heartbeat with partial telemetry.
+    fn probe_builder_sample(
+        &mut self,
+    ) -> Result<thegn_core::host_probe::BuilderSample, ClassifiedErr> {
+        Err("builder status probe unsupported for this reach".into())
+    }
 }
 
 /// Build the runner for a reach. `Reach::Iroh` LOWERS to ssh over a local
@@ -297,6 +304,23 @@ if command -v podman >/dev/null 2>&1; then
 elif command -v docker >/dev/null 2>&1; then
   echo "CONTAINERS=$(docker ps -q 2>/dev/null | wc -l | tr -d ' ')"
 fi
+# Job queue (the builder runner's FIFO under ~/.thegn/jobs): one file
+# per queued or running job; a job whose run dir holds a `running` marker has a
+# slot. Both keys are always emitted, so a builder with no queue reports zeros.
+jobs="${HOME:-/}/.thegn/jobs"
+queued=0
+running=0
+for entry in "$jobs"/queue/*; do
+  [ -e "$entry" ] || continue
+  job=${entry##*/}
+  is_running=0
+  for marker in "$jobs"/runs/*/"$job"/running; do
+    [ -e "$marker" ] && is_running=1
+  done
+  if [ "$is_running" = 1 ]; then running=$((running + 1)); else queued=$((queued + 1)); fi
+done
+echo "RUNNING=$running"
+echo "QUEUED=$queued"
 true
 "#;
 
@@ -891,6 +915,33 @@ impl OciRunner {
         matches!(self.placement, Placement::Local)
     }
 
+    /// Warn once per ssh host when systemd lingering is off (agents die when the
+    /// session ends). Probes at most once per host per process (reconnects and
+    /// connect retries skip it). Best-effort: a failed or slow probe is unknown.
+    fn warn_if_no_linger(&self) {
+        use std::collections::HashSet;
+        use std::sync::{Mutex, OnceLock};
+        use thegn_core::host_probe::{LINGER_PROBE_SCRIPT, Linger, linger_notice, parse_linger};
+        static PROBED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+        let Placement::Ssh(ssh) = &self.placement else {
+            return;
+        };
+        let first = PROBED
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .map(|mut g| g.insert(ssh.host.clone()))
+            .unwrap_or(false);
+        if !first {
+            return;
+        }
+        let Ok(out) = self.exec(LINGER_PROBE_SCRIPT, Duration::from_secs(5)) else {
+            return;
+        };
+        if out.ok && parse_linger(&out.stdout) == Linger::Off {
+            thegn_core::msg::warn(&linger_notice(&ssh.host));
+        }
+    }
+
     /// Run a shell command on the host with a deadline. On transport-failure
     /// evidence (exit 255 / deadline kill) the ControlMaster is health-checked
     /// and a dead socket cleared, so the caller's *next* attempt builds a
@@ -1231,7 +1282,10 @@ impl HostRunner for OciRunner {
         retry::master_hygiene(&self.placement);
         // Warm the multiplexed master; one cheap exec proves reachability.
         match self.exec("true", Duration::from_secs(30)) {
-            Ok(o) if o.ok => Ok(()),
+            Ok(o) if o.ok => {
+                self.warn_if_no_linger();
+                Ok(())
+            }
             Ok(o) => Err(o.cerr("connect")),
             Err(f) => Err(f.cerr("connect")),
         }
@@ -1264,6 +1318,19 @@ impl HostRunner for OciRunner {
         }
         thegn_core::host_probe::parse_headroom(&out.stdout)
             .map_err(|e| format!("headroom: {e}").into())
+    }
+
+    fn probe_builder_sample(
+        &mut self,
+    ) -> Result<thegn_core::host_probe::BuilderSample, ClassifiedErr> {
+        let out = self
+            .exec(HEADROOM_SCRIPT, Duration::from_secs(15))
+            .map_err(|f| f.cerr("builder status"))?;
+        if !out.ok {
+            return Err(out.cerr("builder status"));
+        }
+        thegn_core::host_probe::parse_builder_sample(&out.stdout)
+            .map_err(|e| format!("builder status: {e}").into())
     }
 
     fn install_runtime(
@@ -1541,6 +1608,48 @@ mod tests {
              stdout was:\n{}",
             out.stdout
         );
+    }
+
+    #[test]
+    fn headroom_script_reports_job_queue_counts() {
+        // The job-queue half of the builder poll: the script must read the
+        // state dir and emit both keys the core parser requires.
+        assert!(
+            HEADROOM_SCRIPT.contains(".thegn/jobs\"")
+                && HEADROOM_SCRIPT.contains("\"$jobs\"/queue/"),
+            "headroom script must read the builder runner's queue"
+        );
+        let home = tempfile::tempdir().expect("isolated builder home");
+        let jobs_dir = home.path().join(".thegn/jobs");
+        let queue = jobs_dir.join("queue");
+        let running_dir = jobs_dir.join("runs/active/job-running");
+        std::fs::create_dir_all(&queue).expect("create queue");
+        std::fs::create_dir_all(&running_dir).expect("create running job dir");
+        std::fs::write(queue.join("job-running"), b"").expect("write running queue entry");
+        std::fs::write(queue.join("job-queued-a"), b"").expect("write queued entry");
+        std::fs::write(queue.join("job-queued-b"), b"").expect("write queued entry");
+        std::fs::write(running_dir.join("running"), b"").expect("write running marker");
+        let home = home.path().to_string_lossy();
+        let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+        let script = format!("export HOME={}\n{HEADROOM_SCRIPT}", quote(&home));
+        let out = exec_argv(
+            &["sh".to_string(), "-c".to_string(), script],
+            Duration::from_secs(15),
+        )
+        .expect("headroom script runs");
+        assert!(out.ok, "script exit: {:?} / {}", out.code, out.stderr);
+        let sample = thegn_core::host_probe::parse_builder_sample(&out.stdout)
+            .expect("headroom, RUNNING and QUEUED must be emitted");
+        assert!(sample.headroom.cpus >= 1);
+        assert!(sample.headroom.mem_total_kb > 0);
+        assert_eq!(sample.jobs.running, 1);
+        assert_eq!(sample.jobs.queued, 2);
+
+        let mut runner = OciRunner::new(Placement::Local);
+        let combined = runner
+            .probe_builder_sample()
+            .expect("runner returns headroom and queue counts together");
+        assert!(combined.headroom.cpus >= 1);
     }
 
     #[test]

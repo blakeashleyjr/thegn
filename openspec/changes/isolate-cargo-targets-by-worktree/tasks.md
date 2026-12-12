@@ -1,0 +1,4 @@
+- [x] Partition configured shared Cargo target roots by checkout identity.
+- [x] Add an A→B→A Cargo worktree provenance probe with distinct API canaries.
+- [ ] Run the probe, targeted host test, and host clippy through the Mac build bridge; blocked before build by SSH sandbox restrictions.
+- [x] Record the reproducer conclusion and verification status in the handoff.

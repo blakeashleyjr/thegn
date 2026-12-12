@@ -5,6 +5,7 @@ order: 2
 actions:
   [
     new-worktree,
+    branch-from-issue,
     new-project,
     new-workspace,
     delete-project,
@@ -18,6 +19,8 @@ actions:
     next-project,
     prev-project,
     new-worktree-from-template,
+    placement-plan,
+    placement-explain,
   ]
 ---
 
@@ -26,6 +29,12 @@ actions:
 The two core objects. A **project** is a repo; a **worktree** is a git
 worktree inside it, shown as a tab. git is the source of truth — thegn's
 database only caches and resurrects what git already knows.
+
+To create a worktree linked to an issue, select that issue in **Issues** or
+**My Work** and choose **New worktree from selected issue** in the command
+palette. This is the UI route for `wt new --from-issue` and uses the same
+branch derivation and issue-linking flow as the `b` action in those sections.
+From another screen, the action opens Issues so you can select a row first.
 
 During background hydration, the sidebar also notices linked worktrees added
 outside thegn. It checks the repository's shared Git worktree metadata first,
@@ -40,6 +49,10 @@ does not infer removals.
 
 - `Alt-W` — **new project**: pick a repo from your scanned roots
   (`repo_roots` in the config) or paste a git URL to clone and open.
+  In the fuzzy picker, a non-exact query also offers a final row to create a
+  new repo under `projects_dir`, add an existing path, or clone a URL. Press
+  `Tab` to edit the same text in manual mode; Enter on a create offer uses the
+  usual project creation confirmation.
   Nothing is scanned until you choose the roots: first-run setup asks
   (prefilled with `~/code` and `~/src`) and saves the answer as `repo_roots`;
   until then only repositories you opened explicitly appear.
@@ -105,6 +118,8 @@ repository on disk stays authoritative.
 At startup, a `cloning` record whose process is gone or was never recorded is
 marked `abandoned`, so `repo provenance` no longer reports it as `interrupted`;
 a live foreign clone is left alone.
+
+For grouping several repos into one feature, see [[projects]].
 
 Lifecycle hooks apply to every creation door, including the wizard, `wt new`,
 issue dispatch, and the daemon's `worktrees.create` request. A blocking
@@ -203,6 +218,28 @@ aliases; their chords do not change.
 - Deleting from disk is always an explicit second step in the [[sidebar]]
   delete menu — nothing destructive rides on a single keystroke.
 
+Deleting from disk stops the worktree's programs first. After the
+`pre_destroy` hook passes, thegn stops every pane in the worktree, including
+dev servers and agents and any daemon-backed session. Each one gets a terminate
+signal, then a kill after a short grace period. On Linux, thegn then waits up
+to 5 seconds for any other process using the folder to exit. Only then is the
+folder deleted. If another process is still there, the delete goes ahead and
+the status line names its pid.
+
+The repository's main checkout and a worktree locked with `git worktree lock`
+are refused before anything is stopped or closed. The status line gives the
+reason and, for a locked worktree, the `git worktree unlock` command to run.
+The same refusal applies to `thegn wt rm`.
+
+For `thegn wt rm`, `--yes` skips only the confirmation prompt. If pulling a
+provider sandbox fails or it has uncommitted changes, the command keeps both
+the sandbox and its worktree row. Add `--discard-sandbox` to allow that loss;
+without `--yes`, the confirmation names the sandbox and the work that may be
+lost. Deprecated `--force` acts as `--yes --discard-sandbox` and prints a
+warning. The combined flags retain the legacy hook-veto override and offline
+remote branch resolution. If the provider confirms that the sandbox is already
+gone, `--yes` can remove the row and reports that there was nothing to lose.
+
 Closing a worktree keeps its checkout but records a suppression entry, so a
 later hydration does not immediately rediscover it. Use `thegn wt reopen
 <path>` to clear that record and re-register the worktree; reopening does not
@@ -249,19 +286,41 @@ for every knob.
 
 ### Pruning merged worktrees
 
-`thegn wt prune --merged` removes lane worktrees whose branch is already merged
-into the target, together with those branches. It is a dry run by default: it
-lists what would be removed and why every other worktree is kept; add `--apply`
-to remove. `--target <branch>` overrides the target (default: the repo's merge
-target). `--json` emits one JSON object. A bare `wt prune` is refused.
+`thegn wt prune --merged` inventories lane worktrees against the target and
+classifies each branch as `ancestor`, `patch-equivalent`, `empty`, `unique`, or
+`unknown`. It removes ancestor worktrees by default and leaves their branches.
+Add `--cherry` to also allow
+patch-equivalent branches (all branch-only commits have equivalent patches in
+the target) and empty branches (the branch tip equals the target). Cherry
+classification is limited to 256 branch-only commits; branches without a merge
+base or above that limit are `unknown`. `--apply` performs removals; without it
+the command is a dry run. `--target <branch>` overrides the target (default:
+the repo's merge target). `--json` emits one JSON object with each worktree's
+class. A bare `wt prune` is refused.
 
 A worktree is kept when it is the primary checkout, holds the target branch,
-has a detached HEAD, is not merged (or Git cannot say), has a branch tip equal to
-the target (nothing worked on it yet), has uncommitted or
-untracked files, has a process running inside it (Linux only). Live sessions and merge-queue
+has a detached HEAD, has patch-equivalent, unique, or unknown commits without
+`--cherry`, has unique or unknown commits with `--cherry`, has a branch tip
+equal to the target without `--cherry`, has uncommitted or untracked files, or
+has a process running inside it (Linux only). Live sessions and merge-queue
 rows are not checked. Each worktree is re-checked just before its removal and
-skipped if it changed meanwhile. A removal that fails is reported and the rest continue; the exit
-status is non-zero if any failed.
+skipped if it changed meanwhile. A removal that fails is reported and the rest
+continue; the exit status is non-zero if any failed.
+Git-registered worktrees whose directories are already gone are skipped with
+reason `missing` and do not stop the command.
+
+Add `--contained` to include branches whose changes are already present in the
+target tree or in a local branch merged into the target; the inventory names
+the containing ref. Add `--missing` (alias `--orphaned`) to remove stale local
+database rows for missing worktree folders. Remote and provider rows are kept
+with an explanatory reason. `--delete-branch` opts into deleting branches;
+otherwise pruning only removes the worktree or stale row. With `--wip
+--stale-days N`, a dirty worktree recorded at least N days old is committed to
+its own branch as `wip: preserved before prune` before removal. This option
+requires `--wip` and only writes the commit when `--apply` is also set.
+The WIP branch remains reachable even if `--delete-branch` is also supplied.
+For `--missing`, prune removes only the absent local database row and
+path-keyed caches; a surviving Git worktree registration and its branch remain.
 
 ## Info screen
 
@@ -280,6 +339,15 @@ The target is the row under the sidebar cursor when the sidebar is focused,
 otherwise the active worktree. The CLI defaults to the worktree you are in. The
 screen opens at once and fills in when the report is gathered; it reads the
 database, so it is not available while the schema is being refused.
+
+## Placement detail
+
+From the Hosts panel, `P` opens the read-only **placement plan** and `E` opens
+the **last placement decision** for the selected worktree. Both are also
+available as the palette actions `placement-plan` and `placement-explain`.
+The plan shows the chosen placement plus every candidate's eligibility reason;
+the recorded view shows the last broker trace. Disabled placement and empty
+history are labeled as unavailable data rather than presented as a fresh plan.
 
 `--json` prints the same report the screen renders, with `"schema": 1`. The
 shape is a stable API: changes are additive only.

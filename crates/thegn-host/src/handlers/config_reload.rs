@@ -53,8 +53,8 @@ pub(crate) struct ReloadOutcome {
     /// Something visible changed: paint a frame.
     pub(crate) dirty: bool,
     /// Re-arm the refresh ticker from the new config
-    /// (`ScheduleOwner::reconfigure`, a no-op when the cadences, i.e.
-    /// `ScheduleConfig::from_config`, did not move).
+    /// (`ScheduleOwner::reconfigure_after_config_reload`, a no-op when the cadences,
+    /// i.e. `ScheduleConfig::from_config`, did not move).
     pub(crate) reschedule: bool,
     /// Republish notification routing + rebuild the push workers
     /// (`install_push_workers`) from this effective config.
@@ -282,6 +282,7 @@ fn sidebar(plan: &ReloadPlan, ctx: &mut ReloadCtx<'_>) {
     ctx.sb.view.terminals_section = ui.sidebar_terminals_section;
     ctx.sb.view.lead_enabled = crate::lead::enabled(ctx.new_cfg);
     ctx.sb.view.lead_setup_row = !ctx.sb.view.lead_enabled;
+    ctx.sb.view.lead_disabled_reason = crate::lead::disabled_reason(ctx.new_cfg);
     crate::sidebar_freeze::set_enabled(ctx.sb, ui.sidebar_freeze_sort, &ctx.model.sidebar_status);
     ctx.sb.view.display = crate::sidebar_view::SidebarDisplay::from_ui(ui);
     let changed = plan
@@ -304,10 +305,17 @@ fn sidebar(plan: &ReloadPlan, ctx: &mut ReloadCtx<'_>) {
 /// `[bars]`, `[stats]`, `[usage]` and the `[theme]` accent.
 fn bars(ctx: &mut ReloadCtx<'_>) {
     let new = ctx.new_cfg;
+    let usage_changed =
+        crate::hydrate_schedule::usage_config_changed(&ctx.model.usage_cfg, &new.usage);
     ctx.model.accent = new.accent_rgb();
     ctx.model.bars = new.bars.clone();
     ctx.model.stats_icons = new.stats.clone();
     ctx.model.usage_cfg = new.usage.clone();
+    if usage_changed {
+        // Rows gathered under the previous account roots/network policy must
+        // not remain visible while the replacement gather is pending.
+        ctx.model.usage.clear();
+    }
 }
 
 /// `[weather]`: the reading is the *service's* (it fetches for the location in
@@ -578,6 +586,36 @@ mod tests {
                 *hook == ReloadHook::Keymap,
                 "{hook:?}: the help registry rebuilds exactly for keymap edits"
             );
+        }
+    }
+
+    #[test]
+    fn usage_scope_reload_clears_rows_from_the_previous_scope() {
+        for edit in [
+            "[usage]\nallow_network = true\n",
+            "[usage]\nprofile_roots = [\"/synthetic/usage-root\"]\n",
+            "[[usage.accounts]]\nname = \"synthetic\"\nprovider = \"codex\"\ndir = \"/synthetic/account\"\n",
+        ] {
+            let old = Config::default();
+            let new = cfg(edit);
+            let mut fx = Fixture::new(&old);
+            fx.model.usage.push(thegn_core::usage::AccountUsage::ok(
+                "codex",
+                "Previous account",
+                None,
+                Vec::new(),
+            ));
+
+            let outcome = fx.reload(&old, &new);
+
+            assert!(outcome.bars_dirty, "{edit}");
+            assert!(outcome.reschedule, "{edit}");
+            assert_eq!(
+                serde_json::to_value(&fx.model.usage_cfg).ok(),
+                serde_json::to_value(&new.usage).ok(),
+                "{edit}"
+            );
+            assert!(fx.model.usage.is_empty(), "{edit}");
         }
     }
 

@@ -66,7 +66,7 @@ impl std::error::Error for ProviderIdError {}
 /// in the configured `id`:
 /// - `{worktree}` — worktree dir basename slug (e.g. the branch slug)
 /// - `{repo}` — the repo name (dir basename of `repo_root`), for readability
-/// - `{hash}` — a short STABLE digest of the **full worktree path**, the
+/// - `{hash}` — a 12-character STABLE digest of the **full worktree path**, the
 ///   collision-defuser: two worktrees whose `{repo}`/`{worktree}` coincide
 ///   (same branch name in different repos, or two checkouts of one repo) still
 ///   get distinct ids because their paths differ
@@ -93,14 +93,33 @@ pub fn effective_provider_id_typed(
     worktree: &Path,
     repo: Option<&str>,
 ) -> ProviderId {
+    effective_provider_id_with_hash_len(configured, worktree, repo, 12)
+}
+
+/// Resolve an ID using the legacy six-character digest, for marker-backed
+/// adoption of IDs created before the digest was widened.
+pub fn legacy_effective_provider_id(
+    configured: &str,
+    worktree: &Path,
+    repo: Option<&str>,
+) -> ProviderId {
+    effective_provider_id_with_hash_len(configured, worktree, repo, 6)
+}
+
+fn effective_provider_id_with_hash_len(
+    configured: &str,
+    worktree: &Path,
+    repo: Option<&str>,
+    hash_len: usize,
+) -> ProviderId {
     let base = worktree
         .file_name()
         .map(|n| util::slugify(&n.to_string_lossy()))
         .unwrap_or_default();
     let c = configured.trim();
     let repo_slug = repo.map(util::slugify).unwrap_or_default();
-    // 6 base36 chars of a stable hash of the absolute worktree path.
-    let hash = util::short_hash(&worktree.to_string_lossy(), 6);
+    // A longer digest materially lowers accidental and adversarial collisions.
+    let hash = util::short_hash(&worktree.to_string_lossy(), hash_len);
 
     // Empty ⇒ the conflict-free default. A no-token literal stays verbatim
     // (explicit shared sandbox); only token-bearing templates get expanded.
@@ -130,7 +149,7 @@ pub fn effective_provider_id_typed(
     let suffix = if valid_provider_syntax(&name) {
         hash.clone()
     } else {
-        util::short_hash(&expanded, 6)
+        util::short_hash(&expanded, hash_len)
     };
     let slug = util::slugify(&expanded);
     let keep = MAX_PROVIDER_ID.saturating_sub(suffix.len() + 1);
@@ -182,6 +201,7 @@ fn valid_provider_syntax(name: &str) -> bool {
 /// placement mode + the matching sub-table. For `ssh`, an empty `[env.*.ssh]
 /// host` falls back to the worktree's own remote target, then `[sandbox.remote]`.
 pub(crate) fn build_env_placement(
+    environment: &str,
     envc: &EnvConfig,
     sb: &SandboxConfig,
     loc: &GitLoc,
@@ -199,6 +219,10 @@ pub(crate) fn build_env_placement(
         .filter(|s| !s.is_empty());
     match envc.placement {
         PlacementMode::Local => Placement::Local,
+        PlacementMode::AgentOnly => Placement::AgentOnly {
+            provider: envc.provider.provider.trim().to_string(),
+            environment: environment.to_string(),
+        },
         PlacementMode::Ssh => {
             let kind = match envc.ssh.transport {
                 RemoteTransport::Ssh => TransportKind::Ssh,
@@ -314,7 +338,7 @@ mod tests {
         let sb = crate::config::SandboxConfig::default();
         let wt = Path::new("/home/u/code/repo/worktrees/repo/dev");
         let loc = GitLoc::Local(wt.to_path_buf());
-        let p = build_env_placement(&envc, &sb, &loc, wt, Path::new("/home/u/code/repo"));
+        let p = build_env_placement("dev", &envc, &sb, &loc, wt, Path::new("/home/u/code/repo"));
         let Placement::Provider(pp) = p else {
             panic!("provider placement expected");
         };
@@ -329,9 +353,14 @@ mod tests {
         let mut with_cli = envc.clone();
         with_cli.provider.exec_command =
             vec!["mycli".into(), "ssh".into(), "{id}".into(), "--".into()];
-        let Placement::Provider(pp2) =
-            build_env_placement(&with_cli, &sb, &loc, wt, Path::new("/home/u/code/repo"))
-        else {
+        let Placement::Provider(pp2) = build_env_placement(
+            "dev",
+            &with_cli,
+            &sb,
+            &loc,
+            wt,
+            Path::new("/home/u/code/repo"),
+        ) else {
             panic!("provider placement expected");
         };
         assert_eq!(pp2.control_prefix[0], "mycli");
@@ -341,9 +370,14 @@ mod tests {
         // in the sprite (native panes take `native_exec_for` first).
         let mut sprites = envc.clone();
         sprites.provider.provider = "sprites".into();
-        let Placement::Provider(pp3) =
-            build_env_placement(&sprites, &sb, &loc, wt, Path::new("/home/u/code/repo"))
-        else {
+        let Placement::Provider(pp3) = build_env_placement(
+            "dev",
+            &sprites,
+            &sb,
+            &loc,
+            wt,
+            Path::new("/home/u/code/repo"),
+        ) else {
             panic!("provider placement expected");
         };
         assert_eq!(pp3.control_prefix.len(), 4, "{:?}", pp3.control_prefix);
@@ -357,7 +391,7 @@ mod tests {
         let sb = crate::config::SandboxConfig::default();
         let wt = Path::new("/home/u/code/repo/worktrees/repo/dev");
         let loc = GitLoc::Local(wt.to_path_buf());
-        match build_env_placement(envc, &sb, &loc, wt, Path::new("/home/u/code/repo")) {
+        match build_env_placement("dev", envc, &sb, &loc, wt, Path::new("/home/u/code/repo")) {
             Placement::Provider(pp) => pp,
             other => panic!("provider placement expected, got {other:?}"),
         }
@@ -448,6 +482,39 @@ mod tests {
     }
 
     #[test]
+    fn agent_only_mode_resolves_named_environment_and_refusal() {
+        use crate::config::{EnvConfig, EnvProviderConfig, PlacementMode};
+        let env = EnvConfig {
+            placement: PlacementMode::AgentOnly,
+            provider: EnvProviderConfig {
+                provider: "claude-cloud".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sb = crate::config::SandboxConfig::default();
+        let wt = Path::new("/home/u/code/repo/worktrees/repo/dev");
+        let loc = GitLoc::Local(wt.to_path_buf());
+        let placement = build_env_placement(
+            "cloud-dev",
+            &env,
+            &sb,
+            &loc,
+            wt,
+            Path::new("/home/u/code/repo"),
+        );
+        assert_eq!(
+            placement
+                .transport_refusal()
+                .map(|reason| reason.to_string()),
+            Some(
+                "cloud-dev runs cloud workers only; use `thegn worker spawn --env cloud-dev`"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
     fn daytona_without_exec_command_has_no_transport() {
         let pp = provider_placement(&provider_env("daytona"));
         assert!(pp.control_prefix.is_empty());
@@ -455,7 +522,7 @@ mod tests {
         let reason = Placement::Provider(pp)
             .transport_refusal()
             .expect("daytona with no exec_command must be refused");
-        assert!(reason.contains("daytona:"), "{reason}");
+        assert!(reason.to_string().contains("daytona:"), "{reason}");
     }
 
     #[test]
@@ -496,7 +563,7 @@ mod tests {
         let ib = effective_provider_id("", b, Some("x"));
         assert_ne!(ia, ib, "same repo+branch, different path ⇒ distinct id");
 
-        // DNS-length clamp keeps it short and still ends in the path hash.
+        // DNS-length clamp keeps it short and still ends in the widened path hash.
         let deep = Path::new(
             "/home/u/very/deeply/nested/path/that/keeps/going/thegn/worktrees/thegn/an-extremely-long-branch-name-that-overflows",
         );
@@ -512,8 +579,19 @@ mod tests {
             long.len()
         );
         assert!(
-            long.ends_with(&util::short_hash(&deep.to_string_lossy(), 6)),
+            long.ends_with(&util::short_hash(&deep.to_string_lossy(), 12)),
             "clamp preserves the path-hash suffix: {long}"
+        );
+        let legacy = legacy_effective_provider_id(
+            "{repo}-{worktree}-{hash}",
+            deep,
+            Some("a-very-long-repo-name"),
+        );
+        assert!(long.ends_with(&util::short_hash(&deep.to_string_lossy(), 12)));
+        assert!(
+            legacy
+                .as_str()
+                .ends_with(&util::short_hash(&deep.to_string_lossy(), 6))
         );
     }
 

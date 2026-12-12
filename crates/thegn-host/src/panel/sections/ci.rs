@@ -133,11 +133,12 @@ fn list(ctx: &SectionCtx) -> Vec<PanelRow> {
 }
 
 /// The per-section key hints (the same keys the event loop dispatches, so they
-/// can't drift): drill in, open in browser, re-run, cancel, refresh.
+/// can't drift): drill in, open in browser, trigger, re-run, cancel, refresh.
 fn ci_hint_row() -> PanelRow {
     hint_row(&[
         ("↵", "view"),
         ("o", "browser"),
+        ("t", "trigger"),
         ("r/R", "rerun"),
         ("c", "cancel"),
         ("g", "refresh"),

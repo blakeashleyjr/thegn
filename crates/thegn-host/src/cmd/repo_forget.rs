@@ -148,6 +148,10 @@ pub fn run(cfg: &Config, args: ForgetArgs) -> Result<()> {
             thegn_core::db::SCHEMA_VERSION
         );
     }
+    // Resolve the entire selection while the database is still read-only.
+    // In particular, a rejected --copy-from must not seed the destination and
+    // a rejected local selection must not leave a backup behind.
+    resolve_selection(&reader.workspaces()?, &args)?;
     let mut report = if args.apply {
         let backup = if let Some(source) = copied_from.as_ref() {
             reader
@@ -256,13 +260,9 @@ pub fn forget(db: &Db, args: &ForgetArgs, env: &ForgetEnv<'_>) -> Result<ForgetR
     if let Some(reason) = (env.running)() {
         bail!(refusal(&reason));
     }
-    match (args.paths.is_empty(), args.keep.is_empty()) {
-        (false, false) => bail!("pass either workspace paths to forget or --keep, not both"),
-        (true, true) => {
-            bail!("name the workspaces to forget, or pass --keep <PATH> to forget every other one")
-        }
-        _ => {}
-    }
+    let rows = db.workspaces()?;
+    let worktrees = db.worktrees()?;
+    let forget_paths = resolve_selection(&rows, args)?;
     // The sidebar's pins and collapse state live in this instance's client
     // preferences, not in the database. An unreadable document is refused up
     // front: clearing it would overwrite what a hand edit might still recover.
@@ -273,34 +273,6 @@ pub fn forget(db: &Db, args: &ForgetArgs, env: &ForgetEnv<'_>) -> Result<ForgetR
             prefs_store.path().display()
         )
     })?;
-    let rows = db.workspaces()?;
-    let worktrees = db.worktrees()?;
-    let forget_paths: Vec<String> = if args.keep.is_empty() {
-        let mut selected = Vec::new();
-        for arg in &args.paths {
-            let path = resolve_registered(&rows, arg)?;
-            if !selected.contains(&path) {
-                selected.push(path);
-            }
-        }
-        selected
-    } else {
-        let mut keep = Vec::new();
-        for arg in &args.keep {
-            keep.push(
-                resolve_registered(&rows, arg)
-                    .with_context(|| {
-                        format!(
-                            "--keep {arg} must name exactly one registered workspace; refusing so a typo cannot forget everything"
-                        )
-                    })?,
-            );
-        }
-        rows.iter()
-            .map(|row| row.repo_path.clone())
-            .filter(|path| !keep.contains(path))
-            .collect()
-    };
 
     let mut forgotten = Vec::new();
     let mut kept = Vec::new();
@@ -421,6 +393,43 @@ fn forget_sidebar_prefs(sidebar: &mut SidebarPrefs, slug: &str) -> (usize, usize
     )
 }
 
+fn resolve_selection(rows: &[WorkspaceRow], args: &ForgetArgs) -> Result<Vec<String>> {
+    match (args.paths.is_empty(), args.keep.is_empty()) {
+        (false, false) => bail!("pass either workspace paths to forget or --keep, not both"),
+        (true, true) => {
+            bail!("name the workspaces to forget, or pass --keep <PATH> to forget every other one")
+        }
+        _ => {}
+    }
+    if args.keep.is_empty() {
+        let mut selected = Vec::new();
+        for arg in &args.paths {
+            let path = resolve_registered(rows, arg)?;
+            if !selected.contains(&path) {
+                selected.push(path);
+            }
+        }
+        Ok(selected)
+    } else {
+        let mut keep = Vec::new();
+        for arg in &args.keep {
+            keep.push(
+                resolve_registered(rows, arg)
+                    .with_context(|| {
+                        format!(
+                            "--keep {arg} must name exactly one registered workspace; refusing so a typo cannot forget everything"
+                        )
+                    })?,
+            );
+        }
+        Ok(rows
+            .iter()
+            .map(|row| row.repo_path.clone())
+            .filter(|path| !keep.contains(path))
+            .collect())
+    }
+}
+
 /// Resolve an argument to a REGISTERED workspace path: the exact registered
 /// path; else, for an existing directory, its repo root (as `thegn open`
 /// resolves it) or its canonical path; else the registered workspace that
@@ -437,26 +446,37 @@ fn resolve_registered(rows: &[WorkspaceRow], arg: &str) -> Result<String> {
         return Ok(found);
     }
     let mut candidates = vec![given.clone()];
-    if given.is_dir() {
-        if let Some(root) = repo::main_worktree(&given).or_else(|| repo::toplevel(&given)) {
-            candidates.push(root);
-        }
-        if let Ok(canonical) = std::fs::canonicalize(&given) {
-            candidates.push(canonical);
-        }
+    if given.is_dir()
+        && let Some(root) = repo::main_worktree(&given).or_else(|| repo::toplevel(&given))
+    {
+        candidates.push(root);
+    }
+    if given.is_dir()
+        && let Ok(canonical) = std::fs::canonicalize(&given)
+    {
+        candidates.push(canonical);
     }
     for candidate in &candidates {
         if let Some(found) = registered(candidate.as_path()) {
             return Ok(found);
         }
     }
-    if given.is_absolute() {
+    if given.is_absolute()
+        && given.is_dir()
+        && let Ok(candidate) = std::fs::canonicalize(&given).map_err(|error| {
+            tracing::debug!(
+                path = %given.display(),
+                %error,
+                "cannot resolve repo path for containment lookup"
+            );
+            error
+        })
+    {
         let containing = rows
             .iter()
             .filter(|row| {
-                candidates
-                    .iter()
-                    .any(|candidate| candidate.starts_with(Path::new(&row.repo_path)))
+                std::fs::canonicalize(&row.repo_path)
+                    .is_ok_and(|root| candidate.starts_with(root))
             })
             .max_by_key(|row| row.repo_path.len());
         if let Some(row) = containing {

@@ -547,6 +547,7 @@ pub fn admit_layers(inputs: LayerInputs<'_>) -> Result<AdmittedLayers, ConfigAdm
     let captured_env = CapturedEnv::new(inputs.env);
     let (overlay, env_warnings, env_input_errors) =
         crate::config_diagnostics::capture_quiet(|| crate::config::env_overlay(&captured_env));
+    let update_check_env = overlay.update_check;
     if captured_env.budget_error() {
         return Err(ConfigAdmissionError::Oversized);
     }
@@ -587,6 +588,9 @@ pub fn admit_layers(inputs: LayerInputs<'_>) -> Result<AdmittedLayers, ConfigAdm
     });
 
     let override_identity = validate_and_apply_overrides(&mut cfg, inputs.overrides)?;
+    if update_check_env == Some(false) {
+        cfg.update.check = Some(false);
+    }
     entries.push(LayerTraceEntry {
         layer: LayerKind::Cli,
         source: override_identity.clone(),
@@ -646,10 +650,13 @@ pub fn admit_layers(inputs: LayerInputs<'_>) -> Result<AdmittedLayers, ConfigAdm
 pub fn rejection_detail(inputs: &LayerInputs<'_>) -> Option<String> {
     let first_error = |body: &[u8]| {
         let body = std::str::from_utf8(body).ok()?;
-        config_validate::validate_diagnostics(body)
-            .into_iter()
-            .find(|diagnostic| diagnostic.severity == config_validate::ValidationSeverity::Error)
-            .map(|diagnostic| diagnostic.message)
+        config_validate::validate_diagnostics_with_policy(
+            body,
+            config_validate::UnknownKeys::RejectSecurityRelevant,
+        )
+        .into_iter()
+        .find(|diagnostic| diagnostic.severity == config_validate::ValidationSeverity::Error)
+        .map(|diagnostic| safe_validation_diagnostic(&diagnostic.message))
     };
     for (label, source) in [
         ("config file", Some(inputs.base)),
@@ -713,6 +720,30 @@ pub fn rejection_detail(inputs: &LayerInputs<'_>) -> Option<String> {
         }
     }
     None
+}
+
+fn safe_validation_diagnostic(message: &str) -> String {
+    if let Some((prefix, _)) = message.split_once(": ")
+        && (prefix.starts_with("TOML syntax error") || prefix.starts_with("TOML source refused"))
+    {
+        return prefix.to_string();
+    }
+    let message = message
+        .split_once("; ")
+        .filter(|(prefix, _)| prefix.starts_with("config would be rejected on load"))
+        .map_or(message, |(_, detail)| detail);
+    let key = message
+        .split_once(": ")
+        .map_or("configuration", |(key, _)| key);
+    let key = key
+        .chars()
+        .flat_map(char::escape_default)
+        .collect::<String>();
+    let location = message
+        .rsplit_once(" (line ")
+        .filter(|(_, suffix)| suffix.ends_with(')'))
+        .map_or(String::new(), |(_, suffix)| format!(" (line {suffix}"));
+    format!("{key}: invalid value{location}")
 }
 
 impl AdmittedLayers {
@@ -930,9 +961,7 @@ fn parse_layer(
     if normalized.body.len() > config_budget::MAX_NORMALIZED_BYTES {
         return Err(ConfigAdmissionError::Oversized);
     }
-    let raw: toml::Value = normalized
-        .body
-        .parse()
+    let raw: toml::Value = toml::from_str(&normalized.body)
         .map_err(|_| layer_error(layer, ConfigAdmissionError::ParseInvalid))?;
     config_budget::check_toml_value(&raw)
         .map_err(|_| layer_error(layer, ConfigAdmissionError::Oversized))?;
@@ -951,6 +980,17 @@ fn parse_layer(
     // fallback is never allowed to become an admitted value.
     let _: Config = toml::from_str(&normalized.body)
         .map_err(|_| layer_error(layer, ConfigAdmissionError::SchemaInvalid))?;
+    if config_validate::validate_diagnostics_with_policy(
+        body,
+        config_validate::UnknownKeys::RejectSecurityRelevant,
+    )
+    .iter()
+    .any(|diagnostic| {
+        diagnostic.severity == config_validate::ValidationSeverity::Error
+            && diagnostic.message.contains("invalid ref glob")
+    }) {
+        return Err(layer_error(layer, ConfigAdmissionError::SchemaInvalid));
+    }
     let diagnostics = bounded_diagnostics(
         normalized
             .diagnostics
@@ -1070,9 +1110,8 @@ fn validate_and_apply_overrides(
             source.push_str("v = ");
             source.push_str(trimmed);
             config_budget::scan(source.as_bytes()).map_err(|_| ConfigAdmissionError::Oversized)?;
-            let parsed: toml::Value = source
-                .parse()
-                .map_err(|_| ConfigAdmissionError::CliInvalid)?;
+            let parsed: toml::Value =
+                toml::from_str(&source).map_err(|_| ConfigAdmissionError::CliInvalid)?;
             config_budget::check_toml_value(&parsed)
                 .map_err(|_| ConfigAdmissionError::Oversized)?;
         }

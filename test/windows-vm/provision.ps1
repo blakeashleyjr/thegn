@@ -4,8 +4,8 @@
 # unattended-install ISO and adds a FirstLogonCommand that runs it, so a fresh
 # guest ends up as a test-remote target with no clicks:
 #   1. OpenSSH Server, started automatically, key-only for the admin user;
-#   2. Visual Studio Build Tools (MSVC + Windows SDK: the C deps — bundled
-#      sqlite, libgit2 — need cl.exe and link.exe);
+#   2. Visual Studio Build Tools (MSVC + Windows SDK: the C deps — ring and
+#      bundled sqlite — need cl.exe and link.exe);
 #   3. Git for Windows (test-remote commits a snapshot so build.rs sees a HEAD);
 #   4. rustup with the stable x86_64-pc-windows-msvc toolchain.
 # Then it writes C:\thegn-provision.done, which `windows-vm.sh up` waits for.

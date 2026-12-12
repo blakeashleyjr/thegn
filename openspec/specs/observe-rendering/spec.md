@@ -32,3 +32,16 @@ Rendering turns frames into terminal charts within Observe's cost and responsive
 
 - **WHEN** a query is slow to return
 - **THEN** the tile stays responsive and repaints when the result arrives
+
+### Requirement: Dashboard panels are keyboard navigable
+
+The Observe dashboard SHALL expose its focused panel in the status line, move
+focus through dashboard order with Tab/BackTab, arrows, and hjkl, and
+show focus with the theme's focus border color. Home and End SHALL focus the
+first and last panel.
+
+#### Scenario: Move focus across dashboard panels
+
+- **WHEN** the user presses Tab or a forward navigation key
+- **THEN** focus advances to the next panel, wraps at the end, and is visible in
+  both the status line and panel border

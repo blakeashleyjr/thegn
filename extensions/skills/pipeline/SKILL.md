@@ -123,6 +123,14 @@ daemon picks the change up on the next launch (no restart).
 
 ## 0. Read the structure
 
+Run `just agent-context <issue>` in the issue worktree before recording durable
+issue notes. It prints a per-worktree state directory outside the checkout;
+write issue-level `handoff.md` notes there so they do not ride into commits or
+merges. It also lists legacy issue handoffs under `openspec/changes/*/handoff.md`
+and `.thegn/pipeline/<issue>` for reading. These issue notes are separate from
+the pipeline stage artifact at `{artifact}`: stage artifacts remain committed
+in the worker worktree because the next stage verifies that commit.
+
 ```bash
 thegn config get pipeline --json
 thegn agent list          # what each role + stage actually launches: harness, model, env keys
@@ -179,9 +187,10 @@ status changes for that issue require the same live lease, or the audited
 
 **Lease contract:** TTL is 5..86400 seconds. An out-of-range `--ttl` is an
 argument error (exit 2, usage text, no JSON), so check the JSON to distinguish
-it from retryable acquire contention. An empty, over-128-byte or
-control-character name/owner, or a database failure, exits 1. `renew` exits 1
-on `missing`, `replaced` or `expired`; `release` always exits 0 and reports
+it from retryable acquire contention. Names and owners must be 1..128 bytes of
+printable non-whitespace ASCII; whitespace, control characters, and Unicode
+are rejected by the core DB API as well as the CLI. A database failure exits 1.
+`renew` exits 1 on `missing`, `replaced` or `expired`; `release` always exits 0 and reports
 `released`, `missing`, `replaced` or `expired`; `show` reports `free`, `live` or
 `expired`.
 

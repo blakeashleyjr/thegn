@@ -326,6 +326,40 @@ pub fn reaper_creation_time(
         .ok_or("provider creation time is missing or invalid")
 }
 
+/// Age evidence for an intent whose create crashed before the response ID was
+/// persisted. The per-sandbox app and controller metadata must identify one
+/// and only one managed machine before its provider timestamp is trusted.
+pub fn pending_reaper_creation_time(
+    inventory: &serde_json::Value,
+    sandbox_name: &str,
+    host: &str,
+) -> Result<i64, &'static str> {
+    if sandbox_name.is_empty() || host.is_empty() {
+        return Err("pending machine identity is incomplete");
+    }
+    let rows = inventory
+        .as_array()
+        .ok_or("machine inventory is malformed")?;
+    if rows.len() != 1 {
+        return Err("pending machine inventory is empty or contains multiple resources");
+    }
+    let machine = parse_machine(&rows[0]).ok_or("machine inventory is malformed")?;
+    if machine.id.is_empty()
+        || machine.name != sandbox_name
+        || machine.metadata.get(MANAGED_KEY).map(String::as_str) != Some(MANAGED_VAL)
+        || machine.metadata.get(HOST_KEY).map(String::as_str) != Some(host)
+    {
+        return Err("pending machine identity or ownership metadata changed");
+    }
+    rows[0]
+        .get("created_at")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.timestamp())
+        .filter(|&value| value > 0)
+        .ok_or("provider creation time is missing or invalid")
+}
+
 /// Typed form of [`parse_machine_list`]: a non-array or malformed element is
 /// `Unknown`; a duplicate id is `Partial` with the managed machines parsed so
 /// far; otherwise `Complete` with only thegn-managed machines (client-side

@@ -12,12 +12,23 @@ use crate::gpu::GpuReading;
 
 type Device = *mut c_void;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NvmlError;
+
+impl std::fmt::Display for NvmlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NVML operation failed")
+    }
+}
+
+impl std::error::Error for NvmlError {}
+
 /// Minimal, testable surface used by the masthead. Handles are opaque integer
 /// tokens so fake implementations do not need to construct vendor pointers.
 pub(crate) trait NvmlApi: Send {
-    fn init(&mut self) -> Result<(), ()>;
-    fn device_count(&mut self) -> Result<u32, ()>;
-    fn handle_by_index(&mut self, index: u32) -> Result<usize, ()>;
+    fn init(&mut self) -> Result<(), NvmlError>;
+    fn device_count(&mut self) -> Result<u32, NvmlError>;
+    fn handle_by_index(&mut self, index: u32) -> Result<usize, NvmlError>;
     fn utilization(&mut self, device: usize) -> Option<u32>;
     fn memory_info(&mut self, device: usize) -> Option<(u64, u64)>;
     fn temperature(&mut self, device: usize) -> Option<f32>;
@@ -48,7 +59,7 @@ pub(crate) fn init_with_watchdog(
     }
     match rx.recv_timeout(timeout) {
         Ok((api, Ok(()))) => Ok(api),
-        Ok((_api, Err(()))) => Err(InitFailure::Unavailable),
+        Ok((_api, Err(NvmlError))) => Err(InitFailure::Unavailable),
         Err(mpsc::RecvTimeoutError::Timeout) => Err(InitFailure::Timeout),
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(InitFailure::Unavailable),
     }
@@ -65,7 +76,7 @@ pub(crate) enum InitFailure {
 pub(crate) fn read(api: &mut dyn NvmlApi) -> Option<GpuReading> {
     let count = match api.device_count() {
         Ok(count) => count,
-        Err(()) => return None,
+        Err(NvmlError) => return None,
     };
     let mut reading = GpuReading::default();
     for index in 0..count {
@@ -198,32 +209,32 @@ impl DynamicNvml {
 }
 
 impl NvmlApi for DynamicNvml {
-    fn init(&mut self) -> Result<(), ()> {
+    fn init(&mut self) -> Result<(), NvmlError> {
         // An absent init entry point makes the entire backend unavailable.
-        let init = self.init.ok_or(())?;
+        let init = self.init.ok_or(NvmlError)?;
         // SAFETY: `init` is the NVML function resolved from this live library.
         if unsafe { init() } == 0 {
             self.initialized = true;
             Ok(())
         } else {
-            Err(())
+            Err(NvmlError)
         }
     }
-    fn device_count(&mut self) -> Result<u32, ()> {
-        let count = self.count.ok_or(())?;
+    fn device_count(&mut self) -> Result<u32, NvmlError> {
+        let count = self.count.ok_or(NvmlError)?;
         let mut value = 0;
         // SAFETY: output pointer is valid for the duration of the call.
         (unsafe { count(&mut value) } == 0)
             .then_some(value)
-            .ok_or(())
+            .ok_or(NvmlError)
     }
-    fn handle_by_index(&mut self, index: u32) -> Result<usize, ()> {
-        let handle = self.handle.ok_or(())?;
+    fn handle_by_index(&mut self, index: u32) -> Result<usize, NvmlError> {
+        let handle = self.handle.ok_or(NvmlError)?;
         let mut value = std::ptr::null_mut();
         // SAFETY: output pointer is valid and NVML writes an opaque device handle.
         (unsafe { handle(index, &mut value) } == 0 && !value.is_null())
             .then_some(value as usize)
-            .ok_or(())
+            .ok_or(NvmlError)
     }
     fn utilization(&mut self, device: usize) -> Option<u32> {
         let f = self.utilization?;
@@ -278,21 +289,34 @@ pub(crate) fn load() -> Option<Box<dyn NvmlApi>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn nvml_error_implements_std_error() {
+        fn assert_error<E: std::error::Error + Send + Sync + 'static>() {}
+
+        assert_error::<NvmlError>();
+        assert_eq!(NvmlError.to_string(), "NVML operation failed");
+    }
+
     struct Fake {
         hang: bool,
+        fail_count: bool,
     }
 
     impl NvmlApi for Fake {
-        fn init(&mut self) -> Result<(), ()> {
+        fn init(&mut self) -> Result<(), NvmlError> {
             if self.hang {
                 std::thread::sleep(Duration::from_secs(2));
             }
             Ok(())
         }
-        fn device_count(&mut self) -> Result<u32, ()> {
-            Ok(1)
+        fn device_count(&mut self) -> Result<u32, NvmlError> {
+            if self.fail_count {
+                Err(NvmlError)
+            } else {
+                Ok(1)
+            }
         }
-        fn handle_by_index(&mut self, _: u32) -> Result<usize, ()> {
+        fn handle_by_index(&mut self, _: u32) -> Result<usize, NvmlError> {
             Ok(1)
         }
         fn utilization(&mut self, _: usize) -> Option<u32> {
@@ -312,7 +336,10 @@ mod tests {
 
     #[test]
     fn reading_maps_available_metrics_into_masthead_fields() {
-        let mut fake = Fake { hang: false };
+        let mut fake = Fake {
+            hang: false,
+            fail_count: false,
+        };
         assert_eq!(
             read(&mut fake),
             Some(GpuReading {
@@ -326,16 +353,26 @@ mod tests {
     }
 
     #[test]
+    fn failed_device_count_returns_no_reading() {
+        let mut fake = Fake {
+            hang: false,
+            fail_count: true,
+        };
+
+        assert_eq!(read(&mut fake), None);
+    }
+
+    #[test]
     fn missing_metric_symbols_degrade_only_their_field() {
         struct Missing;
         impl NvmlApi for Missing {
-            fn init(&mut self) -> Result<(), ()> {
+            fn init(&mut self) -> Result<(), NvmlError> {
                 Ok(())
             }
-            fn device_count(&mut self) -> Result<u32, ()> {
+            fn device_count(&mut self) -> Result<u32, NvmlError> {
                 Ok(1)
             }
-            fn handle_by_index(&mut self, _: u32) -> Result<usize, ()> {
+            fn handle_by_index(&mut self, _: u32) -> Result<usize, NvmlError> {
                 Ok(1)
             }
             fn utilization(&mut self, _: usize) -> Option<u32> {
@@ -363,7 +400,13 @@ mod tests {
     #[test]
     fn init_watchdog_returns_without_waiting_for_a_stuck_driver() {
         let started = std::time::Instant::now();
-        let result = init_with_watchdog(Box::new(Fake { hang: true }), Duration::from_millis(20));
+        let result = init_with_watchdog(
+            Box::new(Fake {
+                hang: true,
+                fail_count: false,
+            }),
+            Duration::from_millis(20),
+        );
         assert!(matches!(result, Err(InitFailure::Timeout)));
         assert!(started.elapsed() < Duration::from_secs(1));
     }

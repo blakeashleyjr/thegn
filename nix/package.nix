@@ -18,11 +18,14 @@
   # searches. `stdenv` is only read for the cross-compilation guard.
   installShellFiles,
   stdenv,
-  # Native build inputs for fff-search's vendored C deps: `pkg-config` + `zlib`
-  # are needed by libgit2-sys → libz-sys (git2 `vendored-libgit2`); lmdb-master-sys
-  # builds its C via the `cc` crate (stdenv compiler, no extra input).
+  # pkg-config is used by native build scripts, including ALSA on Linux.
   pkg-config,
-  zlib,
+  # Native dictation (default feature): whisper.cpp builds with cmake, bindgen
+  # needs libclang, and cpal links ALSA on Linux (CoreAudio/Metal on darwin come
+  # from the SDK). Must match `cargoCommonArgs` in flake.nix.
+  cmake,
+  rustPlatform,
+  alsa-lib,
   # runtime tools thegn shells out to
   git,
   fzf,
@@ -33,12 +36,10 @@
   gh,
   gdu,
   coreutils,
-  # Sandbox helpers (Linux only): `bwrap` for sandboxed panes and the Lead, and
-  # `pasta` (passt) for the Lead's isolated network namespace. Appended to PATH
+  # Sandbox helper (Linux only): `bwrap` for sandboxed panes and the Lead. Appended to PATH
   # as a FALLBACK (`--suffix`), so a system `bwrap` (which may be a setuid
   # wrapper on hosts without unprivileged user namespaces) still wins.
   bubblewrap,
-  passt,
   # yazi's preview/runtime tools (passed pinned from the flake); injected onto
   # PATH so previews work inside the file-manager drawer.
   yaziDeps ? [],
@@ -62,7 +63,7 @@
   version ? (builtins.fromTOML (builtins.readFile ../Cargo.toml)).workspace.package.version,
 }: let
   runtimeDeps = [git fzf gum lazygit yazi delta gh gdu coreutils] ++ yaziDeps;
-  sandboxDeps = lib.optionals stdenv.hostPlatform.isLinux [bubblewrap passt];
+  sandboxDeps = lib.optionals stdenv.hostPlatform.isLinux [bubblewrap];
   sandboxArgs =
     lib.optionalString (sandboxDeps != [])
     " --suffix PATH : ${lib.makeBinPath sandboxDeps}";
@@ -110,11 +111,11 @@ in
       "-p thegn-host --bin thegn --features iroh"
       + lib.optionalString isDev " --features dev";
 
-    nativeBuildInputs = [makeWrapper pkg-config installShellFiles];
-    buildInputs = [zlib];
+    nativeBuildInputs = [makeWrapper pkg-config installShellFiles cmake rustPlatform.bindgenHook];
+    buildInputs = lib.optionals stdenv.hostPlatform.isLinux [alsa-lib];
+    dontUseCmakeConfigure = true;
 
     # rusqlite is vendored with the `bundled` feature → no system sqlite needed.
-    # fff-search links vendored libgit2 + LMDB (built from source in-sandbox).
 
     # The host's PTY/pane tests spawn a real `/bin/sh` on a pseudo-terminal,
     # which the hermetic Nix sandbox has neither — they pass under `just test`

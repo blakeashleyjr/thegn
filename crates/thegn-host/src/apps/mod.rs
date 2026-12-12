@@ -12,8 +12,8 @@
 //! same way standalone runs drive it: [`pump`] folds async results delivered
 //! via a [`ChangeHook`] (wired to the host's `TerminalWaker`), [`render`]
 //! paints a ratatui buffer, and [`bridge::blit`] copies that buffer into the
-//! termwiz surface. Apps lazy-start on first focus and only the focused tile
-//! renders; unfocused running tiles still pump so their chip badges stay live.
+//! termwiz surface. Apps lazy-start on first focus; only the focused tile
+//! renders and pumps.
 //!
 //! This module is the host-side machinery (the bridge, the input translator,
 //! the slot bookkeeping, and the live-`Palette` → [`tg_kit::Theme`] converter).
@@ -57,6 +57,14 @@ pub(crate) fn feed_observe_sample(
         snap,
         cadence_secs,
     );
+}
+
+fn set_observe_feed_visible(enabled: bool, visible: bool) {
+    set_feed_visibility(&OBSERVE_FEED_ARMED, enabled, visible);
+}
+
+fn set_feed_visibility(armed: &std::sync::atomic::AtomicBool, enabled: bool, visible: bool) {
+    armed.store(enabled && visible, std::sync::atomic::Ordering::Release);
 }
 
 fn feed_if_armed(
@@ -142,6 +150,9 @@ pub struct AppSlot {
     /// The last visibility told to the tile (`None` until first told), so
     /// [`AppHost::sync_visibility`] only calls `on_visible` on a change.
     visible_told: Option<bool>,
+    /// Shared with the tile's async change hook so hidden results cannot wake
+    /// the host loop.
+    change_wake_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The last focus state told to the tile. The initial hidden state is
     /// recorded without sending a focus-loss callback.
     focus_told: Option<bool>,
@@ -167,6 +178,7 @@ impl AppSlot {
             label: label.into(),
             state: SlotState::Unloaded,
             visible_told: None,
+            change_wake_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             focus_told: None,
             last_size: None,
             plugin_binding: None,
@@ -191,6 +203,8 @@ impl AppSlot {
 
 impl Drop for AppSlot {
     fn drop(&mut self) {
+        self.change_wake_enabled
+            .store(false, std::sync::atomic::Ordering::Release);
         if let SlotState::Running(tile) = &mut self.state
             && let Err(_panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 tile.shutdown();
@@ -213,6 +227,7 @@ pub struct AppHost {
     default_tab: String,
     plugin_default_pending: bool,
     observe_config_snapshot: thegn_core::config_observe::ObserveConfig,
+    observe_enabled: bool,
 }
 
 impl AppHost {
@@ -230,6 +245,7 @@ impl AppHost {
             default_tab: "work".into(),
             plugin_default_pending: false,
             observe_config_snapshot: thegn_core::config_observe::ObserveConfig::default(),
+            observe_enabled: false,
         }
     }
 
@@ -245,10 +261,11 @@ impl AppHost {
     /// When the configured default changes, it takes effect immediately. If
     /// the active tile is removed or disabled, the configured default wins.
     pub fn reconcile(&mut self, cfg: &thegn_core::config::Config) {
+        self.observe_enabled = cfg.observe.enabled;
         arm_feed(
             &OBSERVE_FEED_ARMED,
             observe_host_feed(),
-            cfg.observe.enabled,
+            cfg.observe.enabled && self.active_id() == Some("observe"),
         );
         if self.observe_config_snapshot != cfg.observe {
             if let Some(slot) = self.slots.iter_mut().find(|slot| slot.id == "observe") {
@@ -376,6 +393,8 @@ impl AppHost {
             .or_else(|| target_for(&default_id, &self.slots))
             .unwrap_or(ActiveApp::Work);
         self.default_tab = default_id;
+        self.sync_change_wake_gate();
+        set_observe_feed_visible(self.observe_enabled, self.active_id() == Some("observe"));
     }
 
     pub(crate) fn sync_plugins(
@@ -505,6 +524,9 @@ impl AppHost {
             focus_applied = true;
         }
         changed |= self.active != previous_active || before_ids != after_ids || focus_applied;
+        if self.active != previous_active || before_ids != after_ids {
+            self.sync_change_wake_gate();
+        }
         changed
     }
 
@@ -622,6 +644,17 @@ impl AppHost {
     /// synchronized by `sync_visibility` on the next loop turn.
     pub fn set_active(&mut self, target: ActiveApp) {
         self.active = target;
+        self.sync_change_wake_gate();
+        set_observe_feed_visible(self.observe_enabled, self.active_id() == Some("observe"));
+    }
+
+    fn sync_change_wake_gate(&self) {
+        for (index, slot) in self.slots.iter().enumerate() {
+            slot.change_wake_enabled.store(
+                self.active == ActiveApp::Tile(index),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
     }
 
     /// Deliver a key event to the active tile. Returns whether a tile owned it.
@@ -640,6 +673,8 @@ impl AppHost {
             tg_kit::InputResult::Consumed => slot.last_buf = None,
             tg_kit::InputResult::Exit => {
                 slot.last_buf = None;
+                slot.change_wake_enabled
+                    .store(false, std::sync::atomic::Ordering::Release);
                 self.active = ActiveApp::Work;
             }
         }
@@ -703,6 +738,8 @@ impl AppHost {
             if tile.handle_input(tg_kit::InputEvent::Paste(text.to_owned()))
                 == tg_kit::InputResult::Exit
             {
+                slot.change_wake_enabled
+                    .store(false, std::sync::atomic::Ordering::Release);
                 self.active = ActiveApp::Work;
             }
         }
@@ -714,8 +751,9 @@ impl AppHost {
     /// Hidden tiles must stop periodic work (see `AppTile::on_visible`). Cheap
     /// (a flag compare per slot), so the loop calls it every iteration rather
     /// than hooking each place `active` is assigned.
-    pub fn sync_visibility(&mut self) {
+    pub fn sync_visibility(&mut self) -> bool {
         let active = self.active;
+        let mut observe_shown = false;
         let generation = crate::chrome::palette_generation();
         let mut theme = None;
         let mut theme_thunk = || {
@@ -734,11 +772,14 @@ impl AppHost {
                 continue;
             };
             let visible = active == ActiveApp::Tile(i);
+            slot.change_wake_enabled
+                .store(visible, std::sync::atomic::Ordering::Release);
             if visible {
                 if slot.visible_told != Some(true) {
                     slot.visible_told = Some(true);
                     slot.last_buf = None;
                     tile.on_visible(true);
+                    observe_shown |= slot.id == "observe";
                 }
                 if slot.focus_told != Some(true) {
                     slot.focus_told = Some(true);
@@ -757,54 +798,52 @@ impl AppHost {
                 }
             }
         }
+        set_observe_feed_visible(self.observe_enabled, self.active_id() == Some("observe"));
+        observe_shown
     }
 
     /// Pump only plugin slots; Observe keeps its existing app-channel path.
     pub(crate) fn pump_plugins(&mut self) -> bool {
-        let active_idx = match self.active {
-            ActiveApp::Tile(i) => Some(i),
-            ActiveApp::Work => None,
+        let ActiveApp::Tile(index) = self.active else {
+            return false;
         };
-        let mut active_dirty = false;
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            if !slot.id.starts_with("plugin:") {
-                continue;
-            }
-            if let SlotState::Running(tile) = &mut slot.state {
-                let changed = tile.pump();
-                if changed {
-                    slot.last_buf = None;
-                }
-                if Some(i) == active_idx {
-                    active_dirty |= changed;
-                }
-            }
+        let Some(slot) = self.slots.get_mut(index) else {
+            return false;
+        };
+        if !slot.id.starts_with("plugin:") {
+            return false;
         }
-        active_dirty
+        if let SlotState::Running(tile) = &mut slot.state {
+            let changed = tile.pump();
+            if changed {
+                slot.last_buf = None;
+            }
+            changed
+        } else {
+            false
+        }
     }
 
     /// Pump the built-in Observe tile from its existing app-change channel.
     pub(crate) fn pump_observe(&mut self) -> bool {
-        let active_idx = match self.active {
-            ActiveApp::Tile(i) => Some(i),
-            ActiveApp::Work => None,
+        let ActiveApp::Tile(index) = self.active else {
+            return false;
         };
-        let mut active_dirty = false;
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            if slot.id != "observe" {
-                continue;
-            }
-            if let SlotState::Running(tile) = &mut slot.state {
-                let changed = tile.pump();
-                if changed {
-                    slot.last_buf = None;
-                }
-                if Some(i) == active_idx {
-                    active_dirty |= changed;
-                }
-            }
+        let Some(slot) = self.slots.get_mut(index) else {
+            return false;
+        };
+        if slot.id != "observe" {
+            return false;
         }
-        active_dirty
+        if let SlotState::Running(tile) = &mut slot.state {
+            let changed = tile.pump();
+            if changed {
+                slot.last_buf = None;
+            }
+            changed
+        } else {
+            false
+        }
     }
 
     /// Drive every running tile's `pump` (cheap channel drain). Returns whether
@@ -843,6 +882,7 @@ pub fn start_slot_tile(
     app_tx: &tokio::sync::mpsc::UnboundedSender<usize>,
     waker: &termwiz::terminal::TerminalWaker,
     cfg: &thegn_core::config::Config,
+    visible: bool,
 ) -> bool {
     // Plugin ids have no registry builder; sync_plugins installs them as Running.
     if slot.id.starts_with("plugin:") {
@@ -850,8 +890,10 @@ pub fn start_slot_tile(
     }
     match registry::builder(&slot.id) {
         Some(b) => {
+            slot.change_wake_enabled
+                .store(visible, std::sync::atomic::Ordering::Release);
             let generation = crate::chrome::palette_generation();
-            let hook = app_change_hook(app_tx, idx, waker);
+            let hook = app_change_hook(app_tx, idx, waker, slot.change_wake_enabled.clone());
             record_build_result_at_generation(
                 slot,
                 (b.build)(hook, cfg, tokio::runtime::Handle::current()),
@@ -906,12 +948,25 @@ fn app_change_hook(
     app_tx: &tokio::sync::mpsc::UnboundedSender<usize>,
     idx: usize,
     waker: &termwiz::terminal::TerminalWaker,
+    enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> tg_kit::ChangeHook {
     let tx = app_tx.clone();
     let wk = waker.clone();
-    std::sync::Arc::new(move || {
+    let hook: tg_kit::ChangeHook = std::sync::Arc::new(move || {
         let _ = tx.send(idx); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
         let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+    });
+    visibility_gated_change_hook(enabled, hook)
+}
+
+fn visibility_gated_change_hook(
+    enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hook: tg_kit::ChangeHook,
+) -> tg_kit::ChangeHook {
+    std::sync::Arc::new(move || {
+        if enabled.load(std::sync::atomic::Ordering::Acquire) {
+            hook();
+        }
     })
 }
 
@@ -986,7 +1041,7 @@ pub fn kit_theme(p: &Palette) -> Theme {
 pub enum TabChord {
     /// `Alt+<digit>` — select the tab at this 0-based index (may not exist).
     Select(usize),
-    /// `Alt+]` / `Alt+[` — step this far through [`AppHost::cycle`].
+    /// `Alt+}` / `Alt+{` — step this far through [`AppHost::cycle`].
     Cycle(isize),
 }
 
@@ -999,34 +1054,168 @@ pub enum TabChord {
 ///
 /// Two rules, both load-bearing:
 ///
-/// - **Exact ALT, never `contains(ALT)`.** `Ctrl+Alt+<digit>` is `summon-pin-N`
-///   and `Ctrl+Alt+]`/`[` are `GrowStrip`/`ShrinkStrip`; a `contains` test ate
-///   all of them before the keymap ever ran.
+/// - **Exact modifiers per chord.** `Ctrl+Alt+<digit>` is `summon-pin-N` and
+///   `Ctrl+Alt+]`/`[` are `GrowStrip`/`ShrinkStrip`; other supersets fall through.
 /// - **`tab_count > 1` gates both arms.** With a lone Work tab there is nothing
 ///   to switch or cycle between, and [`AppHost::cycle`] always returns a target
 ///   (the tab we are already on), so an ungated cycle arm swallowed
-///   `Alt+]`/`[` on every configuration.
+///   `Alt+}`/`{` on every configuration.
 pub fn tab_chord(
     mods: termwiz::input::Modifiers,
     key: &termwiz::input::KeyCode,
     tab_count: usize,
 ) -> Option<TabChord> {
     use termwiz::input::{KeyCode, Modifiers};
-    if mods != Modifiers::ALT || tab_count <= 1 {
+    if tab_count <= 1 {
         return None;
     }
-    match key {
-        KeyCode::Char(c @ '1'..='9') => Some(TabChord::Select(*c as usize - '1' as usize)),
-        KeyCode::Char(']') => Some(TabChord::Cycle(1)),
-        KeyCode::Char('[') => Some(TabChord::Cycle(-1)),
-        _ => None,
+    let alt_shift = Modifiers::ALT | Modifiers::SHIFT;
+    if mods == Modifiers::ALT {
+        return match key {
+            KeyCode::Char(c @ '1'..='9') => Some(TabChord::Select(*c as usize - '1' as usize)),
+            // Many terminals encode Alt+Shift+] as Alt+'}'.
+            KeyCode::Char('}') => Some(TabChord::Cycle(1)),
+            KeyCode::Char('{') => Some(TabChord::Cycle(-1)),
+            _ => None,
+        };
     }
+    // Others retain the bracket character and report Shift separately.
+    if mods == alt_shift {
+        return match key {
+            KeyCode::Char(']') | KeyCode::Char('}') => Some(TabChord::Cycle(1)),
+            KeyCode::Char('[') | KeyCode::Char('{') => Some(TabChord::Cycle(-1)),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// How soon after a mouse report an `Alt+{` cycle chord is treated as
+/// the torn head of a split SGR report (THE-2753b), not a deliberate keypress. A torn
+/// `ESC [` is held 40 ms by termwiz and another 40 ms by the host residue filter before
+/// it reaches the chord, plus event-loop latency under load, so the window must be
+/// well above those stacked holds.
+const MOUSE_CHORD_GUARD: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// True when `chord` is a tab-cycle chord arriving within [`MOUSE_CHORD_GUARD`] of a
+/// mouse event: a torn SGR report must not flip the app tab. Direct `Alt+<digit>`
+/// selects are not guarded.
+pub fn cycle_chord_is_mouse_residue(
+    chord: &TabChord,
+    last_mouse: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    matches!(chord, TabChord::Cycle(_)) && mouse_chord_is_residue(last_mouse, now)
+}
+
+/// True when a bracket-family chord is close enough to a mouse report to be
+/// treated as its torn CSI residue. Alt+digit tab selection is deliberately excluded.
+pub fn mouse_chord_is_residue(
+    last_mouse: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    last_mouse.is_some_and(|t| now.saturating_duration_since(t) < MOUSE_CHORD_GUARD)
+}
+
+/// Record every terminal mouse report for the bracket-chord residue guard.
+pub fn note_mouse_event(
+    last_mouse: &mut Option<std::time::Instant>,
+    _event: &termwiz::input::MouseEvent,
+    now: std::time::Instant,
+) {
+    *last_mouse = Some(now);
+}
+
+/// Whether this is one of the Alt bracket/brace chords that can be confused
+/// with the head of a split CSI mouse report.
+pub fn is_mouse_residue_chord(
+    mods: termwiz::input::Modifiers,
+    key: &termwiz::input::KeyCode,
+) -> bool {
+    use termwiz::input::{KeyCode, Modifiers};
+    (mods == Modifiers::ALT || mods == (Modifiers::ALT | Modifiers::SHIFT))
+        && matches!(key, KeyCode::Char('[' | ']' | '{' | '}'))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use termwiz::input::{KeyCode, Modifiers};
+
+    #[test]
+    fn cycle_chord_right_after_a_wheel_event_is_ignored() {
+        let t0 = std::time::Instant::now();
+        let soon = t0 + std::time::Duration::from_millis(10);
+        let held = t0 + std::time::Duration::from_millis(90);
+        let later = t0 + std::time::Duration::from_millis(500);
+        assert!(cycle_chord_is_mouse_residue(
+            &TabChord::Cycle(-1),
+            Some(t0),
+            soon
+        ));
+        // Still caught after both 40 ms introducer holds have expired.
+        assert!(cycle_chord_is_mouse_residue(
+            &TabChord::Cycle(1),
+            Some(t0),
+            held
+        ));
+        assert!(!cycle_chord_is_mouse_residue(
+            &TabChord::Cycle(-1),
+            Some(t0),
+            later
+        ));
+        assert!(mouse_chord_is_residue(Some(t0), held));
+        assert!(!mouse_chord_is_residue(None, soon));
+        assert!(!cycle_chord_is_mouse_residue(
+            &TabChord::Cycle(1),
+            None,
+            soon
+        ));
+        assert!(!cycle_chord_is_mouse_residue(
+            &TabChord::Select(1),
+            Some(t0),
+            soon
+        ));
+    }
+
+    #[test]
+    fn every_mouse_report_arms_cycle_and_bracket_residue_guards() {
+        use termwiz::input::{MouseButtons, MouseEvent};
+
+        let t0 = std::time::Instant::now();
+        let soon = t0 + std::time::Duration::from_millis(100);
+        for mouse_buttons in [
+            MouseButtons::LEFT,
+            MouseButtons::NONE,
+            MouseButtons::VERT_WHEEL,
+        ] {
+            let event = MouseEvent {
+                x: 1,
+                y: 1,
+                mouse_buttons,
+                modifiers: Modifiers::NONE,
+            };
+            let mut last_mouse = None;
+            note_mouse_event(&mut last_mouse, &event, t0);
+
+            assert!(cycle_chord_is_mouse_residue(
+                &TabChord::Cycle(1),
+                last_mouse,
+                soon,
+            ));
+            assert!(mouse_chord_is_residue(last_mouse, soon));
+        }
+        assert!(!mouse_chord_is_residue(
+            Some(t0),
+            t0 + std::time::Duration::from_millis(201),
+        ));
+        assert!(!is_mouse_residue_chord(Modifiers::ALT, &KeyCode::Char('1')));
+        assert!(is_mouse_residue_chord(Modifiers::ALT, &KeyCode::Char('[')));
+        assert!(is_mouse_residue_chord(
+            Modifiers::ALT | Modifiers::SHIFT,
+            &KeyCode::Char('}'),
+        ));
+    }
 
     #[test]
     fn observe_feed_fills_only_while_armed() {
@@ -1166,8 +1355,29 @@ mod tests {
         }
     }
 
-    /// THE-70 root cause B. The intercept must claim plain `Alt+<digit>` and
-    /// `Alt+]`/`[` — and nothing else.
+    #[test]
+    fn observe_host_feed_pauses_on_hide_and_resumes_on_show() {
+        let armed = std::sync::atomic::AtomicBool::new(false);
+        let feed = gtui_embed::embed::HostFeed::new();
+        let snap = thegn_metrics::StatsSnapshot::default();
+        set_feed_visibility(&armed, true, true);
+        feed_if_armed(&armed, &feed, 1_000, &snap, 2.0);
+        assert_eq!(feed.len(), 1);
+
+        set_feed_visibility(&armed, true, false);
+        feed_if_armed(&armed, &feed, 2_000, &snap, 2.0);
+        assert_eq!(
+            feed.len(),
+            1,
+            "hidden Observe does not admit ticker samples"
+        );
+
+        set_feed_visibility(&armed, true, true);
+        feed_if_armed(&armed, &feed, 3_000, &snap, 2.0);
+        assert_eq!(feed.len(), 2, "showing Observe resumes feed admission");
+    }
+
+    /// The intercept claims plain `Alt+<digit>` and shifted brace cycle keys.
     #[test]
     fn tab_chord_claims_only_exact_alt_with_more_than_one_tab() {
         // Claimed: exact Alt, >1 tab.
@@ -1180,13 +1390,16 @@ mod tests {
             Some(TabChord::Select(8)),
         );
         assert_eq!(
-            tab_chord(Modifiers::ALT, &KeyCode::Char(']'), 2),
+            tab_chord(Modifiers::ALT, &KeyCode::Char('}'), 2),
             Some(TabChord::Cycle(1)),
         );
         assert_eq!(
-            tab_chord(Modifiers::ALT, &KeyCode::Char('['), 2),
+            tab_chord(Modifiers::ALT, &KeyCode::Char('{'), 2),
             Some(TabChord::Cycle(-1)),
         );
+        // These are now keymap actions for rotating pane splits.
+        assert_eq!(tab_chord(Modifiers::ALT, &KeyCode::Char(']'), 2), None);
+        assert_eq!(tab_chord(Modifiers::ALT, &KeyCode::Char('['), 2), None);
     }
 
     /// `Ctrl+Alt+N` is `summon-pin-N` and `Ctrl+Alt+]`/`[` are the strip
@@ -1199,8 +1412,8 @@ mod tests {
         for key in [
             KeyCode::Char('1'),
             KeyCode::Char('9'),
-            KeyCode::Char(']'),
-            KeyCode::Char('['),
+            KeyCode::Char('}'),
+            KeyCode::Char('{'),
         ] {
             assert_eq!(tab_chord(ctrl_alt, &key, 5), None, "Ctrl+Alt+{key:?}");
         }
@@ -1208,6 +1421,14 @@ mod tests {
         assert_eq!(
             tab_chord(Modifiers::ALT | Modifiers::SHIFT, &KeyCode::Char('1'), 5),
             None,
+        );
+        assert_eq!(
+            tab_chord(Modifiers::ALT | Modifiers::SHIFT, &KeyCode::Char(']'), 5),
+            Some(TabChord::Cycle(1))
+        );
+        assert_eq!(
+            tab_chord(Modifiers::ALT | Modifiers::SHIFT, &KeyCode::Char('['), 5),
+            Some(TabChord::Cycle(-1))
         );
         assert_eq!(
             tab_chord(Modifiers::ALT | Modifiers::SUPER, &KeyCode::Char(']'), 5),
@@ -1219,11 +1440,11 @@ mod tests {
 
     /// With one tab (or none) there is nothing to switch between, so both arms
     /// must fall through: `Alt+<digit>` to `summon-worktree-N`, `Alt+]`/`[` to
-    /// whatever the keymap says.
+    /// the split-rotation actions in the keymap.
     #[test]
     fn tab_chord_falls_through_without_a_second_tab() {
         for count in [0usize, 1] {
-            for key in [KeyCode::Char('1'), KeyCode::Char(']'), KeyCode::Char('[')] {
+            for key in [KeyCode::Char('1'), KeyCode::Char('}'), KeyCode::Char('{')] {
                 assert_eq!(tab_chord(Modifiers::ALT, &key, count), None, "{count} tabs");
             }
         }
@@ -1240,13 +1461,14 @@ mod tests {
             default_tab: "work".into(),
             plugin_default_pending: false,
             observe_config_snapshot: thegn_core::config_observe::ObserveConfig::default(),
+            observe_enabled: false,
         };
         let delta = |k: char| match tab_chord(Modifiers::ALT, &KeyCode::Char(k), host.tab_count()) {
             Some(TabChord::Cycle(d)) => d,
             other => panic!("expected a cycle chord, got {other:?}"),
         };
-        assert_eq!(host.cycle(ActiveApp::Work, delta(']')), ActiveApp::Tile(0));
-        assert_eq!(host.cycle(ActiveApp::Work, delta('[')), ActiveApp::Tile(1));
+        assert_eq!(host.cycle(ActiveApp::Work, delta('}')), ActiveApp::Tile(0));
+        assert_eq!(host.cycle(ActiveApp::Work, delta('{')), ActiveApp::Tile(1));
     }
 
     #[test]
@@ -1452,6 +1674,78 @@ mod tests {
                 "visible:false",
             ]
         );
+    }
+
+    #[test]
+    fn hidden_change_hook_does_not_queue_a_host_wake() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let enabled = std::sync::Arc::new(AtomicBool::new(false));
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let hook: tg_kit::ChangeHook = std::sync::Arc::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+        });
+        let hook = visibility_gated_change_hook(enabled.clone(), hook);
+
+        hook();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        enabled.store(true, Ordering::Release);
+        hook();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        enabled.store(false, Ordering::Release);
+        hook();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    struct PumpCountTile(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl AppTile for PumpCountTile {
+        fn id(&self) -> &str {
+            "plugin:test:app"
+        }
+        fn title(&self) -> String {
+            "test".into()
+        }
+        fn pump(&mut self) -> bool {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+        fn wants_redraw(&self) -> bool {
+            false
+        }
+        fn handle_input(&mut self, _ev: tg_kit::InputEvent) -> tg_kit::InputResult {
+            tg_kit::InputResult::Ignored
+        }
+        fn render(&mut self, _area: tg_kit::ratatui::layout::Rect, _buf: &mut Buffer) {}
+    }
+
+    #[test]
+    fn hidden_plugin_tile_is_not_pumped() {
+        let pumps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut slot = AppSlot::new("plugin:test:app", "test");
+        slot.state = SlotState::Running(Box::new(PumpCountTile(pumps.clone())));
+        let mut host = AppHost::new(vec![slot]);
+
+        assert!(!host.pump_plugins());
+        assert_eq!(pumps.load(std::sync::atomic::Ordering::SeqCst), 0);
+        host.set_active(ActiveApp::Tile(0));
+        assert!(host.pump_plugins());
+        assert_eq!(pumps.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn hidden_observe_tile_is_not_pumped() {
+        let pumps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut slot = AppSlot::new("observe", "Observe");
+        slot.state = SlotState::Running(Box::new(PumpCountTile(pumps.clone())));
+        let mut host = AppHost::new(vec![slot]);
+
+        assert!(!host.pump_observe());
+        assert_eq!(pumps.load(std::sync::atomic::Ordering::SeqCst), 0);
+        host.set_active(ActiveApp::Tile(0));
+        assert!(host.pump_observe());
+        assert_eq!(pumps.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

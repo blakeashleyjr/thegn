@@ -102,7 +102,12 @@ impl Fixture {
             merge_queue: MergeQueueConfig {
                 target_branch: "main".into(),
                 snapshot_dirty: true,
-                gate_on: false,
+                gate_on: true,
+                gate_command: match thegn_core::shellinv::flavor_of(&thegn_core::util::shell()) {
+                    thegn_core::shellinv::ShellFlavor::Cmd => "exit /b 0".into(),
+                    _ => "exit 0".into(),
+                },
+                gate_sandbox: thegn_core::config::GateSandbox::Off,
                 require_enqueue: true,
                 organize_folders: false,
                 on_landed: OnLanded::Off,

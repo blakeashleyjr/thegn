@@ -114,6 +114,7 @@ impl StartFailure {
 pub(crate) struct StartInputs<'a> {
     pub workspace: &'a Path,
     pub config_path: &'a Path,
+    pub config_identity: &'a thegn_core::devcontainer_select::SelectedIdentity,
     pub digest: &'a [u8; 32],
     pub content: &'a [u8],
     pub env: &'a [(String, String)],
@@ -122,6 +123,7 @@ pub(crate) struct StartInputs<'a> {
 struct Request {
     workspace: PathBuf,
     config_path: PathBuf,
+    config_identity: thegn_core::devcontainer_select::SelectedIdentity,
     digest: [u8; 32],
     content: Vec<u8>,
     env: Vec<(String, String)>,
@@ -306,6 +308,7 @@ impl StartupController {
         *operation.initial.lock().unwrap_or_else(|e| e.into_inner()) = Some(Request {
             workspace: inputs.workspace.to_path_buf(),
             config_path: inputs.config_path.to_path_buf(),
+            config_identity: inputs.config_identity.clone(),
             digest: *inputs.digest,
             content: inputs.content.to_vec(),
             env: inputs.env.to_vec(),
@@ -483,6 +486,7 @@ fn run_startup(operation: &Arc<Operation>, resources: &mut Resources) {
     resources.prepared = match provider.prepare_start(
         &request.workspace,
         &request.config_path,
+        &request.config_identity,
         &request.digest,
         &request.content,
         &request.env,
@@ -502,7 +506,14 @@ fn run_startup(operation: &Arc<Operation>, resources: &mut Resources) {
     let bytes = vec![0; STDERR_LIMIT + 1].into_boxed_slice();
     #[cfg(test)]
     operation.hooks.at(tests::Point::BeforeSpawnClaim);
-    if super::verify_config_digest(&request.config_path, &request.digest).is_err() {
+    if thegn_core::devcontainer_select::revalidate_selected_identity(
+        &request.workspace,
+        &request.config_path,
+        &request.config_identity,
+    )
+    .is_err()
+        || super::verify_config_digest(&request.config_path, &request.digest).is_err()
+    {
         operation.not_started(StartReason::Preparation);
         return;
     }

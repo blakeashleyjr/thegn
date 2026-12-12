@@ -1,9 +1,10 @@
 //! Git backend seam. `gix` serves local reads: status, diff totals and per-file
 //! entries through `native_diff`, refs, and log. The git CLI serves writes and
 //! every remote/provider `GitLoc` (gix is local-only), and falls back when
-//! native diff cannot represent a path. The `model_scan` and `diff_files`
-//! groups in `benches/git_hot.rs` measure gix against the CLI; this doc reports
-//! no benchmark numbers.
+//! native diff cannot represent a path. The `model_scan` and `diff_operations`
+//! groups in `benches/git_hot.rs` compare gix with the CLI for status and
+//! numstat; file preview measures the CLI-backed route used by both backends.
+//! This doc reports no benchmark numbers.
 
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -98,6 +99,29 @@ fn bridge_git_argv(loc: &GitLoc, args: &[&str]) -> Vec<String> {
     let mut argv: Vec<String> = vec!["git".into(), "-C".into(), loc.path()];
     argv.extend(args.iter().map(|s| s.to_string()));
     argv
+}
+
+/// The empty tree's object id when `HEAD` is unborn (a repository with no
+/// commits yet), else `None`. The id depends on the repository's object format.
+fn unborn_head_empty_tree(loc: &GitLoc) -> Result<Option<String>> {
+    let (exit, _) = run_status(loc, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+    if exit == 0 {
+        return Ok(None);
+    }
+    let (exit, format) = run_status(loc, &["rev-parse", "--show-object-format"])?;
+    anyhow::ensure!(
+        exit == 0,
+        "git rev-parse --show-object-format exited with status {exit}"
+    );
+    Ok(Some(empty_tree_oid(format.trim()).to_string()))
+}
+
+/// The well-known empty tree object id for a repository object format.
+fn empty_tree_oid(object_format: &str) -> &'static str {
+    match object_format {
+        "sha256" => "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
+        _ => "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+    }
 }
 
 fn numstat_diff_args(base: &str) -> [&str; 9] {
@@ -453,12 +477,12 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             let (exit, _) = run_status(loc, &["rev-parse", "-q", "--verify", what])?;
             classify_presence_exit(exit, what)
         };
-        let name_of = |what: &str| -> String {
-            run_status(loc, &["name-rev", "--name-only", "--always", what])
-                .ok()
-                .filter(|(exit, _)| *exit == 0)
-                .map(|(_, out)| out.trim().to_string())
-                .unwrap_or_default()
+        let name_of = |what: &str| -> Result<String> {
+            let (exit, out) = run_status(loc, &["name-rev", "--name-only", "--always", what])?;
+            anyhow::ensure!(exit == 0, "git name-rev {what} exited with status {exit}");
+            let name = out.trim();
+            anyhow::ensure!(!name.is_empty(), "git name-rev {what} returned no name");
+            Ok(name.to_string())
         };
         // Probe a pseudo-ref before reading rebase state files. Besides keeping
         // merge detection first, this makes an invalid repository fail through
@@ -500,10 +524,14 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
         } else {
             None
         };
-        Ok(kind.map(|(kind, head)| MergeInfo {
-            kind,
-            onto: name_of(head),
-        }))
+        let info = match kind {
+            Some((kind, head)) => Some(MergeInfo {
+                kind,
+                onto: name_of(head)?,
+            }),
+            None => None,
+        };
+        Ok(info)
     }
 
     /// The last `n` commits as graph rows (glyph prefix + sha/subject/refs).
@@ -793,7 +821,16 @@ fn run_bridge(
     if r.exit != 0 {
         anyhow::bail!("git {} failed: {}", args.join(" "), r.stderr.trim());
     }
-    Ok(r.stdout)
+    if !read_only {
+        return Ok(r.stdout);
+    }
+    let bytes = r.stdout_bytes()?;
+    String::from_utf8(bytes).map_err(|_| {
+        anyhow::anyhow!(
+            "git {} output from persistent bridge is not valid UTF-8; refusing lossy metadata",
+            args.join(" ")
+        )
+    })
 }
 
 fn run(loc: &GitLoc, args: &[&str]) -> Result<String> {
@@ -829,13 +866,13 @@ fn decode_strict(bytes: Vec<u8>, args: &[&str]) -> Result<String> {
 }
 
 /// Like [`run`], but refuses a lossy UTF-8 decode of stdout. For NUL-framed
-/// reads where a replaced byte would mismatch the real path. Non-UTF-8 output
-/// from a local, SSH or provider-exec git read is an error; only the persistent
-/// bridge still decodes remotely (lossily), so a bridged location falls back to
-/// [`run`] until the bridge grows a bytes protocol.
+/// reads where a replaced byte would mismatch the real path, this also uses
+/// the byte-exact protocol when a persistent bridge serves the location.
 pub(super) fn run_text_strict(loc: &GitLoc, args: &[&str]) -> Result<String> {
-    if strict_route(!byte_exact_transport(loc)) == StrictRoute::BridgeLossy {
-        return run(loc, args);
+    if crate::bridge::for_loc(loc).is_some() {
+        let (exit, stdout) = run_status(loc, args)?;
+        anyhow::ensure!(exit == 0, "git {} failed with exit {exit}", args.join(" "));
+        return Ok(stdout);
     }
     let out = run_status_bytes(loc, args, true)?;
     if !out.status.success() {
@@ -859,7 +896,7 @@ fn run_status(loc: &GitLoc, args: &[&str]) -> Result<(i32, String)> {
         let argv = bridge_git_argv(loc, args);
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let r = b.exec_read(&refs, None, &[])?; // read: no-upstream/absent-ref probes
-        return Ok((r.exit, r.stdout));
+        return Ok((r.exit, decode_strict(r.stdout_bytes()?, args)?));
     }
     let guarded_args = read_argv(loc, args);
     let out = output_bounded(loc.git_command(&guarded_args), args)
@@ -889,32 +926,6 @@ fn local_cli(loc: &GitLoc) -> bool {
     !loc.is_remote() && crate::bridge::for_loc(loc).is_none()
 }
 
-/// Whether `loc`'s transport hands back git's stdout byte-for-byte: every
-/// non-bridged one does (local CLI, SSH and provider exec all spawn
-/// [`GitLoc::git_command`] through [`output_bounded`]); the persistent bridge
-/// decodes remotely.
-fn byte_exact_transport(loc: &GitLoc) -> bool {
-    crate::bridge::for_loc(loc).is_none()
-}
-
-/// How [`run_text_strict`] reads a location's output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StrictRoute {
-    /// Raw stdout bytes, strictly decoded (local, SSH, provider exec).
-    Bytes,
-    /// The persistent bridge's remote (lossy) decode.
-    BridgeLossy,
-}
-
-/// Route a strict read by whether a persistent bridge serves the location.
-fn strict_route(has_bridge: bool) -> StrictRoute {
-    if has_bridge {
-        StrictRoute::BridgeLossy
-    } else {
-        StrictRoute::Bytes
-    }
-}
-
 /// Probe whether a rebase is in progress over the persistent bridge, for the
 /// `merge_state` banner. `merge_state`'s other probes are single `rev-parse`s
 /// that ride `run_status`; this one keys off the on-disk `rebase-{merge,apply}/
@@ -938,7 +949,9 @@ fn bridged_rebase_in_progress(loc: &GitLoc) -> Result<bool> {
             &[],
         )
         .context("resolve gitdir for bridged rebase-state probe")?;
-    let gitdir = gitdir_result.stdout.trim().to_string();
+    let gitdir = String::from_utf8(gitdir_result.stdout_bytes()?)?
+        .trim()
+        .to_string();
     if gitdir_result.exit != 0 {
         anyhow::bail!(
             "git rev-parse --absolute-git-dir failed with exit {}",
@@ -1101,6 +1114,7 @@ fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
 /// output can't deadlock the wait; the exit is polled with a short adaptive
 /// backoff. This always runs on a background worker (hydration / diff watcher),
 /// never the compositor loop, so the poll costs nothing the UI can feel.
+#[track_caller]
 fn output_bounded(cmd: std::process::Command, args: &[&str]) -> Result<std::process::Output> {
     output_bounded_with(cmd, args, git_read_timeout())
 }
@@ -1128,6 +1142,7 @@ pub fn git_spawn_count() -> u64 {
 
 /// [`output_bounded`] with the timeout injected — the seam the unit tests drive
 /// so they don't have to mutate the process-global `THEGN_GIT_READ_TIMEOUT_SECS`.
+#[track_caller]
 fn output_bounded_with(
     cmd: std::process::Command,
     args: &[&str],
@@ -1155,6 +1170,7 @@ const GIT_OPT_OUT_CEILING: std::time::Duration = std::time::Duration::from_secs(
 /// returns a named "output exceeded" error. `timeout == None` (the explicit
 /// `THEGN_GIT_WRITE_TIMEOUT_SECS=0` opt-out) removes the deadline only — it
 /// runs under [`GIT_OPT_OUT_CEILING`] — and the output caps still apply.
+#[track_caller]
 pub(super) fn output_bounded_with_input(
     cmd: std::process::Command,
     args: &[&str],
@@ -1180,6 +1196,7 @@ fn describe_output_cap(cap: usize) -> String {
 /// the run (the cap itself is allowed). The caps apply whether or not a
 /// `timeout` is given; `None` only swaps the deadline for
 /// [`GIT_OPT_OUT_CEILING`].
+#[track_caller]
 fn output_bounded_with_input_caps(
     mut cmd: std::process::Command,
     args: &[&str],
@@ -1838,7 +1855,7 @@ fn repo_execution_identity(loc: &GitLoc) -> RepoExecutionIdentity {
             feed(path.as_bytes());
         }
     }
-    RepoExecutionIdentity(format!("{:x}", hash.finalize()))
+    RepoExecutionIdentity(thegn_core::util::hex_lower(hash.finalize()))
 }
 
 /// Whether the cached base must be re-probed now, or can be served as-is. Pure,
@@ -2587,7 +2604,9 @@ pub struct GlyphReads {
 /// The write-op runner: like [`run`] but with extra env, a null stdin, and
 /// `GIT_TERMINAL_PROMPT=0` — a credential/gpg prompt must fail fast, never
 /// hang the background thread that mutations run on.
+#[track_caller]
 pub(crate) fn run_w(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) -> Result<String> {
+    require_remote_mutation_transaction(loc, args)?;
     // Route mutations through the resident bridge when connected (it runs in the
     // env, which owns its own locking — the local lock below is for local locs).
     if let Some(b) = crate::bridge::for_loc(loc) {
@@ -2613,6 +2632,7 @@ pub(crate) fn run_w(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) -> Resul
 
 /// Run the write subprocess after the caller has selected the locking policy,
 /// bounded by [`git_write_timeout`].
+#[track_caller]
 fn run_w_unlocked(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) -> Result<String> {
     run_w_unlocked_with(loc, envs, args, git_write_timeout(args))
 }
@@ -2620,6 +2640,7 @@ fn run_w_unlocked(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) -> Result<
 /// [`run_w_unlocked`] with the timeout injected — the test seam. On expiry the
 /// child's whole process group is killed (via [`output_bounded_with`]) and the
 /// error names the timeout; `None` lifts the deadline (the output caps stay).
+#[track_caller]
 fn run_w_unlocked_with(
     loc: &GitLoc,
     envs: &[(&str, &str)],
@@ -2660,7 +2681,9 @@ fn run_w_unlocked_with(
 /// update a local branch must use the locked runner for that update, and
 /// deleting thegn-private scratch refs (`refs/thegn/*`), which Git's ref
 /// locking protects.
+#[track_caller]
 pub(crate) fn run_w_network(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) -> Result<String> {
+    require_remote_mutation_transaction(loc, args)?;
     if let Some(b) = crate::bridge::for_loc(loc) {
         let mut env: Vec<(String, String)> = vec![("GIT_TERMINAL_PROMPT".into(), "0".into())];
         env.extend(envs.iter().map(|(k, v)| (k.to_string(), v.to_string())));
@@ -2671,13 +2694,28 @@ pub(crate) fn run_w_network(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) 
 
 /// [`run_w`] for a local mutation whose caller already holds the repository
 /// mutation lock. The guard is required as proof and must outlive this call.
+#[track_caller]
 pub(crate) fn run_w_locked(
     loc: &GitLoc,
     envs: &[(&str, &str)],
     args: &[&str],
     _held: &thegn_core::util::GitLock,
 ) -> Result<String> {
+    require_remote_mutation_transaction(loc, args)?;
     run_w_unlocked(loc, envs, args)
+}
+
+/// Remote Git writes remain fail-closed until a parent transaction runner
+/// composes an owner capability and generation check around the whole logical
+/// operation. A bridge connection alone is not mutation authority.
+pub(crate) fn require_remote_mutation_transaction(loc: &GitLoc, args: &[&str]) -> Result<()> {
+    if loc.is_remote() {
+        anyhow::bail!(
+            "refusing git {}: owned remote mutation transaction with generation verification is unavailable",
+            args.join(" ")
+        );
+    }
+    Ok(())
 }
 
 /// [`run_w`] with bytes piped to stdin (`git apply -`, `git commit -F -`).
@@ -2687,6 +2725,7 @@ pub(crate) fn run_w_locked(
 /// of [`output_bounded_with_input`] apply. `THEGN_GIT_WRITE_TIMEOUT_SECS=0`
 /// lifts the deadline only; the output caps always apply. Automated commit
 /// creation uses [`run_background_commit_stdin`] instead.
+#[track_caller]
 pub(crate) fn run_stdin(
     loc: &GitLoc,
     envs: &[(&str, &str)],
@@ -2697,6 +2736,7 @@ pub(crate) fn run_stdin(
 }
 
 /// [`run_stdin`] with the timeout injected — the test seam.
+#[track_caller]
 fn run_stdin_with(
     loc: &GitLoc,
     envs: &[(&str, &str)],
@@ -2704,6 +2744,7 @@ fn run_stdin_with(
     stdin: &[u8],
     timeout: Option<std::time::Duration>,
 ) -> Result<String> {
+    require_remote_mutation_transaction(loc, args)?;
     let _lock = if loc.is_remote() {
         None
     } else {
@@ -2842,7 +2883,18 @@ impl GitBackend for CliGit {
     fn diff_files(&self, loc: &GitLoc, base: &str) -> Result<Vec<DiffEntry>> {
         // Keep Git's raw path spelling so tabs and newlines remain distinct in
         // the status join. Invalid UTF-8 is quoted only at the parser boundary.
-        let base = op::revision(base)?;
+        let unborn_base;
+        let base = if base == "HEAD"
+            && let Some(empty) = unborn_head_empty_tree(loc)?
+        {
+            // A repository with no commits yet has no HEAD to diff against:
+            // everything in the index is new, so diff against the empty tree
+            // instead of failing the whole Changes section as "unavailable".
+            unborn_base = empty;
+            unborn_base.as_str()
+        } else {
+            op::revision(base)?
+        };
         let args = numstat_diff_args(base);
         if local_cli(loc) {
             let out = run_status_bytes(loc, &args, true)?;
@@ -2889,16 +2941,64 @@ impl GitBackend for CliGit {
     }
 
     fn ahead_behind(&self, loc: &GitLoc) -> Result<Option<(usize, usize)>> {
-        // `@{u}` resolves the upstream; the command fails when none is set, so a
-        // non-zero exit is treated as "no upstream" rather than an error. Routes
-        // through the persistent bridge when connected (no per-op spawn).
-        let (exit, out) = run_status(loc, &["rev-list", "--left-right", "--count", "@{u}...HEAD"])?;
-        if exit != 0 {
+        // Resolve the symbolic branch and its configured upstream separately so
+        // an expected missing upstream stays distinct from a failed count read.
+        // Routes through the persistent bridge when connected (no per-op spawn).
+        let (exit, branch) = run_status(loc, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+        if exit == 1 {
             return Ok(None);
         }
+        anyhow::ensure!(exit == 0, "git symbolic-ref HEAD exited with status {exit}");
+        let branch_ref = format!("refs/heads/{}", branch.trim());
+        let (exit, upstream) = run_status(
+            loc,
+            &[
+                "for-each-ref",
+                "--format=%(upstream)",
+                "--count=1",
+                &branch_ref,
+            ],
+        )?;
+        anyhow::ensure!(
+            exit == 0,
+            "git for-each-ref upstream lookup exited with status {exit}"
+        );
+        let upstream = upstream.trim();
+        if upstream.is_empty() {
+            // A configured merge ref the remote cannot map to a tracking ref is
+            // a failed read, not the genuine no-upstream state.
+            let (code, _) = run_status(
+                loc,
+                &[
+                    "config",
+                    "--get",
+                    &format!("branch.{}.merge", branch.trim()),
+                ],
+            )?;
+            anyhow::ensure!(
+                code != 0,
+                "configured upstream cannot be resolved to a tracking ref"
+            );
+            return Ok(None);
+        }
+        let (exit, out) = run_status(
+            loc,
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                &format!("{upstream}...HEAD"),
+            ],
+        )?;
+        anyhow::ensure!(
+            exit == 0,
+            "git rev-list upstream count exited with status {exit}"
+        );
         // Output is "<behind>\t<ahead>": left side is @{u} (commits we lack),
         // right side is HEAD (commits ahead).
-        Ok(parse_ahead_behind(&out))
+        parse_ahead_behind(&out)
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("git rev-list returned invalid upstream counts"))
     }
 
     fn worktrees(&self, root: &Path) -> Result<Vec<WorktreeInfo>> {
@@ -3137,16 +3237,26 @@ impl GitBackend for GixGit {
         };
         // Its upstream tracking ref (e.g. refs/remotes/origin/main). Absent =>
         // no upstream configured => no counts.
-        let Some(upstream_name) = head_ref.remote_tracking_ref_name(gix::remote::Direction::Fetch)
+        let Some(upstream_name) = head_ref
+            .remote_tracking_ref_name(gix::remote::Direction::Fetch)
+            .transpose()
+            .context("resolve upstream tracking ref")?
         else {
+            // No resolvable tracking ref. A branch with no upstream
+            // configuration at all is the genuine "no upstream" state; one
+            // that names a merge ref (but whose remote cannot map it, e.g. the
+            // remote is not configured) is a failed read.
+            let key = format!("branch.{}.merge", head_ref.name().shorten());
+            if repo.config_snapshot().string(key.as_str()).is_some() {
+                anyhow::bail!("configured upstream cannot be resolved to a tracking ref");
+            }
             return Ok(None);
         };
-        let upstream_name = match upstream_name {
-            Ok(n) => n,
-            Err(_) => return Ok(None),
-        };
-        let Ok(mut upstream) = repo.find_reference(upstream_name.as_ref()) else {
-            return Ok(None);
+        let Some(mut upstream) = repo
+            .try_find_reference(upstream_name.as_ref())
+            .context("find upstream tracking ref")?
+        else {
+            anyhow::bail!("configured upstream tracking ref is missing");
         };
 
         let head_id = head_ref.id();
@@ -3348,6 +3458,17 @@ pub(crate) mod testutil {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remote_git_writes_refuse_without_a_registered_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let loc = GitLoc::provider(
+            vec!["synthetic-provider".into()],
+            dir.path().to_string_lossy(),
+        );
+        let error = super::run_w(&loc, &[], &["branch", "not-authorized"]).unwrap_err();
+        assert!(error.to_string().contains("generation verification"));
+    }
+
     fn repo_with_unavailable_mutation_lock() -> (tempfile::TempDir, GitLoc) {
         let dir = tempfile::tempdir().unwrap();
         testutil::git_in(dir.path(), &["init", "-q", "-b", "main"]);
@@ -4390,6 +4511,30 @@ mod tests {
         let rows = parse_numstat_z(&output).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].path, "new-name.txt");
+    }
+
+    #[test]
+    fn diff_files_on_an_unborn_head_lists_staged_files_as_added() {
+        let repo = testutil::TestRepo::new("numstat-unborn-head");
+        std::fs::write(repo.dir.join("new.txt"), "one\ntwo\n").unwrap();
+        testutil::git_in(&repo.dir, &["add", "new.txt"]);
+        let entries = CliGit.diff_files(&repo.loc(), "HEAD").unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].path, "new.txt");
+        assert_eq!(entries[0].added, 2);
+        assert_eq!(entries[0].deleted, 0);
+    }
+
+    #[test]
+    fn empty_tree_oid_follows_the_object_format() {
+        assert_eq!(
+            empty_tree_oid("sha1"),
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        );
+        assert_eq!(
+            empty_tree_oid("sha256"),
+            "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+        );
     }
 
     #[test]
@@ -5800,6 +5945,13 @@ mod tests {
         let solo_loc = GitLoc::for_worktree(&solo);
         assert_eq!(gix.ahead_behind(&solo_loc).unwrap(), None);
         assert_eq!(cli.ahead_behind(&solo_loc).unwrap(), None);
+
+        // A configured upstream whose tracking ref cannot be resolved is a
+        // failed read, not the genuine no-upstream state above.
+        git_in(&solo, &["config", "branch.main.remote", "origin"]);
+        git_in(&solo, &["config", "branch.main.merge", "refs/heads/main"]);
+        assert!(gix.ahead_behind(&solo_loc).is_err());
+        assert!(cli.ahead_behind(&solo_loc).is_err());
     }
 
     #[test]
@@ -6093,18 +6245,8 @@ mod backend_kind_tests {
 
 #[cfg(test)]
 mod strict_text_tests {
-    use super::{
-        StrictRoute, byte_exact_transport, decode_strict, run, run_text_strict, strict_route,
-    };
+    use super::{decode_strict, run, run_text_strict};
     use crate::git::testutil::TestRepo;
-
-    #[test]
-    fn strict_route_uses_bytes_without_a_bridge() {
-        let repo = TestRepo::new("strict-route-local");
-        assert!(byte_exact_transport(&repo.loc()));
-        assert_eq!(strict_route(false), StrictRoute::Bytes);
-        assert_eq!(strict_route(true), StrictRoute::BridgeLossy);
-    }
 
     #[test]
     fn strict_matches_run_on_valid_utf8() {

@@ -18,9 +18,12 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
 - **macOS on Apple silicon is supported**; Intel macOS has no release binary.
   Install with `brew install blakeashleyjr/thegn/thegn` (not quarantined). The
   release archive is unsigned; clear quarantine with
-  `xattr -dr com.apple.quarantine ./thegn` after a browser download. Set Option as Meta/Alt in your terminal, and treat CPU caps as
-  unavailable; the sandbox on macOS is best-effort, needs Apple `container`,
-  podman or docker, and the `apple` backend has no automated runtime coverage.
+  `xattr -dr com.apple.quarantine ./thegn` after a browser download. Set Option
+  as Meta/Alt in your terminal. Local host panes get only a soft CPU
+  priority (`nice`, or verified utility QoS for background jobs); memory and
+  pids ceilings are unavailable there. The sandbox on macOS is best-effort,
+  needs Apple `container`, podman or docker, and the `apple` backend has no
+  automated runtime coverage.
   See [[terminal-compatibility]] and [[sandboxing]].
 - **The `apple` sandbox backend cannot run offline and has no host network.**
   `network = "none"`, and therefore the `sealed` profile, is refused with
@@ -28,9 +31,15 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
   services bound on your Mac; `network = "host"` is refused too (`nat` is the
   supported mode). Use podman or docker for offline or sealed worktrees. See
   [[sandbox-network]].
-- **Windows is deferred, with no published binary.** Use the Linux build
-  inside WSL2 instead; see [[wsl2]]. WSL2 is not yet verified by the
-  maintainers.
+- **Native Windows is under development, with no published binary.** Run
+  45091904082 passed the workspace check but failed to compile the service
+  test target before any IPC assertion ran; Unix-only callers were gated in
+  `7bfff6e660`. The later attempt recorded in `677e917975` passed the
+  named-pipe and Job-Object tests but timed out during release linking with
+  the old 40-minute producer budget.
+  The current budget is 90 minutes; the downloaded-artifact smoke remains
+  unproven. Use the Linux build inside WSL2 instead; see [[wsl2]]. WSL2 is
+  not yet verified by the maintainers.
 - **Windows hosts: Win32-OpenSSH has no connection sharing (ControlMaster).**
   thegn opens one ssh connection per control call there. This is not verified
   on hardware yet. On any OS, a control socket path longer than 84 bytes (a
@@ -75,9 +84,9 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
 - **`sealed-tunnel` refuses to launch when a VPN is configured.** Use `sealed`
   without the tunnel requirement, or resolve the VPN configuration before
   retrying; see [[sandboxing]].
-- **Allow/block lists (`network_allow`, `network_block`) are advisory
-  everywhere, except Sprites, where they are translated to its own policy
-  API.** See [[sandbox-network]].
+- **Allow/block lists (`network_allow`, `network_block`) are advisory on local
+  backends and enforced through policy APIs on Sprites and Vercel.** See
+  [[sandbox-network]].
 - **A VPN sidecar routes traffic but is not an exclusive route; it does not
   confine the sandbox.** See [[sandbox-network]].
 - **`network_audit` is a podman `network` event feed (attach/detach), not a
@@ -94,20 +103,40 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
   elsewhere in home remain visible, and it is not a boundary against a hostile
   agent. The opt-in `sealed` profile hides all of `$HOME`. See [[sandboxing]]
   and [[sandbox-profiles]].
-- **Native plugins run unsandboxed as your user.** Enable only plugins you
-  trust; see [[plugins]].
+- **Plugins are sandboxed on Linux and macOS only.** There a plugin runs under
+  bwrap (Linux) or a generated `sandbox-exec` profile (macOS) unless you set
+  `trusted_native = true`. A plugin whose declared capabilities cannot be
+  enforced is refused, and the message names `trusted_native = true` as the
+  escape hatch. On other platforms a plugin is refused unless you set it. A
+  `trusted_native` plugin runs unsandboxed as your user. Enable only plugins you trust; see [[plugins]].
+- **Local bind sources are not bound to the inode the backend consumes.**
+  bwrap and systemd resolve source pathnames during launch. For OCI launches,
+  thegn refuses local writable sources whose final component is a symlink, then
+  compares host-side identities before and after creation and removes a
+  container if the pathname still differs. That check cannot detect a source
+  swapped while the engine resolves it and restored before re-attestation.
+  A writable mount containing another mount's source makes this especially
+  risky; the default plan has no such overlap. Do not treat local bind mounts as
+  race-safe against concurrent same-UID processes. See [[sandbox-security-model]].
+- **Ubuntu 24.04 AppArmor can restrict bwrap user namespaces.** `bwrap` may be
+  installed but unusable, so thegn's bounded availability probe declines it and
+  `thegn doctor` shows the profile remedy, rootless Podman, or a lower
+  `isolation_floor`. See [[sandbox-backends]].
 
 ## Experimental subsystems
 
-- **Kubernetes placement, other providers, placement, and voice are
-  dev-channel only.** Treat them as experimental rather than product promises;
-  see [[release-channels]]. Sprites and Vercel environments (and `thegn job
-run` on them), SSH/mosh remote workspaces and the `thegn serve`/`attach`/
-  `pair` client/server mode are the exception: they are supported on the stable
-  channel. Direct Iroh (`serve --iroh-direct`, `pair direct`) stays dev-only.
-  SSH remotes have no recorded paid or multi-host soak on this release, and
-  mosh needs `mosh-server` on the remote host. Neither has a recorded
-  paid live run on this release yet; see [[environments]] and
+- **Remote offload is stable.** Sprites and Vercel environments (and `thegn
+job run` on them), SSH/mosh remote workspaces, host placement and the
+  `thegn serve`/`attach`/`pair` client/server mode work on the stable channel.
+  Kubernetes placement, direct Iroh (`serve --iroh-direct`, `pair direct`) and
+  providers other than Sprites and Vercel (Fly, Hetzner, Machine0, Daytona)
+  have no recorded live verification on this release, so treat them as
+  experimental. SSH remotes have no recorded paid or multi-host soak on this
+  release, and mosh needs `mosh-server` on the remote host. Neither has a
+  recorded paid live run on this release yet; see [[environments]] and
   [[vercel-sandbox]].
-- **Observe and plugin app tabs are stable.** Use the stable channel for these
-  features; see [[release-channels]].
+- **Voice dictation is stable but opt-in and build-dependent.** Native
+  capture + Whisper ship in the Nix package and the macOS Apple silicon release
+  (14.2+); the Linux glibc 2.28 tarball and musl build omit them and report
+  "not built into this binary". The model (about 141 MiB) downloads on first
+  setup; see [[voice]].

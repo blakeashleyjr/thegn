@@ -86,7 +86,7 @@ fn allowlist_binds_benign_dotfiles_and_nothing_secret() {
     let td = fixture();
     let al = sealed_home_allowlist(td.path());
     let d = dests(&al);
-    assert!(d.contains(&td.path().join(".gitconfig").to_str().unwrap()));
+    assert!(!d.contains(&td.path().join(".gitconfig").to_str().unwrap()));
     assert!(d.contains(&td.path().join(".zshrc").to_str().unwrap()));
     assert!(al.iter().all(|m| m.ro), "allowlist is read-only");
     for secret in [
@@ -160,7 +160,10 @@ fn symlink_outside_approved_roots_is_rejected_but_home_dotfile_repo_is_not() {
 #[test]
 fn bwrap_sealed_hides_home_behind_a_tmpfs_before_any_bind() {
     let td = fixture();
-    let h = td.path();
+    // Canonical: local mount sources are canonicalised before emission
+    // (`/tmp` is `/private/tmp` on macOS).
+    let canonical = td.path().canonicalize().unwrap();
+    let h = canonical.as_path();
     let mut mounts = sealed_home_allowlist(h);
     mounts.push(rw(&h.join("wt")));
     let argv = enter_argv(&spec(Backend::Bwrap, h, mounts, true), "true").unwrap();
@@ -186,7 +189,10 @@ fn bwrap_sealed_hides_home_behind_a_tmpfs_before_any_bind() {
 #[test]
 fn bwrap_hardened_is_unchanged_no_tmpfs_home() {
     let td = fixture();
-    let h = td.path();
+    // Canonical: local mount sources are canonicalised before emission
+    // (`/tmp` is `/private/tmp` on macOS).
+    let canonical = td.path().canonicalize().unwrap();
+    let h = canonical.as_path();
     let mut ro_home = rw(h);
     ro_home.ro = true;
     let argv = enter_argv(
@@ -284,9 +290,26 @@ fn planned_view_separates_confidentiality_from_integrity() {
         planned_home_view(SealedTunnel, Backend::Podman),
         HomeView::Hidden
     );
+    // `ProtectHome=tmpfs` only reaches /home, /root and /run/user, so a systemd
+    // launch from a `$HOME` elsewhere (macOS `/Users/..`) fails closed.
+    let home = std::env::var("HOME").unwrap_or_default();
+    let systemd_covers = ["/home", "/root", "/run/user"]
+        .iter()
+        .any(|r| Path::new(&home).starts_with(r))
+        && std::fs::canonicalize(&home)
+            .map(|c| {
+                ["/home", "/root", "/run/user"]
+                    .iter()
+                    .any(|r| c.starts_with(r))
+            })
+            .unwrap_or(true);
     assert_eq!(
         planned_home_view(Sealed, Backend::Systemd),
-        HomeView::Hidden
+        if systemd_covers {
+            HomeView::Hidden
+        } else {
+            HomeView::ReadOnly
+        }
     );
     assert_eq!(
         planned_home_view(Hardened, Backend::Bwrap),
@@ -327,13 +350,14 @@ fn real_bwrap_sealed_cannot_read_canaries_but_worktree_and_git_work() {
     let td = fixture();
     let h: PathBuf = td.path().to_path_buf();
     std::fs::create_dir_all(h.join("wt")).unwrap();
-    // Attempt every canary, copy attempts into the writable worktree, and prove
-    // the curated substrate (allowlisted gitconfig, writable worktree, git) works.
+    // Attempt every canary and prove hidden host git configuration, a writable
+    // worktree, and repository-local git configuration still work.
     let script = format!(
         "for f in .ssh/id_test .aws/credentials .gnupg/key .secrets/token \
          .config/gh/hosts.yml .local/state/thegn/state.db; do \
            cat {h}/$f 2>/dev/null; cp {h}/$f {h}/wt/stolen 2>/dev/null; \
-         done; ls -A {h} 2>/dev/null; echo ---; cat {h}/.gitconfig; \
+         done; ls -A {h} 2>/dev/null; echo ---; \
+         test ! -e {h}/.gitconfig && echo gitconfighidden; \
          echo ok > {h}/wt/out && cat {h}/wt/out; \
          git -C {h}/wt init -q && git -C {h}/wt -c user.name=t -c user.email=t@t \
            -c commit.gpgsign=false commit -q --allow-empty -m t && echo gitok",
@@ -358,8 +382,8 @@ fn real_bwrap_sealed_cannot_read_canaries_but_worktree_and_git_work() {
         );
     }
     assert!(
-        rest.contains("Synthetic"),
-        "allowlisted .gitconfig readable: {rest}"
+        rest.contains("gitconfighidden"),
+        "host .gitconfig visible: {rest}"
     );
     assert!(
         rest.contains("ok") && rest.contains("gitok"),
@@ -465,7 +489,7 @@ fn allowlist_never_binds_git_or_zsh_dirs_wholesale() {
     std::fs::write(h.join(".config/zsh/.zsh_history"), CANARY).unwrap();
     let al = sealed_home_allowlist(h);
     let d = dests(&al);
-    assert!(d.contains(&h.join(".config/git/config").to_str().unwrap()));
+    assert!(!d.contains(&h.join(".config/git/config").to_str().unwrap()));
     assert!(d.contains(&h.join(".config/zsh/.zshrc").to_str().unwrap()));
     for m in &al {
         for bad in [".config/git", ".config/zsh"] {
@@ -669,10 +693,13 @@ fn systemd_sealed_without_read_only_root_fails_closed() {
 
 #[test]
 fn sealed_systemd_allowlist_survives_auto_caches_off() {
-    if !thegn_core::testenv::require_or_skip(
-        "systemd-run on PATH",
-        thegn_core::util::have("systemd-run"),
-    ) {
+    let systemd_ready = thegn_core::sandbox_support::classify(
+        Backend::Systemd,
+        &Placement::Local,
+        thegn_core::sandbox_backend::host_os(),
+    )
+    .usable();
+    if !thegn_core::testenv::require_or_skip("a usable Systemd backend", systemd_ready) {
         return;
     }
     let td = fixture();
@@ -687,19 +714,15 @@ fn sealed_systemd_allowlist_survives_auto_caches_off() {
         ..Default::default()
     };
     let loc = thegn_core::remote::GitLoc::Local(h.join("wt"));
-    let Some(spec) = thegn_core::sandbox::resolve_placed(
+    let spec = thegn_core::sandbox::resolve_placed(
         &cfg,
         &loc,
         "t",
         SandboxProfile::Sealed,
         Placement::Local,
-    ) else {
-        assert!(!thegn_core::testenv::require_or_skip(
-            "a resolvable sealed systemd spec",
-            false,
-        ));
-        return;
-    };
+    )
+    .expect("ready Systemd should resolve a sealed spec");
+    assert_eq!(spec.backend, Backend::Systemd);
     assert!(
         spec.mounts
             .iter()

@@ -63,9 +63,13 @@ removing a file refreshes the relevant views.
 
 ### commits — branch history
 
-At Half and Full width, the detail region follows the cursor and shows the
-commit through `git show`, read-only. `↵` opens the commit's files with the
-selected file's diff shown read-only. Mark lines with `space` to start a
+At Half width, the history uses the full panel width with one line per commit:
+short hash, subject (trimmed with an ellipsis), author and age. The selected
+commit's changed files and line counts appear beneath the list. At Full width,
+the detail region follows the cursor and shows the commit through `git show`,
+read-only. `↵` opens the commit's files with the selected file's diff shown
+read-only. Long ref decorations collapse to the first ref and a count of the
+remaining refs. Mark lines with `space` to start a
 custom patch; `W` diffs the selection against the mark. Merge commits show
 their diff against the first parent. If there are no changed files, the view
 says so; if commit files cannot be read, it reports that state. `E` edits
@@ -84,6 +88,11 @@ A rewrite verifies its plan against one HEAD commit and checks HEAD again
 immediately before starting Git. If HEAD moved in between, it refuses with
 `HEAD moved from <old> to <new> after the rebase plan was verified — reload
 and retry; nothing was changed`; Git is not started.
+A rebase result is reported only when its sequencer state can be read. If an
+apply-backend rebase or `git am` state is present, thegn reports an error and
+leaves recovery to you; inspect the repository, then use the appropriate
+`git rebase --continue`, `git rebase --abort`, `git am --continue`, or
+`git am --abort` command.
 A rebase, move, retag, reword or amend whose oldest commit is the shallow-clone
 boundary is refused with a hint to fetch more history first; it is not rewritten
 as a root.
@@ -121,10 +130,13 @@ unstaged-only stash, and undo hold the git lock for their full multi-command
 operation. If restoring the index after an
 unstaged-only stash fails, the error says the temporary `[thegn] temp index`
 commit remains on `HEAD`.
-Thegn records the HEAD before each history-rewriting operation so undo and redo
-can distinguish Thegn's resets from yours. If that record cannot be read, undo
-and redo are refused; if recording fails after an operation, its result says
-`undo provenance not recorded`.
+Thegn records the HEAD before each history-rewriting operation under the
+host-side worktree key, so remote worktrees sharing a sandbox path keep separate
+undo histories. Undo and redo match full object IDs exactly; old abbreviated
+marks are ignored. If the mark database cannot be read, undo and redo are
+refused; if recording fails after an operation, its result says
+`undo provenance not recorded`. On upgrade, legacy marks are kept only for
+registered host worktree keys; ambiguous sandbox-path marks are discarded.
 
 ### files
 
@@ -253,6 +265,13 @@ for that repository's checked-out worktrees; their status and diff counts are
 left alone when the row can be patched (a detached or unmatched checkout is
 rescanned instead).
 
+Live sidebar git status uses a 30-second default busy cadence for visible,
+recently touched, pane-bearing, or agent-bearing worktrees. Other registered
+rows keep their last-known status until the quiet safety TTL expires. Set
+`THEGN_BG_MODEL_REFRESH_MS` to override the busy interval (`0` scans every
+background row each pass); `THEGN_BG_SAFETY_GLYPH_TTL_MS` overrides the quiet
+TTL, which defaults to ten minutes.
+
 ## Rollback
 
 `rollback` restores a worktree to a prior snapshot when a run goes wrong
@@ -278,12 +297,12 @@ launch.
 
 thegn can install a `pre-merge-commit` hook in the repo's shared hooks
 directory. It refuses a raw `git merge` of the main checkout from inside a
-sandbox and points at `thegn integrate`. thegn never installs it silently:
-on an interactive start in a repo it has not asked about, it asks once and
-remembers your answer in the git directory (`thegn-merge-guard`). A
-non-interactive start with no answer leaves your hooks untouched. To change
-your mind, edit that file (`yes` or `no`) or set `[git] merge_guard = false`.
-`thegn doctor` reports the hook's state.
+sandbox and points at `thegn integrate`. Startup never prompts on the raw
+terminal or installs the hook without recorded consent. Until consent is
+recorded, your hooks are left untouched. To enable it, write `yes` to
+`thegn-merge-guard` in the git directory; write `no` to record that choice, or
+set `[git] merge_guard = false` to disable the feature. `thegn doctor` reports
+the hook's state.
 
 ## Landing work
 

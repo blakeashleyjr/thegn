@@ -116,6 +116,13 @@ pub(crate) fn populate_notifications(
     panel: &mut crate::panel::PanelData,
 ) {
     panel.notifications_epoch = committed_notification_epoch();
+    panel.inbox_errors = db
+        .inbox_states()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|state| !state.last_error.is_empty())
+        .map(|state| (state.account, state.last_error))
+        .collect();
     // Scope BEFORE capping: with the cap applied first, a noisy sibling repo
     // (50+ rows in the window) pushed this repo's rows out entirely — the
     // ⚑/✉ chips read 0 while the ✋ chip and the sidebar badge still counted.
@@ -298,6 +305,31 @@ mod tests {
             3
         );
         assert_eq!(panel.notifications_hidden_read, 5);
+    }
+
+    #[test]
+    fn populate_notifications_carries_only_failed_inbox_accounts() {
+        let db = Db::open_memory().unwrap();
+        db.put_inbox_state(&thegn_core::db_inbox::InboxAccountState {
+            account: "work".into(),
+            last_error: "authentication failed".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        db.put_inbox_state(&thegn_core::db_inbox::InboxAccountState {
+            account: "personal".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut panel = crate::panel::PanelData::default();
+        let config = thegn_core::config::Config::default();
+        populate_notifications(&db, std::path::Path::new("/repo"), &config, &mut panel);
+
+        assert_eq!(
+            panel.inbox_errors,
+            [("work".into(), "authentication failed".into())]
+        );
     }
 
     #[test]

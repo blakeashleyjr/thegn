@@ -1944,6 +1944,19 @@ fn a_century_span_costs_the_window_not_its_lifetime() {
 }
 
 #[test]
+fn cancelled_events_have_no_occupied_dates() {
+    let mut event = all_day(d(2026, 8, 21), d(2026, 8, 24));
+    event.status = EventStatus::Cancelled;
+    assert_eq!(
+        event
+            .occupied_dates_in(d(2026, 8, 21), d(2026, 8, 23), Tz::UTC)
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
 fn chrono_extrema_are_intersected_without_overflow() {
     // The whole representable calendar, queried for one day at each end and
     // in the middle.

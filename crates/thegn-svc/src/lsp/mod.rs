@@ -94,6 +94,8 @@ pub struct ExecutableIdentity {
     pub mode: Option<u32>,
     pub size: u64,
     pub mtime_unix_s: Option<i64>,
+    /// SHA-256 digest of the executable bytes observed during attestation.
+    pub sha256: String,
 }
 
 /// Number of reader threads detached because their transport did not settle
@@ -102,7 +104,12 @@ pub fn leaked_reader_count() -> usize {
     LEAKED_LSP_READERS.load(Ordering::SeqCst)
 }
 
-fn executable_identity(canonical: PathBuf, metadata: &std::fs::Metadata) -> ExecutableIdentity {
+fn executable_identity(
+    canonical: PathBuf,
+    metadata: &std::fs::Metadata,
+) -> Result<ExecutableIdentity, LspError> {
+    use sha2::Digest as _;
+
     let (uid, mode) = crate::plugin::platform::executable_identity_metadata(metadata);
     let mtime_unix_s =
         metadata
@@ -112,13 +119,27 @@ fn executable_identity(canonical: PathBuf, metadata: &std::fs::Metadata) -> Exec
                 Ok(duration) => i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
                 Err(error) => -i64::try_from(error.duration().as_secs()).unwrap_or(i64::MAX),
             });
-    ExecutableIdentity {
+    let mut file = std::fs::File::open(&canonical)
+        .map_err(|_| LspError::Spawn("language server executable could not be attested".into()))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|_| {
+            LspError::Spawn("language server executable could not be attested".into())
+        })?;
+        if read == 0 {
+            break;
+        }
+        sha2::Digest::update(&mut hasher, &buffer[..read]);
+    }
+    Ok(ExecutableIdentity {
         canonical,
         uid,
         mode,
         size: metadata.len(),
         mtime_unix_s,
-    }
+        sha256: thegn_core::util::hex_lower(sha2::Digest::finalize(hasher)),
+    })
 }
 
 /// Resolve and attest a language-server executable before it is spawned.
@@ -137,7 +158,7 @@ pub fn server_executable_identity(path: &Path) -> Result<ExecutableIdentity, Lsp
     }
     crate::plugin::platform::executable_trust(&metadata)
         .map_err(|reason| LspError::Spawn(format!("{} {reason}", path.display())))?;
-    Ok(executable_identity(canonical, &metadata))
+    executable_identity(canonical, &metadata)
 }
 
 fn server_env<I>(vars: I) -> Vec<(OsString, OsString)>
@@ -216,7 +237,7 @@ pub fn resolve_server_executable(
         if metadata.is_file() && crate::plugin::platform::is_executable_file(&metadata) {
             crate::plugin::platform::executable_trust(&metadata)
                 .map_err(|reason| LspError::Spawn(format!("{cmd} {reason}")))?;
-            let identity = executable_identity(canonical, &metadata);
+            let identity = executable_identity(canonical, &metadata)?;
             tracing::debug!(
                 target: "thegn::lsp",
                 command = %candidate.display(),
@@ -237,8 +258,8 @@ pub fn resolve_server_executable(
     )))
 }
 
-/// Re-check, immediately before spawn, that `path` still resolves to the executable recorded at resolve time.
-/// A replaced, retargeted or re-moded binary is refused rather than started.
+/// Re-check, immediately before spawn, that `path` still resolves to the executable recorded at
+/// resolve time. A replaced, retargeted or re-moded binary is refused rather than started.
 pub fn reattest_server_executable(
     path: &Path,
     expected: &ExecutableIdentity,
@@ -345,7 +366,7 @@ impl LspHealth {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedDiagnostics {
     pub root: PathBuf,
-    pub path: String,
+    pub path: PathBuf,
     pub scope: LocationScope,
     pub diagnostics: Vec<LspDiagnostic>,
     pub server_identity: String,
@@ -478,7 +499,7 @@ pub enum LocationScope {
 /// A resolved location: a repo/abs file path plus a range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Location {
-    pub path: String,
+    pub path: PathBuf,
     pub range: Range,
     pub scope: LocationScope,
 }
@@ -1063,44 +1084,76 @@ pub fn path_to_uri(path: &str) -> String {
     format!("file://{}", percent_encode_path(path))
 }
 
-/// [`path_to_uri`] for an OS path. A path that is not valid UTF-8 is refused
-/// (empty string, like any other unsupported path) instead of being encoded as
-/// its lossy text, which names a different file.
+/// Typed file-URL conversion for an OS path. This preserves Unix filename
+/// bytes and uses the platform's drive/UNC rules on Windows.
 pub fn path_to_uri_os(path: &Path) -> String {
-    path.to_str().map(path_to_uri).unwrap_or_default()
+    if path.as_os_str().as_encoded_bytes().len() > limits::MAX_IDENTITY_BYTES
+        || path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|byte| *byte < 0x20 || *byte == 0x7f)
+        || path
+            .to_str()
+            .is_some_and(|path| path.chars().any(char::is_control))
+    {
+        return String::new();
+    }
+    url::Url::from_file_path(path)
+        .ok()
+        .filter(|uri| uri.as_str().len() <= limits::MAX_URI_BYTES)
+        .map(|uri| uri.into())
+        .unwrap_or_default()
 }
 
-/// Decode a canonical local `file:` URI. Remote authorities and ambiguous URI
-/// components are rejected instead of being interpreted as filesystem text.
+/// Decode a bounded `file:` URI with platform authority rules: Unix accepts
+/// only an empty or `localhost` authority, while Windows also supports UNC.
 pub fn uri_to_path(uri: &str) -> String {
-    if crate::plugin::platform::is_windows() {
-        windows_uri_path(uri).unwrap_or_default()
-    } else {
-        bounded_uri_to_path(uri).unwrap_or_default()
-    }
+    uri_to_path_os(uri)
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or_default()
 }
 
-/// Decode a local `file:` URI without forcing its path through UTF-8.
+/// Decode a `file:` URI without forcing its path through UTF-8.
 pub fn uri_to_path_os(uri: &str) -> Option<PathBuf> {
-    if crate::plugin::platform::is_windows() {
-        return windows_uri_path(uri).map(PathBuf::from);
-    }
     let decoded = decoded_file_uri(uri)?;
-    if decoded
-        .authority
-        .is_some_and(|authority| !authority.eq_ignore_ascii_case("localhost"))
-        || !valid_decoded_path(&decoded.path)
+    if !valid_decoded_path(&decoded.path) {
+        return None;
+    }
+    let parsed = url::Url::parse(uri).ok()?;
+    if parsed.scheme() != "file"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
     {
         return None;
     }
-    Some(PathBuf::from(
-        crate::plugin::platform::os_string_from_bytes(decoded.path)?,
-    ))
+    if !crate::plugin::platform::is_windows()
+        && decoded
+            .authority
+            .is_some_and(|authority| !authority.eq_ignore_ascii_case("localhost"))
+    {
+        return None;
+    }
+    if decoded.authority.is_some_and(|authority| {
+        authority.len() == 2
+            && authority.as_bytes()[0].is_ascii_alphabetic()
+            && authority.as_bytes()[1] == b':'
+    }) {
+        return None;
+    }
+    let path = parsed.to_file_path().ok()?;
+    let bytes = path.as_os_str().as_encoded_bytes();
+    (bytes.len() <= limits::MAX_IDENTITY_BYTES
+        && bytes.iter().all(|byte| *byte >= 0x20 && *byte != 0x7f))
+    .then_some(path)
 }
 
-/// Decode a Windows local or UNC `file:` URI. This is deliberately pure and
-/// is selected by [`uri_to_path_os`] only on Windows; Linux callers can test
-/// the Windows URI grammar without constructing Windows paths.
+/// Decode a Windows local or UNC `file:` URI using the Windows URI grammar.
+/// This pure helper lets non-Windows callers test the forms without creating
+/// Windows paths; native decoding uses `url::Url::to_file_path`.
 pub fn windows_uri_path(uri: &str) -> Option<String> {
     let decoded = decoded_file_uri(uri)?;
     if !valid_decoded_path(&decoded.path) {
@@ -1206,24 +1259,8 @@ fn windows_drive_path(path: &str) -> Option<String> {
     Some(result)
 }
 
-fn bounded_uri_to_path(uri: &str) -> Option<String> {
-    let decoded = decoded_file_uri(uri)?;
-    if decoded
-        .authority
-        .is_some_and(|authority| !authority.eq_ignore_ascii_case("localhost"))
-        || !valid_decoded_path(&decoded.path)
-    {
-        return None;
-    }
-    String::from_utf8(decoded.path).ok()
-}
-
-fn path_from_uri(uri: &str) -> Option<String> {
-    if crate::plugin::platform::is_windows() {
-        windows_uri_path(uri)
-    } else {
-        bounded_uri_to_path(uri)
-    }
+fn path_from_uri(uri: &str) -> Option<PathBuf> {
+    uri_to_path_os(uri)
 }
 
 /// Classify a path using only normalized path components. In particular,
@@ -1302,9 +1339,9 @@ fn range_from_json(v: &Value) -> Option<Range> {
 }
 
 fn location_from_json(v: &Value, root: Option<&Path>) -> Option<Location> {
-    let location = |path: String, range: Range| Location {
+    let location = |path: PathBuf, range: Range| Location {
         scope: root
-            .map(|root| classify_location(root, Path::new(&path)))
+            .map(|root| classify_location(root, &path))
             .unwrap_or(LocationScope::Outside),
         path,
         range,
@@ -1360,6 +1397,7 @@ fn parse_locations_limited_with_root(
                     let location = location_from_json(item, root)?;
                     let item_bytes = location
                         .path
+                        .as_os_str()
                         .len()
                         .saturating_add(std::mem::size_of::<Location>());
                     if bytes.saturating_add(item_bytes) > limits::MAX_PROJECTED_RESPONSE_BYTES {
@@ -1380,7 +1418,7 @@ fn parse_locations_limited_with_root(
 /// hierarchical `DocumentSymbol[]` and the flat `SymbolInformation[]` shapes.
 pub fn parse_symbols(result: &Value, fallback_path: &str) -> Vec<SymbolInfo> {
     let mut health = ProjectionHealth::default();
-    project_symbols(result, fallback_path, &mut health, None)
+    project_symbols(result, Path::new(fallback_path), &mut health, None)
 }
 
 /// Parse symbols and classify their resolved locations against `root`.
@@ -1390,12 +1428,12 @@ pub fn parse_symbols_with_root(
     root: &Path,
 ) -> Vec<SymbolInfo> {
     let mut health = ProjectionHealth::default();
-    project_symbols(result, fallback_path, &mut health, Some(root))
+    project_symbols(result, Path::new(fallback_path), &mut health, Some(root))
 }
 
 fn project_symbols(
     result: &Value,
-    fallback_path: &str,
+    fallback_path: &Path,
     health: &mut ProjectionHealth,
     root: Option<&Path>,
 ) -> Vec<SymbolInfo> {
@@ -1441,10 +1479,10 @@ fn project_symbols(
                 continue;
             };
             Location {
-                path: fallback_path.to_string(),
+                path: fallback_path.to_path_buf(),
                 range,
                 scope: root
-                    .map(|root| classify_location(root, Path::new(fallback_path)))
+                    .map(|root| classify_location(root, fallback_path))
                     .unwrap_or(LocationScope::Outside),
             }
         };
@@ -1460,7 +1498,7 @@ fn project_symbols(
         let item_bytes = name
             .len()
             .saturating_add(container_name.as_ref().map_or(0, String::len))
-            .saturating_add(location.path.len())
+            .saturating_add(location.path.as_os_str().as_encoded_bytes().len())
             .saturating_add(std::mem::size_of::<SymbolInfo>());
         if projected_bytes.saturating_add(item_bytes) > limits::MAX_PROJECTED_RESPONSE_BYTES {
             health.truncated = true;
@@ -1673,7 +1711,7 @@ fn parse_published_diagnostics_with_context(
             },
         );
     };
-    let scope = classify_location(root, Path::new(&path));
+    let scope = classify_location(root, &path);
     let Some(raw_diagnostics) = params.get("diagnostics").and_then(Value::as_array) else {
         return (
             Some(PublishedDiagnostics {
@@ -1698,6 +1736,8 @@ fn parse_published_diagnostics_with_context(
     // Count everything the publication will own (root, server identity, path
     // and the struct itself) before admitting any item.
     let mut bytes = path
+        .as_os_str()
+        .as_encoded_bytes()
         .len()
         .saturating_add(root.as_os_str().as_encoded_bytes().len())
         .saturating_add(server_identity.len())
@@ -1861,7 +1901,7 @@ fn enqueue_body(
     }
     let byte_len = format!("Content-Length: {}\r\n\r\n", body.len()).len() + body.len();
     if queued_bytes
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |queued| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |queued| {
             queued
                 .checked_add(byte_len)
                 .filter(|total| *total <= limits::MAX_OUTBOUND_QUEUED_BYTES)
@@ -2413,7 +2453,7 @@ impl LspClient {
             cancel,
         )?;
         let mut health = ProjectionHealth::default();
-        let symbols = project_symbols(&res, "", &mut health, Some(&self.root));
+        let symbols = project_symbols(&res, Path::new(""), &mut health, Some(&self.root));
         health.record(&self.diagnostics);
         Ok(symbols)
     }
@@ -2614,7 +2654,7 @@ impl LspClient {
         self.ensure_open()?;
         let id = self
             .next_id
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |id| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |id| {
                 (id > 0 && id < i64::MAX).then_some(id + 1)
             })
             .map_err(|_| LspError::Bounded("LSP request id space exhausted".into()))?;
@@ -3020,7 +3060,8 @@ fn reject_unparsed(ctx: &ReaderContext, body: &[u8], reason: &str) {
             .params_uri
             .and_then(|(start, end)| unescape_solidus(&body[start..end]))
             .as_deref()
-            .and_then(path_from_uri);
+            .and_then(path_from_uri)
+            .and_then(|path| path.to_str().map(str::to_owned));
         ctx.diag_tx.mark_lost(
             &ctx.root,
             &ctx.server_identity,
@@ -3425,6 +3466,8 @@ mod tests {
 
     #[test]
     fn lifecycle_identity_records_canonical_path_and_mode() {
+        use sha2::Digest;
+
         let dir = thegn_core::testenv::symlinked_tempdir();
         let executable = dir.path().join("srv");
         let contents = "#!/bin/sh\nexit 0\n";
@@ -3437,6 +3480,10 @@ mod tests {
             assert_ne!(identity.canonical, executable);
         }
         assert_eq!(identity.size, contents.len() as u64);
+        assert_eq!(
+            identity.sha256,
+            thegn_core::util::hex_lower(sha2::Sha256::digest(contents.as_bytes()))
+        );
         if cfg!(unix) {
             assert_eq!(identity.mode, Some(0o750));
         }
@@ -3485,7 +3532,9 @@ mod tests {
         crate::plugin::platform::set_mode_for_test(&executable, 0o755).unwrap();
         let (path, identity) =
             resolve_server_executable(executable.to_str().unwrap(), None).unwrap();
-        std::fs::write(&executable, "#!/bin/sh\necho replaced; exit 0\n").unwrap();
+        // Keep the byte length constant so the digest catches replacement even when
+        // filesystem timestamp granularity leaves the metadata unchanged.
+        std::fs::write(&executable, "#!/bin/sh\nexit 1\n").unwrap();
 
         assert!(matches!(
             reattest_server_executable(&path, &identity),
@@ -4519,13 +4568,18 @@ mod tests {
     }
 
     #[test]
-    fn path_to_uri_os_refuses_a_non_utf8_path_instead_of_a_lossy_one() {
+    fn path_to_uri_os_round_trips_a_non_utf8_path_without_lossy_text() {
         let Some(path) = crate::plugin::platform::non_utf8_path_for_test(Path::new("/tmp/proj"))
         else {
             return;
         };
 
-        assert_eq!(path_to_uri_os(&path), "");
+        let uri = path_to_uri_os(&path);
+        assert_eq!(uri, "file:///tmp/proj/src-%FF.rs");
+        assert_eq!(
+            uri_to_path_os(&uri).unwrap().as_os_str().as_encoded_bytes(),
+            path.as_os_str().as_encoded_bytes()
+        );
         assert_eq!(
             path_to_uri(&path.to_string_lossy()),
             "file:///tmp/proj/src-%EF%BF%BD.rs"
@@ -4542,6 +4596,31 @@ mod tests {
         let decoded = uri_to_path_os("file:///tmp/proj/src-%FF.rs").unwrap();
         assert_eq!(
             decoded.as_os_str().as_encoded_bytes(),
+            path.as_os_str().as_encoded_bytes()
+        );
+    }
+
+    #[test]
+    fn parsed_locations_and_diagnostics_retain_non_utf8_paths() {
+        let Some(path) = crate::plugin::platform::non_utf8_path_for_test(Path::new("/tmp/proj"))
+        else {
+            return;
+        };
+        let location = json!({
+            "uri": "file:///tmp/proj/src-%FF.rs",
+            "range": {"start":{"line":0,"character":0},"end":{"line":0,"character":1}}
+        });
+        let locations = parse_locations_with_root(&location, Path::new("/tmp/proj"));
+        assert_eq!(locations.len(), 1);
+        assert_eq!(
+            locations[0].path.as_os_str().as_encoded_bytes(),
+            path.as_os_str().as_encoded_bytes()
+        );
+
+        let params = json!({"uri":"file:///tmp/proj/src-%FF.rs","diagnostics":[]});
+        let publication = parse_published_diagnostics(&params, Path::new("/tmp/proj")).unwrap();
+        assert_eq!(
+            publication.path.as_os_str().as_encoded_bytes(),
             path.as_os_str().as_encoded_bytes()
         );
     }
@@ -4567,6 +4646,32 @@ mod tests {
         }
         let overlong = format!("file:///{}", "a".repeat(limits::MAX_IDENTITY_BYTES));
         assert_eq!(uri_to_path_os(&overlong), None);
+    }
+
+    #[test]
+    fn typed_file_uri_conversion_rejects_ambiguous_uri_components() {
+        for uri in [
+            "https://example.test/a.rs",
+            "file:///a.rs?query",
+            "file:///a.rs#fragment",
+            "file:///bad%escape",
+            "file://user@localhost/tmp/a.rs",
+            "file://localhost:9/tmp/a.rs",
+        ] {
+            assert_eq!(uri_to_path_os(uri), None, "accepted {uri}");
+        }
+        if crate::plugin::platform::is_windows() {
+            assert_eq!(
+                uri_to_path_os("file://localhost/C:/tmp/a%20b.rs").as_deref(),
+                Some(Path::new(r"C:\tmp\a b.rs"))
+            );
+        } else {
+            assert_eq!(uri_to_path_os("file://server/share/a.rs"), None);
+            assert_eq!(
+                uri_to_path_os("file://localhost/tmp/a%20b.rs").as_deref(),
+                Some(Path::new("/tmp/a b.rs"))
+            );
+        }
     }
 
     #[test]
@@ -4602,18 +4707,8 @@ mod tests {
     }
 
     #[test]
-    fn initialize_refuses_a_non_utf8_root_before_writing() {
-        let (client, captured, _server_writer) = capturing_client();
-        let Some(root) = crate::plugin::platform::non_utf8_path_for_test(Path::new("/tmp")) else {
-            return;
-        };
-
-        assert!(matches!(
-            client.initialize(&root),
-            Err(LspError::Bounded(message)) if message == "workspace identity path limit"
-        ));
-        assert!(!String::from_utf8_lossy(&captured.lock().unwrap()).contains("initialize"));
-        client.shutdown(Duration::from_millis(100));
+    fn path_to_uri_os_rejects_unicode_control_characters() {
+        assert_eq!(path_to_uri_os(Path::new("/tmp/a\u{0085}b.rs")), "");
     }
 
     #[test]
@@ -4627,11 +4722,11 @@ mod tests {
             "file:///a%00b.rs",
             "file:///bad%escape",
         ] {
-            assert_eq!(bounded_uri_to_path(uri), None, "accepted {uri}");
+            assert_eq!(uri_to_path_os(uri), None, "accepted {uri}");
         }
         assert_eq!(
-            bounded_uri_to_path("file://localhost/tmp/a%20b.rs"),
-            Some("/tmp/a b.rs".into())
+            uri_to_path_os("file://localhost/tmp/a%20b.rs").as_deref(),
+            Some(Path::new("/tmp/a b.rs"))
         );
     }
 
@@ -4679,7 +4774,7 @@ mod tests {
             "start": { "line": 4, "character": 2 }, "end": { "line": 4, "character": 9 } } });
         let locs = parse_locations(&v);
         assert_eq!(locs.len(), 1);
-        assert_eq!(locs[0].path, "/x/y.rs");
+        assert_eq!(locs[0].path, Path::new("/x/y.rs"));
         assert_eq!(locs[0].line_1based(), 5);
     }
 
@@ -4703,7 +4798,7 @@ mod tests {
         ]);
         let locs = parse_locations(&v);
         assert_eq!(locs.len(), 2);
-        assert_eq!(locs[1].path, "/b.rs");
+        assert_eq!(locs[1].path, Path::new("/b.rs"));
         assert_eq!(locs[1].line_1based(), 10);
     }
 
@@ -4726,7 +4821,7 @@ mod tests {
         assert_eq!(syms[1].name, "bar");
         assert_eq!(syms[1].kind, SymbolKind::Method);
         assert_eq!(syms[1].container.as_deref(), Some("Foo"));
-        assert_eq!(syms[1].location.path, "/src/foo.rs");
+        assert_eq!(syms[1].location.path, Path::new("/src/foo.rs"));
     }
 
     #[test]
@@ -4739,7 +4834,7 @@ mod tests {
         ]);
         let syms = parse_symbols(&v, "");
         assert_eq!(syms.len(), 1);
-        assert_eq!(syms[0].location.path, "/pkg/x.go");
+        assert_eq!(syms[0].location.path, Path::new("/pkg/x.go"));
         assert_eq!(syms[0].container.as_deref(), Some("pkg"));
     }
 
@@ -4794,7 +4889,7 @@ mod tests {
         });
         let pd = parse_published_diagnostics(&params, Path::new("/wt")).unwrap();
         assert_eq!(pd.root, Path::new("/wt"));
-        assert_eq!(pd.path, "/src/lib.rs");
+        assert_eq!(pd.path, Path::new("/src/lib.rs"));
         assert_eq!(pd.diagnostics.len(), 2);
         assert_eq!(pd.diagnostics[0].severity, LspSeverity::Error);
         assert_eq!(pd.diagnostics[0].line, 6);
@@ -4923,7 +5018,7 @@ mod tests {
             .collect();
         let tree = json!([chain, symbol("wide".into(), 0, wide)]);
         let mut health = ProjectionHealth::default();
-        let symbols = project_symbols(&tree, "/safe.rs", &mut health, None);
+        let symbols = project_symbols(&tree, Path::new("/safe.rs"), &mut health, None);
         assert_eq!(symbols.len(), limits::MAX_RESULT_ITEMS, "exact total cap");
         assert!(health.truncated, "cap + 1 is reported");
         // Stable pre-order prefix: the chain first, root to leaf, then `wide`.
@@ -4938,7 +5033,12 @@ mod tests {
             .map(|index| symbol(format!("e{index}"), index, vec![]))
             .collect();
         let mut health = ProjectionHealth::default();
-        let symbols = project_symbols(&Value::Array(exact), "/safe.rs", &mut health, None);
+        let symbols = project_symbols(
+            &Value::Array(exact),
+            Path::new("/safe.rs"),
+            &mut health,
+            None,
+        );
         assert_eq!(symbols.len(), limits::MAX_RESULT_ITEMS);
         assert!(!health.truncated);
     }
@@ -4956,7 +5056,7 @@ mod tests {
             }]
         }]);
         let mut health = ProjectionHealth::default();
-        let symbols = project_symbols(&tree, "/safe.rs", &mut health, None);
+        let symbols = project_symbols(&tree, Path::new("/safe.rs"), &mut health, None);
         assert!(symbols.is_empty());
         assert!(
             health.invalid,
@@ -4970,8 +5070,11 @@ mod tests {
             sanitize_for_terminal("ok\u{1b}]0;evil\u{7} café\n"),
             "ok café\n"
         );
-        assert_eq!(bounded_uri_to_path("file:///a%01b"), None);
-        assert_eq!(bounded_uri_to_path("file:///a%20b"), Some("/a b".into()));
+        assert_eq!(uri_to_path_os("file:///a%01b"), None);
+        assert_eq!(
+            uri_to_path_os("file:///a%20b").as_deref(),
+            Some(Path::new("/a b"))
+        );
     }
 
     #[test]
@@ -5157,7 +5260,7 @@ mod tests {
             .map(|s| {
                 s.name.len()
                     + s.container.as_ref().map_or(0, String::len)
-                    + s.location.path.len()
+                    + s.location.path.as_os_str().as_encoded_bytes().len()
                     + std::mem::size_of::<SymbolInfo>()
             })
             .sum();
@@ -5262,7 +5365,7 @@ mod tests {
         );
         let marks = diag_rx.take_loss_marks();
         assert_eq!(marks.documents.len(), 1);
-        assert_eq!(marks.documents[0].path, "/fixture/a.rs");
+        assert_eq!(marks.documents[0].path, Path::new("/fixture/a.rs"));
         let health = diag_rx.health();
         assert_eq!((health.invalid, health.dropped), (1, 1));
     }
@@ -5274,7 +5377,7 @@ mod tests {
         assert!(path.len() <= limits::MAX_IDENTITY_BYTES);
         let uri = path_to_uri(&path);
         assert!(uri.len() > limits::MAX_IDENTITY_BYTES);
-        assert_eq!(bounded_uri_to_path(&uri), Some(path));
+        assert_eq!(uri_to_path_os(&uri).as_deref(), Some(Path::new(&path)));
     }
 
     #[test]

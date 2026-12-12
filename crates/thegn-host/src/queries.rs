@@ -45,8 +45,8 @@ enum StreamState {
 /// Per-pane incremental query scanner. Its bounded sequence retention follows
 /// the same lifecycle and discard-through-terminator contract as the OSC 52
 /// clipboard stream parser, while keeping query matching and clipboard
-/// admission separate (queries answer immediately; clipboard sets may remain
-/// pending under writer backpressure). Reset it only through
+/// admission separate (queries answer immediately; consented clipboard sets
+/// may remain pending under writer backpressure). Reset it only through
 /// `pty_drain::reset_terminal_streams`, which also resets the clipboard
 /// parser; register any third streaming parser there.
 #[derive(Debug, Default)]
@@ -436,7 +436,7 @@ pub(crate) mod clipboard;
 #[cfg(test)]
 fn osc_passthrough(bytes: &[u8]) -> Vec<u8> {
     let mut parser = clipboard::Clipboard::default();
-    parser.feed(bytes);
+    parser.feed(bytes, true);
     let mut out = Vec::new();
     parser.submit(|bytes| {
         out = bytes;
@@ -597,6 +597,10 @@ mod tests {
         a.reset();
         assert!(a.feed(b"5n", (4, 9), (24, 80), COLORS).is_empty());
         assert_eq!(a.feed(b"\x1b[5n", (4, 9), (24, 80), COLORS), b"\x1b[0n");
+        assert!(
+            b.feed(b"5n", (0, 0), (24, 80), COLORS).is_empty(),
+            "pane b cannot complete pane a's partial CSI"
+        );
     }
 
     #[test]
@@ -608,6 +612,51 @@ mod tests {
         ] {
             let mut parser = QueryParser::default();
             assert!(parser.feed(input, (4, 9), (24, 80), COLORS).is_empty());
+        }
+    }
+
+    #[test]
+    fn hostile_query_reply_sequences_are_not_written_back() {
+        for input in [
+            b"\x1bP$qm\x1b\\".as_slice(), // DECRQSS
+            b"\x1b[?6n".as_slice(),       // private cursor report
+            b"\x1b[?c".as_slice(),        // private device attributes
+            b"\x1b]8;;javascript:alert(1)\x07".as_slice(),
+            b"\x1b]8;;file:///etc/passwd\x07".as_slice(),
+        ] {
+            let mut parser = QueryParser::default();
+            assert!(
+                parser.feed(input, (4, 9), (24, 80), COLORS).is_empty(),
+                "unexpected PTY reply for {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hostile_pane_output_corpus_is_filtered_and_bounded() {
+        let mut clipboard = super::clipboard::Clipboard::default();
+        clipboard.feed(b"\x1b]52;c;U0VDUkVU\x07", false);
+        assert!(
+            !clipboard.has_pending(),
+            "pane writes are denied by default"
+        );
+
+        let colors = PaneColors {
+            fg: (237, 240, 248),
+            bg: (11, 14, 22),
+        };
+        let mut queries = QueryParser::default();
+        for hostile in [
+            b"\x1bP$qm\x1b\\".as_slice(),
+            b"\x1b[?6n".as_slice(),
+            b"\x1b[?c".as_slice(),
+            b"\x1b]8;;javascript:alert(1)\x07".as_slice(),
+            b"\x1b]8;;file:///etc/passwd\x07".as_slice(),
+        ] {
+            assert!(
+                queries.feed(hostile, (4, 9), (24, 80), colors).is_empty(),
+                "hostile sequence must not generate PTY input: {hostile:?}"
+            );
         }
     }
 

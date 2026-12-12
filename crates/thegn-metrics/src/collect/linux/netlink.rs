@@ -1,4 +1,5 @@
 //! Bounded Linux netlink transport and length-checked wire iterators.
+use std::fmt;
 use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -35,6 +36,12 @@ pub struct MessageIter<'a> {
     stopped: bool,
     done: bool,
     expected_sequence: Option<u32>,
+}
+
+impl fmt::Debug for MessageIter<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageIter").finish_non_exhaustive()
+    }
 }
 
 impl<'a> MessageIter<'a> {
@@ -141,6 +148,12 @@ pub struct AttributeIter<'a> {
     stopped: bool,
 }
 
+impl fmt::Debug for AttributeIter<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttributeIter").finish_non_exhaustive()
+    }
+}
+
 impl<'a> AttributeIter<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
         Self {
@@ -200,6 +213,12 @@ pub struct NetlinkSocket {
     next_sequence: u32,
     receive_buffer: Box<[u8; NETLINK_RECV_BUFFER_LEN]>,
     received_len: usize,
+}
+
+impl fmt::Debug for NetlinkSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetlinkSocket").finish_non_exhaustive()
+    }
 }
 
 impl NetlinkSocket {

@@ -17,10 +17,16 @@ spawn:
     # left to do. Stop through the production endpoint resolver on every exit,
     # including assertion failures and signals.
     set -e
-    unset THEGN_NO_DAEMON
-    export XDG_RUNTIME_DIR="$XDG_STATE_HOME/run" XDG_CONFIG_HOME="$XDG_STATE_HOME/cfg"
+    unset THEGN_NO_DAEMON THEGN_CONTROL_ADDR THEGN_CONTROL_TOKEN THEGN_CONTROL_SOCKET \
+      THEGN_SESSION THEGN_SESSION_ID THEGN_PROFILE THEGN_CONFIG_DIR THEGN_DB_PATH
+    export HOME="$XDG_STATE_HOME/home" XDG_RUNTIME_DIR="$XDG_STATE_HOME/run" \
+      XDG_CONFIG_HOME="$XDG_STATE_HOME/cfg" XDG_DATA_HOME="$XDG_STATE_HOME/data" \
+      XDG_CACHE_HOME="$XDG_STATE_HOME/cache" THEGN_DIR="$XDG_STATE_HOME/thegn" \
+      GIT_CONFIG_GLOBAL="$XDG_STATE_HOME/gitconfig" GIT_CONFIG_SYSTEM=/dev/null
     mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/thegn"
+    mkdir -p "$HOME"
     chmod 700 "$XDG_RUNTIME_DIR"
+    printf '[user]\nname = muse\nemail = muse@example.invalid\n' > "$GIT_CONFIG_GLOBAL"
     cleanup_daemon() {
       trap - EXIT HUP INT TERM
       if [[ -z ${DAEMON_ENDPOINT:-} ]]; then
@@ -43,7 +49,7 @@ spawn:
     trap 'exit 128' HUP INT TERM
     cfg="$XDG_CONFIG_HOME/thegn/config.toml"
     printf '[sandbox]\nbackend = "none"\n[media]\nenabled = false\n' > "$cfg"
-    printf '[daemon]\nidle_exit_secs = 2\n' >> "$cfg"
+    printf '[daemon]\nenabled = true\nidle_exit_secs = 2\n' >> "$cfg"
     repo="$XDG_STATE_HOME/repo"
     mkdir -p "$repo"; cd "$repo"
     git init -q -b main
@@ -71,6 +77,18 @@ steps:
   - key: {key: "p", mods: [ctrl, alt]}
   - sleep_ms: 30
   - expect_not_visible: {text: "2 commits", timeout_ms: 5000}
+  # Exercise the normal TUI split/focus entry points. These same key actions
+  # run in 34-layout-route-disabled; only PTY ownership changes with the
+  # disposable daemon profile.
+  - write: "echo ROUTE_ROOT_READY\n"
+  - expect_visible: {text: "ROUTE_ROOT_READY", timeout_ms: 8000}
+  - key: {key: "n", mods: [alt]}
+  - expect_count: {text: "e2esh · home", min: 2, timeout_ms: 8000}
+  - write: "echo ROUTE_SPLIT_FOCUSED\n"
+  - expect_visible: {text: "ROUTE_SPLIT_FOCUSED", timeout_ms: 8000}
+  - key: {key: "up", mods: [alt]}
+  - write: "echo ROUTE_FOCUS_RETURNED\n"
+  - expect_visible: {text: "ROUTE_FOCUS_RETURNED", timeout_ms: 8000}
   - write: "echo daemon-pane-ok\n"
   - expect_visible: {regex: "│daemon-pane-ok", timeout_ms: 8000}
   # The control plane from inside the pane: the session registry lists us,

@@ -97,6 +97,24 @@ impl EnvGuard {
         Self::mutate(keys.iter().map(|k| ((*k).to_string(), None)))
     }
 
+    /// Put a fake `gh` first on `PATH` that answers the authenticated-account
+    /// probe with `account` and returns `[]` for everything else, so a test
+    /// never reaches the real provider CLI. `bin_dir` must outlive the guard.
+    pub fn fake_gh_account(bin_dir: &Path, account: &str) -> Self {
+        let gh = bin_dir.join("gh");
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in *\" api user \"*) printf '%s\\n' '{account}' ;; *) printf '[]\\n' ;; esac\n"
+        );
+        std::fs::write(&gh, script).expect("write fake gh");
+        crate::fsperm::make_executable_for_test(&gh).expect("make fake gh executable");
+        let path = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Self::mutate_pairs(&[("PATH", Some(&path))])
+    }
+
     /// Mixed set/unset in one guard (`Some` sets, `None` unsets). Use this
     /// instead of stacking two guards — `ENV_LOCK` is not reentrant.
     pub fn mutate_pairs(vars: &[(&str, Option<&str>)]) -> Self {
@@ -192,6 +210,57 @@ fn symlink_directory(_real: &Path, _link: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Create a file symlink for a fixture, returning false where the platform
+/// does not provide an unprivileged symlink API.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn symlink_file(target: &Path, link: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        std::mem::drop((target, link));
+        Ok(false)
+    }
+}
+
+/// Create a symlink from raw target bytes for Unix-only encoding fixtures.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn symlink_file_target_bytes(target: &[u8], link: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), link)?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        std::mem::drop((target, link));
+        Ok(false)
+    }
+}
+
+/// Set the executable bit in a mode fixture, returning false when the host
+/// platform has no portable executable-bit operation.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn set_executable(path: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        permissions.set_mode(permissions.mode() | 0o100);
+        std::fs::set_permissions(path, permissions)?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        std::mem::drop(path.to_path_buf());
+        Ok(false)
+    }
+}
+
 /// Environment pairs that the given OS's home/config/state resolvers read.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn state_env_for(os: HostOs, root: &Path) -> Vec<(&'static str, PathBuf)> {
@@ -235,16 +304,22 @@ pub struct IsolatedState {
 #[cfg(any(test, feature = "test-utils"))]
 impl IsolatedState {
     pub fn new() -> Self {
-        Self::build(false)
+        Self::build(false, &[])
+    }
+
+    /// Like [`IsolatedState::new`], additionally setting `extra` env vars under the same
+    /// guard (`ENV_LOCK` is not reentrant, so a second guard would deadlock).
+    pub fn with_env(extra: &[(&str, &str)]) -> Self {
+        Self::build(false, extra)
     }
 
     /// Like [`IsolatedState::new`], but with XDG state at `$HOME/.local/state` — the layout the
     /// THE-744 guard treats as the user's real state. Only for tests of that guard.
     pub fn with_real_home_layout() -> Self {
-        Self::build(true)
+        Self::build(true, &[])
     }
 
-    fn build(real_home_layout: bool) -> Self {
+    fn build(real_home_layout: bool, extra: &[(&str, &str)]) -> Self {
         let temp = tempfile::tempdir().expect("private isolated state dir");
         crate::fsperm::restrict_dir_to_owner(temp.path()).expect("restrict isolated state dir");
         let mut vars = state_env_all(temp.path());
@@ -263,6 +338,8 @@ impl IsolatedState {
             .iter()
             .map(|(key, value)| (*key, value.to_str().expect("state path is UTF-8")))
             .collect();
+        let mut strings = strings;
+        strings.extend(extra.iter().copied());
         let env = EnvGuard::set(&strings);
         Self { _env: env, temp }
     }

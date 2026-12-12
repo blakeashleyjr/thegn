@@ -11,9 +11,9 @@ multiplexer. One session holds projects for repositories and tabs for their
 worktrees, with the sidebar, right panel, tab bar and status bar drawn in the
 process. A background daemon owns pane processes so they can survive detach.
 Pane processes can optionally run in a sandbox, and the stable shell includes
-merge and PR queues. Linux x86_64 is supported, macOS on Apple silicon is supported, and
-Windows is deferred. See [[getting-started]], [[daemon-and-sessions]], and
-[[sandboxing]].
+merge and PR queues. Linux x86_64 is supported, macOS on Apple silicon is
+supported, and native Windows is under development and not supported. See
+[[getting-started]], [[daemon-and-sessions]], and [[sandboxing]].
 
 ## tmux
 
@@ -69,8 +69,8 @@ launch ordinary command-line programs. thegn-proxy is a separate, opt-in
 component.
 The application is alpha software, and its pre-1.0 configuration and CLI
 surfaces can change. This page makes no performance comparison: measured
-results, with the machines and commands that produced them, live in
-[performance results](../performance-results.md) — none are recorded yet, so
+results, with the machines and commands that produced them, live in the
+repository document `docs/performance-results.md`. None are recorded yet, so
 no speed claim here or in the launch copy is backed by a published number.
 
 ## Using them together

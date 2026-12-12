@@ -137,13 +137,17 @@ pub fn report(provider: Provider, credential_mode: CredentialMode, placement: Pl
         (Provider::Github, _, Placement::Ssh | Placement::Provider) => {
             (true, "read by remote CLI-managed auth; reachable")
         }
-        (Provider::Gitlab, CredentialMode::GitlabTokenRefAbsent, Placement::Local) => {
-            (true, "read by host CLI-managed glab login; reachable")
-        }
+        (Provider::Gitlab, CredentialMode::GitlabTokenRefAbsent, Placement::Local) => (
+            true,
+            "read by host CLI-managed glab login; account identity unresolved; reachable",
+        ),
         (Provider::Gitlab, CredentialMode::GitlabTokenRefAbsent, placement)
             if placement.is_remote() =>
         {
-            (true, "read by remote CLI-managed glab login; reachable")
+            (
+                true,
+                "remote glab auth state not verified; account identity unresolved; reachable",
+            )
         }
         (Provider::Gitlab, CredentialMode::GitlabTokenRefPresent { .. }, Placement::Local) => {
             (true, "read from host env/configured secret; reachable")
@@ -154,7 +158,7 @@ pub fn report(provider: Provider, credential_mode: CredentialMode, placement: Pl
             placement,
         ) if placement.is_remote() => (
             true,
-            "not forwarded: remote uses its own glab login; reachable",
+            "not forwarded: remote glab auth state not verified; reachable",
         ),
         (Provider::Gitlab, CredentialMode::GitlabTokenRefPresent { explicit: true }, placement)
             if placement.is_remote() =>
@@ -238,6 +242,9 @@ mod tests {
                 assert!(row.note.contains(placement.label()));
                 if matches!(mode, CredentialMode::GitlabTokenRefUnresolvable) {
                     assert!(!row.reachable);
+                }
+                if provider == Provider::Gitlab && mode == CredentialMode::GitlabTokenRefAbsent {
+                    assert!(row.note.contains("account identity unresolved"));
                 }
                 assert_eq!(row.probe.text(), "configured (not probed)");
                 assert_eq!(row.probe.json_state(), "not_probed");

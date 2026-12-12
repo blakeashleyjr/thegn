@@ -387,13 +387,21 @@ fn rebase_with_todo_pinned(
 /// completion), while conflicts exit non-zero; a non-zero exit with no
 /// rebase in progress is a real error.
 fn classify(loc: &GitLoc, res: Result<String>) -> Result<RebaseOutcome> {
-    let rebasing = read_rebase_marker(loc, "rebase-merge/onto")?.is_some()
-        || read_rebase_marker(loc, "rebase-apply/onto")?.is_some();
+    let merge_backend = read_rebase_marker(loc, "rebase-merge/onto")?.is_some();
+    for marker in APPLY_BACKEND_MARKERS {
+        if read_rebase_marker(loc, marker)?.is_some() {
+            bail!(
+                "cannot classify interactive rebase while non-interactive sequencer state is present \
+                 ({marker}); inspect the Git state and use git rebase --continue/--abort or git am \
+                 --continue/--abort as appropriate"
+            );
+        }
+    }
     match res {
-        Ok(_) if !rebasing => Ok(RebaseOutcome::Done),
+        Ok(_) if !merge_backend => Ok(RebaseOutcome::Done),
         Ok(_) => Ok(RebaseOutcome::Paused),
         Err(e) => {
-            if !rebasing {
+            if !merge_backend {
                 return Err(e);
             }
             let conflicts = run_read(loc, &["diff", "--name-only", "--diff-filter=U"])
@@ -1443,6 +1451,34 @@ mod tests {
             .rebase_status(&r.loc())
             .expect_err("git am is in progress");
         assert!(format!("{error:#}").contains("rebase-apply"));
+    }
+
+    #[test]
+    fn classify_does_not_report_done_when_git_am_state_is_present() {
+        let r = repo("classify-git-am-state");
+        let rebase_apply = r.dir.join(".git/rebase-apply");
+        std::fs::create_dir_all(&rebase_apply).unwrap();
+        std::fs::write(rebase_apply.join("applying"), "").unwrap();
+
+        let error = classify(&r.loc(), Ok(String::new()))
+            .expect_err("unrelated sequencer state must not be reported as Done");
+        let message = format!("{error:#}");
+        assert!(message.contains("rebase-apply/applying"), "{message}");
+        assert!(message.contains("inspect the Git state"), "{message}");
+    }
+
+    #[test]
+    fn classify_does_not_report_done_when_apply_backend_rebase_state_is_present() {
+        let r = repo("classify-apply-backend-state");
+        let rebase_apply = r.dir.join(".git/rebase-apply");
+        std::fs::create_dir_all(&rebase_apply).unwrap();
+        std::fs::write(rebase_apply.join("onto"), "abc\n").unwrap();
+
+        let error = classify(&r.loc(), Ok(String::new()))
+            .expect_err("apply-backend rebase state must not be reported as Done");
+        let message = format!("{error:#}");
+        assert!(message.contains("rebase-apply/onto"), "{message}");
+        assert!(message.contains("inspect the Git state"), "{message}");
     }
 
     #[test]

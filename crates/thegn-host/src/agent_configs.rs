@@ -171,7 +171,7 @@ type PackEntry = (String, Vec<u8>, bool);
 
 /// Compressed-size ceiling for one Phase 2 config archive (THE-2056). A typical
 /// claude tree is a few MB, so this almost always yields a single archive; past
-/// it, [`pack_batches`] starts a new one so no single upload is unbounded.
+/// it, `pack_batches` starts a new one so no single upload is unbounded.
 const AGENT_CONFIG_ARCHIVE_CAP: usize = 64 * 1024 * 1024;
 
 /// Marker (relative to the sandbox `$HOME`) holding the hex content hash of the
@@ -210,7 +210,7 @@ fn tar_octal(field: &mut [u8], value: u64) -> Result<(), String> {
 /// mtime 0, mode 0755/0644). A path over 100 bytes is split across the
 /// `prefix` (≤155) and `name` (≤100) fields at a `/`; anything that can't be
 /// split that way (over 255 bytes, or no usable `/`) is an `Err`, as is a
-/// path that isn't [`rel_is_confined`].
+/// path that isn't `rel_is_confined`.
 fn ustar_header(rel: &str, size: usize, exec: bool) -> Result<[u8; TAR_BLOCK], String> {
     if !rel_is_confined(rel) {
         return Err(format!("refusing unconfined archive path {rel:?}"));
@@ -509,8 +509,8 @@ async fn ship_archive(
 }
 
 /// Collect `(absolute, relative)` files under an agent config `dir`, skipping the
-/// bulky-state subdirs in [`AGENT_STATE_SKIP_DIRS`] and any file over
-/// [`AGENT_CONFIG_MAX_BYTES`]. Iterative.
+/// bulky-state subdirs in `AGENT_STATE_SKIP_DIRS` and any file over
+/// `AGENT_CONFIG_MAX_BYTES`. Iterative.
 ///
 /// Symlinks ARE followed: on a home-manager/NixOS host the whole config tree
 /// (e.g. `~/.claude/hooks/*.sh`) is symlinks into the `/nix/store`, so resolving
@@ -574,7 +574,7 @@ pub(crate) fn collect_agent_config_files(dir: &Path) -> Vec<(std::path::PathBuf,
     collect_agent_config_files_for(dir, false)
 }
 
-/// [`collect_agent_config_files`] filtered through [`phase2_allowed`]; returns
+/// `collect_agent_config_files` filtered through `phase2_allowed`; returns
 /// `(allowed, total_walked)`.
 fn collect_allowed_agent_files(
     agent: &str,
@@ -589,7 +589,7 @@ fn collect_allowed_agent_files(
     (kept, total)
 }
 
-/// Whether [`phase2_allowed`] has an explicit arm for this agent.
+/// Whether `phase2_allowed` has an explicit arm for this agent.
 pub(crate) fn phase2_is_known(agent: &str) -> bool {
     matches!(
         agent.trim(),
@@ -601,7 +601,7 @@ pub(crate) fn phase2_is_known(agent: &str) -> bool {
 /// login sync should carry? Known agents get a positive allowlist of top-level
 /// entries (settings, instructions, skills, hooks…) so telemetry, transcripts
 /// and runtime state never ship; unknown agents keep the blocklist-only
-/// behaviour ([`AGENT_STATE_SKIP_DIRS`] still applies on top in the walk).
+/// behaviour (`AGENT_STATE_SKIP_DIRS` still applies on top in the walk).
 fn phase2_allowed(agent: &str, rel: &str) -> bool {
     let rel = rel.trim_start_matches("./");
     if agent.trim() == "hermes"
@@ -709,7 +709,7 @@ fn login_home_key(agent: &str) -> Option<&'static str> {
     }
 }
 
-/// Resolve each agent's [`LoginSource`]. A `login_homes` dir that does not
+/// Resolve each agent's `LoginSource`. A `login_homes` dir that does not
 /// exist drops that agent with one `warn` line: the live login is never read
 /// in its place, so a dedicated-account intent is not silently replaced.
 fn resolve_login_sources(
@@ -751,11 +751,11 @@ fn resolve_login_sources(
 /// SOURCE path for an agent-config path `rel` (relative to `$HOME`), or `None`
 /// when `source` has no such file to offer.
 ///
-/// [`LoginSource::Live`]: re-rooted at the provider's relocated credential home
+/// `LoginSource::Live`: re-rooted at the provider's relocated credential home
 /// (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`) when set. The host's LIVE login may be a
 /// relocated home (e.g. a claude-profiles dir) while the default `~/.claude`
 /// fossilizes — the login sync uploading the fossil gave every sprite a stale
-/// identity. [`LoginSource::Dedicated`]: re-rooted at the `login_homes` dir;
+/// identity. `LoginSource::Dedicated`: re-rooted at the `login_homes` dir;
 /// a path outside it is never read from `$HOME`. The sandbox TARGET keeps the
 /// default rel path (in-sandbox agents run without the relocation env).
 fn agent_source_path(
@@ -902,7 +902,7 @@ pub(crate) fn push_host_git_identity(repo_root: &Path, exec_env: &mut Vec<(Strin
 /// `$HOME` at `base`: owner-only (`write_private`, mode 0600 where the provider
 /// supports it), or `write_exec` for an executable source. Returns
 /// `(ok, failed)`. Small (~5 tiny files per agent) + best-effort — the shared
-/// core of the initial login sync and the connect-time [`resync_agent_auth`]
+/// core of the initial login sync and the connect-time `resync_agent_auth`
 /// refresh. Errors and logs name the path only, never file content.
 fn sync_agent_auth_critical(
     provider: &thegn_svc::provider::Provider,
@@ -1478,7 +1478,7 @@ pub(crate) fn agent_configs_step_result(
 /// Deploy each declared coding-agent ACCOUNT's credential home into the sandbox
 /// under a stable per-account path (`$HOME/.thegn/accounts/<provider>/<slug>/`),
 /// so a provider pane can point the agent's home env var (`CLAUDE_CONFIG_DIR` /
-/// `CODEX_HOME`) at the selected one (see [`account_pane_env_exports`]). This is
+/// `CODEX_HOME`) at the selected one (see `account_pane_env_exports`). This is
 /// how client-side account switching (`[[accounts]]`) reaches a REMOTE provider:
 /// path-preserving bind-mounting the host dir (what the local path does) can't
 /// cross to a sprite, so we upload the dir's contents instead. Each account is
@@ -1720,7 +1720,7 @@ pub(crate) fn upload_agent_accounts(
 
 /// The `export <HOME_ENV>="$HOME/.thegn/accounts/<provider>/<slug>"; …` prefix to
 /// splice ahead of a PROVIDER pane's inner command, pointing each agent CLI at the
-/// ACTIVE account deployed by [`upload_agent_accounts`]. `$HOME` is expanded
+/// ACTIVE account deployed by `upload_agent_accounts`. `$HOME` is expanded
 /// in-sprite (the sandbox login `$HOME` isn't known host-side, so we can't bake an
 /// absolute path). Empty when no account is active for any provider — the pane
 /// then uses the agent's default `~/.<agent>` home (backwards-compatible). A

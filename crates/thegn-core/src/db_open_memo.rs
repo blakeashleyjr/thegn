@@ -77,7 +77,7 @@ mod tests {
         // the state DB; ordinary unrelated `open_at` paths intentionally do
         // not memoize verification.
         let conn = Db::open_connection(path).unwrap();
-        let db = Db::init_with(conn, true, Some(path)).unwrap();
+        let db = Db::init_with(conn, true, Some(path), Some(path)).unwrap();
         drop(db);
     }
 

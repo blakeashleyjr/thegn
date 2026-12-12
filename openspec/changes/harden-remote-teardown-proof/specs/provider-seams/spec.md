@@ -33,7 +33,7 @@ A provider sandbox destroy SHALL be treated as done only after a complete invent
 
 ### Requirement: Bound sandbox teardown preserves work
 
-Worktree-aware teardown paths (`wt rm`, TUI delete, `env down`, and `land --release-sandbox`) SHALL resolve the authoritative worktree binding and, when bound, try to pull its commits before destroying or recycling the sandbox. By default they SHALL refuse and retain the sandbox when the binding, pull result, or dirty-state check is unknown, or when commits remain diverged/local-dirty or the sandbox contains uncommitted or untracked paths. The refusal SHALL say that nothing was destroyed and how to recover. Loss may be accepted only by commands that expose the override: `wt rm --force`, TUI force delete, or `env down --force`. `land --release-sandbox` has no such override.
+Worktree-aware teardown paths (`wt rm`, TUI delete, `env down`, and `land --release-sandbox`) SHALL resolve the authoritative worktree binding and, when bound, try to pull its commits before destroying or recycling the sandbox. By default they SHALL refuse and retain the sandbox when the binding, pull result, or dirty-state check is unknown, or when commits remain diverged/local-dirty or the sandbox contains uncommitted or untracked paths. The refusal SHALL say that nothing was destroyed and how to recover. Loss may be accepted only by commands that expose the override: `wt rm --discard-sandbox` (or its deprecated `--force` alias), TUI force delete, or `env down --force`. `land --release-sandbox` has no such override.
 
 #### Scenario: Refuse unproven destroy
 

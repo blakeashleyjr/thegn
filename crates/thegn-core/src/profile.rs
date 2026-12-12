@@ -345,6 +345,47 @@ pub fn base_for(paths: &ProfilePaths) -> PathBuf {
     }
 }
 
+/// Environment names that must not be inherited by a terminal used to switch
+/// profiles. The new process will install its own profile identity during
+/// reroot; passing the source profile's paths or ambient credentials through
+/// the terminal would expose them before that boundary is established.
+pub fn switch_env_vars_to_clear<I: IntoIterator<Item = String>>(names: I) -> Vec<String> {
+    let names: Vec<String> = names.into_iter().collect();
+    let mut clear = scrubbed_credential_vars(names.iter().cloned(), false);
+    clear.extend(names.into_iter().filter(|name| {
+        let upper = name.to_ascii_uppercase();
+        upper.starts_with("GIT_CONFIG_KEY_") || upper.starts_with("GIT_CONFIG_VALUE_")
+    }));
+    clear.extend(
+        [
+            "AWS_CONFIG_FILE",
+            "AWS_PROFILE",
+            "AWS_DEFAULT_PROFILE",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "AZURE_CONFIG_DIR",
+            "CARGO_HOME",
+            "CLOUDSDK_CONFIG",
+            "DOCKER_CONFIG",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_SYSTEM",
+            "GH_CONFIG_DIR",
+            "GNUPGHOME",
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+            "KUBECONFIG",
+            "SSH_AUTH_SOCK",
+            "SSH_AGENT_PID",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    clear.sort();
+    clear.dedup();
+    clear
+}
+
 /// Resolve a target relative to the active profile without rerooting it.
 pub fn resolve_active_target(raw_target: &str) -> anyhow::Result<ProfilePaths> {
     let source = active();
@@ -1259,6 +1300,69 @@ mod tests {
     }
 
     #[test]
+    fn profile_switch_clears_source_credentials_and_identity_paths() {
+        let clear = switch_env_vars_to_clear(
+            [
+                "PATH",
+                "GH_TOKEN",
+                "AWS_ACCESS_KEY_ID",
+                "AWS_CONFIG_FILE",
+                "AWS_SHARED_CREDENTIALS_FILE",
+                "AWS_PROFILE",
+                "AWS_DEFAULT_PROFILE",
+                "AZURE_CONFIG_DIR",
+                "CARGO_HOME",
+                "CLOUDSDK_CONFIG",
+                "DOCKER_CONFIG",
+                "GIT_CONFIG_GLOBAL",
+                "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_PARAMETERS",
+                "GIT_CONFIG_SYSTEM",
+                "GH_CONFIG_DIR",
+                "GNUPGHOME",
+                "GIT_SSH",
+                "GIT_SSH_COMMAND",
+                "KUBECONFIG",
+                "SSH_AUTH_SOCK",
+                "SSH_AGENT_PID",
+                "GIT_CONFIG_KEY_0",
+                "GIT_CONFIG_VALUE_0",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
+
+        for name in [
+            "GH_TOKEN",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_CONFIG_FILE",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "AWS_PROFILE",
+            "AWS_DEFAULT_PROFILE",
+            "AZURE_CONFIG_DIR",
+            "CARGO_HOME",
+            "CLOUDSDK_CONFIG",
+            "DOCKER_CONFIG",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_SYSTEM",
+            "GH_CONFIG_DIR",
+            "GNUPGHOME",
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+            "KUBECONFIG",
+            "SSH_AUTH_SOCK",
+            "SSH_AGENT_PID",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+        ] {
+            assert!(clear.iter().any(|removed| removed == name), "{name}");
+        }
+        assert!(!clear.iter().any(|removed| removed == "PATH"));
+    }
+
+    #[test]
     fn credential_env_pins_config_dirs_and_drops_tokens() {
         let root = std::path::Path::new("/home/x/.thegn/profiles/work");
         let env = credential_env(root, None);
@@ -1375,7 +1479,9 @@ mod tests {
             ("ANTHROPIC_API_KEY", "ambient-secret"),
             ("TERM", "xterm-test"),
         ]);
-        let sandbox = crate::config::SandboxConfig::default();
+        // Listed explicitly so the test does not depend on the default allowlist.
+        let mut sandbox = crate::config::SandboxConfig::default();
+        sandbox.env_passthrough.push("ANTHROPIC_API_KEY".to_owned());
         let denied = sandbox.passthrough_env_for(&CredentialFirewall::named(Vec::new()));
         assert!(
             denied

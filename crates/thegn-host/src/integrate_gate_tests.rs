@@ -4,6 +4,15 @@ use std::time::{Duration, Instant};
 use thegn_core::fold::Branch;
 
 #[test]
+fn sealed_gates_use_the_private_workspace_even_with_default_reuse_settings() {
+    let default = MergeQueueConfig::default();
+    assert!(default.gate_reuse_worktree);
+    let sealed = sealed_workspace_config(&default);
+    assert!(!sealed.gate_reuse_worktree);
+    assert!(sealed.gate_target_dir.is_empty());
+}
+
+#[test]
 #[expect(clippy::disallowed_methods)]
 fn replacement_refs_never_change_gate_materialization_or_inherited_git_view() {
     fn assert_explicit_no_replace(command: &std::process::Command) {
@@ -41,8 +50,8 @@ fn replacement_refs_never_change_gate_materialization_or_inherited_git_view() {
     for reuse in [true, true, false] {
         let mut gate = f.config.clone();
         gate.gate_reuse_worktree = reuse;
-        gate.gate_setup_command = "test \"$GIT_NO_REPLACE_OBJECTS\" = 1 && test \"$(git show \"$THEGN_GATE_OID:value\")\" = one && test \"$(cat value)\" = one && printf setup > setup-proof".into();
-        gate.gate_command = "test \"$GIT_NO_REPLACE_OBJECTS\" = 1 && test \"$(git rev-parse HEAD)\" = \"$THEGN_GATE_OID\" && test \"$(git show HEAD:value)\" = one && test \"$(cat value)\" = one && test -f setup-proof".into();
+        gate.gate_setup_command = "test \"$GIT_NO_REPLACE_OBJECTS\" = 1 && test \"$(git show \"$THEGN_GATE_OID:value\")\" = one && test \"$(cat value)\" = one".into();
+        gate.gate_command = "test \"$GIT_NO_REPLACE_OBJECTS\" = 1 && test \"$(git rev-parse HEAD)\" = \"$THEGN_GATE_OID\" && test \"$(git show HEAD:value)\" = one && test \"$(cat value)\" = one && test ! -e setup-proof".into();
         assert!(matches!(
             gate_tip(&f.repo, &f.first, &gate).unwrap(),
             GateVerdict::Passed
@@ -59,7 +68,7 @@ fn replacement_refs_never_change_gate_materialization_or_inherited_git_view() {
     }
     let workspace = f.prepare(&f.first);
     for command in ["printf setup", "printf gate"] {
-        let (command, _, _) = workspace.command_for(command).unwrap();
+        let (command, _, _, _) = workspace.command_for(command).unwrap();
         assert_explicit_no_replace(&command);
     }
 }
@@ -772,6 +781,7 @@ impl Fixture {
         git(&repo, &["branch", "candidate"]);
         git(&repo, &["reset", "--hard", &first]);
         let config = MergeQueueConfig {
+            gate_sandbox: thegn_core::config::GateSandbox::Off,
             gate_command: "test \"$(git rev-parse HEAD)\" = \"$THEGN_GATE_OID\"".into(),
             gate_setup_command: String::new(),
             gate_reuse_worktree: true,
@@ -826,7 +836,7 @@ impl Fixture {
 }
 
 #[test]
-fn reused_gate_requires_lock_and_preserves_ignored_artifacts() {
+fn reused_gate_requires_lock_and_cleans_ignored_artifacts_on_admission() {
     let f = Fixture::new();
     if !f.supported_or_refused() {
         return;
@@ -847,10 +857,7 @@ fn reused_gate_requires_lock_and_preserves_ignored_artifacts() {
     assert_eq!(git(&f.wt(), &["rev-parse", "HEAD"]), f.first);
     drop(held);
     assert!(gate_tip(&f.repo, &f.second, &f.config).unwrap().passed());
-    assert_eq!(
-        std::fs::read_to_string(f.wt().join("artifact")).unwrap(),
-        "warm cache"
-    );
+    assert!(!f.wt().join("artifact").exists());
 }
 
 #[test]
@@ -860,8 +867,9 @@ fn reused_gate_removes_stale_untracked_files_from_a_prior_candidate() {
         return;
     }
     let mut first = f.config.clone();
-    first.gate_command = "printf stale > stale.txt".into();
+    first.gate_command = "true".into();
     assert!(gate_tip(&f.repo, &f.first, &first).unwrap().passed());
+    std::fs::write(f.wt().join("stale.txt"), "stale").unwrap();
     assert!(f.wt().join("stale.txt").exists());
 
     let second = MergeQueueConfig {
@@ -873,7 +881,7 @@ fn reused_gate_removes_stale_untracked_files_from_a_prior_candidate() {
 }
 
 #[test]
-fn reused_gate_still_preserves_ignored_artifacts_after_clean() {
+fn reused_gate_removes_ignored_artifacts_from_a_prior_candidate() {
     let f = Fixture::new();
     if !posix_shell_gate_only() || !f.supported_or_refused() {
         return;
@@ -881,24 +889,38 @@ fn reused_gate_still_preserves_ignored_artifacts_after_clean() {
     std::fs::create_dir_all(f.repo.join(".git/info")).unwrap();
     std::fs::write(f.repo.join(".git/info/exclude"), "/artifact\n").unwrap();
     let first = MergeQueueConfig {
-        gate_command: "printf stale > stale.txt; printf warm > artifact".into(),
+        gate_command: "true".into(),
         ..f.config.clone()
     };
     assert!(gate_tip(&f.repo, &f.first, &first).unwrap().passed());
-    // Seed the ignored cache at the reused worktree path after the first gate;
-    // the next invocation cleans untracked files before it checks this path.
+    // Simulate ignored state left by an interrupted prior invocation.
     std::fs::write(f.wt().join("artifact"), "warm").unwrap();
 
     let second = MergeQueueConfig {
-        gate_command: "test ! -e stale.txt && test \"$(cat artifact)\" = warm".into(),
+        gate_command: "test ! -e stale.txt && test ! -e artifact".into(),
         ..f.config.clone()
     };
     assert!(gate_tip(&f.repo, &f.second, &second).unwrap().passed());
     assert!(!f.wt().join("stale.txt").exists());
-    assert_eq!(
-        std::fs::read_to_string(f.wt().join("artifact")).unwrap(),
-        "warm"
-    );
+    assert!(!f.wt().join("artifact").exists());
+}
+
+#[test]
+fn setup_that_creates_an_undeclared_workspace_input_is_a_gate_error() {
+    let f = Fixture::new();
+    if !posix_shell_gate_only() || !f.supported_or_refused() {
+        return;
+    }
+    let config = MergeQueueConfig {
+        gate_setup_command: "printf generated > generated-input".into(),
+        gate_command: "printf ran > gate-ran".into(),
+        ..f.config.clone()
+    };
+    assert!(matches!(
+        gate_tip(&f.repo, &f.first, &config).unwrap(),
+        GateVerdict::Error { log, .. } if log.contains("untracked or ignored workspace inputs")
+    ));
+    assert!(!f.wt().join("gate-ran").exists());
 }
 
 #[test]
@@ -1362,23 +1384,21 @@ fn gate_that_retypes_a_tracked_file_is_a_gate_error() {
 }
 
 #[test]
-fn gate_creating_untracked_outputs_still_passes() {
+fn gate_creating_untracked_or_ignored_outputs_is_a_gate_error() {
     let f = Fixture::new();
     if !posix_shell_gate_only() || !f.supported_or_refused() {
         return;
     }
     let config = MergeQueueConfig {
-        gate_command: "mkdir -p out && echo x > out/build.log".into(),
+        gate_command: "mkdir -p out && echo x > out/build.log && echo y > artifact".into(),
         ..f.config.clone()
     };
+    std::fs::create_dir_all(f.repo.join(".git/info")).unwrap();
+    std::fs::write(f.repo.join(".git/info/exclude"), "/artifact\n").unwrap();
     assert!(matches!(
         gate_tip(&f.repo, &f.first, &config).unwrap(),
-        GateVerdict::Passed
+        GateVerdict::Error { log, .. } if log.contains("untracked or ignored workspace inputs")
     ));
-    assert_eq!(
-        std::fs::read_to_string(f.wt().join("out/build.log")).unwrap(),
-        "x\n"
-    );
 }
 
 #[test]
@@ -2047,7 +2067,7 @@ fn host_mode_gate_command_is_unchanged() {
     }
     let workspace = f.prepare(&f.first);
     assert!(matches!(workspace.exec, GateExec::Host));
-    let (command, exec_confirmed, env_file) = workspace.command_for("printf gate").unwrap();
+    let (command, exec_confirmed, env_file, _) = workspace.command_for("printf gate").unwrap();
     assert!(env_file.is_none());
     let (expected, wrap) = thegn_core::sandbox_cpucap::wrap_background_argv_tagged_reporting(
         thegn_core::shellinv::direct_argv("printf gate").unwrap(),

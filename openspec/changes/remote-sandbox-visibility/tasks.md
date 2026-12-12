@@ -71,3 +71,17 @@
 - [ ] 7.3 Top processes by CPU / memory and `thegn job` attempts in the
       probe (bounded `ps` output).
 - [ ] 7.4 Cost in the health view from the fleet meter (THE-2707).
+
+## 8. Remotes overview (THE-2726)
+
+- [x] 8.1 Probe adds per-mount `df` and `/proc/net/dev` counters; `HealthSample`
+      gains `mounts`, `net_rx_bytes`, `net_tx_bytes`; the cache derives a net
+      rate — **unit tests**: probe parse, rate across a counter reset.
+- [x] 8.2 `remote_table` (thresholds, severity, sort, filter, summary strip,
+      width-adaptive columns), the fleet popup `remotes` block and
+      `thegn fleet remotes` — **unit tests**: threshold boundaries, greyed
+      stale rows, sort/filter, rendering at several widths.
+- [ ] 8.3 Full-screen Remotes view with `/` filter and column-sort keys.
+- [ ] 8.4 SSH/mosh remotes in the table via the control-master batched probe.
+- [ ] 8.5 Ack (`a`), restart count, boot count, 2-sample hysteresis, focused
+      remote cadence, drill-down and the `s l r x p w c` row keys.

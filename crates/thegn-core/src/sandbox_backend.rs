@@ -13,7 +13,7 @@
 
 use crate::config::{OnMissing, SandboxConfig};
 use crate::placement::{Placement, RuntimeProbe};
-use crate::sandbox::{Backend, backend_prefix, run_local_output};
+use crate::sandbox::{Backend, backend_prefix, output_and_stderr_with_timeout, run_local_output};
 
 /// Whether a resolve may degrade an unusable *explicit* backend into a walk of
 /// `backend_chain`.
@@ -492,6 +492,7 @@ pub fn clear_probe_cache() {
             map.clear();
         }
     });
+    crate::sandbox_userns::clear_status_cache();
 }
 
 fn pass_memo_get(key: &(String, Backend)) -> Option<RuntimeProbe> {
@@ -527,7 +528,7 @@ pub(crate) fn available(placement: &Placement, backend: Backend) -> RuntimeProbe
         return v;
     }
     if let Some(&(v, at)) = cache.lock().unwrap().get(&key)
-        && cache_is_fresh(v, at, placement.is_local())
+        && cache_is_fresh(v, at, placement.is_local(), backend)
     {
         pass_memo_put(&key, v);
         return v;
@@ -658,17 +659,21 @@ fn avail_cacheable(v: RuntimeProbe) -> bool {
 /// - **remote** — expires after 30s. That window is load-bearing: caching a
 ///   remote `Absent` forever once stranded a host that was only briefly down, so
 ///   a remote must always get another chance.
-/// - **local** — never expires. Nothing that makes a local backend absent (the
+/// - **local** — normally never expires. Nothing that makes a local backend absent (the
 ///   wrong OS, no binary on PATH, a stopped daemon) resolves itself mid-session
 ///   without the user acting, and re-asking cost a fresh subprocess every 30
 ///   seconds for the life of the process — the "it fails over and over" half of
 ///   the broken-first-run report. A user who *does* start their runtime gets the
 ///   new answer from the explicit re-probe in the support report, not from a
-///   timer.
-fn cache_is_fresh(v: RuntimeProbe, at: std::time::Instant, local: bool) -> bool {
+///   timer. Bwrap is the exception: AppArmor/userns policy can change externally,
+///   so a negative proof expires after 30 seconds.
+fn cache_is_fresh(v: RuntimeProbe, at: std::time::Instant, local: bool, backend: Backend) -> bool {
     match v {
         RuntimeProbe::Present => true,
-        RuntimeProbe::Absent => local || at.elapsed() < std::time::Duration::from_secs(30),
+        RuntimeProbe::Absent => {
+            (local && backend != Backend::Bwrap)
+                || at.elapsed() < std::time::Duration::from_secs(30)
+        }
         RuntimeProbe::Unreachable => false,
     }
 }
@@ -688,6 +693,12 @@ fn available_probe(placement: &Placement, backend: Backend) -> RuntimeProbe {
     if backend.is_reserved() {
         return RuntimeProbe::Absent;
     }
+    if backend == Backend::Bwrap && placement.is_local() {
+        return bwrap_runtime_probe(crate::sandbox_userns::status());
+    }
+    if backend == Backend::Systemd && placement.is_local() {
+        return systemd_runtime_probe();
+    }
     // Job Objects are OS APIs, not binaries on PATH — their presence is the OS
     // itself, so answer from the platform (never a PATH probe).
     if backend == Backend::WinJobObject {
@@ -703,8 +714,8 @@ fn available_probe(placement: &Placement, backend: Backend) -> RuntimeProbe {
     // (a stopped dockerd and an unstarted Apple `container` both pass a PATH
     // probe, get selected, and then fail every pane).
     //
-    // Backends with no liveness verb — bwrap/systemd, and the not-yet-verified
-    // smol/wsl — keep the PATH probe, so this narrows nothing that worked before.
+    // Backends with no liveness verb and local namespace runtimes are handled by
+    // the dedicated probes above. Local bwrap is handled by its namespace proof.
     //
     // Deliberately NOT applied to remote placements: `probe_runtime` there is a
     // single bounded round-trip over ssh whose three-state answer distinguishes
@@ -719,13 +730,73 @@ fn available_probe(placement: &Placement, backend: Backend) -> RuntimeProbe {
     placement.probe_runtime(backend.binary())
 }
 
+fn bwrap_runtime_probe(status: crate::sandbox_userns::UsernsStatus) -> RuntimeProbe {
+    // A setuid bwrap works without unprivileged user namespaces, so a
+    // successful probe through it is as usable as the plain one.
+    if matches!(
+        status,
+        crate::sandbox_userns::UsernsStatus::Available
+            | crate::sandbox_userns::UsernsStatus::SetuidBwrap
+    ) {
+        RuntimeProbe::Present
+    } else {
+        RuntimeProbe::Absent
+    }
+}
+
+/// Prove that `systemd-run --user` can launch a transient pty service, the mode
+/// used by the Systemd backend, rather than relying on an invalid scope probe.
+fn systemd_runtime_probe() -> RuntimeProbe {
+    systemd_runtime_probe_with("systemd-run")
+}
+
+fn systemd_runtime_probe_with(binary: &str) -> RuntimeProbe {
+    let argv = systemd_probe_argv(binary);
+    let result = output_and_stderr_with_timeout(&argv, crate::sandbox::PROBE_TIMEOUT)
+        .map(|(success, _, stderr)| (success, stderr));
+    systemd_probe_result(result)
+}
+
+/// Return captured evidence from a fresh bounded user-service probe when it
+/// failed. Presentation uses this to distinguish a missing user manager from
+/// an executable, spawn, or timeout failure.
+pub fn systemd_probe_failure_evidence() -> Option<String> {
+    let argv = systemd_probe_argv("systemd-run");
+    match output_and_stderr_with_timeout(&argv, crate::sandbox::PROBE_TIMEOUT) {
+        Some((false, _, stderr)) if !stderr.trim().is_empty() => Some(stderr),
+        _ => None,
+    }
+}
+
+fn systemd_probe_argv(binary: &str) -> Vec<String> {
+    vec![
+        binary.to_string(),
+        "--user".to_string(),
+        "--pty".to_string(),
+        "--quiet".to_string(),
+        "--collect".to_string(),
+        "--wait".to_string(),
+        "--".to_string(),
+        "/bin/true".to_string(),
+    ]
+}
+
+/// Convert one bounded `systemd-run --user` probe into backend availability.
+/// Kept pure so real systemd error text is covered without a user manager.
+fn systemd_probe_result(result: Option<(bool, String)>) -> RuntimeProbe {
+    match result {
+        Some((true, _)) => RuntimeProbe::Present,
+        Some((false, _)) | None => RuntimeProbe::Absent,
+    }
+}
+
 /// Is `backend`'s client binary on PATH, ignoring whether its service is up?
 ///
 /// Only the support report needs this: selection folds installed-but-down into
 /// `Absent` (the chain wants one bit — usable or not), while a human staring at
 /// `thegn doctor` needs "installed, not running" separated from "not installed",
 /// because those have completely different remedies.
-pub(crate) fn backend_installed_locally(backend: Backend) -> bool {
+pub fn backend_installed_locally(backend: Backend) -> bool {
     crate::util::have(backend.binary())
 }
 
@@ -750,6 +821,84 @@ mod tests {
             } else {
                 RuntimeProbe::Absent
             }
+        );
+    }
+
+    #[test]
+    fn unusable_bwrap_is_absent() {
+        assert_eq!(
+            bwrap_runtime_probe(crate::sandbox_userns::UsernsStatus::Denied(
+                crate::sandbox_userns::BwrapFailure::NoPermissionNs,
+            )),
+            RuntimeProbe::Absent
+        );
+        assert_eq!(
+            bwrap_runtime_probe(crate::sandbox_userns::UsernsStatus::Available),
+            RuntimeProbe::Present
+        );
+        assert_eq!(
+            bwrap_runtime_probe(crate::sandbox_userns::UsernsStatus::SetuidBwrap),
+            RuntimeProbe::Present
+        );
+    }
+
+    #[test]
+    fn systemd_user_scope_errors_make_backend_unavailable() {
+        for stderr in [
+            "Failed to connect to bus: No medium found",
+            "Failed to start transient scope unit: Unit user@1000.service not found",
+        ] {
+            assert_eq!(
+                systemd_probe_result(Some((false, stderr.into()))),
+                RuntimeProbe::Absent,
+                "{stderr}"
+            );
+        }
+        assert_eq!(
+            systemd_probe_result(Some((true, String::new()))),
+            RuntimeProbe::Present
+        );
+        assert_eq!(systemd_probe_result(None), RuntimeProbe::Absent);
+    }
+
+    #[test]
+    fn systemd_probe_uses_the_pty_service_launch_mode() {
+        let argv = systemd_probe_argv("fake-systemd-run");
+        assert_eq!(
+            argv,
+            [
+                "fake-systemd-run",
+                "--user",
+                "--pty",
+                "--quiet",
+                "--collect",
+                "--wait",
+                "--",
+                "/bin/true",
+            ]
+        );
+        assert!(!argv.iter().any(|arg| arg == "--scope"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_probe_executes_a_shim_that_checks_the_launch_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("systemd-run");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\n[ \"$1\" = --user ] && [ \"$2\" = --pty ] && [ \"$3\" = --quiet ] && [ \"$4\" = --collect ] && [ \"$5\" = --wait ] && [ \"$6\" = -- ] && [ \"$7\" = /bin/true ]\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&shim).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&shim, permissions).unwrap();
+
+        assert_eq!(
+            systemd_runtime_probe_with(shim.to_str().unwrap()),
+            RuntimeProbe::Present
         );
     }
 
@@ -953,6 +1102,9 @@ mod tests {
         let mut cfg = SandboxConfig {
             enabled: true,
             backend_chain: chain,
+            // The chain walk degrading to the host is the `warn` policy; `fail`
+            // would halt the process instead.
+            on_missing: crate::config::OnMissing::Warn,
             ..SandboxConfig::default()
         };
 
@@ -1187,28 +1339,32 @@ mod tests {
         let stale = now - std::time::Duration::from_secs(31);
         for local in [true, false] {
             assert!(
-                cache_is_fresh(RuntimeProbe::Present, now, local),
+                cache_is_fresh(RuntimeProbe::Present, now, local, Backend::Docker),
                 "present never expires (local={local})"
             );
             assert!(
-                cache_is_fresh(RuntimeProbe::Absent, now, local),
+                cache_is_fresh(RuntimeProbe::Absent, now, local, Backend::Docker),
                 "fresh absent honored (local={local})"
             );
             assert!(
-                !cache_is_fresh(RuntimeProbe::Unreachable, now, local),
+                !cache_is_fresh(RuntimeProbe::Unreachable, now, local, Backend::Docker),
                 "unreachable is never stored, so never considered fresh (local={local})"
             );
         }
         assert!(
-            !cache_is_fresh(RuntimeProbe::Absent, stale, false),
+            !cache_is_fresh(RuntimeProbe::Absent, stale, false, Backend::Docker),
             "a REMOTE absent still expires after 30s — caching it forever once \
              stranded a host that was only briefly down"
         );
         assert!(
-            cache_is_fresh(RuntimeProbe::Absent, stale, true),
+            cache_is_fresh(RuntimeProbe::Absent, stale, true, Backend::Docker),
             "a LOCAL absent never expires: the wrong OS, a missing binary or a \
              stopped daemon don't fix themselves mid-session, and re-probing \
              every 30s is what made the failure repeat"
+        );
+        assert!(
+            !cache_is_fresh(RuntimeProbe::Absent, stale, true, Backend::Bwrap),
+            "a local bwrap negative proof expires after 30s"
         );
     }
 

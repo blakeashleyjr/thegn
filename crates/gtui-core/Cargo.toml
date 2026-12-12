@@ -13,5 +13,5 @@ workspace = true
 [dependencies]
 chrono = { workspace = true }
 serde = { workspace = true }
-thiserror = "2.0.18"
+thiserror = "2.0.21"
 toml.workspace = true

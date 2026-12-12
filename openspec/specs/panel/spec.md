@@ -10,6 +10,39 @@ event loop so it never costs idle CPU.
 
 ## Requirements
 
+### Requirement: Half-width commit history stays readable
+
+The Git commits view at Half width SHALL use the full panel width for a
+single-line-per-commit list containing the short hash, truncated subject,
+author and age. The selected commit's changed files and line counts SHALL
+render inline beneath the list. At Full width, the existing history and detail
+columns SHALL remain available. Commit decorations with multiple refs SHALL
+show the first ref and a count of the remaining refs. An empty stash whose
+count is already known to be zero MUST NOT show a loading placeholder.
+
+#### Scenario: Read commits at Half width
+
+- **WHEN** the Git commits view is open at Half width
+- **THEN** each history row stays on one line with its hash, subject, author and age, and the selected commit's files and line counts appear below
+
+#### Scenario: Empty stash count is known
+
+- **WHEN** the stash list is empty and the known stash count is zero
+- **THEN** the view says `no stashes` instead of `loading stashes`
+
+### Requirement: Copy selected commit details to the system clipboard
+
+In the Git commits view, `y` SHALL copy the selected commit SHA values to the
+system clipboard and `Y` SHALL copy their subjects, preserving display order
+and separating multiple values with newlines. These actions SHALL use the
+system clipboard path and remain distinct from `C`, which stores commits in
+the internal cherry-pick clipboard.
+
+#### Scenario: Copy selected commit subjects
+
+- **WHEN** the user presses `Y` with one or more commits selected
+- **THEN** their subjects are copied to the system clipboard in display order
+
 ### Requirement: Tabbed panel with switchable sections
 
 The right panel SHALL present switchable tabs (e.g. Git / Work / System) each containing sections, and switching a tab or section MUST NOT recompute chrome geometry.
@@ -20,6 +53,38 @@ The right panel SHALL present switchable tabs (e.g. Git / Work / System) each co
 - **THEN** the panel renders that tab's sections without resizing the panel or
   other chrome
 
+### Requirement: Plain terminal contexts omit Git noise
+
+Hydration SHALL classify a local cwd outside a Git work tree as NotARepo on a
+blocking worker and cache that classification per cwd. In that context, the
+panel SHALL omit Git sections and the Git tab, fall back from an active Git tab
+to Work, and use `[panel] plain_terminal` (`hidden`, `collapsed`, or `shown`)
+for its initial visibility. An explicit visibility toggle SHALL be remembered
+for that cwd. A Git read failure inside a work tree SHALL remain visibly
+unavailable. Repositories with an unborn HEAD SHALL still be classified as
+repositories.
+
+#### Scenario: Open a plain terminal
+
+- **WHEN** a panel is hydrated for a cwd outside every Git work tree
+- **THEN** it contains no Git unavailable rows and the Git tab is absent
+- **AND** an active Git selection falls back to Work
+
+#### Scenario: Git reads fail in a repository
+
+- **WHEN** a Git read fails for a cwd with Git metadata
+- **THEN** the affected panel data remains marked unavailable
+
+### Requirement: Key references do not displace panel content
+
+The PANE KEYS and LAYOUT KEYS reference blocks SHALL render only when the panel
+has no substantive content or the Help tab is active.
+
+#### Scenario: A content section is visible on a short terminal
+
+- **WHEN** the panel shows a real section and the terminal has spare rows
+- **THEN** key-reference blocks do not occupy those rows
+
 ### Requirement: Issues aggregate across multiple trackers
 
 The panel SHALL aggregate issues from all active tracker providers (the `IssueRouter` fans out and concatenates), and a failing provider MUST contribute an empty result rather than breaking the others.
@@ -29,6 +94,20 @@ The panel SHALL aggregate issues from all active tracker providers (the `IssueRo
 - **WHEN** two issue providers are active and one errors
 - **THEN** the Issues section still shows the working provider's issues and logs
   the failure
+
+### Requirement: Issues list is team-scoped and opens a detail page
+
+When the loaded issues span more than one team key (`THE` in `THE-12`), the Issues section SHALL show one team by default (the team of the issue linked to the active worktree, else the team with the most issues), MUST show the scope in the list, and `T` SHALL cycle each team and then all teams. `↵` SHALL open a detail page for the cursor issue that fetches the full issue from the tracker off the loop and shows its state, assignee, labels, priority, project, link, description and comments; linking the issue to the worktree MUST be its own key (`l`).
+
+#### Scenario: Another team's issues are hidden by default
+
+- **WHEN** the tracker returns issues from teams `THE` and another team, with more `THE` issues and no linked issue
+- **THEN** the Issues section lists only the `THE` issues and labels the scope `[team THE]`
+
+#### Scenario: Enter opens the fetched issue
+
+- **WHEN** the user presses `↵` on an issue row
+- **THEN** the panel shows the issue's cached fields at once, fetches the full issue off-loop, and shows its comments when the fetch lands, or says the fetch failed and keeps the cached fields
 
 ### Requirement: Cross-repo "My Work" surface
 
@@ -46,7 +125,12 @@ The panel SHALL provide a cross-repo `Mine` section listing actionable work (ass
 
 ### Requirement: Panel data hydrates off the event loop
 
-Panel data refresh SHALL run off the loop (background worker → channel → `TerminalWaker` pulse) with no polling timeout, preserving the ~0% idle invariant.
+Panel data refresh SHALL run off the loop (background worker → channel →
+`TerminalWaker` pulse) with no polling timeout, preserving the ~0% idle
+invariant. Git hunk and submodule preview jobs SHALL share a small global
+concurrency bound, coalesce repeated submodule scans to one active and one
+pending request per worktree generation, and discard results whose worktree,
+generation, operation, or path ownership is no longer current.
 
 #### Scenario: Background refresh
 

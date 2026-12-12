@@ -153,6 +153,23 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertIn("Manual UI publication is break-glass only", releasing)
         self.assertIn("stop every queued or running workflow for that tag first", releasing)
 
+    def test_homebrew_publication_follows_verified_release(self) -> None:
+        workflow = read_workflow("release.yml")
+        homebrew = workflow["jobs"]["publish-homebrew"]
+        self.assertEqual("publish-release", homebrew["needs"])
+        self.assertIn("always()", homebrew["if"])
+        self.assertIn("inputs.operation == 'publish-release'", homebrew["if"])
+        self.assertIn("needs.publish-release.result == 'success'", homebrew["if"])
+        self.assertIn("inputs.operation == 'publish-external'", homebrew["if"])
+        dispatch_guard = next(
+            step for step in homebrew["steps"] if step.get("name") == "Require a main-branch dispatch"
+        )
+        self.assertIn("Homebrew publication must be dispatched", dispatch_guard["run"])
+        self.assertEqual(
+            "github.event_name == 'workflow_dispatch' && inputs.operation == 'publish-external'",
+            workflow["jobs"]["publish-aur"]["if"],
+        )
+
     def test_release_publication_replay_is_read_only_after_verified_publish(self) -> None:
         script = (ROOT / ".github/scripts/finalize-release.sh").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -310,6 +327,110 @@ class WorkflowPolicyTests(unittest.TestCase):
                         self.assertEqual(
                             expect_prerelease, "--prerelease" in release_calls[0]
                         )
+
+    def test_break_glass_retirement_is_separate_and_confirmed(self) -> None:
+        workflow = read_workflow("retire-release.yml")
+        job = workflow["jobs"]["retire-release"]
+        triggers = workflow.get("on", workflow.get(True, {}))
+        self.assertEqual({"workflow_dispatch"}, set(triggers))
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertTrue(inputs["tag"]["required"])
+        self.assertTrue(inputs["confirmation"]["required"])
+        self.assertEqual("release-retirement", job["environment"])
+        self.assertEqual({"contents": "write"}, job["permissions"])
+        self.assertEqual("github.ref == 'refs/heads/main'", job["if"])
+        self.assertEqual("release-${{ inputs.tag }}", workflow["concurrency"]["group"])
+        self.assertFalse(workflow["concurrency"]["cancel-in-progress"])
+
+        script_path = ROOT / ".github/scripts/retract-release.sh"
+        script = script_path.read_text(encoding="utf-8")
+        self.assertIn(
+            'gh api --method DELETE "repos/$repository/releases/$release_id"', script
+        )
+        self.assertNotIn("--cleanup-tag", script)
+        release_workflow = (ROOT / ".github/workflows/release.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("retract-release.sh", release_workflow)
+        self.assertNotIn("gh release delete", release_workflow)
+        self.assertNotIn("api --method DELETE", release_workflow)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            bindir = root / "bin"
+            bindir.mkdir()
+            log_path = root / "gh.log"
+            release_path = root / "release.json"
+            stub = bindir / "gh"
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "$1 $2" == "release view" ]]; then cat "$RELEASE_PATH"; exit 0; fi\n'
+                'if [[ "$1" == "api" && "$2" == "--method" && "$3" == "DELETE" ]]; then\n'
+                '  printf \'%s\\n\' "$*" >> "$GH_LOG"; exit 0\n'
+                "fi\n"
+                "exit 2\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "PATH": f"{bindir}{os.pathsep}{environment.get('PATH', '')}",
+                    "GH_REPO": "example/project",
+                    "TAG": "v1.2.3",
+                    "RELEASE_PATH": str(release_path),
+                    "GH_LOG": str(log_path),
+                }
+            )
+            published = {"databaseId": 123, "tagName": "v1.2.3", "isDraft": False}
+            cases = (
+                ("RETRACT v1.2.4", "v1.2.3", False, 2, 0),
+                ("RETRACT v1.2.3", "v1.2.4", False, 1, 0),
+                ("RETRACT v1.2.3", "v1.2.3", True, 1, 0),
+                ("RETRACT v1.2.3", "v1.2.3", False, 0, 1),
+            )
+            for confirmation, release_tag, is_draft, expected_status, expected_deletes in cases:
+                with self.subTest(
+                    confirmation=confirmation, release_tag=release_tag, is_draft=is_draft
+                ):
+                    release_path.write_text(
+                        json.dumps(
+                            published | {"tagName": release_tag, "isDraft": is_draft}
+                        ),
+                        encoding="utf-8",
+                    )
+                    environment["CONFIRMATION"] = confirmation
+                    log_path.write_text("", encoding="utf-8")
+                    result = subprocess.run(
+                        ["bash", str(script_path)],
+                        env=environment,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(expected_status, result.returncode, result.stderr)
+                    operations = log_path.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(expected_deletes, len(operations))
+                    if operations:
+                        self.assertEqual(
+                            "api --method DELETE repos/example/project/releases/123",
+                            operations[0],
+                        )
+
+            with self.subTest(tag="non-ASCII version character"):
+                environment["TAG"] = "v1.2.3-é"
+                environment["CONFIRMATION"] = "RETRACT v1.2.3-é"
+                environment["LC_ALL"] = "en_US.UTF-8"
+                log_path.write_text("", encoding="utf-8")
+                result = subprocess.run(
+                    ["bash", str(script_path)],
+                    env=environment,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertEqual([], log_path.read_text(encoding="utf-8").splitlines())
 
     def test_package_setup_action_comes_from_admitted_workflow_revision(self) -> None:
         steps = read_workflow("release.yml")["jobs"]["package"]["steps"]
@@ -769,7 +890,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertLess(write_index, workspace_cleanup_index)
                 upload_action = upload.get("uses", "").split(" #", maxsplit=1)[0]
                 self.assertEqual(
-                    "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+                    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
                     upload_action,
                 )
                 self.assertEqual("steps.receipt.outcome == 'success'", upload.get("if"))
@@ -840,11 +961,11 @@ class WorkflowPolicyTests(unittest.TestCase):
                 if step.get("name") == f"Download {display} receipt by immutable artifact ID"
             )
             self.assertEqual(
-                "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+                "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
                 upload["uses"],
             )
             self.assertEqual(
-                "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c",
+                "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
                 download["uses"],
             )
             self.assertEqual("${{ secrets.GITHUB_TOKEN }}", download["with"]["github-token"])
@@ -969,7 +1090,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 "GITHUB_WORKSPACE": str(ROOT),
                 "GITHUB_OUTPUT": str(output),
                 "TAG": "v1.2.3",
-                "TAP_REPOSITORY": "o/homebrew-tap",
+                "TAP_REPOSITORY": "o/homebrew-thegn",
             }
             environment = os.environ.copy()
             environment.update(git_config)
@@ -996,7 +1117,7 @@ class WorkflowPolicyTests(unittest.TestCase):
 
         for job_name, step_name, branch in publishers:
             url = (
-                "git@github.com:o/homebrew-tap.git"
+                "git@github.com:o/homebrew-thegn.git"
                 if job_name == "publish-homebrew"
                 else "ssh://aur@aur.archlinux.org/thegn-bin.git"
             )
@@ -1178,7 +1299,8 @@ class WorkflowPolicyTests(unittest.TestCase):
         )
         verify_script = steps[verify_index]["run"]
         self.assertIn(
-            'skopeo inspect --raw "docker://$IMAGE@$LIST_DIGEST"', verify_script
+            'skopeo inspect --raw --authfile "$HOME/.docker/config.json" \\\n  "docker://$IMAGE@$LIST_DIGEST"',
+            verify_script,
         )
         self.assertIn("len(set(expected.values())) != 2", verify_script)
         self.assertIn('item.get("platform", {}).get("architecture")', verify_script)
@@ -1241,7 +1363,13 @@ class WorkflowPolicyTests(unittest.TestCase):
             uses = step.get("uses", "")
             if uses:
                 self.assertTrue(
-                    uses.startswith(("actions/download-artifact@", "actions/attest-build-provenance@")),
+                    uses.startswith(
+                        (
+                            "actions/download-artifact@",
+                            "actions/attest-build-provenance@",
+                            "actions/upload-artifact@",
+                        )
+                    ),
                     uses,
                 )
             self.assertFalse(uses.startswith(("actions/checkout@", "DeterminateSystems/")))
@@ -1294,20 +1422,27 @@ class WorkflowPolicyTests(unittest.TestCase):
             for index, step in enumerate(steps)
             if step.get("uses", "").startswith("actions/attest-build-provenance@")
         ]
-        self.assertEqual(3, len(attestations))
+        # Three registry subjects (list + both children) plus the receipt file.
+        self.assertEqual(4, len(attestations))
+        image_attestations = [
+            (index, step) for index, step in attestations if "subject-digest" in step["with"]
+        ]
         self.assertEqual(
             {
                 "${{ steps.push.outputs.digest }}",
                 "${{ steps.push.outputs.amd64_digest }}",
                 "${{ steps.push.outputs.arm64_digest }}",
             },
-            {step["with"]["subject-digest"] for _, step in attestations},
+            {step["with"]["subject-digest"] for _, step in image_attestations},
         )
-        for index, step in attestations:
+        for index, step in image_attestations:
             self.assertGreater(index, verify_index)
             self.assertLess(index, print_index)
             self.assertEqual("${{ env.IMAGE }}", step["with"]["subject-name"])
             self.assertIs(step["with"]["push-to-registry"], True)
+        receipt = [step for _, step in attestations if "subject-path" in step["with"]]
+        self.assertEqual(1, len(receipt))
+        self.assertEqual("sandbox-image-receipt.json", receipt[0]["with"]["subject-path"])
 
     def _sandbox_cas_stubs(self, temporary_path: Path) -> tuple[Path, dict[str, str]]:
         stub_dir = temporary_path / "bin"
@@ -1318,6 +1453,10 @@ class WorkflowPolicyTests(unittest.TestCase):
             "#!/bin/sh\n"
             'case "$*" in\n'
             '  *"docker://$IMAGE@$LIST_DIGEST"*) cat "$STUB_PUSHED";;\n'
+            '  *"docker://$IMAGE@$AMD64_DIGEST"*)\n'
+            '    echo \'{"Os":"linux","Architecture":"amd64"}\';;\n'
+            '  *"docker://$IMAGE@$ARM64_DIGEST"*)\n'
+            '    echo \'{"Os":"linux","Architecture":"arm64"}\';;\n'
             '  *"docker://$IMAGE:$TAG"*)\n'
             '    if [ "${STUB_INSPECT_ERROR:-0}" = 1 ]; then\n'
             '      echo "unauthorized: authentication required" >&2; exit 1\n'
@@ -1333,12 +1472,17 @@ class WorkflowPolicyTests(unittest.TestCase):
             'if [ "$1" = login ]; then cat >/dev/null; exit 0; fi\n'
             'if [ "$1" = manifest ] && [ "$2" = create ]; then exit 0; fi\n'
             'if [ "$1" = manifest ] && [ "$2" = push ]; then\n'
+            '  for last in "$@"; do :; done\n'
             '  while [ "$#" -gt 0 ]; do\n'
             '    if [ "$1" = --digestfile ]; then digest_file="$2"; shift 2; else shift; fi\n'
             "  done\n"
-            '  printf "push\\n" >> "$STUB_LOG"\n'
+            '  if [ "$last" = "docker://$IMAGE:$TAG" ]; then\n'
+            '    printf "push\\n" >> "$STUB_LOG"\n'
+            '    cp "$STUB_PUSHED" "$STUB_TAG"\n'
+            '    exit 0\n'
+            '  fi\n'
+            '  printf "gen\\n" >> "$STUB_LOG"\n'
             '  printf "pushed-list" > "$STUB_PUSHED"\n'
-            '  cp "$STUB_PUSHED" "$STUB_TAG"\n'
             '  digest="sha256:$(sha256sum "$STUB_PUSHED" | cut -d \' \' -f1)"\n'
             '  printf "%s\\n" "$digest" > "$digest_file"\n'
             '  exit 0\n'
@@ -1358,6 +1502,8 @@ class WorkflowPolicyTests(unittest.TestCase):
                 "GITHUB_OUTPUT": str(temporary_path / "github-output"),
                 "REGISTRY_TOKEN": "x",
                 "ACTOR": "a",
+                "GITHUB_RUN_ID": "1",
+                "GITHUB_RUN_ATTEMPT": "1",
                 "AMD64_DIGEST": "sha256:" + "1" * 64,
                 "ARM64_DIGEST": "sha256:" + "2" * 64,
                 "STUB_TAG": str(temporary_path / "tag"),
@@ -1372,12 +1518,10 @@ class WorkflowPolicyTests(unittest.TestCase):
 
     def test_sandbox_image_records_the_destination_tag_first(self) -> None:
         steps = read_workflow("sandbox-image.yml")["jobs"]["manifest"]["steps"]
-        prior_index = next(
-            index for index, step in enumerate(steps) if step.get("id") == "prior"
-        )
         arch_index = next(
             index for index, step in enumerate(steps) if step.get("id") == "arch"
         )
+        prior_index = arch_index
         push_index = next(
             index for index, step in enumerate(steps) if step.get("id") == "push"
         )
@@ -1385,24 +1529,33 @@ class WorkflowPolicyTests(unittest.TestCase):
             index for index, step in enumerate(steps)
             if step.get("uses", "").startswith("actions/download-artifact@")
         ]
+        # The destination tag is recorded by the "arch" step, before any archive is
+        # copied to the registry (THE-502 folded the old "prior" step into it).
         prior = steps[prior_index]
         push = steps[push_index]
         self.assertGreater(prior_index, max(download_indexes))
-        self.assertLess(prior_index, arch_index)
         self.assertEqual("${{ needs.admit.outputs.tag }}", prior["env"]["TAG"])
         self.assertIn("skopeo inspect --raw", prior["run"])
         self.assertIn('"docker://$IMAGE:$TAG"', prior["run"])
-        self.assertEqual("${{ steps.prior.outputs.digest }}", push["env"]["PRIOR_DIGEST"])
+        self.assertLess(
+            prior["run"].index('"docker://$IMAGE:$TAG"'), prior["run"].index("skopeo copy")
+        )
+        self.assertEqual(
+            "${{ steps.arch.outputs.prior_digest }}", push["env"]["PRIOR_DIGEST"]
+        )
         self.assertLess(
             push["run"].index('"$now" != "$PRIOR_DIGEST"'),
-            push["run"].index("podman manifest push"),
+            push["run"].index('"$IMAGE:$manifest_ref" "docker://$IMAGE:$TAG"'),
         )
 
     def test_sandbox_image_destination_tag_cas_rehearsal(self) -> None:
         if shutil.which("bash") is None or shutil.which("sha256sum") is None:
             self.skipTest("bash and sha256sum are required for the sandbox image CAS rehearsal")
         steps = read_workflow("sandbox-image.yml")["jobs"]["manifest"]["steps"]
-        prior_script = next(step["run"] for step in steps if step.get("id") == "prior")
+        arch_script = next(step["run"] for step in steps if step.get("id") == "arch")
+        # Only the destination-tag snapshot half of the step; the archive copy loop
+        # needs real registry access and is covered by the structural tests.
+        prior_script = arch_script.split("for oci_arch in", 1)[0]
         push_script = next(step["run"] for step in steps if step.get("id") == "push")
 
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -1445,15 +1598,15 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertEqual(0, result.returncode, details(result))
                 output = output_path.read_text(encoding="utf-8")
                 return next(
-                    line.removeprefix("digest=")
+                    line.removeprefix("prior_digest=")
                     for line in output.splitlines()
-                    if line.startswith("digest=")
+                    if line.startswith("prior_digest=")
                 )
 
             def run_push(prior_digest: str) -> subprocess.CompletedProcess[str]:
                 return run(push_script, {"PRIOR_DIGEST": prior_digest})
 
-            # Unknown tags are recorded as absent, then the real push step publishes once.
+            # Unknown tags are recorded as absent, then the push step writes the generation ref and the tag.
             (temporary_path / "calls.log").write_text("", encoding="utf-8")
             prior_digest = record_prior(None)
             unknown = run_push(prior_digest)
@@ -1461,7 +1614,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             self.assertEqual("absent", prior_digest, message)
             self.assertEqual(0, unknown.returncode, message)
             calls = (temporary_path / "calls.log").read_text(encoding="utf-8").splitlines()
-            self.assertEqual(["push"], calls, message)
+            self.assertEqual(["gen", "push"], calls, message)
 
             # An unchanged existing tag is accepted and the publisher advances it.
             (temporary_path / "calls.log").write_text("", encoding="utf-8")
@@ -1473,7 +1626,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             )
             self.assertEqual(0, unchanged.returncode, message)
             calls = (temporary_path / "calls.log").read_text(encoding="utf-8").splitlines()
-            self.assertEqual(["push"], calls, message)
+            self.assertEqual(["gen", "push"], calls, message)
 
             # A writer moves the tag after the snapshot; the CAS check must stop before push.
             (temporary_path / "calls.log").write_text("", encoding="utf-8")
@@ -1487,7 +1640,8 @@ class WorkflowPolicyTests(unittest.TestCase):
             moved_digest = "sha256:" + hashlib.sha256(b"someone-else").hexdigest()
             self.assertIn(moved_digest, moved.stdout + moved.stderr, message)
             calls = (temporary_path / "calls.log").read_text(encoding="utf-8").splitlines()
-            self.assertEqual([], calls, message)
+            # The immutable generation ref is pushed, but the destination tag is not.
+            self.assertEqual(["gen"], calls, message)
             self.assertEqual(b"someone-else", (temporary_path / "tag").read_bytes(), message)
 
             # An authorization failure is not mistaken for an absent tag.
@@ -1497,7 +1651,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             self.assertNotEqual(0, denied.returncode, message)
             self.assertIn("unauthorized: authentication required", denied.stderr, message)
             output = (temporary_path / "github-output").read_text(encoding="utf-8")
-            self.assertNotIn("digest=", output, message)
+            self.assertNotIn("prior_digest=", output, message)
 
     def test_sandbox_image_tag_read_back_after_push(self) -> None:
         if shutil.which("bash") is None or shutil.which("sha256sum") is None:
@@ -1510,8 +1664,14 @@ class WorkflowPolicyTests(unittest.TestCase):
         manifest_bytes = json.dumps(
             {
                 "manifests": [
-                    {"digest": amd64_digest, "platform": {"architecture": "amd64"}},
-                    {"digest": arm64_digest, "platform": {"architecture": "arm64"}},
+                    {
+                        "digest": amd64_digest,
+                        "platform": {"os": "linux", "architecture": "amd64"},
+                    },
+                    {
+                        "digest": arm64_digest,
+                        "platform": {"os": "linux", "architecture": "arm64"},
+                    },
                 ]
             },
             separators=(",", ":"),

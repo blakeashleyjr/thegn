@@ -217,7 +217,7 @@ impl Cache {
             stderr: Stream::Tail { cap: 4096 },
             ..Limits::silent(Duration::from_secs(60))
         };
-        thegn_core::util::note_core_git_spawn();
+        thegn_core::util::note_core_git_spawn_at_site();
         let result = thegn_proc::run(&mut command, &limits, &AtomicBool::new(false));
         match (&result.end, &result.leader) {
             (End::LeaderExited, Leader::Reaped(status)) if status.success() => {
@@ -449,7 +449,7 @@ fn run(dir: &Path, args: &[&str], timeout: Duration) -> anyhow::Result<String> {
         stderr: Stream::Tail { cap: 4096 },
         ..Limits::silent(timeout)
     };
-    thegn_core::util::note_core_git_spawn();
+    thegn_core::util::note_core_git_spawn_at_site();
     let result = thegn_proc::run(&mut command, &limits, &AtomicBool::new(false));
     match (&result.end, &result.leader) {
         (End::LeaderExited, Leader::Reaped(status)) if status.success() => {

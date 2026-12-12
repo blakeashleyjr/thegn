@@ -49,7 +49,9 @@ receive the resolver by injection. Resolution failures MUST degrade gracefully
 silently changing identity; broker writes may choose the owner-only file
 backend). Every keyring get/set/delete and availability probe MUST have a hard
 deadline so no launch or cleanup wedges; presence caching MUST never cache a
-secret value.
+secret value. A keyring call that started but exceeded its deadline MUST be
+reported as outcome-unknown rather than unavailable or missing. Presence checks
+MUST NOT cache an outcome-unknown result as a stable absent credential.
 
 #### Scenario: One seam serves MCP and the rest of the shell
 
@@ -71,6 +73,12 @@ secret value.
 - **THEN** the broker reports it unavailable within the bounded probe deadline
   and the caller surfaces an actionable error, without hanging or resolving a
   different backend than the configured ref
+
+#### Scenario: A timed-out keyring read remains explicitly uncertain
+
+- **WHEN** a keyring read starts but does not return before its deadline
+- **THEN** the resolver and audit outcome report `outcome_unknown`, and a
+  presence check does not cache that result as a stable absence
 
 ### Requirement: Secret values never persist in config, argv, logs, or the DB
 

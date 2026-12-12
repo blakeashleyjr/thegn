@@ -417,14 +417,28 @@ pub enum MouseButton {
 impl From<MouseButton> for MouseButtons {
     fn from(button: MouseButton) -> MouseButtons {
         match button {
-            MouseButton::Button1Press | MouseButton::Button1Drag => MouseButtons::LEFT,
-            MouseButton::Button2Press | MouseButton::Button2Drag => MouseButtons::MIDDLE,
-            MouseButton::Button3Press | MouseButton::Button3Drag => MouseButtons::RIGHT,
-            MouseButton::Button4Press => MouseButtons::VERT_WHEEL | MouseButtons::WHEEL_POSITIVE,
-            MouseButton::Button5Press => MouseButtons::VERT_WHEEL,
-            MouseButton::Button6Press => MouseButtons::HORZ_WHEEL | MouseButtons::WHEEL_POSITIVE,
-            MouseButton::Button7Press => MouseButtons::HORZ_WHEEL,
-            _ => MouseButtons::NONE,
+            MouseButton::Button1Press => MouseButtons::LEFT | MouseButtons::PRESS,
+            MouseButton::Button2Press => MouseButtons::MIDDLE | MouseButtons::PRESS,
+            MouseButton::Button3Press => MouseButtons::RIGHT | MouseButtons::PRESS,
+            MouseButton::Button1Drag => MouseButtons::LEFT,
+            MouseButton::Button2Drag => MouseButtons::MIDDLE,
+            MouseButton::Button3Drag => MouseButtons::RIGHT,
+            MouseButton::Button1Release => MouseButtons::LEFT_RELEASE,
+            MouseButton::Button2Release
+            | MouseButton::Button3Release
+            | MouseButton::Button4Release
+            | MouseButton::Button5Release
+            | MouseButton::Button6Release
+            | MouseButton::Button7Release => MouseButtons::NONE,
+            MouseButton::Button4Press => {
+                MouseButtons::VERT_WHEEL | MouseButtons::WHEEL_POSITIVE | MouseButtons::PRESS
+            }
+            MouseButton::Button5Press => MouseButtons::VERT_WHEEL | MouseButtons::PRESS,
+            MouseButton::Button6Press => {
+                MouseButtons::HORZ_WHEEL | MouseButtons::WHEEL_POSITIVE | MouseButtons::PRESS
+            }
+            MouseButton::Button7Press => MouseButtons::HORZ_WHEEL | MouseButtons::PRESS,
+            MouseButton::None => MouseButtons::NONE,
         }
     }
 }

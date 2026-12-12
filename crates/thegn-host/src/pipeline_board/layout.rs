@@ -389,6 +389,7 @@ mod tests {
         model: Option<&str>,
     ) -> thegn_core::config::NamedCommand {
         thegn_core::config::NamedCommand {
+            backends: Vec::new(),
             name: name.into(),
             command: harness.unwrap_or("claude").into(),
             hints: Vec::new(),
@@ -782,7 +783,10 @@ mod tests {
             (AgentDispatchStatus::WaitingHuman, false),
             (AgentDispatchStatus::PrOpen, false),
             (AgentDispatchStatus::Merged, false),
+            (AgentDispatchStatus::Landed, false),
+            (AgentDispatchStatus::Superseded, false),
             (AgentDispatchStatus::Abandoned, false),
+            (AgentDispatchStatus::Keep, false),
             (AgentDispatchStatus::Done, false),
             (AgentDispatchStatus::Failed, false),
             (AgentDispatchStatus::Unknown, false),

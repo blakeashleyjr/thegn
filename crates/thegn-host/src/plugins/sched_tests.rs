@@ -303,7 +303,13 @@ fn resident_render_is_admitted_while_one_shot_is_busy_or_overloaded() {
     ];
     let mut schedule = build_schedule(&states, base);
     let disabled: Disabled = Arc::new(Mutex::new(BTreeSet::new()));
-    let sessions: Sessions = Arc::new(Mutex::new(BTreeMap::from([("resident".into(), resident)])));
+    let sessions: Sessions = Arc::new(Mutex::new(BTreeMap::from([(
+        "resident".into(),
+        OwnedSession {
+            generation: 1,
+            session: resident,
+        },
+    )])));
     let gate = OneShotGate::default();
 
     let busy = gate.try_begin("slow").expect("busy holder");

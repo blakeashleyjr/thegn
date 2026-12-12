@@ -6,6 +6,9 @@
 //! CI-config detection, and the log failure-scanner — all pure and testable.
 //! The async `CiProvider` trait (and the per-provider GitHub/GitLab/… impls)
 //! live in `thegn-svc`, which has the tokio/HTTP deps this crate forbids.
+//! This crate contains no transport or outbound client; provider requests are
+//! made by the service layer when CI data is refreshed or an operation is
+//! requested.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -177,16 +180,15 @@ pub fn foreign_cache_note(cached_branch: &str, current_branch: &str) -> Option<S
     })
 }
 
-/// A panel note when cached CI rows belong to a different known provider
-/// context. Unknown current contexts remain unverifiable and keep today's
-/// display behavior.
+/// A panel note when cached CI rows do not belong to a known current provider
+/// context. Unknown contexts are not treated as a match.
 pub fn foreign_context_note(cached_context: &str, current_context: Option<&str>) -> Option<String> {
-    if current_context.is_none_or(str::is_empty)
-        || cache_context_matches(cached_context, current_context)
-    {
+    if cache_context_matches(cached_context, current_context) {
         return None;
     }
-    Some(if cached_context.is_empty() {
+    Some(if current_context.is_none_or(str::is_empty) {
+        "CI provider context is unavailable; cached state is not current".into()
+    } else if cached_context.is_empty() {
         "CI cache provider is unknown; refresh pending (g)".into()
     } else {
         format!("CI cache is for {cached_context}; refresh pending (g)")
@@ -395,8 +397,8 @@ fn nonzero_exit_after(haystack: &str, phrase: &str) -> bool {
 
 // --- dispatchable workflows (trigger, Phase B) ----------------------------
 
-/// A dispatchable workflow definition (GitHub `workflow_dispatch`, GitLab
-/// pipeline schedule/trigger). Drives the trigger prompt.
+/// A dispatchable workflow definition. Drives the trigger prompt when a
+/// provider can establish that the workflow supports manual dispatch.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CiWorkflow {
     pub id: String,
@@ -404,7 +406,8 @@ pub struct CiWorkflow {
     /// Repo-relative source path, when known (`.github/workflows/ci.yml`).
     #[serde(default)]
     pub path: String,
-    /// True only when the provider reported an active manually-triggerable state.
+    /// True only when the provider verified manual dispatch support. False also
+    /// covers unknown support when the provider cannot expose trigger evidence.
     #[serde(default)]
     pub dispatchable: bool,
     #[serde(default)]
@@ -769,8 +772,14 @@ mod tests {
             foreign_context_note("github:github.com/o/a", Some("github:github.com/o/a")),
             None
         );
-        assert_eq!(foreign_context_note("anything", None), None);
-        assert_eq!(foreign_context_note("anything", Some("")), None);
+        assert_eq!(
+            foreign_context_note("anything", None).as_deref(),
+            Some("CI provider context is unavailable; cached state is not current")
+        );
+        assert_eq!(
+            foreign_context_note("anything", Some("")).as_deref(),
+            Some("CI provider context is unavailable; cached state is not current")
+        );
     }
 
     #[test]

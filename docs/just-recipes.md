@@ -66,7 +66,8 @@ list --json`, else "all open <instance> panes"). `--yes` skips the prompt;
   (status) lists such daemons. The state database schema only moves forward.
 - **Dev** goes through `scripts/dev_live.py --prebuilt <binary>`, so the new binary is
   validated against the dev config before it replaces `~/.thegn-devel/bin/thegn`.
-  `release[=VERSION]` (default) uses the same verified download. `main`, `checkout`
+  `release[=VERSION]` (default) uses the same verified download and refuses an older
+  version or a reinstall of the current version unless `--force` is passed. `main`, `checkout`
   (current branch; refuses a dirty worktree) and `<branch>` build on the remote Mac
   builder (`THEGN_REMOTE_BUILD`, default `~/.local/share/thegn-devbox/rbuild.sh`, optional).
   If that is missing or fails it asks `Mac build failed (<reason>). Build locally
@@ -215,44 +216,47 @@ Anything that compiles runs on the Mac (see the guard note below).
 
 All A/B or machine-dependent; none are in CI. They refuse a stale or debug binary via `_perf-guard`.
 
-| Recipe              | Params  | Purpose                                                               | Heavy | Status |
-| ------------------- | ------- | --------------------------------------------------------------------- | ----- | ------ |
-| `bench`             |         | Startup benchmarks with hyperfine (builds release).                   | Mac   | OK     |
-| `bench-idle`        |         | Idle CPU benchmark over a worktree fixture.                           | Mac   | OK     |
-| `bench-idle-record` |         | Record the idle reading as this machine's baseline.                   | Mac   | OK     |
-| `bench-steady`      |         | Steady-workload CPU benchmark.                                        | Mac   | OK     |
-| `bench-soak`        | `*args` | 40-worktree resource soak (children, fds, threads, read rate, RSS).   | Mac   | OK     |
-| `bench-soak-daemon` | `*args` | Soak with the pane daemon running.                                    | Mac   | OK     |
-| `bench-micro`       | `*args` | Criterion micro-benchmarks across the workspace.                      | Mac   | OK     |
-| `bench-micro-svc`   | `*args` | Git hot-path benches (`thegn-svc --bench git_hot`).                   | Mac   | OK     |
-| `perf`              |         | Umbrella: `bench`, `bench-idle`, `bench-micro`.                       | Mac   | OK     |
-| `perf-flood`        | `*args` | Switch/input latency under an output flood.                           | Mac   | OK     |
-| `perf-compare`      | `*args` | thegn vs tmux vs zellij: startup, cat/yes, idle CPU + RSS.            | Mac   | OK     |
-| `perf-echo`         | `*args` | Quiet-session key → first output p50/p95/p99 (submission, not paint). | Mac   | OK     |
-| `perf-t3`           | `*args` | Workspace-switch latency.                                             | Mac   | OK     |
-| `perf-selftest`     |         | Perf harness internals checks; part of `lint`.                        | light | OK     |
-| `_perf-guard`       |         | Private: refuse stale or debug binaries.                              | light | OK     |
-| `profile`           | `*args` | Launch under the sampling profiler.                                   | Mac   | OK     |
-| `net-trace`         | `*args` | strace the first frame and list every connect() target (Linux).       | Mac   | OK     |
+| Recipe                      | Params  | Purpose                                                               | Heavy | Status |
+| --------------------------- | ------- | --------------------------------------------------------------------- | ----- | ------ |
+| `bench`                     |         | Startup benchmarks with hyperfine (builds release).                   | Mac   | OK     |
+| `bench-idle`                |         | Idle CPU benchmark over a worktree fixture.                           | Mac   | OK     |
+| `bench-idle-many-worktrees` |         | CPU and wake ceiling plus bounded sidebar scans with 1,000 worktrees. | Mac   | OK     |
+| `bench-idle-record`         |         | Record the idle reading as this machine's baseline.                   | Mac   | OK     |
+| `bench-steady`              |         | Steady-workload CPU benchmark.                                        | Mac   | OK     |
+| `bench-soak`                | `*args` | 40-worktree resource soak (children, fds, threads, read rate, RSS).   | Mac   | OK     |
+| `bench-soak-daemon`         | `*args` | Soak with the pane daemon running.                                    | Mac   | OK     |
+| `bench-micro`               | `*args` | Criterion micro-benchmarks across the workspace.                      | Mac   | OK     |
+| `bench-micro-svc`           | `*args` | Git hot-path benches (`thegn-svc --bench git_hot`).                   | Mac   | OK     |
+| `bench-git-diff`            | `*args` | Compare gix and Git CLI working-tree status and numstat.              | Mac   | OK     |
+| `perf`                      |         | Umbrella: `bench`, `bench-idle`, `bench-micro`.                       | Mac   | OK     |
+| `perf-flood`                | `*args` | Switch/input latency under an output flood.                           | Mac   | OK     |
+| `perf-compare`              | `*args` | thegn vs tmux vs zellij: startup, cat/yes, idle CPU + RSS.            | Mac   | OK     |
+| `perf-echo`                 | `*args` | Quiet-session key → first output p50/p95/p99 (submission, not paint). | Mac   | OK     |
+| `perf-t3`                   | `*args` | Workspace-switch latency.                                             | Mac   | OK     |
+| `perf-selftest`             |         | Perf harness internals checks; part of `lint`.                        | light | OK     |
+| `_perf-guard`               |         | Private: refuse stale or debug binaries.                              | light | OK     |
+| `profile`                   | `*args` | Launch under the sampling profiler.                                   | Mac   | OK     |
+| `net-trace`                 | `*args` | strace the first frame and list every connect() target (Linux).       | Mac   | OK     |
 
 ## Release and packaging
 
 The actual release is driven by RELEASING.md and the personal `release-alpha.py`; these recipes are the local rehearsals.
 
-| Recipe                      | Params            | Purpose                                                         | Heavy              | Status  |
-| --------------------------- | ----------------- | --------------------------------------------------------------- | ------------------ | ------- |
-| `release-artifacts`         | `tag`             | Build the host archive and `.sha256` for this machine's target. | Mac                | OK      |
-| `release-verify`            | `tag [host_only]` | Validate that archive, check its interpreter, run it.           | light              | OK      |
-| `release-package-dry-run`   | `tag`             | Render package-manager inputs from synthetic archives.          | light              | OK      |
-| `release-package-validate`  | `tag assets`      | Validate and render a dir of real archives.                     | light              | OK      |
-| `rehearse-packages`         | `[deb rpm ...]`   | Rehearse deb/rpm in Debian, Ubuntu and Fedora containers.       | light (containers) | OK      |
-| `third-party-notices`       |                   | Regenerate THIRD_PARTY_NOTICES.md.                              | light              | OK      |
-| `third-party-notices-check` |                   | Fail when the notices are stale.                                | light              | OK      |
-| `macos-app`                 | `[bin dest]`      | Generate the macOS `thegn.app` launcher.                        | light              | OK      |
-| `icons`                     |                   | Re-render the owl icons from `owl.rs`.                          | light              | OK      |
-| `image-build`               |                   | Build the base sandbox image and load it into podman.           | Mac                | OK      |
-| `image-publish`             | `registry [tag]`  | Push the sandbox image for this arch to a registry.             | Mac                | OK      |
-| `fly-image-publish`         | `registry [tag]`  | Build and push the Fly boot image.                              | Mac                | UNCLEAR |
+| Recipe                          | Params            | Purpose                                                         | Heavy              | Status  |
+| ------------------------------- | ----------------- | --------------------------------------------------------------- | ------------------ | ------- |
+| `release-artifacts`             | `tag`             | Build the host archive and `.sha256` for this machine's target. | Mac                | OK      |
+| `release-verify`                | `tag [host_only]` | Validate that archive, check its interpreter, run it.           | light              | OK      |
+| `release-package-dry-run`       | `tag`             | Render package-manager inputs from synthetic archives.          | light              | OK      |
+| `release-package-validate`      | `tag assets`      | Validate and render a dir of real archives.                     | light              | OK      |
+| `rehearse-packages`             | `[deb rpm ...]`   | Rehearse deb/rpm in Debian, Ubuntu and Fedora containers.       | light (containers) | OK      |
+| `third-party-notices`           |                   | Regenerate THIRD_PARTY_NOTICES.md.                              | light              | OK      |
+| `third-party-notices-from-lock` |                   | Regenerate the notices from Cargo.lock without cargo.           | light              | OK      |
+| `third-party-notices-check`     |                   | Fail when the notices are stale.                                | light              | OK      |
+| `macos-app`                     | `[bin dest]`      | Generate the macOS `thegn.app` launcher.                        | light              | OK      |
+| `icons`                         |                   | Re-render the owl icons from `owl.rs`.                          | light              | OK      |
+| `image-build`                   |                   | Build the base sandbox image and load it into podman.           | Mac                | OK      |
+| `image-publish`                 | `registry [tag]`  | Push the sandbox image for this arch to a registry.             | Mac                | OK      |
+| `fly-image-publish`             | `registry [tag]`  | Build and push the Fly boot image.                              | Mac                | UNCLEAR |
 
 ## Live remote providers (real spend)
 
@@ -285,6 +289,7 @@ Plan-only unless explicitly armed.
 | `pipeline-tools-check` | `state_dir` | Show what a worker's login shell resolves for lint tools.    | light     | OK     |
 | `demo-script`          | `*args`     | Opt-in scripted demo (muse and a release binary).            | Mac       | OK     |
 | `demo-script-check`    |             | Hermetic validation of the demo steps.                       | light     | OK     |
+| `demo-media-check`     |             | Validate checked-in launch media dimensions and privacy.     | light     | OK     |
 | `fonts`                |             | List installed Nerd Font families.                           | light     | OK     |
 | `font`                 | `name`      | Switch the bundled alacritty profile's font.                 | light     | OK     |
 | `default`              |             | `just --list`.                                               | light     | OK     |
@@ -313,7 +318,7 @@ symbol was checked in the tree.
 - **`release`** only runs `cargo build --workspace --release`; the name reads as the release process (`release-artifacts`, `release-verify`).
 - **`verify-kani`**: its own comment says it does not compile (Kani's pinned nightly rejects `libsqlite3-sys`'s `cfg_select!`).
 - **`fly-image-publish`**, `image-build`, `image-publish`, `icons`: unreferenced by docs or CI; the Fly devbox was retired 2026-11-20 but the Fly provider image may still be wanted.
-- **Not wired into `test` or `ci`** (by design or by omission): `test-remote-selftest`, `macos-ondevice-selftest`, `plugin-conformance`, `third-party-notices-check`.
+- **Not wired into `test` or `ci`** (by design or by omission): `test-remote-selftest`, `macos-ondevice-selftest`, `plugin-conformance`, `third-party-notices-check`, `third-party-notices-from-lock`.
 
 ### Checked and fine
 

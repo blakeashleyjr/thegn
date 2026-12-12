@@ -25,6 +25,9 @@ pub struct Issue {
     #[serde(default)]
     pub labels: Vec<String>,
     pub url: String,
+    /// Repository URLs attached by the tracker integration, when available.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub integration_urls: Vec<String>,
     /// Provider-suggested branch name for this issue (e.g. `"abc-123-fix-foo"`).
     #[serde(default)]
     pub branch_hint: Option<String>,
@@ -560,7 +563,13 @@ pub enum AgentDispatchStatus {
     WaitingHuman,
     PrOpen,
     Merged,
+    /// The lane's change was integrated, closing the lane lifecycle.
+    Landed,
+    /// Another change made this lane unnecessary.
+    Superseded,
     Abandoned,
+    /// Keep the lane available after dispatch completion.
+    Keep,
     /// The worker finished cleanly (its pane exited 0). Written by the pane-exit
     /// handler.
     Done,
@@ -651,7 +660,10 @@ impl AgentDispatchStatus {
             Self::WaitingHuman => "waiting_human",
             Self::PrOpen => "pr_open",
             Self::Merged => "merged",
+            Self::Landed => "landed",
+            Self::Superseded => "superseded",
             Self::Abandoned => "abandoned",
+            Self::Keep => "keep",
             Self::Done => "done",
             Self::Failed => "failed",
             Self::Unknown => "unknown",
@@ -673,7 +685,10 @@ impl AgentDispatchStatus {
             "waiting_human" => Self::WaitingHuman,
             "pr_open" => Self::PrOpen,
             "merged" => Self::Merged,
+            "landed" => Self::Landed,
+            "superseded" => Self::Superseded,
             "abandoned" => Self::Abandoned,
+            "keep" => Self::Keep,
             "done" => Self::Done,
             "failed" => Self::Failed,
             _ => Self::Unknown,
@@ -681,12 +696,19 @@ impl AgentDispatchStatus {
     }
 
     /// Whether this is a terminal outcome — the worker is finished and its row
-    /// should not be re-dispatched. `Merged`/`Abandoned` are the human-driven
-    /// terminals; `Done`/`Failed` are the pane-exit terminals.
+    /// should not be re-dispatched. Lane dispositions (`Landed`, `Superseded`,
+    /// `Abandoned`, `Keep`) and `Merged` are terminal; `Done`/`Failed` are the
+    /// pane-exit terminals.
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Merged | Self::Abandoned | Self::Done | Self::Failed
+            Self::Merged
+                | Self::Landed
+                | Self::Superseded
+                | Self::Abandoned
+                | Self::Keep
+                | Self::Done
+                | Self::Failed
         )
     }
 
@@ -724,8 +746,9 @@ impl AgentDispatchStatus {
             Self::Running => G::DotFilled,
             Self::WaitingHuman => G::Attention,
             Self::PrOpen => G::Hex,
-            Self::Merged | Self::Done => G::Check,
-            Self::Abandoned | Self::Failed => G::Cross,
+            Self::Merged | Self::Landed | Self::Done => G::Check,
+            Self::Abandoned | Self::Superseded | Self::Failed => G::Cross,
+            Self::Keep => G::DotHollow,
             Self::Unknown => G::DotHollow,
         }
     }
@@ -764,8 +787,9 @@ impl AgentDispatchStatus {
             Self::Running => (gl.dot_filled, Hue::Teal),
             Self::WaitingHuman => (gl.attention, Hue::Amber),
             Self::PrOpen => (gl.hex, Hue::Blue),
-            Self::Merged | Self::Done => (gl.check, Hue::Green),
-            Self::Abandoned | Self::Failed => (gl.cross, Hue::Red),
+            Self::Merged | Self::Landed | Self::Done => (gl.check, Hue::Green),
+            Self::Abandoned | Self::Superseded | Self::Failed => (gl.cross, Hue::Red),
+            Self::Keep => (gl.dot_hollow, Hue::Blue),
         }
     }
 }
@@ -1207,7 +1231,10 @@ mod spec {
         AgentDispatchStatus::WaitingHuman,
         AgentDispatchStatus::PrOpen,
         AgentDispatchStatus::Merged,
+        AgentDispatchStatus::Landed,
+        AgentDispatchStatus::Superseded,
         AgentDispatchStatus::Abandoned,
+        AgentDispatchStatus::Keep,
         AgentDispatchStatus::Done,
         AgentDispatchStatus::Failed,
     ];
@@ -1228,7 +1255,10 @@ mod spec {
             ),
             (AgentDispatchStatus::PrOpen, "pr_open", G::Hex),
             (AgentDispatchStatus::Merged, "merged", G::Check),
+            (AgentDispatchStatus::Landed, "landed", G::Check),
+            (AgentDispatchStatus::Superseded, "superseded", G::Cross),
             (AgentDispatchStatus::Abandoned, "abandoned", G::Cross),
+            (AgentDispatchStatus::Keep, "keep", G::DotHollow),
             (AgentDispatchStatus::Done, "done", G::Check),
             (AgentDispatchStatus::Failed, "failed", G::Cross),
             (AgentDispatchStatus::Unknown, "unknown", G::DotHollow),
@@ -1337,6 +1367,9 @@ mod spec {
         assert!(AgentDispatchStatus::Done.is_terminal());
         assert!(AgentDispatchStatus::Failed.is_terminal());
         assert!(AgentDispatchStatus::Abandoned.is_terminal());
+        assert!(AgentDispatchStatus::Landed.is_terminal());
+        assert!(AgentDispatchStatus::Superseded.is_terminal());
+        assert!(AgentDispatchStatus::Keep.is_terminal());
         // Unknown is neither writable-active nor terminal — a read artifact.
         assert!(!AgentDispatchStatus::Unknown.is_active());
         assert!(!AgentDispatchStatus::Unknown.is_terminal());
@@ -1408,7 +1441,10 @@ mod spec {
         AgentDispatchStatus::WaitingHuman,
         AgentDispatchStatus::PrOpen,
         AgentDispatchStatus::Merged,
+        AgentDispatchStatus::Landed,
+        AgentDispatchStatus::Superseded,
         AgentDispatchStatus::Abandoned,
+        AgentDispatchStatus::Keep,
         AgentDispatchStatus::Done,
         AgentDispatchStatus::Failed,
         AgentDispatchStatus::Unknown,

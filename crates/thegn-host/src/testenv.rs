@@ -37,6 +37,12 @@ pub(crate) struct EnvVarGuard {
 #[cfg(test)]
 impl EnvVarGuard {
     pub(crate) fn set(vars: &[(&str, &str)]) -> Self {
+        Self::set_and_unset(vars, &[])
+    }
+
+    /// Set `vars` and remove `unset` (absent is not the same as empty for
+    /// `var_os` checks) under one lock acquisition.
+    pub(crate) fn set_and_unset(vars: &[(&str, &str)], unset: &[&str]) -> Self {
         let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ambient_roots = thegn_core::testenv::ambient_state_roots();
         let mut restore = Vec::with_capacity(vars.len());
@@ -45,6 +51,11 @@ impl EnvVarGuard {
             // SAFETY: the guard holds ENV_LOCK for its whole lifetime, so no
             // other ENV_LOCK-respecting test reads/writes the env concurrently.
             unsafe { std::env::set_var(k, v) };
+        }
+        for k in unset {
+            restore.push(((*k).to_string(), std::env::var_os(k)));
+            // SAFETY: as above.
+            unsafe { std::env::remove_var(k) };
         }
         Self {
             _lock: lock,
@@ -93,7 +104,12 @@ pub(crate) struct IsolatedState {
 #[cfg(test)]
 impl IsolatedState {
     pub(crate) fn new() -> Self {
-        Self::build(false, false, &[])
+        Self::build(false, false, &[], &[])
+    }
+
+    /// [`with_env`](Self::with_env), additionally removing `unset` from the env.
+    pub(crate) fn with_env_unset(extra: &[(&str, &str)], unset: &[&str]) -> Self {
+        Self::build(false, false, extra, unset)
     }
 
     pub(crate) fn with_env(extra: &[(&str, &str)]) -> Self {
@@ -110,20 +126,25 @@ impl IsolatedState {
             extra.iter().all(|(key, _)| !STATE_KEYS.contains(key)),
             "state environment keys come from the isolated root"
         );
-        Self::build(false, false, extra)
+        Self::build(false, false, extra, &[])
     }
 
     pub(crate) fn with_runtime_dir() -> Self {
-        Self::build(true, false, &[])
+        Self::build(true, false, &[], &[])
     }
 
     /// XDG state at `$HOME/.local/state`: the layout the THE-744 guard treats as
     /// the user's real state. Only for tests of that guard.
     pub(crate) fn with_real_home_layout() -> Self {
-        Self::build(false, true, &[])
+        Self::build(false, true, &[], &[])
     }
 
-    fn build(runtime_dir: bool, real_home_layout: bool, extra: &[(&str, &str)]) -> Self {
+    fn build(
+        runtime_dir: bool,
+        real_home_layout: bool,
+        extra: &[(&str, &str)],
+        unset: &[&str],
+    ) -> Self {
         let temp = tempfile::tempdir().expect("private isolated state dir");
         thegn_core::fsperm::restrict_dir_to_owner(temp.path())
             .expect("restrict isolated state dir");
@@ -155,7 +176,7 @@ impl IsolatedState {
             .map(|(key, value)| (*key, value.to_str().expect("state path is UTF-8")))
             .collect();
         strings.extend_from_slice(extra);
-        let env = EnvVarGuard::set(&strings);
+        let env = EnvVarGuard::set_and_unset(&strings, unset);
         Self { _env: env, temp }
     }
 

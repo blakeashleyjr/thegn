@@ -169,7 +169,7 @@ mod tests {
     }
 
     #[test]
-    fn dotfiles_gate_warning_reaches_the_status_line() {
+    fn dotfiles_gate_refusal_reaches_the_status_line() {
         if !crate::platform::sound_process::test_support::UNIX {
             return;
         }
@@ -183,7 +183,7 @@ mod tests {
             post_inline,
         );
         thegn_core::msg::set_tui_active(false);
-        assert!(result.is_ok());
+        assert!(result.is_err());
         assert!(drain(&mut rx).iter().any(|message| match message {
             RefreshKind::PrActionStatus(text) => text.contains("cannot create HOME"),
             _ => false,
@@ -199,6 +199,7 @@ mod tests {
         thegn_core::msg::set_tui_active(true);
         let cfg = Config {
             agents: vec![NamedCommand {
+                backends: Vec::new(),
                 name: "codex".into(),
                 command: "codex".into(),
                 hints: Vec::new(),

@@ -20,8 +20,13 @@ pub enum GatingRow<'a> {
 pub fn gating_row(rows_newest_first: &[AgentDispatch]) -> GatingRow<'_> {
     for row in rows_newest_first {
         match row.status {
-            AgentDispatchStatus::Failed | AgentDispatchStatus::Abandoned => continue,
-            AgentDispatchStatus::Done | AgentDispatchStatus::Merged => {
+            AgentDispatchStatus::Failed
+            | AgentDispatchStatus::Abandoned
+            | AgentDispatchStatus::Superseded => continue,
+            AgentDispatchStatus::Done
+            | AgentDispatchStatus::Merged
+            | AgentDispatchStatus::Landed
+            | AgentDispatchStatus::Keep => {
                 return GatingRow::Finished(row);
             }
             AgentDispatchStatus::Queued
@@ -101,7 +106,10 @@ mod tests {
             (AgentDispatchStatus::WaitingHuman, 0),
             (AgentDispatchStatus::PrOpen, 0),
             (AgentDispatchStatus::Merged, 1),
+            (AgentDispatchStatus::Landed, 1),
+            (AgentDispatchStatus::Superseded, 2),
             (AgentDispatchStatus::Abandoned, 2),
+            (AgentDispatchStatus::Keep, 1),
             (AgentDispatchStatus::Done, 1),
             (AgentDispatchStatus::Failed, 2),
             (AgentDispatchStatus::Unknown, 3),

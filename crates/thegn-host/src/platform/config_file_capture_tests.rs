@@ -27,23 +27,24 @@ fn fixture() -> tempfile::TempDir {
 }
 
 #[test]
-fn regular_files_and_symlink_targets_are_read_once_and_bounded() {
+fn regular_files_are_bounded_and_final_symlinks_are_refused() {
     let dir = fixture();
     let file = dir.path().join("config.toml");
     std::fs::write(&file, b"branch_prefix='captured/'\n").unwrap();
     symlink("config.toml", dir.path().join("relative")).unwrap();
     symlink(&file, dir.path().join("absolute")).unwrap();
-    for path in [
-        file,
-        dir.path().join("relative"),
-        dir.path().join("absolute"),
-    ] {
-        assert_eq!(
-            read(&path, thegn_core::config_budget::MAX_SOURCE_BYTES),
-            Ok(Some(b"branch_prefix='captured/'\n".to_vec()))
-        );
-    }
-    assert_eq!(read(&dir.path().join("relative"), 4), Err(Error::TooLarge));
+    assert_eq!(
+        read(&file, thegn_core::config_budget::MAX_SOURCE_BYTES),
+        Ok(Some(b"branch_prefix='captured/'\n".to_vec()))
+    );
+    assert_eq!(
+        read(&dir.path().join("relative"), 64),
+        Err(Error::FinalLinkUnsupported)
+    );
+    assert_eq!(
+        read(&dir.path().join("absolute"), 64),
+        Err(Error::FinalLinkUnsupported)
+    );
 }
 
 #[test]

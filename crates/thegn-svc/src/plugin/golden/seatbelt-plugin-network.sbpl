@@ -1,0 +1,60 @@
+(version 1)
+(deny default)
+(allow process-fork
+)
+(allow signal
+    (target same-sandbox)
+)
+(allow process-info*
+    (target same-sandbox)
+)
+(allow sysctl-read
+)
+(allow file-read* file-write-data
+    (literal "/dev/null")
+    (literal "/dev/zero")
+)
+(allow file-read*
+    (literal "/")
+    (literal "/dev/random")
+    (literal "/dev/urandom")
+    (literal "/private/var/select/sh")
+)
+(allow file-read* file-map-executable process-exec
+    (subpath "/System/Cryptexes/OS")
+    (subpath "/System/Library")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS")
+    (subpath "/bin")
+    (subpath "/nix/store")
+    (subpath "/opt/homebrew")
+    (subpath "/private/var/db/dyld")
+    (subpath "/sbin")
+    (subpath "/tmp/a\"b\\c")
+    (subpath "/tmp/write grant")
+    (subpath "/usr/bin")
+    (subpath "/usr/lib")
+    (subpath "/usr/libexec")
+    (subpath "/usr/local")
+    (subpath "/usr/sbin")
+    (subpath "/usr/share")
+)
+(allow file-write*
+    (subpath "/tmp/write grant")
+)
+(allow network-outbound
+    (remote ip "*:*")
+)
+(allow network-inbound
+    (local ip "*:*")
+)
+(allow network-bind
+    (local ip "*:*")
+)
+(allow system-socket
+)
+(allow network-outbound
+    (literal "/private/var/run/mDNSResponder")
+)
+(allow mach-lookup
+    (global-name "com.apple.dnssd.service")
+)

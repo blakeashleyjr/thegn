@@ -9,6 +9,35 @@ gracefully across the available container/sandbox runtimes.
 
 ## Requirements
 
+### Requirement: Escape hatches are owner-controlled and visible
+
+Sandbox weakening settings SHALL be controlled by trusted owner configuration
+or an explicit owner launch choice. Repo overlays SHALL NOT disable the
+sandbox, choose a host backend, lower the isolation floor, select the open
+profile, add environment passthrough, or apply mounts without trust approval.
+Pane process environment overlays SHALL NOT carry `THEGN_SANDBOX_*` controls
+into nested thegn processes. `thegn doctor` and `thegn doctor --json` SHALL
+list active configured escape hatches, and the active tab bar SHALL mark an
+observed host launch as `(host!)` while leaving never-launched panes unknown.
+
+#### Scenario: Repo overlay requests escape hatches
+
+- **WHEN** a repo overlay requests disabled containment, a host backend, a
+  weaker floor/profile, extra mounts, or environment passthrough
+- **THEN** the request is denied or held behind trust approval and does not
+  weaken the trusted sandbox configuration
+
+#### Scenario: Pane environment carries sandbox controls
+
+- **WHEN** a pane launch environment includes a `THEGN_SANDBOX_*` variable
+- **THEN** the PTY spawn boundary removes it before starting the child process
+
+#### Scenario: Owner escape hatch is active
+
+- **WHEN** the owner configuration enables an escape hatch
+- **THEN** doctor identifies the active hatch as a warning, and an observed
+  host launch is shown as `(host!)` in the active tab bar
+
 ### Requirement: Graceful backend selection
 
 The default backend chain SHALL be `podman-rootless` -> `podman-rootful` ->
@@ -43,6 +72,111 @@ entered, never what was requested.
   the opt-outs named: `isolation_floor = "off"`, `enabled = false`,
   `backend = "none"`, or run on host
 
+#### Scenario: Doctor gives a macOS-valid floor remedy
+
+- **WHEN** `thegn doctor` reports a missed `shared-kernel` floor on macOS
+- **THEN** its advice names Apple `container`, podman with `podman machine`,
+  or Docker Desktop as a supported local remedy
+- **AND** the advice does not recommend Linux-only `bwrap`
+
+#### Scenario: Terminal backend miss uses the sandbox halt route
+
+- **WHEN** a standalone terminal requests a sandbox backend but no configured
+  backend is usable, and its floor refuses a host process
+- **THEN** launch preparation returns a typed `SandboxHalt` naming the requested
+  backend and the available install/start fixes
+- **AND** the terminal pane does not receive a host launch spec
+
+#### Scenario: Clean host with no backend names the fix and offers run on host
+
+- **WHEN** a local launch halts because no backend is ready on the host (for
+  example a fresh Mac without Apple `container`, podman or docker), under any
+  `failover` mode
+- **THEN** the halt names the backends thegn can use and the install/start
+  command for each (on macOS `brew install podman && podman machine init &&
+podman machine start`, or Apple `container`), the modal offers `[h] run on
+host` with the caveat that the pane runs with no sandbox, the choice pins
+  that worktree or path-less terminal group for the current session, and nothing
+  is persisted
+- **AND** `thegn doctor` reports the same missing-backend fix on its
+  containment row
+
+#### Scenario: Doctor names absent local tools
+
+- **WHEN** `thegn doctor` runs with sandbox runtimes, SSH, or Nix unavailable
+- **THEN** its core dependencies section names each absent local tool — podman,
+  docker, bwrap, systemd-run, ssh, nix, and git — and gives an install hint
+  without exposing a spawn error or panicking
+
+#### Scenario: Required missing launch executable halts with an install hint
+
+- **WHEN** a launch requires a local sandbox runtime, SSH client, or Git for
+  remote worktree sync and that executable is missing
+- **THEN** the launch returns a typed sandbox halt naming the missing executable
+  and an install hint, without exposing a raw spawn error or silently starting
+  an unintended host shell
+
+#### Scenario: SSH env host without a container runtime names backend none
+
+- **WHEN** an `[env.<name>] placement = "ssh"` launch halts because no
+  container runtime was found on the remote host
+- **THEN** the halt names `[env.<name>.sandbox] backend = "none"` with the
+  caveat that the pane runs with no sandbox, the modal offers `[h] run on host`,
+  and that choice runs the pane bare on the ssh host (never as a local shell)
+  for the current session only, with nothing persisted
+- **AND** `thegn doctor` lists each such ssh env with bounded probes for
+  reachability, `mosh-server`, `dtach` and a container runtime
+
+#### Scenario: SSH env without a usable persistence transport warns before refusing a pane
+
+- **WHEN** `thegn doctor` probes a reachable SSH env without `dtach`, and the
+  env is not configured to use an available `mosh-server`
+- **THEN** doctor warns that the SSH pane will be refused and names
+  `brew install dtach`, `apt install dtach`, or installing `mosh-server` and
+  setting `transport = "mosh"` as fixes
+
+#### Scenario: SSH pane refuses when neither persistence tool is available
+
+- **WHEN** an SSH pane cannot use `dtach` and cannot start `mosh-server`
+- **THEN** the launch prints an actionable warning and exits before running
+  the remote command
+
+#### Scenario: SSH pane persistence is scoped to its connection target
+
+- **WHEN** two SSH placements launch the same backend command through different
+  connection settings, such as different ports, jump hosts, identities, or SSH
+  config files
+- **THEN** each placement uses a distinct dtach session so reattaching one
+  target cannot attach to the other target's pane
+
+#### Scenario: Remote parity recognizes SSH environments
+
+- **WHEN** the remote parity harness preflights an `[env.<name>]` with
+  `placement = "ssh"`
+- **THEN** `thegn doctor --json` includes a `remote_live` row with provider
+  `ssh`, and the harness runs its remote commands through that environment's
+  configured SSH target without treating it as a provider-ledger sandbox
+
+### Requirement: TUI parity probe reports skipped runs consistently
+
+The remote TUI parity probe SHALL retain JSON status `SKIP` when no known shell
+prompt appears before its deadline or when the prompt appears but the ready
+command does not run. By default, `SKIP` SHALL exit successfully. With
+`--require-prompt`, every `SKIP` SHALL exit nonzero. The JSON status SHALL
+remain `SKIP` in both modes. `PASS` SHALL exit successfully and `FAIL` SHALL
+exit nonzero.
+
+#### Scenario: A no-prompt run is optional by default
+
+- **WHEN** the probe times out before a known shell prompt appears
+- **THEN** its JSON status is `SKIP` and its exit code is zero
+
+#### Scenario: Strict mode rejects every skipped run
+
+- **WHEN** `--require-prompt` is enabled and the probe reports `SKIP`, either
+  because no prompt appeared or because the ready command did not run
+- **THEN** its JSON status remains `SKIP` and its exit code is nonzero
+
 #### Scenario: Chain without host refuses
 
 - **WHEN** no backend is runnable and the configured `backend_chain` does not name `host`
@@ -60,6 +194,57 @@ entered, never what was requested.
   `off`) and a terminal tab's backend pick cannot be honoured
 - **THEN** the launch is labelled `host`, is flagged as degraded, and carries a warning naming the
   backend that was unavailable
+
+### Requirement: Provider panes need no remote preinstall
+
+Sprites SHALL use the host's bundled static `thegn-musl` resident bridge,
+upload it to a digest-addressed path through a staged file, verify its SHA-256
+before publishing it, and verify it again before every launch. Vercel SHALL
+run its bridge through the host-side `vercel-exec` and provider exec API,
+without installing a resident executable in the sandbox.
+
+#### Scenario: A fresh Sprites sandbox gets a verified bridge on demand
+
+- **WHEN** a Sprites pane opens in a fresh sandbox and the host has the bundled
+  static bridge
+- **THEN** the bridge is uploaded and verified without any manual remote
+  install, and it does not run when its digest does not match
+
+#### Scenario: A fresh Vercel sandbox needs no resident executable
+
+- **WHEN** a pane opens in a fresh Vercel sandbox
+- **THEN** `vercel-exec` uses the provider API without preinstalling or retaining
+  a bridge executable in the sandbox
+
+### Requirement: Autonomous workers use one credential-free boundary
+
+Issue, merge, PR, CI, and review handoffs SHALL use the shared autonomous
+worker profile by default: credential-free environment, sealed HOME, no
+network, exact task-worktree filesystem scope plus immutable tooling, and a
+minimum `shared-kernel` isolation floor with fail-closed admission. Host HOME,
+credential files, Git global/system config, agent/keychain/control sockets,
+cloud/container credential paths, proxy tokens, unrelated repositories, and
+runtime state SHALL not be inherited. Prompt fields and checked-out content
+SHALL be treated as hostile data and SHALL not change the profile.
+
+#### Scenario: Autonomous worker has no ambient host channels
+
+- **WHEN** an autonomous handoff is admitted with default policy
+- **THEN** the worker sees only its task worktree and immutable tooling, cannot
+  reach host HOME, credential/config directories, control sockets, or network,
+  and Git uses isolated config with credential helpers disabled
+
+#### Scenario: Missing isolation holds the handoff
+
+- **WHEN** the required autonomous profile or minimum isolation floor cannot be
+  established on Unix, Windows, local, SSH, provider, or degraded paths
+- **THEN** the handoff is held as infrastructure and no host fallback runs
+
+#### Scenario: Opt-out is explicit
+
+- **WHEN** a trusted operator explicitly disables the worker sandbox or floor
+- **THEN** the run is marked as a degraded credential-free host path and the
+  opt-out cannot be supplied by checked-out repository content
 
 ### Requirement: Portable sandbox intents use a pinned, path-free wire
 
@@ -95,6 +280,63 @@ A sandboxed worktree SHALL remain on the host filesystem and MUST be bind-mounte
 - **THEN** the worktree is bind-mounted at its real path and git status/diff read
   from the host see the same working tree the sandboxed process edits
 
+### Requirement: Live directly managed OCI containers require a verified worktree owner
+
+Before reusing or replacing a running non-Apple OCI sandbox container that
+thegn manages directly, thegn SHALL verify that its `thegn.worktree` label
+matches the versioned digest of the requested sandbox's encoded worktree path.
+A foreign, missing, or unreadable owner SHALL cause launch refusal while
+leaving the live container untouched. Legacy containers without an owner label
+require explicit migration. Compose-managed and Apple containers remain outside
+this guarantee; Compose has a separate lifecycle path, and Apple's runtime has
+no verified label interface.
+
+The `thegn.policy` reuse label SHALL cover every static input that changes
+container isolation, including the host home root used to derive sealed-home
+masking. Secret per-launch environment values and the container locator SHALL
+remain outside the fingerprint.
+
+#### Scenario: A colliding name points to another worktree
+
+- **WHEN** a running container has matching mounts and policy but its owner
+  label names a different worktree
+- **THEN** the launch is refused before reuse and the running container remains
+  untouched
+
+#### Scenario: A directly managed legacy container has no owner label
+
+- **WHEN** a running, directly managed non-Apple container has no readable
+  worktree owner label
+- **THEN** the launch is refused and the container is retained for explicit
+  migration
+
+#### Scenario: Sealed home root changes
+
+- **WHEN** a retained OCI container was created with a different sealed host
+  home root than the current launch
+- **THEN** the policy fingerprint differs and the container is recreated
+
+### Requirement: Projection transports have bounded process ownership
+
+SSHFS mount and unmount commands and remote sync transports SHALL run through
+the shared bounded subprocess runner, with a finite deadline, concurrently
+drained bounded diagnostics, and process-tree termination on timeout or
+cancellation. Projection transport commands SHALL refuse to start on platforms
+where the runner cannot terminate the whole process tree.
+
+#### Scenario: A descendant holds a projection pipe open
+
+- **WHEN** an SSHFS or rsync command exits while a descendant retains a captured pipe
+- **THEN** the projection operation returns within its configured deadline and does not
+  wait indefinitely for EOF
+
+#### Scenario: The platform cannot terminate a projection process tree
+
+- **WHEN** a projection transport is requested on a platform without whole-tree
+  termination support
+- **THEN** the command is refused before spawn and reports that bounded process-tree
+  termination is unavailable
+
 ### Requirement: Sandboxing is per-worktree
 
 Isolation SHALL be configurable per worktree and MUST NOT be a single global setting for the whole session.
@@ -120,6 +362,28 @@ A sandboxed worktree process SHALL see the shared `<git-common>/config` mounted 
   shared config
 - **THEN** the write fails by design
 
+### Requirement: Host-executed agent config stays read-only in sandboxes
+
+For local agent placements, listed executable-config entries in the agent's
+config home SHALL be pinned read-only after writable config-home mounts are
+composed. Missing entries SHALL be created once during launch admission: files
+use valid empty format contents and mode `0600`, and directories use mode
+`0700`. A symlinked entry or an entry that cannot be created SHALL be reported
+and omitted from the pin plan; under the default `standard` accident guard the
+launch proceeds. Remote placements SHALL NOT create local placeholders.
+
+#### Scenario: Missing host executable config is prepared and pinned
+
+- **WHEN** a local agent placement admits a launch with a missing listed
+  executable-config entry
+- **THEN** thegn creates it once with valid empty contents and pins it read-only
+  after the writable config-home mount, and reports the creation
+
+#### Scenario: Symlinked executable config is unpinnable
+
+- **WHEN** a listed executable-config entry is a symlink
+- **THEN** thegn reports it and does not pin it
+
 ### Requirement: Sealed profiles hide the host HOME
 
 The `sealed` and `sealed-tunnel` profiles SHALL NOT expose the ambient host
@@ -143,11 +407,26 @@ launch with a warning and report host-process isolation. Compose-backed OCI
 launches SHALL also be refused before Compose inspection or
 launch side effects whenever the resolved spec requests restrictions Compose
 does not apply: read-only root, no-new-privileges, PID or per-pane resource
-limits, dropped capabilities, sealed home, host or disabled networking,
+limits (CPU, memory, `memory_high`, or `memory_swap`), dropped capabilities,
+sealed home,
+host or disabled networking,
 hostname filters, egress policy, a custom OCI runtime, or a VPN. A Compose
-recipe with none of those unsupported requests remains launchable. A kept OCI
-container SHALL be reused for a sealed spec only when it
-carries `thegn.seal_home=1` and binds exactly the required mounts, and a
+recipe that requests capability additions, port mappings, GPU access, or
+`[sandbox] volumes` SHALL also be refused because Compose launch does not apply
+those resolved `SandboxSpec` fields. These refusals apply before Compose
+inspection or launch side effects. A Compose recipe with none of those
+unsupported requests remains launchable as an explicit lower-trust escape
+hatch. For a local Compose placement, before `up` thegn SHALL also refuse an
+effective service environment that restores a key in the resolved
+`SandboxSpec::env_block`; the check SHALL use the same resolved Compose model
+that is pinned for launch. If that model cannot be inspected while blocked
+keys are configured, launch SHALL be refused. Remote Compose placements remain
+unverified and SHALL be reported as host-process isolation. For local Compose,
+runtime inspection SHALL attest every container ID returned by the project
+listing before the requested isolation class is reported; missing, extra, or
+mismatched inspected IDs SHALL downgrade the report to host-process isolation.
+A kept OCI container SHALL be reused for a sealed spec only when it carries
+`thegn.seal_home=1` and binds exactly the required mounts, and a
 non-sealed spec SHALL NOT reuse a sealed container. The devenv `/nix` bind SHALL
 be tolerated only when the current spec would itself emit it. Apple containers
 carry no label, so their reuse is judged on mounts alone, and a sealed Apple
@@ -165,10 +444,30 @@ false` (the user's explicit choice) the profile is not enforced and `thegn
 doctor` SHALL say so. The read-write automatic caches remain an integrity (not
 confidentiality) exposure.
 
+Before provider sync or projection effects, launch admission SHALL validate the
+fully composed systemd mount plan, including paths contributed after initial
+candidate resolution. A path systemd cannot encode safely (including `%`
+specifiers, whitespace, quotes, backslashes, or `:`) SHALL refuse the candidate
+before those data effects.
+
+When `on_error = "fail"`, a VPN plan that the resolved backend or mode cannot
+attach SHALL be refused before provider sync or remote worktree transfer.
+
 #### Scenario: Credentials are unreadable in a sealed bwrap sandbox
 
 - **WHEN** a sealed bwrap sandbox runs with canary files under `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh` and thegn state
-- **THEN** none are readable or copyable into the worktree, while the allowlisted `~/.gitconfig`, the worktree and git still work
+- **THEN** none are readable or copyable into the worktree, the host Git
+  configuration remains hidden, and the worktree is usable with repo-local Git
+  configuration
+
+#### Scenario: Standard panes hide credentials and sibling repositories
+
+- **WHEN** a standard pane runs with canary files under `~/.ssh`, `~/.aws`,
+  `~/.config/gh`, `~/.gnupg`, `~/.keychain`, other thegn profile directories,
+  and a sibling repository, plus readable canaries in the active thegn and
+  Claude profiles
+- **THEN** those paths are invisible while the active profiles stay readable,
+  writes outside the worktree fail, and writes inside the worktree succeed
 
 #### Scenario: A backend that cannot hide HOME is refused
 
@@ -315,22 +614,65 @@ provisioning env rides the ssh transport's stdin.
 - **WHEN** the attach bridge finds no usable ledger record for an instance
 - **THEN** it re-resolves the IP via the vendor API and re-persists the record
 
+### Requirement: Provider exec resolves the worktree's configured environment
+
+`vercel-exec` SHALL resolve a sandbox to the Vercel environment selected by
+the worktree that owns its ledger record. The environment name, rather than a
+token fingerprint, SHALL select the provider configuration so projects that
+share a team and token remain distinct. `sprite-exec` SHALL use that worktree
+environment to disambiguate multiple environments matching the sandbox's
+ledger account. If ownership cannot be resolved, the bridge SHALL refuse and
+name `thegn env set <name> --worktree <path>` as the fix.
+
+#### Scenario: Two Vercel projects share a token
+
+- **WHEN** two Vercel environments use the same team and API token but have
+  different project IDs, and each sandbox is ledger-bound to its worktree
+- **THEN** each `vercel-exec` call uses the environment selected by its owning
+  worktree
+
+#### Scenario: Vercel sandbox owner is unknown
+
+- **WHEN** multiple Vercel environments are configured and the sandbox's
+  ledger owner cannot be mapped to a selected environment
+- **THEN** `vercel-exec` refuses and tells the user to bind the worktree with
+  `thegn env set <name> --worktree <path>`
+
+#### Scenario: Sprites environments share an account
+
+- **WHEN** multiple Sprites environments match a sandbox's ledger account
+  and the owning worktree has a selected Sprites environment
+- **THEN** `sprite-exec` uses that environment; when the worktree selection
+  cannot disambiguate the matching environments, it refuses and names the
+  worktree binding command
+
 ### Requirement: VPS instances are leak-safe by construction
 
 thegn SHALL write an intent record to the local instance ledger **before**
 the create API call and finalize it (instance id, IP) after; every destroy
-SHALL retry transient vendor errors and clear the record. A label-scoped reaper
-(instances labeled as thegn-managed **and** created by this host) SHALL
-destroy unledgered instances past a grace age, drop ledger records with no live
-instance, and enforce the env's `max_lifetime_secs` ceiling. Creates MUST be
-refused beyond the env's `max_instances` cap (default 5).
+SHALL retry transient vendor errors and clear the record. A provider-list
+reaper SHALL treat labels as candidate locators only. It SHALL destroy a
+resource only when a readable local ledger record exists and its provider kind
+and immutable object id match the listed resource.
+Missing or unreadable records, and legacy instances carrying only `tg-host`,
+SHALL be quarantined regardless of age. The reaper drops ledger records with
+no live instance only after a complete provider inventory, and enforces the
+env's `max_lifetime_secs` ceiling. Creates MUST be refused beyond the env's
+`max_instances` cap (default 5).
 
-#### Scenario: A crash between create and record cannot leak
+#### Scenario: Missing ledger state cannot authorize deletion
 
-- **WHEN** the process dies after the create POST but before the ledger record
-  is finalized
-- **THEN** a later reaper pass finds the labeled instance without a ledger
-  record and destroys it once it exceeds the grace age
+- **WHEN** a provider instance has this controller's label but no readable
+  ledger record, regardless of its age
+- **THEN** a reaper pass quarantines it for reconciliation and does not delete
+  it
+
+#### Scenario: Legacy host labels are quarantined
+
+- **WHEN** a provider instance has the legacy `tg-host` label but no controller
+  id, including when a matching local ledger row exists
+- **THEN** the reaper retains it for manual reconciliation and does not delete
+  it
 
 #### Scenario: Another host's instances are never reaped
 
@@ -342,6 +684,33 @@ refused beyond the env's `max_instances` cap (default 5).
 - **WHEN** the ledger already holds `max_instances` managed instances
 - **THEN** a further create fails with an actionable error instead of minting
   another billing instance
+
+#### Scenario: An ambiguous create cannot be retried as a duplicate
+
+- **WHEN** a VPS or Fly name already has a ledger record, including a
+  `creating` record left by a lost provider response
+- **THEN** a new create with that name is refused until reconciliation or
+  destruction settles the existing record
+
+### Requirement: Vercel capacity refusals identify their holders
+
+When a Vercel `max_instances` cap is full, the refusal SHALL list each known
+holding sandbox by name, worktree, recorded state, and age, and SHALL give the
+command `thegn env down --worktree <path>` to free a slot. Stopped or parked
+sandboxes SHALL continue to count toward the cap until their ledger records are
+removed. A worktree that is unavailable from local or remote inventory SHALL be
+identified as unknown rather than guessed.
+
+#### Scenario: A full Vercel cap names its holders
+
+- **WHEN** the managed sandbox ledger already holds `max_instances` records
+- **THEN** a further create is refused with the holder details and exact
+  worktree-scoped teardown command
+
+#### Scenario: Parked Vercel sandboxes retain their slots
+
+- **WHEN** a managed Vercel sandbox is stopped or parked
+- **THEN** it continues to count toward `max_instances` until destroyed
 
 ### Requirement: VPS envs have no checkpoint semantics; speed comes from baked images
 
@@ -365,6 +734,13 @@ later provisions boot from the baked image.
 - **WHEN** `thegn env image-bake` finishes — successfully or not
 - **THEN** the bake instance is destroyed, and on success the snapshot template
   line is printed for the env config
+
+#### Scenario: image-bake refuses an unverified shutdown
+
+- **WHEN** the provider's shutdown poll is malformed, unknown, transitional, or
+  still reports the source running
+- **THEN** the bake does not start snapshot creation until a poll explicitly
+  reports the source stopped
 
 ### Requirement: DigitalOcean is a commodity-VPS provider kind
 
@@ -444,6 +820,10 @@ whose create crashed between the intent write and finalize.
 - **WHEN** a Fly `creating` ledger record is older than the stale-creating grace
   age (the create crashed before finalize)
 - **THEN** the Fly reaper best-effort destroys the app and drops the record
+- **AND** when the create response ID was not persisted, the reaper verifies a
+  sole managed Machine with the expected sandbox name, controller metadata,
+  and provider creation time before cleanup; missing or ambiguous evidence is
+  quarantined without lifecycle calls
 
 ### Requirement: Provider secrets resolve through a layered store
 
@@ -663,6 +1043,36 @@ via an implicit anonymous host whose install consent is `never`.
 - **THEN** sandboxes spawn as before, with no runtime installation ever
   attempted on that machine
 
+### Requirement: SSH worktree commits can be pulled back and cleaned up
+
+For an SSH env whose worktree is recorded at a remote path, `thegn env pull`
+SHALL fetch the remote branch and fast-forward the local lane branch only when
+the remote head is a descendant and the local checkout is clean. A divergent
+or locally dirty checkout SHALL be retained in a scratch ref and reported
+without moving the lane branch. `thegn env down` SHALL use the same pull gates,
+retain the remote directory when the pull cannot safely advance the local
+branch, and otherwise remove the remote directory and clear its recorded
+location so a later `env up` can seed it again.
+
+#### Scenario: Pull commits from an SSH worktree
+
+- **WHEN** an SSH worktree has a commit absent from its local lane branch and
+  that commit descends from the local tip
+- **THEN** `thegn env pull` fast-forwards the local lane branch to that commit
+
+#### Scenario: SSH teardown preserves a divergent worktree
+
+- **WHEN** the remote SSH worktree has diverged from the local lane branch
+- **THEN** `thegn env down` reports the divergence and keeps the remote
+  directory for reconciliation
+
+#### Scenario: SSH teardown removes a pulled worktree
+
+- **WHEN** the remote SSH worktree is up to date or fast-forwards the local
+  lane branch
+- **THEN** `thegn env down` reports the pull result and whether the remote
+  directory was removed, and clears the recorded remote location
+
 ### Requirement: Host state is inspectable and failures are actionable
 
 thegn SHALL surface each host's state (state-machine position, runtime info,
@@ -714,6 +1124,22 @@ setup when it declares versions, else a synthesized nix devshell warmed into
 the host's shared /nix volume — with `[toolchain]` config controlling the
 mode and per-language package sets.
 
+Synthesized devshell materialization SHALL acquire an exclusive per-digest
+lease before inspecting or publishing cache contents. Lease acquisition SHALL
+be bounded and portable across supported host shells; a busy, invalid, or
+symlinked lease SHALL fail provisioning rather than permit an unserialized
+build. The lease SHALL be released on normal exit and handled signals.
+The ready marker SHALL bind the exact synthesized `flake.nix` and
+`flake.lock` bytes as well as the content digest. Pane-entry reuse checks SHALL
+fail closed when either file is missing, symlinked, or changed since the
+generation was warmed.
+
+The synthesized-cache identity SHALL be versioned and hash the exact generated
+flake bytes together with the package-admission policy and Nix invocation
+choices. The flake bytes SHALL continue to bind the nixpkgs input and supported
+system matrix. Identity fields SHALL be length-delimited before hashing so
+different field boundaries cannot produce the same encoded input.
+
 #### Scenario: A python repo without nix gets a devshell
 
 - **WHEN** a worktree of a repo with only `pyproject.toml` opens on a Ready
@@ -742,6 +1168,14 @@ blocking the pane).
 - **THEN** the agents' host config/credential files are present in the
   container home and the shell uses the user's dotfiles per strategy
 
+#### Scenario: Remote agent settings do not advertise an unusable thegn MCP
+
+- **WHEN** a Sprites or Vercel environment syncs agent settings during
+  provisioning
+- **THEN** thegn removes only its marked MCP entries because the in-environment
+  agent has no scoped control endpoint; the host remains responsible for
+  dispatch and reporting, and user-owned MCP entries are preserved
+
 ### Requirement: Sprite checkpoints are captured and spares recycle in place
 
 thegn SHALL persist the checkpoint id created at the end of sprite
@@ -769,7 +1203,16 @@ The effective sandbox for a worktree SHALL be resolved by clamping the repo-root
 (global config plus the active profile overlay). The repo layer, being the
 least-trusted authorship layer, MAY only _request within_ the trusted bound: a
 constraint field may tighten but never weaken, and a field the repo may not set
-is dropped. Every denial MUST be surfaced (a log line, plus a deduped
+is dropped. Every sandbox overlay key, including environment passthrough,
+egress, nested Git policy and placement selectors, MUST have an explicit
+repo-layer classification; adding a key without a classification MUST fail
+the classification audit. Trusted owner configuration such as
+`[workspace.<slug>]` remains trusted and may grant policy (for example, extra
+workspace mounts); it is not controlled by the repository's `.thegn.*` file.
+The repository's top-level `env` selector MAY name a globally configured
+environment only when its resulting sandbox does not weaken the clamped base;
+otherwise the selector is denied and the configured default is used.
+Every denial MUST be surfaced (a log line, plus a deduped
 notification and status on the launch path) and MUST NOT halt the worktree —
 resolution continues with the clamped sandbox. The named-env `[env.<name>]
 sandbox` overlay is globally defined (trusted) and applies unclamped on top of
@@ -1087,9 +1530,12 @@ thegn SHALL support NixOS on machine0: an env MAY set
 `template = "nixos-25-11-loaded"` (or any machine0 NixOS image) and a
 `provision_flake` ref. After the VM is RUNNING and reachable, thegn SHALL apply
 the flake with `nixos-rebuild switch --flake <ref>` over ssh (there is no
-provider tool for provisioning). A local `path#attr` ref SHALL be uploaded to the
-VM first and rebuilt from the uploaded directory; a flake URL SHALL be applied
-verbatim. A failed apply SHALL fail create loudly and leave the VM for debugging.
+provider tool for provisioning). A local flake SHALL use an absolute path, be
+resolved to its canonical root, and be uploaded to the VM before rebuilding.
+Remote refs SHALL use a supported `github:`, `gitlab:`, or `sourcehut:` source
+with a 40- or 64-digit hexadecimal revision; mutable branches, tags, and
+unrecognized ref forms SHALL be rejected before deployment. A failed apply
+SHALL fail create loudly and leave the VM for debugging.
 
 #### Scenario: A NixOS env applies its flake on create
 
@@ -1103,6 +1549,12 @@ verbatim. A failed apply SHALL fail create loudly and leave the VM for debugging
 
 - **WHEN** `provision_flake` is empty
 - **THEN** create performs no `nixos-rebuild` step and returns the running VM
+
+#### Scenario: Mutable or ambiguous flake refs are refused
+
+- **WHEN** a machine0 `provision_flake` uses a relative local path, an unpinned
+  remote branch or tag, or an unsupported remote URL
+- **THEN** provisioning fails before upload or `nixos-rebuild`
 
 ### Requirement: machine0 supports snapshots and scale-to-zero
 
@@ -1165,6 +1617,30 @@ The control plane MUST remain ssh (mosh cannot pipe non-interactive commands).
 - **WHEN** a machine0 pane opens with the default `transport = "mosh"`
 - **THEN** it attaches over mosh if the VM has `mosh-server` (and the host has
   `mosh`), otherwise it transparently falls back to ssh — never failing the pane
+
+### Requirement: SSH-placement mosh panes fall back to ssh when mosh cannot start
+
+thegn SHALL wrap an ssh-placement interactive pane whose transport is mosh in a
+local fallback that captures mosh's stderr. When mosh exits non-zero and its
+output shows the remote `mosh-server` is missing (`mosh-server: command not
+found` and the other shells' wordings) or that no server startup message
+arrived, the pane SHALL replay that diagnostic, print one notice line (for a
+missing server: how to install mosh, or set `transport = "ssh"`), and continue
+as the plain-ssh pane for the same remote command. Any other mosh failure SHALL
+keep mosh's exit status. A pane's last-error status SHALL skip sshd login
+banners and thegn's fallback notice, showing the last real diagnostic line.
+
+#### Scenario: A host without mosh-server still gets a shell
+
+- **WHEN** a pane opens with `transport = "mosh"` on a host lacking
+  `mosh-server`
+- **THEN** the pane shows mosh's diagnostic and a one-line install notice, then
+  runs the same remote shell over `ssh -t` instead of crash-looping
+
+#### Scenario: Last error skips the login banner
+
+- **WHEN** a remote pane keeps crashing and its output ends with `Last login:`
+- **THEN** the status names the last diagnostic line before the banner
 
 ### Requirement: Tailnet host discovery is a provider seam
 
@@ -1453,11 +1929,12 @@ runtime's verbs in order to clear the mark.
 
 thegn SHALL treat an env pair whose value equals the launcher's own environment
 as a host-sourced secret and MUST NOT place its value in any argv, local or
-remote. Delivery SHALL use the strongest carrier the placement has: a 0600
-`EnvironmentFile` for local OCI and systemd launches, the control process's
-stdin for stdin-capable remote OCI placements (ssh and Kubernetes), and no
-delivery at all for a placement that has neither. Omission MUST be reported with
-the secret keys only; a value MUST NOT appear in a warning, error or log line,
+remote. Delivery SHALL use the strongest carrier the placement has: inherited
+stdin for Unix local OCI and stdin-capable remote OCI placements (ssh and
+Kubernetes), a 0600 `EnvironmentFile` for systemd and platforms without that
+OCI carrier, and no delivery at all for a placement that has neither. Omission
+MUST be reported with the secret keys only; a value MUST NOT appear in a warning,
+error or log line,
 including runtime stderr.
 
 Before any stdin-delivered env payload is written, thegn SHALL validate every
@@ -1471,8 +1948,9 @@ pairs whose values are absent from the host environment (for example
 #### Scenario: Local launch keeps a passthrough token off argv
 
 - **WHEN** a local OCI or systemd pane inherits a host token through env passthrough
-- **THEN** the value is delivered through a private env-file and does not appear
-  in the launch argv
+- **THEN** the value does not appear in the launch argv; Unix OCI delivers it
+  through stdin as `/dev/stdin`, while systemd and platforms without that carrier
+  use a private env-file
 
 #### Scenario: Remote stdin carrier is used when available
 
@@ -1506,3 +1984,67 @@ pairs whose values are absent from the host environment (for example
 
 - **WHEN** `thegn env up` runs without a terminal or with `--wait`
 - **THEN** it returns only after every step finished
+
+### Requirement: Warm-pool claims publish only after setup succeeds
+
+Before publishing a claimed warm-pool spare to a worktree, thegn SHALL require
+the requested branch checkout and local parity transfer to succeed. A failed or
+nonzero checkout, or a failed parity transfer, SHALL quarantine the spare and
+leave the worktree unbound so the caller can provision a fresh sandbox.
+
+#### Scenario: Branch checkout fails during claim
+
+- **WHEN** the provider cannot check out the worktree branch in a claimed spare
+- **THEN** the spare is quarantined, the claim is not published, and the caller
+  falls back to fresh provisioning
+
+#### Scenario: Local parity fails during claim
+
+- **WHEN** local parity cannot be applied to a claimed spare
+- **THEN** the spare is quarantined, the claim is not published, and the caller
+  falls back to fresh provisioning
+
+### Requirement: Workspace env selection preserves an explicitly configured local main env
+
+Environment selection precedence SHALL be worktree > workspace > repo `.thegn.toml` > configured default. When `sandbox.main_env` names a local env and the main checkout has no worktree env selection, `thegn env set <remote> --workspace` SHALL record `main_env` for the main checkout while linked worktrees inherit the workspace env. The command SHALL report the count of registered existing worktrees without their own env selection and require confirmation when that count is nonzero; `--yes` SHALL allow non-interactive confirmation.
+
+#### Scenario: Remote workspace selection keeps the main checkout local
+
+- **WHEN** `sandbox.main_env` names a local env and the user selects a remote env for the workspace
+- **THEN** the main checkout resolves to `main_env` and a linked worktree without an explicit selection resolves to the remote workspace env
+
+#### Scenario: Workspace selection reports affected worktrees
+
+- **WHEN** `thegn env set <remote> --workspace` has registered worktrees without their own env selection
+- **THEN** it prints how many existing worktrees will inherit the selection and asks for confirmation before saving it
+
+### Requirement: Host patterns have one grammar
+
+Every egress host rule SHALL be parsed by one grammar: a bare `x.com` matches
+the host and every subdomain, `*.x.com` matches strict subdomains only, `=x.com`
+matches exactly that host, and `*` matches any host and stands alone. An entry
+MAY carry a port suffix (`:443`, `:8000-8100`, `:*`); without one the policy's
+ports apply. Names SHALL be normalised (trimmed, lowercased, one trailing dot
+dropped, IDNA to A-labels) and the `*`, `=` and `_` markers and the allowed
+character set SHALL be checked after percent-decoding and IDNA mapping. A name
+outside letters, digits, hyphen and dot (plus `_` in non-registrable labels) MUST
+be refused, as MUST an IP literal in any spelling. A pattern MUST keep its
+meaning when written as its canonical string and parsed again. A block entry
+without a port suffix MUST block every port of the host, whatever the policy's
+default ports.
+
+#### Scenario: Encoded or mapped markers are refused
+
+- **WHEN** an entry is `%2a.example.com`, a fullwidth-asterisk `.example.com`,
+  `ex!ample.com` or `ex(ample.com`
+- **THEN** parsing fails instead of producing a pattern of another kind
+
+#### Scenario: A portless block covers every port
+
+- **WHEN** the allow list holds `x.com:8080` and the block list holds `x.com`
+- **THEN** a request to `x.com` on port 8080 is denied
+
+#### Scenario: A ported ceiling does not admit a portless entry
+
+- **WHEN** a ceiling entry is `github.com:22` and a repo entry is `github.com`
+- **THEN** the name-only clamp match does not admit the repo entry

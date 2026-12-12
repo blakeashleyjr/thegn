@@ -22,48 +22,95 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
     success(output);
     let text = &output.stdout;
     match (args[0], args[1]) {
-        ("config", "path") => assert_eq!(text, &format!("{}\n", config.display())),
+        ("config", "path") => assert_eq!(
+            text,
+            &format!("{}\n", config.display()),
+            "config path output must name the selected config file"
+        ),
         ("config", "schema") => {
             let schema: serde_json::Value = serde_json::from_str(text).unwrap();
-            assert_eq!(schema["title"], "Config");
-            assert_eq!(schema["$schema"], "http://json-schema.org/draft-07/schema#");
+            assert_eq!(
+                schema["title"], "Config",
+                "config schema title must be Config"
+            );
+            assert_eq!(
+                schema["$schema"], "http://json-schema.org/draft-07/schema#",
+                "config schema must use the draft-07 JSON Schema dialect"
+            );
             for key in ["sandbox", "merge_queue", "theme", "host"] {
                 assert!(
                     schema["properties"].get(key).is_some(),
                     "missing schema field {key}"
                 );
             }
-            assert!(text.ends_with('\n'));
+            assert!(
+                text.ends_with('\n'),
+                "config schema output must end with a newline"
+            );
         }
         ("api", "schema") => assert_eq!(
             text,
             &format!(
                 "{}\n",
                 include_str!("../../../docs/api/control-v1.json").trim_end()
-            )
+            ),
+            "API schema output must match the checked-in control schema"
         ),
         ("api", "list") if args.contains(&"--json") => {
             let rows: Vec<serde_json::Value> = serde_json::from_str(text).unwrap();
-            assert_eq!(rows.len(), CATALOG.len());
+            assert_eq!(
+                rows.len(),
+                CATALOG.len(),
+                "API JSON list must include every capability"
+            );
             for (row, cap) in rows.iter().zip(CATALOG) {
-                assert_eq!(row["id"], cap.id.as_str());
-                assert_eq!(row["summary"], cap.summary);
-                assert_eq!(row["scope"], format!("{:?}", scope_of(cap)).to_lowercase());
+                assert_eq!(
+                    row["id"],
+                    cap.id.as_str(),
+                    "API JSON row id must match its catalog entry"
+                );
+                assert_eq!(
+                    row["summary"], cap.summary,
+                    "API JSON row summary must match its catalog entry"
+                );
+                assert_eq!(
+                    row["scope"],
+                    format!("{:?}", scope_of(cap)).to_lowercase(),
+                    "API JSON row scope must match its catalog entry"
+                );
                 let surfaces: Vec<_> = Surface::ALL
                     .iter()
                     .filter(|s| cap.surfaces.contains(**s))
                     .map(|s| s.as_str())
                     .collect();
-                assert_eq!(row["surfaces"], serde_json::json!(surfaces));
-                assert!(row.get("callable").is_some());
+                assert_eq!(
+                    row["surfaces"],
+                    serde_json::json!(surfaces),
+                    "API JSON row surfaces must match its catalog entry"
+                );
+                assert!(
+                    row.get("callable").is_some(),
+                    "API JSON row must expose callable status"
+                );
             }
         }
         ("api", "list") => {
             let rows: Vec<_> = text.lines().collect();
-            assert_eq!(rows.len(), CATALOG.len());
+            assert_eq!(
+                rows.len(),
+                CATALOG.len(),
+                "API text list must include every capability"
+            );
             for (line, cap) in rows.iter().zip(CATALOG) {
-                assert_eq!(line.split_whitespace().next(), Some(cap.id.as_str()));
-                assert!(line.contains(cap.summary));
+                assert_eq!(
+                    line.split_whitespace().next(),
+                    Some(cap.id.as_str()),
+                    "API text row id must match its catalog entry"
+                );
+                assert!(
+                    line.contains(cap.summary),
+                    "API text row must include its catalog summary"
+                );
             }
         }
         ("api", "coverage") if args.contains(&"--json") => {
@@ -71,11 +118,19 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
             assert!(
                 value["revision"]
                     .as_str()
-                    .is_some_and(|revision| !revision.is_empty())
+                    .is_some_and(|revision| !revision.is_empty()),
+                "API coverage JSON must include a non-empty revision"
             );
-            assert!(value["schema_version"].is_number());
+            assert!(
+                value["schema_version"].is_number(),
+                "API coverage JSON schema_version must be numeric"
+            );
             let rows = value["surfaces"].as_array().unwrap();
-            assert_eq!(rows.len(), 5);
+            assert_eq!(
+                rows.len(),
+                5,
+                "API coverage JSON must report all five surfaces"
+            );
             for (row, surface) in rows.iter().zip([
                 Surface::Http,
                 Surface::Grpc,
@@ -83,31 +138,50 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 Surface::Mcp,
                 Surface::Plugin,
             ]) {
-                assert_eq!(row["surface"], surface.as_str());
+                assert_eq!(
+                    row["surface"],
+                    surface.as_str(),
+                    "API coverage row must identify its surface"
+                );
                 assert_eq!(
                     row["declared"].as_u64().unwrap(),
                     CATALOG
                         .iter()
                         .filter(|c| c.surfaces.contains(surface))
-                        .count() as u64
+                        .count() as u64,
+                    "API coverage declared count must match the catalog for its surface"
                 );
                 for key in ["implemented", "stub", "excused"] {
-                    assert!(row[key].as_u64().is_some());
+                    assert!(
+                        row[key].as_u64().is_some(),
+                        "API coverage {key} count must be numeric"
+                    );
                 }
                 assert_eq!(
                     row["excused"].as_u64().unwrap(),
-                    row["gaps"].as_array().unwrap().len() as u64
+                    row["gaps"].as_array().unwrap().len() as u64,
+                    "API coverage excused count must match its gap list"
                 );
             }
         }
         ("api", "coverage") => {
-            assert!(text.lines().next().unwrap().starts_with("revision: "));
-            assert!(text.lines().nth(1).unwrap().starts_with("schema_version: "));
-            assert!(text.lines().any(|line| line.contains("implemented")));
+            assert!(
+                text.lines().next().unwrap().starts_with("revision: "),
+                "API coverage text must start with its revision"
+            );
+            assert!(
+                text.lines().nth(1).unwrap().starts_with("schema_version: "),
+                "API coverage text must report schema_version second"
+            );
+            assert!(
+                text.lines().any(|line| line.contains("implemented")),
+                "API coverage text must include implemented counts"
+            );
             for name in ["http", "grpc", "cli", "mcp", "plugin"] {
                 assert!(
                     text.lines()
-                        .any(|line| line.split_whitespace().next() == Some(name))
+                        .any(|line| line.split_whitespace().next() == Some(name)),
+                    "API coverage text must include the {name} surface"
                 );
             }
         }
@@ -120,7 +194,10 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 .lines()
                 .filter(|line| line.trim_start().starts_with("complete "))
                 .collect::<Vec<_>>();
-            assert!(!registration.is_empty());
+            assert!(
+                !registration.is_empty(),
+                "bash completion output must register at least one command"
+            );
             assert!(
                 registration
                     .iter()
@@ -131,11 +208,18 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 assert!(
                     text.contains("automations")
                         && text.contains("config")
-                        && text.contains("sandbox")
+                        && text.contains("sandbox"),
+                    "static bash completions must include core command families"
                 );
-                assert!(!text.contains("COMPLETE=\"bash\""));
+                assert!(
+                    !text.contains("COMPLETE=\"bash\""),
+                    "static bash completions must not invoke dynamic completion"
+                );
             } else {
-                assert!(text.contains("COMPLETE=\"bash\""));
+                assert!(
+                    text.contains("COMPLETE=\"bash\""),
+                    "dynamic bash completions must invoke the completion protocol"
+                );
             }
         }
         _ => panic!("unclassified output fixture {args:?}"),
@@ -290,6 +374,352 @@ fn configured_get_still_loads_file_and_runs_legacy_profile_startup() {
     );
     assert!(!fixture.path("config/superzej").exists());
     assert!(fixture.path("app/profiles/fixture-profile/state").is_dir());
+    fixture.close();
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test initializes an isolated Git fixture"
+)]
+fn wt_list_json_schema() {
+    let mut fixture = Fixture::new();
+    let repo = fixture.path("repo");
+    fs::create_dir(&repo).unwrap();
+    let init = thegn_core::util::git_cmd(&repo)
+        .args(["init", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    fs::write(repo.join("README"), "fixture\n").unwrap();
+    let commit = thegn_core::util::git_cmd(&repo)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "add",
+            "README",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        commit.status.success(),
+        "git add failed: {}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+    let commit = thegn_core::util::git_cmd(&repo)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "fixture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        commit.status.success(),
+        "git commit failed: {}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+    let config = fixture.path("wt.toml");
+    fs::write(&config, "[update]\ncheck = false\n").unwrap();
+
+    let git_path = thegn_core::util::which_path("git").expect("git on test PATH");
+    let git_dir = Path::new(&git_path).parent().unwrap();
+    let mut create = fixture.command(
+        &fixture.binary(),
+        &["wt", "new", "schema-probe", "--repo"],
+        Some(&config),
+        false,
+    );
+    create.arg(&repo).env("PATH", git_dir);
+    let created = fixture.run_command(create);
+    success(&created);
+    let checkout = Path::new(created.stdout.trim());
+    assert!(
+        checkout.join(".git").exists(),
+        "wt new must create a live checkout"
+    );
+
+    let mut list = fixture.command(
+        &fixture.binary(),
+        &["wt", "list", "--json"],
+        Some(&config),
+        false,
+    );
+    list.env("PATH", git_dir);
+    let output = fixture.run_command(list);
+    success(&output);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&output.stdout).unwrap();
+    let row = rows
+        .iter()
+        .find(|row| row["path"] == checkout.to_string_lossy().as_ref())
+        .expect("new checkout must appear in wt list --json")
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        row.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "workspace",
+            "repo",
+            "path",
+            "branch",
+            "agent",
+            "dirty",
+            "ahead",
+            "behind",
+            "created_at",
+            "exists",
+            "folder_gone",
+        ]
+    );
+    for key in ["workspace", "repo", "path", "branch", "agent"] {
+        assert!(row[key].is_string(), "{key} must be a string");
+    }
+    for key in ["dirty", "ahead", "behind", "created_at"] {
+        assert!(row[key].is_i64(), "{key} must be an integer");
+    }
+    assert!(row["created_at"].as_i64().unwrap() > 0);
+    assert!(row["exists"].is_boolean());
+    assert!(row["folder_gone"].is_boolean());
+    fixture.close();
+}
+
+#[test]
+fn env_list_json_schema() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("envs.toml");
+    fs::write(&config, "[env.dev]\nplacement = \"local\"\n").unwrap();
+
+    let output = fixture.run(&["env", "list", "--json"], Some(&config), false);
+    success(&output);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = rows[0].as_object().unwrap();
+    let mut keys: Vec<_> = row.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["backend", "data", "default", "name", "placement"]);
+    assert!(row["name"].is_string());
+    assert!(row["placement"].is_string());
+    assert!(row["data"].is_string());
+    assert!(row["backend"].is_null() || row["backend"].is_string());
+    assert!(row["default"].is_boolean());
+    fixture.close();
+}
+
+#[test]
+fn doctor_json_schema() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("doctor.toml");
+    fs::write(&config, "[update]\ncheck = false\n").unwrap();
+    let output = fixture.run(&["doctor", "--json"], Some(&config), false);
+    success(&output);
+    let report: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+    let report = report.as_object().unwrap();
+
+    let mut keys: Vec<_> = report.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "agents",
+            "batteries",
+            "calendar_diagnostics",
+            "channel",
+            "compiler_cache",
+            "completions",
+            "config",
+            "config_health",
+            "control_surface_coverage",
+            "core_deps",
+            "detected",
+            "devcontainer",
+            "env",
+            "harnesses",
+            "headless_agent_handoff",
+            "host_execution",
+            "identification",
+            "instance",
+            "keyboard",
+            "lead_readiness",
+            "lifecycle_hooks",
+            "local_control",
+            "lsp",
+            "managed_tools",
+            "mcp_serve",
+            "mcp_servers",
+            "merge_gate_quarantines",
+            "merge_guard",
+            "mobile_access",
+            "model_proxy",
+            "monitor_collectors",
+            "network",
+            "network_path",
+            "path_setting_warnings",
+            "plugins",
+            "preview_renderers",
+            "probe",
+            "provider_cache",
+            "providers",
+            "reaper_holds",
+            "remote_control",
+            "remote_live",
+            "remote_sandbox",
+            "replay",
+            "resident_bridge",
+            "resolved",
+            "resolved_with_probe",
+            "runtime_exposure",
+            "sandbox",
+            "share_teardowns",
+            "skills",
+            "sound",
+            "source_control",
+            "ssh_persistence",
+            "stage_worker",
+            "system_metrics",
+            "toolchain",
+            "update",
+            "update_check",
+            "usage_gauge",
+            "vercel",
+            "voice",
+            "warm_pool",
+            "worktree_identity",
+            "worktree_sandbox_pins",
+        ]
+    );
+
+    for key in [
+        "agents",
+        "completions",
+        "harnesses",
+        "managed_tools",
+        "mcp_servers",
+        "merge_gate_quarantines",
+        "path_setting_warnings",
+        "plugins",
+        "providers",
+        "reaper_holds",
+        "remote_live",
+        "worktree_sandbox_pins",
+    ] {
+        assert!(report[key].is_array(), "{key} must be an array");
+    }
+    assert!(report["host_execution"].is_array());
+    for key in [
+        "batteries",
+        "calendar_diagnostics",
+        "channel",
+        "compiler_cache",
+        "config",
+        "config_health",
+        "control_surface_coverage",
+        "core_deps",
+        "detected",
+        "devcontainer",
+        "env",
+        "headless_agent_handoff",
+        "identification",
+        "instance",
+        "keyboard",
+        "lead_readiness",
+        "lifecycle_hooks",
+        "local_control",
+        "lsp",
+        "mcp_serve",
+        "merge_guard",
+        "mobile_access",
+        "model_proxy",
+        "monitor_collectors",
+        "network",
+        "network_path",
+        "preview_renderers",
+        "provider_cache",
+        "remote_control",
+        "remote_sandbox",
+        "replay",
+        "resolved",
+        "resolved_with_probe",
+        "resident_bridge",
+        "runtime_exposure",
+        "sandbox",
+        "share_teardowns",
+        "skills",
+        "sound",
+        "source_control",
+        "stage_worker",
+        "system_metrics",
+        "toolchain",
+        "update_check",
+        "usage_gauge",
+        "vercel",
+        "voice",
+        "warm_pool",
+        "worktree_identity",
+    ] {
+        assert!(report[key].is_object(), "{key} must be an object");
+    }
+    // One row per SSH host, SSH env and remote sandbox placement.
+    assert!(report["ssh_persistence"].is_array(), "ssh_persistence must be an array");
+    assert!(report["update"].is_null() || report["update"].is_object());
+    assert!(report["probe"].is_null() || report["probe"].is_object());
+    assert!(report["replay"]["enabled"].is_boolean());
+    assert!(report["replay"]["max_bytes_per_pane"].is_number());
+    assert!(report["replay"]["max_duration_secs"].is_number());
+    assert!(report["replay"]["persist"].is_boolean());
+    for caps in [
+        &report["detected"],
+        &report["resolved"],
+        &report["resolved_with_probe"],
+    ] {
+        for key in ["color", "glyphs"] {
+            assert!(caps[key].is_string(), "{key} must be a string");
+        }
+        assert!(caps["undercurl"].is_boolean(), "undercurl must be a boolean");
+    }
+    assert!(report["agents"].as_array().unwrap().iter().all(|row| {
+        row["name"].is_string()
+            && (row["error"].is_string()
+                || (row["harness"].is_string()
+                    && (row["model"].is_string() || row["model"].is_null())
+                    && row["env_keys"].is_array()
+                    && row["permissions"].is_array()))
+    }));
+    fixture.close();
+}
+
+#[test]
+fn json_has_no_ansi_or_color() {
+    let mut fixture = Fixture::new();
+    let env_config = fixture.path("envs.toml");
+    fs::write(
+        &env_config,
+        "[update]\ncheck = false\n\n[env.dev]\nplacement = \"local\"\n",
+    )
+    .unwrap();
+
+    for (args, config) in [
+        (&["wt", "list", "--json"][..], None),
+        (&["env", "list", "--json"][..], Some(env_config.as_path())),
+        (&["doctor", "--json"][..], Some(env_config.as_path())),
+    ] {
+        let output = fixture.run(args, config, false);
+        success(&output);
+        assert!(
+            !output.stdout.contains('\u{1b}') && !output.stderr.contains('\u{1b}'),
+            "JSON command {args:?} emitted an ANSI escape"
+        );
+    }
     fixture.close();
 }
 

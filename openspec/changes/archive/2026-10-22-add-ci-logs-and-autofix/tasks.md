@@ -3,45 +3,45 @@
 ## Phase 1 — core (pure; carries the 95% line gate)
 
 - [x] 1. `thegn_core::ci_log::redact` — pattern scrubber
-     (`ghp_`/`github_pat_`/
-     `glpat-`, AWS key ids, JWTs, PEM fences, `Authorization:` values,
-     URL userinfo, credential-named `k = v`); unit tests per pattern class +
-     false-positive guards (benign lines untouched); as built in
-     `crates/thegn-core/src/ci_log.rs`
+      (`ghp_`/`github_pat_`/
+      `glpat-`, AWS key ids, JWTs, PEM fences, `Authorization:` values,
+      URL userinfo, credential-named `k = v`); unit tests per pattern class +
+      false-positive guards (benign lines untouched); as built in
+      `crates/thegn-core/src/ci_log.rs`
 - [x] 2. Excerpt windowing — bounded window around
-     `CiLog::first_failure_line` for prompts and payloads; unit-tested
-     (marker at start/end/absent); as built: `ci_log::failure_excerpt` for
-     prompts (`failure_excerpt_marker_at_start_end_and_absent`) and
-     `ci_log::bounded_window` for stored/served logs
-     (`bounded_window_keeps_a_failure_older_than_the_tail`), called from
-     `ci_autofix`, `CiLogEntry::new`, drill, `thegn ci log`, and `ci.logs`
+      `CiLog::first_failure_line` for prompts and payloads; unit-tested
+      (marker at start/end/absent); as built: `ci_log::failure_excerpt` for
+      prompts (`failure_excerpt_marker_at_start_end_and_absent`) and
+      `ci_log::bounded_window` for stored/served logs
+      (`bounded_window_keeps_a_failure_older_than_the_tail`), called from
+      `ci_autofix`, `CiLogEntry::new`, drill, `thegn ci log`, and `ci.logs`
 - [x] 3. `[ci] log_cache_runs` config key (default 10, 0 = off) +
-     `[ci.autofix]` table (`mode` off/suggest/auto, `agent`, `attempts`,
-     `prompt`) — `config_ci.rs`, validation (unknown agent name, mode enum),
-     config tests
+      `[ci.autofix]` table (`mode` off/suggest/auto, `agent`, `attempts`,
+      `prompt`) — `config_ci.rs`, validation (unknown agent name, mode enum),
+      config tests
 - [x] 4. `TaskKind::PrCiFailure` (`"pr_ci_failure"`) in `agent_task` —
-     prompt variables (as built in `crates/thegn-core/src/agent_task.rs`):
-     `branch`/`worktree`/`workflow`/`run_id`/`run_url`/`job`/`log`, default
-     prompt, template validation, and pinned kind-count tests
+      prompt variables (as built in `crates/thegn-core/src/agent_task.rs`):
+      `branch`/`worktree`/`workflow`/`run_id`/`run_url`/`job`/`log`, default
+      prompt, template validation, and pinned kind-count tests
 - [x] 5. Autofix policy decision fn — (mode, head SHA vs HEAD, attempt
-     budget, PR-queue/merge-queue ownership) → Skip/Suggest/Dispatch;
-     exhaustive unit tests
+      budget, PR-queue/merge-queue ownership) → Skip/Suggest/Dispatch;
+      exhaustive unit tests
 - [x] 6. `Verb::CiRuns` / `Verb::CiLogs` + catalog rows (`ci.runs`,
-     `ci.logs`; as built in `crates/thegn-core/src/capability.rs`).
-     `Scope::Read`; HTTP/CLI/MCP surfaces, with gRPC/plugin in `SURFACE_GAPS`;
-     every-verb pins and `required_scope` tests
+      `ci.logs`; as built in `crates/thegn-core/src/capability.rs`).
+      `Scope::Read`; HTTP/CLI/MCP surfaces, with gRPC/plugin in `SURFACE_GAPS`;
+      every-verb pins and `required_scope` tests
 - [x] 7. `db`: `ci_log_cache` table + `user_version` bump + retention-evict
-     store fns; migration test; writer funnel test (only the redaction
-     chokepoint path writes rows)
+      store fns; migration test; writer funnel test (only the redaction
+      chokepoint path writes rows)
 
 ## Phase 2 — svc/host: cache population and read surfaces
 
 - [x] 8. Refresh transition hook — off-loop terminal-failure detection in the
-     CI refresh populates `ci_log_cache` (first N failing jobs) via
-     `CiProvider::logs`; no new wake source; backoff/health notes reused
+      CI refresh populates `ci_log_cache` (first N failing jobs) via
+      `CiProvider::logs`; no new wake source; backoff/health notes reused
 - [x] 9. Cache-first reads — drill `CiDetailPayload` and `thegn ci log` serve
-     terminal runs from cache, live-fetch only on miss; `truncated`/redacted
-     indicators rendered
+      terminal runs from cache, live-fetch only on miss; `truncated`/redacted
+      indicators rendered
 - [x] 10. Daemon handlers — `ci.runs` (parse `ci_runs_cache`, skip bad rows,
       carry `fetched_at`) and `ci.logs` (cache read; as built, a cache miss
       falls back to an off-loop provider fetch, with no not-cached error;

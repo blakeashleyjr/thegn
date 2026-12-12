@@ -497,6 +497,36 @@ pub struct Mount {
     pub cache: bool,
 }
 
+// Host toolchain/cache mounts are reusable across a launch burst, but the
+// underlying directories can appear or disappear while the compositor runs.
+const STABLE_MOUNT_PLAN_TTL: Duration = Duration::from_secs(30);
+type StableMountPlanCache = std::collections::HashMap<String, (std::time::Instant, Vec<Mount>)>;
+
+fn cached_stable_mount_plan(
+    cache: &std::sync::Mutex<StableMountPlanCache>,
+    key: String,
+    build: impl FnOnce() -> Vec<Mount>,
+) -> Vec<Mount> {
+    let now = std::time::Instant::now();
+    if let Ok(entries) = cache.lock()
+        && let Some((at, plan)) = entries.get(&key)
+        && now.saturating_duration_since(*at) < STABLE_MOUNT_PLAN_TTL
+    {
+        return plan.clone();
+    }
+    let plan = build();
+    if let Ok(mut entries) = cache.lock() {
+        if entries.len() >= 32 {
+            entries.clear();
+        }
+        entries.insert(key, (now, plan.clone()));
+    }
+    plan
+}
+
+static STABLE_MOUNT_PLAN_CACHE: std::sync::OnceLock<std::sync::Mutex<StableMountPlanCache>> =
+    std::sync::OnceLock::new();
+
 /// Resolved per-pane / aggregate ceilings for a spec. See
 /// [`crate::sandbox_cpucap`] for how each field maps onto the backend argv.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -555,6 +585,8 @@ pub struct SandboxSpec {
     /// to swap a master key for a scoped virtual key.
     pub env_block: Vec<String>,
     pub network: Network,
+    /// The config requested allowlist egress, which is currently lowered to `none`.
+    pub egress_requested: bool,
     /// Advisory hostname allow-list (not enforced by any local backend; empty
     /// = allow all non-blocked).
     pub network_allow: Vec<String>,
@@ -622,16 +654,21 @@ pub struct SandboxSpec {
     pub seal_home: Option<String>,
     /// Canonical host paths the `standard` profile hides from its read-only
     /// `$HOME` (THE-2695): credential locations, private `~/.ssh` entries and
-    /// sibling git repositories ([`crate::sandbox_hidden::standard_hidden_paths`]).
+    /// sibling git repositories (`crate::sandbox_hidden::standard_hidden_paths`).
     /// bwrap and local podman/docker mask each one exposed by a bind; systemd
     /// makes it inaccessible. Empty for every other profile and placement.
     pub hidden_paths: Vec<String>,
     /// Named volumes bound to a devcontainer owner id; empty for every non-devcontainer launch.
     pub volume_owners: Vec<(String, String)>,
-    /// The launch's egress plan: the ONLY egress field on the spec (B11).
-    /// Added by WS00-P1-03 and always `None` until WS04-P2-08 sets it (and
-    /// fingerprints it, policy fingerprint v3, when it first does).
+    /// The launch's resolved egress plan. Added by WS00-P1-03 and always `None`
+    /// until WS04-P2-08 sets it (and fingerprints it, policy fingerprint v3,
+    /// when it first does). `egress_requested` separately records allowlist intent.
     pub egress: Option<crate::egress::plan::EgressPlan>,
+    /// A sealed launch's object-store refusal from
+    /// `sandbox_floor::git_integrity_gate` (alternates, symlinks in
+    /// `objects/`, or an outside `commondir`); surfaced by `home_gate` so the
+    /// existing refusal channel stops the launch before any host spawn.
+    pub git_integrity_refusal: Option<String>,
 }
 
 /// An inert spec for tests and struct-update syntax (WS00-P1-02; the spec's
@@ -657,6 +694,7 @@ impl Default for SandboxSpec {
             env_overrides: std::collections::HashMap::new(),
             env_block: Vec::new(),
             network: Network::default(),
+            egress_requested: false,
             network_allow: Vec::new(),
             network_block: Vec::new(),
             read_only_root: false,
@@ -683,6 +721,7 @@ impl Default for SandboxSpec {
             hidden_paths: Vec::new(),
             volume_owners: Vec::new(),
             egress: None,
+            git_integrity_refusal: None,
         }
     }
 }
@@ -747,6 +786,8 @@ pub enum RefusalClass {
     TunnelUnenforced,
     /// A mounted bind source no longer matches the identity admitted before create.
     MountDrift,
+    /// This host cannot attest the identity of a local writable bind source.
+    MountAttestationUnsupported,
     /// A sandbox bind would expose the daemon's privileged control socket.
     ControlSocketReachable,
     /// A sealed profile requested a control this backend cannot enforce.
@@ -773,6 +814,7 @@ impl RefusalClass {
             Self::VolumeOwner => "volume-owner",
             Self::TunnelUnenforced => "tunnel-unenforced",
             Self::MountDrift => "mount-drift",
+            Self::MountAttestationUnsupported => "mount-attestation-unsupported",
             Self::ControlSocketReachable => "control-socket-reachable",
             Self::StrictUnsupported => "strict-unsupported",
             Self::ContainerOwner => "container-owner",
@@ -816,6 +858,9 @@ impl RefusalClass {
             }
             Self::MountDrift => {
                 "a mount source changed during launch (check for a symlink swap), then relaunch"
+            }
+            Self::MountAttestationUnsupported => {
+                "use a Unix host with filesystem identity metadata support, or make the bind read-only"
             }
             Self::ControlSocketReachable => {
                 "move [daemon] socket and $XDG_RUNTIME_DIR out of $HOME, the worktree and every sandbox mount (the default /run/user/<uid> is never mounted)"
@@ -1113,7 +1158,7 @@ pub(crate) fn network_unexpressible_refusal(spec: &SandboxSpec) -> Option<String
         return None;
     }
     let message = match spec.network {
-        Network::None => format!(
+        Network::None | Network::Allowlist => format!(
             "the `{}` backend cannot express `network = \"none\"`: Apple's internal network still reaches your Mac's services, so thegn cannot honour `network = \"none\"` on apple; use podman or docker, whose `--network none` has no interface",
             spec.backend.label()
         ),
@@ -1375,16 +1420,22 @@ fn oci_control_socket_refusal(
 /// cannot apply. Reused by the candidate walk so a miss cannot fall through to
 /// a host shell.
 pub fn compose_policy_refusal(spec: &SandboxSpec) -> Option<String> {
-    (spec.backend.is_oci() && spec.compose_spec().is_some() && compose_cannot_enforce(spec)).then(
-        || {
-            "Compose cannot enforce the requested sandbox restrictions on OCI backends: \
+    // Backends that cannot run Compose at all get the more specific
+    // `ComposeTarget` refusal from `ComposeTarget::for_spec`, not a policy one.
+    (matches!(
+        spec.backend,
+        Backend::Docker | Backend::Podman | Backend::PodmanRootful
+    ) && spec.compose_spec().is_some()
+        && compose_cannot_enforce(spec))
+    .then(|| {
+        "Compose cannot enforce the requested sandbox restrictions on OCI backends: \
          read_only_root, no_new_privileges, pids_limit, dropped capabilities, sealed home, \
          host or disabled networking, network filters, egress policy, oci_runtime, \
-         per-pane CPU/memory limits, and VPN. \
+         per-pane CPU/memory/high-water/swap limits, capability additions, \
+         port mappings, GPU access, sandbox volumes, and VPN. \
          Remove the conflicting restriction or Compose config."
-                .to_string()
-        },
-    )
+            .to_string()
+    })
 }
 
 fn compose_cannot_enforce(spec: &SandboxSpec) -> bool {
@@ -1392,14 +1443,23 @@ fn compose_cannot_enforce(spec: &SandboxSpec) -> bool {
         || spec.no_new_privileges
         || spec.pids_limit.is_some()
         || !spec.drop_capabilities.is_empty()
+        || !spec.add_capabilities.is_empty()
         || spec.seal_home.is_some()
-        || matches!(spec.network, Network::Host | Network::None)
+        || matches!(
+            spec.network,
+            Network::Host | Network::None | Network::Allowlist
+        )
         || !spec.network_allow.is_empty()
         || !spec.network_block.is_empty()
         || spec.egress.is_some()
         || spec.oci_runtime.is_some()
         || spec.limits.cpu.is_some()
         || spec.limits.memory.is_some()
+        || crate::sandbox_cpucap::resolve_memory_high(&spec.limits).is_some()
+        || crate::sandbox_cpucap::resolve_memory_swap(&spec.limits).is_some()
+        || !spec.ports.is_empty()
+        || spec.gpu.is_some()
+        || !spec.volumes.is_empty()
         || spec.vpn.is_some()
 }
 
@@ -1421,7 +1481,9 @@ pub const HOSTNAME_RULES: HostnameRulesPolicy = HostnameRulesPolicy::WarnUnenfor
 fn placement_lowers_hostname_rules(placement: &Placement) -> bool {
     match placement {
         Placement::Provider(p) => crate::config::EnvProviderKind::of(&p.provider).egress_api(),
-        Placement::Local | Placement::Ssh(_) | Placement::K8s(_) => false,
+        Placement::Local | Placement::Ssh(_) | Placement::K8s(_) | Placement::AgentOnly { .. } => {
+            false
+        }
     }
 }
 
@@ -1438,12 +1500,12 @@ pub fn lower_universal_deny(network: Network, block: &[String]) -> Network {
     if block.iter().any(|rule| rule.trim() == "*") {
         Network::None
     } else {
-        network
+        network.resolved()
     }
 }
 
 pub fn hostname_rules_active(network: Network, allow: &[String], block: &[String]) -> bool {
-    network != Network::None && (!allow.is_empty() || !block.is_empty())
+    network.resolved() != Network::None && (!allow.is_empty() || !block.is_empty())
 }
 
 pub fn hostname_rules_note_for(
@@ -1770,22 +1832,74 @@ pub fn set_merge_target_lookup(lookup: MergeTargetLookup) {
 
 /// What the git mount plan needs to know about a local linked worktree.
 #[derive(Debug, Clone, Default)]
-struct GitProbe {
+pub(crate) struct GitProbe {
     /// The git common dir (`<repo>/.git`).
-    common: PathBuf,
+    pub(crate) common: PathBuf,
     /// The worktree's own git dir (`<common>/worktrees/<name>`), when linked.
-    admin: Option<PathBuf>,
+    pub(crate) admin: Option<PathBuf>,
     /// The checked-out branch (`None` when detached).
-    branch: Option<String>,
+    pub(crate) branch: Option<String>,
     /// The merge target (`auto` resolved to the default branch), when known.
-    target: Option<String>,
+    pub(crate) target: Option<String>,
     /// The repository's default branch, when known (never `HEAD`).
-    default: Option<String>,
+    pub(crate) default: Option<String>,
+    /// `objects/info/alternates` lists at least one non-comment path (read
+    /// before the read-only pin creates the file empty).
+    pub(crate) alternates_nonempty: bool,
+    /// The borrowed object directories named by `objects/info/alternates`.
+    pub(crate) alternates: Vec<String>,
+    /// An entry directly under `<common>/objects` is a symlink.
+    pub(crate) objects_symlinks: bool,
+    /// `<admin>/commondir` resolves outside the common dir.
+    pub(crate) commondir_outside: bool,
     /// The host's effective commit identity for this repo (validated), handed
     /// to the sandbox as `GIT_AUTHOR_*`/`GIT_COMMITTER_*`: the shared
     /// `.git/config` is read-only under `[sandbox.git]` and the global
     /// gitconfig may be unreachable from the sandbox `$HOME`.
-    identity: crate::git_identity::GitIdentity,
+    pub(crate) identity: crate::git_identity::GitIdentity,
+}
+
+/// Object-store integrity facts for `probe_git`: the borrowed alternates
+/// paths, whether `objects/` is or holds a symlink, and whether `commondir`
+/// points outside the common dir. A few `read`/`stat` calls, no git
+/// subprocess.
+fn probe_object_store(
+    common: &std::path::Path,
+    admin: Option<&std::path::Path>,
+) -> (Vec<String>, bool, bool) {
+    let alternates: Vec<String> = std::fs::read_to_string(common.join("objects/info/alternates"))
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let objects = common.join("objects");
+    let objects_symlinks = std::fs::symlink_metadata(&objects).is_ok_and(|m| m.is_symlink())
+        || std::fs::read_dir(&objects).is_ok_and(|rd| {
+            rd.flatten()
+                .any(|e| e.file_type().is_ok_and(|t| t.is_symlink()))
+        });
+    // `common` is what git itself resolved from this very `commondir`, so it
+    // cannot tell a redirected file apart. The anchor is where the admin dir
+    // lives: a linked worktree's admin dir is `<common>/worktrees/<name>`.
+    let commondir_outside = admin.is_some_and(|admin| {
+        let Ok(text) = std::fs::read_to_string(admin.join("commondir")) else {
+            return false;
+        };
+        let Ok(target) = admin.join(text.trim()).canonicalize() else {
+            return false;
+        };
+        let own = admin
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|n| n == "worktrees"))
+            .and_then(std::path::Path::parent)
+            .and_then(|p| p.canonicalize().ok());
+        own.is_none_or(|own| own != target) || common.canonicalize().is_ok_and(|c| c != target)
+    });
+    (alternates, objects_symlinks, commondir_outside)
 }
 
 /// How long a resolved per-repo identity is reused before git is asked again.
@@ -1843,12 +1957,18 @@ fn probe_git(loc: &GitLoc, worktree: &std::path::Path, common: &std::path::Path)
         .filter(|t| !t.is_empty() && t != "auto")
         .or_else(|| default.clone());
     let identity = cached_git_identity(repo_root, &|args| loc.git_out(args));
+    let (alternates, objects_symlinks, commondir_outside) =
+        probe_object_store(common, admin.as_deref());
     GitProbe {
         common: common.to_path_buf(),
         admin,
         branch,
         target,
         default,
+        alternates_nonempty: !alternates.is_empty(),
+        alternates,
+        objects_symlinks,
+        commondir_outside,
         identity,
     }
 }
@@ -1877,18 +1997,131 @@ fn path_mount(path: &std::path::Path, ro: bool) -> Mount {
     }
 }
 
+/// Filesystem facts for one git control pin target (never following
+/// symlinks); `None` when the path does not exist.
+fn pin_target_facts(
+    path: &std::path::Path,
+    common: &std::path::Path,
+) -> Option<crate::config_sandbox::git_policy::PinTargetFacts> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let inside_common = match (std::fs::canonicalize(path), std::fs::canonicalize(common)) {
+        (Ok(p), Ok(c)) => p.starts_with(c),
+        _ => false,
+    };
+    Some(crate::config_sandbox::git_policy::PinTargetFacts {
+        directory: meta.file_type().is_dir(),
+        regular_file: meta.file_type().is_file(),
+        symlink: meta.file_type().is_symlink(),
+        inside_common,
+    })
+}
+
 /// Today's (pre-THE-2009) binds: the worktree and the common dir read-write,
-/// with the shared `.git/config` pinned read-only on top.
-fn legacy_git_mounts(worktree: &std::path::Path, common: Option<&std::path::Path>) -> Vec<Mount> {
+/// with the git control files (`hooks`, `config`, `info`, the gitfile, and the
+/// per-worktree `commondir`, `gitdir`, `config.worktree`) pinned read-only on
+/// top, so no mode or placement leaves them writable (THE-2147).
+///
+/// `verify` is true for a local worktree: pin targets are checked without
+/// following symlinks and a missing `hooks`/`info` directory or linked-worktree
+/// `config.worktree` is created; an unsafe or uncreatable target fails closed
+/// by binding the whole common dir read-only. For a remote placement the paths
+/// are the remote's and cannot be checked here, so every pin is emitted as is
+/// (the caller drops the ones the remote reports absent).
+fn legacy_git_mounts(
+    worktree: &std::path::Path,
+    common: Option<&std::path::Path>,
+    admin: Option<&std::path::Path>,
+    verify: bool,
+) -> Vec<Mount> {
     let mut mounts = vec![path_mount(worktree, false)];
-    if let Some(gc) = common {
-        mounts.push(path_mount(gc, false));
-        let config = gc.join("config");
-        if config.exists() {
-            mounts.push(path_mount(&config, true));
+    let Some(gc) = common else {
+        return mounts;
+    };
+    let common_index = mounts.len();
+    mounts.push(path_mount(gc, false));
+    let admin = admin.unwrap_or(gc);
+    for pin in crate::config_sandbox::git_policy::control_pins(gc, admin, worktree) {
+        if !verify {
+            mounts.push(path_mount(&pin, true));
+            continue;
+        }
+        let mut facts = pin_target_facts(&pin, gc);
+        let name = pin.file_name().and_then(|n| n.to_str());
+        // Under the writable common dir a missing `hooks`/`info` or
+        // `config.worktree` could be planted by the sandbox, so create it
+        // (`config.worktree` only in a real linked-worktree admin dir, never
+        // in the main git dir); if that fails, fail closed below.
+        let creatable = match name {
+            Some("hooks" | "info") => pin.parent() == Some(gc),
+            Some("config.worktree") => {
+                pin.parent() == Some(admin)
+                    && admin != gc
+                    && std::fs::symlink_metadata(admin.join("commondir"))
+                        .is_ok_and(|m| m.file_type().is_file())
+            }
+            _ => false,
+        };
+        if facts.is_none() && creatable {
+            let created = if name == Some("config.worktree") {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&pin)
+                    .map(drop)
+            } else {
+                std::fs::create_dir(&pin)
+            };
+            if created.is_ok() {
+                facts = pin_target_facts(&pin, gc);
+            }
+            if facts.is_none() {
+                tracing::warn!(
+                    target: "thegn::sandbox",
+                    path = %pin.display(),
+                    "git control path could not be created; shared .git mounted read-only"
+                );
+                mounts[common_index].ro = true;
+                continue;
+            }
+        }
+        let Some(facts) = facts else { continue };
+        if crate::config_sandbox::git_policy::pin_target_ok(&pin, gc, facts) {
+            mounts.push(path_mount(&pin, true));
+        } else {
+            tracing::warn!(
+                target: "thegn::sandbox",
+                path = %pin.display(),
+                "git control path is not a real file or directory; shared .git mounted read-only"
+            );
+            mounts[common_index].ro = true;
         }
     }
     mounts
+}
+
+/// Read-only pins for the worktree files the host later executes (`.claude/`,
+/// `.mcp.json`, `.envrc`, `.vscode/tasks.json`), for profile `standard` and
+/// above. Only entries that exist at launch are pinned. Emit these AFTER the
+/// worktree bind so the sub-path override wins.
+fn host_exec_mounts(worktree: &std::path::Path, profile: SandboxProfile) -> Vec<Mount> {
+    if profile == SandboxProfile::Open {
+        return Vec::new();
+    }
+    crate::host_exec_paths::existing_host_exec_pins(
+        worktree,
+        |path| match std::fs::symlink_metadata(path) {
+            Ok(meta) => crate::host_exec_paths::HostExecPathFacts {
+                exists: true,
+                directory: meta.file_type().is_dir(),
+                regular_file: meta.file_type().is_file(),
+                symlink: meta.file_type().is_symlink(),
+            },
+            Err(_) => crate::host_exec_paths::HostExecPathFacts::default(),
+        },
+    )
+    .iter()
+    .map(|path| path_mount(path, true))
+    .collect()
 }
 
 /// Empty directory kept inside each writable `refs/heads/<parent>/` and
@@ -1899,8 +2132,8 @@ pub(crate) const GIT_CARVE_KEEP_DIR: &str = ".thegn-keep";
 /// The worktree + git common-dir binds for a LOCAL worktree under `git`
 /// (THE-2009/THE-2021), plus the warning to log when the plan fell back.
 ///
-/// Order: the worktree, the common dir read-only, the writable carve-outs, the
-/// shared `config` pin, then the `ro_after` re-pins (bwrap applies binds in
+/// Order: the worktree, the common dir read-only, the writable carve-outs,
+/// then the `ro_after` re-pins (git control files, alternates; bwrap applies binds in
 /// argument order). Missing carve-out dirs are created first (best-effort);
 /// a carve-out or re-pin whose source still does not exist is dropped (a
 /// dropped carve-out only removes write access). When the branch cannot be
@@ -1952,7 +2185,7 @@ fn git_policy_mounts(
         Ok(plan) => (plan, None),
         Err(reason) if structural.is_some() && git.mode == SandboxGitMode::Full => {
             return (
-                legacy_git_mounts(worktree, Some(common)),
+                legacy_git_mounts(worktree, Some(common), probe.admin.as_deref(), true),
                 Some(format!(
                     "{reason}; mode = \"full\" keeps the shared .git read-write"
                 )),
@@ -2004,16 +2237,27 @@ fn git_policy_mounts(
             .filter(|p| p.exists())
             .map(|p| path_mount(p, false)),
     );
-    let config = common.join("config");
-    if config.exists() {
-        mounts.push(path_mount(&config, true));
-    }
+    let mut unsafe_admin = false;
     for path in &plan.ro_after {
+        // Pins directly in the common dir (`hooks`, `config`, `info`) sit
+        // under its read-only bind, so a missing one cannot be planted from
+        // the sandbox; never create them (a `hooks`/`info` FILE would break
+        // host git). Other pins are created so their pin applies; the
+        // alternates parent too: a repo without `objects/info/` would
+        // otherwise leave the sandbox free to create the file under the
+        // writable `objects/` (THE-2148).
         if !path.exists()
-            && let Err(error) = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
+            && path.parent() != Some(common)
+            && let Err(error) = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(path)
+                        .map(drop)
+                })
         {
             tracing::warn!(
                 target: "thegn::sandbox",
@@ -2024,9 +2268,40 @@ fn git_policy_mounts(
         }
         // A main checkout's `<worktree>/.git` IS the common dir, already
         // bound read-only above.
-        if path.exists() && path.as_path() != common {
+        if path.as_path() == common {
+            continue;
+        }
+        if let Some(facts) = pin_target_facts(path, common) {
+            let control = matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some(
+                    "hooks"
+                        | "info"
+                        | "config"
+                        | "config.worktree"
+                        | "commondir"
+                        | "gitdir"
+                        | ".git"
+                )
+            );
+            if control && !crate::config_sandbox::git_policy::pin_target_ok(path, common, facts) {
+                // Fail closed: a symlinked control file could redirect the pin
+                // elsewhere. Everything under the read-only common dir is safe;
+                // the writable admin dir is not, so drop its carve-out.
+                tracing::warn!(
+                    target: "thegn::sandbox",
+                    path = %path.display(),
+                    "git control path is not a real file or directory; git dir read-only for this launch"
+                );
+                unsafe_admin = true;
+                continue;
+            }
             mounts.push(path_mount(path, true));
         }
+    }
+    if unsafe_admin && let Some(admin) = &probe.admin {
+        let admin = admin.to_string_lossy();
+        mounts.retain(|m| m.ro || m.dest != admin);
     }
     (mounts, warning)
 }
@@ -2240,17 +2515,56 @@ fn resolve_placed_with(
     // The probe's host commit identity, carried to the env assembly below.
     let probed_identity: std::cell::RefCell<Option<crate::git_identity::GitIdentity>> =
         std::cell::RefCell::new(None);
-    let add_worktree_mounts = |mounts: &mut Vec<Mount>| match &git_common {
-        Some(gc) if git_policy_applies => {
-            let probe = probe_git(loc, &worktree, gc);
-            probed_identity.replace(Some(probe.identity.clone()));
-            let (git_mounts, warning) = git_policy_mounts(&cfg.git, &worktree, &probe);
-            if let Some(reason) = warning {
-                warn_git_fallback_once(&loc.path(), &reason);
+    let probed_git: std::cell::RefCell<Option<GitProbe>> = std::cell::RefCell::new(None);
+    let add_worktree_mounts = |mounts: &mut Vec<Mount>| {
+        match &git_common {
+            Some(gc) if git_policy_applies => {
+                let probe = probe_git(loc, &worktree, gc);
+                probed_identity.replace(Some(probe.identity.clone()));
+                probed_git.replace(Some(probe.clone()));
+                let (git_mounts, warning) = git_policy_mounts(&cfg.git, &worktree, &probe);
+                if let Some(reason) = warning {
+                    warn_git_fallback_once(&loc.path(), &reason);
+                }
+                mounts.extend(git_mounts);
             }
-            mounts.extend(git_mounts);
+            gc => {
+                let admin = gc.as_deref().and_then(|common| {
+                    loc.git_out_path(&["rev-parse", "--path-format=absolute", "--git-dir"])
+                        .ok()
+                        .filter(|p| p.as_path() != common)
+                });
+                let mut git_mounts =
+                    legacy_git_mounts(&worktree, gc.as_deref(), admin.as_deref(), !loc.is_remote());
+                // A bind of a missing source aborts the remote launch, and
+                // `info/` and `config.worktree` are often absent: drop a pin
+                // the remote reports absent (a read error keeps it, failing
+                // closed). `hooks` is not probed: `--git-path hooks` follows
+                // `core.hooksPath`, and git's templates create it.
+                if loc.is_remote()
+                    && let Some(common) = gc.as_deref()
+                {
+                    let mut absent = Vec::new();
+                    if matches!(loc.read_git_path_checked("info"), Ok(None)) {
+                        absent.push(common.join("info"));
+                    }
+                    if let Some(admin) = &admin
+                        && matches!(loc.read_git_path_checked("config.worktree"), Ok(None))
+                    {
+                        absent.push(admin.join("config.worktree"));
+                    }
+                    git_mounts.retain(|m| {
+                        !m.ro || !absent.iter().any(|p| p.as_os_str() == m.dest.as_str())
+                    });
+                }
+                mounts.extend(git_mounts);
+            }
         }
-        gc => mounts.extend(legacy_git_mounts(&worktree, gc.as_deref())),
+        // THE-2147: files the host later executes from the worktree, pinned
+        // after the worktree bind (local worktrees, profile standard and up).
+        if !loc.is_remote() {
+            mounts.extend(host_exec_mounts(&worktree, profile));
+        }
     };
     // Inject host toolchain paths (dotfiles, $HOME, /nix/store, etc.) so the
     // user's real shell, starship, and configs work identically in the sandbox.
@@ -2300,13 +2614,31 @@ fn resolve_placed_with(
     let seal_home: Option<String> = profile
         .hides_home()
         .then(|| std::env::var("HOME").unwrap_or_default());
-    let host_toolchain = || {
-        if seal_home.is_some() {
-            crate::sandbox_mounts::host_toolchain_mounts_sealed_home()
-        } else {
-            host_toolchain_mounts_ro_home(home_ro)
-        }
-    };
+    let stable_mount_key = format!(
+        "toolchain|{}|{:?}|{:?}|{}|{}|{}",
+        std::env::var("HOME").unwrap_or_default(),
+        backend,
+        profile,
+        home_ro,
+        seal_home.is_some(),
+        inject_host_toolchain
+    );
+    let host_toolchain_mounts = cached_stable_mount_plan(
+        STABLE_MOUNT_PLAN_CACHE.get_or_init(Default::default),
+        stable_mount_key,
+        || {
+            if inject_host_toolchain {
+                if seal_home.is_some() {
+                    crate::sandbox_mounts::host_toolchain_mounts_sealed_home()
+                } else {
+                    host_toolchain_mounts_ro_home(home_ro)
+                }
+            } else {
+                Vec::new()
+            }
+        },
+    );
+    let host_toolchain = || host_toolchain_mounts.clone();
 
     // Emit the host-toolchain substrate (ro $HOME) BEFORE the worktree/caches so
     // the read-write worktree, git dir, and caches — which live *under* $HOME —
@@ -2333,7 +2665,12 @@ fn resolve_placed_with(
             }
             add_worktree_mounts(&mut mounts);
             if cfg.auto_caches {
-                mounts.extend(auto_cache_mounts());
+                let cache_key = format!("auto-cache|{}", std::env::var("HOME").unwrap_or_default());
+                mounts.extend(cached_stable_mount_plan(
+                    STABLE_MOUNT_PLAN_CACHE.get_or_init(Default::default),
+                    cache_key,
+                    auto_cache_mounts,
+                ));
             }
         }
         FileAccess::Custom => add_worktree_mounts(&mut mounts),
@@ -2528,7 +2865,6 @@ fn resolve_placed_with(
     let hidden_paths = if hides_credentials
         && placement.is_local()
         && !loc.is_remote()
-        && (inject_host_toolchain || backend.profile().family == BackendFamily::Systemd)
         && matches!(
             cfg.file_access,
             FileAccess::Worktree | FileAccess::WorktreePlusCaches
@@ -2536,8 +2872,13 @@ fn resolve_placed_with(
         let home = std::env::var("HOME").unwrap_or_default();
         crate::sandbox_hidden::standard_hidden_paths(
             std::path::Path::new(&home),
+            crate::sandbox_backend::host_os(),
             &worktree,
             git_common.as_deref(),
+            std::env::var("THEGN_PROFILE").ok().as_deref(),
+            std::env::var_os("CLAUDE_CONFIG_DIR")
+                .as_deref()
+                .map(std::path::Path::new),
         )
     } else {
         Vec::new()
@@ -2569,6 +2910,7 @@ fn resolve_placed_with(
             },
             &cfg.network_block,
         ),
+        egress_requested: cfg.network == Network::Allowlist,
         network_allow: cfg.network_allow.clone(),
         network_block: cfg.network_block.clone(),
         read_only_root: profile.read_only_root(),
@@ -2609,7 +2951,7 @@ fn resolve_placed_with(
         name: name.to_string(),
         vpn: {
             if cfg.vpn.is_enabled()
-                && cfg.network == Network::Host
+                && cfg.network.resolved() == Network::Host
                 && !profile.forces_no_network()
                 && !universal_deny
             {
@@ -2636,7 +2978,17 @@ fn resolve_placed_with(
         hidden_paths,
         // WS00-P1-03 stub: no egress plan until WS04-P2-08 resolves one.
         egress: None,
+        git_integrity_refusal: None,
     };
+    if let Some(probe) = probed_git.take()
+        && let Some(miss) = crate::sandbox_floor::git_integrity_gate(&spec, &probe)
+    {
+        if spec.seal_home.is_some() {
+            spec.git_integrity_refusal = Some(miss);
+        } else {
+            warn_git_fallback_once(&loc.path(), &miss);
+        }
+    }
     if abi_ok && nix_daemon && !add_nix_daemon_access(&mut spec) {
         // Only nag when explicitly requested; the auto backstop stays silent.
         msg::warn(
@@ -3417,7 +3769,11 @@ pub(crate) fn foreign_owner_refusal(
             "sandbox container '{}' exists but its owning worktree could not be read; it was left running and this launch was refused",
             spec.name
         ),
-        OwnerVerdict::Ours | OwnerVerdict::Legacy => return None,
+        OwnerVerdict::Legacy => format!(
+            "sandbox container '{}' has no verified worktree owner; it was left running and this launch was refused",
+            spec.name
+        ),
+        OwnerVerdict::Ours => return None,
     };
     Some(refusal(spec, RefusalClass::ContainerOwner, None, message))
 }
@@ -3669,13 +4025,19 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
     // Single inspect call: are we running, and do policy and mounts match?
     let (running, mounts_ok) = container_status(spec);
     if running {
+        // A matching mount/policy probe does not establish which worktree owns
+        // this name. Require the exact path label before either reusing or
+        // replacing a live container; legacy and unreadable containers are
+        // retained for explicit migration. Apple's runtime cannot emit or
+        // inspect these labels, so its existing mount-only path remains a
+        // known THE-513 gap.
+        if spec.backend != Backend::Apple
+            && let Some(error) = foreign_owner_refusal(spec, &container_owner(spec))
+        {
+            return Err(anyhow::Error::new(error));
+        }
         if mounts_ok {
             return Ok(()); // already running with the correct mounts
-        }
-        // The container can exit or be removed between container_status and this label probe.
-        // Keep that race fail-closed: an unreadable owner is not safe to remove by name.
-        if let Some(error) = foreign_owner_refusal(spec, &container_owner(spec)) {
-            return Err(anyhow::Error::new(error));
         }
         // Stale policy or mounts — force-remove and fall through to recreate.
         msg::warn(&format!(
@@ -3700,14 +4062,20 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
         crate::sandbox_volume_owner::claim_volumes(spec, &util::xdg_state_home(), &mut runner)
             .map_err(anyhow::Error::new)?;
     }
-    let admitted = crate::sandbox_mountcheck::admitted_identities(spec);
+    let admitted = crate::sandbox_mountcheck::admitted_identities(spec).map_err(|path| {
+        anyhow::Error::new(refusal(
+            spec,
+            RefusalClass::MountAttestationUnsupported,
+            Some(path),
+            "the host cannot attest a writable local bind source before container creation".into(),
+        ))
+    })?;
     use crate::progress::{SandboxPhase, emit};
     emit(SandboxPhase::ContainerCreate {
         backend: spec.backend.label(),
     });
-    let remote_stdin_secret_env = remote_stdin_oci_secret_env(spec);
-    let (argv, stdin) =
-        oci_create_argv_and_stdin(spec, oci_create_opts(spec)?, &remote_stdin_secret_env)?;
+    let stdin_secret_env = stdin_oci_secret_env(spec);
+    let (argv, stdin) = oci_create_argv_and_stdin(spec, oci_create_opts(spec)?, &stdin_secret_env)?;
     // Keep the create's stderr: it is the only place the runtime says WHY, and
     // for the commonest macOS failure (a bind the VM cannot resolve) it names the
     // exact path. `run_control_owned` would drop it.
@@ -3756,7 +4124,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
         let (retry, stdin) = oci_create_argv_and_stdin(
             spec,
             oci_create_opts_with_keep_id(spec, false)?,
-            &remote_stdin_secret_env,
+            &stdin_secret_env,
         )?;
         let retry_envfile = oci_env_file_arg(&retry);
         match stdin {
@@ -4117,6 +4485,9 @@ fn enter_argv_guarded_role(
     } else {
         backend_enter_argv_guarded(spec, &script)?
     };
+    if background {
+        detach_background_tty(&mut entered.argv);
+    }
     // Cap the pane's CPU on host-toolchain backends (no-op unless configured; see
     // [`crate::sandbox_cpucap`]). OCI/Systemd cap inline in their backend argv.
     entered.argv = if background {
@@ -4235,6 +4606,16 @@ fn systemd_mount_props(spec: &SandboxSpec) -> Result<Vec<String>, String> {
     systemd_mount_props_with_carveouts(spec, &carveouts)
 }
 
+/// Validate the mount properties for a resolved systemd sandbox without
+/// starting a unit. Launch preparation uses this before projection or provider
+/// data effects, so an unrepresentable path cannot be discovered after sync.
+pub fn validate_systemd_mount_plan(spec: &SandboxSpec) -> Result<(), String> {
+    if spec.backend.profile().family != BackendFamily::Systemd {
+        return Ok(());
+    }
+    systemd_mount_props(spec).map(|_| ())
+}
+
 fn systemd_unsafe_mount_path(spec: &SandboxSpec) -> Option<String> {
     spec.mounts.iter().find_map(|mount| {
         [mount.host.as_str(), mount.dest.as_str()]
@@ -4295,17 +4676,79 @@ fn systemd_mount_props_with_carveouts(
             )?);
         }
     }
-    // systemd does not consume read-only mounts generally; preserve the
-    // special shared .git/config protection used by this backend.
-    for m in &spec.mounts {
-        if m.ro && m.dest.ends_with("/config") {
-            props.push(crate::sandbox_mounts::systemd_path_property(
-                "ReadOnlyPaths",
-                &m.dest,
-            )?);
+    // systemd does not consume read-only mounts generally. Emit
+    // `ReadOnlyPaths=` for every read-only pin nested under a writable carve,
+    // every git control pin and host-executed worktree pin, and, for a read-only common dir (e.g. a repo outside `$HOME`, which
+    // `ProtectHome=` never covers), `ReadOnlyPaths=<common>` plus
+    // `ReadWritePaths=` for exactly the policy's writable carve-outs below it
+    // (the more specific path wins). THE-2147.
+    let ro_dest = |dest: &str| spec.mounts.iter().any(|m| m.ro && m.dest == dest);
+    for m in spec.mounts.iter().filter(|m| m.ro) {
+        let is_common =
+            ro_dest(&format!("{}/hooks", m.dest)) || ro_dest(&format!("{}/config", m.dest));
+        let nested_in_rw = spec
+            .mounts
+            .iter()
+            .any(|rw| !rw.ro && std::path::Path::new(&m.dest).starts_with(&rw.dest));
+        if nested_in_rw
+            || is_git_control_pin(&m.dest)
+            || is_host_exec_pin(&spec.worktree, &m.dest)
+            || is_common
+        {
+            push_unique(
+                &mut props,
+                crate::sandbox_mounts::systemd_path_property("ReadOnlyPaths", &m.dest)?,
+            );
+        }
+        if is_common {
+            let prefix = format!("{}/", m.dest);
+            for rw in spec
+                .mounts
+                .iter()
+                .filter(|r| !r.ro && r.dest.starts_with(&prefix))
+            {
+                push_unique(
+                    &mut props,
+                    crate::sandbox_mounts::systemd_path_property("ReadWritePaths", &rw.dest)?,
+                );
+            }
         }
     }
     Ok(props)
+}
+
+fn push_unique(props: &mut Vec<String>, prop: String) {
+    if !props.contains(&prop) {
+        props.push(prop);
+    }
+}
+
+/// A mount destination whose last component is a git control path pinned
+/// read-only by the git write policy.
+fn is_git_control_pin(dest: &str) -> bool {
+    matches!(
+        std::path::Path::new(dest)
+            .file_name()
+            .and_then(|n| n.to_str()),
+        Some(
+            "hooks"
+                | "config"
+                | "info"
+                | "config.worktree"
+                | "commondir"
+                | "gitdir"
+                | ".git"
+                | "alternates"
+                | "http-alternates"
+        )
+    )
+}
+
+/// A mount destination that is one of the host-executed worktree files.
+fn is_host_exec_pin(worktree: &std::path::Path, dest: &str) -> bool {
+    crate::host_exec_paths::HOST_EXECUTED_WORKTREE_PATHS
+        .iter()
+        .any(|rel| worktree.join(rel.trim_end_matches('/')) == std::path::Path::new(dest))
 }
 
 fn bwrap_mount_covered(mount: &Mount, hardcoded_parents: &[&str]) -> bool {
@@ -4327,6 +4770,21 @@ fn backend_enter_argv(spec: &SandboxSpec, script: &str) -> Result<Vec<String>, E
             protected_dirs: Vec::new(),
         },
     )
+}
+
+/// A background entry (sealed gate, stage executor, queue agent) has no
+/// terminal: `docker exec -it` refuses with "the input device is not a TTY",
+/// and `docker compose exec` allocates a TTY unless told `-T`. Demote the
+/// first `exec -it` to `-i` (plain OCI) or `-T` (Compose); every other
+/// backend's argv is left untouched.
+fn detach_background_tty(argv: &mut [String]) {
+    let compose = argv.iter().any(|arg| arg == "compose");
+    if let Some(index) = argv
+        .windows(2)
+        .position(|w| w[0] == "exec" && w[1] == "-it")
+    {
+        argv[index + 1] = if compose { "-T" } else { "-i" }.to_string();
+    }
 }
 
 fn backend_enter_argv_guarded(spec: &SandboxSpec, script: &str) -> Result<EnterArgv, EnterError> {
@@ -4453,9 +4911,6 @@ fn backend_enter_argv_guarded_with_env(
                     "--tmpfs".into(),
                     "/tmp".into(),
                 ]);
-            }
-            if spec.file_access != FileAccess::None {
-                v.extend(["--chdir".into(), wt]);
             }
             // Sealed: a private tmpfs `$HOME` BEFORE any mount, so the allowlist,
             // worktree and caches (all path-preserving, mostly under `$HOME`)
@@ -4756,6 +5211,9 @@ fn backend_enter_argv_guarded_with_env(
                                 std::path::Path::new(value).starts_with(control_dir)
                             })
                         });
+            }
+            if spec.file_access != FileAccess::None {
+                v.extend(["--chdir".into(), wt]);
             }
             v.push("--unshare-pid".into());
             // `--die-with-parent` kills the sandbox (bwrap is PID 1 of the
@@ -5125,8 +5583,8 @@ fn secret_keys(secret: &[(&String, &String)]) -> String {
     keys.join(",")
 }
 
-fn remote_stdin_oci_secret_env(spec: &SandboxSpec) -> EnvPairs<'_> {
-    if !spec.placement.control_forwards_stdin() {
+fn stdin_oci_secret_env(spec: &SandboxSpec) -> EnvPairs<'_> {
+    if !oci_create_uses_stdin(spec) {
         return Vec::new();
     }
     spec.env
@@ -5136,20 +5594,22 @@ fn remote_stdin_oci_secret_env(spec: &SandboxSpec) -> EnvPairs<'_> {
         .collect()
 }
 
-/// Bound the env-file a remote OCI runtime reads from stdin. The input is
-/// confidential, but it still needs a strict size and record boundary before it
-/// is written to a pipe or parsed by the remote runtime.
-const MAX_REMOTE_OCI_SECRET_ENV_BYTES: usize = 64 * 1024;
-const MAX_REMOTE_OCI_SECRET_ENV_VARS: usize = 128;
+fn oci_create_uses_stdin(spec: &SandboxSpec) -> bool {
+    spec.placement.control_forwards_stdin() || (cfg!(unix) && spec.placement.is_local())
+}
 
-fn remote_oci_secret_env_payload(
-    secret_env: &[(&String, &String)],
-) -> anyhow::Result<Option<Vec<u8>>> {
+/// Bound the env-file an OCI runtime reads from inherited stdin. The input is
+/// confidential, but it still needs a strict size and record boundary before it
+/// is written to a pipe or parsed by the runtime.
+const MAX_OCI_SECRET_ENV_BYTES: usize = 64 * 1024;
+const MAX_OCI_SECRET_ENV_VARS: usize = 128;
+
+fn oci_secret_env_payload(secret_env: &[(&String, &String)]) -> anyhow::Result<Option<Vec<u8>>> {
     if secret_env.is_empty() {
         return Ok(None);
     }
-    if secret_env.len() > MAX_REMOTE_OCI_SECRET_ENV_VARS {
-        anyhow::bail!("remote OCI secret environment exceeds the variable limit");
+    if secret_env.len() > MAX_OCI_SECRET_ENV_VARS {
+        anyhow::bail!("OCI secret environment exceeds the variable limit");
     }
 
     let mut payload = Vec::new();
@@ -5160,12 +5620,12 @@ fn remote_oci_secret_env_payload(
             .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_')
             && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == b'_');
         if !valid_key || value.contains('\n') || value.contains('\r') {
-            anyhow::bail!("remote OCI secret environment contains an invalid record");
+            anyhow::bail!("OCI secret environment contains an invalid record");
         }
 
         let record_len = key.len().saturating_add(value.len()).saturating_add(2);
-        if payload.len().saturating_add(record_len) > MAX_REMOTE_OCI_SECRET_ENV_BYTES {
-            anyhow::bail!("remote OCI secret environment exceeds the byte limit");
+        if payload.len().saturating_add(record_len) > MAX_OCI_SECRET_ENV_BYTES {
+            anyhow::bail!("OCI secret environment exceeds the byte limit");
         }
         payload.extend_from_slice(key.as_bytes());
         payload.push(b'=');
@@ -5176,8 +5636,8 @@ fn remote_oci_secret_env_payload(
 }
 
 /// Add the final run command and wrap it for its placement. The returned stdin
-/// is present only for stdin-capable remote OCI host-sourced secrets, and is consumed by the
-/// same control call that carries the command.
+/// is present only for local or stdin-capable remote OCI host-sourced secrets,
+/// and is consumed by the same process that carries the command.
 fn oci_create_argv_and_stdin(
     spec: &SandboxSpec,
     opts: Vec<String>,
@@ -5194,7 +5654,7 @@ fn oci_create_argv_and_stdin(
     argv.extend(entrypoint_override());
     argv.push(effective_image(spec));
     argv.push("infinity".into());
-    let input = remote_oci_secret_env_payload(secret_env)?;
+    let input = oci_secret_env_payload(secret_env)?;
     Ok((spec.placement.control_argv(&argv), input))
 }
 
@@ -5603,23 +6063,23 @@ impl EnterArgv {
 /// OCI `run` options shared by the keep-alive container: mounts, network, env,
 /// and uid mapping so bind-mounted files stay host-owned.
 fn oci_create_opts(spec: &SandboxSpec) -> Result<Vec<String>, VolumeAdmissionError> {
-    let remote_stdin_secret_env = remote_stdin_oci_secret_env(spec);
-    oci_create_opts_with_remote_stdin_secrets(spec, &remote_stdin_secret_env)
+    let stdin_secret_env = stdin_oci_secret_env(spec);
+    oci_create_opts_with_stdin_secrets(spec, &stdin_secret_env)
 }
 
-fn oci_create_opts_with_remote_stdin_secrets(
+fn oci_create_opts_with_stdin_secrets(
     spec: &SandboxSpec,
-    remote_stdin_secret_env: &[(&String, &String)],
+    stdin_secret_env: &[(&String, &String)],
 ) -> Result<Vec<String>, VolumeAdmissionError> {
     let runtime_dir = systemd_runtime_dir(std::env::var_os("XDG_RUNTIME_DIR"));
-    oci_create_opts_in(spec, remote_stdin_secret_env, runtime_dir.as_deref())
+    oci_create_opts_in(spec, stdin_secret_env, runtime_dir.as_deref())
 }
 
-/// [`oci_create_opts_with_remote_stdin_secrets`] with the host runtime dir
+/// [`oci_create_opts_with_stdin_secrets`] with the host runtime dir
 /// injected (tests pass a fixture; production reads `$XDG_RUNTIME_DIR`).
 fn oci_create_opts_in(
     spec: &SandboxSpec,
-    remote_stdin_secret_env: &[(&String, &String)],
+    stdin_secret_env: &[(&String, &String)],
     runtime_dir: Option<&std::path::Path>,
 ) -> Result<Vec<String>, VolumeAdmissionError> {
     admit_volumes(spec)?;
@@ -5713,9 +6173,12 @@ fn oci_create_opts_in(
             // composed, so emit nothing here rather than attach to a network
             // called `none` or invent a `host` network. A direct caller stays
             // on Apple's default NAT network.
-            Network::Host | Network::None if spec.backend == Backend::Apple => {}
+            Network::Host | Network::None | Network::Allowlist
+                if spec.backend == Backend::Apple => {}
             Network::Host => v.extend(["--network".into(), "host".into()]),
-            Network::None => v.extend(["--network".into(), "none".into()]),
+            Network::None | Network::Allowlist => {
+                v.extend(["--network".into(), "none".into()]);
+            }
             Network::Nat => {}
         }
     }
@@ -5766,21 +6229,21 @@ fn oci_create_opts_in(
     if emits_nix_bind(spec) {
         v.extend(["-v".into(), "/nix:/nix:ro".into()]);
     }
-    // Host-sourced secrets stay off argv. Local creates use a protected file;
-    // stdin-capable remote placements feed the env-file body over the control
-    // process stdin. A placement that can carry neither (provider, or any other
+    // Host-sourced secrets stay off argv. Local and stdin-capable remote
+    // placements feed the env-file body over the control process stdin. A
+    // placement that can carry neither (provider, or any other
     // remote kind without stdin forwarding) omits them: a pane without the
     // secret is safer than a credential in a process argument.
     let (inline_env, secret_env) = partition_secret_env(spec);
-    let inline_env: EnvPairs<'_> = if remote_stdin_secret_env.is_empty() {
+    let inline_env: EnvPairs<'_> = if stdin_secret_env.is_empty() {
         inline_env
     } else {
         inline_env
             .into_iter()
-            .filter(|pair| !remote_stdin_secret_env.contains(pair))
+            .filter(|pair| !stdin_secret_env.contains(pair))
             .collect()
     };
-    if spec.placement.control_forwards_stdin() && !remote_stdin_secret_env.is_empty() {
+    if oci_create_uses_stdin(spec) && !stdin_secret_env.is_empty() {
         v.extend(["--env-file".into(), "/dev/stdin".into()]);
     } else if spec.placement.is_local() {
         if let Some(envfile) = write_secret_env_file(&spec.name, &secret_env, true) {
@@ -5910,15 +6373,15 @@ fn oci_runtime_escape_args(
     )
 }
 
-/// The local podman/docker args masking the paths a `standard` spec hides
-/// (THE-2695) wherever a bind exposes them. Same scope as
-/// `oci_runtime_escape_args`: local podman/docker only.
+/// The local OCI args masking the paths a `standard` spec hides (THE-2695)
+/// wherever a bind exposes them. Local Apple, podman and docker containers
+/// support the `--tmpfs` and `-v` forms emitted here.
 fn oci_hidden_path_args(spec: &SandboxSpec) -> Vec<String> {
     if spec.hidden_paths.is_empty()
         || !spec.placement.is_local()
         || !matches!(
             spec.backend,
-            Backend::Podman | Backend::PodmanRootful | Backend::Docker
+            Backend::Podman | Backend::PodmanRootful | Backend::Docker | Backend::Apple
         )
     {
         return Vec::new();
@@ -5955,14 +6418,14 @@ fn oci_create_opts_with_keep_id(
     spec: &SandboxSpec,
     keep_id: bool,
 ) -> Result<Vec<String>, VolumeAdmissionError> {
-    let remote_stdin_secret_env = remote_stdin_oci_secret_env(spec);
-    oci_create_opts_with_keep_id_and_remote_stdin_secrets(spec, keep_id, &remote_stdin_secret_env)
+    let stdin_secret_env = stdin_oci_secret_env(spec);
+    oci_create_opts_with_keep_id_and_stdin_secrets(spec, keep_id, &stdin_secret_env)
 }
 
-fn oci_create_opts_with_keep_id_and_remote_stdin_secrets(
+fn oci_create_opts_with_keep_id_and_stdin_secrets(
     spec: &SandboxSpec,
     keep_id: bool,
-    remote_stdin_secret_env: &[(&String, &String)],
+    stdin_secret_env: &[(&String, &String)],
 ) -> Result<Vec<String>, VolumeAdmissionError> {
     admit_volumes(spec)?;
     let mut v = Vec::new();
@@ -5990,7 +6453,7 @@ fn oci_create_opts_with_keep_id_and_remote_stdin_secrets(
     // All other opts (network, mounts, env, volumes, gpu, limits, ports) are
     // identical to oci_create_opts — delegate by temporarily re-routing:
     // build via oci_create_opts and strip the userns flag if present.
-    let mut full = oci_create_opts_with_remote_stdin_secrets(spec, remote_stdin_secret_env)?;
+    let mut full = oci_create_opts_with_stdin_secrets(spec, stdin_secret_env)?;
     if spec.backend == Backend::Podman && !keep_id {
         // Drop "--userns" and "keep-id" (two consecutive entries).
         let mut out = Vec::with_capacity(full.len());
@@ -6108,6 +6571,35 @@ pub fn unsupported_hardening(spec: &SandboxSpec) -> Vec<&'static str> {
         out.push("pids-limit");
     }
     out
+}
+
+/// Resource-limit warnings for a local host process on macOS. `Backend::None`
+/// is the concrete host path in this tree; there is no `Seatbelt` backend yet.
+/// This is advisory because the missing caps protect availability, not integrity.
+pub fn local_resource_limit_warnings(
+    spec: &SandboxSpec,
+    os: crate::sandbox_backend::HostOs,
+) -> Vec<String> {
+    if spec.backend != Backend::None
+        || !spec.placement.is_local()
+        || os != crate::sandbox_backend::HostOs::MacOs
+    {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    if spec.limits.memory.is_some() {
+        warnings.push(
+            "memory limit not enforceable for local host panes on macOS; use `apple` or `podman` for a hard ceiling"
+                .to_string(),
+        );
+    }
+    if spec.pids_limit.is_some() {
+        warnings.push(
+            "pids limit not enforceable for local host panes on macOS; RLIMIT_NPROC is per-user; use `podman` for a pids ceiling"
+                .to_string(),
+        );
+    }
+    warnings
 }
 
 /// Warn that `oci_runtime` was configured on an engine whose create command has

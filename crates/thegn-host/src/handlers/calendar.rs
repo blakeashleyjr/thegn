@@ -411,6 +411,33 @@ mod tests {
     }
 
     #[test]
+    fn crash_after_claim_commit_drops_the_reminder_without_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("reminders.sqlite");
+        let reminder = rem("standup", 10, "", "");
+
+        // Model a process exit after the durable claim commits but before its
+        // delivery callback starts.
+        {
+            let db = Db::open_at(&path).unwrap();
+            assert_eq!(
+                claim_reminder(&db, &reminder.source_ref(), 5_000),
+                ReminderClaim::Won
+            );
+        }
+
+        let db = Db::open_at(&path).unwrap();
+        let deliveries = std::cell::Cell::new(0);
+        assert_eq!(
+            raise_reminder_on(&db, &reminder, 5_001, |_, _, _| {
+                deliveries.set(deliveries.get() + 1);
+            }),
+            ReminderClaim::AlreadyClaimed
+        );
+        assert_eq!(deliveries.get(), 0);
+    }
+
+    #[test]
     fn raise_reminder_on_ignores_changed_event_text() {
         let db = Db::open_memory().unwrap();
         let deliveries = std::cell::Cell::new(0);

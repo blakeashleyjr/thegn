@@ -57,15 +57,62 @@ user.email` resolves to the profile's identity
   while `GH_CONFIG_DIR` and `GNUPGHOME` fall back to the profile-root paths, and
   the sandbox credential mounts point at the resolved directories
 
+### Requirement: Profile switches rebind from the shared profile base
+
+The profile switcher SHALL launch the selected profile from the shared,
+unrerooted thegn directory and pre-profile state home, regardless of the source
+profile.
+The terminal launch SHALL clear recognized source-profile credential path
+selectors, SSH agent sockets, and credential-shaped ambient variables before
+starting the target process.
+The target process SHALL resolve its own profile configuration, named identity,
+workspace admission, and credentials; switching profiles SHALL NOT copy
+workspace files or source-profile identity bindings.
+
+#### Scenario: Switching between named profiles selects the target roots
+
+- **WHEN** a user switches from one named profile to another
+- **THEN** the new process resolves its state and configuration from the shared
+  base, applies the target profile's identity and workspace policy, and receives
+  no recognized source-profile credential path selectors or credential-shaped
+  ambient variables
+
 ### Requirement: A subprofile scopes one subsystem in-process
 
 A subprofile switch SHALL re-scope a single subsystem (its storage handle, credential scope, and pane set) without touching other subsystems, and MUST NOT introduce any polling.
+
+Subsystem and subprofile storage path components SHALL use separate, versioned,
+collision-resistant IDs derived from NFC-normalized names. Human-readable names
+remain display aliases and SHALL NOT be joined directly into storage paths.
+Legacy display-name-derived database filenames SHALL be refused until a safe
+claim or migration can establish their owner.
+Legacy display-name-derived subsystem directories SHALL also be refused before
+creating the versioned subsystem directory, so changing the path scheme cannot
+silently strand an existing authoritative database.
+
+When a switch commits, it SHALL return the previous generation's storage handle
+and pane IDs together as a draining binding. The caller SHALL retain that
+binding until cleanup of those panes completes; a preparation failure SHALL
+leave the current binding and its ownership unchanged.
 
 #### Scenario: Comms switch leaves workspace untouched
 
 - **WHEN** the comms subsystem switches from `work` to `personal`
 - **THEN** comms panes and DB handle rebind while the workspace subsystem's panes
   and state are unaffected and no idle wakeups are added
+
+#### Scenario: Previous generation remains owned during pane cleanup
+
+- **WHEN** comms commits a switch from `work` to `personal`
+- **THEN** the transition result identifies the active generation and carries
+  the `work` generation's storage handle and pane IDs until the caller finishes
+  reaping those panes
+
+#### Scenario: Canonical Unicode aliases resolve to one subprofile identity
+
+- **WHEN** two subprofile names differ only by canonical Unicode composition
+- **THEN** their storage identity is the same versioned ID, independent of the
+  display spelling
 
 ### Requirement: A session move transfers the selected worktree state cold
 
@@ -187,6 +234,9 @@ status.
 - **WHEN** the target daemon is discoverable through the target DB registry
 - **THEN** it receives a non-secret session-migrated notification; an
   unreachable or absent daemon is reported as a warning after the move
+
+Remaining profile registry and broader design coverage is tracked by
+THE-1985.
 
 ### Requirement: Profiles have a stable, user-editable switcher order
 

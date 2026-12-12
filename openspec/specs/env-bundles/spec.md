@@ -74,3 +74,15 @@ everywhere.
 
 - **WHEN** a worktree in a zone composes a bundle with no owning zone
 - **THEN** the bundle's env is applied
+
+### Requirement: Managed dotfile preparation must be proven before launch
+
+When a configured launch materializes bundle dotfiles, it SHALL fail before
+admitting any pane if staging, publication, or dotfile signature persistence
+fails. It MUST NOT report a successful prepared HOME while its materialization
+signature could not be recorded.
+
+#### Scenario: Dotfile signature cannot be persisted
+
+- **WHEN** dotfiles have been published but their signature cannot be written
+- **THEN** materialization returns an error and the pane launch is refused

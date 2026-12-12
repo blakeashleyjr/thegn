@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 
 use termwiz::cell::{Blink, CellAttributes, Intensity, Underline};
 use termwiz::color::ColorAttribute;
-use termwiz::escape::csi::{Cursor, DecPrivateMode, DecPrivateModeCode, Mode, Sgr};
+use termwiz::escape::csi::{Cursor, CursorStyle, DecPrivateMode, DecPrivateModeCode, Mode, Sgr};
 use termwiz::escape::{CSI, OneBased};
 use termwiz::surface::{Change, CursorVisibility, Position};
 
@@ -66,6 +66,59 @@ pub struct WireRenderer {
     /// The outer terminal's color depth, refreshed once per frame from the
     /// installed [`crate::caps`]. Colors are quantized to it in [`color_spec`].
     depth: ColorDepth,
+}
+
+/// Hide the host cursor before any cell or cursor movement in a frame. The
+/// frame's final `CursorVisibility` change restores the resolved caret state.
+pub(crate) fn hide_cursor_during_frame(frame: Vec<u8>) -> Vec<u8> {
+    const HIDE_CURSOR: &[u8] = b"\x1b[?25l";
+    let mut guarded = Vec::with_capacity(HIDE_CURSOR.len() + frame.len());
+    guarded.extend_from_slice(HIDE_CURSOR);
+    guarded.extend_from_slice(&frame);
+    guarded
+}
+
+/// The termwiz caret for a pane's snapshot cursor style (`thegn-term` keeps its
+/// own neutral type so the graphical client need not link termwiz).
+pub(crate) fn termwiz_cursor_shape(
+    style: Option<thegn_term::modes::CursorStyle>,
+) -> termwiz::surface::CursorShape {
+    use termwiz::surface::CursorShape as T;
+    use thegn_term::modes::CursorShape as S;
+    match style {
+        None => T::Default,
+        Some(style) => match (style.shape, style.blinking) {
+            (S::Block, true) => T::BlinkingBlock,
+            (S::Block, false) => T::SteadyBlock,
+            (S::Underline, true) => T::BlinkingUnderline,
+            (S::Underline, false) => T::SteadyUnderline,
+            (S::Beam, true) => T::BlinkingBar,
+            (S::Beam, false) => T::SteadyBar,
+            (S::Hollow, _) => T::Default,
+        },
+    }
+}
+
+/// Add the resolved host caret to a frame after all cell changes. A missing
+/// position means a pane hid its cursor, no pane is focused, or chrome owns
+/// the caret for this frame.
+pub(crate) fn cursor_changes(
+    cursor: Option<(usize, usize)>,
+    shape: termwiz::surface::CursorShape,
+) -> Vec<Change> {
+    let mut changes = vec![Change::CursorShape(shape)];
+    match cursor {
+        Some((x, y)) => changes.extend([
+            Change::CursorPosition {
+                x: Position::Absolute(x),
+                y: Position::Absolute(y),
+            },
+            Change::CursorVisibility(CursorVisibility::Visible),
+        ]),
+        None => changes.push(Change::CursorVisibility(CursorVisibility::Hidden)),
+    }
+    // Add the style change first so the final position and visibility remain last.
+    changes
 }
 
 impl Default for WireRenderer {
@@ -195,6 +248,23 @@ impl WireRenderer {
                 Change::CursorVisibility(v) => {
                     let _ = write!(out, "{}", CSI::Mode(vis_mode(*v))); // best-effort: String write: infallible
                 }
+                Change::CursorShape(shape) => {
+                    let style = match shape {
+                        termwiz::surface::CursorShape::Default => CursorStyle::Default,
+                        termwiz::surface::CursorShape::BlinkingBlock => CursorStyle::BlinkingBlock,
+                        termwiz::surface::CursorShape::SteadyBlock => CursorStyle::SteadyBlock,
+                        termwiz::surface::CursorShape::BlinkingUnderline => {
+                            CursorStyle::BlinkingUnderline
+                        }
+                        termwiz::surface::CursorShape::SteadyUnderline => {
+                            CursorStyle::SteadyUnderline
+                        }
+                        termwiz::surface::CursorShape::BlinkingBar => CursorStyle::BlinkingBar,
+                        termwiz::surface::CursorShape::SteadyBar => CursorStyle::SteadyBar,
+                    };
+                    write!(out, "{}", CSI::Cursor(Cursor::CursorStyle(style)))
+                        .expect("writing a cursor style to String is infallible");
+                }
                 other => {
                     tracing::warn!(target: "thegn::frame", ?other, "wire: unhandled change skipped");
                 }
@@ -235,6 +305,7 @@ pub fn use_termwiz_renderer() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emulator::PaneEmulator as _;
     use termwiz::color::SrgbaTuple;
     use termwiz::escape::Action;
     use termwiz::escape::parser::Parser;
@@ -394,6 +465,157 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, "\u{1b}[?25l\u{1b}[?25h");
+    }
+
+    #[test]
+    fn frame_keeps_host_cursor_hidden_until_final_cursor_position() {
+        let mut emulator = crate::emulator::AlacrittyEmulator::new(12, 24, 0);
+        emulator.advance(b"\x1b[?25l\x1b[2;3Hfirst intermediate write");
+        emulator.advance(b"\x1b[5;9Hsecond intermediate write");
+        emulator.advance(b"\x1b[10;18Hfinal");
+        assert!(
+            emulator.grid_snapshot().is_some(),
+            "hidden TUI grid was snapshotted"
+        );
+        assert!(
+            !emulator.snapshot_cursor_visible(),
+            "TUI hid its cursor while redrawing"
+        );
+        emulator.advance(b"\x1b[?25h");
+        assert!(
+            emulator.grid_snapshot().is_some(),
+            "pane grid was snapshotted"
+        );
+        assert!(
+            emulator.snapshot_cursor_visible(),
+            "TUI showed its final cursor"
+        );
+        // The cursor rests after the five cells of "final" written from
+        // column 18 (index 17), i.e. column index 22.
+        assert_eq!(emulator.snapshot_cursor(), (9, 22));
+
+        let mut r = WireRenderer::new();
+        let mut raw = String::new();
+        r.render(
+            &[
+                Change::CursorPosition {
+                    x: Position::Absolute(2),
+                    y: Position::Absolute(1),
+                },
+                Change::Text("first intermediate write".into()),
+                Change::CursorPosition {
+                    x: Position::Absolute(8),
+                    y: Position::Absolute(4),
+                },
+                Change::Text("second intermediate write".into()),
+                Change::CursorPosition {
+                    x: Position::Absolute(emulator.snapshot_cursor().1 as usize),
+                    y: Position::Absolute(emulator.snapshot_cursor().0 as usize),
+                },
+                Change::CursorVisibility(CursorVisibility::Visible),
+            ],
+            &mut raw,
+        );
+        let frame = hide_cursor_during_frame(raw.into_bytes());
+        let out = std::str::from_utf8(&frame).expect("renderer emits UTF-8");
+
+        assert!(
+            out.starts_with("\x1b[?25l"),
+            "cursor hide must lead the frame: {out:?}"
+        );
+        assert!(
+            out.ends_with("\x1b[?25h"),
+            "final cursor visibility must end the frame: {out:?}"
+        );
+        let last_position = out
+            .rfind("\x1b[10;23H")
+            .expect("final pane cursor position");
+        let last_show = out.rfind("\x1b[?25h").expect("final cursor show");
+        assert!(
+            last_position < last_show,
+            "show follows the final position: {out:?}"
+        );
+        assert_eq!(
+            out.matches("\x1b[?25h").count(),
+            1,
+            "intermediate positions stay hidden"
+        );
+    }
+
+    fn rendered_cursor_frame(
+        cursor: Option<(usize, usize)>,
+        shape: termwiz::surface::CursorShape,
+    ) -> Vec<u8> {
+        let mut renderer = WireRenderer::new();
+        let mut changes = vec![Change::Text("frame".into())];
+        changes.extend(cursor_changes(cursor, shape));
+        let mut raw = String::new();
+        renderer.render(&changes, &mut raw);
+        hide_cursor_during_frame(raw.into_bytes())
+    }
+
+    #[test]
+    fn rendered_frame_shows_resolved_pane_caret_at_its_position() {
+        let frame = rendered_cursor_frame(Some((7, 4)), termwiz::surface::CursorShape::Default);
+        let frame = std::str::from_utf8(&frame).expect("wire renderer emits UTF-8");
+
+        assert!(frame.starts_with("\x1b[?25l"), "{frame:?}");
+        assert!(frame.ends_with("\x1b[?25h"), "{frame:?}");
+        let position = frame.rfind("\x1b[5;8H").expect("pane cursor position");
+        let show = frame.rfind("\x1b[?25h").expect("final cursor show");
+        assert!(
+            position < show,
+            "cursor is positioned before it is shown: {frame:?}"
+        );
+    }
+
+    #[test]
+    fn rendered_frame_hides_cursor_when_pane_hid_it() {
+        let mut hidden_pane = crate::emulator::AlacrittyEmulator::new(8, 12, 0);
+        hidden_pane.advance(b"\x1b[?25l");
+        assert!(hidden_pane.grid_snapshot().is_some(), "pane grid snapshot");
+        assert!(
+            !hidden_pane.snapshot_cursor_visible(),
+            "pane hid its cursor"
+        );
+        let hidden_pane_cursor = hidden_pane.snapshot_cursor_visible().then(|| {
+            let (x, y) = hidden_pane.snapshot_cursor();
+            (usize::from(x), usize::from(y))
+        });
+        let frame =
+            rendered_cursor_frame(hidden_pane_cursor, termwiz::surface::CursorShape::Default);
+        let frame = std::str::from_utf8(&frame).expect("wire renderer emits UTF-8");
+
+        assert!(frame.starts_with("\x1b[?25l"), "{frame:?}");
+        assert!(frame.ends_with("\x1b[?25l"), "{frame:?}");
+        assert!(!frame.contains("\x1b[?25h"), "{frame:?}");
+    }
+
+    #[test]
+    fn rendered_frame_hides_cursor_when_no_pane_is_focused() {
+        let frame = rendered_cursor_frame(None, termwiz::surface::CursorShape::Default);
+        let frame = std::str::from_utf8(&frame).expect("wire renderer emits UTF-8");
+
+        assert!(frame.starts_with("\x1b[?25l"), "{frame:?}");
+        assert!(frame.ends_with("\x1b[?25l"), "{frame:?}");
+        assert!(!frame.contains("\x1b[?25h"), "{frame:?}");
+    }
+
+    #[test]
+    fn rendered_frame_preserves_focused_pane_cursor_shape_and_blink() {
+        let mut pane = crate::emulator::AlacrittyEmulator::new(8, 12, 0);
+        pane.advance(b"\x1b[5 q");
+        assert!(pane.grid_snapshot().is_some(), "pane grid snapshot");
+        assert!(pane.snapshot_cursor_visible(), "pane cursor visible");
+        let shape = termwiz_cursor_shape(pane.snapshot_cursor_shape());
+        assert_eq!(shape, termwiz::surface::CursorShape::BlinkingBar);
+
+        let frame = rendered_cursor_frame(Some((7, 4)), shape);
+        let frame = std::str::from_utf8(&frame).expect("wire renderer emits UTF-8");
+        let style = frame.rfind("\x1b[5 q").expect("pane cursor style");
+        let position = frame.rfind("\x1b[5;8H").expect("pane cursor position");
+        let show = frame.rfind("\x1b[?25h").expect("final cursor show");
+        assert!(style < position && position < show, "{frame:?}");
     }
 
     #[test]

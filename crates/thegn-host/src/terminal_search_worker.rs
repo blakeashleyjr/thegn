@@ -37,7 +37,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use thegn_core::history::HistoryBuffer;
 use thegn_core::search::{
-    MatchMode, MatchOptions, SearchEngine, SearchMatch, SearchScope, SearchSource,
+    MatchMode, MatchOptions, SearchEngine, SearchFilter, SearchMatch, SearchScope, SearchSource,
 };
 
 /// Matches handed to the loop per batch: small enough that the first screenful
@@ -57,14 +57,10 @@ pub(crate) struct SourceSnapshot {
 }
 
 impl SourceSnapshot {
-    /// True when this snapshot still describes `history` exactly: same pane,
-    /// same label, same line count and same write count (a rewrite of a line
-    /// bumps the write count, so an in-place edit is not missed).
+    /// True when this snapshot still describes `history` exactly. The rendered
+    /// screen snapshot can rewrite text without changing its line count.
     fn matches(&self, id: u32, label: &str, history: &HistoryBuffer) -> bool {
-        self.id == id
-            && self.label == label
-            && self.history.len() == history.len()
-            && self.history.total_pushed() == history.total_pushed()
+        self.id == id && self.label == label && self.history.iter().eq(history.iter())
     }
 }
 
@@ -114,6 +110,8 @@ pub(crate) struct SearchRequest {
     pub(crate) query: String,
     pub(crate) mode: MatchMode,
     pub(crate) options: MatchOptions,
+    pub(crate) filter: SearchFilter,
+    pub(crate) agent_panes: Vec<u32>,
     pub(crate) sources: SnapshotSources,
 }
 
@@ -344,6 +342,9 @@ fn apply_request(engine: &mut SearchEngine, request: &SearchRequest) {
     if engine.options() != request.options {
         engine.queue_options(request.options);
     }
+    if engine.filter() != request.filter || engine.agent_panes() != request.agent_panes {
+        engine.queue_filter(request.filter, &request.agent_panes);
+    }
     engine.queue_max_results(request.max_results);
     if engine.query() != request.query {
         engine.queue_query(&request.query);
@@ -427,6 +428,8 @@ mod tests {
             query: query.into(),
             mode,
             options: MatchOptions::default(),
+            filter: SearchFilter::All,
+            agent_panes: Vec::new(),
             sources: sources.clone(),
         }
     }

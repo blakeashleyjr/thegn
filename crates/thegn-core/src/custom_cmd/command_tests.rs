@@ -1,4 +1,3 @@
-use super::command::*;
 use super::*;
 use crate::config::{GitCmdOutput, GitCommand};
 use crate::remote::{GitLoc, SshTarget};

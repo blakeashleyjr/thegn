@@ -496,6 +496,7 @@ fn ledger_record(name: &str, state: &str) -> registry::VpsRecord {
         created_at: thegn_core::util::now(),
         owner: String::new(),
         account: String::new(),
+        worktree: String::new(),
     }
 }
 
@@ -503,14 +504,33 @@ fn ledger_record(name: &str, state: &str) -> registry::VpsRecord {
 async fn create_at_cap_is_refused_before_any_http_call() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let ledger = tempfile::tempdir().unwrap();
-    registry::write_at(ledger.path(), &ledger_record("tg-vercel-a", "ready")).unwrap();
-    registry::write_at(ledger.path(), &ledger_record("tg-vercel-b", "ready")).unwrap();
+    let mut first = ledger_record("tg-vercel-a", "parked");
+    first.worktree = "/worktree/alpha".into();
+    registry::write_at(ledger.path(), &first).unwrap();
+    let mut second = ledger_record("tg-vercel-b", "ready");
+    second.worktree = "/worktree/beta".into();
+    registry::write_at(ledger.path(), &second).unwrap();
     let fake = Arc::new(FakeApi::default());
     let error = provider(&fake, ledger.path(), 2)
         .create()
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("max_instances = 2"), "{error:#}");
+    let refusal = format!("{error:#}");
+    assert!(refusal.contains("max_instances = 2"), "{refusal}");
+    assert!(refusal.contains("tg-vercel-a"), "{refusal}");
+    assert!(refusal.contains("/worktree/alpha"), "{refusal}");
+    assert!(refusal.contains("state: parked"), "{refusal}");
+    assert!(refusal.contains("age:"), "{refusal}");
+    assert!(refusal.contains("tg-vercel-b"), "{refusal}");
+    assert!(refusal.contains("/worktree/beta"), "{refusal}");
+    assert!(
+        refusal.contains("thegn env down --worktree <path>"),
+        "{refusal}"
+    );
+    assert!(
+        refusal.contains("stopped or parked sandboxes still count"),
+        "{refusal}"
+    );
     assert!(
         fake.calls().is_empty(),
         "no request at cap: {:?}",

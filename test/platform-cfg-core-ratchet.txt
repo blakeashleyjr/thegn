@@ -10,6 +10,7 @@
 # both slugs resolve to the same repository. std::os::unix::fs::symlink has no
 # portable equivalent, and the production path is platform-free
 # (util::file_identity owns the per-OS split).
+workspace_overlay.rs
 account.rs
 activity.rs
 bundle.rs
@@ -50,8 +51,17 @@ config_admission_tests.rs
 # fixtures behind production substrate code would weaken the path-identity
 # assertion they exist to make.
 db_tests.rs
+# TEST-ONLY cfg: Seatbelt's profile-rendering fixtures are Unix-specific, while
+# the profile parser and renderer stay platform-neutral.
+seatbelt_sbpl.rs
+# devcontainer_overlay.rs: TEST-ONLY cfg(unix) (THE-2144): one engine-socket symlink test via
+# std::os::unix::fs::symlink; the production socket-reach check is platform-neutral.
+devcontainer_overlay.rs
 # TEST-ONLY cfg: symlink fixtures exercise devcontainer discovery refusal; production code uses same-file handles.
 devcontainer_select.rs
+# remote.rs: TEST-ONLY cfg(unix) (THE-2731): two bounded-cleanup tests drive `sh -c sleep`; the
+# production cleanup deadline logic is platform-neutral.
+remote.rs
 # TEST-ONLY cfg (THE-516): symlink-alias and raw non-UTF-8 path fixtures for
 # exact Git worktree/repository identity need std::os::unix APIs; the
 # production identity code routes platform bytes through util.rs.
@@ -63,3 +73,7 @@ worktree.rs
 # instead of being dropped. std has no portable way to construct invalid
 # UTF-8 OsStrings; the production codec (to_string_lossy) is platform-free.
 usage_wire_tests.rs
+# TEST-ONLY cfg, not per-OS production code: the canonical-repository-root
+# devcontainer id regression builds a Unix symlink alias of one checkout to prove
+# both spellings hash identically. The id derivation itself is platform-free.
+devcontainer.rs

@@ -16,8 +16,9 @@ not the TOML parser), then the active named profile's overlay
 A repository's selected `.thegn.*` overlay is a separate repo-scoped layer and
 MAY carry `[sandbox]` (resolved through the trust clamp), `[keybinds]`,
 `[notifications]`, `[issues]`, the `env` selector, and the metrics
-detection/refusal table. A malformed or unknown value MUST warn and fall back
-to the layer below — a launch is never blocked by configuration.
+detection/refusal table. A malformed trusted file or profile MUST refuse
+admission; a malformed repo overlay remains trust-clamped according to its
+own policy.
 
 #### Scenario: Env beats file
 
@@ -39,6 +40,38 @@ The `Config` struct tree SHALL derive `schemars::JsonSchema`; `thegn config sche
 
 - **WHEN** a `config_enum!` field is added to any config struct
 - **THEN** `thegn config validate --strict` rejects an unknown value for it with no registration step
+
+### Requirement: Trusted configuration admission fails closed
+
+The process SHALL admit a trusted file or profile only when its TOML syntax,
+schema, size limits and security-relevant semantics are valid. Refusals SHALL
+identify the source and line when the input provides a location. A malformed
+`[sandbox]` SHALL never be ignored or replaced by a looser default. A failed
+reload SHALL retain the last admitted configuration for display and mark it
+degraded so it cannot authorize new launches; a later valid reload may recover.
+Byte and structure budgets SHALL be checked before TOML parsing. Final config
+file symlinks SHALL be refused by startup, reload and health validation.
+Diagnostics SHALL preserve source locations without echoing config values.
+
+#### Scenario: Malformed sandbox policy
+
+- **WHEN** a trusted config gives `[sandbox]` an unknown key or a value of the wrong type
+- **THEN** admission fails with a located diagnostic and does not publish a candidate using sandbox defaults
+
+#### Scenario: Invalid hot reload
+
+- **WHEN** a running process reloads a malformed trusted config
+- **THEN** the last good generation remains available for display, new launches are refused, and the process stays alive
+
+#### Scenario: Invalid sandbox deny ref
+
+- **WHEN** a trusted config contains an unsupported `sandbox.git.deny_refs` glob
+- **THEN** admission fails at the source location instead of accepting a deny rule that can never match
+
+#### Scenario: Final config symlink
+
+- **WHEN** a config source is a final symlink, even when its target is an ordinary file
+- **THEN** startup, reload and health validation report a source refusal without following the link
 
 ### Requirement: Every key is documented
 
@@ -76,7 +109,8 @@ file that carries it. Map-valued tables accept any name; legacy sections the
 loader already warns about are not double-reported; an absent layer is
 skipped without comment. The exit code MUST be non-zero when any layer has a
 problem. Syntax diagnostics MUST identify their source format. Lenient load
-MUST keep dropping unknown keys with at most a warning.
+MUST keep dropping unknown keys with at most a warning, but a failure to
+deserialize the remaining configuration MUST still be reported as an error.
 
 #### Scenario: Typo'd key
 
@@ -100,6 +134,13 @@ MUST keep dropping unknown keys with at most a warning.
 - **WHEN** the main file contains `[sandbox] enabled = "false"`
 - **THEN** the report names the main file and `sandbox.enabled`, including the
   expected and actual types, and the command exits non-zero
+
+#### Scenario: Ignorable unknown key does not hide a load rejection
+
+- **WHEN** a leniently admitted config contains an ignorable unknown top-level
+  key and `[stats] battery_warn = 256`
+- **THEN** validation warns about the unknown key and reports the deserialization
+  failure as an error
 
 ### Requirement: The home-manager module derives from the schema
 
@@ -338,6 +379,27 @@ existing terminal wake without introducing idle polling.
 - **THEN** later Model, Pr, HostHeal, and MainRefMoved requests still arrive through its output channel
 - **AND** disabled optional schedules emit no requests
 - **AND** the integration fixture retains, closes, and joins its worker using bounded clock permits and completion receipts
+
+### Requirement: Background release and usage requests stay on their documented origins
+
+The background release lookup SHALL use only the documented GitHub release
+origin, and the AI usage gauge SHALL use only the documented Anthropic and
+Google quota origins. These clients MUST NOT follow redirects to another
+origin. The release request MUST remain disabled by `[update] check = false`;
+usage requests MUST remain disabled by `[usage] allow_network = false` or
+`[usage] enabled = false`.
+
+#### Scenario: A provider redirects outside the inventory
+
+- **WHEN** the release or usage origin responds with a redirect to an unlisted
+  origin
+- **THEN** the client returns the redirect response as unavailable and makes
+  no request to the redirect target
+
+#### Scenario: Usage network consent is off
+
+- **WHEN** `[usage] allow_network = false` or `[usage] enabled = false`
+- **THEN** no usage-provider request is made
 
 ### Requirement: Static CLI output bypasses configured startup
 

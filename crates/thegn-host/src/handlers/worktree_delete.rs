@@ -10,6 +10,7 @@
 
 use crate::compositor::Rect;
 use crate::menu::{self, MenuOverlay};
+use std::path::Path;
 
 /// Map target indices to their groups' stable names (skipping any out of range),
 /// for stashing across a confirm modal.
@@ -96,6 +97,29 @@ pub(crate) struct DeleteCtx<'a> {
     pub confirm_delete: bool,
 }
 
+fn remote_delete_description(
+    session: &crate::session::Session,
+    status: &crate::sidebar::SidebarStatus,
+    targets: &[usize],
+) -> Option<(String, bool, bool)> {
+    let mut placements = Vec::new();
+    let mut unpulled = false;
+    let mut provider = false;
+    for &index in targets {
+        let group = session.worktrees.get(index)?;
+        let Some(placement) = status.delete_placements.get(&group.path) else {
+            continue;
+        };
+        let display = crate::merge_sweep::safe_display(&placement.display);
+        if !placements.contains(&display) {
+            placements.push(display);
+        }
+        unpulled |= placement.unpulled;
+        provider |= placement.provider;
+    }
+    (!placements.is_empty()).then(|| (placements.join(", "), unpulled, provider))
+}
+
 /// Resolve the sidebar's `d` into the close-or-delete chooser: a
 /// *disambiguation* modal (close = safe default / delete = danger arm), so it
 /// ALWAYS opens regardless of `confirm_delete`. The dirty-tree variant
@@ -113,8 +137,27 @@ pub(crate) fn request_close_or_delete(mut cx: DeleteCtx<'_>, raw_targets: Vec<us
         return;
     }
     let (names, dirty_names) = target_names(&mut cx, &targets);
+    let remote = remote_delete_description(cx.session, &cx.model.sidebar_status, &targets);
     *cx.active_menu = Some(if dirty_names.is_empty() {
-        menu::close_or_delete_menu(names.len(), &names.join(", "))
+        if let Some((placement, unpulled, provider)) = remote {
+            menu::close_or_delete_remote_menu(
+                names.len(),
+                &names.join(", "),
+                &placement,
+                unpulled,
+                provider,
+            )
+        } else {
+            menu::close_or_delete_menu(names.len(), &names.join(", "))
+        }
+    } else if let Some((placement, unpulled, provider)) = remote {
+        menu::close_or_delete_remote_menu_dirty(
+            dirty_names.len(),
+            &dirty_names.join(", "),
+            &placement,
+            unpulled,
+            provider,
+        )
     } else {
         menu::close_or_delete_menu_dirty(dirty_names.len(), &dirty_names.join(", "))
     });
@@ -448,11 +491,30 @@ pub(crate) fn request_group_delete(mut cx: DeleteCtx<'_>, raw_targets: Vec<usize
 
     let (names, dirty_names) = target_names(&mut cx, &targets);
     let any_dirty = !dirty_names.is_empty();
+    let remote = remote_delete_description(cx.session, &cx.model.sidebar_status, &targets);
 
     // Dirty ALWAYS confirms (safety net); clean confirms only when configured.
     if any_dirty || cx.confirm_delete {
         *cx.active_menu = Some(if any_dirty {
-            menu::delete_worktree_menu_dirty(dirty_names.len(), &dirty_names.join(", "))
+            if let Some((placement, unpulled, provider)) = remote {
+                menu::delete_remote_worktree_menu_dirty(
+                    dirty_names.len(),
+                    &dirty_names.join(", "),
+                    &placement,
+                    unpulled,
+                    provider,
+                )
+            } else {
+                menu::delete_worktree_menu_dirty(dirty_names.len(), &dirty_names.join(", "))
+            }
+        } else if let Some((placement, unpulled, provider)) = remote {
+            menu::delete_remote_worktree_menu(
+                names.len(),
+                &names.join(", "),
+                &placement,
+                unpulled,
+                provider,
+            )
         } else {
             menu::delete_worktree_menu(names.len(), &names.join(", "))
         });
@@ -727,9 +789,12 @@ pub(crate) fn remove_group(
     let Some(group) = session.worktrees.get(gi) else {
         return false;
     };
+    crate::panel_header_cache::remove_worktree(&group.path);
+    crate::panel_git_cache::remove_worktree(Path::new(&group.path));
     for tab in &group.tabs {
         for id in tab.center.pane_ids() {
             panes.table.remove(&id);
+            panes.forget_pane_metadata(id);
         }
     }
     // Rendering and Landing::plan use active_group(), which clamps stale
@@ -997,6 +1062,7 @@ mod tests {
         let parked = crate::sidebar::DbWorktree {
             slug: "app".into(),
             branch: "parked".into(),
+            folder_gone: false,
             repo_path: "/repo".into(),
             tab_name: "app/parked".into(),
             path: "/tmp/parked".into(),

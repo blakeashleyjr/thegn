@@ -58,8 +58,8 @@ pub enum MountKind {
     Other,
 }
 
-/// Read a leaf's identity without following it. Unsupported platforms cannot
-/// attest the Unix identity tuple and rely on the runtime inspect check.
+/// Read a leaf's identity without following it. Unsupported platforms return
+/// `None`; local writable binds then fail closed before OCI creation.
 pub fn mount_identity(_path: &std::path::Path) -> Option<MountIdentity> {
     #[cfg(unix)]
     {
@@ -89,22 +89,27 @@ pub fn mount_identity(_path: &std::path::Path) -> Option<MountIdentity> {
     }
 }
 
-/// Snapshot identities for every trackable local writable, non-cache bind.
+/// Snapshot every local writable, non-cache bind. Return the first source path
+/// whose identity cannot be read or whose final component is a symlink.
 ///
 /// A writable single-file bind can be atomically replaced (for example by an
 /// editor's rename-over) between admission and post-create. Its new inode is
 /// refused as drift; this fails closed even though the replacement may be
-/// intentional.
-pub fn admitted_identities(spec: &SandboxSpec) -> Vec<(String, MountIdentity)> {
+/// intentional. OCI runtimes follow a source symlink when creating a bind, so
+/// recording the symlink inode would not attest the inode the runtime mounts.
+/// Refuse that source until the backend can consume a pinned target identity.
+pub fn admitted_identities(spec: &SandboxSpec) -> Result<Vec<(String, MountIdentity)>, String> {
     if !spec.placement.is_local() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     spec.mounts
         .iter()
         .filter(|mount| !mount.ro && !mount.cache)
-        .filter_map(|mount| {
-            mount_identity(std::path::Path::new(&mount.host))
-                .map(|identity| (mount.host.clone(), identity))
+        .map(|mount| {
+            let identity = mount_identity(std::path::Path::new(&mount.host))
+                .filter(|identity| identity.kind != MountKind::Symlink)
+                .ok_or_else(|| mount.host.clone())?;
+            Ok((mount.host.clone(), identity))
         })
         .collect()
 }

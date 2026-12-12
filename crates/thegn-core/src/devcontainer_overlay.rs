@@ -31,6 +31,7 @@ use crate::config_resolve::{Approvals, GatedRequest};
 use crate::devcontainer::{
     self, Command, DevContainer, ImageSource, Mount, MountKind, SubstCtx, SubstitutionReport,
 };
+use crate::devcontainer_privilege::{PrivilegeRequest, RequestOrigin};
 use crate::envplan::{ProvisionStep, StepKind};
 use crate::sandbox::{Backend, BackendFamily};
 use crate::sandbox_build::{self, SandboxBuild};
@@ -156,6 +157,12 @@ pub fn apply_gated_with_policy(
     };
 
     o.warnings = devcontainer::recognized_unapplied(dc).warnings();
+    // Protected binds are classified once, with the real context, before any
+    // approval: the same flags shape the mounts request and the fold, so an
+    // approval never covers a mount that was not in its value.
+    let (privileged_mounts, refusals) =
+        classify_privileged_mounts(dc, ctx, local_env_allowed, &mut o.substitution);
+    o.warnings.extend(refusals);
 
     // image / build / compose
     if let Some(req) = source_request(dc)
@@ -165,15 +172,16 @@ pub fn apply_gated_with_policy(
     }
 
     // mounts
-    if let Some(req) = mounts_request(dc)
+    if let Some(req) = mounts_request_excluding(dc, &privileged_mounts)
         && ok(&req, &mut o)
     {
-        o.warnings.extend(fold_mounts(
+        o.warnings.extend(fold_mounts_excluding(
             dc,
             sb,
             ctx,
             local_env_allowed,
             &mut o.substitution,
+            &privileged_mounts,
         ));
     }
 
@@ -428,48 +436,54 @@ fn fold_build(
     warnings
 }
 
-/// Resolve a repo-authored path under its worktree. Parent traversal is
-/// accepted only while it remains within the inferred repository root, and
-/// an existing parent is canonicalized to catch symlink escapes.
+/// Resolve a repo-authored path below the devcontainer directory. Traversal,
+/// absolute paths, and symlink components whose canonical target leaves the
+/// repository are refused before the path is lowered for a provider.
 fn resolve_under(dir: &Path, p: &str) -> Result<String, &'static str> {
     let pp = Path::new(p);
     if pp.is_absolute() {
         return Err("is absolute");
     }
-    let root = repository_root(dir);
-    let mut depth = dir
-        .strip_prefix(&root)
-        .expect("repository root is a prefix of config dir")
-        .components()
-        .count();
-    for component in pp.components() {
-        match component {
-            std::path::Component::Normal(_) => depth += 1,
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir if depth > 0 => depth -= 1,
+    if pp.components().any(|component| {
+        matches!(
+            component,
             std::path::Component::ParentDir
-            | std::path::Component::RootDir
-            | std::path::Component::Prefix(_) => {
-                return Err("escapes the repository");
-            }
-        }
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return Err("uses parent traversal");
     }
+    let root = repository_root(dir);
     let resolved = if p.is_empty() || p == "." {
         dir.to_path_buf()
     } else {
         dir.join(pp)
     };
-    let check_path = if resolved.exists() {
-        resolved.as_path()
-    } else {
-        resolved.parent().unwrap_or(dir)
-    };
-    if let Ok(canonical_path) = check_path.canonicalize() {
-        let canonical_root = root
-            .canonicalize()
-            .map_err(|_| "cannot verify repository containment")?;
-        if !canonical_path.starts_with(canonical_root) {
-            return Err("escapes the repository through a symlink");
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|_| "cannot verify repository containment")?;
+    let relative = resolved
+        .strip_prefix(&root)
+        .map_err(|_| "escapes the repository")?;
+    let mut current = canonical_root.clone();
+    for component in relative.components() {
+        if let std::path::Component::Normal(part) = component {
+            current.push(part);
+            match std::fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    // A symlink is fine while its canonical target stays inside
+                    // the canonical repository root.
+                    match current.canonicalize() {
+                        Ok(target) if target.starts_with(&canonical_root) => {}
+                        Ok(_) => return Err("escapes the repository through a symlink"),
+                        Err(_) => return Err("cannot verify repository containment"),
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => return Err("cannot verify repository containment"),
+            }
         }
     }
     Ok(resolved.to_string_lossy().into_owned())
@@ -515,8 +529,25 @@ fn fold_mounts(
     local_env_allowed: &dyn Fn(&str) -> bool,
     report: &mut SubstitutionReport,
 ) -> Vec<String> {
+    fold_mounts_excluding(dc, sb, ctx, local_env_allowed, report, &[])
+}
+
+/// Fold every mount except those flagged in `skip` (already refused and
+/// reported by the caller). A mount that turns privileged between the
+/// caller's classification and this fold is still refused here.
+fn fold_mounts_excluding(
+    dc: &DevContainer,
+    sb: &mut SandboxConfig,
+    ctx: &SubstCtx,
+    local_env_allowed: &dyn Fn(&str) -> bool,
+    report: &mut SubstitutionReport,
+    skip: &[bool],
+) -> Vec<String> {
     let mut warnings = Vec::new();
-    for m in &dc.mounts {
+    for (index, m) in dc.mounts.iter().enumerate() {
+        if skip.get(index).copied().unwrap_or(false) {
+            continue;
+        }
         match mount_to_sandbox(m, ctx, local_env_allowed, report, dc) {
             MountOutcome::Bind(spec) => {
                 if !sb.mounts.contains(&spec) {
@@ -543,6 +574,9 @@ fn fold_mounts(
                 }
             }
             MountOutcome::Unsupported(why) => warnings.push(why),
+            MountOutcome::Privilege(request, origin) => {
+                warnings.push(privilege_refusal(&request, &origin));
+            }
         }
     }
     warnings
@@ -709,12 +743,34 @@ fn source_request(dc: &DevContainer) -> Option<GatedRequest> {
     }
 }
 
+/// The generic mounts request for a review listing, which has no workspace
+/// context: protected binds are classified with an empty workspace folder.
+/// `apply_gated_with_policy` rebuilds the request from its own classification
+/// (see `mounts_request_excluding`), so a listing that classified differently
+/// only re-prompts; it never widens what applies.
 fn mounts_request(dc: &DevContainer) -> Option<GatedRequest> {
-    if dc.mounts.is_empty() {
+    let privileged: Vec<bool> = dc
+        .mounts
+        .iter()
+        .map(|mount| mount_request_is_engine_socket(dc, mount))
+        .collect();
+    mounts_request_excluding(dc, &privileged)
+}
+
+/// The generic mounts request over every mount whose `privileged` flag is
+/// false (a missing flag counts as not privileged).
+fn mounts_request_excluding(dc: &DevContainer, privileged: &[bool]) -> Option<GatedRequest> {
+    let mounts: Vec<&Mount> = dc
+        .mounts
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !privileged.get(*index).copied().unwrap_or(false))
+        .map(|(_, mount)| mount)
+        .collect();
+    if mounts.is_empty() {
         return None;
     }
-    let raw: Vec<serde_json::Value> = dc
-        .mounts
+    let raw: Vec<serde_json::Value> = mounts
         .iter()
         .map(|m| {
             json!({
@@ -725,8 +781,7 @@ fn mounts_request(dc: &DevContainer) -> Option<GatedRequest> {
             })
         })
         .collect();
-    let summary = dc
-        .mounts
+    let summary = mounts
         .iter()
         .map(|m| match &m.source {
             Some(s) => format!("{s} → {}", m.target),
@@ -826,6 +881,7 @@ fn command_display(cmd: &Command) -> String {
 
 enum MountOutcome {
     Bind(String),
+    Privilege(PrivilegeRequest, RequestOrigin),
     Volume {
         name: String,
         dest: String,
@@ -846,6 +902,9 @@ fn mount_to_sandbox(
         MountKind::Bind => match &m.source {
             Some(src) => {
                 let src = ctx_subst(dc, src, ctx, local_env_allowed, report);
+                if let Some(request) = engine_socket_request(&src) {
+                    return MountOutcome::Privilege(request, RequestOrigin::RepoFile);
+                }
                 let mut spec = format!("{src}:{target}");
                 if m.readonly {
                     spec.push_str(":ro");
@@ -870,6 +929,85 @@ fn mount_to_sandbox(
             MountOutcome::Unsupported(format!("devcontainer: tmpfs mount at '{target}' (skipped)"))
         }
     }
+}
+
+/// Classify a bind for the context-free review listing (`mounts_request`):
+/// workspace folders substitute as empty, so a source built on them is judged
+/// by its remaining text only.
+fn mount_request_is_engine_socket(dc: &DevContainer, mount: &Mount) -> bool {
+    if mount.kind != MountKind::Bind {
+        return false;
+    }
+    let Some(source) = mount.source.as_deref() else {
+        return false;
+    };
+    let ctx = SubstCtx {
+        local_workspace_folder: String::new(),
+        container_workspace_folder: String::new(),
+        local_env: &|name: &str| std::env::var(name).ok(),
+        container_env: &|_| None,
+    };
+    let mut report = SubstitutionReport::default();
+    let source = ctx_subst(dc, source, &ctx, &|_| true, &mut report);
+    engine_socket_request(&source).is_some()
+}
+
+/// The `EngineSocket` request for a substituted bind source that equals,
+/// contains, or symlinks to an engine socket or thegn's state or runtime dir.
+fn engine_socket_request(source: &str) -> Option<PrivilegeRequest> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut protected =
+        crate::sandbox_runtime_escape::engine_socket_paths(home.as_deref(), runtime.as_deref());
+    protected.extend(crate::sandbox_runtime_escape::thegn_control_paths(
+        &crate::util::xdg_state_home(),
+        runtime.as_deref(),
+    ));
+    engine_socket_request_with_protected(source, &protected)
+}
+
+fn engine_socket_request_with_protected(
+    source: &str,
+    protected: &[PathBuf],
+) -> Option<PrivilegeRequest> {
+    let source = crate::sandbox_runtime_escape::canonical_or_normalized(Path::new(source));
+    crate::sandbox_runtime_escape::reaches_protected_path(&source, protected)
+        .then_some(PrivilegeRequest::EngineSocket(source))
+}
+
+fn privilege_refusal(request: &PrivilegeRequest, origin: &RequestOrigin) -> String {
+    match (request, origin) {
+        (PrivilegeRequest::EngineSocket(path), RequestOrigin::RepoFile) => format!(
+            "refused: engine-socket: devcontainer bind of '{}' reaches a container-engine \
+             socket or thegn's control/state dir (needs a per-repo privilege grant)",
+            path.display()
+        ),
+        _ => "refused: devcontainer privilege request".into(),
+    }
+}
+
+/// Per-mount privilege flags (index-aligned with `dc.mounts`) plus one
+/// refusal line per privileged mount, classified with the real context.
+fn classify_privileged_mounts(
+    dc: &DevContainer,
+    ctx: &SubstCtx,
+    local_env_allowed: &dyn Fn(&str) -> bool,
+    report: &mut SubstitutionReport,
+) -> (Vec<bool>, Vec<String>) {
+    let mut flags = Vec::with_capacity(dc.mounts.len());
+    let mut refusals = Vec::new();
+    for mount in &dc.mounts {
+        let privileged = mount.kind == MountKind::Bind
+            && match mount_to_sandbox(mount, ctx, local_env_allowed, report, dc) {
+                MountOutcome::Privilege(request, origin) => {
+                    refusals.push(privilege_refusal(&request, &origin));
+                    true
+                }
+                _ => false,
+            };
+        flags.push(privileged);
+    }
+    (flags, refusals)
 }
 
 /// Render a lifecycle [`Command`] to a single shell line with `${...}`
@@ -1300,12 +1438,14 @@ fn resolve_compose_from_base(
         match component {
             std::path::Component::Normal(part) => parts.push(part.to_os_string()),
             std::path::Component::CurDir => {}
-            std::path::Component::ParentDir if !parts.is_empty() => {
-                parts.pop();
+            std::path::Component::ParentDir => {
+                return Err(refuse(
+                    "uses parent traversal (escapes the repository policy)",
+                ));
             }
-            std::path::Component::ParentDir
-            | std::path::Component::RootDir
-            | std::path::Component::Prefix(_) => return Err(refuse("escapes the repository")),
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(refuse("escapes the repository"));
+            }
         }
     }
     let resolved = parts.into_iter().fold(root, |path, part| path.join(part));
@@ -1318,19 +1458,67 @@ fn check_compose_containment(
     reference: &str,
 ) -> Result<PathBuf, String> {
     let root = repository_root(config_dir);
-    let mut existing = resolved;
-    while std::fs::symlink_metadata(existing).is_err() {
-        existing = existing.parent().ok_or_else(|| {
-            format!("Compose reference `{reference}` cannot verify repository containment")
-        })?;
-    }
-    let canonical_existing = existing.canonicalize().map_err(|_| {
-        format!("Compose reference `{reference}` cannot verify repository containment")
-    })?;
     let canonical_root = root.canonicalize().map_err(|_| {
         format!("Compose reference `{reference}` cannot verify repository containment")
     })?;
-    if !canonical_existing.starts_with(canonical_root) {
+    let relative = match resolved.strip_prefix(&canonical_root) {
+        Ok(relative) => relative,
+        Err(_) => {
+            let mut existing = resolved;
+            while std::fs::symlink_metadata(existing).is_err() {
+                let Some(parent) = existing.parent() else {
+                    return Err(format!(
+                        "Compose reference `{reference}` cannot verify repository containment"
+                    ));
+                };
+                existing = parent;
+            }
+            if existing
+                .canonicalize()
+                .is_ok_and(|canonical| !canonical.starts_with(&canonical_root))
+            {
+                return Err(format!(
+                    "Compose reference `{reference}` escapes the repository through a symlink"
+                ));
+            }
+            return Err(format!(
+                "Compose reference `{reference}` escapes the repository"
+            ));
+        }
+    };
+    let mut current = canonical_root.clone();
+    for component in relative.components() {
+        if let std::path::Component::Normal(part) = component {
+            current.push(part);
+            match std::fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    // A symlink is fine while its canonical target stays inside
+                    // the canonical repository root.
+                    match current.canonicalize() {
+                        Ok(target) if target.starts_with(&canonical_root) => {}
+                        Ok(_) => {
+                            return Err(format!(
+                                "Compose reference `{reference}` escapes the repository through a symlink"
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(format!(
+                                "Compose reference `{reference}` cannot verify repository containment"
+                            ));
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => {
+                    return Err(format!(
+                        "Compose reference `{reference}` cannot verify repository containment"
+                    ));
+                }
+            }
+        }
+    }
+    if !current.starts_with(&canonical_root) {
         return Err(format!(
             "Compose reference `{reference}` escapes the repository through a symlink"
         ));
@@ -1410,6 +1598,80 @@ mod tests {
         // env + variable substitution landed in init_script exports.
         assert!(sb.init_script.contains("export TZ=UTC"));
         assert!(sb.init_script.contains("export API=/home/u/proj/x"));
+    }
+
+    #[test]
+    fn docker_sock_mount_is_privilege_request() {
+        let dc = parse(
+            r#"{"mounts":[{"source":"/var/run/docker.sock","target":"/run/docker.sock","type":"bind"}]}"#,
+        )
+        .unwrap();
+        assert!(mounts_request(&dc).is_none());
+        assert!(matches!(
+            engine_socket_request("/var/run/docker.sock"),
+            Some(PrivilegeRequest::EngineSocket(_))
+        ));
+    }
+
+    fn source_reaches_engine_socket(source: &Path, protected: &[PathBuf]) -> bool {
+        engine_socket_request_with_protected(&source.to_string_lossy(), protected).is_some()
+    }
+
+    #[test]
+    fn run_user_dir_mount_detected() {
+        let protected = vec![PathBuf::from("/run/user/1234/podman/podman.sock")];
+        assert!(source_reaches_engine_socket(
+            Path::new("/run/user/1234"),
+            &protected
+        ));
+        assert!(source_reaches_engine_socket(Path::new("/run"), &protected));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_socket_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("engine.sock");
+        std::os::unix::fs::symlink("/run/docker.sock", &link).unwrap();
+        assert!(source_reaches_engine_socket(
+            &link,
+            &[PathBuf::from("/run/docker.sock")]
+        ));
+    }
+
+    #[test]
+    fn control_dir_mount_detected() {
+        let state = PathBuf::from("/tmp/test-state/thegn");
+        let runtime = PathBuf::from("/run/user/1234/thegn");
+        let protected = vec![state.clone(), runtime.clone()];
+        assert!(source_reaches_engine_socket(
+            Path::new("/tmp/test-state"),
+            &protected
+        ));
+        assert!(source_reaches_engine_socket(&runtime, &protected));
+    }
+
+    #[test]
+    fn approved_mounts_request_still_refuses_engine_socket() {
+        let dc = parse(
+            r#"{"mounts":[{"source":"/run/docker.sock","target":"/run/docker.sock","type":"bind"},{"source":"/workspace/cache","target":"/cache","type":"bind"}]}"#,
+        )
+        .unwrap();
+        let approvals = approvals_for(&dc);
+        let mut sb = SandboxConfig::default();
+        let outcome = apply_gated(&dc, &mut sb, &ctx(), "/w", &approvals);
+        assert!(!sb.mounts.iter().any(|mount| mount.contains("docker.sock")));
+        assert!(
+            sb.mounts
+                .iter()
+                .any(|mount| mount == "/workspace/cache:/cache")
+        );
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|warning| { warning.starts_with("refused: engine-socket") })
+        );
     }
 
     #[test]
@@ -1721,6 +1983,24 @@ mod tests {
         assert_eq!(ka, source_request(&a).unwrap().canonical(), "stable");
     }
 
+    /// A real, canonical `<tmp>/proj/.devcontainer[/sub]` directory. Repository
+    /// containment is verified against the filesystem, so a fictitious path can
+    /// never reach the behaviour a test names.
+    fn real_config_dir(sub: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut dir = temp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("proj")
+            .join(".devcontainer");
+        if !sub.is_empty() {
+            dir.push(sub);
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        (temp, dir)
+    }
+
     fn parse_with_dir(text: &str, dir: &str) -> DevContainer {
         let mut dc = parse(text).unwrap();
         dc.config_dir = Some(std::path::PathBuf::from(dir));
@@ -1879,14 +2159,20 @@ mod tests {
 
     #[test]
     fn build_parent_traversal_is_refused_when_it_escapes_repository() {
+        let (_temp, config_dir) = real_config_dir("");
         let dc = parse_with_dir(
             r#"{ "build": { "dockerfile": "../../../etc/passwd", "context": "." } }"#,
-            "/home/u/proj/.devcontainer",
+            config_dir.to_str().unwrap(),
         );
         let mut sb = SandboxConfig::default();
         let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
         assert!(sb.build.is_none());
-        assert!(warns.iter().any(|warning| warning.contains("escapes")));
+        // Parent traversal is refused outright (THE-520), before any containment check.
+        assert!(
+            warns
+                .iter()
+                .any(|warning| warning.contains("parent traversal"))
+        );
     }
 
     #[test]
@@ -1917,9 +2203,11 @@ mod tests {
 
     #[test]
     fn build_is_trust_gated() {
+        let (_temp, config_dir) = real_config_dir("");
+        std::fs::write(config_dir.join("Dockerfile"), "FROM scratch\n").unwrap();
         let dc = parse_with_dir(
             r#"{ "build": { "dockerfile": "Dockerfile" } }"#,
-            "/home/u/proj/.devcontainer",
+            config_dir.to_str().unwrap(),
         );
         // Denied → no build applied, request pends under devcontainer.build.
         let mut sb = SandboxConfig::default();
@@ -1936,10 +2224,11 @@ mod tests {
 
     #[test]
     fn compose_folds_into_encoded_field() {
+        let (_temp, config_dir) = real_config_dir("");
         let dc = parse_with_dir(
             r#"{ "dockerComposeFile": ["docker-compose.yml", "override.yml"],
                 "service": "app", "runServices": ["db"] }"#,
-            "/home/u/proj/.devcontainer",
+            config_dir.to_str().unwrap(),
         );
         let mut sb = SandboxConfig::default();
         apply_to_sandbox(&dc, &mut sb, &ctx());
@@ -1947,8 +2236,14 @@ mod tests {
         assert_eq!(
             cs.files,
             vec![
-                "/home/u/proj/.devcontainer/docker-compose.yml",
-                "/home/u/proj/.devcontainer/override.yml"
+                config_dir
+                    .join("docker-compose.yml")
+                    .to_string_lossy()
+                    .into_owned(),
+                config_dir
+                    .join("override.yml")
+                    .to_string_lossy()
+                    .into_owned(),
             ]
         );
         assert_eq!(cs.service.as_deref(), Some("app"));
@@ -1957,9 +2252,10 @@ mod tests {
 
     #[test]
     fn compose_is_trust_gated() {
+        let (_temp, config_dir) = real_config_dir("");
         let dc = parse_with_dir(
             r#"{ "dockerComposeFile": "c.yml", "service": "app" }"#,
-            "/home/u/proj/.devcontainer",
+            config_dir.to_str().unwrap(),
         );
         let mut sb = SandboxConfig::default();
         let o = apply_gated(&dc, &mut sb, &ctx(), "/w", &Approvals::deny_all());
@@ -1973,9 +2269,10 @@ mod tests {
 
     #[test]
     fn compose_warns_on_mounts_and_ports() {
+        let (_temp, config_dir) = real_config_dir("");
         let dc = parse_with_dir(
             r#"{ "dockerComposeFile": "c.yml", "service": "app", "forwardPorts": [3000] }"#,
-            "/home/u/proj/.devcontainer",
+            config_dir.to_str().unwrap(),
         );
         let mut sb = SandboxConfig::default();
         let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
@@ -1984,14 +2281,49 @@ mod tests {
 
     #[test]
     fn compose_absolute_path_is_refused() {
+        let (_temp, config_dir) = real_config_dir("");
         let dc = parse_with_dir(
             r#"{ "dockerComposeFile": "/abs.yml", "service": "app" }"#,
-            "/home/u/proj/.devcontainer",
+            config_dir.to_str().unwrap(),
         );
         let mut sb = SandboxConfig::default();
         let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
         assert!(sb.compose.is_none());
         assert!(warns.iter().any(|warning| warning.contains("absolute")));
+    }
+
+    #[test]
+    fn compose_parent_traversal_is_refused_even_when_it_stays_in_the_repo() {
+        let (_temp, config_dir) = real_config_dir("variant");
+        let dc = parse_with_dir(
+            r#"{ "dockerComposeFile": "../compose.yml", "service": "app" }"#,
+            config_dir.to_str().unwrap(),
+        );
+        let mut sb = SandboxConfig::default();
+        let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
+        assert!(sb.compose.is_none());
+        assert!(
+            warns
+                .iter()
+                .any(|warning| warning.contains("parent traversal"))
+        );
+    }
+
+    #[test]
+    fn build_context_parent_traversal_is_refused_even_when_it_stays_in_the_repo() {
+        let (_temp, config_dir) = real_config_dir("variant");
+        let dc = parse_with_dir(
+            r#"{ "build": { "dockerfile": "Dockerfile", "context": ".." } }"#,
+            config_dir.to_str().unwrap(),
+        );
+        let mut sb = SandboxConfig::default();
+        let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
+        assert!(sb.build.is_none());
+        assert!(
+            warns
+                .iter()
+                .any(|warning| warning.contains("parent traversal"))
+        );
     }
 
     #[test]
@@ -2050,7 +2382,81 @@ mod tests {
             parse(r#"{ "build": { "dockerfile": "../../outside/Dockerfile" } }"#).unwrap();
         let error = referenced_files(&escaping, &config_dir).unwrap_err();
         assert!(error.contains("../../outside/Dockerfile"), "{error}");
-        assert!(error.contains("escapes the repository"), "{error}");
+        assert!(error.contains("parent traversal"), "{error}");
+        let in_repo_traversal = parse(r#"{ "build": { "dockerfile": "../Dockerfile" } }"#).unwrap();
+        let error = referenced_files(&in_repo_traversal, &config_dir).unwrap_err();
+        assert!(error.contains("../Dockerfile"), "{error}");
+        assert!(error.contains("parent traversal"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn referenced_files_refuses_symlinked_path_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().canonicalize().unwrap().join(".devcontainer");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let outside = crate::testenv::symlinked_tempdir();
+        std::os::unix::fs::symlink(outside.real_path(), config_dir.join("linked")).unwrap();
+        let config = parse(r#"{ "build": { "dockerfile": "linked/Dockerfile" } }"#).unwrap();
+        let error = referenced_files(&config, &config_dir).unwrap_err();
+        assert!(error.contains("linked/Dockerfile"), "{error}");
+        assert!(error.contains("symlink"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn referenced_files_accepts_a_symlink_that_stays_inside_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().canonicalize().unwrap().join(".devcontainer");
+        std::fs::create_dir_all(config_dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(config_dir.join("real"), config_dir.join("linked")).unwrap();
+        let config = parse(r#"{ "build": { "dockerfile": "linked/Dockerfile" } }"#).unwrap();
+        assert_eq!(
+            referenced_files(&config, &config_dir).unwrap(),
+            vec![config_dir.join("linked/Dockerfile")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compose_containment_accepts_an_in_repo_symlink_and_refuses_one_that_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config_dir = root.join(".devcontainer");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("shared.env"), "A=1\n").unwrap();
+        std::os::unix::fs::symlink(config_dir.join("shared.env"), config_dir.join(".env")).unwrap();
+        let accepted = check_compose_containment(&config_dir, &config_dir.join(".env"), ".env")
+            .expect("a symlink resolving inside the repository is allowed");
+        assert_eq!(accepted, config_dir.join(".env"));
+
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.env"), "B=2\n").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.env"),
+            config_dir.join("escape.env"),
+        )
+        .unwrap();
+        let error =
+            check_compose_containment(&config_dir, &config_dir.join("escape.env"), "escape.env")
+                .unwrap_err();
+        assert!(
+            error.contains("escapes the repository through a symlink"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn referenced_files_refuses_an_unverifiable_repository_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("missing").join(".devcontainer");
+        let config = parse(r#"{ "build": { "dockerfile": "Dockerfile" } }"#).unwrap();
+        let error = referenced_files(&config, &config_dir).unwrap_err();
+        assert!(error.contains("Dockerfile"), "{error}");
+        assert!(
+            error.contains("cannot verify repository containment"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2068,7 +2474,7 @@ services:
   app:
     <<: *common
     env_file: [".env", {path: "opt.env", required: false}]
-    build: {context: "..", dockerfile: "docker/Dockerfile"}
+    build: {context: "buildctx", dockerfile: "docker/Dockerfile"}
     extends: {file: "base.yml", service: x}
   worker:
     build: "app"
@@ -2097,6 +2503,11 @@ include: ["inc.yml"]
                     required: true,
                 },
                 ComposeReference {
+                    kind: ComposeReferenceKind::Dockerfile,
+                    path: config_dir.join("buildctx/docker/Dockerfile"),
+                    required: true,
+                },
+                ComposeReference {
                     kind: ComposeReferenceKind::Include,
                     path: config_dir.join("inc.yml"),
                     required: true,
@@ -2110,11 +2521,6 @@ include: ["inc.yml"]
                     kind: ComposeReferenceKind::EnvFile,
                     path: config_dir.join("opt.env"),
                     required: false,
-                },
-                ComposeReference {
-                    kind: ComposeReferenceKind::Dockerfile,
-                    path: dir.path().canonicalize().unwrap().join("docker/Dockerfile"),
-                    required: true,
                 },
             ]
         );
@@ -2225,6 +2631,11 @@ services:
                 "services: {app: {env_file: ../../outside/.env}}",
                 "../../outside/.env",
                 "escapes the repository",
+            ),
+            (
+                "services: {app: {env_file: ../.env}}",
+                "../.env",
+                "parent traversal",
             ),
             (
                 "services: {app: {env_file: '${ENV_FILE}'}}",

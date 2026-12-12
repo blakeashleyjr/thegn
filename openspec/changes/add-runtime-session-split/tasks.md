@@ -15,6 +15,10 @@ particular the `render_plan::plan` invariant tests and the ~0%-idle contract.
       path (never through the handle).
 - [ ] 1.3 Verify `render_plan` invariant tests unchanged; add a test that a
       handle-routed split still yields a Full frame.
+- [x] 1.4 Route TUI split dispatch and stack-member focus through typed
+      `SessionOp` variants in the host session model. This is a narrow
+      migration seam; the `SessionHandle` extraction and GUI/daemon adapters
+      remain in follow-up tasks.
 
 ## Phase 2 — Semantic session protocol
 

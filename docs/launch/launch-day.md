@@ -1,13 +1,13 @@
 ---
-title: Launch-day operations, Monday 2026-11-30
+title: Launch-day operations, Thursday 2026-12-03
 type: feat
 status: active
 date: 2026-11-24
 ---
 
-# Launch-day operations, Monday 2026-11-30
+# Launch-day operations, Thursday 2026-12-03
 
-The launch is the Show HN post at **Monday 2026-11-30, 06:00 PT** (09:00 ET,
+The launch is the Show HN post at **Thursday 2026-12-03, 06:00 PT** (09:00 ET,
 14:00 UTC). Every time below is PT. This page is the day-of plan: post times,
 who watches what, the quick-fix release path, the prepared answers, and the
 pinned start-here discussion.
@@ -23,23 +23,22 @@ moved since the kit was written: the local merge queue is on by default, the
 macOS wording is reconciled to "supported, sandbox best-effort", and Homebrew
 is a live channel.
 
-2026-11-30 is Cyber Monday. There is no data on its effect on HN traffic, so
-treat the slot as untested and rely on presence in the thread, not on the
-exact minute.
+Treat the slot as untested and rely on presence in the thread, not on the exact
+minute.
 
 ## Preconditions
 
-Weekend gates from the launch checklist. If one is red on Sunday night, fix it
-before bed; nothing on this list is fixable at 05:15 on Monday.
+Pre-launch gates from the launch checklist. If one is red on Wednesday night,
+fix it before bed; nothing on this list is fixable at 05:15 on Thursday.
 
 - The launch tag is **published** (not a draft) and marked latest, with the
   GNU, musl and aarch64-darwin archives, checksums and attestations, and
-  `thegn --version` matches the release page. Decide by Fri 11-27 whether to
+  `thegn --version` matches the release page. Decide by Tue 12-01 whether to
   cut a fresh alpha so the launch tag is newer than the last few days' fixes.
 - `just net-trace` has been run on the release binary and its summary recorded
   in `docs/help/privacy.md`. That page still says the first-run trace results
   are pending, so the telemetry answer must not outrun it.
-- The blog post is scheduled (or ready to flip) for 05:45 Monday, and the
+- The blog post is scheduled (or ready to flip) for 05:45 Thursday, and the
   landing site is deployed, HTTPS, link-checked, OG card rendering.
 - Discussions are enabled (categories Q&A, Ideas, Show and tell) and the
   start-here discussion is posted and pinned (see
@@ -57,7 +56,7 @@ before bed; nothing on this list is fixable at 05:15 on Monday.
   unverified ones).
 - Two alarms are set. Sleep.
 
-## Post times, Monday 2026-11-30
+## Post times, Thursday 2026-12-03
 
 | Time        | Action                                           | Done when                                                                                                                                            |
 | ----------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -68,7 +67,7 @@ before bed; nothing on this list is fixable at 05:15 on Monday.
 | 06:00–08:00 | Full presence in the thread.                     | Every comment answered quickly; valid criticism conceded; nothing waits more than ~30 minutes.                                                       |
 | 08:00–12:00 | Thread watch plus hourly triage.                 | Issues triaged on the hour; cheap visible fixes shipped; the FAQ scratch file is growing.                                                            |
 | ~12:00      | Cross-post decision.                             | At most one post per channel (r/commandline, lobste.rs, own socials), only if wanted, after the HN morning window, never as a vote push.             |
-| Afternoon   | Release decision point.                          | Any hotfix release is dispatched by 15:00 or explicitly deferred to Tuesday.                                                                         |
+| Afternoon   | Release decision point.                          | Any hotfix release is dispatched by 15:00 or explicitly deferred to Friday.                                                                          |
 | Evening     | Wrap-up.                                         | What worked and what broke is written down; README, FAQ and KNOWN_ISSUES.md updated from the thread; the pinned discussion gets a dated day-1 recap. |
 
 ### Show HN specifics
@@ -119,7 +118,7 @@ first response for each.
 | Mac: Alt/Option inserts characters                                                      | Set Option as Meta/Alt; `thegn doctor` names the setting.                                                                                                                                                             |
 | `gh auth login` friction on the tarball path                                            | The README already offers the browser-download alternative; if it keeps recurring, add a plain `curl` line to the README in the afternoon.                                                                            |
 | Upgrade refusal: refusing database schema migration                                     | The old daemon holds the schema lease: `thegn daemon stop`, then relaunch; `just update stable <version>` does the whole sequence for the owner's instance. Label `install`; candidate line for KNOWN_ISSUES.md.      |
-| Windows questions                                                                       | Deferred, no binary; WSL2 with the Linux x86_64 archive; the native MSVC port compiles but its first CI run failed in the named-pipe IPC tests.                                                                       |
+| Windows questions                                                                       | Native Windows is under development, unsupported, and has no published binary; use WSL2 with the Linux x86_64 archive. Run 45091904082 failed to compile the service test target before IPC assertions; the later attempt recorded in `677e917975` passed named-pipe and Job-Object tests but timed out during release linking with the old 40-minute budget. The current producer budget is 90 minutes, and downloaded-artifact smoke remains unproven. |
 | A sandbox escape claim                                                                  | Do not argue in the thread. Reproduce quickly, then use the private channel in [SECURITY.md](../../SECURITY.md) and reply publicly only that it went to the security channel.                                         |
 | Crash reports                                                                           | Ask for `thegn doctor` output, and for `thegn doctor bundle --out thegn-bundle.tar.gz` only with the redaction caveat from [SUPPORT.md](../../SUPPORT.md).                                                            |
 
@@ -163,8 +162,8 @@ The release path:
    gh workflow run release.yml --ref main -f tag=v<version> -f operation=publish-release
    ```
 
-8. Dispatch `operation=publish-external` for the Homebrew tap
-   (`blakeashleyjr/homebrew-thegn`) and approve
+8. The `publish-release` operation automatically publishes the formula to the
+   Homebrew tap (`blakeashleyjr/homebrew-thegn`); approve
    `package-publication-homebrew` when prompted.
 
 Hard rules, all from RELEASING.md:
@@ -196,25 +195,25 @@ had in common:
 - `[OWNER]` marks the slots only the maintainer can fill; nothing goes out
   with a bracket left in it.
 
-| Question                                       | Answer                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Source                                                                 |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| Why not tmux / zellij?                         | tmux is the right tool on a bare server and the docs say so; thegn adds worktree tabs, the diff/PR/CI panel and sandboxed panes, and it runs inside tmux with `extended-keys on`. No layout files, no WASM plugins — plugins are out-of-process JSON programs. Do not claim it is faster.                                                                                                                                                               | `docs/help/comparison.md`, `docs/help/plugins.md`                      |
-| Why parallel agents? Review is the bottleneck. | Agree. The merge queue, the diff panel and PR review are the product — the part after the agent stops. The queue is on by default and gated by `gate_command`.                                                                                                                                                                                                                                                                                          | `docs/help/merge-queue.md`                                             |
-| What does the sandbox stop?                    | `standard` is an accident guard: read-only outside the worktree, and it hides well-known credential files and sibling repositories, but the rest of `$HOME` stays readable, the network is direct, and `~/.keychain` and `~/.claude-profiles` stay writable. `sealed` hides home, cuts the network and drops capabilities, but shares read-write toolchain caches; no private-copy workspace exists yet, and batch and merge-gate jobs run on the host. | `docs/help/sandbox-profiles.md`, `docs/help/sandbox-security-model.md` |
-| How was the sandbox tested?                    | Linux bwrap end to end: `just security-e2e` and `just sandbox-userns-e2e` plus the `sandbox_*` suites in `thegn-core`. The `apple` backend has unit tests only, no runtime coverage. `[OWNER: one line on what is untested.]`                                                                                                                                                                                                                           | `KNOWN_ISSUES.md`, `test/`                                             |
-| Telemetry?                                     | No analytics or crash-upload client in the source, no update check, crash reports stay local. The AI-usage gauge is on by default and may call the provider with the agent CLI's own login; `[usage] enabled = false` turns it off. Do not claim "no network calls": git auto-fetch, `gh`/`glab`, usage polling and media cover art touch the network, and the first-run trace result goes into `privacy.md` before launch.                             | `docs/help/privacy.md`, `docs/help/ai-usage.md`                        |
-| macOS?                                         | Supported on Apple silicon. The sandbox is best-effort and needs Apple `container`, podman or docker; `sealed` needs podman or docker because the `apple` backend refuses offline. The archive is unsigned: clear quarantine before first launch; Homebrew is unaffected. Set Option as Meta; `thegn doctor` names the setting.                                                                                                                         | `KNOWN_ISSUES.md`, `docs/help/known-limitations.md`                    |
-| Windows?                                       | Deferred, no binary. WSL2 with the Linux x86_64 archive; the native MSVC port compiles but its first CI run failed in the named-pipe IPC tests.                                                                                                                                                                                                                                                                                                         | `KNOWN_ISSUES.md`                                                      |
-| License? Business model?                       | `MIT OR Apache-2.0`. `[OWNER: one sentence, decided before posting.]`                                                                                                                                                                                                                                                                                                                                                                                   | `Cargo.toml`                                                           |
-| Why alpha.132 already?                         | One release per batch of landed work; the cadence is not a feature-completeness signal.                                                                                                                                                                                                                                                                                                                                                                 | `CHANGELOG.md`                                                         |
-| Databases or ports per worktree?               | Host-side lifecycle hooks and port sharing exist, both until configured; there is no per-worktree database isolation. Say so plainly.                                                                                                                                                                                                                                                                                                                   | `docs/help/environments.md`, `docs/help/share-and-forward.md`          |
-| Did AI write it?                               | `[OWNER: decide the honest answer beforehand; commenters scan for AI-slop copy.]`                                                                                                                                                                                                                                                                                                                                                                       | —                                                                      |
+| Question                                       | Answer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Source                                                                 |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| Why not tmux / zellij?                         | tmux is the right tool on a bare server and the docs say so; thegn adds worktree tabs, the diff/PR/CI panel and sandboxed panes, and it runs inside tmux with `extended-keys on`. No layout files, no WASM plugins — plugins are out-of-process JSON programs. Do not claim it is faster.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | `docs/help/comparison.md`, `docs/help/plugins.md`                      |
+| Why parallel agents? Review is the bottleneck. | Agree. The merge queue, diff panel and PR review handle the work after an agent stops. The local queue is available for integrating a branch and is enabled by default. A landing requires a successful `gate_command`; when no gate is configured, the branch is held unless a trusted attestation matches the branch commit and current target tip.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | `docs/help/merge-queue.md`                                             |
+| What does the sandbox stop?                    | `standard` is the default accident guard: it hides well-known credential files and sibling repositories, blocks writes outside the worktree except for approved state paths, and leaves the rest of `$HOME` readable with network access available. `sealed` is opt-in; it hides home, cuts network access, drops capabilities and shares read-only package caches (hook and compiler caches are private). No private-copy workspace exists yet; batch jobs run on the host, while the merge gate runs sealed by default when its container runtime is available. The Linux bwrap end-to-end check verifies that sealed home hides test canaries while keeping the worktree and Git usable; it requires installed `bwrap` and usable unprivileged user namespaces. See the security model for backend-specific limits and launches that run on the host. | `docs/help/sandbox-profiles.md`, `docs/help/sandbox-security-model.md` |
+| How was the sandbox tested?                    | Linux bwrap end to end: `just security-e2e` and `just sandbox-userns-e2e` plus the `sandbox_*` suites in `thegn-core`. The `apple` backend has unit tests only, no runtime coverage. `[OWNER: one line on what is untested.]`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `KNOWN_ISSUES.md`, `test/`                                             |
+| Background requests?                           | No analytics or crash-upload client in the source; crash reports stay local. A daily release check is on by default; set `[update] check = false` to turn it off. The AI-usage gauge is on by default, but provider requests require `[usage] allow_network = true` (off by default); `[usage] enabled = false` disables the gauge. Do not claim "no network calls": configured features, repository refreshes, media cover art and user-configured services may use the network. The first-run trace covers startup only; `privacy.md` inventories the clients and their gates.                                                                                                                                                                                                                                                                         | `docs/help/privacy.md`, `docs/help/ai-usage.md`                        |
+| macOS?                                         | Supported on Apple silicon. The sandbox is best-effort and needs Apple `container`, podman or docker; `sealed` needs podman or docker because the `apple` backend refuses offline. The archive is unsigned: clear quarantine before first launch; Homebrew is unaffected. Set Option as Meta; `thegn doctor` names the setting.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | `KNOWN_ISSUES.md`, `docs/help/known-limitations.md`                    |
+| Windows?                                       | Native Windows is under development, unsupported, and has no published binary. Use WSL2 with the Linux x86_64 archive; the opt-in MSVC run passed workspace check but failed in service IPC tests before kernel and downloaded-artifact smoke.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `KNOWN_ISSUES.md`                                                      |
+| License? Business model?                       | `MIT OR Apache-2.0`. `[OWNER: one sentence, decided before posting.]`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | `Cargo.toml`                                                           |
+| Why alpha releases so often?                   | One release per batch of landed work; the cadence is not a feature-completeness signal.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | `CHANGELOG.md`                                                         |
+| Databases or ports per worktree?               | Host-side lifecycle hooks and port sharing exist, both until configured; there is no per-worktree database isolation. Say so plainly.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | `docs/help/environments.md`, `docs/help/share-and-forward.md`          |
+| Did AI write it?                               | `[OWNER: decide the honest answer beforehand; commenters scan for AI-slop copy.]`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | —                                                                      |
 
 Do-not-say list: "blazing", "seamless", "supercharge", "revolutionary",
-"AI-powered", and any speed claim. `docs/performance-benchmark-protocol.md`
-calls the sub-300 ms and sub-16 ms numbers targets, and
-`docs/help/comparison.md` makes no performance comparison; speed adjectives
-stay out unless the bench numbers were published (see Preconditions).
+"AI-powered", and comparative speed claims. `docs/performance-benchmark-protocol.md`
+calls the sub-300 ms and sub-16 ms numbers targets. The published Mac arm64
+measurements support only the machine, fixture and boundaries documented in
+`docs/performance-metrics.md`; they do not compare thegn with another tool.
 
 ## Pinned start-here discussion
 
@@ -230,7 +229,8 @@ Body (paste as-is; the links are already absolute):
 > Welcome. thegn is a terminal workspace that is also its own multiplexer:
 > each git repo is a project, each git worktree is a tab, and panes are PTYs
 > owned by a background daemon. This is a public alpha — Linux on x86_64 and
-> macOS on Apple silicon are supported; Windows is deferred.
+> macOS on Apple silicon are supported; native Windows is under development
+> and has no published release binary.
 >
 > Read these first:
 >
@@ -277,5 +277,5 @@ thread and link that reply from the top post.
   repeated into KNOWN_ISSUES.md.
 - Re-check the pinned discussion answers against anything a hotfix release
   changed, and update them in place.
-- Tuesday: revisit the afternoon channels only if the thread is still moving;
+- Friday: revisit the afternoon channels only if the thread is still moving;
   no HN resubmission the same week.

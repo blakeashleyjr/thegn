@@ -417,13 +417,18 @@ async fn connect_tls(host: &str, port: u16) -> Result<Box<dyn ImapStream>, Inbox
         .map(|name| name.to_owned())
         .map_err(|_| InboxError::Network("invalid TLS server name".into()))?;
     let roots: rustls::RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| InboxError::Network(format!("TLS setup: {e}")))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    // Ring is pinned explicitly (ring-only policy: never aws-lc). rustls 0.23.48 deprecates the ring constructor
+    // because ring lacks post-quantum key exchange; there is no non-deprecated ring entry point.
+    #[expect(
+        deprecated,
+        reason = "ring-only policy; rustls deprecates ring::default_provider for lacking post-quantum KEMs"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| InboxError::Network(format!("TLS setup: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let tcp = tokio::net::TcpStream::connect((host, port))
         .await
         .map_err(|e| InboxError::Network(format!("connect: {}", e.kind())))?;

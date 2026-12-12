@@ -15,3 +15,6 @@ platform/mod.rs
 # helper.rs: Linux MPRIS and Windows SMTC share bounded text helpers; the
 # test-only cfgs keep the helper unit tests available on every host.
 helper.rs
+# mediaremote.rs: macOS Now-Playing via the mediaremote-adapter; its Windows arm
+# is a not-available stub. A per-OS leaf like the other media backends.
+mediaremote.rs

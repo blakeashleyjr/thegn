@@ -13,15 +13,22 @@ uninstall the binary.
 
 ## Install
 
-Pick one channel. Only `git` is required at runtime; a sandbox backend
-(`bwrap`, `podman` or `docker` on Linux) is needed for the default sandbox.
-See [[sandboxing]] and [[getting-started]].
+Pick one channel. Only `git` is required at runtime. The default sandbox needs
+a backend: on Linux, `bwrap`, podman or docker; on macOS, Apple `container`
+(Apple silicon with macOS 26 or later), podman with a running machine, or
+Docker Desktop. For Apple `container`, run
+`brew install container && container system start`; for podman, run
+`brew install podman && podman machine init && podman machine start`; after
+installing Docker Desktop, open it. Without a backend the default
+`shared-kernel` floor refuses launches. To deliberately
+run without a sandbox, set `[sandbox] enabled = false` or select
+`[sandbox] backend = "none"`. See [[sandboxing]] and [[getting-started]].
 
 - **macOS (Apple silicon):** `brew install blakeashleyjr/thegn/thegn`.
   Homebrew installs `thegn` and the `tg` alias.
 - **Linux x86_64 release archive:** download the GNU or musl archive, verify it,
-  and put `thegn` on your `PATH`. The commands are under
-  [Release archive](#release-archive) below. Use the musl archive on older
+  and put `thegn` and `thegn-musl` together on your `PATH`. The commands are
+  under **Release archive** below. Use the musl archive on older
   distributions.
 - **Nix:** `nix profile install github:blakeashleyjr/thegn`, or
   `nix run github:blakeashleyjr/thegn` to try it with nothing installed.
@@ -35,14 +42,21 @@ package gives you, and the first run compiles the workspace instead of
 downloading it. Add `#dev` for the dev channel, or a `v<version>` tag after the
 repository to pin a published release.
 
-The macOS release tarball also works, but it is not signed or notarized. A copy
-downloaded in a browser is quarantined by Gatekeeper; run
-`xattr -d com.apple.quarantine ./thegn` once before the first launch. Homebrew
-downloads are not quarantined.
+The macOS release tarball also works, but it is not signed or notarized. Copies
+downloaded in a browser are quarantined by Gatekeeper; run
+`xattr -d com.apple.quarantine ./thegn ./thegn-musl` once before the first
+launch. Keep both binaries side by side. Homebrew downloads are not quarantined.
 
-Windows has no published binary. On Windows, install the Linux archive inside
-WSL2 instead; [[wsl2]] has the steps. Run `thegn doctor` after installing to
-check your setup.
+Windows has no published binary. Native Windows is under development and is
+not a supported install path; its opt-in CI candidate is not a release asset.
+On Windows, install the Linux archive inside WSL2 instead; [[wsl2]] has the
+steps. Run `thegn doctor` after installing to check your setup.
+
+`thegn doctor` also shows the last update check result: whether an applicable
+release was found, no applicable release was found, or the request failed. When
+that release is newer than the running version, doctor reports the available
+upgrade separately. Startup checks run in the background and are disabled with
+`[update] check = false`.
 
 ## Before you start
 
@@ -56,7 +70,7 @@ It checks the pane-daemon listeners it knows about and reports any it cannot
 check or stop. It prints that no pane daemon is running only after checking all
 listeners.
 
-Windows support is deferred. On Linux and macOS, config is under
+Native Windows support is under development. On Linux and macOS, config is under
 `$XDG_CONFIG_HOME/thegn` (usually `~/.config/thegn`); run `thegn config path`
 to print the config file path. State is under `$XDG_STATE_HOME/thegn` (usually
 `~/.local/state/thegn`) and includes `thegn.db`, `client-prefs.json` (your
@@ -99,26 +113,42 @@ brew update
 brew upgrade thegn
 ```
 
-Then follow [Finish the upgrade](#finish-the-upgrade).
+Then follow **Finish the upgrade**.
 
 ### Release archive
 
-Download the GNU or musl archive for Linux x86_64 and its `.sha256` sidecar.
-Verify both the checksum and the build attestation before installing:
+Download the GNU or musl archive for Linux x86_64 and its `.sha256` sidecar
+with `curl -LO`, using the published tag and matching asset names. Replace
+the tag placeholder with the release tag shown on the releases page:
 
 ```sh
-sha256sum -c thegn-<tag>-<target>.sha256
-gh attestation verify thegn-<tag>-<target>.tar.gz --repo blakeashleyjr/thegn
-tar -xzf thegn-<tag>-<target>.tar.gz thegn
+TAG=vREPLACE_WITH_RELEASE_TAG
+TARGET=x86_64-unknown-linux-gnu
+ARCHIVE="thegn-${TAG}-${TARGET}.tar.gz"
+CHECKSUM="thegn-${TAG}-${TARGET}.sha256"
+curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${ARCHIVE}"
+curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${CHECKSUM}"
+sha256sum -c "$CHECKSUM"
+tar -xzf "$ARCHIVE" thegn thegn-musl
 mkdir -p "$HOME/.local/bin"
 if [ -x "$HOME/.local/bin/thegn" ]; then
   cp "$HOME/.local/bin/thegn" "$HOME/.local/bin/thegn.prev"
 fi
+if [ -x "$HOME/.local/bin/thegn-musl" ]; then
+  cp "$HOME/.local/bin/thegn-musl" "$HOME/.local/bin/thegn-musl.prev"
+fi
 install -m 755 thegn "$HOME/.local/bin/thegn"
+install -m 755 thegn-musl "$HOME/.local/bin/thegn-musl"
 ```
 
-The archive contains `thegn` at its root. The commands above keep a copy of
-the previous binary when one exists.
+On macOS, use `TARGET=aarch64-apple-darwin` and verify with
+`shasum -a 256 -c "$CHECKSUM"`. Keep the installed binaries together.
+
+The archive also contains `README.md` and licence files. Keep `thegn-musl`
+beside `thegn`; the host looks for that sibling when starting the remote
+bridge used by Sprites and Vercel environments. The commands above keep a copy
+of the previous binaries when they exist. Optionally, verify build provenance
+with `gh attestation verify` (requires GitHub CLI authentication).
 
 ### Nix
 
@@ -161,11 +191,13 @@ database on the old schema, and the new build refuses to migrate under it. thegn
 detects this, explains it, and offers a one-step fix:
 
 - On a terminal, thegn asks "Stop it now?" and runs `thegn daemon stop` if you
-  answer `y`. **This ends that instance's panes**, so it never does it unasked.
+  answer `y`. **This ends that instance's panes**; then it reruns your original
+  command so the migration and launch can finish.
 - In a script or pipe, thegn prints the exact command and changes nothing:
-  `thegn daemon stop`, then run thegn again.
-- In a running host the banner reads `OLD DAEMON: an older thegn is still
-running`. Quit, run `thegn daemon stop`, and restart.
+  `thegn daemon stop`; rerun the original command afterward.
+- In a running host the banner reads `OLD DAEMON: run thegn daemon stop, then
+restart thegn`. The banner command stops the old daemon; rerun the operation
+  that reported the migration refusal afterward.
 
 `thegn daemon stop` works even while the migration is blocked.
 
@@ -217,6 +249,19 @@ To roll back to one: quit thegn, run `thegn daemon stop`, delete `thegn.db-wal`
 and `thegn.db-shm`, copy the chosen `.bak` over `thegn.db`, then start the
 older build that matches the `-v<old schema>` in its name.
 
+### If the database will not open
+
+An open or migration error names the state database and suggests the next step.
+If it reports that another process is using the database, quit thegn and run
+`thegn daemon stop`, then retry. If the state directory is read-only, restore
+write access; if the disk is full, free space before retrying. Do not delete or
+replace a database that reports corruption until you have preserved a copy.
+For a corrupt database, restore a verified `thegn.db.pre-migrate-*.bak` from
+the same directory using the restore steps below. If there is no pre-migration
+backup, restore the private copy you made before upgrading. Keep the matching
+WAL and shared-memory files together when restoring a manual backup, and never
+edit SQLite's `user_version` by hand.
+
 ### Restore
 
 1. Quit thegn and run `thegn daemon stop`.
@@ -249,8 +294,8 @@ report and remove any files you want gone yourself.
 
 ### Release archive
 
-There is no install manifest for a release archive. Delete the `thegn` binary
-you installed and any `tg` alias you created.
+There is no install manifest for a release archive. Delete the `thegn` and
+`thegn-musl` binaries you installed and any `tg` alias you created.
 
 ### Homebrew
 

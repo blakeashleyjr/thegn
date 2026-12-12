@@ -13,6 +13,7 @@ pub(crate) type MediaIdentity = (String, Option<String>);
 pub(crate) struct QueueItemLease {
     pub(crate) id: String,
     pub(crate) player: String,
+    pub(crate) generation: u64,
 }
 
 /// Generation and snapshot identity attached to every asynchronous media
@@ -344,6 +345,7 @@ impl MediaPanelState {
         Some(QueueItemLease {
             id: item.id.clone(),
             player: player.clone(),
+            generation: self.watcher_generation,
         })
     }
 }
@@ -494,6 +496,7 @@ mod tests {
             Some(QueueItemLease {
                 id: "q1".into(),
                 player: "player".into(),
+                generation: 0,
             })
         );
     }

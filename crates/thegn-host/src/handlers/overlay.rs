@@ -6,6 +6,16 @@ use termwiz::input::{Modifiers, MouseButtons, MouseEvent};
 
 use crate::compositor::Rect;
 
+/// Close an open overlay and request a repaint.
+pub(crate) fn dismiss<T>(overlay: &mut Option<T>, dirty: &mut bool) -> bool {
+    if overlay.take().is_some() {
+        *dirty = true;
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 #[path = "overlay_tests.rs"]
 mod tests;

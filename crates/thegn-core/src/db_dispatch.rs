@@ -9,10 +9,53 @@ use crate::util;
 use anyhow::Result;
 use rusqlite::OptionalExtension as _;
 
+/// A lane that reached a terminal status has nobody left to answer it: mark
+/// read its pipeline escalations (`escalation:{id}@…`) and the agent-hook
+/// attention rows its worker raised in the lane worktree (THE-2732). Runs in
+/// the caller's transaction, on the status write itself, so no poller exists.
+fn resolve_lane_attention(
+    conn: &rusqlite::Connection,
+    id: i64,
+    status: AgentDispatchStatus,
+) -> rusqlite::Result<usize> {
+    if !status.is_terminal() {
+        return Ok(0);
+    }
+    conn.execute(
+        "UPDATE notifications SET read=1 WHERE read=0 AND kind='agent_attention' AND (\
+           substr(issue_id, 1, length(?2)) = ?2 \
+           OR (issue_id LIKE 'agent-hook:%' AND worktree_path <> '' AND worktree_path = \
+               (SELECT worktree_path FROM agent_dispatches WHERE id=?1)))",
+        rusqlite::params![id, format!("escalation:{id}@")],
+    )
+}
+
 pub const MIN_LEASE_TTL_SECS: i64 = 5;
 pub const MAX_LEASE_TTL_SECS: i64 = 86_400;
 pub const FORCE_REASON_MAX_CHARS: usize = 512;
 pub const OVERRIDE_FORCE_DONE: &str = "force_done";
+
+fn store_dispatch_lead_proof(
+    conn: &rusqlite::Connection,
+    id: i64,
+    proof: LeadProof<'_>,
+) -> Result<()> {
+    let (name, owner, generation) = match proof {
+        LeadProof::Fenced {
+            name,
+            owner,
+            generation,
+        } => (Some(name), Some(owner), Some(generation)),
+        LeadProof::Lease { name, owner } => (Some(name), Some(owner), None),
+        LeadProof::Unbound | LeadProof::Admin { .. } => (None, None, None),
+    };
+    conn.execute(
+        "UPDATE agent_dispatches SET lead_lease=?1, lead_lease_owner=?2, \
+         lead_lease_generation=?3 WHERE id=?4",
+        rusqlite::params![name, owner, generation, id],
+    )?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeadProof<'a> {
@@ -187,7 +230,7 @@ impl std::fmt::Display for LeaseInputError {
 impl std::error::Error for LeaseInputError {}
 
 fn validate_lease_text(field: &'static str, value: &str) -> Result<()> {
-    if value.trim().is_empty() {
+    if value.is_empty() {
         return Err(anyhow::Error::new(LeaseInputError {
             field,
             reason: "must not be empty",
@@ -199,10 +242,13 @@ fn validate_lease_text(field: &'static str, value: &str) -> Result<()> {
             reason: "must be at most 128 bytes",
         }));
     }
-    if value.chars().any(char::is_control) {
+    // These values are identity tokens copied into CLI diagnostics, JSON and
+    // persisted keys. Require a single printable ASCII spelling so whitespace,
+    // control sequences and visually equivalent Unicode cannot create aliases.
+    if !value.bytes().all(|byte| (b'!'..=b'~').contains(&byte)) {
         return Err(anyhow::Error::new(LeaseInputError {
             field,
-            reason: "must not contain control characters",
+            reason: "must contain only printable non-whitespace ASCII",
         }));
     }
     Ok(())
@@ -394,9 +440,11 @@ const SUPERSEDED_DISPATCH_NOTE: &str = "superseded by a --resume-work finisher d
 /// and `Queued` is never a target. Active states may move to
 /// `Spawning|Running|WaitingHuman|PrOpen|Abandoned|Failed`; `Done` is reachable
 /// only from `Running|Spawning|WaitingHuman|Failed`; and `Merged` only from
-/// `Done|PrOpen`. Terminal transitions also include `Done -> Abandoned`,
-/// `Failed -> Abandoned`, and `Unknown -> Failed|Abandoned`. All other
-/// transitions, including resurrection to an active state, are refused.
+/// `Done|PrOpen`. `Landed` is reachable from `Running|Done|PrOpen|Merged`; `Superseded`
+/// and `Keep` may close any recognized active or completed row. Terminal
+/// transitions also include `Done -> Abandoned`, `Failed -> Abandoned`, and
+/// `Unknown -> Failed|Abandoned`. All other transitions, including
+/// resurrection to an active state, are refused.
 pub fn set_status_transition_allowed(from: AgentDispatchStatus, to: AgentDispatchStatus) -> bool {
     use AgentDispatchStatus::*;
     if to == Unknown || to == Queued {
@@ -407,6 +455,8 @@ pub fn set_status_transition_allowed(from: AgentDispatchStatus, to: AgentDispatc
     }
     match to {
         Merged => matches!(from, Done | PrOpen),
+        Landed => matches!(from, Running | Done | PrOpen | Merged),
+        Superseded | Keep => from.is_active() || matches!(from, Done | Failed | Merged),
         Done => matches!(from, Running | Spawning | WaitingHuman | Failed),
         _ => {
             from.is_active()
@@ -632,6 +682,14 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    fn dispatch_issue_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT issue_id FROM agent_dispatches")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Apply the set-status transition table using expected-status CAS.
     pub fn set_dispatch_status_checked(
         &self,
@@ -723,7 +781,26 @@ impl Db {
                 }
             }
             let changed = if expected == AgentDispatchStatus::Unknown {
-                conn.execute("UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND trim(status) NOT IN (?3,?4,?5,?6,?7,?8,?9,?10,?11)", rusqlite::params![to.as_str(), id, AgentDispatchStatus::Queued.as_str(), AgentDispatchStatus::Spawning.as_str(), AgentDispatchStatus::Running.as_str(), AgentDispatchStatus::WaitingHuman.as_str(), AgentDispatchStatus::PrOpen.as_str(), AgentDispatchStatus::Merged.as_str(), AgentDispatchStatus::Abandoned.as_str(), AgentDispatchStatus::Done.as_str(), AgentDispatchStatus::Failed.as_str()])?
+                conn.execute(
+                    "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND trim(status) NOT IN \
+                     (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    rusqlite::params![
+                        to.as_str(),
+                        id,
+                        AgentDispatchStatus::Queued.as_str(),
+                        AgentDispatchStatus::Spawning.as_str(),
+                        AgentDispatchStatus::Running.as_str(),
+                        AgentDispatchStatus::WaitingHuman.as_str(),
+                        AgentDispatchStatus::PrOpen.as_str(),
+                        AgentDispatchStatus::Merged.as_str(),
+                        AgentDispatchStatus::Landed.as_str(),
+                        AgentDispatchStatus::Superseded.as_str(),
+                        AgentDispatchStatus::Keep.as_str(),
+                        AgentDispatchStatus::Abandoned.as_str(),
+                        AgentDispatchStatus::Done.as_str(),
+                        AgentDispatchStatus::Failed.as_str(),
+                    ],
+                )?
             } else {
                 conn.execute(
                     "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND status=?3",
@@ -749,6 +826,7 @@ impl Db {
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 conn.execute("INSERT INTO agent_dispatch_notes (dispatch_id, created_at_ms, text) VALUES (?1, ?2, ?3)", rusqlite::params![id, util::now_ms(), audit])?;
             }
+            resolve_lane_attention(conn, id, to)?;
             Ok(())
         })();
         match result {
@@ -839,6 +917,7 @@ impl Db {
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 conn.execute("INSERT INTO agent_dispatch_notes (dispatch_id, created_at_ms, text) VALUES (?1, ?2, ?3)", rusqlite::params![id, util::now_ms(), audit])?;
             }
+            resolve_lane_attention(conn, id, to)?;
             Ok(())
         })();
         match result {
@@ -872,6 +951,27 @@ impl Db {
             util::now_ms(),
         )?;
         Ok(())
+    }
+
+    /// The original generation-fenced Lead proof stored when this dispatch
+    /// was claimed, if it was created by a fenced Lead.
+    pub fn dispatch_lead_proof(&self, id: i64) -> Result<Option<(String, String, i64)>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT lead_lease, lead_lease_owner, lead_lease_generation \
+                 FROM agent_dispatches WHERE id=?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .and_then(|(name, owner, generation)| Some((name?, owner?, generation?))))
     }
 
     /// Read the durable gate override for one dispatch, if present.
@@ -976,18 +1076,34 @@ impl Db {
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<i64> {
+            let issue_id = if new.stage.is_some() {
+                let mut existing_issue_ids = self.dispatch_issue_ids()?;
+                if let Some(parent_id) = new.parent_id
+                    && let Some(parent_issue) = conn
+                        .query_row(
+                            "SELECT issue_id FROM agent_dispatches WHERE id=?1",
+                            [parent_id],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?
+                {
+                    existing_issue_ids.push(parent_issue);
+                }
+                crate::pipeline_identity::admission_issue_id(new.issue_id, &existing_issue_ids)?
+            } else {
+                new.issue_id.to_string()
+            };
+            let new = crate::issue::NewDispatch {
+                issue_id: &issue_id,
+                ..new
+            };
             let bound = active_bound_leases(conn, new.issue_id)?;
             let audit_note = lead_check(conn, &bound, proof, util::now_ms())?;
             if let Some(parent_id) = new.parent_id {
                 self.validate_parent_edge(parent_id, new.issue_id)?;
             }
             let id = self.put_agent_dispatch(new)?;
-            if let LeadProof::Lease { name, .. } | LeadProof::Fenced { name, .. } = proof {
-                conn.execute(
-                    "UPDATE agent_dispatches SET lead_lease=?1 WHERE id=?2",
-                    rusqlite::params![name, id],
-                )?;
-            }
+            store_dispatch_lead_proof(conn, id, proof)?;
             if let Some(audit) = audit_note {
                 let audit = crate::pipeline_report::note_text(&audit)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1134,6 +1250,7 @@ impl Db {
             "INSERT INTO agent_dispatch_notes (dispatch_id, created_at_ms, text) VALUES (?1, ?2, ?3)",
             rusqlite::params![id, util::now_ms(), note],
         )?;
+        resolve_lane_attention(&tx, id, status)?;
         tx.commit()?;
         Ok(())
     }
@@ -1164,6 +1281,13 @@ impl Db {
         status: AgentDispatchStatus,
         note: Option<&str>,
     ) -> Result<bool> {
+        if !set_status_transition_allowed(expected, status) {
+            return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
+                id: run.id,
+                from: expected,
+                to: status,
+            }));
+        }
         self.cas_dispatch_status(run.id, Some(run), expected, status, note)
     }
 
@@ -1184,7 +1308,7 @@ impl Db {
         let changed = match fence {
             None if expected == AgentDispatchStatus::Unknown => tx.execute(
                 "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND trim(status) NOT IN \
-                 (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 rusqlite::params![
                     status.as_str(),
                     id,
@@ -1194,6 +1318,9 @@ impl Db {
                     AgentDispatchStatus::WaitingHuman.as_str(),
                     AgentDispatchStatus::PrOpen.as_str(),
                     AgentDispatchStatus::Merged.as_str(),
+                    AgentDispatchStatus::Landed.as_str(),
+                    AgentDispatchStatus::Superseded.as_str(),
+                    AgentDispatchStatus::Keep.as_str(),
                     AgentDispatchStatus::Abandoned.as_str(),
                     AgentDispatchStatus::Done.as_str(),
                     AgentDispatchStatus::Failed.as_str(),
@@ -1225,6 +1352,7 @@ impl Db {
                 rusqlite::params![id, util::now_ms(), note],
             )?;
         }
+        resolve_lane_attention(&tx, id, status)?;
         tx.commit()?;
         Ok(true)
     }
@@ -1238,6 +1366,16 @@ impl Db {
         expected: AgentDispatchStatus,
         note: &str,
     ) -> Result<bool> {
+        if !matches!(
+            expected,
+            AgentDispatchStatus::Running | AgentDispatchStatus::Spawning
+        ) {
+            return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
+                id,
+                from: expected,
+                to: AgentDispatchStatus::WaitingHuman,
+            }));
+        }
         let note = crate::pipeline_report::note_text(note).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(self.conn().execute(
             "UPDATE agent_dispatches SET status=?1, note=?2 WHERE id=?3 AND status=?4",
@@ -1260,6 +1398,16 @@ impl Db {
         expected: AgentDispatchStatus,
         note: &str,
     ) -> Result<bool> {
+        if !matches!(
+            expected,
+            AgentDispatchStatus::Running | AgentDispatchStatus::Spawning
+        ) {
+            return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
+                id: run.id,
+                from: expected,
+                to: AgentDispatchStatus::WaitingHuman,
+            }));
+        }
         let note = crate::pipeline_report::note_text(note).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(self.conn().execute(
             "UPDATE agent_dispatches SET status=?1, note=?2 WHERE id=?3 AND status=?4 \
@@ -1285,6 +1433,13 @@ impl Db {
         session_id: &str,
         artifact_path: &str,
     ) -> Result<bool> {
+        if expected != AgentDispatchStatus::Spawning {
+            return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
+                id,
+                from: expected,
+                to: AgentDispatchStatus::Running,
+            }));
+        }
         Ok(self.conn().execute(
             "UPDATE agent_dispatches SET status=?1, session_id=?2, artifact_path=?3, \
              exit_code=NULL, exited_at_ms=NULL, run_gen=run_gen+1, native_session_id=NULL, report_head_oid=NULL \
@@ -1330,16 +1485,26 @@ impl Db {
         Ok(count)
     }
 
-    /// Park a retry row and clear its durable budget in the same update.
+    /// Park a retry row while preserving the durable retry decision and spent budget.
     pub fn compare_and_set_dispatch_retry_settle_run(
         &self,
         run: &crate::issue::DispatchRunRef,
         expected: AgentDispatchStatus,
         note: &str,
     ) -> Result<bool> {
+        if !matches!(
+            expected,
+            AgentDispatchStatus::Running | AgentDispatchStatus::Spawning
+        ) {
+            return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
+                id: run.id,
+                from: expected,
+                to: AgentDispatchStatus::WaitingHuman,
+            }));
+        }
         let note = crate::pipeline_report::note_text(note).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(self.conn().execute(
-            "UPDATE agent_dispatches SET status=?1, note=?2, retry_attempt=0, retry_counted_gen=?6, retry_last_class=NULL \
+            "UPDATE agent_dispatches SET status=?1, note=?2 \
              WHERE id=?3 AND status=?4 AND COALESCE(session_id,'')=?5 AND run_gen=?6",
             rusqlite::params![
                 AgentDispatchStatus::WaitingHuman.as_str(),
@@ -1801,13 +1966,6 @@ impl Db {
         if allow_scope.is_some() && new.chunk_path.is_none() {
             anyhow::bail!("a scope override requires --chunk");
         }
-        let req = ClaimRequest {
-            issue_id: new.issue_id.to_string(),
-            stage: new.stage.unwrap_or_default().to_string(),
-            worktree_path: new.worktree_path.to_string(),
-            artifact_path: new.artifact_path.map(str::to_string),
-            chunk_path: new.chunk_path.map(str::to_string),
-        };
         // IMMEDIATE: take the write lock up front so the read below cannot be
         // interleaved with another claimant's insert.
         let conn = self.conn();
@@ -1816,6 +1974,32 @@ impl Db {
             let bound = active_bound_leases(conn, new.issue_id)?;
             let audit_note = lead_check(conn, &bound, proof, util::now_ms())?;
             let rows = self.admission_rows(new.issue_id, new.worktree_path)?;
+            let mut existing_issue_ids = self.dispatch_issue_ids()?;
+            if let Some(parent_id) = new.parent_id
+                && let Some(parent_issue) = conn
+                    .query_row(
+                        "SELECT issue_id FROM agent_dispatches WHERE id=?1",
+                        [parent_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+            {
+                existing_issue_ids.push(parent_issue);
+            }
+            let issue_id =
+                crate::pipeline_identity::admission_issue_id(new.issue_id, &existing_issue_ids)
+                    .map_err(|error| anyhow::anyhow!(error))?;
+            let new = crate::issue::NewDispatch {
+                issue_id: &issue_id,
+                ..new
+            };
+            let req = ClaimRequest {
+                issue_id: issue_id.clone(),
+                stage: new.stage.unwrap_or_default().to_string(),
+                worktree_path: new.worktree_path.to_string(),
+                artifact_path: new.artifact_path.map(str::to_string),
+                chunk_path: new.chunk_path.map(str::to_string),
+            };
             if let Some(parent_id) = new.parent_id {
                 self.validate_parent_edge(parent_id, new.issue_id)?;
             }
@@ -1954,12 +2138,7 @@ impl Db {
                 return Ok(Err(DispatchAdmissionDecision::Claim(decision)));
             }
             let id = self.put_agent_dispatch(new)?;
-            if let LeadProof::Lease { name, .. } | LeadProof::Fenced { name, .. } = proof {
-                conn.execute(
-                    "UPDATE agent_dispatches SET lead_lease=?1 WHERE id=?2",
-                    rusqlite::params![name, id],
-                )?;
-            }
+            store_dispatch_lead_proof(conn, id, proof)?;
             if let Some(audit) = audit_note {
                 let audit = crate::pipeline_report::note_text(&audit)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2042,13 +2221,6 @@ impl Db {
         proof: LeadProof<'_>,
     ) -> Result<std::result::Result<i64, crate::pipeline_claim::ClaimDecision>> {
         use crate::pipeline_claim::{ClaimRequest, decide};
-        let req = ClaimRequest {
-            issue_id: new.issue_id.to_string(),
-            stage: new.stage.unwrap_or_default().to_string(),
-            worktree_path: new.worktree_path.to_string(),
-            artifact_path: new.artifact_path.map(str::to_string),
-            chunk_path: new.chunk_path.map(str::to_string),
-        };
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result =
@@ -2068,11 +2240,17 @@ impl Db {
                     bound.push(lease);
                 }
                 let audit_note = lead_check(conn, &bound, proof, util::now_ms())?;
-                let (stored, source_scope) = conn
+                let (stored, source_scope, source_issue) = conn
                     .query_row(
-                        "SELECT status, chunk_scope FROM agent_dispatches WHERE id=?1",
+                        "SELECT status, chunk_scope, issue_id FROM agent_dispatches WHERE id=?1",
                         [source_id],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, Option<String>>(1)?,
+                                row.get::<_, String>(2)?,
+                            ))
+                        },
                     )
                     .optional()?
                     .ok_or_else(|| anyhow::anyhow!("dispatch {source_id} disappeared"))?;
@@ -2114,17 +2292,28 @@ impl Db {
                 }
 
                 let rows = self.admission_rows(new.issue_id, new.worktree_path)?;
+                let mut existing_issue_ids = self.dispatch_issue_ids()?;
+                existing_issue_ids.push(source_issue);
+                let issue_id =
+                    crate::pipeline_identity::admission_issue_id(new.issue_id, &existing_issue_ids)
+                        .map_err(|error| anyhow::anyhow!(error))?;
+                let new = crate::issue::NewDispatch {
+                    issue_id: &issue_id,
+                    ..new
+                };
+                let req = ClaimRequest {
+                    issue_id: issue_id.clone(),
+                    stage: new.stage.unwrap_or_default().to_string(),
+                    worktree_path: new.worktree_path.to_string(),
+                    artifact_path: new.artifact_path.map(str::to_string),
+                    chunk_path: new.chunk_path.map(str::to_string),
+                };
                 let decision = decide(&rows, &req, limit);
                 if !decision.granted() {
                     return Ok(Err(decision));
                 }
                 let finisher = self.put_agent_dispatch(new)?;
-                if let LeadProof::Lease { name, .. } | LeadProof::Fenced { name, .. } = proof {
-                    conn.execute(
-                        "UPDATE agent_dispatches SET lead_lease=?1 WHERE id=?2",
-                        rusqlite::params![name, finisher],
-                    )?;
-                }
+                store_dispatch_lead_proof(conn, finisher, proof)?;
                 if let Some(audit) = audit_note {
                     let audit = crate::pipeline_report::note_text(&audit)
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2565,6 +2754,46 @@ fn active_bound_leases(conn: &rusqlite::Connection, issue_id: &str) -> Result<Ve
     Ok(leases)
 }
 
+/// Validate a Lead proof against the active lease bindings for an issue. Queue
+/// enrollment uses this inside its own `BEGIN IMMEDIATE` transaction so a
+/// lease change cannot race the queue write.
+pub(crate) fn validate_issue_lead_proof(
+    conn: &rusqlite::Connection,
+    issue_id: &str,
+    worktree: &str,
+    proof: LeadProof<'_>,
+) -> Result<()> {
+    if !matches!(proof, LeadProof::Fenced { .. }) {
+        anyhow::bail!("merge enrollment requires a generation-fenced Lead proof");
+    }
+    let mut stmt = conn.prepare(
+        "SELECT issue_id FROM agent_dispatches WHERE worktree_path=?1 \
+         AND status IN (?2,?3,?4,?5,?6)",
+    )?;
+    let lane_issues = stmt
+        .query_map(
+            rusqlite::params![
+                worktree,
+                AgentDispatchStatus::Queued.as_str(),
+                AgentDispatchStatus::Spawning.as_str(),
+                AgentDispatchStatus::Running.as_str(),
+                AgentDispatchStatus::WaitingHuman.as_str(),
+                AgentDispatchStatus::PrOpen.as_str()
+            ],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        lane_issues
+            .iter()
+            .any(|lane_issue| crate::pipeline_identity::same_issue(lane_issue, issue_id)),
+        "merge enrollment worktree is not an active lane for issue {issue_id}"
+    );
+    let bound = active_bound_leases(conn, issue_id)?;
+    lead_check(conn, &bound, proof, util::now_ms())?;
+    Ok(())
+}
+
 fn map_note(r: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchNote> {
     Ok(DispatchNote {
         id: r.get(0)?,
@@ -2638,6 +2867,7 @@ mod tests {
     use crate::db::Db;
     use crate::issue::ExitStamp;
     use crate::store::NotificationStore;
+    use crate::store::WorktreeAuxStore as _;
 
     fn temp_db() -> (Db, tempfile::TempDir) {
         let dir = tempfile::TempDir::new().unwrap();
@@ -2665,6 +2895,10 @@ mod tests {
         for (name, owner) in [
             ("", "owner"),
             ("valid", "  "),
+            (" leading", "owner"),
+            ("valid", "trailing "),
+            ("valid", "lead-☃"),
+            ("café", "owner"),
             (oversized_name.as_str(), "owner"),
             ("valid", oversized_owner.as_str()),
             ("bad\nname", "owner"),
@@ -2674,12 +2908,27 @@ mod tests {
                 .acquire_pipeline_lease(name, owner, MIN_LEASE_TTL_SECS)
                 .unwrap_err();
             assert!(err.downcast_ref::<LeaseInputError>().is_some());
+            let err = db
+                .renew_pipeline_lease(name, owner, MIN_LEASE_TTL_SECS)
+                .unwrap_err();
+            assert!(err.downcast_ref::<LeaseInputError>().is_some());
         }
-        let count: i64 = db
-            .conn()
-            .query_row("SELECT COUNT(*) FROM pipeline_leases", [], |row| row.get(0))
+        let count = |db: &Db| -> i64 {
+            db.conn()
+                .query_row("SELECT COUNT(*) FROM pipeline_leases", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(count(&db), 0, "invalid lease admission must not write");
+        // The longest valid identity is admitted and writes exactly its row.
+        let max_name = "n".repeat(128);
+        let max_owner = "o".repeat(128);
+        db.acquire_pipeline_lease(&max_name, &max_owner, MIN_LEASE_TTL_SECS)
+            .unwrap()
             .unwrap();
-        assert_eq!(count, 0, "invalid lease admission must not write");
+        db.renew_pipeline_lease(&max_name, &max_owner, MIN_LEASE_TTL_SECS)
+            .unwrap()
+            .unwrap();
+        assert_eq!(count(&db), 1);
     }
 
     #[test]
@@ -3943,6 +4192,9 @@ mod tests {
                 | AgentDispatchStatus::WaitingHuman
                 | AgentDispatchStatus::PrOpen
                 | AgentDispatchStatus::Merged
+                | AgentDispatchStatus::Landed
+                | AgentDispatchStatus::Superseded
+                | AgentDispatchStatus::Keep
                 | AgentDispatchStatus::Done => true,
                 AgentDispatchStatus::Abandoned
                 | AgentDispatchStatus::Failed
@@ -4468,6 +4720,14 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(db.dispatch_kind(stage).unwrap().as_deref(), Some("stage"));
+        assert_eq!(
+            db.get_dispatch(stage)
+                .unwrap()
+                .unwrap()
+                .artifact_path
+                .as_deref(),
+            Some(crate::pipeline_run::artifact_path("linear:KIND-S", "code", stage).as_str())
+        );
         assert_eq!(db.dispatch_kind(plain).unwrap().as_deref(), Some("plain"));
         assert_eq!(db.dispatch_kind(i64::MAX).unwrap(), None);
     }
@@ -4658,6 +4918,50 @@ mod tests {
             &db,
             NEWEST_DISPATCH_NOTES_SINCE_SQL,
             rusqlite::params![1_i64, 0_i64, 20_i64],
+        );
+    }
+
+    #[test]
+    fn terminal_status_resolves_the_lanes_attention_rows() {
+        let (db, _dir) = temp_db();
+        let id = put_row(&db, "linear:X-7", "/wt/lane");
+        let escalation = format!("escalation:{id}@abcdefg:awaiting-approval");
+        let other_lane = format!("escalation:{}@abcdefg:awaiting-approval", id + 100);
+        db.put_notification(
+            "agent_attention",
+            &escalation,
+            "Pipeline lane needs you",
+            "/wt/lane",
+        )
+        .unwrap();
+        db.put_notification(
+            "agent_attention",
+            "agent-hook:claude@/wt/lane",
+            "needs",
+            "/wt/lane",
+        )
+        .unwrap();
+        db.put_notification("agent_attention", &other_lane, "other lane", "/wt/other")
+            .unwrap();
+        db.put_notification("agent_attention", "0123456789abcdef", "hand", "/wt/lane")
+            .unwrap();
+        let unread = |db: &Db| db.get_unread_notifications().unwrap().len();
+        db.update_dispatch_status_with_note(id, AgentDispatchStatus::WaitingHuman, "parked")
+            .unwrap();
+        assert_eq!(unread(&db), 4, "a non-terminal status resolves nothing");
+        db.update_dispatch_status_with_note(id, AgentDispatchStatus::Failed, "gave up")
+            .unwrap();
+        let left: Vec<String> = db
+            .get_unread_notifications()
+            .unwrap()
+            .into_iter()
+            .map(|n| n.source_ref)
+            .collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(left.contains(&other_lane), "another lane's row stays");
+        assert!(
+            left.contains(&"0123456789abcdef".to_string()),
+            "a session hand stays"
         );
     }
 
@@ -5342,7 +5646,10 @@ mod tests {
             WaitingHuman,
             PrOpen,
             Merged,
+            Landed,
+            Superseded,
             Abandoned,
+            Keep,
             Done,
             Failed,
             Unknown,
@@ -5353,23 +5660,68 @@ mod tests {
                     (from, to),
                     (
                         Queued,
-                        Spawning | Running | WaitingHuman | PrOpen | Abandoned | Failed
+                        Spawning
+                            | Running
+                            | WaitingHuman
+                            | PrOpen
+                            | Superseded
+                            | Abandoned
+                            | Keep
+                            | Failed
                     ) | (
                         Spawning,
-                        Spawning | Running | WaitingHuman | PrOpen | Done | Abandoned | Failed
+                        Spawning
+                            | Running
+                            | WaitingHuman
+                            | PrOpen
+                            | Done
+                            | Superseded
+                            | Abandoned
+                            | Keep
+                            | Failed
                     ) | (
                         Running,
-                        Spawning | Running | WaitingHuman | PrOpen | Done | Abandoned | Failed
+                        Spawning
+                            | Running
+                            | WaitingHuman
+                            | PrOpen
+                            | Done
+                            | Landed
+                            | Superseded
+                            | Abandoned
+                            | Keep
+                            | Failed
                     ) | (
                         WaitingHuman,
-                        Spawning | Running | WaitingHuman | PrOpen | Done | Abandoned | Failed
+                        Spawning
+                            | Running
+                            | WaitingHuman
+                            | PrOpen
+                            | Done
+                            | Superseded
+                            | Abandoned
+                            | Keep
+                            | Failed
                     ) | (
                         PrOpen,
-                        Spawning | Running | WaitingHuman | PrOpen | Merged | Abandoned | Failed
+                        Spawning
+                            | Running
+                            | WaitingHuman
+                            | PrOpen
+                            | Merged
+                            | Landed
+                            | Superseded
+                            | Abandoned
+                            | Keep
+                            | Failed
                     ) | (Merged, Merged)
+                        | (Merged, Landed | Superseded | Keep)
                         | (Abandoned, Abandoned)
-                        | (Done, Done | Merged | Abandoned)
-                        | (Failed, Failed | Done | Abandoned)
+                        | (Done, Done | Merged | Landed | Superseded | Abandoned | Keep)
+                        | (Failed, Failed | Done | Superseded | Abandoned | Keep)
+                        | (Landed, Landed)
+                        | (Superseded, Superseded)
+                        | (Keep, Keep)
                         | (Unknown, Failed | Abandoned)
                 );
                 assert_eq!(
@@ -5384,7 +5736,114 @@ mod tests {
     }
 
     #[test]
-    fn checked_set_status_refuses_done_resurrection_without_writing() {
+    fn run_fenced_and_retry_writers_refuse_terminal_resurrection() {
+        let db = Db::open_memory().unwrap();
+        let id = put_row(&db, "linear:THE-242-FENCED", "/wt/fenced");
+        db.update_dispatch_status(id, AgentDispatchStatus::Done)
+            .unwrap();
+        let run = db.dispatch_run_ref(id).unwrap().unwrap();
+
+        let results = [
+            db.compare_and_set_dispatch_status_run(
+                &run,
+                AgentDispatchStatus::Done,
+                AgentDispatchStatus::Running,
+                None,
+            ),
+            db.compare_and_set_dispatch_retry_park(
+                id,
+                AgentDispatchStatus::Done,
+                "late retry park",
+            ),
+            db.compare_and_set_dispatch_retry_park_run(
+                &run,
+                AgentDispatchStatus::Done,
+                "late retry park",
+            ),
+            db.compare_and_set_dispatch_retry_run(
+                id,
+                AgentDispatchStatus::Done,
+                "new-session",
+                "artifact.md",
+            ),
+            db.compare_and_set_dispatch_retry_settle_run(
+                &run,
+                AgentDispatchStatus::Done,
+                "late retry settle",
+            ),
+        ];
+
+        for result in results {
+            let error = result.expect_err("terminal rows cannot be reopened by retry writers");
+            assert!(matches!(
+                error.downcast_ref::<DispatchTransitionConflict>(),
+                Some(DispatchTransitionConflict::Illegal {
+                    id: conflict_id,
+                    from: AgentDispatchStatus::Done,
+                    ..
+                }) if *conflict_id == id
+            ));
+        }
+        let row = db.get_dispatch(id).unwrap().unwrap();
+        assert_eq!(row.status, AgentDispatchStatus::Done);
+        assert_eq!(row.session_id, None);
+        assert!(db.dispatch_notes(id, None, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn retry_writers_require_their_operation_reservation_state() {
+        let db = Db::open_memory().unwrap();
+        let id = put_row(&db, "linear:THE-242-RETRY-STATE", "/wt/retry-state");
+        db.update_dispatch_status(id, AgentDispatchStatus::Running)
+            .unwrap();
+        db.stamp_dispatch_run(id, "current-session", "artifact.md")
+            .unwrap();
+        let run = db.dispatch_run_ref(id).unwrap().unwrap();
+
+        let results = [
+            db.compare_and_set_dispatch_retry_run(
+                id,
+                AgentDispatchStatus::Running,
+                "replacement-session",
+                "replacement.md",
+            ),
+            db.compare_and_set_dispatch_retry_run(
+                id,
+                AgentDispatchStatus::WaitingHuman,
+                "replacement-session",
+                "replacement.md",
+            ),
+            db.compare_and_set_dispatch_retry_park_run(
+                &run,
+                AgentDispatchStatus::WaitingHuman,
+                "late park",
+            ),
+            db.compare_and_set_dispatch_retry_settle_run(
+                &run,
+                AgentDispatchStatus::WaitingHuman,
+                "late settle",
+            ),
+        ];
+
+        for result in results {
+            assert!(matches!(
+                result
+                    .expect_err("retry operations require a current operation reservation")
+                    .downcast_ref::<DispatchTransitionConflict>(),
+                Some(DispatchTransitionConflict::Illegal { id: conflict_id, .. })
+                    if *conflict_id == id
+            ));
+        }
+        assert_eq!(
+            db.get_dispatch(id).unwrap().unwrap().status,
+            AgentDispatchStatus::Running
+        );
+        assert_eq!(db.dispatch_run_ref(id).unwrap().unwrap(), run);
+        assert!(db.dispatch_notes(id, None, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dispatch_illegal_transition_rejected() {
         let db = Db::open_memory().unwrap();
         let id = put_row(&db, "linear:THE-242", "/wt/done");
         db.update_dispatch_status(id, AgentDispatchStatus::Done)
@@ -5550,6 +6009,42 @@ mod tests {
             db.get_dispatch(unknown).unwrap().unwrap().status,
             AgentDispatchStatus::Abandoned
         );
+    }
+
+    #[test]
+    fn unknown_reconciliation_does_not_overwrite_new_terminal_lane_statuses() {
+        for (index, status) in [
+            AgentDispatchStatus::Landed,
+            AgentDispatchStatus::Superseded,
+            AgentDispatchStatus::Keep,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let db = Db::open_memory().unwrap();
+            let id = put_row(&db, &format!("linear:TERMINAL-{index}"), "/wt/terminal");
+            db.update_dispatch_status(id, status).unwrap();
+
+            let checked = db.set_dispatch_status_checked(
+                id,
+                AgentDispatchStatus::Unknown,
+                AgentDispatchStatus::Failed,
+                None,
+            );
+            assert!(checked.is_err(), "checked update overwrote {status:?}");
+            assert_eq!(db.get_dispatch(id).unwrap().unwrap().status, status);
+
+            let changed = db
+                .compare_and_set_dispatch_status(
+                    id,
+                    AgentDispatchStatus::Unknown,
+                    AgentDispatchStatus::Failed,
+                    None,
+                )
+                .unwrap();
+            assert!(!changed, "CAS update overwrote {status:?}");
+            assert_eq!(db.get_dispatch(id).unwrap().unwrap().status, status);
+        }
     }
 
     #[test]
@@ -5722,6 +6217,49 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_issue_dispatch_refused() {
+        let db = Db::open_memory().unwrap();
+        let request =
+            || crate::issue::NewDispatch::new("linear:THE-2940-DUP", "/wt/duplicate", "claude");
+        let first = db.claim_dispatch(request(), 2, None).unwrap().unwrap();
+        let duplicate = db.claim_dispatch(request(), 2, None).unwrap().unwrap_err();
+
+        assert!(matches!(
+            duplicate,
+            crate::pipeline_claim::ClaimDecision::DuplicateOf { id, .. } if id == first
+        ));
+        assert_eq!(db.list_dispatches().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stale_row_reclaimed_after_ttl() {
+        let db = Db::open_memory().unwrap();
+        let id = put_row(&db, "linear:THE-2940-STALE", "/wt/stale-terminal");
+        db.update_dispatch_status(id, AgentDispatchStatus::Done)
+            .unwrap();
+        let now_ms = 2_000_000_000_000_i64;
+        let cutoff_ms = now_ms - crate::db_vacuum::DISPATCH_TERMINAL_RETENTION_SECS * 1_000;
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET status_changed_at_ms=?1 WHERE id=?2",
+                rusqlite::params![cutoff_ms, id],
+            )
+            .unwrap();
+
+        assert_eq!(db.prune_terminal_dispatches(now_ms).unwrap(), 0);
+        assert!(db.get_dispatch(id).unwrap().is_some());
+
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET status_changed_at_ms=?1 WHERE id=?2",
+                rusqlite::params![cutoff_ms - 1, id],
+            )
+            .unwrap();
+        assert_eq!(db.prune_terminal_dispatches(now_ms).unwrap(), 1);
+        assert!(db.get_dispatch(id).unwrap().is_none());
+    }
+
+    #[test]
     fn padded_active_status_occupies_capacity_after_v79_migration() {
         let db = Db::open_memory().unwrap();
         let active = put_row(&db, "linear:THE-259-A", "/wt/a");
@@ -5852,7 +6390,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_budget_resets_on_settle_and_on_a_fresh_launch() {
+    fn retry_budget_survives_settlement_and_resets_on_a_fresh_launch() {
         let db = Db::open_memory().unwrap();
         let (id, run) = retry_budget_run(&db, "linear:THE-976-reset");
         assert_eq!(
@@ -5868,12 +6406,12 @@ mod tests {
             )
             .unwrap()
         );
-        assert_eq!(db.dispatch_retry_attempt(id).unwrap(), Some(0));
+        assert_eq!(db.dispatch_retry_attempt(id).unwrap(), Some(1));
         assert_eq!(
             db.count_dispatch_retry_attempt_run(&run, "transport:duplicate-after-settle")
                 .unwrap(),
             None,
-            "settling clears the count but preserves this run's generation fence"
+            "settling preserves the count and this run's generation fence"
         );
 
         db.update_dispatch_status(id, AgentDispatchStatus::Queued)
@@ -6281,6 +6819,31 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bound.as_deref(), Some("repo:linear:X-1"));
+    }
+
+    #[test]
+    fn fenced_claim_persists_the_original_lead_proof_for_the_terminal_lane() {
+        let db = Db::open_memory().unwrap();
+        let lease = "repo:linear:CLAIM-PROOF";
+        let generation = db
+            .acquire_pipeline_lease_fenced(lease, "lead-a", MIN_LEASE_TTL_SECS)
+            .unwrap()
+            .unwrap();
+        let id = lead_claim(
+            &db,
+            "linear:CLAIM-PROOF",
+            "/wt/claim-proof",
+            LeadProof::Fenced {
+                name: lease,
+                owner: "lead-a",
+                generation,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            db.dispatch_lead_proof(id).unwrap(),
+            Some((lease.into(), "lead-a".into(), generation))
+        );
     }
 
     #[test]
@@ -7008,8 +7571,17 @@ mod tests {
             std::thread::spawn(move || {
                 let lease = "repo:linear:RACE";
                 barrier.wait();
-                let acquired = matches!(db.acquire_pipeline_lease(lease, owner, 300), Ok(Ok(())));
-                let proof = LeadProof::Lease { name: lease, owner };
+                let generation = match db.acquire_pipeline_lease_fenced(lease, owner, 300) {
+                    Ok(Ok(generation)) => Some(generation),
+                    Ok(Err(_)) => None,
+                    Err(error) => panic!("pipeline lease acquisition failed: {error}"),
+                };
+                let acquired = generation.is_some();
+                let proof = LeadProof::Fenced {
+                    name: lease,
+                    owner,
+                    generation: generation.unwrap_or(1),
+                };
                 let code_result = db.claim_dispatch_admitted_led(
                     crate::issue::NewDispatch {
                         stage: Some("code"),
@@ -7120,6 +7692,26 @@ mod tests {
                 let resume_ok = matches!(resume_result, Ok(Ok(_)));
                 let resume_conflict = matches!(resume_result, Err(ref error) if error.downcast_ref::<LeadLeaseConflict>().is_some());
                 barrier.wait();
+                let candidate = crate::store::MergeCandidate {
+                    branch_ref: "refs/heads/feature".into(),
+                    candidate_oid: "a".repeat(40),
+                };
+                let identity = crate::store::MergeEnqueueIdentity {
+                    common_dir: "/repo/.git".into(),
+                    admin_dir: "/repo/.git/worktrees/race".into(),
+                };
+                let queue_result = db.enqueue_merge_candidate_with_identity_and_lead(
+                    "/wt/race",
+                    "feature",
+                    "main",
+                    &candidate,
+                    &identity,
+                    "linear:RACE",
+                    proof,
+                );
+                let queue_ok = queue_result.is_ok();
+                let queue_conflict = matches!(queue_result, Err(ref error) if error.downcast_ref::<LeadLeaseConflict>().is_some());
+                barrier.wait();
                 [
                     acquired,
                     code_ok,
@@ -7132,6 +7724,8 @@ mod tests {
                     put_conflict,
                     resume_ok,
                     resume_conflict,
+                    queue_ok,
+                    queue_conflict,
                 ]
             })
         };
@@ -7155,7 +7749,7 @@ mod tests {
         let a = a.join().unwrap();
         let b = b.join().unwrap();
         assert_eq!(usize::from(a[0] as u8) + usize::from(b[0] as u8), 1);
-        for (success, conflict) in [(1, 2), (3, 4), (5, 6), (7, 8), (9, 10)] {
+        for (success, conflict) in [(1, 2), (3, 4), (5, 6), (7, 8), (9, 10), (11, 12)] {
             assert_eq!(
                 usize::from(a[success] as u8) + usize::from(b[success] as u8),
                 1
@@ -7202,7 +7796,175 @@ mod tests {
                 .0,
             winner
         );
-        // Queue enrollment (`merge add`) remains outside this lease decision chain.
+        assert_eq!(usize::from(a[11] as u8) + usize::from(b[11] as u8), 1);
+        assert_eq!(usize::from(a[12] as u8) + usize::from(b[12] as u8), 1);
+        assert_eq!(check_db.list_merge_queue().unwrap().len(), 1);
+
+        // Model the original Lead losing the issue lease before its terminal
+        // action runs. The executor recovers the proof saved on the lane's
+        // root dispatch; it must not borrow the replacement Lead's live proof.
+        let old_proof = check_db
+            .dispatch_lead_proof(*code.lock().unwrap().as_ref().unwrap())
+            .unwrap()
+            .unwrap();
+        check_db
+            .release_pipeline_lease_row("repo:linear:RACE", winner)
+            .unwrap();
+        let replacement = if winner == "lead-a" {
+            "lead-b"
+        } else {
+            "lead-a"
+        };
+        let replacement_generation = check_db
+            .acquire_pipeline_lease_fenced("repo:linear:RACE", replacement, 300)
+            .unwrap()
+            .unwrap();
+        assert!(replacement_generation > old_proof.2);
+        let removed = check_db
+            .conn()
+            .execute("DELETE FROM merge_queue WHERE worktree='/wt/race'", [])
+            .unwrap();
+        assert_eq!(removed, 1, "remove the winner's earlier enrollment");
+        let stale_terminal = check_db.enqueue_merge_candidate_with_identity_and_lead(
+            "/wt/race",
+            "feature",
+            "main",
+            &crate::store::MergeCandidate {
+                branch_ref: "refs/heads/feature".into(),
+                candidate_oid: "d".repeat(40),
+            },
+            &crate::store::MergeEnqueueIdentity {
+                common_dir: "/repo/.git".into(),
+                admin_dir: "/repo/.git/worktrees/race".into(),
+            },
+            "linear:RACE",
+            LeadProof::Fenced {
+                name: &old_proof.0,
+                owner: &old_proof.1,
+                generation: old_proof.2,
+            },
+        );
+        assert!(matches!(
+            stale_terminal,
+            Err(ref error) if error.downcast_ref::<LeadLeaseConflict>().is_some()
+        ));
+        assert!(check_db.list_merge_queue().unwrap().is_empty());
+    }
+
+    #[test]
+    fn merge_enrollment_rejects_a_stale_lead_generation_without_writing() {
+        let (db, _dir) = temp_db();
+        let lease = "repo:linear:ENROLL";
+        let first_generation = db
+            .acquire_pipeline_lease_fenced(lease, "lead", MIN_LEASE_TTL_SECS)
+            .unwrap()
+            .unwrap();
+        let lane_row = db
+            .claim_dispatch_admitted_led(
+                crate::issue::NewDispatch::new("linear:ENROLL", "/wt/enroll", "coder"),
+                2,
+                None,
+                None,
+                None,
+                LeadProof::Fenced {
+                    name: lease,
+                    owner: "lead",
+                    generation: first_generation,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let (saved_lease, saved_owner, saved_generation) =
+            db.dispatch_lead_proof(lane_row).unwrap().unwrap();
+        db.release_pipeline_lease_row(lease, "lead").unwrap();
+        let current_generation = db
+            .acquire_pipeline_lease_fenced(lease, "lead", MIN_LEASE_TTL_SECS)
+            .unwrap()
+            .unwrap();
+        assert!(current_generation > first_generation);
+
+        let candidate = crate::store::MergeCandidate {
+            branch_ref: "refs/heads/feature".into(),
+            candidate_oid: "b".repeat(40),
+        };
+        let identity = crate::store::MergeEnqueueIdentity {
+            common_dir: "/repo/.git".into(),
+            admin_dir: "/repo/.git/worktrees/enroll".into(),
+        };
+        let error = db
+            .enqueue_merge_candidate_with_identity_and_lead(
+                "/wt/enroll",
+                "feature",
+                "main",
+                &candidate,
+                &identity,
+                "linear:ENROLL",
+                LeadProof::Fenced {
+                    name: &saved_lease,
+                    owner: &saved_owner,
+                    generation: saved_generation,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<LeadLeaseConflict>(),
+            Some(LeadLeaseConflict::StaleGeneration {
+                presented,
+                current,
+                ..
+            }) if *presented == first_generation && *current == current_generation
+        ));
+        assert!(db.list_merge_queue().unwrap().is_empty());
+    }
+
+    #[test]
+    fn merge_enrollment_rejects_a_valid_lead_for_another_worktree() {
+        let (db, _dir) = temp_db();
+        let lease = "repo:linear:WORKTREE";
+        let generation = db
+            .acquire_pipeline_lease_fenced(lease, "lead", MIN_LEASE_TTL_SECS)
+            .unwrap()
+            .unwrap();
+        let proof = LeadProof::Fenced {
+            name: lease,
+            owner: "lead",
+            generation,
+        };
+        db.claim_dispatch_admitted_led(
+            crate::issue::NewDispatch {
+                stage: Some("code"),
+                ..crate::issue::NewDispatch::new("linear:WORKTREE", "/wt/issue", "coder")
+            },
+            2,
+            None,
+            None,
+            None,
+            proof,
+        )
+        .unwrap()
+        .unwrap();
+
+        let candidate = crate::store::MergeCandidate {
+            branch_ref: "refs/heads/feature".into(),
+            candidate_oid: "c".repeat(40),
+        };
+        let identity = crate::store::MergeEnqueueIdentity {
+            common_dir: "/repo/.git".into(),
+            admin_dir: "/repo/.git/worktrees/foreign".into(),
+        };
+        let error = db
+            .enqueue_merge_candidate_with_identity_and_lead(
+                "/wt/other-issue",
+                "feature",
+                "main",
+                &candidate,
+                &identity,
+                "linear:WORKTREE",
+                proof,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("not an active lane"));
+        assert!(db.list_merge_queue().unwrap().is_empty());
     }
 
     // Each round races two fresh connections to one file DB; no process,
@@ -7782,7 +8544,8 @@ mod tests {
                 &format!("linear:INTERLEAVE-X{round}"),
                 &format!("/wt/interleave-x{round}"),
             );
-            a_db.update_dispatch_status(id, AgentDispatchStatus::Running)
+            // A relaunched row is `spawning` until its replacement is published.
+            a_db.update_dispatch_status(id, AgentDispatchStatus::Spawning)
                 .unwrap();
             a_db.stamp_dispatch_run(id, "park-session", "park.md")
                 .unwrap();
@@ -7797,7 +8560,7 @@ mod tests {
                     a_barrier.wait();
                     a_db.compare_and_set_dispatch_retry_park_run(
                         a_run,
-                        AgentDispatchStatus::Running,
+                        AgentDispatchStatus::Spawning,
                         "transport parked",
                     )
                 });
@@ -7805,7 +8568,7 @@ mod tests {
                     b_barrier.wait();
                     b_db.compare_and_set_dispatch_retry_run(
                         id,
-                        AgentDispatchStatus::Running,
+                        AgentDispatchStatus::Spawning,
                         "relaunch-session",
                         "relaunch.md",
                     )
@@ -7964,6 +8727,30 @@ mod tests {
                     .unwrap();
             }
             let row_after_bump = run_fence_row_snapshot(&db, id);
+            // A transition the status machine forbids is refused up front as a
+            // typed error, for the stale and the fresh run alike, and leaves the
+            // row untouched; the run fence only decides the legal cells.
+            if !set_status_transition_allowed(parsed, AgentDispatchStatus::Failed) {
+                for run in [&stale, &db.dispatch_run_ref(id).unwrap().unwrap()] {
+                    let error = db
+                        .compare_and_set_dispatch_status_run(
+                            run,
+                            parsed,
+                            AgentDispatchStatus::Failed,
+                            None,
+                        )
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            error.downcast_ref::<DispatchTransitionConflict>(),
+                            Some(DispatchTransitionConflict::Illegal { .. })
+                        ),
+                        "{stored}: {error:#}"
+                    );
+                }
+                assert_eq!(run_fence_row_snapshot(&db, id), row_after_bump, "{stored}");
+                continue;
+            }
             // The zombie legacy row's stale cell is refused by the status clause,
             // not the run fence.
             assert!(

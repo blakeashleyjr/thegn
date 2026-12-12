@@ -90,7 +90,7 @@ pub(super) fn header_rows(model: &FrameModel, focused: bool, cols: usize) -> Vec
     ];
     let stale = data.upstream_read == super::UpstreamRead::Stale;
     if data.upstream_read == super::UpstreamRead::Unavailable {
-        branch_l.push(seg(Tok::Slot(S::Faint), " ?"));
+        branch_l.push(seg(Tok::Slot(S::Faint), " upstream unavailable"));
     } else if let Some((ahead, behind)) = data.ahead_behind {
         let tok = |h: Hue| if stale { Tok::Slot(S::Faint) } else { hue(h) };
         if ahead > 0 {
@@ -100,13 +100,27 @@ pub(super) fn header_rows(model: &FrameModel, focused: bool, cols: usize) -> Vec
             branch_l.push(seg(tok(Hue::Red), format!("⇣{behind}")));
         }
     }
+    if stale {
+        branch_l.push(seg(Tok::Slot(S::Faint), " stale"));
+    }
     let mut branch_r: Vec<Seg> = match &data.merge {
-        Some(m) => vec![Seg::chip(hue(Hue::Amber), format!(" {} ", m.label)), sp(1)],
+        Some(m) => {
+            let mut chips = vec![Seg::chip(hue(Hue::Amber), format!(" {} ", m.label))];
+            if data.merge_unknown {
+                chips.push(seg(Tok::Slot(S::Faint), " stale"));
+            }
+            chips.push(sp(1));
+            chips
+        }
         None => match &data.pr {
             Some(pr) => vec![seg(Tok::Slot(S::Ghost), format!("#{} ", pr.number)), sp(1)],
             None => Vec::new(),
         },
     };
+    if data.merge_unknown && data.merge.is_none() {
+        branch_r.push(seg(Tok::Slot(S::Faint), " merge unavailable"));
+        branch_r.push(sp(1));
+    }
     // Zone chip goes ahead of the PR/merge chip and is the first thing dropped
     // when the row is too narrow for branch + chips.
     let zone_text = match &data.zone {
@@ -435,7 +449,12 @@ fn short_tab_label(tab: PanelTab, one: bool) -> &'static str {
 /// Choose how the tab strip fits `cols`: full labels, then 2-letter, then
 /// 1-letter labels, and only then hide tabs — never the active tab or the
 /// primary (`work`) tab, with a `+` overflow marker for what is hidden.
-fn tab_plan(active: PanelTab, cols: usize) -> TabPlan {
+fn tab_plan(active: PanelTab, cols: usize, git_available: bool) -> TabPlan {
+    let tabs: Vec<PanelTab> = TAB_ORDER
+        .iter()
+        .copied()
+        .filter(|tab| git_available || *tab != PanelTab::Git)
+        .collect();
     // Cells for a run: lead pad + labels + separators + the overflow marker.
     let width = |labels: &[&str], sep: usize, overflow: bool| {
         1 + labels.iter().map(|l| l.len()).sum::<usize>()
@@ -450,10 +469,10 @@ fn tab_plan(active: PanelTab, cols: usize) -> TabPlan {
         (" ", |t| short_tab_label(t, true)),
     ];
     for (sep, lab) in levels {
-        let labels: Vec<&str> = TAB_ORDER.iter().map(|&t| lab(t)).collect();
+        let labels: Vec<&str> = tabs.iter().map(|&t| lab(t)).collect();
         if width(&labels, sep.len(), false) <= cols {
             return TabPlan {
-                tabs: TAB_ORDER.iter().map(|&t| (t, lab(t))).collect(),
+                tabs: tabs.iter().map(|&t| (t, lab(t))).collect(),
                 sep,
                 overflow: false,
             };
@@ -462,10 +481,10 @@ fn tab_plan(active: PanelTab, cols: usize) -> TabPlan {
     // Still too wide: keep the active and primary tabs, then fill by order.
     let (sep, lab) = levels[2];
     let mut keep: Vec<PanelTab> = vec![active];
-    if active != PanelTab::Work {
+    if tabs.contains(&PanelTab::Work) && active != PanelTab::Work {
         keep.push(PanelTab::Work);
     }
-    for &t in &TAB_ORDER {
+    for &t in &tabs {
         if keep.contains(&t) {
             continue;
         }
@@ -476,9 +495,9 @@ fn tab_plan(active: PanelTab, cols: usize) -> TabPlan {
             keep = trial;
         }
     }
-    let overflow = keep.len() < TAB_ORDER.len();
+    let overflow = keep.len() < tabs.len();
     TabPlan {
-        tabs: TAB_ORDER
+        tabs: tabs
             .iter()
             .filter(|t| keep.contains(t))
             .map(|&t| (t, lab(t)))
@@ -499,9 +518,15 @@ type TabBar = (
 /// and the width chip right-aligned when it fits (its [`ColHit`] on row 0
 /// resolves to `Expand`). Every tab `Tab`/`Shift-Tab` can cycle onto is
 /// rendered — an invisible tab made the 4th press look like a dead keystroke.
-fn tab_bar_row(ui: &PanelUi, focused: bool, cols: usize) -> TabBar {
+fn tab_bar_row(model: &FrameModel, ui: &PanelUi, focused: bool, cols: usize) -> TabBar {
     use crate::seg::{seg, sp};
-    let plan = tab_plan(ui.tab, cols);
+    let git_available = model.panel.repo_presence != super::RepoPresence::NotARepo;
+    let active = if !git_available && ui.tab == PanelTab::Git {
+        PanelTab::Work
+    } else {
+        ui.tab
+    };
+    let plan = tab_plan(active, cols, git_available);
     let mut segs = vec![sp(1)];
     let mut spans: Vec<(std::ops::Range<usize>, PanelTab)> = Vec::new();
     let mut col = 1usize; // column after the leading sp(1)
@@ -510,7 +535,7 @@ fn tab_bar_row(ui: &PanelUi, focused: bool, cols: usize) -> TabBar {
             segs.push(seg(Tok::Slot(S::Ghost3), plan.sep));
             col += plan.sep.len();
         }
-        let on = *tab == ui.tab;
+        let on = *tab == active;
         let tok = if on && focused {
             Tok::Slot(S::Accent)
         } else if on {
@@ -566,6 +591,35 @@ fn section_ctx<'a>(
     }
 }
 
+/// Avoid constructing an open section body when the panel's skeleton leaves it
+/// no rows to display. The empty-body plan is sufficient to decide this: body
+/// content can only reduce the available rows, never create them.
+fn content_with_budget(
+    rows: usize,
+    header_rows: usize,
+    sections: usize,
+    build: impl FnOnce() -> Vec<PanelRow>,
+) -> (Vec<PanelRow>, budget::Plan) {
+    // One row is enough to ask whether the skeleton leaves any body space.
+    // `allocate` caps its result at `content_len`, so an empty probe always
+    // reports zero even when the panel has room for content.
+    let probe_plan = budget::allocate(rows, header_rows, 1, sections);
+    if probe_plan.content_rows == 0 {
+        return (Vec::new(), probe_plan);
+    }
+
+    let content = build();
+    let plan = budget::allocate(rows, header_rows, content.len(), sections);
+    (content, plan)
+}
+
+fn content_with_body_rows(
+    body_rows: usize,
+    build: impl FnOnce() -> Vec<PanelRow>,
+) -> Vec<PanelRow> {
+    if body_rows == 0 { Vec::new() } else { build() }
+}
+
 /// Assemble the whole panel for a `cols` × `rows` rect. `focused` colors the
 /// header branch row with the accent. The Full width renders the slim-rail
 /// layout; Normal/Half keep the vertical accordion skeleton.
@@ -576,6 +630,9 @@ pub fn build_panel(
     rows: usize,
     focused: bool,
 ) -> PanelFrame {
+    // The loop applies the Git → Work fallback to its live `PanelUi` when a
+    // hydrated context changes. Keep rendering and hit targets derived from
+    // that same state; `PanelUi` is loop-owned and cannot be cloned here.
     if ui.width == crate::layout::PanelWidth::Full {
         if ui.open.is_git_family() {
             return super::gitfull::build_git_full(model, ui, cols, rows, focused);
@@ -609,7 +666,7 @@ pub fn build_panel(
     }
 
     // Reserve 1 row for the tab bar at the top; account for it in the budget.
-    let (tab_row, tab_spans, chip_hit) = tab_bar_row(ui, focused, cols);
+    let (tab_row, tab_spans, chip_hit) = tab_bar_row(model, ui, focused, cols);
     let rows_for_body = rows.saturating_sub(1);
 
     let header = with_flow_chips(
@@ -618,19 +675,16 @@ pub fn build_panel(
         model.panel.merge.is_some(),
     );
     let ctx = section_ctx(model, ui, cols, rows_for_body, header.len());
-    let content_raw = sections::content(ui.open, &ctx);
     let visible_secs: Vec<_> = ui
         .order
         .iter()
         .copied()
         .filter(|s| s.tab() == ui.tab)
         .collect();
-    let plan = budget::allocate(
-        rows_for_body,
-        header.len(),
-        content_raw.len(),
-        visible_secs.len(),
-    );
+    let (content_raw, plan) =
+        content_with_budget(rows_for_body, header.len(), visible_secs.len(), || {
+            sections::content(ui.open, &ctx)
+        });
 
     let mut out: Vec<PanelRow> = Vec::new();
     out.push(tab_row);
@@ -664,12 +718,24 @@ pub fn build_panel(
             left.push(sp(1));
         }
         left.push(label);
-        let mut srow = PanelRow::plain(Line::split(left, {
+        let right = if section == crate::panel::Section::Help {
+            let (text, tok) = if ui.help.searching {
+                (format!("/ {}_", ui.help.query), Tok::Slot(S::Accent))
+            } else if ui.help.query.is_empty() {
+                ("/ Search help".to_string(), Tok::Slot(S::Ghost))
+            } else {
+                (format!("/ {}", ui.help.query), Tok::Slot(S::Text))
+            };
+            vec![seg(tok, text), sp(1)]
+        } else if out.len() < rows {
             let mut r = sections::summary(section, model);
             r.push(sp(1));
             r
-        }))
-        .with_hit(PanelHit::OpenSection(section));
+        } else {
+            Vec::new()
+        };
+        let mut srow =
+            PanelRow::plain(Line::split(left, right)).with_hit(PanelHit::OpenSection(section));
         if on {
             srow = srow.with_bg(Tok::Slot(S::Bg1));
         }
@@ -814,7 +880,7 @@ fn build_full(
     focused: bool,
 ) -> PanelFrame {
     // Reserve 1 row for the tab bar.
-    let (tab_row, tab_spans, chip_hit) = tab_bar_row(ui, focused, cols);
+    let (tab_row, tab_spans, chip_hit) = tab_bar_row(model, ui, focused, cols);
     let rows_for_body = rows.saturating_sub(1);
 
     let header = with_flow_chips(
@@ -849,7 +915,7 @@ fn build_full(
         cols: cols.saturating_sub(2),
         rows: plan.body_rows,
     };
-    let content = sections::content(ui.open, &ctx);
+    let content = content_with_body_rows(plan.body_rows, || sections::content(ui.open, &ctx));
     let pad_one = |line: Line| match line {
         Line::Segs(mut v) => {
             v.insert(0, sp(1));
@@ -1011,6 +1077,50 @@ mod tests {
     }
 
     #[test]
+    fn panel_skips_open_section_work_when_the_body_has_no_rows() {
+        let mut built = false;
+        let (content, plan) = content_with_budget(7, 3, 5, || {
+            built = true;
+            vec![PanelRow::blank()]
+        });
+
+        assert!(
+            !built,
+            "a body hidden by the panel height must not be built"
+        );
+        assert!(content.is_empty());
+        assert_eq!(plan.content_rows, 0);
+    }
+
+    #[test]
+    fn panel_builds_open_section_when_one_body_row_fits() {
+        let mut built = false;
+        let (content, plan) = content_with_budget(12, 3, 5, || {
+            built = true;
+            vec![PanelRow::blank()]
+        });
+
+        assert!(built, "a body builder runs as soon as one body row fits");
+        assert_eq!(content.len(), 1);
+        assert_eq!(plan.content_rows, 1);
+    }
+
+    #[test]
+    fn full_layout_skips_hidden_body_builder() {
+        let mut built = false;
+        let rows = content_with_body_rows(0, || {
+            built = true;
+            vec![PanelRow::blank()]
+        });
+
+        assert!(
+            !built,
+            "a Full layout with no body rows must do no body work"
+        );
+        assert!(rows.is_empty());
+    }
+
+    #[test]
     fn frame_lists_all_sections_with_open_content() {
         let model = model_with(PanelData {
             branch: "main".into(),
@@ -1053,6 +1163,47 @@ mod tests {
             git_secs.len()
         );
         assert!(frame.rows.len() <= 50);
+    }
+
+    #[test]
+    fn help_section_header_shows_right_aligned_search_field() {
+        let model = FrameModel::default();
+        let ui = PanelUi {
+            open: crate::panel::Section::Help,
+            tab: PanelTab::Help,
+            ..Default::default()
+        };
+        let frame = build_panel(&model, &ui, 80, 24, true);
+        let row = frame
+            .rows
+            .iter()
+            .find(|row| row.hit == Some(PanelHit::OpenSection(crate::panel::Section::Help)))
+            .expect("Help section header");
+        let (Line::Split { r, .. } | Line::SplitMinLeft { r, .. }) = &row.line else {
+            panic!("Help header should reserve the right side for search");
+        };
+        let right = r.iter().map(|seg| seg.text.as_str()).collect::<String>();
+        assert!(right.contains("/ Search help"), "{right}");
+
+        let ui = PanelUi {
+            help: crate::panel::HelpPanelState {
+                query: "keyboard".into(),
+                searching: true,
+                ..Default::default()
+            },
+            ..ui
+        };
+        let frame = build_panel(&model, &ui, 80, 24, true);
+        let row = frame
+            .rows
+            .iter()
+            .find(|row| row.hit == Some(PanelHit::OpenSection(crate::panel::Section::Help)))
+            .expect("Help section header");
+        let (Line::Split { r, .. } | Line::SplitMinLeft { r, .. }) = &row.line else {
+            panic!("Help header should reserve the right side for search");
+        };
+        let right = r.iter().map(|seg| seg.text.as_str()).collect::<String>();
+        assert!(right.contains("/ keyboard_"), "{right}");
     }
 
     #[test]
@@ -1560,6 +1711,30 @@ mod tests {
     }
 
     #[test]
+    fn files_empty_body_distinguishes_pending_from_empty() {
+        let body = |load| {
+            let model = model_with(PanelData {
+                files_load: load,
+                ..Default::default()
+            });
+            let ui = PanelUi {
+                open: Section::Files,
+                ..Default::default()
+            };
+            let ctx = section_ctx(&model, &ui, 100, 30, 4);
+            sections::content(Section::Files, &ctx)
+                .iter()
+                .map(|row| text_of(&row.line))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let pending = body(crate::panel::gitui::DocLoad::Pending);
+        assert!(pending.contains("loading files"), "{pending}");
+        let ready = body(crate::panel::gitui::DocLoad::Ready);
+        assert!(ready.contains("no tracked files"), "{ready}");
+    }
+
+    #[test]
     fn detached_head_in_colocated_repo_reads_as_working_copy() {
         let mut model = FrameModel {
             panel: crate::panel::PanelData {
@@ -1567,6 +1742,7 @@ mod tests {
                 ..Default::default()
             },
             sidebar_rows: vec![crate::sidebar::SidebarRow {
+                folder_gone: false,
                 active: true,
                 worktree_path: Some("/repo/wt".into()),
                 ..crate::sidebar::SidebarRow::base(
@@ -1599,6 +1775,19 @@ mod tests {
             panic!("expected split branch row");
         };
         (text_of(&rows[0].line), l.clone())
+    }
+
+    /// Every segment of the branch row, left and right halves.
+    fn branch_row_all_segments(panel: crate::panel::PanelData, cols: usize) -> Vec<Seg> {
+        let model = FrameModel {
+            panel,
+            ..Default::default()
+        };
+        let rows = header_rows(&model, true, cols);
+        let (Line::Split { l, r, .. } | Line::SplitMinLeft { l, r, .. }) = &rows[0].line else {
+            panic!("expected split branch row");
+        };
+        l.iter().chain(r.iter()).cloned().collect()
     }
 
     fn ab_panel(read: crate::panel::UpstreamRead) -> crate::panel::PanelData {
@@ -1637,14 +1826,56 @@ mod tests {
     }
 
     #[test]
-    fn upstream_unavailable_renders_question_mark() {
+    fn upstream_unavailable_renders_dim_marker() {
         let mut p = ab_panel(crate::panel::UpstreamRead::Unavailable);
         p.ahead_behind = None;
         let (t, l) = branch_row(p, 80);
-        assert!(t.contains("main ?"), "{t}");
+        assert!(t.contains("main upstream unavailable"), "{t}");
         assert!(
             l.iter()
-                .any(|s| s.text == " ?" && s.fg == Tok::Slot(S::Faint))
+                .any(|s| s.text == " upstream unavailable" && s.fg == Tok::Slot(S::Faint))
+        );
+    }
+
+    #[test]
+    fn stale_upstream_keeps_counts_and_names_the_staleness() {
+        let (text, segments) = branch_row(ab_panel(crate::panel::UpstreamRead::Stale), 80);
+        assert!(text.contains("⇡2") && text.contains("⇣1") && text.contains("stale"));
+        assert!(
+            segments
+                .iter()
+                .any(|s| { s.text == " stale" && s.fg == Tok::Slot(S::Faint) })
+        );
+    }
+
+    #[test]
+    fn unknown_merge_header_marks_cached_state_stale_or_unavailable() {
+        let mut panel = crate::panel::PanelData {
+            merge_unknown: true,
+            ..Default::default()
+        };
+        let (text, _) = branch_row(panel.clone(), 80);
+        let segments = branch_row_all_segments(panel.clone(), 80);
+        assert!(text.contains("merge unavailable"), "{text}");
+        assert!(
+            segments
+                .iter()
+                .any(|s| { s.text == " merge unavailable" && s.fg == Tok::Slot(S::Faint) })
+        );
+
+        panel.merge = Some(crate::panel::MergeBanner {
+            label: "MERGING".into(),
+            onto: "main".into(),
+            unresolved: 0,
+            total: None,
+        });
+        let (text, _) = branch_row(panel.clone(), 80);
+        let segments = branch_row_all_segments(panel, 80);
+        assert!(text.contains("MERGING") && text.contains("stale"), "{text}");
+        assert!(
+            segments
+                .iter()
+                .any(|s| { s.text == " stale" && s.fg == Tok::Slot(S::Faint) })
         );
     }
 
@@ -1762,6 +1993,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn plain_terminal_hides_git_tab_and_falls_back_from_git_to_work() {
+        let model = model_with(PanelData {
+            repo_presence: super::super::RepoPresence::NotARepo,
+            ..Default::default()
+        });
+        let mut ui = PanelUi {
+            tab: PanelTab::Git,
+            ..Default::default()
+        };
+        ui.fallback_from_git(false);
+        assert_eq!(ui.tab, PanelTab::Work);
+        let frame = build_panel(&model, &ui, 44, 30, true);
+        let tabs: Vec<PanelTab> = frame.tab_spans.iter().map(|(_, tab)| *tab).collect();
+        assert!(!tabs.contains(&PanelTab::Git));
+        assert!(tabs.contains(&PanelTab::Work));
+        assert!(tabs.contains(&PanelTab::System));
+        assert!(tabs.contains(&PanelTab::Help));
+        assert!(frame.rows.iter().any(|row| {
+            matches!(row.hit, Some(super::super::PanelHit::OpenSection(section)) if section.tab() == PanelTab::Work)
+        }));
     }
 
     #[test]

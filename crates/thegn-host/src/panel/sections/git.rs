@@ -613,6 +613,47 @@ mod tests {
     }
 
     #[test]
+    fn pr_panel_renderer_sanitizes_hostile_title_and_branch_at_stable_width() {
+        let mut model = FrameModel::default();
+        model.panel.branch = "feat\u{202e}界".into();
+        model.panel.pr_base = "main".into();
+        model.panel.pr = Some(crate::panel::PrSummary {
+            number: 42,
+            title: "title\u{00ad}\u{202e}界".into(),
+            state: "OPEN".into(),
+            url: "https://example.com/pr/42".into(),
+            is_draft: false,
+            review_decision: None,
+        });
+        let ui = PanelUi {
+            open: Section::Pr,
+            width: PanelWidth::Half,
+            ..Default::default()
+        };
+        let ctx = SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 75,
+            rows: 32,
+        };
+        let rows = header_and_checks(&ctx);
+        let rendered = flatten(&rows);
+        assert!(rendered.contains("title\u{FFFD}\u{FFFD}界"), "{rendered:?}");
+        assert!(rendered.contains("feat\u{FFFD}界"), "{rendered:?}");
+        assert!(!rendered.contains('\u{202e}'));
+        assert!(
+            rows.iter()
+                .flat_map(|row| match &row.line {
+                    Line::Segs(segs) => segs.iter().collect::<Vec<_>>(),
+                    Line::Split { l, r } | Line::SplitMinLeft { l, r, .. } =>
+                        l.iter().chain(r).collect(),
+                    _ => Vec::new(),
+                })
+                .all(|segment| segment.width() == thegn_core::ui_text::text_cells(&segment.text))
+        );
+    }
+
+    #[test]
     fn log_unavailable_renders_marker_over_last_known_rows() {
         let model = FrameModel {
             panel: crate::panel::PanelData {

@@ -610,6 +610,7 @@ pub(crate) fn apply_step(
                 error_detail: None,
                 location: String::new(),
                 agent_attempts: 0,
+                isolated: false,
             });
             panel.merge_queue.last_mut().expect("just pushed")
         }
@@ -1491,6 +1492,7 @@ fn land_ready(cfg: &thegn_core::config::Config, wt: &str) -> DriveMsg {
             paths,
             submodule_conflicts,
             driver_refusal,
+            ..
         } => {
             let detail =
                 crate::integrate::conflict_details(&paths, &submodule_conflicts).join("\n");
@@ -1517,7 +1519,7 @@ fn land_ready(cfg: &thegn_core::config::Config, wt: &str) -> DriveMsg {
                 write,
             ))
         }
-        AttemptOutcome::GateFailed { log } => {
+        AttemptOutcome::GateFailed { log, .. } => {
             // Keep the gate output on the row: "breaks build" alone never told
             // the user which test failed.
             let detail = if log.trim().is_empty() {
@@ -1907,6 +1909,9 @@ mod tests {
             .unwrap()
             .success();
         assert!(ok);
+        // Canonical: `main_checkout` resolves symlinks (`/var` -> `/private/var`
+        // on macOS) and the overlay binding compares paths lexically.
+        let repo = repo.canonicalize().unwrap();
         (state, repo)
     }
 
@@ -1929,7 +1934,10 @@ mod tests {
         let (_state, repo) = refused_acme();
         let mut cfg = Config::default();
         cfg.merge_queue.enabled = true;
-        let mut ws = thegn_core::config::WorkspaceConfig::default();
+        let mut ws = thegn_core::config::WorkspaceConfig {
+            repo_path: Some(repo.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
         ws.merge_queue.enabled = Some(false);
         cfg.workspace.insert("acme".into(), ws);
         let sent = std::cell::RefCell::new(Vec::new());
@@ -1965,6 +1973,7 @@ mod tests {
             error_detail: None,
             location: String::new(),
             agent_attempts: 0,
+            isolated: false,
         }
     }
 

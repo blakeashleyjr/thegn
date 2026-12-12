@@ -89,7 +89,9 @@ impl Gate {
         let state = self.state.lock().unwrap();
         let (state, _) = self
             .changed
-            .wait_timeout_while(state, Duration::from_secs(3), |s| !s.0)
+            // Generous: the worker probes and prepares before most barriers,
+            // which can take seconds on a loaded host. A pass returns at once.
+            .wait_timeout_while(state, Duration::from_secs(30), |s| !s.0)
             .unwrap();
         assert!(state.0, "production worker did not reach fixture barrier");
     }
@@ -117,11 +119,13 @@ impl DevcontainerProvider for ReadyCli {
         &self,
         workspace: &Path,
         path: &Path,
+        identity: &thegn_core::devcontainer_select::SelectedIdentity,
         digest: &[u8; 32],
         content: &[u8],
         env: &[(String, String)],
     ) -> anyhow::Result<PreparedStartup> {
-        self.0.prepare_start(workspace, path, digest, content, env)
+        self.0
+            .prepare_start(workspace, path, identity, digest, content, env)
     }
     fn exec_argv(
         &self,
@@ -138,6 +142,7 @@ pub(crate) struct OwnedFixture {
     sessions: Arc<SessionMap>,
     workspace: PathBuf,
     config_path: PathBuf,
+    config_identity: thegn_core::devcontainer_select::SelectedIdentity,
     digest: [u8; 32],
     content: Vec<u8>,
     env: Vec<(String, String)>,
@@ -185,6 +190,11 @@ impl OwnedFixture {
             sessions,
             workspace: workspace.to_owned(),
             config_path: config_path.to_owned(),
+            config_identity: thegn_core::devcontainer_select::capture_selected_identity(
+                workspace,
+                config_path,
+            )
+            .unwrap(),
             digest,
             content: content.to_vec(),
             env: env.to_vec(),
@@ -196,6 +206,7 @@ impl OwnedFixture {
         StartInputs {
             workspace: &self.workspace,
             config_path: &self.config_path,
+            config_identity: &self.config_identity,
             digest: &self.digest,
             content: &self.content,
             env: &self.env,
@@ -451,6 +462,12 @@ impl OwnedFixture {
 
 #[test]
 fn zero_timeout_refuses_before_provider_factory() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("devcontainer.json");
+    std::fs::write(&config_path, b"{}").unwrap();
+    let identity =
+        thegn_core::devcontainer_select::capture_selected_identity(dir.path(), &config_path)
+            .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
     let controller = StartupController::new(Arc::new(move || {
@@ -460,7 +477,8 @@ fn zero_timeout_refuses_before_provider_factory() {
     let result = controller.start(
         StartInputs {
             workspace: Path::new("unused"),
-            config_path: Path::new("unused"),
+            config_path: &config_path,
+            config_identity: &identity,
             digest: &[0; 32],
             content: b"{}",
             env: &[],
@@ -479,6 +497,20 @@ fn zero_timeout_refuses_before_provider_factory() {
 mod unix {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// A short caller deadline can return while the owned worker is still
+    /// probing or spawning (slow on a loaded macOS host). Wait for the fixture's
+    /// observable side effect instead of assuming it already happened.
+    fn eventually_exists(path: &Path) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !path.exists() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
 
     struct Harness {
         fixture: OwnedFixture,
@@ -508,6 +540,17 @@ mod unix {
         let digest = super::super::super::config_digest(&config).unwrap();
         std::fs::write(&script, format!("#!{}\nif [ \"$1\" = --version ]; then printf 'fixture 1\\n'; exit 0; fi\n[ \"$#\" = 5 ] && [ \"$1\" = up ] && [ \"$2\" = --workspace-folder ] && [ \"$4\" = --config ] || exit 91\n[ -f \"$5\" ] || exit 92\nprintf 'up\\n' >> \"$3/starts\"\n{body}\n", tool("sh").display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Pay the first exec of the freshly written script (slow on macOS) before any
+        // caller deadline starts.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only warm-up of a local fixture script, never on the event loop"
+        )]
+        let warmed = std::process::Command::new(&script)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(warmed.status.success());
         let env = vec![
             ("FIXTURE_RELEASE".into(), release.display().to_string()),
             ("FIXTURE_SLEEP".into(), tool("sleep").display().to_string()),
@@ -551,12 +594,13 @@ mod unix {
             &self,
             workspace: &Path,
             path: &Path,
+            identity: &thegn_core::devcontainer_select::SelectedIdentity,
             digest: &[u8; 32],
             content: &[u8],
             env: &[(String, String)],
         ) -> anyhow::Result<PreparedStartup> {
             self.inner
-                .prepare_start(workspace, path, digest, content, env)
+                .prepare_start(workspace, path, identity, digest, content, env)
         }
         fn exec_argv(
             &self,
@@ -601,6 +645,12 @@ mod unix {
         }
     }
 
+    /// Caller deadline for fixtures whose child (or barrier) is held until
+    /// release, so the deadline always expires. It must outlast the worker's
+    /// startup path (owner thread at Utility QoS, `--version` probe, config
+    /// snapshot): production refuses a spawn claimed after the deadline, and on
+    /// a loaded macOS host that path alone exceeded the old 150-400 ms values.
+    const HELD_DEADLINE: Duration = Duration::from_secs(3);
     const HOLD: &str = "while [ ! -f \"$FIXTURE_RELEASE\" ]; do \"$FIXTURE_SLEEP\" 0.01; done";
     fn assert_held(
         result: Result<PendingSession, StartFailure>,
@@ -677,13 +727,10 @@ mod unix {
             };
             let h = harness(&body);
             let before = Instant::now();
-            assert_held(
-                h.fixture.pending(Duration::from_millis(300)),
-                StartReason::Deadline,
-            );
-            assert!(before.elapsed() < Duration::from_secs(2));
+            assert_held(h.fixture.pending(HELD_DEADLINE), StartReason::Deadline);
+            assert!(before.elapsed() < HELD_DEADLINE + Duration::from_secs(2));
             assert!(
-                h.directory.path().join("resource").exists(),
+                eventually_exists(&h.directory.path().join("resource")),
                 "deadline fixture never actually spawned"
             );
             let operation = h.fixture.operation();
@@ -897,13 +944,13 @@ mod unix {
             let h = harness(&body);
             let fallback = AtomicUsize::new(0);
             let mut warnings = Vec::new();
-            let result =
-                h.fixture
-                    .agent_decision(Duration::from_millis(400), &fallback, &mut warnings);
+            let result = h
+                .fixture
+                .agent_decision(HELD_DEADLINE, &fallback, &mut warnings);
             assert!(matches!(result, Err(StartFailure::HeldUnknown(_, _))));
             assert_eq!(fallback.load(Ordering::Acquire), 0);
             assert!(warnings.is_empty());
-            assert!(h.directory.path().join("resource").exists());
+            assert!(eventually_exists(&h.directory.path().join("resource")));
             assert!(h.fixture.sessions.lock().unwrap().is_empty());
             let second = h
                 .fixture
@@ -1103,10 +1150,10 @@ mod unix {
     #[test]
     fn held_startup_does_not_occupy_git_or_capability_capture_lanes() {
         let h = harness(HOLD);
-        assert_held(
-            h.fixture.pending(Duration::from_millis(300)),
-            StartReason::Deadline,
-        );
+        assert_held(h.fixture.pending(HELD_DEADLINE), StartReason::Deadline);
+        // `starts` is written by the held `up` child, which is spawned only
+        // after the worker's `--version` probe (the capability slot) returned.
+        assert!(eventually_exists(&h.directory.path().join("starts")));
         let git_path = tool("git");
         let mut git = std::process::Command::new(git_path);
         git.arg("--version")
@@ -1135,10 +1182,7 @@ mod unix {
         for (point, expected_spawns) in [(Point::BeforeSpawnClaim, 0), (Point::SpawnClaimed, 1)] {
             let h = harness("exit 0");
             let gate = h.fixture.controller.hooks.hold(point);
-            assert_held(
-                h.fixture.pending(Duration::from_millis(150)),
-                StartReason::Deadline,
-            );
+            assert_held(h.fixture.pending(HELD_DEADLINE), StartReason::Deadline);
             gate.entered();
             h.fixture.finish();
             assert_eq!(
@@ -1160,6 +1204,30 @@ mod unix {
             }
         }
     }
+
+    #[test]
+    fn same_content_config_replacement_before_spawn_claim_refuses_child() {
+        let h = harness("exit 0");
+        let config_path = h.fixture.config_path.clone();
+        let retired = config_path.with_extension("retired");
+        let retired_in_hook = retired.clone();
+        let content = h.fixture.content.clone();
+        *h.fixture.controller.hooks.callback.lock().unwrap() = Some(Arc::new(move |point| {
+            if point == Point::BeforeSpawnClaim {
+                std::fs::rename(&config_path, &retired_in_hook).unwrap();
+                std::fs::write(&config_path, &content).unwrap();
+            }
+        }));
+
+        assert!(matches!(
+            h.fixture.pending(Duration::from_secs(3)),
+            Err(StartFailure::NotStarted(StartReason::Preparation))
+        ));
+        assert!(!h.directory.path().join("starts").exists());
+        assert!(retired.exists());
+        std::fs::remove_file(retired).unwrap();
+    }
+
     #[test]
     fn fixture_timeout_retains_real_directory_and_unfinished_handles_until_explicit_settlement() {
         let mut h = harness("exit 0");

@@ -48,6 +48,15 @@ pub enum UpstreamRead {
     Unavailable,
 }
 
+/// Whether this panel's location is a git work tree, outside git, or could not
+/// be classified. Read failures after `Repository` remain visible as unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepoPresence {
+    #[default]
+    Repository,
+    NotARepo,
+}
+
 /// Zone membership shown in the panel header.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ZoneChip {
@@ -109,6 +118,24 @@ impl PanelTab {
         match self {
             PanelTab::Git => PanelTab::Help,
             PanelTab::Work => PanelTab::Git,
+            PanelTab::System => PanelTab::Work,
+            PanelTab::Help => PanelTab::System,
+        }
+    }
+
+    /// Next tab when Git is unavailable for the focused context.
+    pub fn next_without_git(self) -> PanelTab {
+        match self {
+            PanelTab::Git | PanelTab::Work => PanelTab::System,
+            PanelTab::System => PanelTab::Help,
+            PanelTab::Help => PanelTab::Work,
+        }
+    }
+
+    /// Previous tab when Git is unavailable for the focused context.
+    pub fn prev_without_git(self) -> PanelTab {
+        match self {
+            PanelTab::Git | PanelTab::Work => PanelTab::Help,
             PanelTab::System => PanelTab::Work,
             PanelTab::Help => PanelTab::System,
         }
@@ -272,7 +299,7 @@ impl Section {
             Section::Branches => "branches",
             Section::Stash => "stash",
             Section::Mine => "mine",
-            Section::Across => "across",
+            Section::Across => "attention",
             Section::Pr => "pr",
             Section::Ci => "ci",
             Section::MergeQueue => "merge",
@@ -351,9 +378,15 @@ impl Section {
         }
     }
 
-    /// Stable id for ui_state persistence and `[panel] sections` config keys.
+    /// Stable id for ui_state persistence, keybinding ids and help contexts
+    /// (`panel:<key>`). Differs from the label for `Across`: its label is
+    /// "attention", but its id stays "across" so saved state and bindings
+    /// keep working.
     pub fn as_key(self) -> &'static str {
-        self.label()
+        match self {
+            Section::Across => "across",
+            _ => self.label(),
+        }
     }
 
     pub fn from_key(key: &str) -> Option<Section> {
@@ -361,6 +394,7 @@ impl Section {
         let key = match key {
             "prs" | "git" => "pr",
             "tasks" => "jobs",
+            "attention" => "across",
             k => k,
         };
         SECTION_ORDER.iter().copied().find(|s| s.as_key() == key)
@@ -373,6 +407,12 @@ impl Section {
 pub struct HelpPanelState {
     pub page: String,
     pub reg: Option<std::sync::Arc<thegn_core::help::HelpRegistry>>,
+    /// Query shown in the docked Help header. `searching` keeps the field
+    /// focused while the user types and browses matches.
+    pub query: String,
+    pub searching: bool,
+    pub hits: Vec<thegn_core::help::SearchHit>,
+    pub selected: usize,
 }
 
 /// Resolve `[panel] sections` into the live accordion order: config keys map
@@ -399,8 +439,8 @@ pub fn section_gate(
         Section::PrQueue if !cfg.pr_queue.enabled => {
             SectionGate::Off("set [pr_queue] enabled = true")
         }
-        // Environments lists the (channel-clamped) `[env.*]` table, which keeps
-        // Sprites and Vercel on stable; the `[host.*]` pool stays dev-only.
+        // Providers graduated to stable (THE-2633); this arm only fires if the
+        // feature is ever demoted again.
         Section::Hosts if !Feature::Providers.allowed_in(channel) => {
             SectionGate::Off("dev-channel only — run with THEGN_CHANNEL=dev")
         }
@@ -668,7 +708,7 @@ pub struct BranchRow {
 
 /// One row of the commits section (structured, parents included for the
 /// graph).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CommitRow {
     pub sha: String,
     pub short: String,
@@ -718,6 +758,9 @@ pub(crate) enum PendingRead {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PanelData {
+    /// Local cwd classification from hydration. Git read errors inside a repo
+    /// remain represented by the per-field unavailable flags below.
+    pub repo_presence: RepoPresence,
     pub branch: String,
     pub files: Vec<DiffFile>,
     /// `Some` when a PR exists; `None` otherwise (see `pr_note`).
@@ -842,6 +885,12 @@ pub struct PanelData {
     pub tracker_issues: Vec<thegn_core::issue::Issue>,
     /// Issue ids (in `"<provider>:<key>"` form) linked to the current worktree.
     pub tracker_links: Vec<String>,
+    /// Repo-scoped link identity and creation time, including legacy unscoped
+    /// rows. Tuple order is worktree path, issue id, optional exact identity,
+    /// and Unix seconds when linked.
+    pub tracker_link_metadata: Vec<thegn_core::store::RepoIssueLink>,
+    /// Worktree path used to select the current link's metadata in issue detail.
+    pub tracker_link_worktree: String,
     /// Accounts whose latest issue refresh stopped early (bounded listing): their rows are the last good ones. Empty when every account's cache is complete.
     pub tracker_partial: Vec<thegn_core::issue::IssueCachePartial>,
     /// Whether any `[issues]` provider is configured for this repo. Distinguishes
@@ -869,6 +918,8 @@ pub struct PanelData {
     pub alert_notifications: usize,
     /// Full notification list: every unread row plus the newest 50 read rows.
     pub notifications: Vec<thegn_core::notification::Notification>,
+    /// Failed native inbox account refreshes, shown in the Notifications panel.
+    pub inbox_errors: Vec<(String, String)>,
     /// Trusted descriptions of approval-request rows, keyed by source ref —
     /// resolved off-loop with the inbox (`approval_effects::describe`).
     pub approval_descriptions: std::collections::BTreeMap<String, String>,
@@ -905,6 +956,11 @@ pub struct PanelData {
     pub symbols: Vec<SymbolRow>,
     /// Message for the last completed references request, including no-LSP.
     pub symbols_note: String,
+    /// Ranked, budgeted worktree map shown by Symbols when `map` is selected.
+    pub repo_map: Option<std::sync::Arc<thegn_core::repo_map::RepoMap>>,
+    pub repo_map_has_indexable_files: bool,
+    pub repo_map_worktree: String,
+    pub repo_map_budget: usize,
     /// Per-`[host.*]` display snapshots (hosts-as-resources): built off-loop
     /// from the config + DB by hydration, live-merged on the loop from
     /// `HostRuntime` after each drain. Feeds the `Hosts` section, the sidebar
@@ -1252,6 +1308,16 @@ impl FilePreview {
     }
 }
 
+/// The tracker's full record for the open Issues detail page, fetched off-loop
+/// when `↵` opens it (`handlers::tracker::toggle_detail`). `detail` is
+/// `Err(message)` when the fetch failed.
+#[derive(Debug, Clone)]
+pub struct IssueDetailLoad {
+    pub id: String,
+    pub account: Option<String>,
+    pub detail: Result<thegn_core::issue::IssueDetail, String>,
+}
+
 /// The panel's interactive state, owned by the event loop.
 ///
 /// Not `Clone`: `docs` carries an hour of telemetry history (~620 KiB), and this
@@ -1326,6 +1392,10 @@ pub struct PanelUi {
     /// When true, the Symbols section shows find-references results for the last
     /// selected symbol instead of the file outline (`r` toggles on, `o`/esc off).
     pub symbols_show_refs: bool,
+    /// Symbols is showing the worktree map rather than a per-file outline.
+    pub symbols_show_map: bool,
+    /// Optional repo-relative file filter for the map view.
+    pub symbols_map_file: Option<String>,
     /// The Symbols body is listing changed files for an explicit pick.
     pub symbols_picker: bool,
     /// Explicit file chosen with `f`; takes precedence over the focused editor.
@@ -1334,8 +1404,22 @@ pub struct PanelUi {
     pub tasks_cursor: usize,
     /// Active free-text filter query for the Issues section (`/` mode).
     pub issues_filter: String,
-    /// Optional project/sprint ID filter for the Issues section (`f` key cycles).
-    pub issues_project_filter: Option<String>,
+    /// Optional account/project board filter for the Issues section (`p` cycles).
+    /// Account is part of the identity because separate Kaneo instances may
+    /// reuse project IDs.
+    pub issues_project_filter: Option<(String, String)>,
+    /// Team-key scope for the Issues section (`T` key cycles). `None` = the
+    /// default scope (the active worktree's team, else the commonest team);
+    /// `Some("")` = every team; `Some(key)` = that team only.
+    pub issues_team: Option<String>,
+    /// Id of the issue whose detail page is open in the Issues section (`↵`
+    /// toggles). `None` = the list.
+    pub issues_detail: Option<String>,
+    /// Account paired with `issues_detail`; IDs can collide across accounts.
+    pub issues_detail_account: Option<String>,
+    /// The API fetch for `issues_detail` (description + comments). `None`
+    /// while it is in flight; a load for another id is ignored.
+    pub issues_detail_loaded: Option<IssueDetailLoad>,
     /// Row cursor within the Notifications section's list.
     pub notifications_cursor: usize,
     /// Expanded notification id in the compact inbox views.
@@ -1393,11 +1477,17 @@ impl Default for PanelUi {
             problems_cursor: 0,
             symbols_cursor: 0,
             symbols_show_refs: false,
+            symbols_show_map: false,
+            symbols_map_file: None,
             symbols_picker: false,
             symbols_pick: None,
             tasks_cursor: 0,
             issues_filter: String::new(),
             issues_project_filter: None,
+            issues_team: None,
+            issues_detail: None,
+            issues_detail_account: None,
+            issues_detail_loaded: None,
             notifications_cursor: 0,
             notifications_expanded: None,
             notifications_show_read: false,
@@ -1486,6 +1576,13 @@ impl PanelUi {
         self.recall_width();
     }
 
+    /// Keep a remembered Git tab usable when the active context has no repo.
+    pub fn fallback_from_git(&mut self, git_available: bool) {
+        if !git_available && self.tab == PanelTab::Git {
+            self.switch_tab(PanelTab::Work);
+        }
+    }
+
     /// Record the current width as the open section's preference (called on
     /// every width change so the memory tracks what the user last chose).
     pub fn remember_width(&mut self) {
@@ -1571,6 +1668,33 @@ impl PanelUi {
         }
         secs[(self.open_index() + secs.len() - 1) % secs.len()]
     }
+}
+
+/// Apply the panel's Tab / Shift+Tab keyboard path. Returns true when the key
+/// was consumed, so the event loop can persist and redraw the changed panel.
+pub(crate) fn handle_tab_key(
+    ui: &mut PanelUi,
+    key: &KeyCode,
+    mods: Modifiers,
+    repo: RepoPresence,
+) -> bool {
+    let tab = if *key == KeyCode::Tab && mods.is_empty() {
+        if repo == RepoPresence::NotARepo {
+            ui.tab.next_without_git()
+        } else {
+            ui.tab.next()
+        }
+    } else if *key == KeyCode::Tab && mods == Modifiers::SHIFT {
+        if repo == RepoPresence::NotARepo {
+            ui.tab.prev_without_git()
+        } else {
+            ui.tab.prev()
+        }
+    } else {
+        return false;
+    };
+    ui.switch_tab(tab);
+    true
 }
 
 /// Join porcelain status with the diffstat into display-ordered change rows:
@@ -1902,7 +2026,56 @@ mod tests {
         assert_eq!(Section::from_key("prs"), Some(Section::Pr));
         assert_eq!(Section::from_key("git"), Some(Section::Pr));
         assert_eq!(Section::from_key("tasks"), Some(Section::Jobs));
+        // The Across section is labelled "attention"; its old "across" key
+        // still resolves, and so does the new name.
+        assert_eq!(Section::Across.label(), "attention");
+        assert_eq!(Section::Across.as_key(), "across");
+        assert_eq!(Section::from_key("attention"), Some(Section::Across));
+        assert_eq!(Section::from_key("across"), Some(Section::Across));
         assert_eq!(Section::from_key("nope"), None);
+    }
+
+    #[test]
+    fn panel_tab_switch_updates_render_state() {
+        let mut ui = PanelUi::default();
+        let model = crate::chrome::FrameModel::default();
+        assert!(handle_tab_key(
+            &mut ui,
+            &KeyCode::Tab,
+            Modifiers::NONE,
+            RepoPresence::Repository,
+        ));
+        assert_eq!(ui.tab, PanelTab::Work);
+        assert_eq!(
+            ui.open.tab(),
+            ui.tab,
+            "the rendered section follows the tab"
+        );
+        let work_frame = frame::build_panel(&model, &ui, 80, 24, true);
+        assert!(work_frame.tab_spans.iter().any(|(_, tab)| *tab == ui.tab));
+        assert!(
+            work_frame
+                .rows
+                .iter()
+                .any(|row| row.hit == Some(PanelHit::OpenSection(ui.open)))
+        );
+
+        assert!(handle_tab_key(
+            &mut ui,
+            &KeyCode::Tab,
+            Modifiers::SHIFT,
+            RepoPresence::Repository,
+        ));
+        assert_eq!(ui.tab, PanelTab::Git);
+        assert_eq!(ui.open.tab(), ui.tab);
+        let git_frame = frame::build_panel(&model, &ui, 80, 24, true);
+        assert!(git_frame.tab_spans.iter().any(|(_, tab)| *tab == ui.tab));
+        assert!(
+            git_frame
+                .rows
+                .iter()
+                .any(|row| row.hit == Some(PanelHit::OpenSection(ui.open)))
+        );
     }
 
     #[test]
@@ -1948,12 +2121,12 @@ mod tests {
     #[test]
     fn resolve_order_reorders_hides_and_survives_junk() {
         let mut cfg = thegn_core::config::Config::default();
-        // The gated default omits disabled PrQueue, while Media is enabled
-        // in the default config and remains in the built-in order.
+        // The gated default omits disabled PrQueue and Usage, while Media is
+        // enabled in the default config and remains in the built-in order.
         let expected: Vec<_> = SECTION_ORDER
             .iter()
             .copied()
-            .filter(|section| *section != Section::PrQueue)
+            .filter(|section| !matches!(section, Section::PrQueue | Section::Usage))
             .collect();
         assert_eq!(
             resolve_order_in(&cfg, thegn_core::channel::Channel::Dev),
@@ -2669,12 +2842,12 @@ mod tests {
     }
 
     #[test]
-    fn hosts_hidden_on_stable_but_environments_shown() {
+    fn hosts_and_environments_shown_on_stable() {
         use thegn_core::channel::Channel;
         let cfg = thegn_core::config::Config::default();
         let stable = resolve_order_in(&cfg, Channel::Stable);
-        assert!(!stable.contains(&Section::Hosts));
-        // Sprites and Vercel envs are stable, so their section is too.
+        // Remote offload is stable (THE-2633), so Hosts and Environments are too.
+        assert!(stable.contains(&Section::Hosts));
         assert!(stable.contains(&Section::Environments));
         let dev = resolve_order_in(&cfg, Channel::Dev);
         assert!(dev.contains(&Section::Hosts));
@@ -2686,6 +2859,10 @@ mod tests {
         use thegn_core::channel::Channel;
         let cfg = thegn_core::config::Config {
             pr_queue: thegn_core::config::PrQueueConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            usage: thegn_core::config::UsageConfig {
                 enabled: true,
                 ..Default::default()
             },
@@ -2747,6 +2924,10 @@ mod tests {
                 ..Default::default()
             },
             pr_queue: thegn_core::config::PrQueueConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            usage: thegn_core::config::UsageConfig {
                 enabled: true,
                 ..Default::default()
             },

@@ -89,6 +89,10 @@ const MAX_NIX_ATTR_SEGMENTS: usize = 8;
 const MAX_SYNTH_PACKAGES: usize = 256;
 const MAX_SYNTH_PACKAGE_SCAN: usize = 512;
 const MAX_SYNTH_FLAKE_BYTES: usize = 40_000;
+const SYNTH_IDENTITY_SCHEMA: &[u8] = b"thegn-synth-identity-v3";
+const SYNTH_POLICY: &[u8] =
+    b"nix-attr-path-v1;stable-first-seen-package-order;max-packages=256;max-flake-bytes=40000";
+const SYNTH_NIX_INVOCATION: &[u8] = b"nix;flake-lock;develop-path-command-true;flakes+nix-command";
 
 /// Parse one bounded nixpkgs attribute path, returning its trimmed form.
 pub fn parse_nix_attr_path(raw: &str) -> Result<String, String> {
@@ -265,9 +269,10 @@ pub fn synth_flake(packages: &[String]) -> String {
 }
 
 /// The stable synth directory for this generated flake: a versioned SHA-256
-/// digest of its exact bytes at `$HOME/.thegn/synth/v2-<digest>`. A literal sh
-/// string — `$HOME` expands in the sandbox (used verbatim by the pane-entry
-/// hook). The flake bytes include the nixpkgs input and system matrix.
+/// digest of its exact bytes and the policy/invocation inputs at
+/// `$HOME/.thegn/synth/v3-<digest>`. A literal sh string — `$HOME` expands in
+/// the sandbox (used verbatim by the pane-entry hook). The flake bytes include
+/// the nixpkgs input and system matrix.
 pub fn synth_dir(packages: &[String]) -> String {
     let admitted = admit_synth_packages(packages);
     format!("$HOME/.thegn/synth/{}", synth_hash(&admitted))
@@ -276,9 +281,12 @@ pub fn synth_dir(packages: &[String]) -> String {
 fn synth_hash(packages: &[String]) -> String {
     let flake = synth_flake(packages);
     let mut digest = Sha256::new();
-    digest.update(b"thegn-synth-v2\0");
-    digest.update(flake.as_bytes());
-    format!("v2-{:x}", digest.finalize())
+    digest.update(SYNTH_IDENTITY_SCHEMA);
+    for field in [SYNTH_POLICY, SYNTH_NIX_INVOCATION, flake.as_bytes()] {
+        digest.update((field.len() as u64).to_be_bytes());
+        digest.update(field);
+    }
+    format!("v3-{}", crate::util::hex_lower(digest.finalize()))
 }
 
 /// The in-sandbox `/bin/sh` script that materializes + warms the synthesized
@@ -296,17 +304,22 @@ pub fn synth_dir_script(packages: &[String]) -> String {
          [ -r /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true; \
          export PATH=\"$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH\"; \
          fail() {{ echo \"$1\"; echo \"$1\" >&2; exit 1; }}; \
+         thegn_sha256() {{ if command -v sha256sum >/dev/null 2>&1; then hash=$(sha256sum \"$1\") || return 1; elif command -v shasum >/dev/null 2>&1; then hash=$(shasum -a 256 \"$1\") || return 1; else return 1; fi; hash=${{hash%% *}}; [ \"${{#hash}}\" -eq 64 ] || return 1; case \"$hash\" in *[!0123456789abcdefABCDEF]*) return 1;; esac; printf '%s' \"$hash\"; }}; \
          d=\"{dir}\"; digest=\"{digest}\"; \
          [ ! -L \"$HOME/.thegn\" ] && [ ! -L \"$HOME/.thegn/synth\" ] && [ ! -L \"$d\" ] || fail 'thegn-synth: symlinked cache path'; \
          mkdir -p \"$d\" || fail 'thegn-synth: mkdir failed'; \
          [ ! -L \"$HOME/.thegn\" ] && [ ! -L \"$HOME/.thegn/synth\" ] && [ ! -L \"$d\" ] || fail 'thegn-synth: cache path changed'; \
-         lk=\"$HOME/.thegn/synth/.{digest}.lock\"; \
-         if command -v flock >/dev/null 2>&1; then \
-           [ ! -L \"$lk\" ] || fail 'thegn-synth: symlinked lock'; \
-           exec 9>>\"$lk\" || fail 'thegn-synth: lock open failed'; \
-           [ ! -L \"$lk\" ] && [ \"$lk\" -ef /dev/fd/9 ] || fail 'thegn-synth: lock path changed'; \
-           flock -w 900 9 || fail 'thegn-synth: lock busy'; \
-         else echo 'thegn-synth: flock unavailable; running unserialized' >&2; fi; \
+         lk=\"$HOME/.thegn/synth/.{digest}.lease\"; \
+         acquired=0; tries=0; \
+         while [ \"$tries\" -lt 900 ]; do \
+           if mkdir \"$lk\" 2>/dev/null; then acquired=1; break; fi; \
+           [ ! -L \"$lk\" ] || fail 'thegn-synth: symlinked lease'; \
+           [ -d \"$lk\" ] || fail 'thegn-synth: invalid lease'; \
+           tries=$((tries + 1)); sleep 1; \
+         done; \
+         [ \"$acquired\" = 1 ] || fail 'thegn-synth: lease busy'; \
+         trap 'rmdir \"$lk\" 2>/dev/null || true' 0; \
+         trap 'exit 1' HUP INT TERM; \
          ready=\"$d/.thegn-ready\"; \
          manifest=\"$d/thegn-synth.digest\"; \
          if [ -e \"$manifest\" ] || [ -L \"$manifest\" ]; then \
@@ -326,8 +339,10 @@ pub fn synth_dir_script(packages: &[String]) -> String {
          printf '%s' \"$digest\" > \"$manifest_tmp\" || fail 'thegn-synth: manifest write failed'; \
          mv \"$manifest_tmp\" \"$manifest\" || fail 'thegn-synth: manifest publish failed'; \
          nix develop \"path:$d\" --command true 2>/dev/null || fail 'thegn-synth: warm failed'; \
+         flake_hash=$(thegn_sha256 \"$d/flake.nix\") || fail 'thegn-synth: flake digest failed'; \
+         lock_hash=$(thegn_sha256 \"$d/flake.lock\") || fail 'thegn-synth: lock digest failed'; \
          ready_tmp=$(mktemp \"$d/.thegn-ready.XXXXXX\") || fail 'thegn-synth: ready staging failed'; \
-         printf '%s' \"$digest\" > \"$ready_tmp\" || fail 'thegn-synth: ready write failed'; \
+         printf '%s %s %s' \"$digest\" \"$flake_hash\" \"$lock_hash\" > \"$ready_tmp\" || fail 'thegn-synth: ready write failed'; \
          mv \"$ready_tmp\" \"$ready\" || fail 'thegn-synth: ready publish failed'",
         digest = digest,
         prelude = crate::envplan::nix_runtime_prelude(),
@@ -341,7 +356,12 @@ pub fn synth_ready_test(packages: &[String]) -> String {
     let dir = synth_dir(&admitted);
     let digest = synth_hash(&admitted);
     format!(
-        "[ -f {dir}/.thegn-ready ] && [ ! -L {dir}/.thegn-ready ] && [ \"$(cat {dir}/.thegn-ready)\" = \"{digest}\" ]"
+        "d=\"{dir}\"; \
+         thegn_sha256() {{ if command -v sha256sum >/dev/null 2>&1; then hash=$(sha256sum \"$1\") || return 1; elif command -v shasum >/dev/null 2>&1; then hash=$(shasum -a 256 \"$1\") || return 1; else return 1; fi; hash=${{hash%% *}}; [ \"${{#hash}}\" -eq 64 ] || return 1; case \"$hash\" in *[!0123456789abcdefABCDEF]*) return 1;; esac; printf '%s' \"$hash\"; }}; \
+         [ -f \"$d/.thegn-ready\" ] && [ ! -L \"$d/.thegn-ready\" ] && \
+         [ -f \"$d/flake.nix\" ] && [ ! -L \"$d/flake.nix\" ] && \
+         [ -f \"$d/flake.lock\" ] && [ ! -L \"$d/flake.lock\" ] && \
+         [ \"$(cat \"$d/.thegn-ready\")\" = \"{digest} $(thegn_sha256 \"$d/flake.nix\") $(thegn_sha256 \"$d/flake.lock\")\" ]"
     )
 }
 
@@ -623,17 +643,24 @@ mod tests {
     }
 
     #[test]
-    fn synth_dir_is_versioned_sha256_of_exact_flake_bytes() {
+    fn synth_dir_is_versioned_sha256_of_flake_policy_and_nix_invocation() {
         let pkgs = v(&["python3", "uv"]);
         let dir = synth_dir(&pkgs);
         let mut hasher = Sha256::new();
-        hasher.update(b"thegn-synth-v2\0");
-        hasher.update(synth_flake(&pkgs).as_bytes());
-        let expected = format!("v2-{:x}", hasher.finalize());
+        hasher.update(SYNTH_IDENTITY_SCHEMA);
+        for field in [
+            SYNTH_POLICY,
+            SYNTH_NIX_INVOCATION,
+            synth_flake(&pkgs).as_bytes(),
+        ] {
+            hasher.update((field.len() as u64).to_be_bytes());
+            hasher.update(field);
+        }
+        let expected = format!("v3-{}", crate::util::hex_lower(hasher.finalize()));
         assert_eq!(dir, format!("$HOME/.thegn/synth/{expected}"));
         let digest = dir.rsplit('/').next().unwrap();
         assert_eq!(digest.len(), 67);
-        assert!(digest.starts_with("v2-"));
+        assert!(digest.starts_with("v3-"));
         assert!(
             digest[3..]
                 .bytes()
@@ -699,10 +726,10 @@ mod tests {
     }
 
     #[test]
-    fn synth_dir_script_serializes_and_marks_ready_last() {
+    fn synth_dir_script_uses_portable_exclusive_lease_and_marks_ready_last() {
         let s = synth_dir_script(&v(&["nodejs_22"]));
         let mkdir = s.find("mkdir -p \"$d\"").expect("cache mkdir");
-        let lock_open = s.find("exec 9>>\"$lk\"").expect("lock open");
+        let lease = s.find("mkdir \"$lk\"").expect("exclusive lease");
         let flake_stage = s.find("mktemp \"$d/.flake.nix").expect("flake staging");
         let ready_reset = s.find("rm -f \"$ready\"").expect("ready reset");
         let flake_publish = s
@@ -714,15 +741,20 @@ mod tests {
         let ready_publish = s
             .find("mv \"$ready_tmp\" \"$ready\"")
             .expect("ready publish");
-        assert!(s.contains("flock -w 900 9"), "{s}");
-        assert!(mkdir < lock_open && lock_open < flake_stage, "{s}");
+        assert!(s.contains(".lease\"") && s.contains("tries=0"), "{s}");
+        assert!(
+            s.contains("lease busy") && s.contains("invalid lease"),
+            "{s}"
+        );
+        assert!(s.contains("trap 'rmdir \"$lk\""), "{s}");
+        assert!(!s.contains("flock unavailable"), "{s}");
+        assert!(mkdir < lease && lease < flake_stage, "{s}");
         assert!(ready_reset < flake_publish, "{s}");
         assert!(warm < ready_publish, "{s}");
-        assert!(s.contains("thegn-synth: flock unavailable"), "{s}");
     }
 
     #[test]
-    fn synth_ready_test_requires_the_exact_digest() {
+    fn synth_ready_test_binds_the_flake_and_lock_bytes() {
         let first = v(&["nodejs_22"]);
         let second = v(&["python312"]);
         let first_test = synth_ready_test(&first);
@@ -738,10 +770,57 @@ mod tests {
                 .expect("script digest assignment");
             assert!(condition.contains(".thegn-ready"), "{condition}");
             assert!(condition.contains(&dir), "{condition}");
+            assert!(condition.contains(&format!("= \"{digest} ")), "{condition}");
+            assert!(condition.contains("thegn_sha256"), "{condition}");
+            assert!(condition.contains("-eq 64"), "{condition}");
+            assert!(condition.contains("return 1"), "{condition}");
+            assert!(condition.contains("/flake.nix"), "{condition}");
+            assert!(condition.contains("/flake.lock"), "{condition}");
+            assert!(condition.contains("[ ! -L"), "{condition}");
             assert!(
-                condition.contains(&format!("= \"{digest}\"")),
+                condition.contains("thegn_sha256 \"$d/flake.nix\""),
                 "{condition}"
             );
+            assert!(
+                condition.contains("thegn_sha256 \"$d/flake.lock\""),
+                "{condition}"
+            );
+            assert!(condition.contains("cat \"$d/.thegn-ready\""), "{condition}");
         }
+    }
+
+    #[test]
+    fn synth_ready_test_handles_home_with_spaces_and_rejects_changed_lock() {
+        let packages = v(&["nodejs_22"]);
+        let home_root = tempfile::tempdir().expect("temporary parent");
+        let home = home_root.path().join("home with spaces");
+        let dir = home.join(".thegn/synth").join(synth_hash(&packages));
+        std::fs::create_dir_all(&dir).expect("cache directory");
+        let flake = b"{ outputs = {}; }\n";
+        let lock = b"{\"nodes\":{}}\n";
+        std::fs::write(dir.join("flake.nix"), flake).expect("flake");
+        std::fs::write(dir.join("flake.lock"), lock).expect("lock");
+        let flake_hash = crate::util::hex_lower(Sha256::digest(flake));
+        let lock_hash = crate::util::hex_lower(Sha256::digest(lock));
+        std::fs::write(
+            dir.join(".thegn-ready"),
+            format!("{} {flake_hash} {lock_hash}", synth_hash(&packages)),
+        )
+        .expect("ready marker");
+
+        let condition = synth_ready_test(&packages);
+        let run = || {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&condition)
+                .envs(crate::testenv::state_env_all(&home))
+                .status()
+                .expect("shell")
+                .success()
+        };
+        assert!(run(), "valid ready generation should be accepted");
+
+        std::fs::write(dir.join("flake.lock"), b"changed\n").expect("change lock");
+        assert!(!run(), "changed lock should invalidate readiness");
     }
 }

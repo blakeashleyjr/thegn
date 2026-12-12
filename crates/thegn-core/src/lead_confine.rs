@@ -90,8 +90,9 @@ const ADMIN_ONLY: &str = "operator-only (admin scope); never reachable by the Le
 const EXEC_ONLY: &str =
     "runs a configured command on the host (exec scope); never reachable by the Lead";
 const NO_ATTACH: &str = "an interactive attach can type into the session; the Lead reads screens with sessions.snapshot";
+const NO_LAYOUT_WRITE: &str = "rewriting the operator's pane layout is an operator action (write scope); the Lead reads it with layout.read";
 const NO_FORK: &str = "a fork can re-run the source session's raw command; the Lead opens a configured agent with sessions.open instead";
-const NO_AGENT_DISPATCH: &str = "agent.dispatch tracks its roster row from the MCP process; the Lead opens a configured agent with sessions.open and the daemon binds rows itself";
+const NO_AGENT_DISPATCH: &str = "agent.dispatch and agents.run track their roster rows from the MCP process; the Lead opens a configured agent with sessions.open and the daemon binds rows itself";
 const NO_SPLIT: &str = "a split launches a caller-supplied argv or a login shell on the host";
 const NO_HOST_UI: &str = "hands a host path to the compositor, which opens it outside any sandbox";
 const NO_HOST_GIT: &str =
@@ -124,6 +125,7 @@ pub fn rule(verb: Verb) -> Rule {
         // Observe-only reads. The Lead already has a read-only view of the
         // host; none of these starts a process or writes outside thegn's DB.
         Verb::ListSessions
+        | Verb::SearchSessions
         | Verb::FleetList
         | Verb::ListWorktrees
         | Verb::WorktreeSandboxProfile
@@ -167,6 +169,8 @@ pub fn rule(verb: Verb) -> Rule {
         | Verb::ApprovalsList
         // b163: producer arming and scrubbed inbox account state.
         | Verb::ProducersStatus
+        | Verb::ZonesList
+        | Verb::LayoutRead
         | Verb::Me
         // Native-client verbs: read-only, the same data class as the reads
         // above. `hello` is the greeting with the caller's own scopes (`me`);
@@ -199,6 +203,7 @@ pub fn rule(verb: Verb) -> Rule {
         | Verb::ApprovalsRequest
         | Verb::MergeClear
         | Verb::FolderAssign
+        | Verb::ZoneAssign
         // THE-2197: pausing only stops automations; it takes no arguments.
         | Verb::AutomationsPause => Rule::Allow,
 
@@ -221,9 +226,10 @@ pub fn rule(verb: Verb) -> Rule {
         Verb::ForkSession => Rule::Refuse(NO_FORK),
         // MCP-only, and its roster write happens in the MCP process, outside
         // the daemon's `dispatches.put` confinement.
-        Verb::AgentDispatch => Rule::Refuse(NO_AGENT_DISPATCH),
+        Verb::AgentDispatch | Verb::AgentRun => Rule::Refuse(NO_AGENT_DISPATCH),
         Verb::Split => Rule::Refuse(NO_SPLIT),
         Verb::Attach | Verb::Detach | Verb::Resize => Rule::Refuse(NO_ATTACH),
+        Verb::LayoutWrite => Rule::Refuse(NO_LAYOUT_WRITE),
         Verb::OpenWorktree | Verb::OpenEditor => Rule::Refuse(NO_HOST_UI),
         Verb::GitStage
         | Verb::GitCommit
@@ -618,6 +624,7 @@ mod tests {
     /// each new verb needs a deliberate Lead decision.
     const TABLE: &[(Verb, Kind)] = &[
         (Verb::ListSessions, Allow),
+        (Verb::SearchSessions, Allow),
         (Verb::FleetList, Allow),
         (Verb::EnvStatus, Refuse),
         (Verb::MigrateSession, Refuse),
@@ -681,6 +688,7 @@ mod tests {
         (Verb::DispatchesList, Allow),
         (Verb::DispatchesPut, AllowIf),
         (Verb::AgentDispatch, Refuse),
+        (Verb::AgentRun, Refuse),
         (Verb::DispatchesSetStatus, Allow),
         (Verb::DispatchesVerify, Allow),
         (Verb::DispatchesWait, Allow),
@@ -758,6 +766,10 @@ mod tests {
         (Verb::InfoGet, Refuse),
         (Verb::PrQueueAdd, Refuse),
         (Verb::PrQueueRefresh, Refuse),
+        (Verb::ZonesList, Allow),
+        (Verb::ZoneAssign, Allow),
+        (Verb::LayoutRead, Allow),
+        (Verb::LayoutWrite, Refuse),
     ];
 
     fn kind(r: Rule) -> Kind {

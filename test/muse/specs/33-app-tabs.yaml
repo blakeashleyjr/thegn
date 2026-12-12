@@ -1,10 +1,10 @@
-name: work_observe_app_tabs
-# Top-level Work/Observe navigation: click the masthead chips, then switch with
-# direct Alt+number selection and the Alt-bracket cycle. No snapshots: this
-# asserts stable center content without changing platform baselines.
+name: work_observe_app_tabs_dev
+# The Observe app tab remains available on dev: click the masthead chips, then
+# switch with direct Alt+number selection and the Alt+Shift bracket cycle. No
+# snapshots: this asserts stable center content without changing baselines.
 case_tmp_env: XDG_STATE_HOME
 matrix:
-  # Alt+[ and Alt+] need an unambiguous modified-key encoding: their legacy
+  # Alt+Shift+[ and Alt+Shift+] need an unambiguous modified-key encoding: their legacy
   # ESC-prefixed forms alias CSI and OSC. The kitty Muse profile supplies CSI-u.
   profiles: [kitty]
   sizes: ["120x36"]
@@ -41,6 +41,7 @@ spawn:
     exec thegn
 env:
   XDG_STATE_HOME: "{case_tmp}"
+  THEGN_CHANNEL: dev
   THEGN_LOG: warn
   MUSE_READY: "1"
   TERM: xterm-256color
@@ -69,10 +70,10 @@ steps:
   - key: {key: "1", mods: [alt]}
   - expect_visible: {regex: "│\\$ ", timeout_ms: 10000}
   - expect_not_visible: {text: "CPU %", timeout_ms: 5000}
-  # The bracket chords cycle the same two top-level tabs in either direction.
-  - key: {key: "]", mods: [alt]}
+  # Alt+Shift bracket chords cycle the same two top-level tabs in either direction.
+  - key: {key: "]", mods: [alt, shift]}
   - expect_visible: {text: "CPU %", timeout_ms: 10000}
-  - key: {key: "[", mods: [alt]}
+  - key: {key: "[", mods: [alt, shift]}
   - expect_visible: {regex: "│\\$ ", timeout_ms: 10000}
   - expect_not_visible: {text: "CPU %", timeout_ms: 5000}
   - check_file:

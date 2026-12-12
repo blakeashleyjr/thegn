@@ -156,8 +156,10 @@
         src = thegnSrc;
         pname = "thegn";
         version = cargoVersion;
-        nativeBuildInputs = [pkgs.pkg-config];
-        buildInputs = [pkgs.zlib];
+        # Must match nix/package.nix: native dictation is a default feature.
+        nativeBuildInputs = [pkgs.pkg-config pkgs.cmake pkgs.rustPlatform.bindgenHook];
+        buildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.alsa-lib];
+        dontUseCmakeConfigure = true;
         cargoExtraArgs = "-p thegn-host --bin thegn --features iroh";
         doCheck = false;
       };
@@ -246,9 +248,10 @@
       msrvCargo = pkgs.writeShellScriptBin "cargo-1.96" ''
         exec ${msrvRustToolchain}/bin/cargo "$@"
       '';
-      # Optional native dictation is exercised by the all-features gate. Keep
-      # its build tools in the development/CI shells without enabling it in
-      # release packages or the static remote bridge.
+      # Native dictation (cpal + whisper.cpp) ships in the default `thegn`
+      # package and the dev/CI shells. The static remote bridge below builds with
+      # `--no-default-features` and never links it. whisper-rs-sys needs cmake and
+      # libclang (bindgen; the shells set LIBCLANG_PATH, packages use bindgenHook).
       voiceNativeInputs =
         [pkgs.cmake pkgs.pkg-config]
         ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.alsa-lib];
@@ -296,7 +299,8 @@
         # overridden by buildRustPackage → a glibc host binary that can't run in a
         # bare microVM). `+crt-static` makes it fully static (no ld-musl loader
         # needed in the sandbox). Install from the cross target dir, not target/release.
-        cargoBuildFlags = ["-p" "thegn-host" "--bin" "thegn" "--target" muslTarget];
+        # musl cannot link ALSA/whisper.cpp: build without the default voice feature.
+        cargoBuildFlags = ["-p" "thegn-host" "--bin" "thegn" "--no-default-features" "--target" muslTarget];
         CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = muslCc;
         CC_x86_64_unknown_linux_musl = muslCc;
@@ -346,9 +350,8 @@
       };
 
       # mingw-w64 cross C toolchain for `just check-cross`'s whole-workspace
-      # windows-gnu leg. `cargo check` still runs build scripts, and libz-sys /
-      # libgit2-sys compile C, so without a cross cc the check dies with
-      # "implicit declaration of function 'lseek'".
+      # windows-gnu leg. `cargo check` still runs build scripts, and ring plus
+      # bundled SQLite compile C, so without a cross cc those checks fail.
       #
       # This used to live ONLY in devenv.nix, which meant `just check-cross`
       # passed in a devenv shell and failed under a bare `nix develop` — exactly
@@ -469,15 +472,24 @@
           # repository manipulation tests. Strip them via `env -u` so tests run in
           # a clean git environment. Likewise drop THEGN_SANDBOX: committing from a
           # shell running inside a live thegn bwrap sandbox leaks the =1 marker
-          # into the runner and false-fails the sandbox argv tests. `just test`
-          # runs cargo-nextest — one source of truth with CI. The doctest pass
+          # into the runner and false-fails the sandbox argv tests.
+          #
+          # The same reasoning covers the instance identity a dev pane exports:
+          # THEGN_CONFIG_DIR (=~/.config/thegn-dev), THEGN_DIR, THEGN_CHANNEL,
+          # THEGN_CONTROL_SOCKET, THEGN_SESSION_ID, THEGN_BIN, THEGN_WORKTREE and
+          # THEGN_NO_MIGRATE. Inheriting them made config-path tests assert the
+          # dev instance's layout instead of the default one, which failed the
+          # alpha.139 push for anyone pushing from inside such a pane. A hook is
+          # the user's own gate, never a pane's identity, so scrub them too.
+          #
+          # `just test` runs cargo-nextest — one source of truth with CI. The doctest pass
           # is `just test-doc`, deliberately CI-only: it is a third
           # full-workspace compile and the repo has no runnable doctests, so
           # paying for it on every push bought nothing.
           cargo-test = {
             enable = true;
             name = "cargo test";
-            entry = "env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u THEGN_SANDBOX just test";
+            entry = "env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u THEGN_SANDBOX -u THEGN_CONFIG_DIR -u THEGN_DIR -u THEGN_CHANNEL -u THEGN_CONTROL_SOCKET -u THEGN_SESSION_ID -u THEGN_BIN -u THEGN_WORKTREE -u THEGN_NO_MIGRATE just test";
             language = "system";
             pass_filenames = false;
             stages = ["pre-push"];
@@ -505,7 +517,7 @@
             #   fatal: GIT_WORK_TREE not allowed without specifying GIT_DIR
             #
             # — which is exactly what a partial fix produced here.
-            entry = "env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u THEGN_SANDBOX just smoke";
+            entry = "env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u THEGN_SANDBOX -u THEGN_CONFIG_DIR -u THEGN_DIR -u THEGN_CHANNEL -u THEGN_CONTROL_SOCKET -u THEGN_SESSION_ID -u THEGN_BIN -u THEGN_WORKTREE -u THEGN_NO_MIGRATE just smoke";
             language = "system";
             pass_filenames = false;
             stages = ["pre-push"];
@@ -550,19 +562,13 @@
         # than the binary is refused outright (THEGN_ALLOW_SCHEMA_DOWNGRADE=1
         # restores the old tolerant read-only behaviour).
         export PATH="$PWD/target/debug:$PATH"
-        # Point pkg-config at the nix zlib/openssl .pc files. Without this,
+        # Point pkg-config at the nix OpenSSL .pc files. Without this,
         # PKG_CONFIG_PATH is empty and pkg-config falls back to its host
-        # default search path (/usr/lib/.../pkgconfig). On hosts whose
-        # /usr/lib/pkgconfig advertises `includedir=/usr/include` (e.g. Sprite
-        # microVMs), libz-sys/openssl-sys then export that path and libgit2-sys
-        # compiles its vendored C with `-I /usr/include`, dragging in the host
-        # glibc headers ahead of nix's — which fails outright when the host
-        # /usr/include is a partial dev tree (missing bits/types/once_flag.h).
-        # Prepending the nix .pc dirs makes the nix libs win; LIBZ_SYS_STATIC
-        # vendors zlib as a belt-and-suspenders. Hermetic on every host.
-        # (nix ships zlib's .pc under share/pkgconfig, openssl's under lib/pkgconfig.)
-        export PKG_CONFIG_PATH="${pkgs.zlib.dev}/lib/pkgconfig:${pkgs.zlib.dev}/share/pkgconfig:${pkgs.openssl.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-        export LIBZ_SYS_STATIC=1
+        # default search path (/usr/lib/.../pkgconfig). This keeps any system
+        # native build dependencies hermetic on hosts whose pkg-config points
+        # into a partial host dev tree.
+        # (nix ships OpenSSL's .pc under lib/pkgconfig.)
+        export PKG_CONFIG_PATH="${pkgs.openssl.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
         # Link with mold on the linux-gnu host triple — cuts incremental link
         # time for every cargo invocation (build/clippy/test/coverage), so the
         # pre-push gate and all `nix develop --command just …` CI jobs are
@@ -915,9 +921,8 @@
             pkgs.cargo-nextest
             # `just test-packaging` runs the pure release-policy Python suite.
             (pkgs.python3.withPackages (ps: [ps.pyyaml]))
-            # libgit2-sys → libz-sys wants pkg-config + zlib; sqlite is vendored.
+            # Native SQLite/ring build scripts and optional Linux ALSA probing.
             pkgs.pkg-config
-            pkgs.zlib
           ]
           ++ voiceNativeInputs;
       };
@@ -985,10 +990,9 @@
           # below. Linux-only in nixpkgs — gate it so the shell evaluates on
           # macOS (where the default ld64 is used instead).
           ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.mold]
-          # Sandbox helpers thegn shells out to at runtime (`just live` runs
-          # the dev instance's binary with this shell's PATH): `bwrap` for sandboxed panes and
-          # `pasta` (passt) for the Lead's isolated network. Linux-only.
-          ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.bubblewrap pkgs.passt]
+          # Sandbox helper thegn shells out to at runtime (`just live` runs
+          # the dev instance's binary with this shell's PATH): `bwrap`.
+          ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.bubblewrap]
           # Exact idle child-process counting for the Linux soak harness.
           ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.strace]
           # prek + the hook binaries (see `preCommit` above). ONLY the default

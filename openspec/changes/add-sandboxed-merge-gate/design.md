@@ -2,8 +2,10 @@
 
 ## Decisions
 
-- **Opt-in, default off.** Unattended merge stays off unless the owner sets
-  `gate_sandbox = "sealed"`.
+- **Gate sealed by default.** The implementation defaults to `sealed`; an
+  explicit `off` setting opts into host execution. Unattended `merge` autonomy
+  is not yet enabled in this release pending security review and live
+  unattended-land proof; owner approval remains required.
 - **Never fall back to the host.** Any failure to seal holds the land and asks.
 - **Refuse host-reaching mounts.** A sandbox with the Nix daemon socket, or any
   socket or device mount, is refused: `--unshare-net` does not block a bound socket.

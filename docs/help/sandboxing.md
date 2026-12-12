@@ -22,7 +22,7 @@ while the process is contained.
 - [[sandbox-network]] — network modes and the allow and block lists
 - [[environments]] — named environments, worktree toolchains, lifecycle hooks, remote worktrees and how a remote pane behaves (terminal identity, close versus quit, background setup)
 - [[sandbox-profiles]] — pinning a profile per worktree
-- [[sandbox-security-model]] — what the sandbox protects, what it does not, and which launches run on the host
+- [[sandbox-security-model]] — what the sandbox protects, what it does not, and which launches run on the host or sealed
 
 ## Hardening profiles
 
@@ -31,9 +31,17 @@ a hostile agent** (the rest of home readable, network direct by default, shared
 kernel).
 `sealed` is the hardened tier. See [[sandbox-security-model]].
 
-**Interactive panes are sandboxed. Headless `thegn agent run`, queue, merge-gate
-and test launches run on the host in this alpha.** The ⚠ table in
+**Interactive panes are sandboxed. The merge gate runs sealed by default when
+bwrap is configured. Headless `thegn agent run`, queue, and test
+launches run on the host in this alpha.** The ⚠ table in
 [[sandbox-security-model]] lists each launch and its gap.
+
+If no sealed gate runtime is available, the gate is held with guidance rather
+than run on the host. Setting `[merge_queue] gate_sandbox = "off"` runs the
+gate on the host. Host-run merge gate results are labeled
+`untrusted: ran on host, not isolated` in queue status and CLI output. Retained
+gate failure details include this label before the command output; it means
+candidate code ran with the user's environment, files and network.
 
 In plain terms:
 
@@ -48,18 +56,29 @@ In plain terms:
   sandbox cannot plant something the host later runs. Hook and compiler caches
   (prek, pre-commit, sccache) and an out-of-tree shared target directory are
   private to each sandbox and start cold.
-- **Only interactive worktree panes are sandboxed.** Headless `thegn agent run`,
-  the agent queue and Autopilot, the merge gate, tests, lifecycle scripts and
-  language servers run on the host in this alpha. The ⚠ table in
+- **Interactive worktree panes and the merge gate are sandboxed.** The gate
+  runs sealed with local bwrap. Headless `thegn agent run`,
+  the agent queue and Autopilot, tests, lifecycle scripts and language servers
+  run on the host in this alpha. The ⚠ table in
   [[sandbox-security-model]] lists each launch.
 - Network allow and block lists are advisory except on the Sprites and Vercel
-  providers (dev channel). Only `network = "none"` (and so `sealed`) is
+  providers. Only `network = "none"` (and so `sealed`) is
   enforced locally.
 
 `[sandbox] profile` picks a bundle of isolation knobs. Set it globally,
 per repo via a `.thegn.toml` overlay, or per run with
 `THEGN_SANDBOX_PROFILE`. A single worktree can also pin its own profile; see
 [[sandbox-profiles]].
+
+Repository-authored `.thegn.*` sandbox settings are requests against the
+trusted global and profile policy. They can tighten isolation, narrow egress,
+lower resource limits, add deny rules, or request gated additions, but they
+cannot disable sandboxing, expose more host environment, widen egress, change
+the Git write policy or execution backend, or redirect execution to another
+host. A repo may select a named environment only when its configured sandbox
+does not weaken the current policy. Denied changes are reported and the trusted
+setting remains effective. `[workspace.<slug>]` settings come from your global
+config and are trusted owner policy; use them only for repositories you trust.
 
 | Profile         | What it does                                                                                                                                                                                                |
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -69,6 +88,30 @@ per repo via a `.thegn.toml` overlay, or per run with
 | `sealed-tunnel` | `sealed` plus a `[sandbox.vpn]` tunnel as the only route. **Refuses to launch while a VPN is configured**: thegn cannot yet enforce that the tunnel is the only route. With no VPN it behaves like `sealed` |
 
 `hardened` is accepted as an alias for `standard` in existing configuration.
+
+## Confinement escape hatches
+
+These settings can disable containment or make a pane less confined. Treat them
+as owner-controlled settings: keep them in the user's config or launch
+environment, never in repository-authored config.
+
+| Hatch                                | Owner setting                                                                               | What it changes                                                               |
+| ------------------------------------ | ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Disable the sandbox                  | `[sandbox] enabled = false` or `THEGN_SANDBOX_ENABLED=false`                                | Panes run directly on the host.                                               |
+| Select host execution                | `[sandbox] backend = "none"`, a `none` backend-chain entry, or `THEGN_SANDBOX_BACKEND=none` | A local pane can run without a sandbox backend.                               |
+| Remove the minimum isolation demand  | `[sandbox] isolation_floor = "off"` or `THEGN_SANDBOX_ISOLATION_FLOOR=off`                  | A launch may proceed at host-process isolation.                               |
+| Use the open preset                  | `[sandbox] profile = "open"` or `THEGN_SANDBOX_PROFILE=open`                                | The pane loses the profile's hardening restrictions.                          |
+| Expose extra host paths or variables | `[sandbox] mounts` and `[sandbox] env_passthrough`                                          | Explicit mounts and passthrough variables can grant access to host resources. |
+| Run one worktree on the host         | Choose **run on host** in the launch prompt                                                 | The choice pins host execution for that worktree in the current session.      |
+
+`thegn doctor` lists each active configuration hatch, and `thegn doctor --json`
+includes them in `sandbox.active_escape_hatches`. The active tab bar shows
+`(host!)` when the observed launch ran directly on the host; an empty chip means
+the pane has not launched yet. A run-on-host choice is session-local and
+appears in doctor when the current worktree has that live session pin.
+Repository overlays cannot disable the sandbox, select a backend, reorder its
+backend chain, weaken the profile or isolation floor, or add environment
+passthrough. Repository mount requests require explicit trust approval.
 
 When a session prompt names an absolute path under `/tmp`, thegn warns before
 launching if the effective bwrap or read-only container sandbox gives that
@@ -101,6 +144,9 @@ mounts the same way. Sealed
 profiles still apply their credential deny list, although `/tmp` report paths
 are outside it.
 
+For local agent placements, thegn creates listed executable-config files once
+when missing, then pins them read-only so a sandbox cannot add hooks there.
+
 Under `standard`, **everything outside the worktree is read-only —
 including your `$HOME`**, so a sandboxed agent cannot `cd` out and modify
 host files. On a local bwrap, podman, docker or systemd pane, `standard` also
@@ -113,6 +159,14 @@ replaces each one; systemd makes it inaccessible):
   `~/.secrets`, `~/.password-store`, `~/.vault-token`, `~/.npmrc`, `~/.pypirc`,
   `~/.cargo/credentials*`, `~/.terraform.d/credentials.tfrc.json`, gpg private
   keys, keyrings and browser profiles;
+- on macOS, `~/Library/Keychains`, `~/Library/Cookies`, `~/Library/Safari`,
+  `~/Library/Mail`, `~/Library/Messages`, `~/Library/Calendars`,
+  `~/Library/Application Support/AddressBook`, browser profiles under
+  `~/Library/Application Support` (Google/Chrome, Chromium, BraveSoftware,
+  Firefox, Microsoft Edge and Arc), `~/Library/Containers/com.apple.Safari`,
+  1Password and Bitwarden data, `~/Library/Application Support/gh`, and
+  `~/Library/Application Support/com.docker.docker`; matching 1Password group
+  containers are hidden as well;
 - every entry of `~/.ssh` except `known_hosts`, `config`, `authorized_keys` and
   `*.pub`, so private keys are hidden while git over ssh still works through
   your ssh agent (`SSH_AUTH_SOCK`);
@@ -147,11 +201,12 @@ keyrings, browser profiles, `~/.claude*`, `~/.codex`, thegn's state dir,
 
 **One chokepoint enforces it.** Every launcher (panes, agents, queue agents,
 autopilot, cache probes) builds its command through `sandbox::enter_argv` (and
-`ensure` for containers; queue agents only when the queue's sandbox opt-in is
-on), which — for a sealed spec — drops every mount whose host path or
-destination lies inside the deny list, whoever added it: `[sandbox] mounts`, a
-bound identity's git ssh key / `GH_CONFIG_DIR` / `GNUPGHOME`, the profile
-credential mounts, or an agent provider home. There is no default `~/.gnupg`
+`ensure` for containers), which — for a sealed spec — drops every mount whose
+host path or destination lies inside the deny list, whoever added it:
+`[sandbox] mounts`, a bound identity's git ssh key / `GH_CONFIG_DIR` /
+`GNUPGHOME`, the profile credential mounts, or an agent provider home.
+Autonomous queue and autopilot workers additionally use the credential-free
+profile and do not inherit credential locators or runtime sockets. There is no default `~/.gnupg`
 grant; add `"~/.gnupg:rw"` to `[sandbox] mounts` yourself if a pane must sign.
 Mount entries accept `path`, `path:rw`, `host:dest`, or `host:dest:rw`;
 malformed entries are ignored with a warning and listed by
@@ -168,11 +223,15 @@ effective Compose config and refuses a service that binds thegn state, its
 runtime/control socket dir, credential dirs under `$HOME` (`.ssh`, `.aws`,
 `.gnupg`, `.config/gh`, `.kube`, `.docker`, `.netrc`, `.git-credentials`) or a
 container-engine socket. This includes binds of a parent directory,
-bind-backed named volumes, and file secrets/configs; there is no per-repo
-opt-out. The inspected service model and mount paths are what thegn launches;
+bind-backed named volumes, and file secrets/configs; it also refuses an
+effective service environment that restores a key blocked by the sandbox
+policy. There is no per-repo opt-out. The inspected service model and mount
+paths are what thegn launches;
 Compose files and interpolation inputs are inspected again on the next launch.
 If the config cannot be inspected, launch proceeds with a warning and is
-reported as host-process isolation. Remote placements are not checked.
+reported as host-process isolation, unless blocked environment keys are
+configured; then launch is refused because the environment policy cannot be
+verified. Remote placements are not checked.
 After `up`, thegn inspects the running project containers and stops the project
 (`compose down`) if any is privileged, uses the host network or PID namespace,
 adds `SYS_ADMIN`, `SYS_MODULE`, `SYS_RAWIO`, `SYS_PTRACE`, `DAC_READ_SEARCH` or
@@ -223,12 +282,15 @@ For local OCI containers that thegn creates directly (not compose), thegn
 records each writable, non-cache bind source's identity before creating the
 container and checks it again afterward. If the source was swapped, thegn
 removes the container and refuses the launch.
-If a container with this worktree's container name belongs to another worktree
-(paths differing only in punctuation or case can share a name), or its owner
-cannot be read, the launch is refused with the `container-owner` class and the
-other container stays running.
-Close that worktree's sandbox first or rename one worktree directory. An older
-container without an owner label follows the existing reuse and recreate checks.
+For non-Compose OCI containers that thegn manages directly, if a container with
+this worktree's container name belongs to another worktree (paths differing
+only in punctuation or case can share a name), or its owner cannot be read, the
+launch is refused with the `container-owner` class and the other container
+stays running. Close that worktree's sandbox first or rename one worktree
+directory. An older non-Apple container without a worktree owner label is also
+retained and refused for explicit migration. Compose-managed and Apple
+containers are outside this ownership check; Apple has no verified label
+interface.
 
 **Sealed agent panes need a managed account.** The only exception to the
 deny list is the _managed_ per-account credential dir thegn creates under
@@ -250,6 +312,8 @@ shell warns and launches without the bundle HOME.
 Adding a managed account picks the lowest available `acct<N>` name with no
 account row and no existing home directory. Thegn never reuses an existing
 home for a new account, so it cannot adopt a forgotten account's login.
+Configured coding-agent account names must not be empty or whitespace-only;
+those entries are not selectable and do not create or use a credential home.
 
 The automatic build caches (`~/.cargo/registry`, nix, `~/.m2`, gradle and
 similar) are mounted read-only, and the sccache, prek and pre-commit caches
@@ -284,16 +348,20 @@ caches, `/tmp`, and a narrow set of shell-state paths (`~/tmp`,
 relative, symlinked, non-UTF-8, or overlapping roots are omitted. In agent
 config dirs (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`, or the `~/.claude` / `~/.codex`
 defaults) only the runtime state is writable for a non-sealed pane: sessions,
-project state, todos, session env, shell snapshots, logs, the prompt history
-and the login file. An agent CLI you run by hand can persist its state, while
-its settings, hooks, plugins and skills stay read-only. A carve-out whose path
+project state, todos, session env, logs, the prompt history and the login file.
+Hooks, settings, commands, agents, plugins, skills, shell snapshots and MCP
+configuration are read-only inside sandboxes; an agent cannot edit its own
+hooks or settings there. Edit them from a host shell. An agent CLI you run by
+hand can persist its other runtime state. A carve-out whose path
 has a symlink in any component below `$HOME` is skipped with a warning, never
 followed; the pane launches without it. `$HOME` itself may be reached through
 a system link (`/home -> /var/home`).
 
-> `~/.keychain` is carved writable for `standard` panes but **not** for
-> `sealed` ones: it holds scripts your host login shells later _source_,
-> so a writable copy from a sealed sandbox would be a persistence vector.
+> `~/.keychain` and `~/.claude-profiles` are read-only in every sandbox
+> profile: they hold scripts and agent configuration your host later _sources_
+> or runs, so a writable copy would be a persistence vector. Edit them from a
+> host shell. A HOME-swapping profile wrapper run inside a pane needs its own
+> profile directory added to `[sandbox] mounts`.
 
 The daemon socket normally lives under `$XDG_RUNTIME_DIR/thegn`. With that
 variable unset, it uses a vetted private runtime directory, then a private
@@ -340,7 +408,8 @@ repo-root `.thegn.toml` overrides settings for that repo.
 
 ## The Lead's sandbox
 
-The Lead (`[lead]`, experimental) runs its agent under bubblewrap. Its
+The Lead (`[lead]`, experimental) runs its agent under bubblewrap on Linux and
+Seatbelt (`/usr/bin/sandbox-exec`) on macOS. Its
 `[sandbox]` settings do not apply. It always uses this fixed layout:
 
 - **Read-only:** the whole host filesystem, including every repo and worktree.
@@ -351,18 +420,26 @@ The Lead (`[lead]`, experimental) runs its agent under bubblewrap. Its
   there). The Lead never writes your `~/.claude`; log in once inside the Lead.
   The Lead starts in the notes dir.
 - **Hidden:** `$XDG_RUNTIME_DIR`, the daemon socket dir, the state `run` dir,
-  every control-socket location and `/tmp` are replaced with empty dirs. The
-  rootful docker and podman sockets and the system D-Bus socket are hidden
-  too. `THEGN_CONTROL_SOCKET`,
+  every control-socket location and, on Linux, `/tmp` are replaced with empty
+  dirs. The rootful docker and podman sockets and the system D-Bus socket are
+  hidden too. `THEGN_CONTROL_SOCKET`,
   `DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`
   and `XAUTHORITY` are unset.
   `~/.ssh`, `~/.gnupg`, `~/.config/gh`, `~/.config/glab-cli`,
   `~/.git-credentials` and `~/.netrc` are hidden too.
+- **Other instance state:** the dev instance's `$HOME/.thegn-devel/state/thegn`
+  and `$HOME/.thegn-devel/home` are masked even when the Lead belongs to the
+  stable instance. The Lead's notes, private agent home and MCP content below
+  are the only Lead-owned paths re-exposed inside these masks.
 - **thegn's state is hidden:** `$XDG_STATE_HOME/thegn`, `$XDG_DATA_HOME/thegn`,
   `$XDG_CACHE_HOME/thegn`, thegn's home (`~/.thegn` or `$THEGN_DIR`) and the
-  legacy pre-rename dirs are replaced with empty dirs. That covers the
-  database, logs, scrollback, gate target dirs, provider ssh keys and other
-  workers' transcripts. Registered repos beneath them come back read-only.
+  legacy pre-rename dirs are hidden. Linux replaces them with empty dirs;
+  Seatbelt returns permission denied for masked paths. It does not create an
+  empty-directory view, and configured masks under `/tmp` remain active on
+  macOS. That covers the database, logs, scrollback, gate target dirs, provider
+  ssh keys and other workers' transcripts. A registered repo whose root is
+  beneath one of these state masks remains masked: its root may be named by a
+  literal read grant, but its contents are not re-exposed.
   The agent homes `~/.claude`, `~/.codex` and `~/.pi` are hidden the same way,
   and `~/.claude.json` reads as empty. Only three things come back inside
   them: the notes dir and the private agent home (writable), and the Lead's
@@ -374,32 +451,36 @@ The Lead (`[lead]`, experimental) runs its agent under bubblewrap. Its
 - **Reading state:** the Lead sees thegn's state only through its tools:
   `overview.get`, `notifications.list`, `sessions.snapshot`,
   `automations.runs` and `approvals.list`.
-- **Network (`[lead] network = "isolated"`, the default):** the Lead runs in
-  its own network namespace through `pasta` (from the passt package). It has
-  outbound internet, so the model API and remote MCP servers work. Host
-  loopback services are out of reach, and so are abstract unix sockets,
-  including the X11 display socket, because they belong to the host's
-  namespace. Only the Lead listener port is forwarded, at the same
-  `127.0.0.1:<port>`, so the Lead still reaches the daemon with its own scoped
-  token. A generated `resolv.conf` replaces `/etc/resolv.conf` inside the
-  sandbox and names pasta's DNS forwarder (`169.254.1.1`), which relays to
-  your host resolver. Your host's LAN address stays reachable.
-- **Network (`[lead] network = "host"`):** the Lead shares the host's network.
-  It can reach every loopback service on your machine, and every abstract
-  unix socket, including an X11 display. Any of those that trusts a local
-  caller trusts the Lead. thegn logs a warning on every launch in this mode.
-  Use it only when pasta cannot be installed.
+- **Network (`[lead] network = "isolated"`, the default):** bwrap gives the
+  Lead its own network namespace. Outbound HTTP and HTTPS go through a host
+  proxy that resolves names on the host and refuses a destination when any
+  resolved address is loopback, unspecified, link-local, RFC1918, carrier-grade
+  NAT or IPv6 unique-local. It connects to one of the checked addresses, so a
+  second DNS lookup cannot change the destination.
+  Host loopback services and abstract unix sockets, including X11, are not
+  reachable. A scoped control bridge connects the Lead's loopback control
+  address to the daemon listener. DNS resolution happens on the host.
+- On macOS, Seatbelt allows the Lead to reach only the host proxy port and the
+  daemon's Lead control listener. The proxy is bound to loopback for the Lead
+  tab's lifetime and applies the same public-address checks as Linux. Another
+  local process can connect to that proxy while it is open; it receives only
+  the same public-only egress available to that process already.
+- Seatbelt uses `(allow default)` to support agent harnesses and macOS system
+  services. The Lead can therefore access the logged-in user's keychain. This
+  is an owner decision for the macOS implementation.
+- **Network (`[lead] network = "host"`):** this legacy value is refused. It
+  would let the Lead reach every loopback service and abstract unix socket,
+  including an X11 display. Set `network = "isolated"`.
 
 The daemon's unix socket, which grants admin to any process of your user, is
-out of reach in both modes.
+out of reach in the admitted isolated sandbox.
 
 thegn refuses to open the Lead when:
 
-- bwrap is missing. The error is "the Lead needs bwrap (Linux); not available
-  here". It never falls back to a host shell.
-- The network is `isolated` and pasta is missing. The error is "the Lead's
-  isolated network needs pasta (passt); install it or set [lead] network =
-  "host"". It never falls back to the host network on its own.
+- Linux bwrap or macOS `/usr/bin/sandbox-exec` is missing. The error names the
+  required platform sandbox. It never falls back to a host shell.
+- The network is `host`. The Lead refuses to launch because that setting
+  exposes host loopback services and abstract unix sockets.
 - `[lead] notes_dir` or an agent state dir is inside a registered repo or
   worktree, contains one, or is `/` or `$HOME`. Symlinks are resolved first.
 - A writable path overlaps a hidden control dir, or lies inside hidden
@@ -438,8 +519,8 @@ listener, as Lead-confined, whatever its scopes. A Lead-confined call:
   `skills.seed`), run tools or presets, or change a worktree's sandbox profile.
 - **May not** enqueue or drain the merge queue (`merge.add`, `merge.drain`):
   the Lead lands only through a rule's land step or an owner approval. In
-  this release a rule's `merge` autonomy lands unattended only with a sealed
-  merge gate (see "The merge gate"); otherwise it behaves like `review`.
+  this release unattended `merge` autonomy is **not yet enabled**; every land
+  stays behind owner approval. See "The merge gate" for its current limits.
 - **May** read everything a read token can, kill sessions, record a session,
   file folders, work the tracker, the dispatch roster
   (without binding a session), notifications, approvals requests, its own
@@ -458,10 +539,18 @@ the Lead cannot influence.
 
 ## The merge gate
 
-By default the merge queue's gate runs on the host. `[merge_queue] gate_sandbox
-= "sealed"` (global or trusted-profile config only, never a repo overlay) runs
-`gate_setup_command`, `gate_command` and `regenerate_command` in the repo's
-sealed sandbox instead. Not yet verified live.
+The merge queue runs `gate_setup_command`, `gate_command` and
+`regenerate_command` in the repo's sealed sandbox by default, using local
+bwrap. OCI backends are refused because their mounts are fixed before the
+throwaway gate workspace exists. Configure the effective `[sandbox] backend`
+as `"bwrap"` for the repo or environment, installing bubblewrap if needed. The
+setting comes from global,
+trusted-profile or trusted workspace configuration; trusted workspace overlays
+may raise `off` to `sealed`, but repo-authored overlays cannot set it. This gate
+implementation is present, but unattended `merge` autonomy is **not yet
+enabled in this release** pending its security review and live unattended-land
+proof. Not yet verified live. To explicitly run gate commands on the host,
+set `[merge_queue] gate_sandbox = "off"`.
 
 - **Writable:** the gate checkout and its target dir, nothing else. A
   configured `gate_target_dir` is ignored.
@@ -471,13 +560,14 @@ sealed sandbox instead. Not yet verified live.
   environment is an allowlist.
 - **Network:** none. A land that needs a download goes red with a log headed
   "sandboxed gate (network: none)" and never lands.
-- **Backend:** local bwrap only. A sandbox with the Nix daemon socket or any
-  socket or device mount is refused, so `nix develop` gates cannot run sealed.
+- **Backend:** local bwrap. A sandbox with the Nix daemon socket or
+  any socket or device mount is refused, so `nix develop` gates cannot run sealed.
 
-If the sandbox cannot start or is refused, the gate is an infrastructure hold
-that asks for approval; it is never run on the host and never blamed on the
-branch. The fold itself stays thegn's own git. An unattended drain never hands
-a red gate or conflict to the fixer agent.
+If no supported sandbox can start, install bubblewrap or set
+`[merge_queue] gate_sandbox = "off"` to opt out. A refused sandbox is an
+infrastructure hold that asks for approval; it is never run on the host and
+never blamed on the branch. The fold itself stays thegn's own git. An
+unattended drain never hands a red gate or conflict to the fixer agent.
 
 ## Remote panes
 

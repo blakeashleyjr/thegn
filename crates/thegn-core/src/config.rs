@@ -256,23 +256,21 @@ macro_rules! config_enum {
         // macro defines is strict-checked by `config validate` by
         // construction, no hand-maintained key list.
         impl schemars::JsonSchema for $name {
-            fn schema_name() -> String {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
                 stringify!($name).into()
             }
             fn json_schema(
-                _: &mut schemars::r#gen::SchemaGenerator,
-            ) -> schemars::schema::Schema {
-                let mut obj = schemars::schema::SchemaObject {
-                    instance_type: Some(schemars::schema::InstanceType::String.into()),
-                    enum_values: Some(vec![$( serde_json::Value::from($canon) ),+]),
-                    ..Default::default()
-                };
+                _: &mut schemars::SchemaGenerator,
+            ) -> schemars::Schema {
                 // Every spelling (canonical + aliases) of each reserved
                 // variant, so the strict walker can reject an alias of a
                 // reserved kind too.
                 let mut reserved: Vec<&'static str> = Vec::new();
                 $( if false $(|| $res)? { reserved.push($canon); $( reserved.push($alias); )* } )+
-                obj.extensions.insert(
+                let mut schema = serde_json::Map::new();
+                schema.insert("type".to_string(), serde_json::Value::from("string"));
+                schema.insert("enum".to_string(), serde_json::json!([$($canon),+]));
+                schema.insert(
                     crate::config_validate::ENUM_MARKER.to_string(),
                     serde_json::json!({
                         "kind": $kind,
@@ -282,7 +280,7 @@ macro_rules! config_enum {
                         "reserved": reserved,
                     }),
                 );
-                schemars::schema::Schema::Object(obj)
+                schema.into()
             }
         }
 
@@ -354,6 +352,7 @@ config_enum! {
     } default = Auto;
 }
 // `FailoverMode` + its deserializers live in `config_placement` (re-exported).
+pub use crate::config_placement::AgentFailover;
 pub use crate::config_placement::FailoverMode;
 // The remote/data-placement enums + `MergeRemoteMode` live in `config_remote`
 // (re-exported), keeping `config.rs` under the god-file ratchet.
@@ -481,7 +480,18 @@ config_enum! {
     /// Sandbox network mode.
     pub enum Network: "sandbox network" {
         Nat = "nat", Host = "host", None = "none",
+        Allowlist = "allowlist" | "filtered" | "egress-proxy",
     } default = Nat;
+}
+impl Network {
+    /// Until packet-enforced egress exists, allowlist mode behaves as `none`.
+    #[must_use]
+    pub const fn resolved(self) -> Network {
+        match self {
+            Network::Allowlist => Network::None,
+            other => other,
+        }
+    }
 }
 config_enum! {
     /// `[sandbox] compiler_cache` is the sole authority for carrying a compiler
@@ -704,10 +714,24 @@ impl IsolationFloor {
 
     /// A concrete way to satisfy this floor, for a miss message.
     pub fn remedy(self) -> &'static str {
+        self.remedy_for(cfg!(target_os = "macos"))
+    }
+
+    /// A concrete way to satisfy this floor on the requested platform.
+    /// `macos` is explicit so platform-specific advice can be tested on any host.
+    pub fn remedy_for(self, macos: bool) -> &'static str {
         match self {
             IsolationFloor::Off => "",
             IsolationFloor::SharedKernel => {
-                "start a container runtime (podman/docker/bwrap) — see `thegn doctor`"
+                if macos {
+                    concat!(
+                        "start Apple `container` (`brew install container && container system start`), ",
+                        "podman (`brew install podman && podman machine init && podman machine start`), ",
+                        "or Docker Desktop — see `thegn doctor`"
+                    )
+                } else {
+                    "start a container runtime (podman/docker/bwrap) — see `thegn doctor`"
+                }
             }
             IsolationFloor::UserspaceKernel => {
                 "set [sandbox] oci_runtime = \"runsc\" (gVisor) on podman or docker"
@@ -737,12 +761,14 @@ config_enum! {
 config_enum! {
     /// Where a named environment's processes run (its [`crate::placement`]).
     /// `local` runs on the host; `ssh`/`mosh` over ssh; `k8s` inside a pod via
-    /// `kubectl exec`; `provider` through a managed-sandbox provider (Daytona, …).
+    /// `kubectl exec`; `provider` through a managed sandbox; `agent-only` runs
+    /// cloud workers without exposing a shell transport.
     pub enum PlacementMode: "placement" {
         Local = "local" | "host",
         Ssh = "ssh" | "mosh" | "remote",
         K8s = "k8s" | "kubernetes" | "kube",
         Provider = "provider",
+        AgentOnly = "agent-only",
     } default = Local;
 }
 config_enum! {
@@ -845,8 +871,9 @@ pub struct MergeQueueConfig {
     pub remote_mode: MergeRemoteMode,
     /// Branch the fold advances. `"auto"` resolves it per repo (HEAD/default).
     pub target_branch: String,
-    /// Shell command gating the CAS-advance. Empty disables it. Keep it lean
-    /// (e.g. `just test`): pre-push already ran clippy + test before enqueue.
+    /// Shell command gating the CAS-advance. An empty command holds landing
+    /// unless a commit- and target-bound trusted gate attestation matches.
+    /// Keep it lean (e.g. `just test`): pre-push already ran clippy + test before enqueue.
     ///
     /// It runs in a **bare checkout of the folded tip with no dependencies
     /// installed** — no `node_modules`, no virtualenv, no `.direnv`. A command
@@ -877,7 +904,9 @@ pub struct MergeQueueConfig {
     /// (`gate_error`), never a red build attributed to the branch.
     /// Filesystem calls and uninterruptible process I/O cannot be preempted.
     pub gate_timeout_secs: u64,
-    /// Whether to run `gate_command` at all.
+    /// Whether to run `gate_command` automatically. Disabling it does not
+    /// authorize an ungated landing; only a matching trusted attestation can
+    /// take the gate-skip path.
     pub gate_on: bool,
     /// Where the gate's commands run: `"off"` (default) on the host, or
     /// `"sealed"` inside the repo's sealed sandbox (network `none`, no
@@ -945,23 +974,19 @@ pub struct MergeQueueConfig {
     /// Watchdog (seconds) for one agent invocation. 0 means the 6-hour ceiling, not unbounded; values over 30 days clamp to 30 days. After the agent process exits, its leftover group members get 15 s before being terminated.
     #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
     pub agent_timeout_secs: u64,
-    /// Opt in to running the fixing agent INSIDE the resolved sandbox. When
-    /// false, the `[sandbox]` floor still applies: fail-closed floors hold,
-    /// explicit degrade floors label host runs, and an off floor permits them.
-    /// A sandboxed agent loses host credentials/keychains. See
-    /// [`Self::agent_isolation_floor`].
+    /// Run the fixing agent INSIDE a sealed, credential-free sandbox. Set this
+    /// to false only as an explicit trusted operator opt-out; the resulting
+    /// host run is still credential-free but loses the filesystem/network
+    /// boundary. See [`Self::agent_isolation_floor`].
     pub agent_sandbox: bool,
-    /// Minimum honest isolation class the sandboxed agent task must enter (only
-    /// meaningful with `agent_sandbox = true`). The queue floor can raise, but
-    /// never weaken, the `[sandbox]` floor in force (default: shared-kernel,
-    /// refusing on a miss). With `agent_sandbox = false`, a fail-closed floor
-    /// holds the entry. Set `[sandbox].isolation_floor = "off"` or disable the
-    /// sandbox to run the agent uncontained. A fail-closed miss is an
-    /// INFRASTRUCTURE failure — the entry is held, never the branch blamed.
+    /// Minimum honest isolation class the task must enter (default:
+    /// `shared-kernel`, refusing on a miss). The queue floor can raise, but
+    /// never weaken, the `[sandbox]` floor in force. A fail-closed miss is an
+    /// infrastructure failure — the entry is held, never the branch blamed.
     pub agent_isolation_floor: crate::config::IsolationFloor,
-    /// What happens when `agent_isolation_floor` can't be met: `degrade`
-    /// (default) or `fail` (hold the entry as an infrastructure failure). This
-    /// cannot weaken the `[sandbox]` floor's miss policy.
+    /// What happens when `agent_isolation_floor` can't be met. Autonomous
+    /// handoffs default to `fail`; this cannot weaken the `[sandbox]` floor's
+    /// miss policy.
     pub agent_on_floor_miss: crate::config::OnFloorMiss,
     /// Master switch for the merge-queue sidebar lifecycle — filing worktrees
     /// into folders as branches move through the queue, and removing a worktree
@@ -1089,7 +1114,7 @@ impl Default for MergeQueueConfig {
             gate_setup_timeout_secs: 1800,
             gate_timeout_secs: 3600,
             gate_on: true,
-            gate_sandbox: GateSandbox::Off,
+            gate_sandbox: GateSandbox::Sealed,
             gate_reuse_worktree: true,
             gate_target_dir: String::new(),
             bisect_on_red: true,
@@ -1124,9 +1149,9 @@ impl Default for MergeQueueConfig {
             auto_land: true,
             agent_max_attempts: 2,
             agent_timeout_secs: 900,
-            agent_sandbox: false,
-            agent_isolation_floor: crate::config::IsolationFloor::Off,
-            agent_on_floor_miss: crate::config::OnFloorMiss::Degrade,
+            agent_sandbox: true,
+            agent_isolation_floor: crate::config::IsolationFloor::SharedKernel,
+            agent_on_floor_miss: crate::config::OnFloorMiss::Fail,
             organize_folders: true,
             queued_folder: "Merging".to_string(),
             on_landed: OnLanded::Expire,
@@ -1656,6 +1681,10 @@ pub struct ClipboardConfig {
     /// any register rows left by an earlier build are deleted at startup. Copied
     /// text can carry secrets, so retention on disk is opt-in.
     pub persist_registers: bool,
+    /// Allow pane OSC 52 sets to write the outer terminal clipboard. Default
+    /// `false`: enabling this is explicit user consent for pane output to
+    /// change the clipboard; OSC 52 reads remain unsupported.
+    pub allow_pane_writes: bool,
 }
 
 impl Default for ClipboardConfig {
@@ -1666,6 +1695,7 @@ impl Default for ClipboardConfig {
             remote_dir: "~/.cache/thegn/paste".to_string(),
             keep_hours: 24,
             persist_registers: false,
+            allow_pane_writes: false,
         }
     }
 }
@@ -1803,18 +1833,25 @@ impl Default for MediaConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct UsageConfig {
-    /// Master switch. `false` ⇒ no badge, no panel section, no gathering, and
-    /// the `open-usage` overlay reports the feature off.
+    /// Master switch. Off by default; set to `true` to opt into usage tracking.
+    /// `false` ⇒ no badge, no panel section, no gathering, and the
+    /// `open-usage` overlay reports the feature off.
     pub enabled: bool,
-    /// Allow the outward-facing live fetches (Claude `/api/oauth/usage`,
-    /// Antigravity quota summary) using the on-disk OAuth token.
+    /// Allow live usage fetches for Antigravity and the explicitly unsupported
+    /// Claude OAuth fallback when no usable status-line snapshot exists. Claude's
+    /// `/api/oauth/usage` endpoint is undocumented, and Anthropic documents
+    /// subscription OAuth for native apps; enabling this path is explicit consent
+    /// to use an unsupported third-party integration.
     ///
-    /// **Off by default**: thegn does not use an existing Claude (or
-    /// Antigravity) login until the user opts in. Claude publishes no window
-    /// state to disk, so with this off its rows read "unavailable"; Codex
-    /// rollup files are still read offline. The shell itself stays offline
-    /// either way.
+    /// **Off by default**: thegn does not read Claude or Antigravity OAuth
+    /// tokens until the user opts in. Claude's documented status-line snapshot
+    /// is read locally; without a usable snapshot Claude is unknown unless the
+    /// user explicitly accepts the legacy token path. Codex quota comes from
+    /// the local app-server and never contacts OpenAI directly.
     pub allow_network: bool,
+    /// Account labels or credential-home paths omitted from the Usage overlay
+    /// and statusbar badge. The overlay's `t` key can reveal them temporarily.
+    pub hidden: Vec<String>,
     /// Show the statusbar badge. The badge is the always-on affordance; turn it
     /// off to keep the overlay and panel section without spending bar width.
     pub statusbar: bool,
@@ -1859,8 +1896,9 @@ pub struct UsageConfig {
 impl Default for UsageConfig {
     fn default() -> Self {
         UsageConfig {
-            enabled: true,
+            enabled: false,
             allow_network: false,
+            hidden: Vec::new(),
             statusbar: true,
             warn_percent: crate::usage::DEFAULT_WARN_PERCENT,
             crit_percent: crate::usage::DEFAULT_CRIT_PERCENT,
@@ -1939,11 +1977,15 @@ pub struct McpServeConfig {
     /// set rather than widening.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<String>>,
+    /// Named `[env.*]` environments that MCP callers may select for a
+    /// worktree or agent dispatch. Empty is default-deny.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_envs: Vec<String>,
 }
 
 impl McpServeConfig {
     fn is_default(&self) -> bool {
-        self.scopes.is_none()
+        self.scopes.is_none() && self.allowed_envs.is_empty()
     }
 
     /// This level's contribution to scope resolution: `None` when absent (does
@@ -1960,6 +2002,11 @@ impl McpServeConfig {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema, PartialEq, Eq)]
 #[serde(default)]
 pub struct McpConfig {
+    /// Explicitly allow the `sessions_search` tool to return redacted terminal
+    /// history to MCP clients with `read` scope. Defaults to false because
+    /// pane output can contain private text.
+    #[serde(default)]
+    pub terminal_search: bool,
     /// `[mcp.serve]` — the global scope ceiling for `thegn mcp serve`.
     #[serde(skip_serializing_if = "McpServeConfig::is_default")]
     pub serve: McpServeConfig,
@@ -1967,7 +2014,7 @@ pub struct McpConfig {
 
 impl McpConfig {
     fn is_default(&self) -> bool {
-        self.serve.is_default()
+        !self.terminal_search && self.serve.is_default()
     }
 }
 
@@ -1975,6 +2022,10 @@ impl McpConfig {
 pub struct NamedCommand {
     pub name: String,
     pub command: String,
+    /// Ordered alternate harness/account/model choices for this agent role.
+    /// An empty list preserves the historical single-backend launch shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backends: Vec<AgentBackend>,
     /// Optional list of hint overrides for the statusbar when this tool is focused.
     #[serde(default)]
     pub hints: Vec<CommandHint>,
@@ -2035,6 +2086,28 @@ pub struct NamedCommand {
     /// Optional scope-relative working directory for a drawer occupant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drawer_cwd: Option<String>,
+}
+
+/// One ordered backend offered by an agent role. `account` matches an
+/// AccountUsage key or credential-home path; omit it to match any account for
+/// the selected harness. Credentials remain in the harness's own env/config.
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentBackend {
+    /// Stable selector used by `thegn agent run --backend` in the full
+    /// failover path.
+    pub name: String,
+    /// Registered harness id (`claude`, `codex`, `pi`, …).
+    pub harness: String,
+    /// Optional harness model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Per-backend environment overlay, commonly a credential-home selector.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Optional account usage key or credential-home path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// A statusbar hint override for a specific tool.
@@ -2322,10 +2395,10 @@ pub struct GitConfig {
     /// the canonical worktree's filesystem view can be incoherent and silently
     /// corrupt the merge. On by default; points at `thegn integrate` (an
     /// object-DB fold with no checkout). The hook is only installed after the
-    /// owner answers yes to a once-per-repo prompt (remembered in the git dir's
-    /// `thegn-merge-guard`); a non-interactive start never installs it. No-op
-    /// outside a sandbox, in linked worktrees, and when a foreign hook is already present. Per-merge escape
-    /// hatch: `THEGN_MERGE_GUARD_OFF=1`.
+    /// owner records `yes` in the git dir's `thegn-merge-guard`; startup never
+    /// prompts on the raw terminal, and an unanswered repo is left untouched.
+    /// No-op outside a sandbox, in linked worktrees, and when a foreign hook is
+    /// already present. Per-merge escape hatch: `THEGN_MERGE_GUARD_OFF=1`.
     pub merge_guard: bool,
     /// Poll the remote in the background (`git fetch --prune`, never a merge) so
     /// the sidebar's `↓N` badge and the panel header's `⇣N` reflect the remote
@@ -2500,30 +2573,23 @@ pub struct KeybindConfig {
     pub emacs: BTreeMap<String, String>,
 }
 
-// Schemars 0.8 loses the flattened map's additionalProperties when it
-// coexists with named mode maps. Describe the actual serde shape explicitly.
+// Schemars loses the flattened map's additionalProperties when it coexists
+// with named mode maps. Describe the actual serde shape explicitly.
 impl schemars::JsonSchema for KeybindConfig {
-    fn schema_name() -> String {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
         "KeybindConfig".into()
     }
 
-    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
-        use schemars::schema::{InstanceType, ObjectValidation, SchemaObject};
-        let chord = generator.subschema_for::<String>();
-        let mode = generator.subschema_for::<BTreeMap<String, String>>();
-        SchemaObject {
-            instance_type: Some(InstanceType::Object.into()),
-            object: Some(Box::new(ObjectValidation {
-                properties: ["vim_normal", "vim_insert", "emacs"]
-                    .into_iter()
-                    .map(|name| (name.to_string(), mode.clone()))
-                    .collect(),
-                additional_properties: Some(Box::new(chord)),
-                ..Default::default()
-            })),
-            ..Default::default()
-        }
-        .into()
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "object",
+            "properties": {
+                "vim_normal": { "type": "object", "additionalProperties": { "type": "string" } },
+                "vim_insert": { "type": "object", "additionalProperties": { "type": "string" } },
+                "emacs": { "type": "object", "additionalProperties": { "type": "string" } }
+            },
+            "additionalProperties": { "type": "string" }
+        })
     }
 }
 
@@ -2653,6 +2719,9 @@ pub struct WorkspaceConfig {
     /// the command-shaped keys can be set without an approval step.
     #[serde(skip_serializing_if = "MergeQueueOverlay::is_empty")]
     pub merge_queue: MergeQueueOverlay,
+    /// Trusted per-repository path merge strategies (`[workspace.<slug>.merge]`).
+    #[serde(skip_serializing_if = "crate::config_merge::MergeConfig::is_empty")]
+    pub merge: crate::config_merge::MergeConfig,
     /// Per-repo `[pr_queue]`. A repo's review rules, merge method, and base
     /// conventions are repository facts, exactly like the merge queue's gate.
     #[serde(skip_serializing_if = "PrQueueOverlay::is_empty")]
@@ -3567,9 +3636,10 @@ pub struct DiskConfig {
     /// `SCCACHE_DIR` for the shared cache. Empty = sccache's own default.
     /// `~` expands to home; a relative path resolves against the repo root.
     pub sccache_dir: String,
-    /// Share one `CARGO_TARGET_DIR` across all worktrees of a repo (injected
-    /// into interactive panes). Biggest disk win, but cargo's per-target build
-    /// lock serializes concurrent builds across worktrees — opt-in. Empty = off.
+    /// Shared target root for interactive panes. Each worktree receives a
+    /// stable private subdirectory so Cargo cannot reuse local crates compiled
+    /// from another checkout; sccache can share compatible compiler results.
+    /// Empty = off.
     /// `~` expands to home; a relative path resolves against the repo root.
     pub shared_target_dir: String,
 }
@@ -3794,37 +3864,23 @@ impl AppsConfig {
 struct AppTabId;
 
 impl schemars::JsonSchema for AppTabId {
-    fn schema_name() -> String {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
         "AppTabId".into()
     }
 
-    // Schemars 0.8 spells "inline me rather than emit a `$ref`" as
-    // `is_referenceable() -> false`; `inline_schema` is the 1.x name and is not a
-    // member of this trait (E0407).
-    fn is_referenceable() -> bool {
-        false
+    // Keep this tiny schema inline at each use site, as it was before the
+    // Schemars 1.x API migration.
+    fn inline_schema() -> bool {
+        true
     }
 
-    fn json_schema(_: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
-        schemars::schema::Schema::Object(schemars::schema::SchemaObject {
-            instance_type: Some(schemars::schema::InstanceType::String.into()),
-            subschemas: Some(Box::new(schemars::schema::SubschemaValidation {
-                any_of: Some(vec![
-                    schemars::schema::Schema::Object(schemars::schema::SchemaObject {
-                        enum_values: Some(vec!["work".into(), "observe".into()]),
-                        ..Default::default()
-                    }),
-                    schemars::schema::Schema::Object(schemars::schema::SchemaObject {
-                        string: Some(Box::new(schemars::schema::StringValidation {
-                            pattern: Some("^plugin:[A-Za-z0-9._-]+:[A-Za-z0-9._-]+$".into()),
-                            ..Default::default()
-                        })),
-                        ..Default::default()
-                    }),
-                ]),
-                ..Default::default()
-            })),
-            ..Default::default()
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "anyOf": [
+                { "enum": ["work", "observe"] },
+                { "pattern": "^plugin:[A-Za-z0-9._-]+:[A-Za-z0-9._-]+$" }
+            ]
         })
     }
 }
@@ -3909,6 +3965,26 @@ pub struct DiagnosticsConfig {
     /// not implemented; a non-empty value is rejected at load, never silently
     /// ignored. Leave empty (the default) for zero network I/O.
     pub crash_sink: String,
+}
+
+/// `[update]` — automatic release notices. The release check is an
+/// unauthenticated request to the GitHub releases API and is cached daily.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Check GitHub once per day for a newer release and show a notice.
+    /// Unset: on for stable builds, off for dev builds. An explicit `true` or
+    /// `false` applies on every channel. `THEGN_UPDATE_CHECK=false` is a final
+    /// opt-out, including over `--set`; `true` overrides the file, while an
+    /// explicit `--set` takes precedence over `true`.
+    pub check: Option<bool>,
+}
+
+impl UpdateConfig {
+    /// Whether the release check runs on this channel.
+    pub fn check_enabled(&self, dev_channel: bool) -> bool {
+        self.check.unwrap_or(!dev_channel)
+    }
 }
 
 impl Default for DiagnosticsConfig {
@@ -4002,6 +4078,9 @@ pub struct EnvConfig {
     /// `[env.<name>.ssh]` — SSH/mosh connection knobs (placement = ssh).
     #[serde(skip_serializing_if = "EnvSshConfig::is_default")]
     pub ssh: EnvSshConfig,
+    /// `[env.<name>.builder]` — capacity gates for this SSH build host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builder: Option<EnvBuilderConfig>,
     /// `[env.<name>.k8s]` — Kubernetes pod target (placement = k8s).
     #[serde(skip_serializing_if = "EnvK8sConfig::is_default")]
     pub k8s: EnvK8sConfig,
@@ -4015,6 +4094,10 @@ pub struct EnvConfig {
         deserialize_with = "de_failover_opt"
     )]
     pub failover: Option<FailoverMode>,
+    /// Opt-in fallback for headless agent launches when this env cannot start.
+    /// `local` retries in the configured local sandbox; unset preserves halt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_failover: Option<AgentFailover>,
     /// Requested placement class (`None` ⇒ inherit `[placement] mode`); clamped by the resolved mode floor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement_mode: Option<PlacementModePref>,
@@ -4042,10 +4125,10 @@ impl Config {
 }
 
 pub use crate::config_env_tables::{
-    EnvK8sConfig, EnvProviderConfig, EnvProviderKind, EnvSshConfig, MetricsConfig, MetricsTarget,
-    MetricsTargetKind, ModelCredentials, NixInstaller, ProviderConnect, ProviderExecMode,
-    SandboxEgress, provider_scale_to_zero, provider_self_suspends, ssh_reached_provider_kind,
-    vps_provider_kind,
+    EnvBuilderConfig, EnvK8sConfig, EnvProviderConfig, EnvProviderKind, EnvSshConfig,
+    MetricsConfig, MetricsTarget, MetricsTargetKind, ModelCredentials, NixInstaller,
+    ProviderConnect, ProviderExecMode, SandboxEgress, provider_scale_to_zero,
+    provider_self_suspends, ssh_reached_provider_kind, vps_provider_kind,
 };
 
 /// `[sandbox]` — containerize/sandbox a worktree's interactive process. On by
@@ -4132,6 +4215,7 @@ config_enum! {
         Warn = "warn",
     } default = Fail;
 }
+impl std::error::Error for ShareOnError {}
 config_enum! {
     /// Who a share is for — the intent the reach-picker offers. Each maps to a
     /// provider via the `[share] public`/`team`/`peer` keys.
@@ -5296,10 +5380,21 @@ impl Default for PaletteConfig {
     }
 }
 
-/// `[panel]` — the right accordion panel.
+config_enum! {
+    /// `[panel] plain_terminal` controls a local UI default, so it is a file-only
+    /// setting; per-cwd explicit toggles remain runtime state.
+    pub enum PlainTerminalPanel: "panel plain_terminal" {
+        Hidden = "hidden",
+        Collapsed = "collapsed",
+        Shown = "shown",
+    } default = Hidden;
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct PanelConfig {
+    /// Default right-panel visibility when the active terminal is outside git.
+    pub plain_terminal: PlainTerminalPanel,
     /// Section display order, by key (`"changes"`, `"git"`, `"files"`,
     /// `"tests"`, `"debug"`, `"sandbox"`, `"db"`, `"telemetry"`, `"keys"`).
     /// Sections omitted from the list are hidden; an empty list (the default)
@@ -5332,6 +5427,7 @@ pub struct PanelConfig {
 impl Default for PanelConfig {
     fn default() -> Self {
         Self {
+            plain_terminal: PlainTerminalPanel::default(),
             sections: Vec::new(),
             collapse_on_escape: true,
             width: None,
@@ -5492,9 +5588,13 @@ pub struct Config {
     /// `[diagnostics]` — crash reports (retention, ring size) and the reserved
     /// crash-forwarding sink.
     pub diagnostics: DiagnosticsConfig,
+    /// `[update]` release availability checks.
+    pub update: UpdateConfig,
     /// `[database]` — shared-schema migration authority and executable pin.
     pub database: DatabaseConfig,
     pub sandbox: SandboxConfig,
+    /// `[workers]` — routing and budget policy for agent-only providers.
+    pub workers: crate::config_workers::WorkersConfig,
     /// `[hooks]` lifecycle commands. Workspace and trusted repo layers add to
     /// these lists; repo entries are trust-gated before execution.
     pub hooks: HooksConfig,
@@ -5541,6 +5641,8 @@ pub struct Config {
     /// registration, or an enqueue being forwarded to another host before a repo
     /// root exists).
     pub merge_queue: MergeQueueConfig,
+    /// `[merge]` — per-path append-only conflict resolution strategies.
+    pub merge: crate::config_merge::MergeConfig,
     /// `[pr_queue]` — watch queued pull requests on the forge, optionally fix
     /// blockers with an agent, and merge them once green. Off by default (it is
     /// the one part of the shell that makes network writes).
@@ -5747,8 +5849,10 @@ impl Default for Config {
             watch: WatchConfig::default(),
             log: LogConfig::default(),
             diagnostics: DiagnosticsConfig::default(),
+            update: UpdateConfig::default(),
             database: DatabaseConfig::default(),
             sandbox: SandboxConfig::default(),
+            workers: crate::config_workers::WorkersConfig::default(),
             hooks: HooksConfig::default(),
             toolchain: crate::toolchain::ToolchainConfig::default(),
             limits: LimitsConfig::default(),
@@ -5768,6 +5872,7 @@ impl Default for Config {
             daemon: DaemonConfig::default(),
             serve: ServeConfig::default(),
             merge_queue: MergeQueueConfig::default(),
+            merge: crate::config_merge::MergeConfig::default(),
             pr_queue: PrQueueConfig::default(),
             autopilot: AutopilotConfig::default(),
             jobs: JobsConfig::default(),
@@ -5890,8 +5995,10 @@ pub struct ConfigOverlay {
     pub diagnostics_crash_reports: Option<bool>,
     pub diagnostics_crash_retention: Option<usize>,
     pub diagnostics_ring_size: Option<usize>,
+    pub update_check: Option<bool>,
     pub database_migration_authority: Option<MigrationAuthority>,
     pub database_migration_executable: Option<String>,
+    pub serve_browser_bundle_dir: Option<String>,
     pub disk_show_sizes: Option<bool>,
     pub disk_warn_threshold_gb: Option<u64>,
     pub activity_runaway_core_fraction: Option<f64>,
@@ -5994,6 +6101,9 @@ impl ConfigOverlay {
             self.diagnostics_crash_retention
         );
         set!(base.diagnostics.ring_size, self.diagnostics_ring_size);
+        if let Some(v) = self.update_check {
+            base.update.check = Some(v);
+        }
         set!(
             base.database.migration_authority,
             self.database_migration_authority
@@ -6002,6 +6112,7 @@ impl ConfigOverlay {
             base.database.migration_executable,
             self.database_migration_executable
         );
+        set!(base.serve.browser_bundle_dir, self.serve_browser_bundle_dir);
         set!(base.disk.show_sizes, self.disk_show_sizes);
         set!(base.disk.warn_threshold_gb, self.disk_warn_threshold_gb);
         set!(
@@ -6282,6 +6393,11 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         o.diagnostics_ring_size = parse_num(v, "THEGN_DIAGNOSTICS_RING_SIZE").map(|n| n as usize);
     }
 
+    // [update] — explicit opt-out for the release availability request.
+    if let Some(v) = env.get("THEGN_UPDATE_CHECK") {
+        o.update_check = parse_bool(&v, "THEGN_UPDATE_CHECK");
+    }
+
     // [database] — startup-only schema ownership. The executable pin is an
     // especially useful launcher override for dev/live recipes.
     if let Some(v) = env.get("THEGN_DATABASE_MIGRATION_AUTHORITY") {
@@ -6292,6 +6408,7 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         );
     }
     o.database_migration_executable = env.get("THEGN_DATABASE_MIGRATION_EXECUTABLE");
+    o.serve_browser_bundle_dir = env.get("THEGN_SERVE_BROWSER_BUNDLE_DIR");
 
     // [disk]
     if let Some(v) = env.get("THEGN_DISK_SHOW_SIZES") {
@@ -6553,8 +6670,11 @@ pub(crate) fn apply_env_overlay_checked(cfg: &mut Config, mut overlay: ConfigOve
     overlay.apply(cfg);
 }
 
-fn apply_env_duration_checked(cfg: &mut Config, env: &dyn EnvSource) {
-    apply_env_overlay_checked(cfg, env_overlay(env));
+fn apply_env_duration_checked(cfg: &mut Config, env: &dyn EnvSource) -> Option<bool> {
+    let overlay = env_overlay(env);
+    let update_check = overlay.update_check;
+    apply_env_overlay_checked(cfg, overlay);
+    update_check
 }
 
 impl Config {
@@ -6648,7 +6768,7 @@ impl Config {
             config_warn(&format!("profile config {}: {e}", pfile.display()));
         }
 
-        apply_env_duration_checked(&mut cfg, env);
+        let update_check_env = apply_env_duration_checked(&mut cfg, env);
 
         // Apply dot-notation overrides
         for ov in cli_overrides {
@@ -6657,6 +6777,9 @@ impl Config {
             {
                 config_warn(&format!("--set {key}={val} failed: {e}"));
             }
+        }
+        if update_check_env == Some(false) {
+            cfg.update.check = Some(false);
         }
 
         if let Some(warning) = cfg.sandbox.warm_direnv.deprecation_warning() {
@@ -6679,11 +6802,14 @@ impl Config {
             Err(e) => {
                 config_warn(&format!("parse error: {e}; using defaults"));
                 let mut cfg = Config::default();
-                apply_env_duration_checked(&mut cfg, env);
+                let update_check_env = apply_env_duration_checked(&mut cfg, env);
                 for ov in cli_overrides {
                     if let Some((key, val)) = ov.split_once('=') {
                         let _ = Self::apply_override_str(&mut cfg, key, val); // best-effort: the parse-error path was already surfaced via config_warn; overrides still apply so env/THEGN_* win
                     }
+                }
+                if update_check_env == Some(false) {
+                    cfg.update.check = Some(false);
                 }
                 if let Some(warning) = cfg.sandbox.warm_direnv.deprecation_warning() {
                     config_warn(warning);
@@ -6871,6 +6997,7 @@ impl Config {
         if self.agents.is_empty() {
             self.agents = vec![
                 NamedCommand {
+                    backends: Vec::new(),
                     name: "claude".into(),
                     command: "claude".into(),
                     hints: vec![],
@@ -6885,6 +7012,7 @@ impl Config {
                     drawer_cwd: None,
                 },
                 NamedCommand {
+                    backends: Vec::new(),
                     name: "shell".into(),
                     command: "__shell__".into(),
                     hints: vec![],
@@ -6903,6 +7031,7 @@ impl Config {
         if self.tools.is_empty() {
             self.tools = vec![
                 NamedCommand {
+                    backends: Vec::new(),
                     name: "lazygit".into(),
                     command: "lazygit".into(),
                     hints: vec![],
@@ -6917,6 +7046,7 @@ impl Config {
                     drawer_cwd: None,
                 },
                 NamedCommand {
+                    backends: Vec::new(),
                     name: "yazi".into(),
                     command: "yazi".into(),
                     hints: vec![],
@@ -6931,6 +7061,7 @@ impl Config {
                     drawer_cwd: None,
                 },
                 NamedCommand {
+                    backends: Vec::new(),
                     name: "editor".into(),
                     command: "${EDITOR:-vi} .".into(),
                     hints: vec![],
@@ -6945,6 +7076,7 @@ impl Config {
                     drawer_cwd: None,
                 },
                 NamedCommand {
+                    backends: Vec::new(),
                     name: "diff".into(),
                     command: "git diff".into(),
                     hints: vec![],
@@ -7269,6 +7401,65 @@ impl Config {
         issues
     }
 
+    /// Whether this repo supplies an explicit tracker scope, which takes
+    /// precedence over scope inferred from branch and issue-link history.
+    pub fn repo_has_explicit_issue_scope(&self, repo_root: &std::path::Path) -> bool {
+        self.repo_has_explicit_issue_selection(repo_root)
+            || !self
+                .repo_explicit_issue_scope_accounts(repo_root)
+                .is_empty()
+    }
+
+    /// Whether the repo overlay explicitly selects providers or accounts.
+    pub fn repo_has_explicit_issue_selection(&self, repo_root: &std::path::Path) -> bool {
+        load_repo_overlay(repo_root).is_some_and(|overlay| {
+            overlay.issues.accounts.is_some() || overlay.issues.providers.is_some()
+        })
+    }
+
+    /// Account names where an overlay pin survived the same restrict-only
+    /// resolution used by `repo_issues`.
+    pub fn repo_explicit_issue_scope_accounts(
+        &self,
+        repo_root: &std::path::Path,
+    ) -> std::collections::HashSet<String> {
+        let Some(overlay) = load_repo_overlay(repo_root) else {
+            return std::collections::HashSet::new();
+        };
+        let scope = overlay.issues;
+        let effective = self.repo_issues(Some(repo_root));
+        effective
+            .active_accounts()
+            .into_iter()
+            .filter(|account| match account.provider {
+                crate::config_issues::IssueProviderKind::Linear => scope
+                    .linear
+                    .team_id
+                    .as_ref()
+                    .is_some_and(|pin| &account.team_id == pin),
+                crate::config_issues::IssueProviderKind::Jira => scope
+                    .jira
+                    .project_key
+                    .as_ref()
+                    .is_some_and(|pin| &account.project_key == pin),
+                crate::config_issues::IssueProviderKind::Kaneo => {
+                    scope
+                        .kaneo
+                        .project_id
+                        .as_ref()
+                        .is_some_and(|pin| &account.project_id == pin)
+                        || scope
+                            .kaneo
+                            .workspace_id
+                            .as_ref()
+                            .is_some_and(|pin| &account.workspace_id == pin)
+                }
+                _ => false,
+            })
+            .map(|account| account.name)
+            .collect()
+    }
+
     /// The effective sandbox config for a worktree's repo: global `[sandbox]` +
     /// profile overlay, with the repo `.thegn.*` overlay **clamped** and
     /// `[workspace.<slug>]` mounts extended. Fail-closed (gated requests denied);
@@ -7326,11 +7517,23 @@ impl Config {
         mq
     }
 
+    /// Effective merge strategies for a repository, with its trusted workspace
+    /// rules overriding profile-wide rules of the same path pattern.
+    pub fn repo_merge(&self, repo_root: &Path) -> crate::config_merge::MergeConfig {
+        let mut merge = self.merge.clone();
+        if let crate::workspace_overlay::WorkspaceOverlay::Selected { overlay, .. } =
+            self.workspace_overlay(repo_root)
+        {
+            overlay.merge.clone().apply(&mut merge);
+        }
+        merge
+    }
+
     /// The trusted `[workspace.<key>]` overlay for a repository ROOT — the
-    /// single selector every repo-scoped consumer uses (THE-515). The key is
-    /// selected by an explicit `repo_path` first, then by the legacy key
-    /// derived purely from the root path (no Git, safe on the UI loop); pass
-    /// the repository's main checkout, never a linked worktree path.
+    /// single selector every repo-scoped consumer uses (THE-515). Authority
+    /// requires an explicit `repo_path`; an unbound legacy basename key is
+    /// refused. Pass the repository's main checkout, never a linked worktree
+    /// path.
     pub fn workspace_overlay(
         &self,
         repo_root: &Path,
@@ -7391,6 +7594,18 @@ impl Config {
         let Some(path) = crate::workspace_overlay::registered_path(slug, &rows) else {
             return WorkspaceOverlay::Unconfigured;
         };
+        // Registry paths are UTF-8 strings and some producers have historically
+        // stored `Path::to_string_lossy()` output. U+FFFD may therefore stand in
+        // for distinct non-UTF-8 paths; don't let that spelling select a trusted
+        // overlay (including an explicit path binding).
+        if path.contains('\u{fffd}') {
+            let key =
+                crate::workspace_overlay::legacy_key_for_root(Path::new(path)).unwrap_or_default();
+            return WorkspaceOverlay::Refused(OverlayRefusal::LossyRepositoryPath {
+                key,
+                repo_path: path.to_string(),
+            });
+        }
         let same = |bound: &Path, root: &Path| {
             crate::workspace_overlay::lexical_same_path(bound, root)
                 || matches!(
@@ -7998,14 +8213,45 @@ mod usage_default_tests {
     use super::*;
 
     #[test]
-    fn usage_network_polling_is_opt_in() {
+    fn usage_is_opt_in_by_default_on_stable() {
         let cfg = UsageConfig::default();
+        assert!(!cfg.enabled, "fresh stable config does not gather usage");
         assert!(
             !cfg.allow_network,
             "no credentialed fetch until the user opts in"
         );
-        // Offline sources (Codex rollups) and the feature itself stay on.
-        assert!(cfg.enabled);
+        let mut stable = Config {
+            usage: cfg,
+            ..Config::default()
+        };
+        assert!(
+            stable
+                .clamp_to_channel(crate::channel::Channel::Stable)
+                .is_empty()
+        );
+        assert!(!stable.usage.enabled);
+
+        let mut shipped: Config =
+            toml::from_str(include_str!("../../../config/config.toml.example"))
+                .expect("shipped example config parses");
+        let clamp_notes = shipped.clamp_to_channel(crate::channel::Channel::Stable);
+        assert!(
+            clamp_notes.iter().all(|feature| feature.id() != "usage"),
+            "usage is not a channel-gated feature"
+        );
+        assert!(!shipped.usage.enabled, "fresh installs keep usage disabled");
+    }
+
+    #[test]
+    fn usage_hidden_config_round_trips() {
+        let parsed: Config = toml::from_str("[usage]\nhidden = [\"Test\", \"/tmp/claude\"]\n")
+            .expect("hidden accounts parse");
+        let encoded = toml::to_string(&parsed).expect("config serializes");
+        let round_trip: Config = toml::from_str(&encoded).expect("serialized config parses");
+        assert_eq!(
+            round_trip.usage.hidden,
+            vec!["Test".to_string(), "/tmp/claude".to_string()]
+        );
     }
 }
 

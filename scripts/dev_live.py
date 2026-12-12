@@ -40,16 +40,27 @@ def real_home() -> Path:
     return Path(pwd.getpwuid(os.getuid()).pw_dir)
 
 
+def instance_layout_path(name: str) -> Path:
+    layout = Path(__file__).resolve().parent.parent / "instance-layout.txt"
+    for line in layout.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            key, value = line.split("=", 1)
+            if key == name:
+                return Path(value)
+    raise Refusal(f"instance layout is missing {name!r}")
+
+
 def dev_paths(home: Path) -> dict:
-    root = home / ".thegn-devel"
+    root = home / instance_layout_path("dev_root")
     return {
         "root": root,
-        "state": root / "state",
-        "thegn_dir": root / "home",
-        "bin": root / "bin" / "thegn",
-        "record": root / "bin" / "thegn.build.json",
+        "state": home / instance_layout_path("dev_state"),
+        "thegn_dir": home / instance_layout_path("dev_home"),
+        "bin": home / instance_layout_path("dev_binary"),
+        "record": (home / instance_layout_path("dev_binary")).with_name("thegn.build.json"),
         "lock": root / "bin" / ".build.lock",
-        "config": home / ".config" / "thegn-dev",
+        "config": home / instance_layout_path("dev_config"),
         "runfile": root / "run",
     }
 

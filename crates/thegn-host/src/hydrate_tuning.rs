@@ -124,8 +124,62 @@ fn glyph_fingerprints()
 /// 500ms base that divides `PR_REFRESH_INTERVAL` so the ticker keeps emitting
 /// `RefreshKind::Pr` (see the cadence-invariant test).
 pub(crate) const DEFAULT_MODEL_REFRESH_MS: u64 = 5000;
-const DEFAULT_BG_BUSY_GLYPH_TTL_MS: u64 = 10_000;
+const DEFAULT_BG_BUSY_GLYPH_TTL_MS: u64 = 30_000;
 const DEFAULT_BG_SAFETY_GLYPH_TTL_MS: u64 = 600_000;
+/// Bound git work per hydration even when many rows are simultaneously stale.
+/// The active row is always admitted; background rows drain through the TTL
+/// cache over subsequent hydrations.
+pub(crate) const MAX_GLYPH_SCANS_PER_HYDRATION: usize = 2;
+/// Focused and recently used worktrees are busy-window candidates. Hydration
+/// adds visible, pane-bearing, and agent-bearing paths before partitioning;
+/// other registered rows use the quiet safety window.
+pub(crate) const RECENT_GLYPH_ACTIVITY: Duration = Duration::from_secs(15 * 60);
+
+pub(crate) fn include_glyph_path(
+    path: &str,
+    active_path: Option<&str>,
+    since_active: &std::collections::HashMap<String, Duration>,
+) -> bool {
+    active_path == Some(path)
+        || since_active
+            .get(path)
+            .is_some_and(|age| *age <= RECENT_GLYPH_ACTIVITY)
+}
+
+/// Decide whether a worktree needs the directory-existence check before it
+/// can enter a glyph scan. This keeps dormant registry rows out of the
+/// per-hydration filesystem fan-out while retaining visible and live paths.
+pub(crate) fn include_glyph_candidate(
+    path: &str,
+    is_visible: bool,
+    is_live: bool,
+    active_path: Option<&str>,
+    since_active: &std::collections::HashMap<String, Duration>,
+) -> bool {
+    is_visible || is_live || include_glyph_path(path, active_path, since_active)
+}
+
+/// Keep the per-hydration git workload independent of registry size. Prefer
+/// the active row even if candidate ordering places it after stale background
+/// rows; the remaining slot advances through the uncached/stale set as those
+/// selected rows refresh their cache timestamps.
+pub(crate) fn bound_glyph_scans(paths: Vec<String>, active_path: Option<&str>) -> Vec<String> {
+    let mut bounded = Vec::with_capacity(MAX_GLYPH_SCANS_PER_HYDRATION);
+    if let Some(active) = active_path
+        && paths.iter().any(|path| path == active)
+    {
+        bounded.push(active.to_owned());
+    }
+    for path in paths {
+        if bounded.len() == MAX_GLYPH_SCANS_PER_HYDRATION {
+            break;
+        }
+        if active_path != Some(path.as_str()) {
+            bounded.push(path);
+        }
+    }
+    bounded
+}
 
 /// Background glyph policy windows and the cadence used to interpret hints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,7 +221,7 @@ pub(crate) fn glyph_ttls_from(
     }
 }
 
-/// Current policy. `THEGN_BG_MODEL_REFRESH_MS` defaults to 10s (`0` always
+/// Current policy. `THEGN_BG_MODEL_REFRESH_MS` defaults to 30s (`0` always
 /// rescans background rows); `THEGN_BG_SAFETY_GLYPH_TTL_MS` defaults to 10m.
 /// Both are env-only knobs.
 pub(crate) fn glyph_ttls() -> GlyphTtls {
@@ -427,6 +481,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_focused_or_recently_active_glyph_paths_are_live_candidates() {
+        let active = "/wt/active";
+        let recent = "/wt/recent";
+        let old = "/wt/old";
+        let since_active = std::collections::HashMap::from([
+            (recent.to_owned(), Duration::from_secs(60)),
+            (
+                old.to_owned(),
+                RECENT_GLYPH_ACTIVITY + Duration::from_secs(1),
+            ),
+        ]);
+        assert!(include_glyph_path(active, Some(active), &since_active));
+        assert!(include_glyph_path(recent, Some(active), &since_active));
+        assert!(!include_glyph_path(old, Some(active), &since_active));
+        assert!(!include_glyph_path(
+            "/wt/unknown",
+            Some(active),
+            &since_active
+        ));
+    }
+
+    #[test]
+    fn hidden_inactive_worktrees_skip_directory_checks() {
+        let active = "/wt/active";
+        let since_active =
+            std::collections::HashMap::from([("/wt/recent".to_owned(), Duration::from_secs(60))]);
+
+        assert!(!include_glyph_candidate(
+            "/wt/hidden",
+            false,
+            false,
+            Some(active),
+            &since_active
+        ));
+        assert!(include_glyph_candidate(
+            "/wt/visible",
+            true,
+            false,
+            Some(active),
+            &since_active
+        ));
+        assert!(include_glyph_candidate(
+            "/wt/agent",
+            false,
+            true,
+            Some(active),
+            &since_active
+        ));
+        assert!(include_glyph_candidate(
+            "/wt/recent",
+            false,
+            false,
+            Some(active),
+            &since_active
+        ));
+    }
+
+    #[test]
+    fn glyph_scan_budget_is_fixed_and_keeps_the_active_row() {
+        let paths: Vec<String> = (0..1_000)
+            .map(|index| format!("/repo/wt-{index}"))
+            .collect();
+        let selected = bound_glyph_scans(paths, Some("/repo/wt-999"));
+
+        assert_eq!(selected.len(), MAX_GLYPH_SCANS_PER_HYDRATION);
+        assert_eq!(selected[0], "/repo/wt-999");
+        assert_eq!(selected[1], "/repo/wt-0");
+    }
+
+    #[test]
     fn busy_ttl_is_strictly_greater_than_the_tick_and_zero_still_opts_out() {
         let tick = Duration::from_secs(5);
         let clamped = glyph_ttls_from(Some(5000), Some(1000), Duration::from_millis(300), tick);
@@ -668,6 +792,7 @@ mod tests {
             Duration::from_secs(5),
         );
         assert_eq!(ttls.safety, Duration::from_secs(600));
+        assert_eq!(ttls.busy, Duration::from_secs(30));
         let path = Path::new("/worktrees/warm");
         let stamp = warm_stamp(now, path, &ttls);
         let age = now.duration_since(stamp);

@@ -149,6 +149,10 @@ struct LinearIssue {
     #[serde(default)]
     labels: Option<LinearLabelList>,
     #[serde(default)]
+    attachments: Option<LinearAttachmentList>,
+    #[serde(default, rename = "inverseRelations")]
+    inverse_relations: Option<LinearIssueRelationList>,
+    #[serde(default)]
     branch_name: Option<String>,
     /// Date-only `YYYY-MM-DD` (Linear `dueDate`); absent when unset.
     #[serde(default)]
@@ -413,6 +417,18 @@ fn linear_issue_to_domain(li: LinearIssue) -> Result<Issue, IssueError> {
         status: map_state(li.state.as_ref()),
         priority: map_priority(li.priority),
         assignees: li.assignee.map(|u| u.name).into_iter().collect(),
+        blocked_by: li
+            .inverse_relations
+            .unwrap_or_default()
+            .nodes
+            .into_iter()
+            .filter(|relation| relation.relation_type == "blocks")
+            .filter_map(|relation| {
+                relation
+                    .issue
+                    .map(|issue| format!("linear:{}", issue.identifier))
+            })
+            .collect(),
         labels: li
             .labels
             .unwrap_or_default()
@@ -421,6 +437,20 @@ fn linear_issue_to_domain(li: LinearIssue) -> Result<Issue, IssueError> {
             .map(|l| l.name)
             .collect(),
         url: li.url,
+        integration_urls: li
+            .attachments
+            .unwrap_or_default()
+            .nodes
+            .into_iter()
+            .filter_map(|attachment| {
+                let url = attachment
+                    .url
+                    .split(['?', '#'])
+                    .next()?
+                    .trim_end_matches('/');
+                (!url.is_empty()).then(|| url.to_string())
+            })
+            .collect(),
         branch_hint: li.branch_name,
         updated_at_ms: parse_updated_at(&li.updated_at),
         due_at_ms: li.due_date.as_deref().and_then(super::parse_due_date_ms),
@@ -438,11 +468,73 @@ const ISSUE_FIELDS: &str = r#"
     priority
     assignee { name }
     labels { nodes { name } }
+    attachments { nodes { url } }
+    inverseRelations(first: 10) {
+        nodes { type issue { identifier } }
+        pageInfo { hasNextPage endCursor }
+    }
     branchName dueDate url updatedAt
 "#;
 
+// Mutations need to echo the fields used to verify writes, not the paged
+// blocker connection selected by list and detail reads.
+const ISSUE_MUTATION_FIELDS: &str = r#"
+    id identifier title description
+    state { type }
+    priority
+    assignee { name }
+    labels { nodes { name } }
+    attachments { nodes { url } }
+    branchName dueDate url updatedAt
+"#;
+
+#[derive(Deserialize, Default)]
+struct LinearAttachmentList {
+    #[serde(default)]
+    nodes: Vec<LinearAttachment>,
+}
+
+#[derive(Deserialize)]
+struct LinearAttachment {
+    url: String,
+}
+
+#[derive(Deserialize, Default)]
+struct LinearIssueRelationList {
+    #[serde(default)]
+    nodes: Vec<LinearIssueRelation>,
+    #[serde(default, rename = "pageInfo")]
+    page_info: Option<LinearPageInfo>,
+}
+
+#[derive(Deserialize)]
+struct LinearIssueRelation {
+    #[serde(rename = "type")]
+    relation_type: String,
+    issue: Option<LinearRelatedIssue>,
+}
+
+#[derive(Deserialize)]
+struct LinearRelatedIssue {
+    identifier: String,
+}
+
+#[derive(Deserialize)]
+struct LinearIssueRelations {
+    issue: LinearRelationDetail,
+}
+
+#[derive(Deserialize)]
+struct LinearRelationDetail {
+    #[serde(rename = "inverseRelations")]
+    inverse_relations: Option<LinearIssueRelationList>,
+}
+
 /// Linear's pagination arguments accept `1..=250`; `first: 0` is rejected.
 const MAX_PAGE_SIZE: usize = 250;
+/// Keep list/search fan-out within Linear's GraphQL complexity limit when each
+/// issue also selects a bounded first page of blocker relations.
+const MAX_ISSUE_PAGE_SIZE: usize = 100;
 const MAX_LIST_PAGES: usize = 20;
 
 struct PageReasons {
@@ -463,6 +555,9 @@ const LIST_REASONS: PageReasons = PageReasons {
     byte_cap: "Linear listing response byte cap reached",
 };
 
+const LIST_LIMIT_REASON: &str =
+    "Linear listing caller limit reached before the result was complete";
+
 const SEARCH_REASONS: PageReasons = PageReasons {
     deadline: "Linear search deadline reached",
     no_page_info: "Linear search omitted pagination metadata",
@@ -477,9 +572,9 @@ const SEARCH_REASONS: PageReasons = PageReasons {
 #[cfg(test)]
 fn page_size(limit: usize) -> usize {
     if limit == 0 {
-        MAX_PAGE_SIZE
+        MAX_ISSUE_PAGE_SIZE
     } else {
-        limit.min(MAX_PAGE_SIZE)
+        limit.min(MAX_ISSUE_PAGE_SIZE)
     }
 }
 
@@ -499,11 +594,23 @@ fn build_list_page_query(
         conditions.push(r#"assignee: { isMe: { eq: true } }"#.to_string());
     }
 
-    if !filter.statuses.is_empty() {
+    let statuses = if filter.statuses.is_empty() {
+        // The shared IssueFilter contract defines an empty status set as the
+        // active work queue. Never let the provider's unfiltered query include
+        // completed and canceled issues by default.
+        &[
+            IssueStatus::Backlog,
+            IssueStatus::Todo,
+            IssueStatus::InProgress,
+        ][..]
+    } else {
+        &filter.statuses
+    };
+    {
         // `WorkflowStateFilter.type` is a StringComparator: `in` is `[String!]`,
         // bare strings. Backlog expands to two types, so de-duplicate.
         let mut types: Vec<&str> = Vec::new();
-        for s in &filter.statuses {
+        for s in statuses {
             for t in status_to_state_types(*s) {
                 if !types.contains(t) {
                     types.push(t);
@@ -518,6 +625,20 @@ fn build_list_page_query(
         conditions.push(format!("state: {{ type: {{ in: [{types_str}] }} }}"));
     }
 
+    if let Some(project) = filter.project_id.as_deref() {
+        conditions.push(format!(
+            "project: {{ name: {{ eq: \"{}\" }} }}",
+            escape_graphql_str(project)
+        ));
+    }
+
+    if let Some(query) = filter.query.as_deref() {
+        conditions.push(format!(
+            "title: {{ containsIgnoreCase: \"{}\" }}",
+            escape_graphql_str(query)
+        ));
+    }
+
     if let Some(team_id) = team_id {
         let team_id = escape_graphql_str(team_id);
         conditions.push(format!(r#"team: {{ id: {{ eq: "{team_id}" }} }}"#));
@@ -530,7 +651,7 @@ fn build_list_page_query(
     if !conditions.is_empty() {
         args.push(format!("filter: {{ {} }}", conditions.join(", ")));
     }
-    args.push(format!("first: {}", first.clamp(1, MAX_PAGE_SIZE)));
+    args.push(format!("first: {}", first.clamp(1, MAX_ISSUE_PAGE_SIZE)));
     if let Some(cursor) = after {
         args.push(format!(r#"after: "{}""#, escape_graphql_str(cursor)));
     }
@@ -561,7 +682,7 @@ fn build_search_page_query(query: &str, after: Option<&str>, first: usize) -> St
                     pageInfo {{ hasNextPage endCursor }}
                 }}
             }}"#,
-        first.clamp(1, MAX_PAGE_SIZE),
+        first.clamp(1, MAX_ISSUE_PAGE_SIZE),
         after.as_deref().unwrap_or("")
     )
 }
@@ -577,7 +698,7 @@ fn build_create_mutation() -> String {
     format!(
         r#"mutation($title: String!, $priority: Int, $description: String, $teamId: String) {{
             issueCreate(input: {{ title: $title, priority: $priority, description: $description, teamId: $teamId }}) {{
-                issue {{ {ISSUE_FIELDS} }}
+                issue {{ {ISSUE_MUTATION_FIELDS} }}
             }}
         }}"#
     )
@@ -613,6 +734,67 @@ fn build_comments_page_query(identifier: &str, after: &str) -> String {
                 }}
             }} }}"#
     )
+}
+
+fn build_relations_page_query(identifier: &str, after: &str) -> String {
+    let identifier = escape_graphql_str(identifier);
+    let after = escape_graphql_str(after);
+    format!(
+        r#"query {{ issue(id: "{identifier}") {{
+                inverseRelations(first: {MAX_PAGE_SIZE}, after: "{after}") {{
+                    nodes {{ type issue {{ identifier }} }}
+                    pageInfo {{ hasNextPage endCursor }}
+                }}
+            }} }}"#
+    )
+}
+
+/// Read every page of an issue's inverse relations. Returning an error when
+/// Linear omits pagination metadata prevents a partial blocker list from being
+/// treated as a complete issue.
+async fn collect_relation_pages(
+    op: &mut TrackerHttpOperation<'_>,
+    identifier: &str,
+    mut page: LinearIssueRelationList,
+) -> Result<LinearIssueRelationList, IssueError> {
+    #[derive(Serialize)]
+    struct Vars {}
+
+    let mut all = std::mem::take(&mut page.nodes);
+    let mut seen_cursors = std::collections::HashSet::new();
+    for page_number in 0..MAX_LIST_PAGES {
+        let info = page.page_info.ok_or_else(|| {
+            IssueError::Parse("Linear blocker pagination incomplete: missing metadata".into())
+        })?;
+        if !info.has_next_page {
+            return Ok(LinearIssueRelationList {
+                nodes: all,
+                page_info: Some(info),
+            });
+        }
+        let cursor = info.end_cursor.ok_or_else(|| {
+            IssueError::Parse("Linear blocker pagination incomplete: missing end cursor".into())
+        })?;
+        if !seen_cursors.insert(cursor.clone()) {
+            return Err(IssueError::Parse(
+                "Linear blocker pagination incomplete: repeated cursor".into(),
+            ));
+        }
+        if page_number + 1 == MAX_LIST_PAGES {
+            return Err(IssueError::Parse(
+                "Linear blocker pagination incomplete: page cap reached".into(),
+            ));
+        }
+        let query = build_relations_page_query(identifier, &cursor);
+        let data: LinearIssueRelations = LinearBackend::gql(op, &query, Vars {}).await?;
+        page = data.issue.inverse_relations.ok_or_else(|| {
+            IssueError::Parse("Linear blocker page missing inverseRelations".into())
+        })?;
+        all.append(&mut page.nodes);
+    }
+    Err(IssueError::Parse(
+        "Linear blocker pagination incomplete: page cap reached".into(),
+    ))
 }
 
 /// One follow-up page of an issue's labels, after `after` (escaped like the
@@ -701,6 +883,7 @@ async fn collect_linear_pages<F>(
     op: &mut TrackerHttpOperation<'_>,
     limit: usize,
     reasons: &PageReasons,
+    limit_reason: Option<&'static str>,
     build_query: F,
 ) -> Result<Vec<Issue>, IssueError>
 where
@@ -714,9 +897,9 @@ where
     let mut seen_ids = std::collections::HashSet::new();
     for page in 0..MAX_LIST_PAGES {
         let first = if limit == 0 {
-            MAX_PAGE_SIZE
+            MAX_ISSUE_PAGE_SIZE
         } else {
-            limit.saturating_sub(all.len()).min(MAX_PAGE_SIZE)
+            limit.saturating_sub(all.len()).min(MAX_ISSUE_PAGE_SIZE)
         };
         if first == 0 {
             return Ok(all);
@@ -741,9 +924,16 @@ where
             Err(error) => return Err(error),
         };
         let page_info = data.issues.page_info;
-        let nodes = data
-            .issues
-            .nodes
+        let mut linear_issues = data.issues.nodes;
+        for issue in &mut linear_issues {
+            let first_relations = issue
+                .inverse_relations
+                .take()
+                .ok_or_else(|| IssueError::Parse("Linear issue omitted inverseRelations".into()))?;
+            issue.inverse_relations =
+                Some(collect_relation_pages(op, &issue.identifier, first_relations).await?);
+        }
+        let nodes = linear_issues
             .into_iter()
             .map(linear_issue_to_domain)
             .collect::<Result<Vec<_>, _>>()?;
@@ -753,16 +943,24 @@ where
                 .into_iter()
                 .filter(|issue| seen_ids.insert(issue.id.clone())),
         );
-        if limit > 0 && all.len() >= limit {
-            all.truncate(limit);
-            return Ok(all);
-        }
         let Some(info) = page_info else {
             return Err(IssueError::PartialList {
                 issues: all,
                 reason: reasons.no_page_info,
             });
         };
+        if limit > 0 && all.len() >= limit {
+            all.truncate(limit);
+            if info.has_next_page
+                && let Some(reason) = limit_reason
+            {
+                return Err(IssueError::PartialList {
+                    issues: all,
+                    reason,
+                });
+            }
+            return Ok(all);
+        }
         if !info.has_next_page {
             return Ok(all);
         }
@@ -814,9 +1012,13 @@ impl IssueBackend for LinearBackend {
             if let Some(team_id) = self.team_id.as_deref() {
                 ensure_dynamic_input(team_id)?;
             }
-            collect_linear_pages(&mut op, filter.limit, &LIST_REASONS, |after, first| {
-                build_list_page_query(filter, self.team_id.as_deref(), after, first)
-            })
+            collect_linear_pages(
+                &mut op,
+                filter.limit,
+                &LIST_REASONS,
+                Some(LIST_LIMIT_REASON),
+                |after, first| build_list_page_query(filter, self.team_id.as_deref(), after, first),
+            )
             .await
         })
     }
@@ -834,6 +1036,12 @@ impl IssueBackend for LinearBackend {
             let query = build_get_query(identifier);
             let data: LinearIssueWithComments = Self::gql(&mut op, &query, Vars {}).await?;
             let mut li = data.issue;
+            let first_relation_page =
+                li.issue.inverse_relations.take().ok_or_else(|| {
+                    IssueError::Parse("Linear issue omitted inverseRelations".into())
+                })?;
+            li.issue.inverse_relations =
+                Some(collect_relation_pages(&mut op, identifier, first_relation_page).await?);
             let first_label_info = li
                 .issue
                 .labels
@@ -947,9 +1155,8 @@ impl IssueBackend for LinearBackend {
                 #[serde(rename = "teamId", skip_serializing_if = "Option::is_none")]
                 team_id: Option<&'a str>,
             }
-            // The selection comes from ISSUE_FIELDS — the hand-duplicated copy
-            // that used to live here is how `assignees` survived the shared
-            // constant (THE-72).
+            // The write-specific shared selection avoids duplicating the
+            // fields that used to let `assignees` survive (THE-72).
             let vars = Vars {
                 title: &draft.title,
                 priority: priority_to_int(draft.priority),
@@ -1026,7 +1233,7 @@ impl IssueBackend for LinearBackend {
             let query = format!(
                 r#"mutation {{
                 issueUpdate(id: "{identifier}", input: {{ {fields_str} }}) {{
-                    issue {{ {ISSUE_FIELDS} }}
+                issue {{ {ISSUE_MUTATION_FIELDS} }}
                 }}
             }}"#
             );
@@ -1084,10 +1291,49 @@ impl IssueBackend for LinearBackend {
             let mut op = http.operation();
             op.prepare().await?;
             ensure_dynamic_input(query_str)?;
-            collect_linear_pages(&mut op, limit, &SEARCH_REASONS, |after, first| {
+            collect_linear_pages(&mut op, limit, &SEARCH_REASONS, None, |after, first| {
                 build_search_page_query(query_str, after, first)
             })
             .await
+        })
+    }
+
+    fn has_team_key<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<bool, IssueError>> {
+        Box::pin(async move {
+            #[derive(Serialize)]
+            struct Vars<'a> {
+                key: &'a str,
+            }
+            #[derive(Deserialize)]
+            struct Team {
+                id: String,
+                key: String,
+            }
+            #[derive(Deserialize)]
+            struct Teams {
+                nodes: Vec<Team>,
+            }
+            #[derive(Deserialize)]
+            struct Data {
+                teams: Teams,
+            }
+
+            let http = self.http()?;
+            let mut op = http.operation();
+            op.prepare().await?;
+            ensure_dynamic_input(key)?;
+            let query = concat!(
+                "query($key: String!) { teams(filter: { key: { eq: $key } }) ",
+                "{ nodes { id key } } }"
+            );
+            let data: Data = Self::gql(&mut op, query, Vars { key }).await?;
+            Ok(data.teams.nodes.iter().any(|team| {
+                team.key.eq_ignore_ascii_case(key)
+                    && self
+                        .team_id
+                        .as_deref()
+                        .is_none_or(|team_id| team.id == team_id)
+            }))
         })
     }
 }
@@ -1171,6 +1417,45 @@ mod tests {
         let query = build_get_query("ABC-1");
         assert!(query.contains("labels { pageInfo { hasNextPage endCursor } }"));
         assert!(query.contains("comments(first: 250)"));
+    }
+
+    #[test]
+    fn list_query_pushes_down_team_project_query_and_status_filters() {
+        let query = build_list_query(
+            &IssueFilter {
+                statuses: vec![IssueStatus::Backlog],
+                project_id: Some("Runtime Security & Host Architecture".into()),
+                query: Some("sandbox".into()),
+                ..Default::default()
+            },
+            Some("THE"),
+        );
+        assert!(query.contains(r#"team: { id: { eq: "THE" } }"#), "{query}");
+        assert!(
+            query.contains(r#"project: { name: { eq: "Runtime Security & Host Architecture" } }"#),
+            "{query}"
+        );
+        assert!(
+            query.contains(r#"title: { containsIgnoreCase: "sandbox" }"#),
+            "{query}"
+        );
+        assert!(
+            query.contains(r#"state: { type: { in: ["backlog", "triage"] } }"#),
+            "{query}"
+        );
+    }
+
+    #[test]
+    fn list_query_defaults_to_active_statuses() {
+        let query = build_list_query(&IssueFilter::default(), Some("THE"));
+        assert!(
+            query.contains(
+                r#"state: { type: { in: ["backlog", "triage", "unstarted", "started"] } }"#
+            ),
+            "{query}"
+        );
+        assert!(!query.contains("completed"), "{query}");
+        assert!(!query.contains("canceled"), "{query}");
     }
 
     #[test]
@@ -1389,6 +1674,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_issue_maps_linear_blockers() {
+        let mut issue = issue_with_label_page();
+        issue["data"]["issue"]["inverseRelations"] = json!({
+            "nodes": [
+                {"type": "blocks", "issue": {"identifier": "THE-2874"}},
+                {"type": "related", "issue": {"identifier": "THE-3000"}},
+                {"type": "blocks", "issue": null}
+            ],
+            "pageInfo": {"hasNextPage": false, "endCursor": null}
+        });
+        let (result, queries) = run_get(vec![
+            issue,
+            json!({"data": {"issue": {"labels": {
+                "nodes": [],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}}}),
+        ])
+        .await;
+        let detail = result.unwrap();
+        assert_eq!(detail.issue.blocked_by, ["linear:THE-2874"]);
+        assert!(queries[0].contains("inverseRelations(first: 10)"));
+        assert!(queries[0].contains("issue { identifier }"));
+    }
+
+    #[tokio::test]
+    async fn get_issue_reads_blocker_on_second_relation_page() {
+        let mut issue = issue_with_label_page();
+        issue["data"]["issue"]["inverseRelations"] = json!({
+            "nodes": [{"type": "related", "issue": {"identifier": "THE-3000"}}],
+            "pageInfo": {"hasNextPage": true, "endCursor": "r-1"}
+        });
+        let (result, queries) = run_get(vec![
+            issue,
+            json!({"data": {"issue": {"inverseRelations": {
+                "nodes": [{"type": "blocks", "issue": {"identifier": "THE-2874"}}],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}}}),
+            json!({"data": {"issue": {"labels": {
+                "nodes": [],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}}}),
+        ])
+        .await;
+        let detail = result.unwrap();
+        assert_eq!(detail.issue.blocked_by, ["linear:THE-2874"]);
+        assert_eq!(queries.len(), 3);
+        assert!(queries[1].contains(r#"inverseRelations(first: 250, after: "r-1")"#));
+    }
+
+    #[tokio::test]
     async fn get_issue_label_page_failure_keeps_first_page() {
         let (result, queries) = run_get(vec![
             issue_with_label_page(),
@@ -1411,6 +1746,10 @@ mod tests {
             "priority": 2,
             "assignee": null,
             "labels": {"nodes": []},
+            "inverseRelations": {
+                "nodes": [],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            },
             "branchName": null,
             "dueDate": null,
             "url": format!("https://linear.app/acme/issue/ABC-{n}"),
@@ -1527,6 +1866,56 @@ mod tests {
         (result, queries)
     }
 
+    #[tokio::test]
+    async fn list_issues_maps_linear_blockers() {
+        let mut item = list_item(1);
+        item["inverseRelations"] = json!({"nodes": [
+            {"type": "blocks", "issue": {"identifier": "THE-2874"}},
+            {"type": "related", "issue": {"identifier": "THE-3000"}}
+        ], "pageInfo": {"hasNextPage": false, "endCursor": null}});
+        let (result, queries) = run_list(
+            1,
+            vec![json!({"data": {"issues": {
+                "nodes": [item],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}})],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        let issues = result.unwrap();
+        assert_eq!(issues[0].blocked_by, ["linear:THE-2874"]);
+        assert!(queries[0].contains("inverseRelations(first: 10)"));
+        assert!(queries[0].contains("issue { identifier }"));
+    }
+
+    #[tokio::test]
+    async fn list_issues_reads_blocker_on_second_relation_page() {
+        let mut item = list_item(1);
+        item["inverseRelations"] = json!({
+            "nodes": [{"type": "related", "issue": {"identifier": "THE-3000"}}],
+            "pageInfo": {"hasNextPage": true, "endCursor": "r-1"}
+        });
+        let (result, queries) = run_list(
+            1,
+            vec![
+                json!({"data": {"issues": {
+                    "nodes": [item],
+                    "pageInfo": {"hasNextPage": false, "endCursor": null}
+                }}}),
+                json!({"data": {"issue": {"inverseRelations": {
+                    "nodes": [{"type": "blocks", "issue": {"identifier": "THE-2874"}}],
+                    "pageInfo": {"hasNextPage": false, "endCursor": null}
+                }}}}),
+            ],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        let issues = result.unwrap();
+        assert_eq!(issues[0].blocked_by, ["linear:THE-2874"]);
+        assert_eq!(queries.len(), 2);
+        assert!(queries[1].contains(r#"inverseRelations(first: 250, after: "r-1")"#));
+    }
+
     async fn update_with_echoed_issue(issue: serde_json::Value) -> Result<Issue, IssueError> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1619,14 +2008,14 @@ mod tests {
                         .unwrap()
                         .push(request["query"].as_str().unwrap().to_string());
                     let call = route_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let (nodes, end_cursor) = if call == 0 {
-                        (vec![list_item(1), list_item(2)], "cursor-1")
+                    let (nodes, end_cursor, has_next) = if call == 0 {
+                        (vec![list_item(1), list_item(2)], "cursor-1", true)
                     } else {
-                        (vec![list_item(3)], "cursor-2")
+                        (vec![list_item(3)], "cursor-2", false)
                     };
                     let payload = json!({"data": {"issues": {
                         "nodes": nodes,
-                        "pageInfo": {"hasNextPage": true, "endCursor": end_cursor}
+                        "pageInfo": {"hasNextPage": has_next, "endCursor": end_cursor}
                     }}});
                     let mut response =
                         (StatusCode::OK, Body::from(payload.to_string())).into_response();
@@ -1758,7 +2147,7 @@ mod tests {
         .await;
         assert_eq!(result.unwrap().len(), 1);
         assert_eq!(queries.len(), 1);
-        assert!(queries[0].contains("first: 250"), "{}", queries[0]);
+        assert!(queries[0].contains("first: 100"), "{}", queries[0]);
     }
 
     #[tokio::test]
@@ -1800,7 +2189,7 @@ mod tests {
     async fn list_dedupes_before_counting_the_limit() {
         let responses = vec![
             json!({"data":{"issues":{"nodes":[list_item(1),list_item(2)],"pageInfo":{"hasNextPage":true,"endCursor":"cursor-1"}}}}),
-            json!({"data":{"issues":{"nodes":[list_item(2),list_item(3)],"pageInfo":{"hasNextPage":true,"endCursor":"cursor-2"}}}}),
+            json!({"data":{"issues":{"nodes":[list_item(2),list_item(3)],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}),
             json!({"data":{"issues":{"nodes":[list_item(4)],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}),
         ];
         let (result, queries) =
@@ -1813,6 +2202,37 @@ mod tests {
         assert_eq!(numbers, ["ABC-1", "ABC-2", "ABC-3"]);
         assert_eq!(queries.len(), 2);
         assert!(queries[1].contains("first: 1,"), "{}", queries[1]);
+    }
+
+    #[tokio::test]
+    async fn list_reports_partial_when_caller_limit_hides_another_page() {
+        let response = json!({"data":{"issues":{"nodes":[list_item(1),list_item(2)],"pageInfo":{"hasNextPage":true,"endCursor":"cursor-1"}}}});
+        let (result, queries) = run_list(
+            2,
+            vec![response],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        match result {
+            Err(IssueError::PartialList { issues, reason }) => {
+                assert_eq!(issues.len(), 2);
+                assert_eq!(reason, super::LIST_LIMIT_REASON);
+            }
+            other => panic!("expected a partial listing at the caller limit, got {other:?}"),
+        }
+        assert_eq!(queries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_at_limit_is_complete_when_provider_has_no_more_pages() {
+        let response = json!({"data":{"issues":{"nodes":[list_item(1),list_item(2)],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
+        let (result, _) = run_list(
+            2,
+            vec![response],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        assert_eq!(result.unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -2147,6 +2567,7 @@ mod tests {
             "priority": 2,
             "assignee": { "name": "Fox Mulder" },
             "labels": { "nodes": [{ "name": "feature" }] },
+            "attachments": { "nodes": [{ "url": "https://github.com/acme/repo/pull/42" }] },
             "branchName": "abc-123-ship-it",
             "url": "https://linear.app/x/issue/ABC-123",
             "updatedAt": "1970-01-01T00:00:04Z"
@@ -2162,6 +2583,10 @@ mod tests {
         assert_eq!(issue.priority, IssuePriority::High);
         assert_eq!(issue.assignees, vec!["Fox Mulder".to_string()]);
         assert_eq!(issue.labels, vec!["feature".to_string()]);
+        assert_eq!(
+            issue.integration_urls,
+            vec!["https://github.com/acme/repo/pull/42".to_string()]
+        );
         assert_eq!(issue.branch_hint.as_deref(), Some("abc-123-ship-it"));
         assert_eq!(issue.updated_at_ms, 4000);
     }

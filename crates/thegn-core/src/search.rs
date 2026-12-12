@@ -12,7 +12,7 @@
 //! [`SearchEngine::append_async_matches`] / [`SearchEngine::finish_async_results`]
 //! install the streamed results.
 
-use neo_frizbee::{Config, match_list};
+use neo_frizbee::{Config, Matcher};
 use regex::RegexBuilder;
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -44,8 +44,6 @@ pub enum SearchScope {
     Worktree,
     /// All worktrees in the active workspace.
     Workspace,
-    /// Every worktree in every open workspace (the entire profile).
-    Profile,
 }
 
 impl SearchScope {
@@ -56,19 +54,17 @@ impl SearchScope {
             SearchScope::Tab => "tab",
             SearchScope::Worktree => "worktree",
             SearchScope::Workspace => "workspace",
-            SearchScope::Profile => "profile",
         }
     }
 
-    /// Cycle to the next wider scope (wraps from Workspace → Pane). `Profile`
-    /// is not part of the cycle (the variant stays; a stray one re-enters at Pane).
+    /// Cycle to the next wider scope (wraps from Workspace → Pane).
     #[must_use]
     pub fn widen(self, pane_id: u32) -> SearchScope {
         match self {
             SearchScope::Pane(_) => SearchScope::Tab,
             SearchScope::Tab => SearchScope::Worktree,
             SearchScope::Worktree => SearchScope::Workspace,
-            SearchScope::Workspace | SearchScope::Profile => SearchScope::Pane(pane_id),
+            SearchScope::Workspace => SearchScope::Pane(pane_id),
         }
     }
 
@@ -80,7 +76,6 @@ impl SearchScope {
             SearchScope::Tab => SearchScope::Pane(pane_id),
             SearchScope::Worktree => SearchScope::Tab,
             SearchScope::Workspace => SearchScope::Worktree,
-            SearchScope::Profile => SearchScope::Workspace,
         }
     }
 }
@@ -208,11 +203,46 @@ pub struct SearchEngine {
     max_results: usize,
     mode: MatchMode,
     options: MatchOptions,
+    filter: SearchFilter,
+    agent_panes: Vec<u32>,
     total: usize,
     error: Option<String>,
     refine: Option<RefineCache>,
     #[cfg(test)]
     scanned: usize,
+}
+
+/// Category selected in the history search overlay. Command filtering requires
+/// OSC 133 prompt marks and is therefore represented by the UI as unavailable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SearchFilter {
+    /// Search every retained history line.
+    #[default]
+    All,
+    /// Search lines identified by common error text or agent error signatures.
+    Errors,
+    /// Search only panes listed in the agent pane set.
+    Agents,
+}
+
+impl SearchFilter {
+    fn allows(self, pane_id: u32, line: &str, agent_panes: &[u32]) -> bool {
+        match self {
+            Self::All => true,
+            Self::Agents => agent_panes.contains(&pane_id),
+            Self::Errors => is_error_line(line),
+        }
+    }
+}
+
+fn is_error_line(line: &str) -> bool {
+    static SIGNATURES: std::sync::LazyLock<crate::agent_error::AgentErrorSignatures> =
+        std::sync::LazyLock::new(crate::agent_error::AgentErrorSignatures::defaults);
+    let lower = line.to_ascii_lowercase();
+    ["error:", "error[", "failed", "failure", "fatal:", "panic:"]
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+        || crate::agent_error::classify_error_line(line, &SIGNATURES).is_some()
 }
 
 impl SearchEngine {
@@ -225,6 +255,8 @@ impl SearchEngine {
             max_results: max_results.max(1),
             mode: MatchMode::default(),
             options: MatchOptions::default(),
+            filter: SearchFilter::All,
+            agent_panes: Vec::new(),
             total: 0,
             error: None,
             refine: None,
@@ -239,6 +271,43 @@ impl SearchEngine {
 
     pub fn options(&self) -> MatchOptions {
         self.options
+    }
+
+    /// Current category filter.
+    pub fn filter(&self) -> SearchFilter {
+        self.filter
+    }
+
+    /// Pane ids currently included by the agent category filter.
+    pub fn agent_panes(&self) -> &[u32] {
+        &self.agent_panes
+    }
+
+    /// Change the category and synchronously rescore the current sources.
+    pub fn set_filter(
+        &mut self,
+        filter: SearchFilter,
+        agent_panes: &[u32],
+        sources: &[SearchSource<'_>],
+    ) {
+        self.filter = filter;
+        self.agent_panes.clear();
+        self.agent_panes.extend_from_slice(agent_panes);
+        self.refine = None;
+        self.selected = 0;
+        self.recompute(sources, &|| false);
+    }
+
+    /// Change the category without scoring; a worker can scan the next request.
+    pub fn queue_filter(&mut self, filter: SearchFilter, agent_panes: &[u32]) {
+        self.filter = filter;
+        self.agent_panes.clear();
+        self.agent_panes.extend_from_slice(agent_panes);
+        self.refine = None;
+        self.selected = 0;
+        self.matches.clear();
+        self.total = 0;
+        self.error = None;
     }
 
     /// Switch match mode; re-scores against `sources`.
@@ -433,17 +502,22 @@ impl SearchEngine {
             .collect();
 
         // Flatten every source line, keeping back-references.
+        let filter = self.filter;
+        let agent_panes = &self.agent_panes;
         let flat: Vec<FlatLine<'_>> = sources
             .iter()
             .flat_map(|&(pane_id, label, buf)| {
                 let n = buf.len();
-                buf.iter().enumerate().map(move |(idx, line)| {
+                buf.iter().enumerate().filter_map(move |(idx, line)| {
+                    if !filter.allows(pane_id, line, agent_panes) {
+                        return None;
+                    }
                     // `line_times` is kept parallel to `lines`, so the stamp is
                     // there for every index this iterator yields; falling back
                     // to `now` rather than skipping keeps a real line from
                     // vanishing out of the results.
                     let captured_at = buf.captured_at(idx).unwrap_or_else(SystemTime::now);
-                    (pane_id, idx, line, label, n - 1 - idx, captured_at)
+                    Some((pane_id, idx, line, label, n - 1 - idx, captured_at))
                 })
             })
             .collect();
@@ -602,7 +676,8 @@ impl SearchEngine {
                         }
                         let hay: Vec<&str> = lines.iter().map(|f| f.2).collect();
                         let base = chunk * CANCEL_STRIDE;
-                        for m in match_list(&trimmed, &hay, &Config::default()) {
+                        let mut matcher = Matcher::new(trimmed.as_str(), &Config::default());
+                        for m in matcher.match_list(&hay) {
                             hits.push((base + m.index as usize, m.score as u32, None));
                         }
                     }
@@ -663,6 +738,43 @@ mod tests {
         SearchEngine::new(scope, 1_000)
     }
 
+    #[test]
+    fn category_filters_restrict_error_lines_and_agent_panes() {
+        let shell = buf_from(&[
+            "cargo test",
+            "test output",
+            "error[E0308]: mismatched types",
+        ]);
+        let agent = buf_from(&["assistant working", "FAILED: request timed out"]);
+        let sources = [(1, "shell", &shell), (2, "agent", &agent)];
+
+        let mut search = engine(SearchScope::Worktree);
+        search.set_filter(SearchFilter::Errors, &[], &sources);
+        assert_eq!(
+            search
+                .matches()
+                .iter()
+                .map(|m| m.line.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "error[E0308]: mismatched types",
+                "FAILED: request timed out"
+            ]
+        );
+
+        search.set_filter(SearchFilter::Agents, &[2], &sources);
+        assert_eq!(
+            search
+                .matches()
+                .iter()
+                .map(|m| m.line.as_str())
+                .collect::<Vec<_>>(),
+            // Newest line first within a pane.
+            ["FAILED: request timed out", "assistant working"]
+        );
+        assert!(search.matches().iter().all(|m| m.pane_id == 2));
+    }
+
     fn reference_matches(
         query: &str,
         mode: MatchMode,
@@ -714,7 +826,8 @@ mod tests {
                 }
                 MatchMode::Fuzzy => {
                     let hay: Vec<&str> = flat.iter().map(|f| f.2).collect();
-                    for m in match_list(&trimmed, &hay, &Config::default()) {
+                    let mut matcher = Matcher::new(trimmed.as_str(), &Config::default());
+                    for m in matcher.match_list(&hay) {
                         hits.push((m.index as usize, m.score as u32, None));
                     }
                 }
@@ -753,7 +866,7 @@ mod tests {
         assert_eq!(SearchScope::Pane(id).widen(id), SearchScope::Tab);
         assert_eq!(SearchScope::Tab.widen(id), SearchScope::Worktree);
         assert_eq!(SearchScope::Worktree.widen(id), SearchScope::Workspace);
-        // Profile is skipped: Workspace wraps to Pane.
+        // Workspace wraps to Pane; there is no separate profile scope.
         assert_eq!(SearchScope::Workspace.widen(id), SearchScope::Pane(id));
     }
 
@@ -767,15 +880,14 @@ mod tests {
     }
 
     #[test]
-    fn scope_labels_are_non_empty() {
-        for scope in [
-            SearchScope::Pane(0),
-            SearchScope::Tab,
-            SearchScope::Worktree,
-            SearchScope::Workspace,
-            SearchScope::Profile,
+    fn scopes_have_the_user_facing_labels() {
+        for (scope, label) in [
+            (SearchScope::Pane(0), "pane"),
+            (SearchScope::Tab, "tab"),
+            (SearchScope::Worktree, "worktree"),
+            (SearchScope::Workspace, "workspace"),
         ] {
-            assert!(!scope.label().is_empty());
+            assert_eq!(scope.label(), label);
         }
     }
 
@@ -1222,17 +1334,17 @@ mod tests {
     }
 
     #[test]
-    fn scope_cycle_has_no_profile() {
+    fn scope_cycle_wraps_without_a_profile_scope() {
         let mut s = SearchScope::Pane(1);
-        for _ in 0..8 {
+        for _ in 0..4 {
             s = s.widen(1);
-            assert_ne!(s, SearchScope::Profile);
         }
+        assert_eq!(s, SearchScope::Pane(1));
         let mut s = SearchScope::Pane(1);
-        for _ in 0..8 {
+        for _ in 0..4 {
             s = s.narrow(1);
-            assert_ne!(s, SearchScope::Profile);
         }
+        assert_eq!(s, SearchScope::Pane(1));
     }
 
     #[test]

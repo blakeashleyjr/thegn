@@ -16,9 +16,10 @@
 //!   the cache. This is the cross-process path (default `[daemon] enabled =
 //!   true` — daemon and host are separate processes).
 //!
-//! `collect_attention` only reads; it walks the cache once per hydration
-//! pass and groups by worktree, so a worktree is `agent_error_active` iff at
-//! least one of its sessions has `error_active = true`.
+//! `collect_attention` only reads; it checks the worktree-keyed active-session
+//! index, so a worktree is `agent_error_active` iff at least one of its
+//! sessions has `error_active = true`. Entry mutations update that index as
+//! sessions are added, cleared, reattributed, or replaced by a new owner.
 //!
 //! The cache is process-global (`OnceLock<Mutex<…>>`) so neither the
 //! subscription bridge nor `collect_attention` have to thread the handle
@@ -51,7 +52,13 @@ pub struct AgentErrorEntry {
     pub error_active: bool,
 }
 
-type Cache = Mutex<HashMap<String, AgentErrorEntry>>;
+#[derive(Default)]
+struct AgentErrorCache {
+    entries: HashMap<String, AgentErrorEntry>,
+    active_by_worktree: HashMap<String, usize>,
+}
+
+type Cache = Mutex<AgentErrorCache>;
 
 struct RefreshTarget {
     tx: tokio::sync::mpsc::UnboundedSender<RefreshKind>,
@@ -60,7 +67,37 @@ struct RefreshTarget {
 
 fn cell() -> &'static Cache {
     static CELL: OnceLock<Cache> = OnceLock::new();
-    CELL.get_or_init(|| Mutex::new(HashMap::new()))
+    CELL.get_or_init(|| Mutex::new(AgentErrorCache::default()))
+}
+
+fn remove_entry(cache: &mut AgentErrorCache, session: &str) -> Option<AgentErrorEntry> {
+    let entry = cache.entries.remove(session)?;
+    if entry.error_active
+        && let Some(worktree) = entry.worktree.as_ref()
+    {
+        let remove_worktree = if let Some(count) = cache.active_by_worktree.get_mut(worktree) {
+            *count = (*count).saturating_sub(1);
+            *count == 0
+        } else {
+            false
+        };
+        if remove_worktree {
+            cache.active_by_worktree.remove(worktree);
+        }
+    }
+    Some(entry)
+}
+
+fn insert_entry(cache: &mut AgentErrorCache, session: String, entry: AgentErrorEntry) {
+    if entry.error_active
+        && let Some(worktree) = entry.worktree.as_ref()
+    {
+        *cache
+            .active_by_worktree
+            .entry(worktree.clone())
+            .or_default() += 1;
+    }
+    cache.entries.insert(session, entry);
 }
 
 fn refresh_target() -> &'static Mutex<Option<RefreshTarget>> {
@@ -107,7 +144,8 @@ pub fn set_for(owner: &str, session: &str, worktree: Option<String>, error_activ
         // A stream from an older daemon generation can still have buffered
         // Activity frames when a replacement connection has installed its
         // snapshot. Never let that late frame reclaim the newer entry.
-        if g.get(session)
+        if g.entries
+            .get(session)
             .is_some_and(|existing| existing.owner != owner)
         {
             false
@@ -116,13 +154,15 @@ pub fn set_for(owner: &str, session: &str, worktree: Option<String>, error_activ
             // agent that keeps emitting the same error banner can otherwise
             // produce a cache write per chunk. Same-key + same-value is a
             // no-op for the reader.
-            if let Some(existing) = g.get(session)
+            if let Some(existing) = g.entries.get(session)
                 && existing.worktree == worktree
                 && existing.error_active == error_active
             {
                 false
             } else {
-                g.insert(
+                remove_entry(&mut g, session);
+                insert_entry(
+                    &mut g,
                     session.to_string(),
                     AgentErrorEntry {
                         owner: owner.to_string(),
@@ -163,13 +203,19 @@ pub fn replace_owner(
         .collect();
     let changed = if let Ok(mut g) = cell().lock() {
         let old: HashMap<_, _> = g
+            .entries
             .iter()
             .filter(|(_, entry)| entry.owner == owner)
             .map(|(session, entry)| (session.clone(), entry.clone()))
             .collect();
         let changed = old != next;
-        g.retain(|_, entry| entry.owner != owner);
-        g.extend(next);
+        for session in old.keys() {
+            remove_entry(&mut g, session);
+        }
+        for (session, entry) in next {
+            remove_entry(&mut g, &session);
+            insert_entry(&mut g, session, entry);
+        }
         changed
     } else {
         false
@@ -182,8 +228,11 @@ pub fn replace_owner(
 /// Drop one session only when it still belongs to this bridge generation.
 pub fn clear_for(owner: &str, session: &str) {
     let changed = if let Ok(mut g) = cell().lock() {
-        if g.get(session).is_some_and(|entry| entry.owner == owner) {
-            g.remove(session);
+        if g.entries
+            .get(session)
+            .is_some_and(|entry| entry.owner == owner)
+        {
+            remove_entry(&mut g, session);
             true
         } else {
             false
@@ -200,9 +249,16 @@ pub fn clear_for(owner: &str, session: &str) {
 /// ends. A newer connection has a different owner and is left untouched.
 pub fn clear_owner(owner: &str) {
     let changed = if let Ok(mut g) = cell().lock() {
-        let before = g.len();
-        g.retain(|_, entry| entry.owner != owner);
-        before != g.len()
+        let sessions: Vec<String> = g
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.owner == owner)
+            .map(|(session, _)| session.clone())
+            .collect();
+        for session in &sessions {
+            remove_entry(&mut g, session);
+        }
+        !sessions.is_empty()
     } else {
         false
     };
@@ -224,10 +280,7 @@ pub fn clear(session: &str) {
 pub fn worktree_has_error(wt_path: &str) -> bool {
     cell()
         .lock()
-        .map(|g| {
-            g.values()
-                .any(|e| e.worktree.as_deref() == Some(wt_path) && e.error_active)
-        })
+        .map(|g| g.active_by_worktree.contains_key(wt_path))
         .unwrap_or(false)
 }
 
@@ -237,7 +290,7 @@ pub fn worktree_has_error(wt_path: &str) -> bool {
 #[cfg(test)]
 pub fn clear_all() {
     if let Ok(mut g) = cell().lock() {
-        g.clear();
+        *g = AgentErrorCache::default();
     }
 }
 
@@ -306,6 +359,36 @@ mod tests {
         // A different worktree, even with active sessions, is unaffected.
         set("s3", Some("/wt/b".into()), true);
         assert!(worktree_has_error("/wt/b"));
+        clear_all();
+    }
+
+    /// Attention reads a worktree-keyed index, so unrelated pane sessions do
+    /// not add work to each score lookup. Multiple active sessions keep the
+    /// key live until the last one is cleared.
+    #[test]
+    fn attention_lookup_uses_worktree_index_with_many_sessions() {
+        let _serial = test_lock();
+        clear_all();
+        for index in 0..128 {
+            set(
+                &format!("session-{index}"),
+                Some(format!("/wt/{index}")),
+                true,
+            );
+        }
+        set("target-one", Some("/wt/target".into()), true);
+        set("target-two", Some("/wt/target".into()), true);
+
+        assert_eq!(
+            cell().lock().unwrap().active_by_worktree.len(),
+            129,
+            "one index entry per worktree regardless of pane count"
+        );
+        assert!(worktree_has_error("/wt/target"));
+        clear("target-one");
+        assert!(worktree_has_error("/wt/target"));
+        clear("target-two");
+        assert!(!worktree_has_error("/wt/target"));
         clear_all();
     }
 

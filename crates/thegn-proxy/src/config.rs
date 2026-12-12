@@ -154,6 +154,7 @@ fn expand_backend(p: &ProviderEntry, model: &str, priority: &mut Vec<Backend>) {
     let keys = resolve_keys(p);
     let wire = match p.kind {
         thegn_core::config_model_proxy::ModelProviderKind::Anthropic => Wire::Anthropic,
+        thegn_core::config_model_proxy::ModelProviderKind::AzureOpenai => Wire::AzureOpenAi,
         _ => Wire::OpenAi, // openai and openai-compat (reserved kinds already dropped)
     };
     let rate = RatePolicy {
@@ -169,6 +170,7 @@ fn expand_backend(p: &ProviderEntry, model: &str, priority: &mut Vec<Backend>) {
         name: p.name.clone(),
         key_id,
         base_url: p.base_url.clone(),
+        api_version: p.api_version.clone(),
         model: model.to_string(),
         api_key,
         wire,
@@ -317,6 +319,7 @@ mod tests {
         assert_eq!(lanes[0].api_key, "secret-value");
         assert_eq!(lanes[0].wire, Wire::OpenAi);
         assert_eq!(pc.auto_tiers.len(), 1);
+        // SAFETY: serialized within this test; no other test reads BUILD_K1.
         unsafe { std::env::remove_var("BUILD_K1") };
     }
 
@@ -380,10 +383,12 @@ mod tests {
 
     #[test]
     fn resolve_ref_env_and_file() {
+        // SAFETY: nextest runs each test in its own process; RR_ENV is read only here.
         unsafe { std::env::set_var("RR_ENV", "v") };
         assert_eq!(resolve_ref("env:RR_ENV").as_deref(), Some("v"));
         assert_eq!(resolve_ref("env:MISSING_VAR_XYZ"), None);
         assert_eq!(resolve_ref("sk-literal"), None); // raw literal ignored
+        // SAFETY: nextest runs each test in its own process; RR_ENV is read only here.
         unsafe { std::env::remove_var("RR_ENV") };
     }
 }

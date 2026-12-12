@@ -9,6 +9,26 @@ worktrees.
 
 ## Requirements
 
+### Requirement: Byte-exact persistent bridge stdout
+
+The persistent bridge SHALL preserve captured stdout bytes in its response
+alongside any display-text view. Git metadata readers SHALL consume the
+byte-exact stream and reject absent, malformed, oversized, or truncated byte
+payloads before parsing; they MUST NOT parse lossy replacement text.
+
+#### Scenario: Git metadata contains non-UTF-8 bytes
+
+- **WHEN** bridged Git returns stdout containing bytes that are not valid UTF-8
+- **THEN** the bridge response preserves those bytes exactly and the Git text
+  parser returns an explicit decode error rather than accepting replacement
+  characters
+
+#### Scenario: Bridge response lacks the byte protocol
+
+- **WHEN** a Git metadata read receives an old or malformed bridge response
+- **THEN** the read fails as unavailable and does not parse the display-text
+  field as metadata
+
 ### Requirement: GitBackend trait with native-first reads
 
 Git operations SHALL go through the `GitBackend` trait; the read engine SHALL be selected by `[git] backend` (`auto` = the gix-native provider with CLI fallback, `gix`, or `cli`), obtained by host code from one shared handle rather than constructed per call site; reads MUST prefer the gix-native provider for speed and MUST fall back to the git CLI when the native path is missing or errors. The sidebar glyph reads (dirty, ahead/behind, branch, numstat diffs) SHALL be a `GitBackend` method so the selection governs the hot path too, with the native engine batching them over a bridged connection. Both engines SHALL implement `Probe` and appear in `thegn doctor`.
@@ -43,6 +63,26 @@ Mutating git operations SHALL be performed via the git CLI to match git's exact 
 
 - **WHEN** a write operation (e.g. commit, branch creation) is invoked
 - **THEN** it is executed through the git CLI
+
+### Requirement: Tracked-file hydration parses NUL-framed paths strictly
+
+Tracked-file hydration SHALL request `git ls-files -z --deduplicate` and accept
+only a complete, bounded sequence of unique, nonempty NUL-terminated paths.
+Deduplication handles multiple index stages for one conflicted pathname. It
+SHALL reject malformed records and paths that the UTF-8 panel surface cannot
+carry losslessly; it MUST NOT replace invalid bytes or treat malformed output
+as a partial file list.
+
+#### Scenario: Tracked paths contain line delimiters
+
+- **WHEN** `git ls-files -z` reports a tracked path containing a newline
+- **THEN** hydration retains it as one path record
+
+#### Scenario: The panel cannot represent a native path
+
+- **WHEN** a tracked path is not valid UTF-8 or the record stream is malformed
+- **THEN** hydration reports the file list unavailable with an explicit error
+  instead of substituting bytes or returning a partial list
 
 ### Requirement: git is the source of truth for worktrees
 
@@ -86,10 +126,17 @@ thegn SHALL surgically strip a stray `core.worktree` from a main checkout's shar
 
 ### Requirement: Serialize concurrent git mutations with a cross-process lock
 
-Mutating git operations SHALL take an advisory `flock` on `<git-common>/thegn-git.lock` so concurrent thegn/agent processes on the same repo serialize their writes, while reads remain lock-free.
+Mutating git operations SHALL take an advisory `flock` on `<git-common>/thegn-git.lock` so concurrent thegn/agent processes on the same repo serialize their writes, while reads remain lock-free. A required mutation SHALL fail closed when lock acquisition or repository identity validation fails. A logical multi-step operation SHALL hold one bounded mutation transaction across its observations, planning, commands, recovery, and cleanup; nested helpers on the same thread and repository SHALL reuse that transaction.
 The push, fetch-all, remote branch delete and tag push operations SHALL run
 outside the lock. A non-current local fast-forward SHALL take the lock only
 for the local ref update. Pull SHALL remain a single locked operation.
+
+Integration candidate selection may happen before confirmation, but after a
+selected fold starts, one common-directory transaction SHALL span pre-fold
+observations, candidate snapshotting, gate worktree preparation and execution,
+source and target validation, compare-and-swap publication, checkout resync,
+and queue projection. Git ref compare-and-swap remains necessary because
+ordinary Git processes do not honor the thegn advisory lock.
 
 #### Scenario: Two writers serialize
 
@@ -97,10 +144,34 @@ for the local ref update. Pull SHALL remain a single locked operation.
 - **THEN** they acquire the lock in turn rather than clobbering the shared
   index/refs
 
+#### Scenario: Selected integration fold holds one transaction
+
+- **WHEN** a CLI or in-app selected fold begins after confirmation
+- **THEN** lock acquisition and repository identity validation must succeed
+  before pre-fold observations, and the same common-directory transaction is
+  held through gate preparation/execution/cleanup, ref publication, checkout
+  resync, and queue projection
+- **AND** a lock or identity failure refuses the fold before it mutates Git
+
 #### Scenario: Reads are not blocked
 
 - **WHEN** a git read runs concurrently with a mutation
 - **THEN** the read proceeds without taking the lock
+
+### Requirement: Rebase outcomes require readable interactive sequencer state
+
+Interactive rebase outcome classification SHALL fail closed when a required
+sequencer marker is unreadable or when apply-backend rebase or `git am` state
+is present. An absent interactive marker SHALL NOT imply `Done` while another
+sequencer owns repository state. thegn SHALL give recovery guidance without
+automatically continuing or aborting uncertain state.
+
+#### Scenario: Unrelated sequencer state follows a successful command
+
+- **WHEN** interactive rebase classification sees a successful Git result
+  while an apply-backend or `git am` marker is present
+- **THEN** it reports an error with manual recovery guidance instead of
+  reporting `Done`
 
 #### Scenario: A slow push does not block local mutations
 

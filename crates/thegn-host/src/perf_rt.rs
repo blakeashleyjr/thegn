@@ -494,4 +494,53 @@ mod tests {
             assert_eq!(rollup.worker_unparks_per_s, 0.0);
         }
     }
+
+    #[test]
+    fn injected_worker_block_is_visible_as_task_enqueue_to_start_wait() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        const INJECTED_BLOCK: Duration = Duration::from_millis(150);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("build isolated one-worker runtime");
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let blocker = runtime.spawn(async move {
+            ready_tx
+                .send(())
+                .expect("test is still preparing the marker task");
+            release_rx
+                .recv()
+                .expect("test releases the injected worker block");
+            // Deliberately occupy the only worker to create a known runtime
+            // availability delay. This is not Tokio's native schedule-latency
+            // histogram.
+            std::thread::sleep(INJECTED_BLOCK);
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocking task is ready to receive the release");
+
+        let enqueued_at = Instant::now();
+        let (started_tx, started_rx) = mpsc::channel();
+        let marker = runtime.spawn(async move {
+            started_tx
+                .send(Instant::now())
+                .expect("test is still waiting for the marker task");
+        });
+        release_tx.send(()).expect("blocking task is waiting");
+        let started_at = started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("marker task starts after the worker is released");
+        let observed_wait = started_at.duration_since(enqueued_at);
+
+        assert!(
+            observed_wait >= INJECTED_BLOCK - Duration::from_millis(25),
+            "known worker block should appear in enqueue-to-start wall time: injected={INJECTED_BLOCK:?}, observed={observed_wait:?}"
+        );
+        runtime.block_on(blocker).expect("blocking task joins");
+        runtime.block_on(marker).expect("marker task joins");
+    }
 }

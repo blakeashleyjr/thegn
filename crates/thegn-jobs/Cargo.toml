@@ -1,0 +1,18 @@
+[package]
+name = "thegn-jobs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Runtime queue and durable shard execution for Thegn Jobs"
+
+[lints]
+workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+thegn-lease = { path = "../thegn-lease" }
+
+[dev-dependencies]
+tempfile.workspace = true

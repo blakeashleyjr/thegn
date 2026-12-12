@@ -12,7 +12,10 @@ actions: [open-usage]
 thegn can track how much of each AI coding account's rate limit you have spent,
 when it resets, and warn you before you run out. It reads state the harnesses
 already wrote to disk — **thegn never asks for, stores, or transmits an API
-key.** Turn the whole thing off with `[usage] enabled = false`.
+key.** Usage tracking is off by default, including on the stable channel. Set
+`[usage] enabled = true` to opt in; while it is off, thegn does not poll, scan
+transcripts, or read credential files. You can turn it off again with
+`[usage] enabled = false`.
 
 Three surfaces show the same data, and the same `[usage] warn_percent` /
 `crit_percent` thresholds colour all three — a window that is amber on the
@@ -20,13 +23,16 @@ gauge is amber in the overlay and the panel too:
 
 - **The statusbar gauge** — `◔ 87% 2h14m`: the single most-consumed window
   across every tracked account, green under 75%, amber past it, red past 90%.
-  With more than one account it also names the one that is peaking. Click it, or
-  select it and press Enter, to open the overlay.
+  It names the provider when all visible accounts use one provider, and names
+  the peaking account when several accounts are visible. Click it, or select it
+  and press Enter, to open the overlay.
 - **`Alt-u`** (or the palette's _AI account usage_, action `open-usage`) opens
-  the overlay: accounts listed **worst first** — the account nearest a limit at
-  the top — with one aligned line per limit carrying its bar, the used percent
-  and the `resets in …` countdown, the identity facts summarised on one line
-  below the numbers, and a legend on the last row.
+  the overlay: accounts grouped in `[usage] providers` order, with each
+  provider's accounts sorted by highest usage first. Every reported window has
+  a 24-cell bar, percent, reset countdown, and identity facts. Stale rows are
+  dimmed and marked with their last successful fetch age. When every Claude
+  account is consent-off, the group collapses to one banner explaining how to
+  enable live fetch.
 - **System ▸ Usage** in the panel is the docked version. It widens: at the
   resting width one row per account showing its worst limit, at half width
   every limit, and at full width the account's identity as a single facts line
@@ -34,15 +40,24 @@ gauge is amber in the overlay and the panel too:
   `7-day window`, `5-hour window` — rather than provider shorthand. `r`
   re-gathers now instead of waiting out the poll interval.
 
-The ordering is by how close each account is to a limit, so the list is a
-ranking, not a fixed roster: an account that heats up moves to the top.
+Accounts stay grouped in provider order, while the accounts within each group
+sort by usage and state; a hotter account moves to the top of its group.
+Press `t` in the overlay to show or hide accounts listed in `[usage] hidden`
+for this session. Entries can be account labels or credential-home paths; the
+list is not changed by the toggle. When live fetch is off, press `n` in the
+overlay to review and confirm the one-time consent. Choosing `y` saves
+`usage.allow_network = true` and starts a refresh; `n` leaves configuration
+unchanged.
+
+Empty discovery and disabled usage have explicit messages instead of looking
+like a failed refresh.
 
 ## Several accounts on one machine
 
 Both Codex and Claude Code locate their _entire_ credential home from a single
 environment variable — `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. That is how one
 machine comes to hold many logins side by side: thegn's own
-[account switcher](configuration.md) works by pointing those variables at
+[[configuration|account switcher]] works by pointing those variables at
 different directories, and Claude Code's profile convention parks them under
 `~/.claude-profiles/`. Two accounts that resolve to the same credential
 directory are refused rather than treated as separate logins. This includes
@@ -91,25 +106,65 @@ it excludes one home, it doesn't say where the harness lives.
 
 ## Where the numbers come from
 
-**Codex** publishes its rate-limit snapshot to disk, in the newest
-`~/.codex/sessions/**/rollout-*.jsonl` — the same numbers `/status` shows. It is
-read offline, with no network access at all, and carries its own cumulative token
-counters.
+**Codex** usage comes from the documented `account/rateLimits/read` RPC of the
+local `codex app-server`. thegn selects the app-server account with that
+account's configured `CODEX_HOME`; it does not inspect Codex credentials or
+contact OpenAI itself. Signed-out, missing, or unavailable app-server data is
+shown as unknown. OpenAI documents app-server authentication for local and
+open-source apps, not commercial or hosted services.
 
-**Claude** and **Antigravity** publish no window state to disk. Their windows
-require one lightweight authenticated request per account, using the OAuth token
-already sitting in the credential home. Because that uses your existing login,
-`[usage] allow_network` defaults to `false`: no request is made until you set it
-to `true`, and until then every Claude account reads _unavailable_ because there
-is genuinely nothing local to read.
+**Claude** usage comes from the documented Claude Code status-line JSON. A
+status-line command receives the session JSON on stdin. Configure that command
+to save its input as
+`$CLAUDE_CONFIG_DIR/.thegn/claude-statusline.json` (or
+`~/.claude/.thegn/claude-statusline.json` for the default home). The tracker
+reads `rate_limits.five_hour` and `rate_limits.seven_day` from that snapshot;
+each may be absent, and windows whose reset time has passed are ignored. The
+snapshot appears only after Claude Code's first API response. Missing or
+unusable snapshots show unknown headroom.
 
-A row that can't be read says why: _not logged in_, _token expired_, _network
-off_, _no sessions_. Accounts are independent, so one failing never hides the
-rest.
+For example, point Claude Code's `statusLine.command` at a script like this to
+save each documented JSON input while keeping the status line visible:
+
+```sh
+#!/bin/sh
+snapshot_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.thegn"
+mkdir -p "$snapshot_dir" || exit 1
+snapshot_tmp="$snapshot_dir/claude-statusline.json.tmp"
+cat > "$snapshot_tmp" || exit 1
+mv "$snapshot_tmp" "$snapshot_dir/claude-statusline.json" || exit 1
+printf 'Claude usage snapshot saved\n'
+```
+
+`[usage] allow_network` defaults to `false`. It enables the Codex app-server
+quota query, the Antigravity token request, and the unsupported Claude OAuth
+fallback only when no usable status-line snapshot exists. For Claude, the
+fallback sends the saved token to
+`api.anthropic.com` once per usage poll (at least 60 seconds apart). Anthropic
+restricts subscription OAuth to native apps and does not permit third parties
+to route subscription credentials for users. Press `n` in the overlay to open
+the multiline consent prompt; `y` explicitly accepts, while Enter, `n`, or Esc
+leaves consent off. The prompt names both token destinations, the polling
+cadence, and the Anthropic restriction before the token is read.
+The findings behind these choices are recorded in the
+[usage source review](https://github.com/blakeashleyjr/thegn/blob/main/docs/usage-source-review.md).
+
+`[usage] hidden` is a list of account labels or credential-home paths excluded
+from the overlay and statusbar badge. It defaults to `[]`. Press `t` in the
+overlay to reveal or hide those accounts for the current session without
+changing the saved list.
+
+Unavailable rows distinguish consent, sign-in, and source availability. Claude
+with no usable status-line snapshot and consent off remains unknown without
+reading its credential file. Codex reports unknown when the local app-server is
+missing, signed out, or cannot return rate limits. Accounts are independent, so
+one unavailable source never hides the rest.
 
 Polling runs off the event loop on `[usage] poll_interval_secs` (default 300,
 floored at 60), on the blocking pool, so it never touches the event loop. A poll
-that returns unchanged numbers repaints nothing.
+that returns unchanged numbers repaints nothing. If a poll fails for an account
+that has a successful snapshot, its last windows stay visible, dimmed, with the
+failure reason and `as of <age> ago`; the next successful poll replaces them.
 
 ## Warnings
 
@@ -145,12 +200,14 @@ coarser number and are labelled as such.
 
 ## From the command line
 
-`thegn usage [--json] [--tokens]` prints the same per-account snapshot the
-overlay shows, without the UI. The default is an aligned table: provider,
-account, plan, state, the busiest window's `used %`, and its reset countdown
-(an unavailable account shows its note instead). It gathers exactly as the UI
-does, so `[usage] enabled` and `[usage] allow_network` apply; there is no
-separate live-fetch flag.
+`thegn usage [--json] [--tokens]` prints an offline per-account snapshot for
+scripts and terminals. The default is an aligned table: provider, account,
+plan, state, the busiest window's `used %`, and its reset countdown (an
+unavailable account shows its note instead). `[usage] enabled` applies; the
+command is always offline regardless of `[usage] allow_network`. It reads
+locally available usage sources and does not send saved credentials to
+provider endpoints. Providers whose usage is only available from a live
+endpoint are reported as unavailable.
 
 `--tokens` appends the host-wide token totals, with `(floor: N transcripts
 skipped)` when the transcript cap was hit and the totals are a lower bound.
@@ -159,7 +216,9 @@ skipped)` when the transcript cap was hit and the totals are a lower bound.
 `windows[]` of `label` / `used_pct` / `resets_at`) and `tokens`. With
 `[usage] enabled = false` the command prints
 `usage tracking is off ([usage] enabled = false)` (JSON: `enabled: false`,
-empty `accounts`) and exits 0.
+empty `accounts`) and exits 0. JSON includes account identifiers (`email`,
+`org`) and the credential-home path (`home`); treat it as private machine and
+account metadata. It does not include credentials or transcript contents.
 
 ## Model-proxy spend
 
@@ -182,13 +241,15 @@ and the daemon's `/stats` endpoint serves — one calculation, three surfaces.
 
 While thegn's UI runs, it supervises the proxy. Editing `[model_proxy]` applies
 on config reload: `enabled = false` stops the proxy it is supervising, enabling
-starts it, and any other change restarts it. Requests in flight during a restart
-are cut and retried by the agent's client. If a reload moves `listen` to an
-address held by a foreign or incompatible listener, or the proxy secret cannot
-be read, the running proxy stays at its old address while the supervisor
-retries on its normal backoff. The reason is logged once per change under
-`thegn::proxy`; it is not shown in the UI. Keeping the same `listen` address
-does not trigger this check.
+starts it, and any other change restarts it. The daemon uses graceful shutdown
+when restarting, so accepted requests can finish against the old process's
+configuration. If a reload moves `listen` to an address held by a foreign or
+incompatible listener, the running proxy stays at its old address while the
+supervisor retries on its normal backoff. If the replacement fails after
+shutdown, the supervisor attempts to restore the last working configuration.
+Reload failures are logged under `thegn::proxy`; they are not shown in the UI.
+Keeping the same `listen` address does not trigger the foreign-listener
+preflight.
 
 Only metadata is ever recorded: route, backend, model, token counts (including
 prompt-cache reads/writes), cost, and timings — **never any prompt or response
@@ -218,7 +279,7 @@ and month to date, split per backend/model. Costs the proxy computed from its
 price table are estimates, and the popup says so; a request with usage but no
 known price is not counted and the popup notes how many. With the model proxy
 disabled, or nothing recorded, there is no AI spend and the meter shows VM burn
-only. See [bars](bars.md).
+only. See [[bars]].
 
 ## MCP tools
 
@@ -248,6 +309,23 @@ worktree-bound route tokens, so an MCP caller needs `git`. A Lead never gets
 either: it lands only through a rule's land step or an owner approval, so a
 Lead-confined `merge_add` or `merge_drain` is refused whatever its scopes.
 Rules the Lead writes may only notify or open sessions.
+
+### Worktrees and merge queue
+
+The regular `thegn mcp serve` endpoint also exposes these tools when their
+scope is granted. `worktrees_create`, `merge_add`, and `merge_drain` require
+`git`; a server's configured scope ceiling and the `--scopes` argument both
+apply, so a caller cannot grant itself more authority by changing a tool call.
+
+| Tool                        | Scope   | What it does                                     |
+| --------------------------- | ------- | ------------------------------------------------ |
+| `worktrees_list`            | `read`  | List registered worktrees                        |
+| `worktrees_sandbox_profile` | `read`  | Read a worktree's pinned sandbox profile         |
+| `worktrees_open`            | `write` | Queue a focus request for a workspace            |
+| `worktrees_create`          | `git`   | Create a worktree through the daemon             |
+| `merge_list`                | `read`  | List the merge queue for a worktree's repository |
+| `merge_add`                 | `git`   | Enqueue a worktree's branch                      |
+| `merge_drain`               | `git`   | Start the merge-queue drain for a repository     |
 
 ### The overview reply
 
@@ -371,7 +449,7 @@ A Lead token is confined whatever its scopes. In short:
   notifications, approvals requests, its own rules and reading the merge queue
   work as their scopes say.
 
-The full list is in [sandboxing](sandboxing.md#what-the-lead-may-ask-the-daemon-to-do).
+The full list is in [[sandboxing]].
 
 To debug the wiring, `thegn mcp wire --lead` writes `mcp.json` and prints its
 path without starting anything. Because it mints a new token, a Lead that is

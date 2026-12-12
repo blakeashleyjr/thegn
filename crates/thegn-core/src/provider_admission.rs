@@ -606,6 +606,7 @@ pub fn provider_table_warnings(cfg: &crate::config::Config) -> Vec<String> {
         let p = &env.provider;
         let provider = p.provider.trim().to_ascii_lowercase();
         if !p.login_homes.is_empty()
+            && env.placement != crate::config::PlacementMode::AgentOnly
             && (provider.is_empty() || env.placement != crate::config::PlacementMode::Provider)
         {
             warnings.push(format!(
@@ -654,7 +655,9 @@ pub fn provider_table_warnings(cfg: &crate::config::Config) -> Vec<String> {
                 ));
             }
         }
-        if env.placement != crate::config::PlacementMode::Provider {
+        if env.placement != crate::config::PlacementMode::Provider
+            && env.placement != crate::config::PlacementMode::AgentOnly
+        {
             warnings.push(format!(
                 "env.{env_name}.provider.provider: env.{env_name} has a provider table but placement is \"{}\"; add placement = \"provider\" or it runs locally",
                 env.placement.as_str()
@@ -1263,7 +1266,7 @@ pub(crate) fn decode_base64(raw: &str) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
     let chunks = bytes.len() / 4;
-    for (index, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let last = index + 1 == chunks;
         let padding = chunk.iter().rev().take_while(|byte| **byte == b'=').count();
         if padding > 2 || (padding > 0 && !last) {

@@ -62,6 +62,7 @@ mod tests {
             error_detail,
             location: "local".to_owned(),
             agent_attempts: 0,
+            isolated: false,
         }
     }
 
@@ -125,6 +126,20 @@ mod tests {
         let plain = row(None);
         let value = serde_json::to_value(&plain).unwrap();
         assert!(value["identity_drift"].is_null());
+    }
+
+    #[test]
+    fn identity_drift_decodes_recorded_hold() {
+        let candidate = row(Some(candidate_drift_detail("candidate tip changed")));
+        assert_eq!(candidate.identity_drift(), Some("candidate tip changed"));
+
+        let checkout = row(Some(worktree_drift_detail("checkout branch changed")));
+        assert_eq!(checkout.identity_drift(), Some("checkout branch changed"));
+
+        assert_eq!(
+            row(Some("candidate unreadable: timeout".into())).identity_drift(),
+            None
+        );
     }
 
     #[test]

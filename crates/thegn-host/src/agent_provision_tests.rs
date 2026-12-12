@@ -1,7 +1,13 @@
-use super::{ProvisionedSandbox, provision_guard_for_ensure_result, static_tunnel_refusal};
+use super::{
+    ProvisionOutcome, ProvisionedSandbox, finish_provisioning_with_rollback, nix_egress_hint,
+    provision_guard_for_ensure_result, static_tunnel_refusal,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use thegn_core::config::{SandboxProfile, VpnConfig, VpnProviderKind};
+use thegn_core::config::{
+    EnvProviderConfig, EnvProviderKind, SandboxEgress, SandboxProfile, VpnConfig, VpnProviderKind,
+};
+use thegn_core::envplan::{ProvisionStep, StepKind};
 use thegn_core::sandbox::{RefusalClass, TUNNEL_ONLY_REFUSAL};
 
 #[test]
@@ -57,6 +63,205 @@ fn provision_guard_destroy_failure_does_not_panic() {
     );
 
     drop(guard);
+}
+
+struct FailingSeedTransport;
+
+impl crate::provider_git::SeedTransport for FailingSeedTransport {
+    fn sh(&self, script: &str) -> anyhow::Result<(i32, String)> {
+        if script.contains("TG-SEED-ERROR") {
+            Ok((
+                70,
+                "TG-SEED-ERROR:clone\nCould not read missing-parent".to_string(),
+            ))
+        } else {
+            Ok((0, String::new()))
+        }
+    }
+
+    fn write(&self, _path: &str, _bytes: &[u8]) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn label(&self) -> String {
+        "seed failure test".to_string()
+    }
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "test fixture command")]
+fn failed_seed_destroys_the_sandbox_created_for_provisioning() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let root = tempfile::tempdir().unwrap();
+    let worktree = root.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let mut git = thegn_core::util::git_cmd(&worktree);
+    git.args(["init", "-q", "-b", "lane"]);
+    assert!(git.status().unwrap().success());
+    let mut git = thegn_core::util::git_cmd(&worktree);
+    git.args([
+        "-c",
+        "commit.gpgsign=false",
+        "config",
+        "user.name",
+        "Seed Test",
+    ]);
+    assert!(git.status().unwrap().success());
+    let mut git = thegn_core::util::git_cmd(&worktree);
+    git.args([
+        "-c",
+        "commit.gpgsign=false",
+        "config",
+        "user.email",
+        "seed@example.invalid",
+    ]);
+    assert!(git.status().unwrap().success());
+    std::fs::write(worktree.join("seed.txt"), "seed\n").unwrap();
+    let mut git = thegn_core::util::git_cmd(&worktree);
+    git.args(["add", "seed.txt"]);
+    assert!(git.status().unwrap().success());
+    let mut git = thegn_core::util::git_cmd(&worktree);
+    git.args(["-c", "commit.gpgsign=false", "commit", "-q", "-m", "seed"]);
+    assert!(git.status().unwrap().success());
+
+    let destroyed = Arc::new(AtomicUsize::new(0));
+    let destroyed_name = Arc::new(Mutex::new(None));
+    let on_destroy = Arc::clone(&destroyed);
+    let on_destroy_name = Arc::clone(&destroyed_name);
+    let result = {
+        let _created = provision_guard_for_ensure_result(
+            true,
+            "fresh-sandbox".to_string(),
+            Box::new(move |name| {
+                on_destroy.fetch_add(1, Ordering::SeqCst);
+                *on_destroy_name
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(name.to_string());
+                Ok(())
+            }),
+        )
+        .expect("a sandbox created by ensure_exists must receive a rollback guard");
+        crate::provider_git::seed_from_bundle_with(
+            &FailingSeedTransport,
+            worktree.to_str().unwrap(),
+            "/workspace",
+            "lane",
+        )
+    };
+
+    let error = result.expect_err("the forced seed failure must fail provisioning");
+    assert!(format!("{error:#}").contains("TG-SEED-ERROR:clone"));
+    assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *destroyed_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        Some("fresh-sandbox".to_string())
+    );
+}
+
+#[test]
+fn provision_failure_rollback_destroys_the_new_sandbox_once() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_destroy = Arc::clone(&calls);
+    let guard = provision_guard_for_ensure_result(
+        true,
+        "sandbox-created-here".to_string(),
+        Box::new(move |name| {
+            assert_eq!(name, "sandbox-created-here");
+            calls_for_destroy.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }),
+    )
+    .expect("the sandbox was created by this attempt");
+
+    let Err(error) =
+        finish_provisioning_with_rollback(Err(anyhow::anyhow!("Install Nix failed")), Some(guard))
+    else {
+        panic!("failed provisioning remains an error");
+    };
+
+    assert!(format!("{error:#}").contains("was destroyed"));
+    assert!(format!("{error:#}").contains("Install Nix failed"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn successful_provisioning_keeps_the_new_sandbox() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_destroy = Arc::clone(&calls);
+    let guard = provision_guard_for_ensure_result(
+        true,
+        "sandbox-created-here".to_string(),
+        Box::new(move |_| {
+            calls_for_destroy.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }),
+    );
+
+    finish_provisioning_with_rollback(Ok(ProvisionOutcome::ready(None)), guard)
+        .expect("successful provisioning keeps the sandbox");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn nix_provisioning_under_vercel_deny_names_egress_keys_and_hosts() {
+    let pc = EnvProviderConfig {
+        provider: "vercel".into(),
+        ..EnvProviderConfig::default()
+    };
+    let plan = [ProvisionStep {
+        id: "nix".into(),
+        label: "Install Nix".into(),
+        kind: StepKind::Exec(String::new()),
+    }];
+
+    let hint = nix_egress_hint(EnvProviderKind::Vercel, &pc, &plan)
+        .expect("deny egress blocks Nix network requirements");
+    for expected in [
+        "[env.<name>.provider]",
+        "`egress`",
+        "egress_allow",
+        "nixos.org",
+        "cache.nixos.org",
+        "releases.nixos.org",
+        "github.com",
+    ] {
+        assert!(hint.contains(expected), "missing {expected} in {hint}");
+    }
+}
+
+#[test]
+fn nix_provisioning_egress_hint_respects_allow_all_and_non_nix_plans() {
+    let mut pc = EnvProviderConfig {
+        provider: "vercel".into(),
+        egress: SandboxEgress::AllowAll,
+        ..EnvProviderConfig::default()
+    };
+    let plan = [ProvisionStep {
+        id: "nix".into(),
+        label: "Install Nix".into(),
+        kind: StepKind::Exec(String::new()),
+    }];
+    assert!(nix_egress_hint(EnvProviderKind::Vercel, &pc, &plan).is_none());
+
+    pc.egress = SandboxEgress::Deny;
+    pc.egress_allow = vec![
+        "nixos.org".into(),
+        "cache.nixos.org".into(),
+        "releases.nixos.org".into(),
+        "github.com".into(),
+    ];
+    assert!(nix_egress_hint(EnvProviderKind::Vercel, &pc, &plan).is_none());
+
+    pc.egress_allow.clear();
+    let non_nix_plan = [ProvisionStep {
+        id: "workspace".into(),
+        label: "Prepare workspace".into(),
+        kind: StepKind::Exec(String::new()),
+    }];
+    assert!(nix_egress_hint(EnvProviderKind::Vercel, &pc, &non_nix_plan).is_none());
 }
 
 #[test]

@@ -6,16 +6,37 @@ TBD - created by archiving change add-remote-image-paste. Update Purpose after a
 
 ## Requirements
 
+### Requirement: Copy keys use the active selection
+
+The `copy-pane` action SHALL copy the current mouse selection when it belongs
+to the focused pane. When there is no selection for the focused pane, it SHALL
+copy that pane's visible screen. The selection highlight SHALL clear after the
+copy action, and any other keypress SHALL continue to clear it before the key
+action runs, except `n`/`N` during an active search walk, which SHALL move the
+highlight to the next or previous search hit.
+
+#### Scenario: Copy a selected range with a key binding
+
+- **WHEN** the user selects text in the focused pane and invokes `copy-pane`
+- **THEN** the selected text is sent through the normal copy destinations,
+  including OSC 52, the system clipboard, and the default register
+
+#### Scenario: Copy the visible screen without a selection
+
+- **WHEN** the user invokes `copy-pane` with no selection in the focused pane
+- **THEN** the pane's visible screen is sent through the normal copy destinations
+
 ### Requirement: Pasting a clipboard image drops a file and pastes its path
 
 When an explicit paste action finds an image (and no text) on the system
 clipboard, thegn SHALL read the image once via the platform clipboard tools
-(PNG interchange), write it to a drop location as a generated-name file, and
-paste the file's absolute path into the focused pane through the existing
-bracketed-paste hardening. For a pane whose worktree is **local**, the drop
-location is thegn's local paste directory; for a pane whose worktree is
-**remote**, the bytes SHALL stream over the worktree's existing ssh control
-channel (multiplexed `SshTarget`/`GitLoc` transport — no scp/sftp dependency)
+(PNG interchange), fully decode and validate it as a PNG within bounded
+dimensions and decoder allocation, write it to a drop location as a
+generated-name file, and paste the file's absolute path into the focused pane
+through the existing bracketed-paste hardening. For a pane whose worktree is
+**local**, the drop location is thegn's local paste directory. For a pane whose
+worktree is **remote**, the bytes SHALL stream over the worktree's existing
+ssh control channel (multiplexed `SshTarget`/`GitLoc` transport — no scp/sftp dependency)
 into a confined remote drop directory, and the **remote** path is pasted.
 Filenames MUST be thegn-generated (clipboard-supplied metadata is never
 used); the whole read/transfer flow MUST run off the event loop with the
@@ -26,6 +47,12 @@ security hazard; the file drop is the mechanism. Text paste behavior is
 unchanged, and text wins when both are present (a dedicated paste-image
 action covers that case). A transfer or read failure SHALL surface as a
 status message naming the cause — never silently dropped.
+
+An unavailable platform clipboard reader SHALL produce a status message that
+identifies image paste as unavailable and lists the supported platform reader
+tools. Invalid PNG data SHALL be refused before any drop file is written or
+bytes are sent to a remote worktree, with the decode failure shown in the
+status message.
 
 #### Scenario: Screenshot into a remote agent pane
 
@@ -47,6 +74,12 @@ status message naming the cause — never silently dropped.
   clipboard (or the platform clipboard tool is missing)
 - **THEN** nothing is written or sent, and a status message names what was
   missing
+
+#### Scenario: Malformed clipboard data is refused
+
+- **WHEN** the clipboard tool returns bytes that are not a valid PNG
+- **THEN** nothing is written or sent, and the status message reports that the
+  clipboard PNG is invalid
 
 ### Requirement: Image paste is explicit, size-capped, and never logged
 

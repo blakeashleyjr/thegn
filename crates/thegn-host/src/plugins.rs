@@ -294,7 +294,13 @@ fn report_poll_start_failure(
     true
 }
 
-type Sessions = Arc<Mutex<BTreeMap<String, ResidentSession>>>;
+#[derive(Debug)]
+struct OwnedSession<T> {
+    generation: SessionGen,
+    session: T,
+}
+
+type Sessions = Arc<Mutex<BTreeMap<String, OwnedSession<ResidentSession>>>>;
 type Disabled = Arc<Mutex<std::collections::BTreeSet<String>>>;
 
 const RESPAWN_IDLE_WAIT: Duration = Duration::from_secs(60);
@@ -308,6 +314,52 @@ struct RespawnState<P> {
 struct RespawnTimers<P> {
     state: Mutex<RespawnState<P>>,
     cv: Condvar,
+}
+
+#[derive(Default)]
+struct RetryTimers {
+    next_id: AtomicU64,
+    pending: Mutex<BTreeMap<String, RetryTimer>>,
+}
+
+struct RetryTimer {
+    id: u64,
+    cancel: tokio::sync::oneshot::Sender<()>,
+}
+
+impl RetryTimers {
+    fn replace(&self, plugin: &str) -> (u64, tokio::sync::oneshot::Receiver<()>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (cancel, canceled) = tokio::sync::oneshot::channel();
+        if let Some(previous) =
+            lock(&self.pending).insert(plugin.to_string(), RetryTimer { id, cancel })
+        {
+            let _ = previous.cancel.send(());
+        }
+        (id, canceled)
+    }
+
+    fn cancel(&self, plugin: &str) {
+        if let Some(timer) = lock(&self.pending).remove(plugin) {
+            let _ = timer.cancel.send(());
+        }
+    }
+
+    fn close(&self) {
+        for timer in std::mem::take(&mut *lock(&self.pending)).into_values() {
+            let _ = timer.cancel.send(());
+        }
+    }
+
+    fn finish(&self, plugin: &str, id: u64) -> bool {
+        let mut pending = lock(&self.pending);
+        if pending.get(plugin).is_some_and(|timer| timer.id == id) {
+            pending.remove(plugin);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl<P> Default for RespawnTimers<P> {
@@ -380,19 +432,29 @@ struct RespawnCtx {
 fn respawn_now(plugin: LoadedPlugin, ctx: &RespawnCtx) {
     let id = plugin.spec.manifest.id.as_str().to_string();
     let mut session_gen = None;
-    let writer = match thegn_svc::plugin::resolve_launch_env(&plugin, &ctx.state_anchor) {
-        Ok(env) => match spawn_session(&ctx.supervisor, &plugin, &env, &ctx.tx, &ctx.waker) {
+    let writer = match thegn_svc::plugin::resolve_launch(&plugin, &ctx.state_anchor) {
+        Ok(launch) => match spawn_session(&ctx.supervisor, &plugin, &launch, &ctx.tx, &ctx.waker) {
             Ok((session, generation)) => {
                 let writer = session.writer();
-                if let Err(session) =
-                    admit_unless_stopped(&ctx.sessions, &ctx.stop.flag, id.clone(), session)
-                {
-                    session.kill();
-                    return;
+                let replaced = match admit_session(
+                    &ctx.sessions,
+                    &ctx.stop.flag,
+                    id.clone(),
+                    generation,
+                    session,
+                ) {
+                    Ok(replaced) => replaced,
+                    Err(session) => {
+                        session.kill();
+                        return;
+                    }
+                };
+                if let Some(replaced) = replaced {
+                    replaced.session.kill();
                 }
                 let disabled = lock(&ctx.disabled).contains(&id);
                 if disabled {
-                    if let Some(session) = lock(&ctx.sessions).remove(&id) {
+                    if let Some(session) = remove_session(&ctx.sessions, &id, generation) {
                         session.kill();
                     }
                     return;
@@ -422,7 +484,10 @@ fn respawn_now(plugin: LoadedPlugin, ctx: &RespawnCtx) {
         writer,
     }) {
         tracing::debug!(target: "thegn::plugin", plugin = %id, %error, "plugin loop is gone before respawn publish; closing the respawned session");
-        if admitted && let Some(session) = lock(&ctx.sessions).remove(&id) {
+        if admitted
+            && let Some(session) =
+                session_gen.and_then(|generation| remove_session(&ctx.sessions, &id, generation))
+        {
             session.kill();
         }
         return;
@@ -522,18 +587,44 @@ impl LateResultGuard {
 
 /// Admit a live session only while shutdown has not begun. Checking under the
 /// same lock used by shutdown makes insertion atomic with the final drain.
-fn admit_unless_stopped<T>(
-    map: &Mutex<BTreeMap<String, T>>,
+fn admit_session<T>(
+    map: &Mutex<BTreeMap<String, OwnedSession<T>>>,
     stop: &AtomicBool,
     id: String,
+    generation: SessionGen,
     value: T,
-) -> Result<(), T> {
+) -> Result<Option<OwnedSession<T>>, T> {
     let mut map = lock(map);
-    if stop.load(Ordering::SeqCst) {
+    if stop.load(Ordering::SeqCst)
+        || map
+            .get(&id)
+            .is_some_and(|current| current.generation >= generation)
+    {
         Err(value)
     } else {
-        map.insert(id, value);
-        Ok(())
+        Ok(map.insert(
+            id,
+            OwnedSession {
+                generation,
+                session: value,
+            },
+        ))
+    }
+}
+
+fn remove_session<T>(
+    map: &Mutex<BTreeMap<String, OwnedSession<T>>>,
+    id: &str,
+    generation: SessionGen,
+) -> Option<T> {
+    let mut map = lock(map);
+    if map
+        .get(id)
+        .is_some_and(|current| current.generation == generation)
+    {
+        map.remove(id).map(|owned| owned.session)
+    } else {
+        None
     }
 }
 
@@ -551,6 +642,7 @@ pub(crate) struct PluginsHost {
     one_shot_gate: OneShotGate,
     state_anchor: PathBuf,
     respawns: Arc<RespawnTimers<LoadedPlugin>>,
+    retry_timers: Arc<RetryTimers>,
     retry_runtime: tokio::runtime::Handle,
 }
 
@@ -561,6 +653,7 @@ pub(crate) struct PluginsHost {
 pub(crate) fn spawn_plugins_host(
     supervisor: ResidentSupervisor,
     specs: Vec<PluginSpec>,
+    daemon: thegn_core::config::DaemonConfig,
     config_dir: PathBuf,
     tx: PluginTx,
     waker: TerminalWaker,
@@ -572,6 +665,7 @@ pub(crate) fn spawn_plugins_host(
     let disabled: Disabled = Arc::new(Mutex::new(Default::default()));
     let one_shot_gate = OneShotGate::default();
     let respawns = Arc::new(RespawnTimers::default());
+    let retry_timers = Arc::new(RetryTimers::default());
     let state_anchor = thegn_core::util::xdg_state_home().join("thegn");
     let host = PluginsHost {
         generation,
@@ -584,11 +678,20 @@ pub(crate) fn spawn_plugins_host(
         one_shot_gate: one_shot_gate.clone(),
         state_anchor: state_anchor.clone(),
         respawns,
+        retry_timers,
         retry_runtime: tokio::runtime::Handle::current(),
     };
     let spawn = thegn_core::thread_name::try_spawn_named("thegn-plugins", move || {
         // Utility: resident plugin contributions render as visible UI content.
         crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+        // The daemon's control-socket dirs, hidden from every sandboxed
+        // plugin (THE-536C) like they are from the Lead; resolved here, off
+        // the event loop, before any plugin launches.
+        let cfg = thegn_core::config::Config {
+            daemon,
+            ..Default::default()
+        };
+        thegn_svc::plugin::sandbox::publish_control_dirs(crate::lead::launch::control_dirs(&cfg));
         setup_and_schedule(
             supervisor,
             specs,
@@ -649,10 +752,36 @@ impl PluginsHost {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         let stop = self.stop.clone();
+        let disabled = self.disabled.clone();
+        let retry_timers = self.retry_timers.clone();
+        let id = plugin.spec.manifest.id.as_str().to_string();
+        let (timer_id, canceled) = {
+            let disabled = lock(&disabled);
+            if stop.is_stopped() || disabled.contains(&id) {
+                return;
+            }
+            retry_timers.replace(&id)
+        };
+        // Pair registration with the check above: shutdown/disable may have
+        // started while this timer was being installed.
+        if stop.is_stopped() || lock(&disabled).contains(&id) {
+            retry_timers.cancel(&id);
+            return;
+        }
         self.retry_runtime.spawn(async move {
-            tokio::time::sleep(delay).await;
-            if stop.is_stopped() {
-                tracing::debug!(target: "thegn::plugin", "delayed restart canceled because plugin host stopped");
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {},
+                _ = canceled => {
+                    tracing::debug!(target: "thegn::plugin", plugin = %id, "delayed restart canceled");
+                    return;
+                },
+            }
+            if !retry_timers.finish(&id, timer_id) {
+                tracing::debug!(target: "thegn::plugin", plugin = %id, "delayed restart superseded by a newer retry");
+                return;
+            }
+            if stop.is_stopped() || lock(&disabled).contains(&id) {
+                tracing::debug!(target: "thegn::plugin", plugin = %id, "delayed restart canceled because plugin is disabled or host stopped");
                 return;
             }
             if let Err(send_error) = tx.send(PluginMsg::RetryRespawn { plugin }) {
@@ -732,13 +861,13 @@ impl PluginsHost {
             // Utility: the user just invoked this one-shot and is waiting on its result.
             crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
             let id = plugin.spec.manifest.id.as_str().to_string();
-            let run = match thegn_svc::plugin::resolve_launch_env(&plugin, &state_anchor) {
-                Ok(env) => {
+            let run = match thegn_svc::plugin::resolve_launch(&plugin, &state_anchor) {
+                Ok(launch) => {
                     let cancel = || late.drops(&id);
                     thegn_svc::plugin::spawn_ndjson_cancellable(
-                        &plugin.spec.command,
-                        &env,
-                        plugin.effective_cwd().as_deref(),
+                        &launch.argv,
+                        &launch.env,
+                        launch.cwd.as_deref(),
                         plugin.spec.run_timeout(),
                         &cancel,
                     )
@@ -779,24 +908,28 @@ impl PluginsHost {
     pub(crate) fn set_disabled(&self, plugin: &str) {
         lock(&self.disabled).insert(plugin.to_string());
         self.respawns.cancel(plugin);
+        self.retry_timers.cancel(plugin);
         if let Some(session) = lock(&self.sessions).get(plugin) {
-            session.kill();
+            session.session.kill();
         }
     }
 
     /// Best-effort `deactivate` + kill on every resident session. Idempotent.
     pub(crate) fn shutdown(&self) {
+        let was_stopped = self.stop.stop();
         self.respawns.close();
-        if self.stop.stop() {
+        self.retry_timers.close();
+        if was_stopped {
             return;
         }
         let sessions = std::mem::take(&mut *lock(&self.sessions));
-        for (id, session) in sessions {
+        for (id, owned) in sessions {
             // Admission only: the supervisor owns termination and reaping.
-            let _ = session
+            let _ = owned
+                .session
                 .writer()
                 .notify(PluginCallback::Deactivate, serde_json::json!({}));
-            session.kill();
+            owned.session.kill();
             tracing::debug!(target: "thegn::plugin", plugin = %id, "session close requested; awaiting owned lifecycle receipt");
         }
     }
@@ -833,7 +966,7 @@ fn admitted_plugins(
 fn spawn_session(
     supervisor: &ResidentSupervisor,
     plugin: &LoadedPlugin,
-    env: &BTreeMap<String, String>,
+    launch: &thegn_svc::plugin::PluginLaunch,
     tx: &PluginTx,
     waker: &TerminalWaker,
 ) -> Result<(ResidentSession, SessionGen), PluginError> {
@@ -845,9 +978,9 @@ fn spawn_session(
     ResidentSession::spawn(
         supervisor,
         &id.clone(),
-        &plugin.spec.command,
-        env,
-        plugin.effective_cwd().as_deref(),
+        &launch.argv,
+        &launch.env,
+        launch.cwd.as_deref(),
         move |event| {
             // best-effort: the loop may be gone during shutdown.
             let (_, should_wake) = tx.inbox.push_with_wake(id.clone(), generation, event);
@@ -985,7 +1118,7 @@ fn run_due(
                 // fresh writer is picked up; a dead/missing session skips.
                 let writer = lock(sessions)
                     .get(&entry.plugin)
-                    .map(|session| session.writer());
+                    .map(|owned| owned.session.writer());
                 if let Some(writer) = writer {
                     // best-effort: a mid-exit session errors; Exit handles it.
                     let _ = writer.notify(
@@ -1191,17 +1324,17 @@ fn setup_and_schedule_with_waker(
         tracing::warn!(target: "thegn::plugin", error = %problem, "native plugin refused without explicit trust");
     }
     let mut loaded: Vec<LoadedState> = Vec::new();
-    let mut registered: Vec<String> = Vec::new();
-    let mut resolved_envs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut registered: Vec<(String, SessionGen)> = Vec::new();
+    let mut resolved_launches: BTreeMap<String, thegn_svc::plugin::PluginLaunch> = BTreeMap::new();
     let now = Instant::now();
     for (plugin, negotiated) in discovered {
         let plugin = plugin.clone();
         let negotiated = negotiated.clone();
         let id = plugin.spec.manifest.id.as_str().to_string();
-        let env = match thegn_svc::plugin::resolve_launch_env(&plugin, &state_anchor) {
-            Ok(env) => env,
+        let launch = match thegn_svc::plugin::resolve_launch(&plugin, &state_anchor) {
+            Ok(launch) => launch,
             Err(problem) => {
-                tracing::warn!(target: "thegn::plugin", error = %problem, "plugin refused: env secret reference");
+                tracing::warn!(target: "thegn::plugin", error = %problem, "plugin refused at launch");
                 refusals.push(problem);
                 continue;
             }
@@ -1210,20 +1343,24 @@ fn setup_and_schedule_with_waker(
             PluginMode::Resident => match spawn_session(
                 &supervisor,
                 &plugin,
-                &env,
+                &launch,
                 &tx,
                 waker.as_ref().expect("runtime setup has a terminal waker"),
             ) {
                 Ok((session, generation)) => {
                     let w = session.writer();
-                    if let Err(session) =
-                        admit_unless_stopped(&sessions, &stop.flag, id.clone(), session)
-                    {
-                        session.kill();
-                        (None, None)
-                    } else {
-                        registered.push(id.clone());
-                        (Some(w), Some(generation))
+                    match admit_session(&sessions, &stop.flag, id.clone(), generation, session) {
+                        Err(session) => {
+                            session.kill();
+                            (None, None)
+                        }
+                        Ok(replaced) => {
+                            if let Some(replaced) = replaced {
+                                replaced.session.kill();
+                            }
+                            registered.push((id.clone(), generation));
+                            (Some(w), Some(generation))
+                        }
                     }
                 }
                 Err(e) => {
@@ -1233,7 +1370,7 @@ fn setup_and_schedule_with_waker(
             },
             PluginMode::OneShot => (None, None),
         };
-        resolved_envs.insert(id.clone(), env);
+        resolved_launches.insert(id.clone(), launch);
         loaded.push(LoadedState {
             plugin,
             negotiated,
@@ -1243,10 +1380,18 @@ fn setup_and_schedule_with_waker(
     }
     let mut sched = build_schedule(&loaded, now);
     for entry in &mut sched {
-        match resolved_envs.get(&entry.plugin) {
-            Some(env) => entry.env.clone_from(env),
+        match resolved_launches.get(&entry.plugin) {
+            // The resolved launch is the sandboxed argv (THE-536C) unless the
+            // plugin is trusted-native.
+            Some(launch) => {
+                entry.env.clone_from(&launch.env);
+                entry.command.clone_from(&launch.argv);
+                entry.cwd.clone_from(&launch.cwd);
+            }
             None => {
-                tracing::warn!(target: "thegn::plugin", plugin = %entry.plugin, "scheduled plugin has no resolved environment; clearing child environment");
+                tracing::warn!(target: "thegn::plugin", plugin = %entry.plugin, "scheduled plugin has no resolved launch; clearing its command and environment");
+                // Never fall back to the unsandboxed spec command.
+                entry.command.clear();
                 entry.env.clear();
             }
         }
@@ -1259,12 +1404,12 @@ fn setup_and_schedule_with_waker(
     for st in &loaded {
         let id = st.plugin.spec.manifest.id.as_str();
         if initial_run_ids.contains(id) {
-            if let Some(env) = resolved_envs.get(id) {
+            if let Some(launch) = resolved_launches.get(id) {
                 pending.push(PollJob {
                     plugin: id.to_string(),
-                    command: st.plugin.spec.command.clone(),
-                    env: env.clone(),
-                    cwd: st.plugin.effective_cwd(),
+                    command: launch.argv.clone(),
+                    env: launch.env.clone(),
+                    cwd: launch.cwd.clone(),
                     timeout: st.plugin.spec.run_timeout(),
                 });
             } else {
@@ -1272,13 +1417,18 @@ fn setup_and_schedule_with_waker(
             }
         }
     }
-    drop(resolved_envs);
+    drop(resolved_launches);
 
     if let Err(error) = tx.send(PluginMsg::Loaded(loaded)) {
         tracing::warn!(target: "thegn::plugin", %error, closing = registered.len(), "plugin loop is gone before startup publish; closing the sessions this setup started");
         let mut map = lock(&sessions);
-        for id in &registered {
-            if let Some(session) = map.remove(id) {
+        for (id, generation) in &registered {
+            if map
+                .get(id)
+                .is_some_and(|owned| owned.generation == *generation)
+                && let Some(owned) = map.remove(id)
+            {
+                let session = owned.session;
                 session.kill();
             }
         }
@@ -1642,6 +1792,7 @@ mod tests {
             one_shot_gate: OneShotGate::default(),
             state_anchor: PathBuf::new(),
             respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
             retry_runtime: runtime.handle().clone(),
         };
         let mut spec = example_spec();
@@ -1709,6 +1860,7 @@ mod tests {
             one_shot_gate: OneShotGate::default(),
             state_anchor: PathBuf::new(),
             respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
             retry_runtime: runtime,
         };
         let mut spec = example_spec();
@@ -1745,6 +1897,7 @@ mod tests {
             one_shot_gate: OneShotGate::default(),
             state_anchor: PathBuf::new(),
             respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
             retry_runtime: runtime,
         };
         let mut spec = example_spec();
@@ -1761,6 +1914,60 @@ mod tests {
         tokio::time::advance(Duration::from_secs(5)).await;
         tokio::task::yield_now().await;
 
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn superseded_retry_timer_cannot_claim_completion() {
+        let timers = RetryTimers::default();
+        let (first_id, _first_canceled) = timers.replace("p");
+        let (second_id, _second_canceled) = timers.replace("p");
+
+        assert!(!timers.finish("p", first_id));
+        assert_eq!(
+            lock(&timers.pending).get("p").map(|timer| timer.id),
+            Some(second_id)
+        );
+        assert!(timers.finish("p", second_id));
+        assert!(lock(&timers.pending).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabling_plugin_cancels_pending_worker_start_retry() {
+        let runtime = tokio::runtime::Handle::current();
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (tx, mut rx) = plugin_channel();
+        let host = PluginsHost {
+            generation: 0,
+            stop: Arc::new(StopSignal::default()),
+            supervisor: ResidentSupervisor::new(runtime.clone()),
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            disabled: Arc::new(Mutex::new(Default::default())),
+            tx,
+            waker,
+            one_shot_gate: OneShotGate::default(),
+            state_anchor: PathBuf::new(),
+            respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
+            retry_runtime: runtime,
+        };
+        let mut spec = example_spec();
+        spec.manifest.id = PluginId::new("p");
+        let plugin = LoadedPlugin {
+            spec,
+            dir: None,
+            trusted_native_ignored: false,
+        };
+
+        host.retry_respawn_after_worker_start_failure(plugin, Duration::from_secs(5));
+        tokio::task::yield_now().await;
+        assert_eq!(lock(&host.retry_timers.pending).len(), 1);
+
+        host.set_disabled("p");
+        tokio::task::yield_now().await;
+        assert!(lock(&host.retry_timers.pending).is_empty());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
         assert!(rx.try_recv().is_err());
     }
 
@@ -1806,12 +2013,20 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    /// The hello example as the user's trusted-native `[[plugins]]` entry:
+    /// these tests exercise scheduling and launch plumbing, not admission or
+    /// the plugin sandbox (THE-536C), so they run the same on every host.
     fn example_spec() -> PluginSpec {
-        toml::from_str(include_str!("../../../examples/plugins/hello/plugin.toml")).unwrap()
+        let mut spec: PluginSpec =
+            toml::from_str(include_str!("../../../examples/plugins/hello/plugin.toml")).unwrap();
+        spec.trusted_native = true;
+        spec
     }
 
+    /// An untrusted plugin gated by one capability, for the refusal paths.
     fn capability_spec(id: &str, capability: &str) -> PluginSpec {
         let mut spec = example_spec();
+        spec.trusted_native = false;
         spec.manifest.id = PluginId::new(id);
         let (kind, target) = capability.split_once(':').expect("kind:target fixture");
         spec.manifest.capabilities = vec![thegn_core::plugin_api::Capability::new(kind, target)];
@@ -2034,6 +2249,7 @@ mod tests {
             one_shot_gate: OneShotGate::default(),
             state_anchor: PathBuf::new(),
             respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
             retry_runtime: runtime.handle().clone(),
         });
 
@@ -2065,10 +2281,34 @@ mod tests {
     fn stopped_host_rejects_session_admission() {
         let sessions = Mutex::new(BTreeMap::new());
         let stop = AtomicBool::new(true);
-        let result = admit_unless_stopped(&sessions, &stop, "p".into(), 7_u32);
+        let result = admit_session(&sessions, &stop, "p".into(), 1, 7_u32);
 
-        assert_eq!(result, Err(7));
+        assert!(matches!(result, Err(7)));
         assert!(lock(&sessions).is_empty());
+    }
+
+    #[test]
+    fn session_admission_and_cleanup_are_generation_conditional() {
+        let sessions = Mutex::new(BTreeMap::new());
+        let stop = AtomicBool::new(false);
+
+        assert!(
+            admit_session(&sessions, &stop, "p".into(), 1, "old")
+                .unwrap()
+                .is_none()
+        );
+        let replaced = admit_session(&sessions, &stop, "p".into(), 2, "new")
+            .unwrap()
+            .unwrap();
+        assert_eq!(replaced.session, "old");
+
+        assert!(matches!(
+            admit_session(&sessions, &stop, "p".into(), 1, "stale"),
+            Err("stale")
+        ));
+        assert_eq!(remove_session(&sessions, "p", 1), None);
+        assert_eq!(lock(&sessions).get("p").unwrap().session, "new");
+        assert_eq!(remove_session(&sessions, "p", 2), Some("new"));
     }
 
     #[test]
@@ -2369,6 +2609,7 @@ mod tests {
             one_shot_gate: OneShotGate::default(),
             state_anchor: tmp.path().join("state"),
             respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
             retry_runtime: runtime.handle().clone(),
         };
         let mut spec = example_spec();
@@ -2418,6 +2659,7 @@ mod tests {
             one_shot_gate: gate.clone(),
             state_anchor: tmp.path().join("state"),
             respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
             retry_runtime: runtime.handle().clone(),
         };
         let tickets: Vec<_> = (0..MAX_INFLIGHT_ONE_SHOTS)
@@ -3307,7 +3549,7 @@ mod tests {
                 .all(|started| started.len() == MAX_INFLIGHT_ONE_SHOTS),
             "each pass must start exactly the cap; starts by pass: {passes:?}"
         );
-        for pair in passes.chunks_exact(2) {
+        for pair in passes.as_chunks::<2>().0 {
             let started: BTreeSet<_> = pair.iter().flatten().cloned().collect();
             let expected: BTreeSet<_> = (0..count).map(|index| format!("fair-{index}")).collect();
             assert_eq!(
@@ -3414,6 +3656,7 @@ mod tests {
             one_shot_gate: OneShotGate::default(),
             state_anchor: tmp.path().join("state"),
             respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
             retry_runtime: runtime.handle().clone(),
         };
         let mut spec = example_spec();

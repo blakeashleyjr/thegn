@@ -18,12 +18,10 @@
 crates/thegn-host/src/cmd/ci.rs
 crates/thegn-host/src/cmd/config.rs
 crates/thegn-host/src/cmd/doctor.rs
-crates/thegn-host/src/cmd/issue.rs
 crates/thegn-host/src/cmd/kaneo.rs
 crates/thegn-host/src/cmd/keys.rs
 crates/thegn-host/src/cmd/mcp.rs
 crates/thegn-host/src/cmd/mcp_proxy_cmd.rs
-crates/thegn-host/src/cmd/notify.rs
 crates/thegn-host/src/cmd/open.rs
 crates/thegn-host/src/cmd/pair.rs
 crates/thegn-host/src/cmd/placement.rs

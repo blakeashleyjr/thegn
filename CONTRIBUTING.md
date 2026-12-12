@@ -6,8 +6,9 @@ invariants see [the development reference](DEVELOPMENT.md).
 
 ## Start here
 
-- Linux x86_64 is supported; macOS on Apple silicon is supported; Windows is deferred (see the
-  contributor notes below).
+- Linux x86_64 and macOS on Apple silicon are supported. Native Windows is
+  under development and not a supported install path (see the contributor
+  notes below).
 - Questions and bug reports go through [SUPPORT.md](SUPPORT.md) and the issue
   templates. Security reports go through [SECURITY.md](SECURITY.md), never a
   public issue.
@@ -21,6 +22,11 @@ invariants see [the development reference](DEVELOPMENT.md).
   [PR template](.github/pull_request_template.md) has the checklist: new
   behavior needs tests, and changes to actions, keybinds, zones, or panel
   sections need the relevant `docs/help/` page updated in the same change.
+- Every bug fix needs a regression test that fails without the fix. If an
+  existing test already caught it, name that test in the commit message. See
+  [writing regression tests](DEVELOPMENT.md#regression-tests) for the repo's
+  test locations, a worked example, the rule for intentional expectation
+  changes, and the PTY / frame assertion helpers.
 - Contributions are dual-licensed MIT OR Apache-2.0 (see [License](#license)).
 
 ## Prerequisites
@@ -31,10 +37,10 @@ runtime tools the project is built and CI-tested with. On macOS the
 [Determinate installer](https://install.determinate.systems/) is the least
 fuss (flakes on by default).
 
-|           | Nix path (recommended)                         | Bare path                                                                                |
-| --------- | ---------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| **macOS** | Xcode CLT (`xcode-select --install`), then Nix | Xcode CLT + [rustup](https://rustup.rs) (stable ≥ 1.96) + `brew install pkg-config just` |
-| **Linux** | Nix                                            | rustup (stable ≥ 1.96) + `just` + a C toolchain                                          |
+|           | Nix path (recommended)                         | Bare path                                                                                                                                     |
+| --------- | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| **macOS** | Xcode CLT (`xcode-select --install`), then Nix | Xcode CLT + pinned rustup-init ([pin procedure](docs/self-hosted-ci.md#refresh-a-pinned-bootstrap-artifact)) + `brew install pkg-config just` |
+| **Linux** | Nix                                            | rustup (stable ≥ 1.96) + `just` + a C toolchain                                                                                               |
 
 On macOS you can skip the table entirely and run `./setup-macos.sh` — it
 checks each prerequisite and offers to install what's missing (nothing is
@@ -257,7 +263,7 @@ fails the run.
   (`thegn-metrics`, `thegn-media`, `thegn-proc`, `tg-kit`, `gtui-core`, `gtui-render`,
   `gtui-app`) against `aarch64-apple-darwin`. It stops at `thegn-core`,
   `thegn-svc`, `thegn-host` and `gtui-query`, whose build scripts (`ring`,
-  bundled sqlite, libgit2) compile C for the target — those **cannot** be
+  bundled sqlite) compile C for the target — those **cannot** be
   checked from Linux, so a darwin break in the host crate is invisible to the
   routine gate. Cover it with the on-device checklist below, or the full macOS
   build+test job (`macos-15`), which is opt-in because GitHub bills those
@@ -325,31 +331,26 @@ Mac when touching anything platform-sensitive; it covers what neither
 ## Windows (native) notes
 
 Native Windows is a build target **under development**, not a supported
-platform, and no Windows binaries ship in the current public alpha. Current
-repository state, from the first opt-in native run on 2026-11-23
-([run 45091904082](https://github.com/blakeashleyjr/thegn/actions/runs/45091904082)):
+platform, and no Windows binaries ship in public releases. Current repository
+state, across two opt-in native runs:
 
 - The MSVC workspace check (`cargo check --workspace --locked`) **passes** on
-  windows-latest. The Linux-side `x86_64-pc-windows-gnu` cross-check still
-  covers cfg/compile regressions ahead of that run.
-- Native named-pipe daemon IPC tests exist and are the first gate after the
-  check; that run never ran them, because the `thegn-svc` lib test target did
-  not compile for Windows: two process-group kill tests in
-  `crates/thegn-svc/src/calendar/command_tests.rs` and
-  `crates/thegn-svc/src/inbox/command_tests.rs` called `libc::kill`, and
-  `libc` is a unix-only dependency there. Both tests are now `cfg(unix)`; no
-  native run has confirmed the fix yet. `cargo check --workspace` does not
-  build test targets, which is why the step before it passed. The kernel tests
-  after it (Job Objects, the `thegn.exe`
-  build and the artifact smoke) have not run yet. They used to fail on
-  `pipe_bind_is_the_lock_and_round_trips`: Windows keeps a pipe _name_ reserved
-  for a few milliseconds after the last handle of an instance that carried a
-  connection closes, and `bind_exclusive` read that window as a rival daemon.
-  It now retries briefly (`crates/thegn-svc/src/ipc.rs`); the opt-in run has
-  not been green since.
-- No `thegn.exe` artifact exists yet, because the upload step follows the
-  tests, and nobody has run thegn interactively on Windows. Those are remaining
-  gaps before the platform can be called supported — see
+  windows-latest. The first run on 2026-11-23
+  ([run 45091904082](https://github.com/blakeashleyjr/thegn/actions/runs/45091904082))
+  failed to compile the `thegn-svc` test target before any IPC assertion ran.
+  The Unix-only test callers were gated in `7bfff6e660`.
+- A later attempt, recorded in `677e917975`, passed the named-pipe and
+  Job-Object tests, then timed out during release
+  linking with the former 40-minute producer budget. The Windows producer now
+  has a 90-minute budget. No complete producer-and-consumer run is recorded;
+  the current attempt must pass the release build, artifact upload, and
+  downloaded-artifact smoke. See
+  `openspec/changes/add-windows-ci-distribution/tasks.md` for the gate status.
+- The workflow retains a candidate `thegn-x86_64-pc-windows-msvc` artifact
+  only when its producer job reaches upload. That CI artifact is not a public
+  release asset or install channel. No successful downloaded-artifact smoke
+  or interactive Windows validation is recorded; these remain gaps before
+  the platform can be called supported — see
   `openspec/changes/add-windows-compositor-validation`.
 - The MSVC and artifact-smoke jobs are opt-in: manually dispatch `ci.yml` with
   `extras: true`.
@@ -359,7 +360,7 @@ don't apply:
 
 - **Toolchain:** [rustup](https://rustup.rs) with the default
   `x86_64-pc-windows-msvc` toolchain + the Visual Studio Build Tools
-  ("Desktop development with C++" — the C deps: bundled sqlite, libgit2).
+  ("Desktop development with C++" — the C deps: ring and bundled sqlite).
   Then plain cargo: `cargo build`, `cargo run`, `cargo test`.
 - **Terminal:** run thegn inside [Windows Terminal](https://aka.ms/terminal)
   (or another modern VT emulator — WezTerm, Alacritty). Legacy conhost.exe is

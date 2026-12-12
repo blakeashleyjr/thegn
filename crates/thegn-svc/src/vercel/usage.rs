@@ -60,10 +60,10 @@ impl VercelProvider {
             }
         }
         match self.account() {
-            Ok(account) => match self.ledger_vercel_names(&account).await {
+            Ok(account) => match self.ledger_vercel_records(&account).await {
                 Ok(ledger) => {
-                    for name in ledger {
-                        names.entry(name).or_insert(None);
+                    for record in ledger {
+                        names.entry(record.name).or_insert(None);
                     }
                 }
                 Err(error) => {

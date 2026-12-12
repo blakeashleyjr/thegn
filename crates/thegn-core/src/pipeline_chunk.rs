@@ -2,9 +2,9 @@
 //!
 //! A coder's chunk file (`.thegn/pipeline/<ISSUE>/code/chunk-N.md`) may open
 //! with a frontmatter block declaring the paths that chunk may touch
-//! (`files:`), the sibling chunks it is allowed to share a file with
-//! (`overlaps:` — the architect's blessing), and the siblings that must be
-//! `done` first (`after:`). This module parses that block and decides whether
+//! (`files:`), legacy sibling names listed in `overlaps:` (metadata that does
+//! not authorize exceptions), and the siblings that must be `done` first
+//! (`after:`). This module parses that block and decides whether
 //! a new scope collides with active siblings; the host (`cmd/dispatch.rs`)
 //! owns every byte of I/O and builds the refusal text from the verdict data.
 //!
@@ -34,7 +34,7 @@ use std::fmt;
 pub struct ChunkScope {
     /// Exact paths or globs (`*` within a segment, `**` across segments).
     pub files: Vec<String>,
-    /// Sibling chunk names whose scopes may intersect this one.
+    /// Legacy sibling-name hints. Worker-authored values never waive collisions.
     pub overlaps: Vec<String>,
     /// Sibling chunks that must be `done` before this one dispatches.
     pub after: Vec<String>,
@@ -380,6 +380,17 @@ pub enum MatchError {
     UnsupportedPattern,
 }
 
+impl fmt::Display for MatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OverBudget => f.write_str("path overlap matching exceeded its work budget"),
+            Self::UnsupportedPattern => f.write_str("path pattern is not supported for overlap"),
+        }
+    }
+}
+
+impl std::error::Error for MatchError {}
+
 pub fn paths_overlap(a: &[String], b: &[String]) -> Result<Vec<(String, String)>, MatchError> {
     let mut work = 0usize;
     paths_overlap_with_work(a, b, &mut work)
@@ -536,7 +547,7 @@ pub struct AfterCandidate {
 /// Index of same-stage candidates for the `after:` admission gate.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AfterIndex {
-    /// Chunk names whose governing attempt is Done or Merged.
+    /// Chunk names whose governing attempt completed successfully.
     pub done: HashSet<String>,
     /// The governing row and status for each unambiguous chunk name.
     pub governing: HashMap<String, (i64, crate::issue::AgentDispatchStatus)>,
@@ -580,7 +591,9 @@ pub fn after_index(candidates: &[AfterCandidate]) -> AfterIndex {
                 .insert(name.clone(), (governing.row, governing.status));
             if matches!(
                 governing.status,
-                crate::issue::AgentDispatchStatus::Done | crate::issue::AgentDispatchStatus::Merged
+                crate::issue::AgentDispatchStatus::Done
+                    | crate::issue::AgentDispatchStatus::Merged
+                    | crate::issue::AgentDispatchStatus::Landed
             ) {
                 index.done.insert(name);
             }
@@ -647,19 +660,15 @@ pub enum ScopeVerdict {
 /// Decide whether `new` may dispatch alongside `active`, given the set of
 /// sibling chunk names that are already `done`.
 ///
-/// A sibling conflicts only when its name is NOT in `new.overlaps` (the
-/// architect's blessing suppresses the refusal for that sibling only) and a
-/// file collides. Overlap conflicts are checked against every active sibling
-/// before the `after:` axis, and everything on the winning axis is reported —
-/// the gate is all-or-nothing per dispatch, and the message is the whole
-/// picture.
+/// A sibling conflicts whenever a file collides. Worker-authored `overlaps:`
+/// names are descriptive only and cannot suppress the refusal. Overlap
+/// conflicts are checked against every active sibling before the `after:`
+/// axis, and everything on the winning axis is reported — the gate is
+/// all-or-nothing per dispatch, and the message is the whole picture.
 pub fn verdict(new: &ChunkScope, active: &[ActiveScope], done: &HashSet<String>) -> ScopeVerdict {
     let mut overlaps = Vec::new();
     let mut work = 0usize;
     for (i, sib) in active.iter().enumerate() {
-        if new.overlaps.iter().any(|o| o == &sib.name) {
-            continue;
-        }
         let pairs = match paths_overlap_with_work(&new.files, &sib.files, &mut work) {
             Ok(pairs) => pairs,
             Err(error) => return ScopeVerdict::Unknown(error),
@@ -1145,6 +1154,22 @@ mod tests {
     }
 
     #[test]
+    fn after_index_landed_counts_as_done() {
+        let index = after_index(&[AfterCandidate {
+            row: 13,
+            path: "code/chunk-1.md".into(),
+            status: crate::issue::AgentDispatchStatus::Landed,
+        }]);
+        assert!(index.done.contains("chunk-1"));
+        assert!(after_unmet(&s(&["chunk-1"]), &index.done).is_empty());
+        assert_eq!(
+            index.governing.get("chunk-1"),
+            Some(&(13, crate::issue::AgentDispatchStatus::Landed))
+        );
+        assert!(index.ambiguous.is_empty());
+    }
+
+    #[test]
     fn after_index_distinct_paths_with_one_stem_are_ambiguous() {
         let candidates = [
             AfterCandidate {
@@ -1227,7 +1252,7 @@ mod tests {
     }
 
     #[test]
-    fn an_overlaps_blessing_suppresses_only_that_sibling() {
+    fn worker_authored_overlaps_do_not_suppress_collisions() {
         let new = ChunkScope {
             files: s(&["lib.rs"]),
             overlaps: s(&["chunk-2"]),
@@ -1239,10 +1264,11 @@ mod tests {
         ];
         match verdict(&new, &actives, &done(&[])) {
             ScopeVerdict::Conflict { overlaps } => {
-                // Only chunk-3 (index 1) is reported; the blessed chunk-2 is
-                // not.
-                assert_eq!(overlaps.len(), 1);
-                assert_eq!(overlaps[0].0, 1);
+                // The worker supplied the exact active sibling name in
+                // frontmatter, but both collisions remain enforced.
+                assert_eq!(overlaps.len(), 2);
+                assert_eq!(overlaps[0].0, 0);
+                assert_eq!(overlaps[1].0, 1);
             }
             other => panic!("expected Conflict, got {other:?}"),
         }

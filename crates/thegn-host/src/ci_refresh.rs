@@ -1,6 +1,5 @@
 //! CI run-history refresh machinery (AV group): the ttl-guarded refresh of the
-//! active worktree, a round-robin background-worktree sweep that keeps the
-//! cross-worktree Across excerpts honest, exponential backoff after fetch
+//! active worktree, exponential backoff after fetch
 //! failures, and the per-worktree fetch-health note the panel surfaces
 //! ("CI provider API rate limited", …). The ticker cadence and the
 //! `RefreshKind` plumbing stay in [`crate::hydrate`]; everything here runs off
@@ -14,15 +13,14 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use termwiz::terminal::TerminalWaker;
-use thegn_core::store::WorkspaceStore;
 
 use crate::ci_flight::{CiFlight, FlightAdmission, FlightKey, FlightKind, FlightToken};
 
-/// One request's aggregate cap across active and background worktrees, including run lists.
+/// One request's aggregate cap for the focused worktree, including run lists.
 const MAX_LOG_INGEST_CALLS: usize = 32;
-/// Log bytes ingested by one refresh request (active worktree plus the background sweep).
+/// Log bytes ingested by one focused-worktree refresh request.
 const MAX_LOG_INGEST_BYTES: usize = 8 * 1024 * 1024;
-/// One request's aggregate cap across active and background worktrees, including run lists.
+/// One focused-worktree request's aggregate wall-clock cap, including run lists.
 pub(crate) const MAX_LOG_INGEST_WALL: Duration = Duration::from_secs(120);
 const MAX_INGEST_MEMO_ENTRIES: usize = 512;
 
@@ -172,8 +170,8 @@ impl CallBudget {
 
 #[derive(Clone)]
 struct RefreshRequest {
-    session: crate::session::Session,
     full: thegn_core::config::Config,
+    cwd: Option<std::path::PathBuf>,
     waker: Option<TerminalWaker>,
     token: FlightToken,
     generation: Option<(Arc<std::sync::atomic::AtomicU64>, u64)>,
@@ -420,14 +418,10 @@ pub(crate) fn cache_row_current(
 }
 
 pub(crate) fn context_row_current(cached_context: &str, current_context: Option<&str>) -> bool {
-    match current_context {
-        None => true,
-        Some(context) => thegn_core::ci::cache_context_matches(cached_context, Some(context)),
-    }
+    thegn_core::ci::cache_context_matches(cached_context, current_context)
 }
 
-/// A cached CI log is served only for its own run/job, with a known head, and never across a
-/// known provider-context change (an unknown current context keeps the row, like the run cache).
+/// A cached CI log is served only for its own run/job, with a known head and provider context.
 pub(crate) fn served_log_cache_hit(
     entry: &thegn_core::ci_log::CiLogEntry,
     run_id: &str,
@@ -455,8 +449,8 @@ pub(crate) fn reader_cache_context(
     }
 }
 
-/// Decode cached runs and withhold them when a known current provider context
-/// differs from the one that produced the cache row.
+/// Decode cached runs and withhold them unless the current provider context is
+/// known and matches the one that produced the cache row.
 pub(crate) fn cached_runs_for_reader(
     json: &str,
     current_context: Option<&str>,
@@ -731,6 +725,63 @@ fn local_ci_cache_branch(loc: &thegn_core::remote::GitLoc) -> Option<String> {
     (!branch.is_empty() && branch != "HEAD").then_some(branch)
 }
 
+/// Stable run-list key shared by a repo's worktrees while preserving branch
+/// isolation. The length prefix makes the repo/branch boundary unambiguous.
+pub(crate) fn repo_branch_ci_cache_key(repo_root: &std::path::Path, branch: &str) -> String {
+    let repo_key = thegn_core::remote::GitLoc::worktree_cache_key(repo_root);
+    format!("repo-ci:{}:{repo_key}{branch}", repo_key.len())
+}
+
+pub(crate) fn get_ci_cache_entry_for_branch(
+    db: &thegn_core::db::Db,
+    host_path: &std::path::Path,
+    branch: &str,
+) -> Option<(String, String, i64)> {
+    use thegn_core::store::CacheStore;
+
+    if branch.is_empty() || branch == "HEAD" {
+        return db
+            .get_ci_cache_entry(&thegn_core::remote::GitLoc::worktree_cache_key(host_path))
+            .ok()
+            .flatten();
+    }
+    let repo_root =
+        thegn_core::repo::main_worktree(host_path).unwrap_or_else(|| host_path.to_path_buf());
+    db.get_ci_cache_entry(&repo_branch_ci_cache_key(&repo_root, branch))
+        .ok()
+        .flatten()
+        .or_else(|| {
+            db.get_ci_cache_entry(&thegn_core::remote::GitLoc::worktree_cache_key(host_path))
+                .ok()
+                .flatten()
+        })
+        .filter(|(_, cached_branch, _)| {
+            thegn_core::ci::cache_branch_matches(cached_branch, Some(branch))
+        })
+}
+
+pub(crate) fn put_ci_cache_write_through(
+    db: &thegn_core::db::Db,
+    host_path: &std::path::Path,
+    branch: &str,
+    json: &str,
+    context: Option<&str>,
+) -> anyhow::Result<()> {
+    use thegn_core::store::CacheStore;
+
+    let worktree_key = thegn_core::remote::GitLoc::worktree_cache_key(host_path);
+    if branch.is_empty() || branch == "HEAD" {
+        return put_ci_cache_with_context(db, &worktree_key, branch, json, context);
+    }
+    let repo_root =
+        thegn_core::repo::main_worktree(host_path).unwrap_or_else(|| host_path.to_path_buf());
+    let repo_branch_key = repo_branch_ci_cache_key(&repo_root, branch);
+    put_ci_cache_with_context(db, &repo_branch_key, branch, json, context)?;
+    purge_logs_on_context_change(db, &worktree_key, context);
+    db.put_ci_cache(&worktree_key, branch, json)?;
+    Ok(())
+}
+
 fn cached_ci_row_is_current(
     loc: &thegn_core::remote::GitLoc,
     cfg: &thegn_core::config::CiConfig,
@@ -838,8 +889,8 @@ fn backoff_active(worktree: &str, now: i64) -> bool {
 // --- the refresh itself -----------------------------------------------------
 
 /// Everything the loop does on a CI tick, in one call (keeps `run.rs` lean):
-/// kick the off-loop cache refresh (+ the background sweep it carries) and
-/// re-poll an open live drill on a still-running run so it updates in place.
+/// kick the off-loop active-worktree cache refresh and re-poll an open live
+/// drill on a still-running run so it updates in place.
 pub(crate) fn on_ci_tick(
     session: &crate::session::Session,
     full: &thegn_core::config::Config,
@@ -861,9 +912,7 @@ pub(crate) fn on_ci_tick(
     }
 }
 
-/// Refresh the CI run-history cache for the active worktree (AV group), then
-/// sweep one stale background worktree (round-robin) so the Across section
-/// converges instead of freezing at last-visit state. Off the event loop:
+/// Refresh the CI run-history cache for the active worktree (AV group). Off the event loop:
 /// resolves the provider from `[ci]` config + the git remote, fetches recent
 /// runs for the current branch via the async `CiProvider`, writes
 /// `ci_runs_cache`, and pulses the waker so the panel rehydrates. Non-`force`
@@ -885,8 +934,14 @@ pub(crate) fn spawn_ci_cache_refresh_with_generation(
     force: bool,
     generation: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
 ) {
+    let cwd = session.active_group().map(|group| group.path.clone());
     let key = FlightKey {
-        active_path: session.active_group().map(|group| group.path.clone()),
+        // `Session::repo_root` is the persisted workspace root and is loop-safe;
+        // use it for admission so linked worktrees share one serialized poll.
+        active_path: session
+            .repo_root()
+            .map(|root| root.to_string_lossy().into_owned())
+            .or_else(|| cwd.clone()),
         run_id: None,
         kind: FlightKind::Refresh,
         generation: generation.as_ref().map(|(_, value)| *value),
@@ -897,8 +952,8 @@ pub(crate) fn spawn_ci_cache_refresh_with_generation(
         cancel: Arc::new(AtomicBool::new(false)),
     };
     let request = RefreshRequest {
-        session,
         full,
+        cwd: cwd.map(std::path::PathBuf::from),
         waker,
         token,
         generation,
@@ -958,11 +1013,8 @@ fn run_ci_refresh_request(request: &RefreshRequest) {
     let mut budget = CallBudget::per_refresh();
     let cfg = request.full.ci.clone();
     let cwd = request
-        .token
-        .key
-        .active_path
+        .cwd
         .as_deref()
-        .map(std::path::Path::new)
         .unwrap_or_else(|| std::path::Path::new(""));
     if cwd.is_dir() {
         let loc = thegn_core::remote::GitLoc::for_worktree(cwd);
@@ -980,20 +1032,6 @@ fn run_ci_refresh_request(request: &RefreshRequest) {
             },
         );
     }
-    if !budget.exhausted() {
-        sweep_one_background(
-            &request.session,
-            cwd,
-            &cfg,
-            &request.full,
-            request.waker.as_ref(),
-            RefreshContext {
-                generation: request.generation.clone(),
-                cancel: Arc::clone(&request.token.cancel),
-                budget: &mut budget,
-            },
-        );
-    }
     if budget.exhausted() {
         tracing::info!(
             target: "thegn::ci",
@@ -1001,67 +1039,6 @@ fn run_ci_refresh_request(request: &RefreshRequest) {
             bytes_remaining = budget.bytes_remaining,
             "CI refresh budget exhausted; remaining CI work waits for the next refresh"
         );
-    }
-}
-
-/// Round-robin cursor over background worktrees, advanced once per sweep so
-/// every worktree gets a turn even when several are stale.
-static SWEEP_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Refresh at most ONE stale background worktree's CI cache, or none when the
-/// request's budget is exhausted (the ttl guard decides staleness), starting
-/// from the rotating cursor. Blocking; must run on the bg lane.
-fn sweep_one_background(
-    session: &crate::session::Session,
-    active: &std::path::Path,
-    cfg: &thegn_core::config::CiConfig,
-    full: &thegn_core::config::Config,
-    waker: Option<&TerminalWaker>,
-    context: RefreshContext<'_>,
-) {
-    let others: Vec<&str> = session
-        .worktrees
-        .iter()
-        .map(|g| g.path.as_str())
-        .filter(|p| std::path::Path::new(p) != active)
-        .collect();
-    if others.is_empty() {
-        return;
-    }
-    let locations = thegn_core::db::Db::open()
-        .and_then(|db| db.worktrees())
-        .map(|rows| thegn_core::remote::WorktreeLocations::from_rows(&rows))
-        .unwrap_or_default();
-    let start = SWEEP_CURSOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    for i in 0..others.len() {
-        let p = std::path::Path::new(others[(start + i) % others.len()]);
-        if !p.is_dir() {
-            continue;
-        }
-        let loc = locations.loc(p);
-        // First worktree that actually fetched (fresh ones are skipped by the
-        // guard) ends the sweep — one provider subprocess per tick, max.
-        if context.cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        if context.budget.exhausted() {
-            return;
-        }
-        if refresh_ci_cache_for(
-            p,
-            &loc,
-            cfg,
-            full,
-            waker,
-            false,
-            RefreshContext {
-                generation: context.generation.clone(),
-                cancel: Arc::clone(&context.cancel),
-                budget: &mut *context.budget,
-            },
-        ) {
-            return;
-        }
     }
 }
 
@@ -1133,9 +1110,25 @@ fn refresh_ci_cache_for(
     let Ok(db) = thegn_core::db::Db::open() else {
         return false;
     };
-    // Keyed by the HOST worktree path — `loc.path()` collides across sandboxed
-    // worktrees, and the Across builder reads by the registry's worktree path.
-    let key = thegn_core::remote::GitLoc::worktree_cache_key(host_path);
+    // Read the branch before admission so sibling worktrees share only this
+    // repo/branch poll. Keep the worktree row warm through write-through for
+    // readers that intentionally aggregate or address worktrees individually.
+    let repo_root =
+        thegn_core::repo::main_worktree(host_path).unwrap_or_else(|| host_path.to_path_buf());
+    if cancel.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some((client, provider_context)) = refresh_client(loc, cfg, Arc::clone(&cancel), budget)
+    else {
+        return false;
+    };
+    let Some(branch) = remote_branch_for_refresh(loc, budget, &cancel) else {
+        return false;
+    };
+    let key = branch
+        .as_deref()
+        .map(|branch| repo_branch_ci_cache_key(&repo_root, branch))
+        .unwrap_or_else(|| thegn_core::remote::GitLoc::worktree_cache_key(host_path));
     let now = thegn_core::util::now();
     if !force {
         let cached = db.get_ci_cache_entry(&key).ok().flatten();
@@ -1147,12 +1140,6 @@ fn refresh_ci_cache_for(
     if cancel.load(Ordering::Relaxed) {
         return false;
     }
-    let Some((client, context)) = refresh_client(loc, cfg, Arc::clone(&cancel), budget) else {
-        return false;
-    };
-    let Some(branch) = remote_branch_for_refresh(loc, budget, &cancel) else {
-        return false;
-    };
     if !budget.take() {
         return false;
     }
@@ -1187,14 +1174,14 @@ fn refresh_ci_cache_for(
                 if let Ok(json) = serde_json::to_string(&thegn_core::ci::CiRunCache {
                     runs: runs.clone(),
                     discarded_rows: result.discarded_rows,
-                    context: context.clone().unwrap_or_default(),
+                    context: provider_context.clone().unwrap_or_default(),
                 }) && crate::hydrate_schedule::generation_is_current(generation.as_ref())
-                    && let Err(error) = put_ci_cache_with_context(
+                    && let Err(error) = put_ci_cache_write_through(
                         &db,
-                        &key,
+                        host_path,
                         branch.as_deref().unwrap_or(""),
                         &json,
-                        context.as_deref(),
+                        provider_context.as_deref(),
                     )
                 {
                     tracing::debug!(target: "thegn::ci", %error, "could not update cached CI runs");
@@ -1203,7 +1190,7 @@ fn refresh_ci_cache_for(
                     host_path,
                     loc,
                     client: client.as_ref(),
-                    context: context.clone(),
+                    context: provider_context.clone(),
                     cfg,
                     full,
                     db: &db,
@@ -1720,6 +1707,9 @@ mod tests {
         detail
     }
 
+    /// Cached CI logs are reused only under a known, equal provider context.
+    const INGEST_TEST_CONTEXT: &str = "github:github.com/o/b";
+
     fn ingest_test(
         temp: &tempfile::TempDir,
         client: &FakeCi,
@@ -1751,7 +1741,7 @@ mod tests {
             host_path: temp.path(),
             loc: &loc,
             client,
-            context: None,
+            context: Some(INGEST_TEST_CONTEXT.into()),
             cfg: &cfg,
             full: &full,
             db: &db,
@@ -1902,6 +1892,7 @@ mod tests {
                 text: "old".into(),
                 fetched_at: 100,
                 head_sha: "sha".into(),
+                context: INGEST_TEST_CONTEXT.into(),
                 ..Default::default()
             })
             .expect("seed cached log");
@@ -2212,6 +2203,69 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "initialize isolated git worktrees for the shared CI cache test"
+    )]
+    fn ci_run_cache_is_shared_per_repo_and_isolated_by_branch() {
+        use thegn_core::store::CacheStore;
+
+        let temp = private_tempdir();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).expect("repo directory");
+        let mut init = thegn_core::util::git_cmd(&repo);
+        init.args(["init", "-q", "-b", "main"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        assert!(init.status().expect("git init").success());
+        std::fs::write(repo.join("tracked"), "fixture").expect("tracked file");
+        let mut add = thegn_core::util::git_cmd(&repo);
+        add.args(["add", "tracked"]);
+        assert!(add.status().expect("git add").success());
+        let mut commit = thegn_core::util::git_cmd(&repo);
+        commit
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(["commit", "-q", "-m", "fixture"]);
+        assert!(commit.status().expect("git commit").success());
+
+        let worktrees =
+            ["worktree-a", "worktree-b", "worktree-c"].map(|name| temp.path().join(name));
+        for (index, worktree) in worktrees.iter().enumerate() {
+            let branch = format!("branch-{index}");
+            let mut add = thegn_core::util::git_cmd(&repo);
+            add.args(["worktree", "add", "-q"])
+                .arg(worktree)
+                .args(["-b", &branch]);
+            assert!(add.status().expect("git worktree add").success());
+        }
+
+        let db = thegn_core::db::Db::open_at(&temp.path().join("ci.db")).expect("temp DB");
+        let shared_json = r#"{"runs":[],"discarded_rows":0,"context":"ctx"}"#;
+        put_ci_cache_write_through(&db, &worktrees[0], "shared", shared_json, Some("ctx"))
+            .expect("write shared cache");
+
+        for worktree in &worktrees {
+            let (json, branch, _) = get_ci_cache_entry_for_branch(&db, worktree, "shared")
+                .expect("shared cache visible from each worktree");
+            assert_eq!(branch, "shared");
+            assert_eq!(json, shared_json);
+            assert!(get_ci_cache_entry_for_branch(&db, worktree, "other").is_none());
+        }
+        let written_through = db
+            .get_ci_cache_entry(&thegn_core::remote::GitLoc::worktree_cache_key(
+                &worktrees[0],
+            ))
+            .expect("read worktree write-through")
+            .expect("write-through row exists");
+        assert_eq!(written_through.1, "shared");
+    }
+
+    #[test]
     fn daemon_ci_cache_usable_requires_fresh_row_for_current_branch() {
         assert!(daemon_ci_cache_usable("main", Some("main"), 100, 120, 30));
         assert!(!daemon_ci_cache_usable("main", Some("main"), 89, 120, 30));
@@ -2319,6 +2373,26 @@ mod tests {
         assert!(status.success(), "adding fixture origin failed");
         let loc = thegn_core::remote::GitLoc::for_worktree(&worktree);
         let cfg = thegn_core::config::CiConfig::default();
+        // A sentinel `gh` first on PATH proves the spent wall never spawns it.
+        // The rest of PATH stays so the fixture's `git` origin read still works.
+        let sentinel_bin = temp.path().join("bin");
+        std::fs::create_dir(&sentinel_bin).expect("create sentinel provider path");
+        let spawned = temp.path().join("gh-spawned");
+        let gh = sentinel_bin.join("gh");
+        std::fs::write(
+            &gh,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", spawned.display()),
+        )
+        .expect("write sentinel gh");
+        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            sentinel_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
 
         // The wall has been reached by the time the provider call runs: the
         // client carries the refresh's deadline, so the call ends at once with
@@ -2331,7 +2405,10 @@ mod tests {
         let (client, context) =
             refresh_client(&loc, &cfg, Arc::new(AtomicBool::new(false)), &budget)
                 .expect("GitHub origin resolves a provider");
-        assert_eq!(context.as_deref(), Some("github:github.com/o/b"));
+        assert!(
+            context.is_none(),
+            "spent deadline cannot resolve an account"
+        );
         let error = client
             .run_detail(&loc, "123")
             .map(|_| ())
@@ -2340,6 +2417,7 @@ mod tests {
             error,
             thegn_core::ci::CiError::Other("CI operation deadline reached".into())
         );
+        assert!(!spawned.exists(), "a spent wall must not spawn gh");
     }
 
     #[test]
@@ -2359,8 +2437,39 @@ mod tests {
         let equal = cached_runs_for_reader(&json, Some("github:github.com/o/a"));
         assert!(matches!(equal, Ok(Some(cache)) if cache.runs.len() == 1));
         let unknown = cached_runs_for_reader(&json, None);
-        assert!(matches!(unknown, Ok(Some(cache)) if cache.runs.len() == 1));
+        assert!(matches!(unknown, Err(ref note) if note.contains("context")));
         assert!(matches!(cached_runs_for_reader("not json", None), Ok(None)));
+    }
+
+    #[test]
+    fn reader_withholds_rows_after_account_switch_on_the_same_project() {
+        let account_a = thegn_svc::ci::cache_context_for_account(
+            thegn_core::ci::CiSystem::GithubActions,
+            "https://github.com/o/r.git",
+            "alice",
+        )
+        .expect("known account context");
+        let account_b = thegn_svc::ci::cache_context_for_account(
+            thegn_core::ci::CiSystem::GithubActions,
+            "https://github.com/o/r.git",
+            "bob",
+        )
+        .expect("known account context");
+        let json = serde_json::to_string(&thegn_core::ci::CiRunCache {
+            context: account_a.clone(),
+            runs: vec![thegn_core::ci::CiRun::default()],
+            ..Default::default()
+        })
+        .expect("encode account A cache");
+
+        assert!(matches!(
+            cached_runs_for_reader(&json, Some(&account_a)),
+            Ok(Some(cache)) if cache.runs.len() == 1
+        ));
+        assert!(matches!(
+            cached_runs_for_reader(&json, Some(&account_b)),
+            Err(ref note) if note.contains(&account_a)
+        ));
     }
 
     #[expect(
@@ -2368,7 +2477,7 @@ mod tests {
         reason = "test fixture: initialize an isolated Git repository"
     )]
     #[test]
-    fn reader_cache_context_reads_the_local_origin_only() {
+    fn reader_cache_context_includes_the_authenticated_account() {
         let temp = private_tempdir();
         let worktree = temp.path().join("repo");
         std::fs::create_dir(&worktree).expect("create fixture repo");
@@ -2385,10 +2494,24 @@ mod tests {
             .expect("add fixture origin");
         assert!(status.success(), "adding fixture origin failed");
 
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).expect("create fake provider bin");
+        let gh = bin.join("gh");
+        std::fs::write(&gh, "#!/bin/sh\nprintf '41\\n'\n").expect("write fake gh");
+        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+
         let loc = thegn_core::remote::GitLoc::for_worktree(&worktree);
         assert_eq!(
             reader_cache_context(&loc, &thegn_core::config::CiConfig::default()).as_deref(),
-            Some("github:github.com/o/b")
+            Some("github:github.com/o/b#account:41")
         );
         assert_eq!(
             reader_cache_context(
@@ -2558,8 +2681,9 @@ mod tests {
     }
 
     #[test]
-    fn unknown_current_context_keeps_branch_and_age_rule() {
-        assert!(context_row_current("anything", None));
+    fn unknown_current_context_cannot_make_a_cache_row_current() {
+        assert!(!context_row_current("github:github.com/o/a", None));
+        assert!(!context_row_current("", None));
     }
 
     fn served_log(context: &str) -> thegn_core::ci_log::CiLogEntry {
@@ -2592,9 +2716,9 @@ mod tests {
     }
 
     #[test]
-    fn served_log_cache_hit_keeps_a_row_when_the_context_is_unknown() {
-        assert!(served_log_cache_hit(&served_log(""), "11", "22", None));
-        assert!(served_log_cache_hit(
+    fn served_log_cache_hit_rejects_unknown_contexts() {
+        assert!(!served_log_cache_hit(&served_log(""), "11", "22", None));
+        assert!(!served_log_cache_hit(
             &served_log("github:github.com/o/a"),
             "11",
             "22",
@@ -2661,6 +2785,32 @@ mod tests {
             .status()
             .expect("initialize unborn worktree");
         assert!(status.success(), "git init failed for unborn worktree");
+        // A known provider context is required for a cached row to be current.
+        let status = thegn_core::util::git_cmd(&worktree)
+            .args(["remote", "add", "origin", "https://github.com/o/b.git"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .expect("add origin");
+        assert!(
+            status.success(),
+            "git remote add failed for unborn worktree"
+        );
+
+        // The provider context carries the authenticated account, so a fake
+        // `gh` answers the account probe the reader makes.
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).expect("create fake provider bin");
+        let gh = bin.join("gh");
+        std::fs::write(&gh, "#!/bin/sh\nprintf '41\\n'\n").expect("write fake gh");
+        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
 
         let loc = thegn_core::remote::GitLoc::for_worktree(&worktree);
         let branch = local_ci_cache_branch(&loc).expect("gix resolves unborn branch name");
@@ -2668,8 +2818,12 @@ mod tests {
 
         let db = thegn_core::db::Db::open_at(&temp.path().join("ci.db")).expect("temp DB");
         let key = thegn_core::remote::GitLoc::worktree_cache_key(&worktree);
-        db.put_ci_cache(&key, &branch, r#"{"runs":[],"discarded_rows":0}"#)
-            .expect("seed fresh CI cache row");
+        db.put_ci_cache(
+            &key,
+            &branch,
+            r#"{"runs":[],"discarded_rows":0,"context":"github:github.com/o/b#account:41"}"#,
+        )
+        .expect("seed fresh CI cache row");
         let cached = db.get_ci_cache_entry(&key).expect("read cache row");
         assert!(cached_ci_row_is_current(
             &loc,
@@ -2795,8 +2949,8 @@ mod tests {
             assert_eq!(coordinator.flight.submit(running), FlightAdmission::Started);
             coordinator.flight.queued = Some(queued.clone());
             coordinator.queued = Some(RefreshRequest {
-                session: crate::session::Session::default(),
                 full: thegn_core::config::Config::default(),
+                cwd: None,
                 waker: None,
                 token: queued.clone(),
                 generation: None,
@@ -2806,8 +2960,8 @@ mod tests {
             assert!(coordinator.queued.is_none());
             assert!(coordinator.flight.queued.is_none());
             assert!(!coordinator.submit(RefreshRequest {
-                session: crate::session::Session::default(),
                 full: thegn_core::config::Config::default(),
+                cwd: None,
                 waker: None,
                 token: flight_token("/later", None, false),
                 generation: None,

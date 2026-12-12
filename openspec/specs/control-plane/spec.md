@@ -12,6 +12,35 @@ remote sessions warm across disconnects.
 
 ## Requirements
 
+### Requirement: Internal daemon errors have safe client messages
+
+HTTP and gRPC responses for internal daemon failures SHALL use a concise,
+actionable message and MUST NOT expose error chains, debug dumps, SQL, secrets,
+or absolute filesystem paths.
+
+#### Scenario: Internal failure reply omits implementation details
+
+- **WHEN** a control request fails because of an internal error containing a
+  path or database detail
+- **THEN** the reply preserves its internal-error status and code while hiding
+  those details and gives a recovery step available to the caller
+
+### Requirement: Expired daemon registry rows are swept in bounded batches
+
+Daemon startup SHALL purge up to 256 rows per state-scope alias whose heartbeat
+is older than the discovery TTL, oldest first, before evaluating the bounded
+newest-first registry window. The purge MUST use the scope and heartbeat index,
+clear the rows' session leases, and leave fresh rows and other scopes untouched.
+Repeated starts drain larger stale registries without materializing the full
+table or probing expired endpoints.
+
+#### Scenario: Startup drains expired registry rows incrementally
+
+- **WHEN** more than 256 expired rows are registered for the current or legacy
+  scope
+- **THEN** startup removes at most 256 expired rows for each scope alias,
+  clears their leases, and leaves newer rows available for liveness checks
+
 ### Requirement: Headless daemon owns PTYs
 
 A long-lived daemon SHALL own the `portable-pty` panes and their emulator state, registering itself in the `daemons` table so that panes survive a UI client detaching, and this MUST NOT alter the event loop's ~0%-idle contract: the loop still blocks on `poll_input(None)` with no polling timeout, and all daemon I/O reaches it off-loop via the tokio mpsc channel plus a `TerminalWaker` pulse.
@@ -37,6 +66,16 @@ Daemon routing SHALL be the default for local center-tree panes (`[daemon] enabl
 
 - **WHEN** the user quits the compositor while daemon-backed center-tree panes are running
 - **THEN** those sessions detach and keep running, and relaunching `thegn` warm-reattaches to them
+
+#### Scenario: Terminal loss detaches center-tree panes
+
+- **WHEN** terminal output fails or terminal input reports EOF or EIO because the client terminal disappeared
+- **THEN** the compositor persists pane state and detaches daemon-backed center-tree sessions so they remain alive and warm-reattachable
+
+#### Scenario: Newly opened daemon panes are discoverable after a hard client exit
+
+- **WHEN** a daemon-backed pane announces its session during normal operation
+- **THEN** the pane-to-session association is persisted so a fresh UI launch warm-reattaches without a prior graceful shutdown
 
 #### Scenario: Ephemeral panes stay in-process
 
@@ -224,7 +263,8 @@ rejected with a JSON-RPC "Invalid params" error before any daemon call is
 made. Mutating state tools (`required_scope` above `Read`) MUST log an
 audit event naming the capability and a redacted view of the call's
 arguments; a tool's argument redaction MUST replace any value that can carry
-a secret (terminal input bytes, launch environment variables) with a
+a secret (terminal input bytes, launch environment variables, calendar event
+payloads) with a
 non-reversible size descriptor rather than omitting the field, so the audit
 trail still shows _that_ a value was present and roughly how large it was.
 `thegn mcp serve` MAY require an additional, tool-specific opt-in beyond
@@ -233,12 +273,43 @@ members; such an opt-in MUST be an explicit flag or config key checked
 alongside (never instead of) the scope check, and MUST still deny both
 listing and calling the tool when scope is granted but the opt-in is not.
 
+`worktrees.create` SHALL be available through the MCP state surface under Git
+scope. If its `env` argument is supplied, or `agent.dispatch` receives
+`exec_env`, the name MUST refer to a configured `[env.<name>]` and MUST be in
+the owner's `[mcp.serve] allowed_envs` list; the empty default permits no
+explicit environment selection. A successful create or dispatch MUST leave
+the selected environment pinned to the worktree.
+
+MCP SHALL expose `git.stage` and `git.commit` with the same `git` scope and
+control-route authorization used by the control socket. It SHALL expose
+`calendar.ingest` under `write` scope, with a required account id and an array
+of calendar event objects. The MCP schema and router MUST reject malformed
+argument shapes before forwarding them to the daemon.
+
+MCP SHALL leave `sessions.detach` and `merge.clear` unexposed while their
+capabilities remain cataloged: MCP does not own a session client id to detach,
+and clearing a repository's entire merge queue is an operator recovery action.
+Each retained gap MUST have a one-line reason in the surface-gap ratchet.
+
 #### Scenario: A scope-excluded tool is refused
 
 - **WHEN** the server runs with `--scopes` that exclude a tool's required
   scope and a client calls it
 - **THEN** the reply is a JSON-RPC error naming the missing scope, and
   `tools/list` did not advertise it
+
+#### Scenario: Git operations use the Git control grant
+
+- **WHEN** an MCP client calls `git.stage` or `git.commit` with `--scopes git`
+- **THEN** the request uses the matching control route and is authorized by the
+  control socket's Git scope check
+
+#### Scenario: Calendar ingestion uses the write control grant
+
+- **WHEN** an MCP client calls `calendar.ingest` with a valid account and event
+  array under `--scopes write`
+- **THEN** the request uses the matching control route and is authorized by the
+  control socket's write scope check
 
 #### Scenario: Malformed arguments are rejected before the daemon is called
 
@@ -324,6 +395,11 @@ callers MUST present an admin-scoped token.
 - **WHEN** `thegn daemon stop` runs against a live daemon
 - **THEN** the daemon shuts down gracefully and the command reports it
 
+#### Scenario: An operator stops a daemon while an upgrade is waiting on its schema lease
+
+- **WHEN** `thegn daemon stop` runs while an older daemon holds the state database on an older schema
+- **THEN** registry discovery reads the existing database without migration and can still stop the daemon
+
 #### Scenario: A non-admin token cannot stop the daemon
 
 - **WHEN** a TCP client whose token lacks `admin` calls
@@ -373,6 +449,28 @@ a wildcard origin MUST be rejected at config validation.
   presents a paired token
 - **THEN** its `/v1` calls succeed under exactly the token's scopes — no new
   policy surface exists for browsers
+
+### Requirement: Serve can mount a configured static browser bundle
+
+`thegn serve` MAY serve public browser assets from `[serve].browser_bundle_dir`.
+The empty default SHALL disable static asset serving. A
+configured path MUST resolve to an existing directory before the TCP listener
+starts; an invalid path MUST refuse startup. Static fallback routing MUST leave
+the existing control and pairing routes in place, including their existing
+authentication requirements.
+
+#### Scenario: A configured bundle serves public assets
+
+- **WHEN** `browser_bundle_dir` points to a bundle containing an index and
+  nested asset
+- **THEN** the TCP listener serves both assets without a token while `/v1/me`
+  continues to require one
+
+#### Scenario: An invalid bundle path refuses serving
+
+- **WHEN** `browser_bundle_dir` names a missing path or a regular file
+- **THEN** `thegn serve` exits with a path diagnostic before announcing or
+  opening the TCP listener
 
 ### Requirement: Mutating control calls emit audit records
 
@@ -504,6 +602,20 @@ SHALL remain projections of that same taxonomy.
 - **THEN** its HTTP body includes `code: "no_scope"` without removing the
   existing error message
 
+#### Scenario: HTTP framework rejects malformed or unknown requests
+
+- **WHEN** an HTTP request has malformed JSON, exceeds the body limit, or
+  targets an unknown route
+- **THEN** its response keeps the corresponding 400, 413, or 404 status and
+  includes a stable `bad_request`, `resource_exhausted`, or `not_found` code
+
+#### Scenario: JSON extractor rejection keeps its diagnostic
+
+- **WHEN** a JSON request is missing its content type or fails schema
+  deserialization
+- **THEN** its response keeps the framework's 415 or 422 status, includes the
+  `bad_request` code, and retains the safe framework diagnostic as its message
+
 ### Requirement: CLI tails the observer feed
 
 `thegn events tail` SHALL stream the observer feed with kind and session
@@ -623,6 +735,37 @@ row, so no mutable stage field exists on the wire for the system to advance.
 - **WHEN** a client posts a payload including the pipeline fields
 - **THEN** the created row is returned carrying every one of them
 
+### Requirement: Stage launch replay is bound to the original open request
+
+The daemon SHALL bind a stage launch id to the complete serialized `sessions.open`
+request and authenticated caller identity for the lifetime of its in-memory launch
+registry. A repeated id with an identical request and caller MAY replay the original
+session; reuse with any changed request field or caller SHALL be refused. The
+registry SHALL retain only a digest of the request, not its prompt or environment
+contents. After the dispatch row has published a session id, a retry after daemon
+restart SHALL resolve through that row's current run generation, stage issuer,
+worktree, and session id, and SHALL refuse to spawn another session when the
+published identity cannot be verified. This recovery does not cover a daemon crash
+between process creation and dispatch-row publication.
+
+#### Scenario: A retry repeats the same stage open
+
+- **WHEN** a stage open is retried with the same launch id, request, and caller
+- **THEN** the daemon replays the original session without opening a second one
+
+#### Scenario: A launch id is reused for a changed stage open
+
+- **WHEN** a request reuses a launch id but changes its caller, row, worktree,
+  config, prompt, or other open field
+- **THEN** the daemon refuses the request as a launch identity mismatch
+
+#### Scenario: A published stage launch is retried after daemon restart
+
+- **WHEN** a stage request is retried after restart for a row whose run is already
+  published
+- **THEN** the daemon returns the session only when the row issuer, worktree, and
+  live session identity match, and refuses without spawning otherwise
+
 ### Requirement: A guarded push command inbox maps signed messages to catalog capabilities
 
 thegn SHALL optionally accept phone-initiated commands through a push command
@@ -640,7 +783,9 @@ within the freshness window and `id` has not been seen (replay protection);
 are refused unconditionally, regardless of config). Execution MUST route
 through the same capability-catalog dispatch as the control API — the inbox
 is a projection of the one catalog, never a second policy table and never a
-shell command. Failed verification, replays, and refused capabilities SHALL
+shell command. Canonical JSON SHALL sort object keys recursively so equivalent
+parameter objects produce the same signed bytes regardless of insertion order.
+Failed verification, replays, and refused capabilities SHALL
 be dropped with counters visible to doctor/logs; replies to an optional reply
 topic MUST be truncated to a fixed size cap.
 
@@ -827,13 +972,16 @@ stand in for authenticated peer identity.
 - **THEN** request authorization receives the peer effective UID captured from
   the accepted stream
 
-### Requirement: Implicit local Admin requires same effective UID
+### Requirement: Implicit local Admin requires the same authenticated local principal
 
 When `local_admin = true`, implicit Admin SHALL be granted only when a verified
-peer effective UID equals the daemon effective UID. Mismatched or unavailable
-credentials SHALL require an otherwise valid scoped token or be rejected; they
-MUST NOT be silently upgraded. When `local_admin = false`, all peers SHALL use
-ordinary token policy regardless of UID.
+peer effective UID equals the daemon effective UID on Unix, or a verified
+named-pipe client SID equals the daemon process user SID on Windows. Windows
+named pipes SHALL use a protected DACL restricted to the daemon user and SYSTEM,
+and SHALL reject remote clients. Mismatched or unavailable credentials SHALL
+require an otherwise valid scoped token or be rejected; they MUST NOT be
+silently upgraded. When `local_admin = false`, all peers SHALL use ordinary
+token policy regardless of local identity.
 
 #### Scenario: Same UID succeeds implicitly
 
@@ -844,6 +992,18 @@ ordinary token policy regardless of UID.
 
 - **WHEN** credential retrieval is unavailable and no token is supplied
 - **THEN** authorization rejects the request rather than granting Admin
+
+#### Scenario: Same Windows SID succeeds implicitly
+
+- **WHEN** local Admin is enabled and the verified named-pipe client SID equals
+  the daemon process user SID
+- **THEN** the local request receives implicit Admin
+
+#### Scenario: Unknown or mismatched Windows SID fails closed
+
+- **WHEN** named-pipe client identity is unavailable, malformed, or differs
+  from the daemon process user SID
+- **THEN** authorization requires a valid scoped token or rejects the request
 
 #### Scenario: Local Admin is disabled
 
@@ -862,6 +1022,52 @@ continue as a silent best-effort downgrade.
 - **WHEN** the daemon cannot establish the required private socket mode
 - **THEN** it refuses or disables implicit local Admin and reports the exact
   remediation
+
+### Requirement: Private daemon fallback reclamation probes are bounded
+
+When first-launch startup reclaims private temporary daemon-runtime directories,
+socket liveness probes SHALL have a finite deadline while the state allocation
+lock is held. A probe timeout or uncertain socket error SHALL preserve the
+candidate directory; only a missing or positively refused endpoint may be
+treated as stale.
+
+#### Scenario: A fallback socket does not accept promptly
+
+- **WHEN** startup probes a candidate socket whose listener cannot complete a
+  connection before the probe deadline
+- **THEN** daemon allocation proceeds after the bounded probe and preserves the
+  candidate as potentially live
+
+### Requirement: Startup and request probes have bounded waits and owned cleanup
+
+Startup discovery, configured and legacy daemon socket probes, daemon health and
+scope checks, Git and Nix metadata probes, SSH and runtime capability probes, and
+the bubblewrap availability cache SHALL have finite wait budgets. A timeout or
+incomplete daemon discovery MUST preserve an occupied endpoint as unverified and
+MUST NOT trigger a duplicate daemon spawn. A daemon child launched by a client
+SHALL remain owned by startup until readiness; if it misses the readiness budget,
+that attempt SHALL terminate and reap it. Subprocess probe timeouts SHALL retain
+a typed timeout outcome and terminate/reap the supervised child before releasing
+their admission slot. Shared probe-cache locks MUST NOT be held across filesystem
+or subprocess work, and callers MUST bound lock contention.
+
+#### Scenario: Registry discovery is delayed
+
+- **WHEN** registry discovery exceeds its startup budget while the configured
+  daemon endpoint is assessed
+- **THEN** the endpoint is still assessed, discovery remains inconclusive, and
+  startup refuses to spawn a second daemon
+
+#### Scenario: A healthy daemon withholds its scope reply
+
+- **WHEN** a listener answers health but times out on the scope route
+- **THEN** startup treats the endpoint as unverified and does not spawn beside it
+
+#### Scenario: A launched daemon misses readiness
+
+- **WHEN** the child launched by a startup attempt does not become ready before
+  the readiness deadline
+- **THEN** the attempt terminates and reaps that child before returning
 
 ### Requirement: Token-required portability mode is explicit
 
@@ -1082,3 +1288,38 @@ respect backpressure, and stop when the pane is closed or detached.
 
 - **WHEN** the pane owner closes its control channel during attach or backoff
 - **THEN** recovery stops promptly and close-versus-detach ownership is respected
+
+### Requirement: Shared layouts bind to live authenticated sessions
+
+The daemon SHALL resolve a shared layout against a live registered workspace,
+the live pane roster, and the authenticated pairing that admitted the client
+before serving a layout read or write. Seed paths SHALL equal the registered
+workspace path and every seed pane SHALL identify a live pane in that workspace;
+client-supplied ids or paths SHALL not create authority. Layout snapshots and
+updates SHALL carry the session identity, a daemon epoch, and a monotonic
+sequence. A changed registration, missing owner admission, unknown pane, or
+stale epoch/sequence SHALL be rejected without changing the layout.
+
+#### Scenario: stale peer update
+
+- **WHEN** a peer submits an update from an older daemon epoch or sequence
+- **THEN** the daemon rejects it and the current snapshot remains unchanged
+
+### Requirement: Shared layouts are reachable through scoped control routes
+
+After attaching to a live session, an authenticated client SHALL be able to
+read its shared layout with read scope and submit an epoch- and sequence-fenced
+update with write scope. The update's session identity SHALL match the session
+in the route before the daemon API is called.
+
+#### Scenario: Thin client reconciles a layout after daemon restart
+
+- **WHEN** a client reads a layout after attaching to a restarted daemon
+- **THEN** the reply contains the current daemon epoch and sequence for that
+  session, allowing the client to replace its stale layout view
+
+#### Scenario: Layout update is scoped and session-bound
+
+- **WHEN** a client without write scope submits a layout update, or the update
+  names a different session than the route
+- **THEN** the request is rejected before the daemon layout API is called

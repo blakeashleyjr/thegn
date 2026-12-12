@@ -20,6 +20,10 @@
 # explicit reviewed file choice, never an ambient launcher switch.
 # jobs.admission_timeout_secs — owner policy for how long a routed build waits on its
 # runner; a reviewed file choice, never an ambient launcher switch.
+# mcp.serve.allowed_envs — owner policy limiting where MCP-launched work may
+# run; a reviewed file choice, never an ambient launcher switch.
+# mcp.terminal_search — terminal output can contain private text; enabling
+# MCP access requires a reviewed config-file opt-in, never an ambient env knob.
 # agents/tools.{harness,model,permissions} — per-ENTRY launch settings of a
 # list item, like `provider`; an env knob cannot address one entry of a list.
 # agents.drawer_* — structured per-entry drawer metadata; list entries have no
@@ -58,6 +62,8 @@
 # local-admin/CORS/pairing policy, and especially the plaintext escape hatch in
 # reviewed global config (or the dedicated CLI flags) rather than ambient
 # process environment that a repository shell/direnv could inherit and widen.
+# browser_bundle_dir is an explicit packaging override: it only selects the
+# public static files mounted by `thegn serve`, so it has its own env knob.
 # tools.drawer_* — structured per-entry drawer metadata; list entries have no
 # stable index-addressable THEGN_* environment override.
 # Voice is an explicit, structured consent surface. In particular, argv
@@ -142,6 +148,8 @@ ci.max_runs
 ci.poll_interval_secs
 ci.provider
 ci.ttl_secs
+# clipboard.allow_pane_writes is a local-only safety choice and has no env override.
+clipboard.allow_pane_writes
 clipboard.image_paste
 clipboard.keep_hours
 clipboard.max_image_bytes
@@ -150,6 +158,8 @@ clipboard.remote_dir
 confirm_delete
 daemon.enabled
 daemon.headless_producers
+daemon.input_hold_cap_secs
+daemon.input_hold_quiet_secs
 daemon.idle_exit_secs
 daemon.lease_grace_secs
 daemon.socket
@@ -250,6 +260,8 @@ limits.test_timeout_secs
 lsp.enabled
 lsp.hover
 lsp.require_containment
+mcp.serve.allowed_envs
+mcp.terminal_search
 mcp_proxy.cooldown_secs
 mcp_proxy.enabled
 mcp_proxy.failure_threshold
@@ -338,6 +350,10 @@ panel.collapse_on_escape
 panel.context_hints
 panel.half_ratio
 panel.layout_hints
+# panel.plain_terminal is a local UI default. The explicit per-cwd preference
+# is persisted by the panel toggle, so inheriting this through the environment
+# would override a user's runtime choice.
+panel.plain_terminal
 panel.sections
 panel.width
 pins.args
@@ -355,6 +371,7 @@ pins.scope
 pins.singleton
 pins.start
 pins.workspace
+pipeline.exec_env
 placement.enabled
 placement.headroom_ttl_secs
 placement.independent_safety_pct
@@ -548,6 +565,7 @@ ui.sidebar_detail_pr
 ui.sidebar_detail_when
 ui.sidebar_dividers
 ui.sidebar_external_worktrees
+ui.sidebar_finished_pipeline_days
 ui.sidebar_focus_detail
 ui.sidebar_freeze_sort
 ui.sidebar_group_row_limit
@@ -569,11 +587,13 @@ ui.sidebar_show_submodules
 ui.sidebar_terminals_section
 ui.sidebar_wide_ratio
 ui.sidebar_width
+ui.tab_title_from_terminal
 usage.allow_network
 usage.crit_percent
 usage.discover_profiles
 usage.enabled
 usage.history_days
+usage.hidden
 usage.poll_interval_secs
 usage.profile_roots
 usage.providers
@@ -592,6 +612,17 @@ voice.max_seconds
 voice.model
 voice.model_path
 voice.timeout_seconds
+voice.vocabulary
+# workers.* — routing, spend limits, and model defaults are reviewed operator
+# policy; they must not vary through ambient launcher environment.
+workers.allow_metered
+workers.default_budget_usd
+workers.default_effort
+workers.default_model
+workers.max_active
+workers.min_headroom_pct
+workers.metered_daily_usd
+workers.route
 watch.pr_interval_secs
 weather.api_key
 weather.forecast_days

@@ -8,6 +8,8 @@
       daemon refusal no longer fires for ssh envs.
 - [x] Help, README, KNOWN_ISSUES and CHANGELOG say SSH remotes and
       client/server mode are stable.
+- [x] Remote parity accepts `THEGN_CHANNEL=stable` and its offline startup
+      regression reaches SSH setup without the old dev-only refusal.
 - [ ] Live run of an SSH remote worktree (mosh pane, reattach) and a
       `thegn serve` + `thegn attach` round trip on a stable binary before the
       launch.

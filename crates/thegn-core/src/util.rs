@@ -250,6 +250,18 @@ pub(crate) fn config_source_kind(metadata: &std::fs::Metadata) -> &'static str {
     }
 }
 
+/// Lowercase hex of `bytes` — the form `format!("{:x}", digest)` produced before digest 0.11, whose output type
+/// (a hybrid-array `Array`) no longer implements `LowerHex`. Use for every digest/hash rendered as hex.
+pub fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}"); // writing to a String cannot fail
+    }
+    out
+}
+
 pub fn slugify(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_dash = false;
@@ -296,6 +308,7 @@ pub(crate) fn immutable_sqlite_uri(path: &std::path::Path) -> String {
 /// be able to make a probe allocate without limit. Stderr is intentionally
 /// redirected away: callers only use the typed probe result, not unbounded Git
 /// diagnostics.
+#[track_caller]
 pub(crate) fn git_stdout_bounded(
     dir: &Path,
     args: &[&str],
@@ -1038,6 +1051,9 @@ pub fn detached(program: &str) -> Command {
 pub fn git_cmd(dir: &Path) -> Command {
     let mut c = Command::new("git");
     c.arg("-C").arg(dir);
+    // THE-225: host-side Git never runs a repository-configured fsmonitor
+    // program (a sandboxed worker can write the shared or per-worktree config).
+    c.args(["-c", "core.fsmonitor=false"]);
     for var in GIT_ENV_VARS {
         c.env_remove(var);
     }
@@ -1494,7 +1510,14 @@ pub fn git_common_dir(worktree: &Path) -> PathBuf {
                 gitdir.join(cd)
             };
         }
-        // Fallback: `<gitdir>/../..` is `<canonical>/.git`.
+        // A submodule's gitdir lives directly under `<superproject>/.git/modules`
+        // and is itself the common directory. Its linked worktrees point back
+        // here with `commondir`, but the checkout has no `commondir` file.
+        if gitdir.join("objects").is_dir() {
+            return gitdir;
+        }
+        // Fallback for linked worktrees without a `commondir` file:
+        // `<gitdir>/../..` is `<canonical>/.git`.
         if let Some(parent2) = gitdir.parent().and_then(Path::parent) {
             return parent2.to_path_buf();
         }
@@ -1825,6 +1848,15 @@ pub fn core_git_spawn_count() -> u64 {
 /// Record a git subprocess spawned outside the core's direct Git helpers.
 pub fn note_core_git_spawn() {
     GIT_SPAWNS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count and attribute a Git spawn at a direct host callsite that doesn't use
+/// the bounded Git runner. The command label is intentionally unknown when the
+/// caller only has a prepared `Command`.
+#[track_caller]
+pub fn note_core_git_spawn_at_site() {
+    GIT_SPAWNS.fetch_add(1, Ordering::Relaxed);
+    crate::git_spawn_stats::record_at(&[], std::panic::Location::caller());
 }
 
 /// Run `git -C <dir> <args...>`, returning trimmed stdout on success — including
@@ -2193,7 +2225,7 @@ fn platform_hostname() -> Option<String> {
 
 #[cfg(not(target_os = "linux"))]
 fn platform_hostname() -> Option<String> {
-    sysinfo::System::host_name()
+    sysinfo::System::host_name().ok()
 }
 
 #[cfg(test)]
@@ -3374,6 +3406,18 @@ mod tests {
                 "git_cmd must scrub {var} from the child environment"
             );
         }
+    }
+
+    #[test]
+    fn git_cmd_disables_fsmonitor_before_the_subcommand() {
+        // THE-225: `git_cmd` pins `core.fsmonitor=false` right after `-C <dir>`,
+        // so no host-side invocation runs a fsmonitor program from repo config.
+        let dir = std::path::Path::new("/tmp");
+        let args: Vec<_> = git_cmd(dir)
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["-C", "/tmp", "-c", "core.fsmonitor=false"]);
     }
 
     #[test]

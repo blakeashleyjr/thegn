@@ -48,6 +48,6 @@ another theme already uses, or a name that maps to the same file.
    `ghost` still fails its own 3:1 floor.
 
 **Gates:** the `PRESETS` iteration test (every fragment parses as R;G;B),
-`every_shipped_preset_satisfies_the_contrast_contract` (the contrast contract
+`every_builtin_theme_meets_contrast_for_core_pairs` (the contrast contract
 sweep — a new preset must pass it), `color_literals_stay_in_the_chokepoints`,
 `just term-check` (degradation still resolves).

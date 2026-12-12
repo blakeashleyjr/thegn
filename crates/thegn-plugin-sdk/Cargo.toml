@@ -17,13 +17,7 @@ serde_json.workspace = true
 anyhow.workspace = true
 url.workspace = true
 # Same version and feature set as thegn-host's keyring so Cargo does not fork keyring/zbus.
-keyring = { version = "3", default-features = false, features = [
-  "async-secret-service",
-  "async-io",
-  "crypto-rust",
-  "apple-native",
-  "windows-native",
-] }
+keyring = { version = "4", default-features = false, features = ["v1"] }
 
 [dev-dependencies]
 thegn-core = { workspace = true, features = ["test-utils"] }

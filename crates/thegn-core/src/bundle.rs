@@ -327,6 +327,18 @@ fn fold_cred_dir(
     ensure_dirs: &mut Vec<String>,
 ) {
     push_mount(mounts, dir);
+    if let Some(provider) = account::providers()
+        .iter()
+        .find(|provider| provider.home_env == home_env)
+    {
+        // Managed provider homes are mounted writable for login/runtime
+        // updates. Re-bind their host-executed configuration read-only after
+        // that parent mount, just like inherited config dirs in the XDG plan.
+        mounts.extend(crate::sandbox_mounts::agent_exec_config_mounts(
+            provider.id,
+            std::path::Path::new(dir),
+        ));
+    }
     if !ensure_dirs.iter().any(|d| d == dir) {
         ensure_dirs.push(dir.to_string());
     }
@@ -592,6 +604,10 @@ fn compose_inner(
                     ) {
                         push_mount(&mut mounts, &path.to_string_lossy());
                     }
+                    mounts.extend(crate::sandbox_mounts::agent_exec_config_mounts(
+                        p.id,
+                        std::path::Path::new(&dir),
+                    ));
                 }
             }
             Err(error) => {
@@ -753,6 +769,10 @@ pub enum DotfilesError {
     SignatureNotRegular {
         path: std::path::PathBuf,
     },
+    SignatureWrite {
+        path: std::path::PathBuf,
+        error: std::io::Error,
+    },
     Sweep(std::io::Error),
     ReadSource(std::io::Error),
     Stage(String),
@@ -777,6 +797,11 @@ impl std::fmt::Display for DotfilesError {
             Self::SignatureNotRegular { path } => write!(
                 f,
                 "bundle: dotfiles signature {} is not a regular file",
+                path.display()
+            ),
+            Self::SignatureWrite { path, error } => write!(
+                f,
+                "bundle: cannot write dotfiles signature {}: {error}",
                 path.display()
             ),
             Self::Sweep(error) => {
@@ -958,10 +983,15 @@ pub fn materialize_dotfiles(
         remove_dotfile_stages(&staged);
         return Err(DotfilesError::Publish(error));
     }
-    if let Err(error) = std::fs::write(&meta, sig) {
-        tracing::debug!(target: "thegn::bundle", %error, "could not write dotfiles signature");
-    }
+    write_dotfiles_signature(&meta, &sig)?;
     Ok(published)
+}
+
+fn write_dotfiles_signature(path: &std::path::Path, signature: &str) -> Result<(), DotfilesError> {
+    std::fs::write(path, signature).map_err(|error| DotfilesError::SignatureWrite {
+        path: path.to_path_buf(),
+        error,
+    })
 }
 
 fn dotfile_generation() -> String {
@@ -1339,6 +1369,7 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let mut cfg = Config::default();
         cfg.agents.push(NamedCommand {
+            backends: Vec::new(),
             name: "claude".into(),
             command: "claude".into(),
             hints: vec![],
@@ -1369,6 +1400,54 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("claude account selection"))
         );
+    }
+
+    #[test]
+    fn compose_never_falls_back_to_default_home_for_a_shared_selected_account() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.push(NamedCommand {
+            backends: Vec::new(),
+            name: "claude".into(),
+            command: "claude".into(),
+            hints: vec![],
+            provider: None,
+            harness: None,
+            resume: false,
+            route_via_proxy: false,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            drawer_scope: None,
+            drawer_cwd: None,
+        });
+        cfg.accounts.extend([
+            account::Account {
+                name: "first".into(),
+                provider: "claude".into(),
+                dir: Some("/creds/shared".into()),
+            },
+            account::Account {
+                name: "second".into(),
+                provider: "claude".into(),
+                dir: Some("/creds/shared".into()),
+            },
+        ]);
+        account::set_active(&db, account::Bind::Global, "/wt", None, "claude", "first").unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, Some("claude"));
+
+        assert!(
+            !resolved
+                .overrides
+                .iter()
+                .any(|(key, _)| key == "CLAUDE_CONFIG_DIR")
+        );
+        assert!(resolved.mounts.is_empty());
+        assert!(resolved.unreadable.iter().any(|line| {
+            line.contains("claude account selection")
+                && line.contains("uniquely owned credential home")
+        }));
     }
 
     #[test]
@@ -1454,7 +1533,9 @@ mod tests {
             .insert("cfg".into(), bundle_with_env(&[("X", "cfg")]));
         cfg.bundle
             .insert("ptr".into(), bundle_with_env(&[("X", "ptr")]));
-        cfg.workspace.entry("repo".into()).or_default().env_bundle = Some("cfg".into());
+        let workspace = cfg.workspace.entry("repo".into()).or_default();
+        workspace.repo_path = Some("/src/repo".into());
+        workspace.env_bundle = Some("cfg".into());
         // A ui_state workspace pointer also exists, but config wins.
         set_active(&db, Bind::Workspace, "/wt", Some("repo"), "ptr").unwrap();
         let r = compose(&cfg, &db, "/wt", Some("repo"), None);
@@ -1529,6 +1610,7 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let mut cfg = Config::default();
         cfg.agents.push(NamedCommand {
+            backends: Vec::new(),
             name: "claude".into(),
             command: "claude".into(),
             hints: vec![],
@@ -1561,6 +1643,7 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let mut cfg = Config::default();
         cfg.agents.push(NamedCommand {
+            backends: Vec::new(),
             name: "claude".into(),
             command: "claude".into(),
             hints: vec![],
@@ -1807,6 +1890,18 @@ mod tests {
         ));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
         assert!(!home.join(".bashrc").exists());
+    }
+
+    #[test]
+    fn dotfiles_signature_write_failure_is_reported() {
+        let root = tempfile::tempdir().unwrap();
+        let signature = root.path().join("signature");
+        std::fs::create_dir(&signature).unwrap();
+
+        assert!(matches!(
+            write_dotfiles_signature(&signature, "signature"),
+            Err(DotfilesError::SignatureWrite { .. })
+        ));
     }
 
     #[test]
@@ -2759,8 +2854,15 @@ mod tests {
                 "bundle: cannot create managed HOME",
             ),
             (
-                DotfilesError::SignatureNotRegular { path },
+                DotfilesError::SignatureNotRegular { path: path.clone() },
                 "bundle: dotfiles signature",
+            ),
+            (
+                DotfilesError::SignatureWrite {
+                    path: path.clone(),
+                    error: std::io::Error::other("denied"),
+                },
+                "bundle: cannot write dotfiles signature",
             ),
             (
                 DotfilesError::Sweep(std::io::Error::other("denied")),

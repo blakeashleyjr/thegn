@@ -353,6 +353,33 @@ mod tests {
         assert_eq!(snap.children_count(), 0);
     }
 
+    #[test]
+    fn hidden_process_metrics_skip_targeted_refresh_until_reenabled() {
+        let mut sampler = StatsSampler::new(std::env::temp_dir());
+        sampler.set_tracked(vec![TrackedSpec {
+            pid: std::process::id(),
+            group: "test-group".into(),
+        }]);
+        sampler.set_daemon_pid(Some(std::process::id()));
+        sampler.set_process_metrics_enabled(false);
+
+        let hidden = sampler.sample();
+        assert!(hidden.self_rss_bytes.is_none());
+        assert!(hidden.daemon_rss_bytes.is_none());
+        assert!(hidden.children.is_empty());
+
+        sampler.set_process_metrics_enabled(true);
+        let visible = sampler.sample();
+        assert!(visible.self_rss_bytes.unwrap_or(0) > 0);
+        assert!(visible.daemon_rss_bytes.unwrap_or(0) > 0);
+        assert!(
+            visible
+                .children
+                .iter()
+                .any(|group| group.group == "test-group")
+        );
+    }
+
     /// A registration is a hint, not a promise: a handle can outlive a process
     /// that crashed or was killed. A PID the OS no longer knows must contribute
     /// nothing, or the totals would report memory that does not exist.

@@ -46,16 +46,22 @@ Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON
 - **WHEN** a resident plugin exits unexpectedly
 - **THEN** the host restarts it with capped backoff, and after the cap disables it until config reload, surfacing the state in `thegn plugin list`'s runtime column when attached
 
+#### Scenario: A delayed retry is canceled by disable or shutdown
+
+- **WHEN** a resident restart worker cannot start and its retry is waiting for backoff
+- **AND** the plugin is disabled or its host generation shuts down
+- **THEN** the retry timer is canceled and cannot enqueue a restart for that plugin
+
 ### Requirement: Verbs apply to the negotiated model
 
-Incoming plugin messages SHALL be applied to the core `PluginRuntime`: `register` accepts only negotiated contributions; `update`/`invalidate` maintain the surface view cache; `notify` lands in the notification store (the NotificationSource surface); `state.get`/`state.set`/`host.value`/`subscribe`/`emit` behave per the plugin-api spec; junk lines are kept for diagnostics, never crash the host.
+Incoming plugin messages SHALL be applied to the core `PluginRuntime`: `register` accepts only negotiated contributions; `update`/`invalidate` maintain the surface view cache; `notify` lands in the notification store (the NotificationSource surface); `state.get`/`state.set` and the constrained `subscribe` verb behave per the plugin-api spec; reserved verbs such as `emit`, `io`, and `host.value` fail with typed `unsupported` errors before dispatch; junk lines are kept for diagnostics, never crash the host.
 
 Runtime registration SHALL match a contribution's negotiated ID, extension
 point, declaration, and granted surface capability. Unmatched or changed
 registrations SHALL fail without changing host contribution or surface state.
 An identical repeated registration SHALL succeed idempotently without another
-audit entry or state change. The reserved `io` verb SHALL be refused with the
-typed `unsupported` RPC error before dispatch.
+audit entry or state change. The reserved `io` and `host.value` verbs SHALL be
+refused with the typed `unsupported` RPC error before dispatch.
 
 #### Scenario: A statusbar segment renders
 
@@ -115,7 +121,7 @@ Accepted `PaletteAction` contributions SHALL appear as command-palette rows keye
 
 ### Requirement: A plugin can be an issue provider
 
-A resident plugin with an accepted `IssueProvider` contribution SHALL be bridged onto the issue seam: each `IssueBackend` operation is sent as a `provider.call` request (`{"seam":"issues","op":…,"args":…}`) and the plugin's `RpcResponse` is the operation's result, with `unsupported` errors mapping to the seam's optional-op fall-through and unanswered calls timing out at the plugin's `timeout_secs`. Live plugin providers SHALL join every `IssueRouter` the host builds, labeled by the contribution's label, and leave it on exit/disable. `CiProvider` and `ForgeProvider` SHALL be accepted wire vocabulary negotiated unsupported until their seams support dynamic selection.
+A resident plugin with an accepted `IssueProvider` contribution SHALL be bridged onto the issue seam: each `IssueBackend` operation is sent as a `provider.call` request (`{"seam":"issues","op":…,"args":…}`) and the plugin's `RpcResponse` is the operation's result, with `unsupported` errors mapping to the seam's optional-op fall-through and unanswered calls timing out at the plugin's `timeout_secs`. Live plugin providers SHALL join every `IssueRouter` composed in the process that owns their resident session, labeled by the contribution's display label. Daemon processes SHALL route only providers enrolled in that daemon process; a UI-owned provider is not implicitly shared across the process boundary. Repo account restrictions SHALL filter plugin providers as well as configured accounts. Daemon reads for an unavailable plugin provider SHALL return bounded `FailedPrecondition`; account-qualified routing SHALL use a routable account key while retaining the contribution label for display. Plugin `issues.update` and `issues.comment` remain refused by the daemon until their write authority is explicitly owned. `CiProvider` and `ForgeProvider` SHALL be accepted wire vocabulary negotiated unsupported until their seams support dynamic selection.
 
 #### Scenario: Plugin issues join the panel feed
 
@@ -126,6 +132,22 @@ A resident plugin with an accepted `IssueProvider` contribution SHALL be bridged
 
 - **WHEN** a bridged operation gets no reply within the plugin's timeout
 - **THEN** the call returns a classified transport error and a late reply is dropped
+
+#### Scenario: Daemon issue routes include daemon-enrolled plugin providers
+
+- **WHEN** the daemon builds an issue router for a global or repo-scoped request
+- **THEN** only providers enrolled in that daemon process join configured accounts
+- **AND** a UI-owned provider without a daemon enrollment remains unavailable
+- **AND** repo account restrictions apply to the combined account set
+- **AND** plugin account-qualified reads use a routable account key while list rows retain the contribution label
+- **AND** daemon update and comment requests for plugin providers return `FailedPrecondition`
+- **AND** a router retained across plugin replacement refuses to dispatch through its stale generation
+
+#### Scenario: An unavailable plugin provider preserves default C
+
+- **WHEN** a daemon request names a valid plugin provider ID with no live daemon backend
+- **THEN** the request returns bounded `FailedPrecondition`, including issue-based worktree creation
+- **AND** a wrong account for a live provider remains a distinct invalid-account error
 
 ### Requirement: Plugin issue capabilities are declared and enforced locally
 
@@ -220,6 +242,10 @@ Receipts SHALL distinguish leader reaping, pipe settlement and unproven tree
 containment. An unresolved owned resource or owner join failure SHALL NOT be
 reported as successful cleanup. Final release SHALL only request termination
 through still-owned identity and SHALL NOT block the UI waiting for reaping.
+The host's resident-session map SHALL bind each plugin entry to its monotonic
+session generation. Admission SHALL reject a generation older than or equal to
+the current entry, and replacement or failed-publication cleanup SHALL remove
+only the generation it owns.
 
 #### Scenario: Plugin stops reading stdin
 
@@ -238,6 +264,13 @@ through still-owned identity and SHALL NOT block the UI waiting for reaping.
 - **WHEN** a caller cancels a shutdown wait while the owner is still running
 - **THEN** the lifecycle JoinHandle remains in supervisor-owned state
 - **AND** later shutdown waiters can observe that same owner
+
+#### Scenario: Delayed cleanup from a retired resident
+
+- **WHEN** a newer session generation has replaced a resident plugin
+- **AND** a delayed cleanup from the older generation runs
+- **THEN** the newer session remains admitted and alive
+- **AND** only the older generation can be removed by its cleanup
 
 #### Scenario: Natural exit includes a final provider reply
 

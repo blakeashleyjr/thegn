@@ -6,6 +6,94 @@ An opt-in, supervised local model proxy that routes agent requests through named
 
 ## Requirements
 
+### Requirement: Gateway hooks use a separately negotiated, capability-limited contract
+
+Gateway hooks are not implemented or qualified in the current runtime. Any
+future implementation SHALL meet this requirement, and third-party hook
+delivery SHALL remain disabled until the qualification gate below passes.
+Hooks SHALL use a dedicated, versioned NDJSON subprocess contract and
+the existing OS sandbox launch machinery. They SHALL NOT be ordinary plugin
+contributions, SHALL NOT allow `trusted_native`, and SHALL receive no provider
+credentials, ambient network, inherited shell environment or ungranted content.
+Negotiation SHALL require an exact supported major version and explicit
+capabilities; unknown versions, fields or capabilities SHALL fail validation
+before launch. This behavior contract is not a finalized wire ABI: exact JSON
+schemas, field paths, error codes and a compatibility snapshot MUST be
+published before accepting a hook implementation. Existing `[[plugins]]` configuration and plugin API 0.6 SHALL
+remain unchanged and SHALL NOT be migrated implicitly. There is no prior
+gateway-hook configuration; any future conversion MUST show an explicit grant
+diff.
+
+The only v1 hook classes are `request.redact`, `route.advise`,
+`response.observe` and `completion.sink`. Request redaction sees only selected
+fields and content covered by its policy grant, and may replace/remove only
+those fields. Route advice sees a model alias, protocol/features and opaque
+IDs for currently eligible lanes; it may return only an ordering/subset of
+those IDs. Response observation sees status, allowlisted headers, usage and
+event kinds; body content requires a separate grant and is redacted before
+delivery. Completion sinks receive a retention-filtered envelope and
+explicitly granted redacted content. No hook may see raw provider credentials,
+change mandatory policy, loosen egress, select a prohibited lane, bypass a
+hold, mutate a receipt, or own settlement.
+
+After any permitted request mutation or route advice, the trusted gateway
+SHALL recheck secret scanning, mandatory policy, route eligibility, cost and
+budget/hold validity against the final candidate before dispatch. The host
+commits settlement before enqueueing completion delivery. Hook calls SHALL run
+off the event loop under bounded frame, deadline and memory limits. Proposed v1
+ceilings are 250 ms/32 MiB for redaction, 50 ms/8 MiB for advice and
+observation, and 2 s/32 MiB for sinks; these are unqualified targets until
+fixtures prove enforcement on each supported sandbox backend. Failures SHALL
+be deterministic by class: mandatory
+redaction fails closed; optional redaction discards its result and continues
+through trusted scanning/policy; advice falls back to trusted route order;
+observation is skipped; sink delivery retries independently in a bounded
+best-effort queue and then dead-letters with a content-free diagnostic. Queued
+sink deliveries may be lost on host restart; retries and dead-lettering do not
+promise durable delivery. No sink failure may delay a response or alter
+durable settlement.
+
+Third-party delivery SHALL remain disabled until a hook runtime exists and
+executable fixtures cover a minimal route advisor and redacted sink, including
+success, timeout, crash, incompatible major version, capability denial,
+content/credential isolation,
+prohibited-lane rejection, trusted final revalidation, slow sink and durable
+settlement. Qualification is per supported sandbox backend. A WASM component
+ABI is not supported by the current host: it lacks a component runtime,
+capability mapping and fuel/deadline compatibility evidence. A separate
+prototype and published compatibility evidence are prerequisites to revisiting
+that decision.
+
+#### Scenario: Advice cannot introduce an unapproved lane or bypass a hold
+
+- **WHEN** a hook returns a lane ID outside the supplied eligible set, or
+  advice arrives for a request whose durable budget hold was refused
+- **THEN** the advice is rejected, trusted route order is used where dispatch
+  remains eligible, and a refused hold never dispatches
+
+#### Scenario: Final validation covers a permitted mutation
+
+- **WHEN** a redaction hook changes a granted request field so the final
+  request violates secret, route, cost or mandatory policy
+- **THEN** the trusted final check rejects dispatch before provider I/O and
+  no hook can override that result
+
+#### Scenario: Hook failure follows its class policy
+
+- **WHEN** redaction, route advice, observation or a completion sink crashes,
+  times out, exceeds memory, or negotiates an incompatible API version
+- **THEN** mandatory redaction fails closed, optional redaction uses the
+  unchanged request under trusted policy, advice falls back to trusted order,
+  observation is skipped, and sink delivery is retried/dead-lettered without
+  delaying response or settlement
+
+#### Scenario: Existing plugins do not acquire gateway authority
+
+- **WHEN** an existing API 0.6 plugin is present but no explicit gateway hook
+  entry has been configured and granted
+- **THEN** it receives no gateway callback or gateway content, and its
+  existing lifecycle/configuration behavior is unchanged
+
 ### Requirement: The model proxy is opt-in and the shell never depends on it
 
 thegn SHALL provide a local model-proxy daemon (`tgproxy`) that is disabled by
@@ -28,6 +116,53 @@ keeps its existing tolerated-and-warned behavior.
   `[model_proxy]` section
 - **THEN** the section is dropped with the existing one-line config warning and
   the proxy stays disabled
+
+### Requirement: The alpha proxy is source-build-only and resolved beside the host or on PATH
+
+This release's selected `tgproxy` distribution is source-only, using
+`cargo install --path crates/thegn-proxy`; the alpha release tarball and Nix
+flake contain only `thegn`. The host SHALL resolve an executable `tgproxy`
+beside the running `thegn` binary before searching `PATH`. Choosing a packaged
+release reopens the distribution decision recorded by THE-174. The release
+owner owns source-install qualification through THE-2267; that qualification
+remains open until a clean-checkout install and executable discovery are
+evidenced there.
+
+#### Scenario: Source-installed proxy is found beside the host or on PATH
+
+- **WHEN** `tgproxy` is installed beside `thegn`, or is executable on `PATH`
+- **THEN** host launch resolves that executable, preferring the usable sibling
+  to a PATH copy
+
+#### Scenario: Source-only alpha has no installed proxy
+
+- **WHEN** neither location contains an executable `tgproxy`
+- **THEN** proxy status and doctor report that it is not installed and show the
+  source-install command and placement options
+
+### Requirement: Supervised reloads retain the last working proxy on failure
+
+When an enabled `[model_proxy]` configuration changes, the host supervisor
+SHALL apply the replacement off the UI event loop. It MUST NOT record the new
+configuration as applied until the replacement daemon passes its authenticated
+readiness probe. If stopping the prior daemon fails, the supervisor SHALL keep
+the prior applied configuration. If the replacement fails after shutdown, it
+SHALL attempt to restore the prior configuration and keep retrying the desired
+generation. Reload failures SHALL be logged with a useful reason.
+
+#### Scenario: A replacement fails after the old daemon stops
+
+- **WHEN** a valid host config reload requests a changed proxy configuration
+  and the replacement daemon does not become ready
+- **THEN** the supervisor attempts to restart the last working configuration,
+  leaves it as the applied configuration, and reports the reload failure in
+  logs
+
+#### Scenario: The supervisor cannot stop the old daemon
+
+- **WHEN** the stop operation fails or the recorded process is still listening
+- **THEN** the supervisor does not start or mark the replacement configuration
+  as applied
 
 ### Requirement: Providers form a declarative registry with seam semantics
 
@@ -53,6 +188,51 @@ shaping MUST live only inside the adapter implementation files.
   route lists it after a cloud provider
 - **THEN** requests fail over onto the local runtime when the cloud lane is
   exhausted, with no local-runtime special case outside the adapter
+
+### Requirement: Cost receipts preserve versioned provider accounting
+
+The model proxy's core accounting SHALL represent usage as integer
+provider-category counters and distinguish overlapping cache counters from
+disjoint input counters. A frozen tariff revision SHALL carry a stable revision
+id, effective time and source, with per-category rational micro-USD rates for
+cache reads, 5-minute and 1-hour cache writes, output (including bundled
+reasoning), context tiers, batch usage and server-tool fees. A receipt SHALL
+keep list estimate, provider actual when known, and locally discounted billed
+amount separate. Missing counters, missing rates, invalid overlap and overflow
+MUST remain unknown or explicit errors, never appear as free usage. A lane
+MUST have an explicit input rate before it can be used for hard-budget
+accounting.
+
+#### Scenario: Equivalent overlapping and disjoint input receipts
+
+- **WHEN** the invented provider fixtures report 95 total input with 40 cache
+  tokens included, or 55 plain input with the same 40 cache tokens disjoint
+- **THEN** both receipts price to 210 micro-USD while cache reads, each cache
+  write window, bundled reasoning, context, batch and server-tool units remain
+  separately attributable
+
+#### Scenario: A tariff update does not rewrite an old receipt
+
+- **WHEN** a provider tariff revision or local discount changes after a receipt
+  is created
+- **THEN** lookup by the receipt's revision still returns the old immutable
+  tariff and its estimate/local billed amount remain unchanged
+
+#### Scenario: Unknown usage is not free
+
+- **WHEN** a rated counter is missing, a required rate is absent, counters
+  overflow or cache counters exceed an overlapping input total
+- **THEN** the receipt has no numeric estimate or local billed amount and
+  records unknown or overflow as its source
+
+#### Scenario: Provider usage normalization preserves overlap and cache windows
+
+- **WHEN** an OpenAI-compatible receipt reports prompt tokens with cached
+  tokens nested beneath them, or an Anthropic receipt reports plain input beside
+  cache-read and cache-creation counters
+- **THEN** normalization marks the former counters as overlapping and the
+  latter as disjoint, keeps separate 5-minute and 1-hour writes when supplied,
+  and leaves an aggregate cache-write count unknown when its window is absent
 
 ### Requirement: Provider credentials are SecretRefs and are never persisted
 
@@ -284,6 +464,38 @@ The default is off, and entries without the flag are never touched.
 - **THEN** the agent starts with its normal direct-provider environment and a
   warning notes the skipped routing
 
+### Requirement: Signed attribution protects inference dispatch
+
+OpenAI Chat Completions and Anthropic Messages SHALL accept the attribution key
+from `Authorization: Bearer` or `x-api-key`, verify its host HMAC signature and
+expiry, and reject missing, invalid, or expired keys before budget evaluation
+or upstream dispatch. The host SHALL mint keys for opted-in launches only after
+a challenge response proves the listener's HMAC identity and matching identity
+protocol version. These keys establish the current caller attribution boundary;
+issuer, audience, session revocation, and provenance changes remain separately
+owned work and are not implied here. Health, model-listing, token-estimate,
+metrics, resolved-route, stats, and usage-snapshot endpoints do not consume this
+request attribution key in the current implementation. The sandbox owner
+accepts each enforced backend against THE-2255 evidence; no backend is accepted
+as enforced by this contract alone. The listener defaults to loopback; a
+non-loopback address is currently accepted with a doctor/config warning, so
+these auxiliary routes have no remote access-control guarantee. A release
+MUST NOT advertise remote exposure as protected without a separate access
+control boundary and backend-specific evidence.
+
+#### Scenario: Invalid attribution never reaches an upstream
+
+- **WHEN** an inference request omits its attribution key or presents a
+  malformed, incorrectly signed, or expired key
+- **THEN** the proxy rejects it and does not dispatch to a provider
+
+#### Scenario: Host refuses an untrusted or incompatible listener
+
+- **WHEN** an opted-in agent launch probes a listener that cannot prove the
+  host secret or reports a different identity protocol version
+- **THEN** the host skips proxy environment injection and launches the agent
+  with its normal direct-provider environment
+
 ### Requirement: Proxy spend is visible in the usage surfaces
 
 When the proxy is enabled, the System ▸ Usage panel section and the usage
@@ -305,6 +517,25 @@ the e2e determinism freeze the proxy and its UI are disabled.
 - **WHEN** `[model_proxy]` is absent
 - **THEN** the usage surfaces render exactly as they do today, with no proxy
   block
+
+### Requirement: Transcript token rollups stay out of startup
+
+When `[usage] token_rollups` is enabled, the background transcript rollup SHALL
+wait at least 60 seconds after the first usage gather before scanning and SHALL
+remain separate from the per-account usage windows. Its existing opt-in default
+and hourly refresh interval SHALL remain unchanged.
+
+#### Scenario: Usage is gathered during startup
+
+- **WHEN** a usage gather requests a transcript token rollup during the first
+  minute after the initial gather
+- **THEN** no transcript scan is scheduled
+- **AND** per-account usage windows continue to refresh normally
+
+#### Scenario: Startup delay has elapsed
+
+- **WHEN** at least 60 seconds have passed after the first usage gather
+- **THEN** the transcript rollup may run if the hourly refresh interval is due
 
 ### Requirement: Budget rolls up through the worktree's zone
 
@@ -336,3 +567,40 @@ rollup enforces the config-declared caps.
 
 - **WHEN** a zone budget cap is synced over a scope that already has spend
 - **THEN** the limits are updated and the recorded spend is preserved
+
+### Requirement: Completed tool proposals produce bounded review signals
+
+For streamed OpenAI-compatible completions, the proxy SHALL inspect tool-call
+names and JSON string values only after a `tool_calls` completion. A known
+shell/command-like tool name SHALL produce a `risky_tool_name` signal, and
+heuristic injection-like phrases in parsed string values SHALL produce an
+`injection_like_content` signal. Missing, malformed, or size-truncated
+arguments, missing names, or size-truncated names SHALL produce
+`unknown_arguments`; unfinished streams SHALL not be classified as completed
+proposals. The proxy SHALL emit at most one structured
+signal event per completion and at most 20 events per process-wide minute,
+reporting the number suppressed in the next window. Signal data SHALL contain
+only the worktree, route, and signal categories; argument values and tool-call
+names MUST NOT be logged. Signals are review context only: they MUST NOT
+dispatch a tool, change sandbox permissions, or authorize a proposal. The
+process-local log cap resets on proxy restart; it does not bound signal
+generation or provide durable notification delivery.
+
+#### Scenario: Completed injection-like proposal is flagged without disclosure
+
+- **WHEN** a completed streamed tool call has a recognized risky name or
+  injection-like text in a JSON string value
+- **THEN** the proxy emits the corresponding category signal without arguments
+  or tool-call name and leaves execution and authorization unchanged
+
+#### Scenario: Unknown and incomplete arguments stay bounded
+
+- **WHEN** completed arguments are malformed or exceed the inspection bound
+- **THEN** the proxy emits `unknown_arguments`; an interrupted stream emits no
+  completion signal
+
+#### Scenario: A signal storm is capped
+
+- **WHEN** more than 20 completions produce signals in one process-local minute
+- **THEN** only 20 events are logged in that window and the next emitted event
+  reports the suppressed count

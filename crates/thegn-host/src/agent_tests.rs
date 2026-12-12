@@ -1,6 +1,88 @@
 use super::*;
 
 #[test]
+fn missing_local_ssh_client_produces_typed_install_halt_only_for_ssh_placements() {
+    let halt = missing_ssh_client_halt("remote", "ssh:example-host", true, false)
+        .expect("an SSH launch without its local client must halt");
+    assert_eq!(halt.placement, "ssh:example-host");
+    assert!(halt.reason.contains("OpenSSH client `ssh` is missing"));
+    assert!(halt.reason.contains("install an OpenSSH client"));
+    assert!(missing_ssh_client_halt("local", "local", false, false).is_none());
+    assert!(missing_ssh_client_halt("remote", "ssh:example-host", true, true).is_none());
+}
+
+#[test]
+fn missing_backend_halt_names_the_selected_backend_executable() {
+    let mut reason = "no container backend available".to_string();
+    missing_backend_tool_hints(&mut reason, &["systemd-run".to_string()]);
+    assert!(reason.contains("`systemd-run` is missing"));
+    assert!(reason.contains("install systemd-run"));
+}
+
+#[test]
+fn missing_git_for_remote_sync_produces_typed_install_halt() {
+    let halt = missing_git_sync_halt("default", "ssh:example-host", false);
+    assert!(halt.reason.contains("remote worktree sync requires `git`"));
+    assert!(halt.reason.contains("install Git"));
+    assert_eq!(halt.placement, "ssh:example-host");
+}
+
+#[test]
+fn missing_nix_spawn_error_has_an_actionable_optional_operation_hint() {
+    let error = nix_spawn_error(std::io::Error::from(std::io::ErrorKind::NotFound));
+    assert!(error.to_string().contains("`nix` is missing"));
+    assert!(error.to_string().contains("install Nix"));
+}
+
+#[test]
+fn close_projection_unmount_failure_is_logged_with_worktree_context() {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(capture.clone())
+        .finish();
+
+    tracing::subscriber::with_default(subscriber, || {
+        report_projection_teardown(
+            "/tmp/worktree-fixture",
+            Err(anyhow::anyhow!("fixture unmount failure")),
+        );
+    });
+
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("projection teardown failed"), "log: {log}");
+    assert!(log.contains("fixture unmount failure"), "log: {log}");
+    assert!(log.contains("/tmp/worktree-fixture"), "log: {log}");
+}
+
+#[test]
 fn sandbox_resolution_does_not_authorize_implicit_host_fallback() {
     use thegn_core::config::{SandboxBackend, SandboxConfig};
     use thegn_core::placement::Placement;
@@ -168,6 +250,8 @@ fn clear_force_host_clears_failed_sandbox_memo_for_worktree() {
 fn on_missing_fail_refuses_the_pane_instead_of_exiting() {
     with_temp_state("auto-host-on-missing-fail", || {
         let mut cfg = cfg_with(&[], &[]);
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         cfg.sandbox.backend_chain = vec!["host".to_string()];
         // host-semantics fixture: the THE-419 default floor would refuse this chain-host landing
@@ -245,28 +329,64 @@ fn auto_chain_without_host_halts_instead_of_opening_a_host_shell() {
             std::env::temp_dir().join(format!("tg-agent-auto-no-host-{}", std::process::id()));
         let err = launch_spec(&cfg, &worktree.to_string_lossy(), None, "shell")
             .expect_err("a chain that never names the host must not open a host shell");
+        let halt = err
+            .downcast_ref::<crate::agent::SandboxHalt>()
+            .expect("a missing backend must use the typed sandbox halt route");
         assert!(
-            format!("{err:#}").contains("will not silently fall back to the host"),
-            "actionable halt: {err:#}"
+            halt.to_string()
+                .contains("will not silently fall back to the host"),
+            "actionable halt: {halt}"
         );
     });
 }
 
 #[test]
 #[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test launcher: re-exec the PATH-mutating test in an isolated process"
+)]
 fn compose_policy_miss_halts_before_auto_chain_host_entry() {
+    const TEST_PATH: &str = "agent::tests::compose_policy_miss_halts_before_auto_chain_host_entry";
+    if std::env::var_os("THEGN_COMPOSE_POLICY_CHILD").is_none() {
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("agent test executable is available"),
+        )
+        .args(["--exact", TEST_PATH, "--test-threads=1", "--nocapture"])
+        .env("THEGN_COMPOSE_POLICY_CHILD", "1")
+        .output()
+        .expect("re-exec the isolated Compose policy test");
+        assert!(
+            output.status.success(),
+            "isolated Compose policy child failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let fake_root = tempfile::tempdir().unwrap();
     let fake_bin = fake_root.path().join("bin");
     std::fs::create_dir_all(&fake_bin).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
     // A fake `docker` whose `version` succeeds: an OCI backend that resolves
     // (smol, used here before, is reserved and never a candidate).
     let fake_docker = fake_bin.join("docker");
     std::fs::write(&fake_docker, "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Pre-warm the shim. A freshly written executable's first exec can stall
+    // for seconds under load (macOS scans new binaries), and the liveness
+    // probe that resolves this backend is bounded at ~5s: a cold first exec
+    // would time out, the fake runtime would not be seen, and the launch would
+    // fall to the host floor. Run it once here with no deadline so the probe
+    // under test hits a warm binary.
+    assert!(
+        std::process::Command::new(&fake_docker)
+            .arg("version")
+            .status()
+            .expect("pre-warm the fake docker shim")
+            .success()
+    );
     let path = format!("{}:/usr/bin:/bin", fake_bin.display());
     let _state = crate::testenv::IsolatedState::with_env(&[("PATH", &path)]);
     let mut cfg = Config::default();
@@ -295,7 +415,9 @@ fn compose_policy_miss_halts_before_auto_chain_host_entry() {
     .expect_err("refused Compose must not reach the local host entry");
     let halt = error
         .downcast_ref::<crate::agent::SandboxHalt>()
-        .expect("compose policy refusal must downcast to SandboxHalt");
+        .unwrap_or_else(|| {
+            panic!("compose policy refusal must downcast to SandboxHalt, got: {error:#}")
+        });
     assert!(
         halt.reason.contains("Compose cannot enforce"),
         "{}",
@@ -321,6 +443,9 @@ fn fake_ssh_recorder(scratch: &Path) -> (String, std::path::PathBuf) {
     )
     .unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let git = bin.join("git");
+    std::fs::write(&git, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
     (format!("{}:/usr/bin:/bin", bin.display()), log)
 }
 
@@ -411,11 +536,8 @@ fn remote_compose_refusal_never_creates_or_execs_a_container() {
     let halt = error
         .downcast_ref::<crate::agent::SandboxHalt>()
         .expect("the chain refusal must surface as SandboxHalt");
-    // Auto-chain records the Compose policy refusal, then its remote-none guard
-    // supplies the returned halt reason after there are no more candidates.
     assert!(
-        halt.reason
-            .contains("no container runtime found on the remote host"),
+        halt.reason.contains("Compose cannot enforce"),
         "{}",
         halt.reason
     );
@@ -547,6 +669,10 @@ fn remote_native_resolution_never_uses_the_local_none_host_fallback() {
             r#"
 [sandbox]
 backend = "none"
+# Compatibility profile: the built-in `sealed` default (THE-419) refuses native
+# remote execution, which is what this fixture exercises.
+profile = "standard"
+network = "nat"
 
 [env.ssh]
 placement = "ssh"
@@ -672,6 +798,9 @@ fn provider_sync_upload_is_attempted_once_for_an_admitted_launch() {
             r#"
 [sandbox]
 backend = "none"
+# Compatibility profile: the built-in `sealed` default (THE-419) refuses provider placements.
+profile = "standard"
+network = "nat"
 
 [env.provider]
 placement = "provider"
@@ -750,10 +879,13 @@ fn automatic_prewarm_rejects_host_specs_but_keeps_contained_specs() {
 fn automatic_prewarm_rejects_host_reintroduced_by_remembered_agent_relaunch() {
     with_temp_state("prewarm-relaunch-host", || {
         let mut cfg = cfg_with(&[("remembered", "remembered-agent")], &[]);
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         cfg.sandbox.backend_chain = vec!["host".to_string()];
         // host-semantics fixture: the THE-419 default floor would refuse this chain-host landing
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+        cfg.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         let worktree =
             std::env::temp_dir().join(format!("tg-prewarm-relaunch-host-{}", std::process::id()));
         let wt = worktree.to_string_lossy().into_owned();
@@ -1134,6 +1266,8 @@ fn removed_direnv_warm_is_inert_across_launch_seams_and_cache_leaf_shapes() {
         let mut cfg = Config::default();
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
         cfg.sandbox.inject_devshell = false;
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         let wt = worktree.to_string_lossy().into_owned();
         for mode in [
             thegn_core::config::WarmDirenv::Auto,
@@ -1374,7 +1508,7 @@ fn env_halt_reason_names_the_providers_own_token_var() {
     // that produced a nonsensical "sprites key" halt modal for machine0 envs.
     with_temp_state("halt-token-var", || {
         let cfg: Config = toml::from_str(
-            "[env.m0]\nplacement = \"provider\"\n[env.m0.provider]\nprovider = \"machine0\"\n",
+            "[sandbox]\nprofile = \"standard\"\nnetwork = \"nat\"\n[env.m0]\nplacement = \"provider\"\n[env.m0.provider]\nprovider = \"machine0\"\n",
         )
         .unwrap();
         let wt = std::env::temp_dir()
@@ -1459,7 +1593,7 @@ fn env_halt_reason_resolves_a_file_secret_ref() {
         std::fs::write(&tok, "secret-token-value\n").unwrap();
         thegn_core::fsperm::restrict_to_owner(&tok).unwrap();
         let cfg: Config = toml::from_str(&format!(
-            "[env.m0f]\nplacement = \"provider\"\n[env.m0f.provider]\nprovider = \"machine0\"\napi_key_env = \"file:{}\"\n",
+            "[sandbox]\nprofile = \"standard\"\nnetwork = \"nat\"\n[env.m0f]\nplacement = \"provider\"\n[env.m0f.provider]\nprovider = \"machine0\"\napi_key_env = \"file:{}\"\n",
             tok.display()
         ))
         .unwrap();
@@ -1487,7 +1621,7 @@ fn env_halt_reason_halts_ssh_provider_on_connect_failure() {
     // connection failure in the health registry raises the halt; recovery drops it.
     with_temp_state("halt-connect", || {
         let cfg: Config = toml::from_str(
-            "[env.m0c]\nplacement = \"provider\"\n[env.m0c.provider]\nprovider = \"machine0\"\napi_key_env = \"TG_TEST_M0_TOKEN\"\n",
+            "[sandbox]\nprofile = \"standard\"\nnetwork = \"nat\"\n[env.m0c]\nplacement = \"provider\"\n[env.m0c.provider]\nprovider = \"machine0\"\napi_key_env = \"TG_TEST_M0_TOKEN\"\n",
         )
         .unwrap();
         let wt = std::env::temp_dir()
@@ -1557,6 +1691,7 @@ fn env_halt_reason_halts_on_a_selected_env_with_no_table() {
 fn cfg_with(agents: &[(&str, &str)], tools: &[(&str, &str)]) -> Config {
     let mut cfg = Config::default();
     let mk = |(n, c): &(&str, &str)| thegn_core::config::NamedCommand {
+        backends: Vec::new(),
         name: n.to_string(),
         command: c.to_string(),
         hints: Vec::new(),
@@ -1636,6 +1771,59 @@ fn final_composed_volume_gate_blocks_launch_effect_sentinel() {
     });
     assert!(result.is_err(), "invalid final spec must be terminal");
     assert_eq!(effects, 0, "no launch effect may follow refusal");
+}
+
+#[test]
+fn final_systemd_mount_gate_blocks_provider_upload_callback() {
+    let mut spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::Systemd,
+        read_only_root: true,
+        seal_home: Some("/home/test".into()),
+        mounts: vec![thegn_core::sandbox::Mount {
+            host: "/repo/source%t".into(),
+            dest: "/home/test/source".into(),
+            ro: true,
+            cache: false,
+        }],
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+    let mut effects = 0;
+
+    let result = admit_final_sandbox_spec_then(&mut spec, |_| {
+        // This callback models provider sync, which is now inside the same
+        // production gate as projection acquisition and runtime effects.
+        effects += 1;
+        Ok(())
+    });
+
+    assert!(result.is_err(), "systemd specifier paths must be refused");
+    assert_eq!(effects, 0, "no launch effect may follow refusal");
+}
+
+#[test]
+fn unsupported_fail_vpn_plan_is_refused_before_data_effects() {
+    let vpn_config = thegn_core::config::VpnConfig {
+        provider: thegn_core::config::VpnProviderKind::Tailscale,
+        mode: thegn_core::config::VpnMode::Sidecar,
+        on_error: thegn_core::config::VpnOnError::Fail,
+        ..Default::default()
+    };
+    let vpn = thegn_core::sandbox::build_vpn_spec(
+        &vpn_config,
+        "tg-test-wt",
+        thegn_core::config::SandboxProfile::Hardened,
+    )
+    .expect("enabled VPN config resolves");
+    let spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::Systemd,
+        vpn: Some(vpn),
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+
+    assert!(
+        static_vpn_refusal(&spec).is_some(),
+        "a fail-closed VPN plan unsupported by this backend must be rejected before sync"
+    );
 }
 
 #[test]
@@ -1741,6 +1929,7 @@ fn resolve_command_maps_agent_tool_and_shell() {
     // …and a list the harness cannot grant REFUSES this path too, instead of
     // quietly launching the raw command under an unrequested policy.
     cfg.agents.push(thegn_core::config::NamedCommand {
+        backends: Vec::new(),
         permissions: vec!["Read".into()],
         ..cfg_with(&[("coder", "pi")], &[]).agents.remove(0)
     });
@@ -1763,10 +1952,13 @@ fn tool_drawer_launch_is_not_recorded_as_worktree_agent() {
     with_temp_state("tool-not-agent", || {
         // A real agent + a yazi tool; host backend so launch_spec resolves.
         let mut cfg = cfg_with(&[("claude", "claude")], &[("yazi", "yazi")]);
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         cfg.sandbox.backend_chain = vec!["host".to_string()];
         // host-semantics fixture: the THE-419 default floor would refuse this chain-host landing
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+        cfg.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         let worktree =
             std::env::temp_dir().join(format!("tg-agent-tool-not-agent-{}", std::process::id()));
         let wt = worktree.to_string_lossy();
@@ -1813,10 +2005,13 @@ fn shell_materialize_with_suppressed_record_leaves_the_worktrees_agent_alone() {
     with_temp_state("shell-suppress", || {
         // Host backend so launch_spec resolves without a runtime.
         let mut cfg = cfg_with(&[("claude", "claude")], &[]);
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         cfg.sandbox.backend_chain = vec!["host".to_string()];
         // host-semantics fixture: the THE-419 default floor would refuse this chain-host landing
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+        cfg.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         let worktree =
             std::env::temp_dir().join(format!("tg-agent-shell-suppress-{}", std::process::id()));
         let wt = worktree.to_string_lossy();
@@ -1874,10 +2069,13 @@ fn prewarm_spec_leaves_the_worktrees_agent_alone() {
     with_temp_state("prewarm-no-record", || {
         // Host backend so the Ok path resolves without a runtime.
         let mut cfg = cfg_with(&[("claude", "claude")], &[]);
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         cfg.sandbox.backend_chain = vec!["host".to_string()];
         // host-semantics fixture: the THE-419 default floor would refuse this chain-host landing
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+        cfg.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         let worktree =
             std::env::temp_dir().join(format!("tg-agent-prewarm-{}", std::process::id()));
         let wt = worktree.to_string_lossy();
@@ -1935,10 +2133,13 @@ fn sandbox_argv_resolution_leaves_the_worktrees_agent_alone() {
         // have read-only side effects (THE-84) — the verb itself is a thin
         // CLI shell, not subprocess-tested per the crate's CLI policy.
         let mut cfg = cfg_with(&[("claude", "claude")], &[]);
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         cfg.sandbox.backend_chain = vec!["host".to_string()];
         // host-semantics fixture: the THE-419 default floor would refuse this chain-host landing
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+        cfg.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         let worktree = std::env::temp_dir().join(format!("tg-agent-argv-{}", std::process::id()));
         let wt = worktree.to_string_lossy();
 
@@ -1986,7 +2187,8 @@ fn explicit_unavailable_sandbox_does_not_fall_back_to_host() {
         assert!(
             msg.contains("explicit sandbox backend")
                 || msg.contains("refusing fallback")
-                || msg.contains("could not be resolved"),
+                || msg.contains("could not be resolved")
+                || msg.contains("sandbox backend 'wsl' is unavailable"),
             "{msg}"
         );
     });
@@ -1996,10 +2198,13 @@ fn explicit_unavailable_sandbox_does_not_fall_back_to_host() {
 fn auto_backend_chain_can_fall_back_to_host() {
     with_temp_state("auto-host", || {
         let mut cfg = cfg_with(&[], &[]);
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         cfg.sandbox.backend_chain = vec!["host".to_string()];
         // host-semantics fixture: the THE-419 default floor would refuse this chain-host landing
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+        cfg.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         let worktree =
             std::env::temp_dir().join(format!("tg-agent-auto-host-{}", std::process::id()));
         let spec = launch_spec(&cfg, &worktree.to_string_lossy(), None, "shell").unwrap();
@@ -2016,6 +2221,8 @@ fn auto_backend_chain_can_fall_back_to_host() {
 fn auto_backend_fallthrough_carries_visible_warning() {
     with_temp_state("auto-fallthrough-warning", || {
         let mut cfg = cfg_with(&[], &[]);
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         // `apple` is a real (non-reserved) backend whose binary is absent on a
         // Linux box; `wsl` used to play this role but is now a reserved kind,
@@ -2023,6 +2230,7 @@ fn auto_backend_fallthrough_carries_visible_warning() {
         cfg.sandbox.backend_chain = vec!["apple".to_string(), "host".to_string()];
         // host-semantics fixture: the THE-419 default floor would refuse this chain-host landing
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+        cfg.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         let worktree =
             std::env::temp_dir().join(format!("tg-agent-auto-fallthrough-{}", std::process::id()));
         let spec = launch_spec(&cfg, &worktree.to_string_lossy(), None, "shell").unwrap();
@@ -2344,9 +2552,12 @@ fn compose_spec_clean_shell_choice_uses_rc_free_shell() {
 }
 
 #[test]
-fn prepare_sandbox_none_backend_falls_to_host() {
+fn prepare_macos_host_launch_warns_once_for_each_unenforceable_resource_limit() {
     let mut cfg = Config::default();
+    // Host-semantics fixture: a `sealed` profile refuses a host landing.
+    cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
     cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
+    cfg.sandbox.limits.memory = Some("4g".into());
     // `none` is an intentional host decision, so `on_missing = fail` must not
     // turn the post-resolution notice into a process-fatal diagnostic.
     cfg.sandbox.on_missing = thegn_core::config::OnMissing::Fail;
@@ -2354,23 +2565,62 @@ fn prepare_sandbox_none_backend_falls_to_host() {
         .volumes
         .insert("/tmp/ignored".into(), "/mnt/ignored".into());
     let loc = GitLoc::from_db("/wt/x", None);
-    let out =
-        prepare_sandbox_env(&cfg, Path::new("/repo"), "/wt/x", &loc, None, false, None).unwrap();
+    let out = prepare_sandbox_env_with_selection_on_host_os(
+        &cfg,
+        Path::new("/repo"),
+        "/wt/x",
+        &loc,
+        None,
+        false,
+        &thegn_core::sandbox_pin::EnvSelection::none(),
+        None,
+        thegn_core::sandbox_backend::HostOs::MacOs,
+    )
+    .unwrap();
     assert!(out.spec.is_none());
     assert_eq!(out.backend_label, "host");
+    assert_eq!(
+        out.warnings
+            .iter()
+            .filter(|warning| warning.contains("memory limit not enforceable"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        out.warnings
+            .iter()
+            .filter(|warning| warning.contains("pids limit not enforceable"))
+            .count(),
+        1
+    );
     // An explicit "none" choice behaves the same as the configured backend.
-    let out = prepare_sandbox_env(
+    let out = prepare_sandbox_env_with_selection_on_host_os(
         &cfg,
         Path::new("/repo"),
         "/wt/x",
         &loc,
         Some("none"),
         false,
+        &thegn_core::sandbox_pin::EnvSelection::none(),
         None,
+        thegn_core::sandbox_backend::HostOs::MacOs,
     )
     .unwrap();
     assert!(out.spec.is_none());
-    assert!(out.warnings.is_empty());
+    assert_eq!(
+        out.warnings
+            .iter()
+            .filter(|warning| warning.contains("memory limit not enforceable"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        out.warnings
+            .iter()
+            .filter(|warning| warning.contains("pids limit not enforceable"))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -2394,6 +2644,8 @@ fn final_host_fallback_honors_fail_closed_floor_without_a_resolved_candidate() {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::sandbox_fallback_memo::reset_for_test();
         let mut cfg = Config::default();
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         // No candidate reaches the pre-ensure floor check; final admission must
         // still enforce this explicit floor on the chain-host landing.
@@ -2416,6 +2668,8 @@ fn final_host_fallback_honors_fail_closed_floor_without_a_resolved_candidate() {
 fn explicit_host_does_not_override_fail_closed_floor() {
     with_temp_state("floor-explicit-host", || {
         let mut cfg = Config::default();
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Bwrap;
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::SharedKernel);
         cfg.sandbox.on_floor_miss = thegn_core::config::OnFloorMiss::Fail;
@@ -2438,6 +2692,8 @@ fn explicit_host_does_not_override_fail_closed_floor() {
 fn final_host_floor_degrade_reports_the_missed_boundary() {
     with_temp_state("floor-degraded-host", || {
         let mut cfg = Config::default();
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::SharedKernel);
         cfg.sandbox.on_floor_miss = thegn_core::config::OnFloorMiss::Degrade;
@@ -2459,6 +2715,8 @@ fn final_host_floor_degrade_reports_the_missed_boundary() {
 fn bare_remote_ssh_honors_fail_closed_floor() {
     with_temp_state("floor-remote-host", || {
         let mut cfg = Config::default();
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
         cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::SharedKernel);
         cfg.sandbox.on_floor_miss = thegn_core::config::OnFloorMiss::Fail;
@@ -2482,6 +2740,8 @@ fn bare_remote_ssh_honors_fail_closed_floor() {
 #[test]
 fn prepare_remote_ssh_carries_exact_target_for_route_credential() {
     let mut cfg = Config::default();
+    // Host-semantics fixture: a `sealed` profile refuses a host landing.
+    cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
     cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
     let target = SshTarget {
         host: "alice@build.example".into(),
@@ -2514,6 +2774,8 @@ fn prepare_remote_ssh_carries_exact_target_for_route_credential() {
 #[test]
 fn explicit_host_pick_overrides_nonauto_config() {
     let mut cfg = Config::default();
+    // Host-semantics fixture: a `sealed` profile refuses a host landing.
+    cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
     cfg.sandbox.backend = thegn_core::config::SandboxBackend::Bwrap;
     let loc = GitLoc::from_db("/wt/x", None);
     // Fresh wizard pick (explicit) → host wins over the bwrap config.
@@ -2595,6 +2857,8 @@ fn selected_env_with_no_table_halts_or_degrades_loudly() {
         // but LOUDLY (degraded flag set) so the notification fires.
         let mut cfg = Config::default();
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
+        // An explicit host policy under the compatibility profile (`sealed` refuses the host).
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         let out = prepare_sandbox_env(
             &cfg,
             Path::new("/repo"),
@@ -2649,6 +2913,8 @@ fn sealed_hint_unresolved_env_uses_sealed_refusal_route() {
 fn launch_spec_none_backend_produces_valid_spec() {
     with_temp_state("launch-spec-none", || {
         let mut cfg = cfg_with(&[("claude", "claude --foo")], &[]);
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
         let worktree = std::env::temp_dir().join(format!("tg-ls-none-{}", std::process::id()));
         let spec = launch_spec(&cfg, &worktree.to_string_lossy(), None, "shell").unwrap();
@@ -2870,7 +3136,7 @@ fn provider_home_mounts_ignores_relative_and_absent_entries() {
 }
 
 #[test]
-fn credential_gate_refuses_agents_only_for_live_ambiguity() {
+fn credential_gate_refuses_agents_only_for_unbound_or_ambiguous_overlays() {
     use thegn_core::store::WorkspaceStore;
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open_memory().unwrap();
@@ -2891,15 +3157,18 @@ fn credential_gate_refuses_agents_only_for_live_ambiguity() {
     db.slug_for_repo(&gone, "foo").unwrap();
     let real = checkout("code/foo");
     assert_eq!(db.slug_for_repo(&real, "foo").unwrap(), "foo-2");
+    // THE-515: a basename key alone never grants trusted authority.
+    let error = credential_overlay_gate(&cfg, &db, "foo-2", "codex").unwrap_err();
+    assert!(format!("{error:#}").contains("repo_path"), "{error:#}");
+    // Bound to the real checkout, the stale row does not block.
+    cfg.workspace.get_mut("foo").unwrap().repo_path = Some(real.clone());
     credential_overlay_gate(&cfg, &db, "foo-2", "codex").expect("stale row must not block");
-    // A second LIVE checkout named `foo`: agents are refused, shells are not.
+    // A second LIVE checkout named `foo` does not confuse a bound block.
     let other = checkout("other/foo");
     db.slug_for_repo(&other, "foo").unwrap();
-    let error = credential_overlay_gate(&cfg, &db, "foo-2", "codex").unwrap_err();
-    assert!(
-        format!("{error:#}").contains("Rename or delete"),
-        "{error:#}"
-    );
+    credential_overlay_gate(&cfg, &db, "foo-2", "codex").expect("a bound block is unambiguous");
+    // Shells always launch, even with the block unbound.
+    cfg.workspace.get_mut("foo").unwrap().repo_path = None;
     credential_overlay_gate(&cfg, &db, "foo-2", "shell").expect("a shell always launches");
 }
 
@@ -3009,6 +3278,8 @@ fn permissioned_launch_is_command_scoped_and_never_touches_the_repository() {
         cfg.agents[0].permissions = vec!["Read".into()];
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
         cfg.sandbox.inject_devshell = false;
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         for (name, perms, harness) in [
             ("code", vec!["Edit", "Bash(cargo test:*)"], None),
             ("review", vec!["Read", "Bash(echo 'a' \"$(id)\")"], None),
@@ -3182,6 +3453,8 @@ fn walkdir_names(dir: &Path) -> Vec<String> {
 fn default_floor_refuses_runtimeless_auto_host_chain() {
     with_temp_state("default-floor-runtimeless", || {
         let mut cfg = Config::default();
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
         cfg.sandbox.backend_chain = vec!["wsl".into(), "host".into()];
         let worktree = std::env::temp_dir().join(format!("tg-floor-refuse-{}", std::process::id()));
@@ -3195,6 +3468,11 @@ fn default_floor_refuses_runtimeless_auto_host_chain() {
 fn default_floor_skips_deliberate_host_choices() {
     with_temp_state("default-floor-host-choice", || {
         let mut cfg = Config::default();
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
+        // The forced-host stage below prints the no-backend notice; the built-in
+        // `fail` policy would turn it into a process exit.
+        cfg.sandbox.on_missing = thegn_core::config::OnMissing::Warn;
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
         let none_worktree =
             std::env::temp_dir().join(format!("tg-floor-none-{}", std::process::id()));
@@ -3416,6 +3694,8 @@ fn configured_launch_survives_a_held_write_lock() {
         let mut cfg = cfg_with(&[("worker", "claude")], &[]);
         cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
         cfg.sandbox.inject_devshell = false;
+        // Host-semantics fixture: a `sealed` profile refuses a host landing.
+        cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
 
         std::thread::scope(|scope| {
             let commit = scope.spawn(move || {
@@ -3949,6 +4229,8 @@ fn launch_spec_full_refuses_a_shell_on_an_unrecognised_location_when_a_provider_
         sandbox: SandboxConfig {
             backend: SandboxBackend::None,
             inject_devshell: false,
+            // Host-semantics fixture: a `sealed` profile refuses a host landing.
+            profile: thegn_core::config::SandboxProfile::Hardened,
             ..SandboxConfig::default()
         },
         ..Config::default()
@@ -3991,6 +4273,8 @@ fn launch_spec_full_refuses_on_an_unopenable_state_db_when_a_host_is_pinned() {
         sandbox: SandboxConfig {
             backend: SandboxBackend::None,
             inject_devshell: false,
+            // Host-semantics fixture: a `sealed` profile refuses a host landing.
+            profile: thegn_core::config::SandboxProfile::Hardened,
             ..SandboxConfig::default()
         },
         ..Config::default()
@@ -4025,6 +4309,8 @@ fn launch_spec_full_opens_the_state_database_once() {
         sandbox: SandboxConfig {
             backend: SandboxBackend::None,
             inject_devshell: false,
+            // Host-semantics fixture: a `sealed` profile refuses a host landing.
+            profile: thegn_core::config::SandboxProfile::Hardened,
             ..SandboxConfig::default()
         },
         ..Config::default()
@@ -4068,6 +4354,8 @@ fn launch_spec_full_keeps_a_local_only_config_local_on_an_unrecognised_location(
         sandbox: SandboxConfig {
             backend: SandboxBackend::None,
             inject_devshell: false,
+            // Host-semantics fixture: a `sealed` profile refuses a host landing.
+            profile: thegn_core::config::SandboxProfile::Hardened,
             ..SandboxConfig::default()
         },
         ..cfg_with(&[("worker", "claude")], &[])

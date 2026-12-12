@@ -6,10 +6,12 @@
   just update stable --rollback                swap the previous stable binary back in
   just update dev [release[=VERSION]|main|checkout|<branch>] [--yes] [--no-launch] [dev_live args]
 
-Stable is the binary at ~/.local/lib/thegn/thegn. It is replaced by an atomic rename,
-so a running stable daemon and open panes keep the old inode until the user restarts
-thegn; this script never stops or signals any process. The dev instance is installed
-by scripts/dev_live.py (`--prebuilt`), which validates the dev config first.
+Stable's managed binary path is `stable_binary` in `instance-layout.txt`; Home
+Manager installations are found through PATH. The managed file is replaced by
+an atomic rename, so a running stable daemon and open panes keep the old inode
+until the user restarts thegn; this script never stops or signals any process.
+The dev instance is installed by scripts/dev_live.py (`--prebuilt`), which
+validates the dev config first. Both scripts consume the shared layout file.
 
 Source builds prefer the remote Mac builder (THEGN_REMOTE_BUILD, default
 ~/.local/share/thegn-devbox/rbuild.sh) and only compile locally after an explicit yes.
@@ -38,12 +40,23 @@ WORKFLOW = "release.yml"
 TARGET = "x86_64-unknown-linux-gnu"
 DEFAULT_REMOTE_BUILD = "/home/user/.local/share/thegn-devbox/rbuild.sh"
 ROOT = Path(__file__).resolve().parent.parent
+INSTANCE_LAYOUT_FILE = ROOT / "instance-layout.txt"
 DEV_LIVE_VALUE_FLAGS = ("--level", "--size-mb", "--files", "--prebuilt")
 LOG_NAME = "update-restart.log"
 
 
 class Refusal(Exception):
     """A visible refusal; the message says what to do instead."""
+
+
+def instance_layout_path(name: str) -> Path:
+    for line in INSTANCE_LAYOUT_FILE.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            key, value = line.split("=", 1)
+            if key == name:
+                return Path(value)
+    raise Refusal(f"instance layout is missing {name!r}")
 
 
 # ---------------------------------------------------------------- versions
@@ -96,15 +109,15 @@ class Ctx:
     # -- paths
     @property
     def stable_bin(self) -> Path:
-        return self.home / ".local" / "lib" / "thegn" / "thegn"
+        return self.home / instance_layout_path("stable_binary")
 
     @property
     def dev_bin(self) -> Path:
-        return self.home / ".thegn-devel" / "bin" / "thegn"
+        return self.home / instance_layout_path("dev_binary")
 
     @property
     def dev_record(self) -> Path:
-        return self.home / ".thegn-devel" / "bin" / "thegn.build.json"
+        return self.dev_bin.with_name("thegn.build.json")
 
     @property
     def remote_build(self) -> Path:
@@ -112,7 +125,7 @@ class Ctx:
 
     @property
     def stable_state(self) -> Path:
-        return self.home / ".local" / "state"
+        return self.home / instance_layout_path("stable_state")
 
     @property
     def dev_state(self) -> Path:
@@ -561,30 +574,41 @@ def confirm_local_build(ctx: Ctx, reason: str) -> bool:
 
 def cmd_dev(ctx: Ctx, args: list[str]) -> int:
     args = list(args)
-    yes, no_launch = False, False
-    for flag in ("--yes", "-y", "--no-launch", "--restart-daemon"):
+    yes, no_launch, force = False, False, False
+    for flag in ("--yes", "-y", "--no-launch", "--restart-daemon", "--force"):
         while flag in args:
             args.remove(flag)
             yes |= flag in ("--yes", "-y", "--restart-daemon")
             no_launch |= flag == "--no-launch"
+            force |= flag == "--force"
     if "--here" in args:
         args.remove("--here")
         ctx.warn("--here is ignored: just update dev relaunches the dev instance in its own window")
     target, dry_run, no_attest, passthrough = split_dev_args(args)
-    code = _install_dev(ctx, target, dry_run, no_attest, passthrough)
+    code = _install_dev(ctx, target, dry_run, no_attest, passthrough, force)
     if code != 0 or dry_run:
         return code
     return restart_after_update(ctx, "dev", yes, no_launch)
 
 
-def _install_dev(ctx: Ctx, target: str, dry_run: bool, no_attest: bool, passthrough: list[str]) -> int:
+def _install_dev(ctx: Ctx, target: str, dry_run: bool, no_attest: bool, passthrough: list[str],
+                 force: bool = False) -> int:
     if target == "release" or target.startswith("release="):
         want = target.partition("=")[2] or None
         tag = resolve_tag(ctx, want)
-        if (not dry_run and binary_version(ctx, ctx.dev_bin) == version_of_tag(tag)
-                and any(p.replaced for p in instance_procs_of(ctx, instance(ctx, "dev")))):
-            ctx.say(f"dev binary is already at {version_of_tag(tag)}; only restarting the stale daemon")
-            return 0
+        installed = binary_version(ctx, ctx.dev_bin)
+        target_version = version_of_tag(tag)
+        if installed is not None:
+            target_key, installed_key = parse_version(target_version), parse_version(installed)
+            order = (target_key > installed_key) - (target_key < installed_key)
+            if order < 0 and not force:
+                raise Refusal(
+                    f"{tag} is older than the installed dev version {installed}; refusing to "
+                    "downgrade (use --force to reinstall an older release)"
+                )
+            if order == 0 and not force:
+                ctx.say(f"dev is already at {installed}; nothing to install (--force reinstalls)")
+                return 0
         ctx.say(f"dev <- release {tag}: download+verify, then scripts/dev_live.py --prebuilt")
         if dry_run:
             ctx.say("dry-run: " + " ".join(dev_live_argv(ctx, Path("<verified-binary>"), passthrough)))

@@ -100,4 +100,58 @@ mod tests {
         let off = super::super::AppHost::from_config(&Config::default());
         assert!(!off.tab_labels().iter().any(|l| l.contains("Observe")));
     }
+
+    #[test]
+    fn stable_channel_hides_observe_palette_and_tab_navigation() {
+        use thegn_core::channel::{Channel, Feature};
+        use termwiz::input::{KeyCode, Modifiers};
+
+        let _channel_guard = crate::handlers::plugins::app_tests::channel_guard(Channel::Stable);
+        let mut cfg = Config::default();
+        cfg.observe.enabled = true;
+
+        assert_eq!(cfg.clamp_to_channel(Channel::Stable), [Feature::Observe]);
+        assert!(!cfg.observe.enabled);
+
+        let host = super::super::AppHost::from_config(&cfg);
+        assert_eq!(host.tab_labels(), vec!["work".to_string()]);
+        assert_eq!(host.tab_count(), 1);
+        assert_eq!(
+            super::super::tab_chord(Modifiers::ALT, &KeyCode::Char('2'), host.tab_count()),
+            None,
+            "Alt+2 must not claim a missing second app tab"
+        );
+
+        let session = crate::session::Session::default();
+        let palette = crate::palette::build_palette_seed(&session, &cfg, &[]);
+        assert!(
+            palette.iter().all(|item| item.key != "observe"),
+            "stable command palette must not expose an Observe action"
+        );
+        let config_help = palette
+            .iter()
+            .find(|item| item.key == "help:config-reference")
+            .expect("config reference is included in the production palette seed");
+        assert!(
+            !config_help.search.to_lowercase().contains("observe"),
+            "stable palette search must not expose Observe config instructions"
+        );
+        let (help, errors) = crate::help::pages::build_registry(&cfg);
+        assert!(errors.is_empty(), "stable help registry errors: {errors:?}");
+        let config_reference = help
+            .page("config-reference")
+            .expect("generated config reference is registered");
+        assert!(
+            !config_reference.body.to_lowercase().contains("observe"),
+            "stable help config reference must not expose Observe instructions"
+        );
+
+        let mut dev_cfg = Config::default();
+        dev_cfg.observe.enabled = true;
+        assert!(dev_cfg.clamp_to_channel(Channel::Dev).is_empty());
+        assert_eq!(
+            super::super::AppHost::from_config(&dev_cfg).tab_labels(),
+            vec!["work".to_string(), "Observe".to_string()]
+        );
+    }
 }

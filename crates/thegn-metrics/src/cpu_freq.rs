@@ -21,11 +21,11 @@ pub(crate) fn mean_mhz(khz: &[u64]) -> Option<u64> {
 pub(crate) fn cpu_refresh_kind() -> CpuRefreshKind {
     #[cfg(target_os = "linux")]
     {
-        CpuRefreshKind::nothing().with_cpu_usage()
+        CpuRefreshKind::nothing().with_usage()
     }
     #[cfg(not(target_os = "linux"))]
     {
-        CpuRefreshKind::nothing().with_cpu_usage().with_frequency()
+        CpuRefreshKind::nothing().with_usage().with_frequency()
     }
 }
 
@@ -157,7 +157,7 @@ mod tests {
 
         fn read(root: &Path) -> Option<u64> {
             let mut probe = CpuFreqProbe::discover(root);
-            let mut sys = sysinfo::System::new();
+            let mut sys = sysinfo::System::new().expect("initialize frequency test system");
             probe.read_mhz(&mut sys)
         }
 
@@ -185,7 +185,7 @@ mod tests {
             cpu(root.path(), 0, Some("1000000\n"), None);
             cpu(root.path(), 1, Some("1000000\n"), None);
             let mut probe = CpuFreqProbe::discover(root.path());
-            let mut sys = sysinfo::System::new();
+            let mut sys = sysinfo::System::new().expect("initialize frequency test system");
             assert_eq!(probe.read_mhz(&mut sys), Some(1000));
 
             fs::write(

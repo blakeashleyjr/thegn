@@ -22,6 +22,15 @@ use crate::run::SidebarState;
 use crate::session::Session;
 use thegn_core::store::{CacheStore, NotificationStore};
 
+fn split_pane_at(tab: &mut crate::session::Tab, pane: u32, new: u32) -> bool {
+    let op = crate::session::SessionOp::SplitPane {
+        pane,
+        dir: crate::center::Dir::Row,
+        new,
+    };
+    tab.apply_op(&op)
+}
+
 /// Spawn `command` into a brand-new tab in the active group.
 pub(crate) fn open_command_tab(
     session: &mut Session,
@@ -100,7 +109,7 @@ pub(crate) fn open_command_tab_id(
 pub(crate) fn open_command_pane(
     session: &mut Session,
     panes: &mut Panes,
-    focused: u32,
+    _focused: u32,
     command: &str,
     cwd: Option<&std::path::Path>,
     center: Rect,
@@ -110,9 +119,8 @@ pub(crate) fn open_command_pane(
         return;
     };
     if let Some(tab) = session.active_tab_mut()
-        && tab.center.split(focused, crate::center::Dir::Row, id)
+        && tab.split_focused(crate::center::Dir::Row, id)
     {
-        tab.focus_pane(id);
         return;
     }
     panes.table.remove(&id);
@@ -131,9 +139,8 @@ pub(crate) fn open_argv_pane(
         return false;
     };
     if let Some(tab) = session.active_tab_mut()
-        && tab.center.split(focused, crate::center::Dir::Row, id)
+        && split_pane_at(tab, focused, id)
     {
-        tab.focus_pane(id);
         return true;
     }
     panes.table.remove(&id);
@@ -447,8 +454,8 @@ pub(crate) fn ci_rerun_scope(
 const CI_ACTION_NOT_STARTED_MESSAGE: &str =
     "ci: another CI action is running (or thegn is quitting); CI action not started";
 
-/// Run a CI mutation (rerun / cancel) off the loop, then pulse a CI refresh so
-/// the badge + panel repaint. The provider is resolved inside the blocking task;
+/// Run a CI mutation (trigger / rerun / cancel) off the loop, then pulse a CI
+/// refresh so the badge + panel repaint. The provider is resolved inside the blocking task;
 /// ops it can't perform are declined with a warning (mirrors `cmd::ci`, keeping
 /// the provider the single authority on capabilities). Non-mutation actions are
 /// ignored here — they're handled inline on the loop.
@@ -482,6 +489,17 @@ pub(crate) fn spawn_ci_action(
         };
         let caps = client.caps();
         let res = match action {
+            DetailAction::CiTrigger { workflow } => {
+                if !caps.trigger {
+                    thegn_core::msg::warn("ci: this provider can't trigger workflows");
+                    return;
+                }
+                if let Err(error) = thegn_svc::ci::validate_workflow_selector(&workflow) {
+                    thegn_core::msg::warn(&format!("ci: invalid workflow selector: {error}"));
+                    return;
+                }
+                client.trigger(&loc, &workflow, &[])
+            }
             DetailAction::CiRerun { run_id, failed } => {
                 let (scope, note) = match ci_rerun_scope(&caps, failed) {
                     Ok(choice) => choice,
@@ -564,7 +582,7 @@ fn submit_ci_detail(request: CiDetailRequest) {
 }
 
 fn spawn_ci_detail_worker(mut request: CiDetailRequest) {
-    tokio::task::spawn_blocking(move || {
+    thegn_core::thread_name::spawn_named("thegn-ci-detail", move || {
         loop {
             let _guard = CiDetailFlightGuard {
                 cancel: std::sync::Arc::clone(&request.token.cancel),
@@ -1945,6 +1963,7 @@ pub(crate) fn apply_diff_view_delivery(view: Option<&mut DiffView>, data: DiffVi
 /// A transient status line for a CI mutation about to be spawned.
 fn status_for(action: &DetailAction) -> &'static str {
     match action {
+        DetailAction::CiTrigger { .. } => "Triggering selected CI workflow…",
         DetailAction::CiRerun { failed: true, .. } => "Re-running failed CI jobs…",
         DetailAction::CiRerun { .. } => "Re-running CI…",
         DetailAction::CiCancel { .. } => "Cancelling CI run…",
@@ -2083,9 +2102,9 @@ impl CiActionCtx<'_> {
             // and the saved prefs this needs. Unreachable here.
             DetailAction::OpenMonitor { .. } => {}
             DetailAction::DrillCiRun { run } => self.drill_ci_detail(*run, overlay.as_mut()),
-            DetailAction::CiRerun { .. } | DetailAction::CiCancel { .. } => {
-                self.spawn_mutation(action)
-            }
+            DetailAction::CiTrigger { .. }
+            | DetailAction::CiRerun { .. }
+            | DetailAction::CiCancel { .. } => self.spawn_mutation(action),
             DetailAction::CiAutofix { candidate } => self.spawn_autofix(candidate),
             DetailAction::CiRefresh => self.refresh_ci(),
             DetailAction::FetchCalendar {
@@ -2122,6 +2141,13 @@ impl CiActionCtx<'_> {
                 self.mutate_notifications(id);
                 if let Some(ov) = overlay.as_mut() {
                     ov.remove_selected();
+                }
+            }
+            DetailAction::DismissBatch { ids, acks, keys } => {
+                self.ack_attention_many(acks);
+                self.mutate_notifications_many(ids);
+                if let Some(ov) = overlay.as_mut() {
+                    ov.remove_notif_leaves(&keys);
                 }
             }
             DetailAction::OpenLogPager => self.open_log_pager(),
@@ -2169,12 +2195,24 @@ impl CiActionCtx<'_> {
     /// [`DetailAction::AckAllAttention`] → `mark_all_read`, the one total-clear
     /// path every surface shares.)
     fn mutate_notifications(&mut self, id: i64) {
+        self.mutate_notifications_many(vec![id]);
+    }
+
+    /// `mutate_notifications` for a batch: one off-loop DB open and one
+    /// refresh pulse for every id (a group or stale dismissal can be hundreds).
+    fn mutate_notifications_many(&mut self, ids: Vec<i64>) {
+        if ids.is_empty() {
+            return;
+        }
         let tx = self.refresh_tx.clone();
         let waker = self.waker.clone();
         let epoch = crate::hydrate_feed::issue_notification_write();
+        let optimistic = ids.clone();
         tokio::task::spawn_blocking(move || {
             if let Ok(db) = thegn_core::db::Db::open() {
-                let _ = db.mark_notification_read(id); // best-effort: DB is a cache
+                for id in ids {
+                    let _ = db.mark_notification_read(id); // best-effort: DB is a cache
+                }
             }
             crate::hydrate_feed::commit_notification_write(epoch);
             if tx.send(RefreshKind::Model).is_ok() {
@@ -2182,7 +2220,7 @@ impl CiActionCtx<'_> {
             }
         });
         // Optimistic: the chip drops on the next frame, not after the rehydrate.
-        self.model.panel.mark_read_ids_at(epoch, [id]);
+        self.model.panel.mark_read_ids_at(epoch, optimistic);
         self.model.status = "Dismissed notification".into();
     }
 
@@ -2195,37 +2233,58 @@ impl CiActionCtx<'_> {
         since: Option<i64>,
         episode: thegn_core::attention::Episode,
     ) {
-        let reason = serde_json::to_string(&reason).unwrap_or_default();
-        if reason.is_empty() {
+        self.ack_attention_many(vec![crate::detail::notif_tree::AckTarget {
+            path,
+            reason,
+            since,
+            episode,
+        }]);
+    }
+
+    /// `ack_attention` for a batch: one off-loop DB open and one
+    /// refresh pulse for every worktree (a group or stale dismissal can be
+    /// hundreds).
+    fn ack_attention_many(&mut self, targets: Vec<crate::detail::notif_tree::AckTarget>) {
+        let targets: Vec<(String, String, Option<i64>, thegn_core::attention::Episode)> = targets
+            .into_iter()
+            .filter_map(|t| {
+                let reason = serde_json::to_string(&t.reason).unwrap_or_default();
+                (!reason.is_empty()).then_some((t.path, reason, t.since, t.episode))
+            })
+            .collect();
+        if targets.is_empty() {
             return;
         }
-        let quieted = path.clone();
+        let quieted: Vec<String> = targets.iter().map(|t| t.0.clone()).collect();
         let tx = self.refresh_tx.clone();
         let waker = self.waker.clone();
         tokio::task::spawn_blocking(move || {
             if let Ok(db) = thegn_core::db::Db::open() {
-                // best-effort: DB is a cache
-                let _ = db.put_attention_ack(&path, &reason, since, episode);
-                // The worktree's inbox rows are the same item seen from the
-                // other side; leaving them unread made a quieted needs-you
-                // entry reappear under Alerts with the ⚑ count unchanged.
-                let _ = db.mark_notifications_read_for_worktree(&path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                // Same item from the other side: a quieted needs-you worktree
-                // must also lower its live raised hand, or the demand returns
-                // on the very next hydration.
-                // best-effort: DB is a cache
-                let _ = db.clear_session_attention_for_worktree(&path);
+                for (path, reason, since, episode) in &targets {
+                    // best-effort: DB is a cache
+                    let _ = db.put_attention_ack(path, reason, *since, *episode);
+                    // The worktree's inbox rows are the same item seen from the
+                    // other side; leaving them unread made a quieted needs-you
+                    // entry reappear under Alerts with the ⚑ count unchanged.
+                    let _ = db.mark_notifications_read_for_worktree(path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+                    // Same item from the other side: a quieted needs-you worktree
+                    // must also lower its live raised hand, or the demand returns
+                    // on the very next hydration.
+                    // best-effort: DB is a cache
+                    let _ = db.clear_session_attention_for_worktree(path);
+                }
             }
             if tx.send(RefreshKind::Model).is_ok() {
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
             }
         });
-        // Optimistic: quiet the worktree in the model now (the rehydrate
-        // re-derives the same ack from the DB).
+        // Optimistic: quiet the worktrees in the model now (the rehydrate
+        // re-derives the same acks from the DB).
+        let set: std::collections::HashSet<&str> = quieted.iter().map(String::as_str).collect();
         self.model
             .panel
-            .mark_read_where(|n| n.worktree_path == quieted);
-        self.model.sidebar_status.acked.insert(quieted);
+            .mark_read_where(|n| set.contains(n.worktree_path.as_str()));
+        self.model.sidebar_status.acked.extend(quieted);
     }
 
     /// Open the raw thegn.log in a pager pane (`$PAGER`, else `less`), scrolled
@@ -2269,7 +2328,7 @@ impl CiActionCtx<'_> {
     }
 
     /// A `Section::Ci` action key; returns whether it was claimed. `v` drills in,
-    /// `o` opens the run page, `r`/`R` re-run (failed/all), `c` confirms cancel,
+    /// `o` opens the run page, `t` triggers, `r`/`R` re-run (failed/all), `c` confirms cancel,
     /// `g` force-refreshes the run history.
     pub(crate) fn panel_key(
         &mut self,
@@ -2300,6 +2359,15 @@ impl CiActionCtx<'_> {
                 }
                 true
             }
+            KeyCode::Char('t') => {
+                let workflow = crate::panel::sections::ci::display_runs(&self.model.panel)
+                    .get(cursor)
+                    .map(|run| run.name.clone());
+                if let Some(action) = ci_trigger_action(workflow) {
+                    self.spawn_mutation(action);
+                }
+                true
+            }
             KeyCode::Char(c @ ('r' | 'R')) => {
                 if let Some(action) = ci_key_action(c, self.run_id_at(cursor)) {
                     self.spawn_mutation(action);
@@ -2319,6 +2387,10 @@ impl CiActionCtx<'_> {
             _ => false,
         }
     }
+}
+
+fn ci_trigger_action(workflow: Option<String>) -> Option<DetailAction> {
+    workflow.map(|workflow| DetailAction::CiTrigger { workflow })
 }
 
 fn ci_key_action(key: char, run_id: Option<String>) -> Option<DetailAction> {
@@ -2354,6 +2426,170 @@ pub(crate) fn ci_cancel_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_argv_split_target_is_preserved_when_another_pane_is_focused() {
+        let mut tab = crate::session::Tab::new("1");
+        tab.center = crate::center::CenterTree::Leaf(1);
+        tab.focused_pane = 1;
+        assert!(tab.split_focused(crate::center::Dir::Row, 2));
+        assert!(tab.apply_op(&crate::session::SessionOp::FocusPane { pane: 2 }));
+
+        assert!(split_pane_at(&mut tab, 1, 3));
+        assert_eq!(tab.focused_pane, 3);
+        let crate::center::CenterTree::Split { children, .. } = &tab.center else {
+            panic!("expected a split tree");
+        };
+        assert!(matches!(
+            &children[0].child,
+            crate::center::CenterTree::Split { .. }
+        ));
+    }
+
+    #[test]
+    fn proxy_budget_breach_is_notified_without_usage_account_gathering() {
+        use thegn_core::store::{ModelProxyStore, NotificationStore};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = thegn_core::db::Db::open_at(&temp.path().join("proxy-budget.db")).unwrap();
+        let now = thegn_core::util::now_ms();
+        db.add_model_proxy_spend("global", 4, 0.0, now, 60_000)
+            .unwrap();
+        let budget = thegn_core::config::BudgetConfig {
+            enabled: true,
+            window_secs: 60,
+            scopes: std::collections::BTreeMap::from([(
+                "global".into(),
+                thegn_core::config::BudgetLimit {
+                    tokens: Some(5),
+                    cost_usd: None,
+                },
+            )]),
+            ..Default::default()
+        };
+        // This worker accepts only proxy state and budget config; it has no
+        // account config or gatherer to call.
+        let notification_count = || {
+            db.get_all_notifications(100)
+                .unwrap()
+                .iter()
+                .filter(|notification| {
+                    notification
+                        .source_ref
+                        .starts_with("model-proxy-budget:global:")
+                })
+                .count()
+        };
+
+        notify_proxy_budget_breaches_in(&db, &budget);
+        assert_eq!(notification_count(), 0, "below-cap poll emits no alert");
+
+        db.add_model_proxy_spend("global", 1, 0.0, now + 1, 60_000)
+            .unwrap();
+        notify_proxy_budget_breaches_in(&db, &budget);
+        assert_eq!(notification_count(), 1, "at-cap poll persists one alert");
+
+        db.add_model_proxy_spend("global", 2, 0.0, now + 2, 60_000)
+            .unwrap();
+        notify_proxy_budget_breaches_in(&db, &budget);
+        assert_eq!(
+            notification_count(),
+            1,
+            "increased spend in the same window does not duplicate the alert"
+        );
+    }
+
+    #[test]
+    fn undated_codex_keeps_existing_history_without_recording_a_poll_sample() {
+        use thegn_core::store::{UsageSample, UsageStore};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = thegn_core::db::Db::open_at(&temp.path().join("usage.db")).unwrap();
+        let now = 1_800_000_000;
+        db.put_usage_samples(&[UsageSample {
+            account_key: "codex-fixture".into(),
+            window: "session".into(),
+            used_percent: 31.0,
+            resets_at: None,
+            sampled_at: now - 60,
+        }])
+        .unwrap();
+        let mut codex = thegn_core::usage::AccountUsage::ok(
+            "codex",
+            "Codex fixture",
+            None,
+            vec![thegn_core::usage::UsageWindow::new("session", 42.0, None)],
+        );
+        codex.key = "codex-fixture".into();
+        codex.observed_at = None;
+
+        let history = record_usage_history_in_store(
+            &db,
+            &thegn_core::config::UsageConfig {
+                history_days: 7,
+                ..Default::default()
+            },
+            &[codex.clone()],
+            now,
+            true,
+        );
+        assert_eq!(history["codex-fixture#session"], vec![(now - 60, 31.0)]);
+        assert_eq!(
+            db.usage_history("codex-fixture", "session", now - 7 * 86_400)
+                .unwrap()
+                .len(),
+            1
+        );
+        let view = thegn_core::usage_view::build(
+            &[codex],
+            &history,
+            &thegn_core::usage_view::ViewOpts {
+                now,
+                warn_percent: 70.0,
+                crit_percent: 90.0,
+                peak_only: false,
+            },
+        );
+        assert_eq!(
+            view.accounts[0].rows[0].history_key,
+            "codex-fixture#session"
+        );
+    }
+
+    #[test]
+    fn usage_token_rollup_waits_until_startup_window_has_passed() {
+        let started = std::time::Instant::now();
+        assert!(
+            !usage_rollup_due_at(
+                started,
+                None,
+                started + ROLLUP_STARTUP_DELAY - std::time::Duration::from_secs(1)
+            ),
+            "the rollup must not be due during the first minute"
+        );
+        assert!(usage_rollup_due_at(
+            started,
+            None,
+            started + ROLLUP_STARTUP_DELAY
+        ));
+    }
+
+    #[test]
+    fn usage_token_rollup_respects_hourly_interval_after_startup() {
+        let started = std::time::Instant::now();
+        let first = started + ROLLUP_STARTUP_DELAY;
+        assert!(usage_rollup_due_at(started, None, first));
+        assert!(!usage_rollup_due_at(
+            started,
+            Some(first),
+            first + ROLLUP_INTERVAL - std::time::Duration::from_secs(1)
+        ));
+        assert!(usage_rollup_due_at(
+            started,
+            Some(first),
+            first + ROLLUP_INTERVAL
+        ));
+    }
 
     #[test]
     fn ci_lower_r_reruns_failed_upper_r_reruns_all() {
@@ -2668,6 +2904,12 @@ mod tests {
     #[test]
     fn status_for_describes_ci_mutations_only() {
         assert_eq!(
+            status_for(&DetailAction::CiTrigger {
+                workflow: "release.yml".into()
+            }),
+            "Triggering selected CI workflow…"
+        );
+        assert_eq!(
             status_for(&DetailAction::CiRerun {
                 run_id: "1".into(),
                 failed: true
@@ -2687,6 +2929,17 @@ mod tests {
         );
         // A non-mutation action has no transient status.
         assert_eq!(status_for(&DetailAction::CiRefresh), "");
+    }
+
+    #[test]
+    fn ci_trigger_requires_a_currently_selected_workflow() {
+        assert_eq!(ci_trigger_action(None), None);
+        assert_eq!(
+            ci_trigger_action(Some("build.yml".into())),
+            Some(DetailAction::CiTrigger {
+                workflow: "build.yml".into()
+            })
+        );
     }
 
     #[test]

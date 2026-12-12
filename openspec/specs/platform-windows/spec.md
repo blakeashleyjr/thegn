@@ -154,6 +154,37 @@ the lock (`ACCESS_DENIED` for the loser), created with
 - **THEN** exactly one owns the pipe and serves; the other observes
   `AlreadyRunning` and exits 0, and clients connect to the winner
 
+### Requirement: Named-pipe control access is owner-scoped and identity-verified
+
+Every Windows daemon pipe instance SHALL be created with a protected DACL that
+grants access only to the daemon process user and SYSTEM, and SHALL reject
+remote clients. Before a connection receives implicit local-admin access, the
+listener SHALL impersonate that pipe client and compare the client token's user
+SID with the daemon process user's SID. A failed or malformed token query and
+a mismatched SID SHALL fall through to scoped-token authentication; they MUST
+NOT grant implicit admin. Pipe ACL creation and successor-instance failures
+SHALL be surfaced to diagnostics and MUST NOT silently create a weaker pipe.
+
+#### Scenario: Same-user client uses local admin
+
+- **WHEN** a local named-pipe client connects with the same user SID as the
+  daemon
+- **THEN** the listener records both token SIDs and the configured local-admin
+  policy may grant implicit admin
+
+#### Scenario: Different or unknown client identity
+
+- **WHEN** the client SID differs from the daemon SID or cannot be queried
+- **THEN** the connection does not receive implicit admin and must present a
+  valid scoped token
+
+#### Scenario: Pipe creation and restart retain the access policy
+
+- **WHEN** the daemon creates its first pipe instance or a successor after an
+  accepted connection
+- **THEN** each instance has the protected owner/SYSTEM DACL and rejects
+  remote clients, and a failed setup is reported rather than weakened
+
 ### Requirement: The compositor targets Windows Terminal and refuses conhost
 
 On native Windows the compositor SHALL start only when the environment shows

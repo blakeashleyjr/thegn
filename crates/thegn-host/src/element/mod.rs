@@ -117,6 +117,8 @@ impl Zone {
 pub enum ElementAction {
     /// Switch to a tab within the active worktree (0-based index). Tabbar.
     SelectTab(usize),
+    /// Move the visible tab window by selecting the adjacent hidden tab.
+    TabOverflow(usize),
     /// Summon / focus a pin by its 1-based `Alt-N` index. Pins.
     SummonPin(usize),
     /// Open a statusbar/masthead bar item's detail view, by element id.

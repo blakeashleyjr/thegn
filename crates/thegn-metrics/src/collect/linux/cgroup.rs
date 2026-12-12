@@ -101,22 +101,30 @@ impl HeldFiles {
 
     pub(super) fn read(&mut self, index: usize, buf: &mut Vec<u8>) -> Option<usize> {
         let file = self.files.get(index)?.as_ref()?;
-        let mut bytes = [0_u8; 64];
-        match file.read_at(&mut bytes, 0) {
-            Ok(length) => {
-                buf.clear();
-                buf.extend_from_slice(&bytes[..length.min(bytes.len())]);
-                Some(length.min(bytes.len()))
+        buf.clear();
+        let mut offset = 0_u64;
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match file.read_at(&mut chunk, offset) {
+                Ok(0) => break,
+                Ok(length) => {
+                    buf.extend_from_slice(&chunk[..length]);
+                    offset = offset.saturating_add(length as u64);
+                    if length < chunk.len() {
+                        break;
+                    }
+                }
+                Err(error)
+                    if matches!(error.kind(), io::ErrorKind::NotFound)
+                        || matches!(error.raw_os_error(), Some(libc::ENODEV)) =>
+                {
+                    self.reopen_needed[index] = true;
+                    return None;
+                }
+                Err(_) => return None,
             }
-            Err(error)
-                if matches!(error.kind(), io::ErrorKind::NotFound)
-                    || matches!(error.raw_os_error(), Some(libc::ENODEV)) =>
-            {
-                self.reopen_needed[index] = true;
-                None
-            }
-            Err(_) => None,
         }
+        Some(buf.len())
     }
 
     pub(super) fn take_reopen_needed(&mut self, index: usize) -> bool {
@@ -185,6 +193,37 @@ pub fn read_group<F: CgroupFs>(
         sample.io = Some(cgroup::io_stat_sum(&buf[..length], filter.devices()));
     }
     path.pop();
+}
+
+pub(super) fn read_group_held(
+    held: &mut HeldFiles,
+    start: usize,
+    filter: &DeviceFilter,
+    buf: &mut Vec<u8>,
+    sample: &mut CgroupSample,
+) {
+    *sample = CgroupSample::default();
+    macro_rules! read {
+        ($offset:literal, $parse:expr, $field:ident) => {
+            if let Some(length) = held.read(start + $offset, buf) {
+                sample.$field = $parse(&buf[..length]);
+            }
+        };
+    }
+    read!(0, cgroup::cpu_stat, cpu);
+    read!(2, cgroup::single_u64, mem_peak);
+    read!(3, |bytes| Some(cgroup::mem_stat(bytes)), mem_stat);
+    read!(4, |bytes| Some(cgroup::mem_events(bytes)), mem_events);
+    read!(5, cgroup::single_u64, swap_current);
+    read!(6, cgroup::single_u64, pids_current);
+    read!(7, cgroup::pressure, cpu_pressure);
+    read!(8, cgroup::pressure, mem_pressure);
+    read!(9, cgroup::pressure, io_pressure);
+    if let Some(length) = held.read(start + 10, buf)
+        && !filter.devices.is_empty()
+    {
+        sample.io = Some(cgroup::io_stat_sum(&buf[..length], filter.devices()));
+    }
 }
 
 #[derive(Debug, Default)]

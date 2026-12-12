@@ -1,7 +1,8 @@
 //! Build- and hook-tooling caches for interactive panes.
 //!
 //! Two concerns, both driven by `[disk]`:
-//!  * the env a pane needs for a shared `sccache` compile cache / `CARGO_TARGET_DIR`
+//!  * the env a pane needs for a shared `sccache` compile cache and a
+//!    worktree-isolated subdirectory under the configured target root
 //!    ([`build_env_vars`]), and
 //!  * making the target and pre-commit hook FRAMEWORK caches
 //!    (`prek`/`pre-commit`) — writable *inside* a sandbox that binds `$HOME`
@@ -10,6 +11,7 @@
 //!
 //! Extracted from `agent.rs` (pinned at its god-file ratchet ceiling).
 
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -122,10 +124,13 @@ fn fallback_log_path() -> std::path::PathBuf {
 }
 
 fn write_fail_soft_wrapper(sccache: &str) -> Option<String> {
+    write_fail_soft_wrapper_in(sccache, &compiler_cache_state_dir())
+}
+
+fn write_fail_soft_wrapper_in(sccache: &str, dir: &Path) -> Option<String> {
     let timeout = thegn_core::util::which_path("timeout")?;
-    let dir = compiler_cache_state_dir();
-    std::fs::create_dir_all(&dir).ok()?;
-    crate::platform::restrict_dir_owner_only_checked(&dir).ok()?;
+    std::fs::create_dir_all(dir).ok()?;
+    crate::platform::restrict_dir_owner_only_checked(dir).ok()?;
     let path = dir.join("sccache-fail-soft");
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -136,16 +141,29 @@ fn write_fail_soft_wrapper(sccache: &str) -> Option<String> {
         std::process::id(),
         stamp
     ));
-    let log = fallback_log_path();
+    let log = dir.join("fallback.log");
     let script = format!(
-        "#!/bin/sh\ncompiler=$1\nshift\nunset SCCACHE_IGNORE_SERVER_IO_ERROR\n{} \"$compiler\" \"$@\"\nstatus=$?\n[ \"$status\" -eq 0 ] && exit 0\nif {} 2s {} \"$compiler\" --version >/dev/null 2>&1; then\n  exit \"$status\"\nfi\nprintf '%s\\n' \"thegn: sccache transport unavailable after exit $status; retrying compiler directly\" >&2\nprintf '%s\\n' \"sccache transport unavailable after exit $status; retried compiler directly\" >> {} 2>/dev/null || true\nexec \"$compiler\" \"$@\"\n",
+        "#!/bin/sh\ncompiler=$1\nshift\nunset SCCACHE_IGNORE_SERVER_IO_ERROR\n{} \"$compiler\" \"$@\"\nstatus=$?\n[ \"$status\" -eq 0 ] && exit 0\nif {} 2s {} \"$compiler\" --version >/dev/null 2>&1; then\n  exit \"$status\"\nfi\nprintf '%s\\n' \"thegn: sccache transport unavailable after exit $status; retrying compiler directly\" >&2\ntmp={}.$$\nprintf '%s\\n' \"sccache transport unavailable after exit $status; retried compiler directly\" > \"$tmp\" 2>/dev/null && mv -f -- \"$tmp\" {} 2>/dev/null || true\nexec \"$compiler\" \"$@\"\n",
         thegn_core::util::sh_quote(sccache),
         thegn_core::util::sh_quote(&timeout),
         thegn_core::util::sh_quote(sccache),
         thegn_core::util::sh_quote(&log.to_string_lossy()),
+        thegn_core::util::sh_quote(&log.to_string_lossy()),
     );
     crate::platform::publish_private_executable(&temporary, &path, script.as_bytes()).ok()?;
     Some(path.to_string_lossy().into_owned())
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let file = crate::platform::open_nofollow(path).ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 pub(crate) fn record_sandbox_cache_decision(
@@ -193,8 +211,8 @@ pub(crate) fn sandbox_cache_doctor_json(
     let last_probe = std::fs::read(decision_path())
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    let last_fallback = std::fs::read_to_string(fallback_log_path())
-        .ok()
+    let last_fallback = read_bounded_regular_file(&fallback_log_path(), 4096)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| text.lines().last().map(str::to_string));
     let provenance = thegn_core::config_resolve::explain(
         &thegn_core::config::ProcessEnv,
@@ -542,8 +560,9 @@ where
 }
 
 /// Build-tooling env injected into interactive panes from `[disk]`: a shared
-/// `sccache` compile cache and/or a shared `CARGO_TARGET_DIR`. Empty when both
-/// are off (the common case), so panes are untouched unless opted in.
+/// `sccache` compile cache and/or a worktree-isolated `CARGO_TARGET_DIR` under
+/// the configured shared target root. Empty when both are off (the common case),
+/// so panes are untouched unless opted in.
 pub(crate) fn build_env_vars(cfg: &Config, repo_root: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if cfg.disk.sccache
@@ -558,22 +577,68 @@ pub(crate) fn build_env_vars(cfg: &Config, repo_root: &Path) -> Vec<(String, Str
         out.push(("SCCACHE_DIR".to_string(), dir));
     }
     if !cfg.disk.shared_target_dir.is_empty() {
+        let shared_root = resolve_build_path(&cfg.disk.shared_target_dir, repo_root);
+        let worktree_key =
+            thegn_core::util::hex_lower(Sha256::digest(repo_root.as_os_str().as_encoded_bytes()));
+        let target = Path::new(&shared_root).join(format!("worktree-{}", &worktree_key[..16]));
+        if let Err(error) = prepare_shared_target_lane(&target, repo_root) {
+            tracing::warn!(
+                target: "thegn::build_cache",
+                path = %target.display(),
+                %error,
+                "could not write shared target owner marker; disk reclamation will retain this lane"
+            );
+        }
         out.push((
             "CARGO_TARGET_DIR".to_string(),
-            resolve_build_path(&cfg.disk.shared_target_dir, repo_root),
+            target.to_string_lossy().into_owned(),
         ));
     }
     out
 }
 
-/// Explain target-directory settings that can make Cargo reuse artifacts from
-/// another worktree. This is deliberately a pure config report: it performs no
-/// filesystem access.
+/// Create the per-worktree Cargo target lane and atomically claim it before
+/// Cargo is given the path. A bad or differently owned marker is preserved so
+/// disk reclamation cannot mistake an existing lane for this worktree's.
+fn prepare_shared_target_lane(target: &Path, repo_root: &Path) -> std::io::Result<()> {
+    let creator_path = repo_root.canonicalize()?.to_string_lossy().into_owned();
+    let lane = thegn_core::disk::read_lane_owner(target).map_err(std::io::Error::other)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let created_at = match lane {
+        Some(owner) if owner.creator_path == creator_path && owner.worktree_id == creator_path => {
+            owner.created_at
+        }
+        Some(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "target lane already has a different owner",
+            ));
+        }
+        None => now,
+    };
+
+    std::fs::create_dir_all(target)?;
+    thegn_core::disk::write_lane_owner(
+        target,
+        &thegn_core::disk::LaneOwner {
+            creator_path: creator_path.clone(),
+            worktree_id: creator_path,
+            created_at,
+            last_used_at: now,
+        },
+    )
+}
+
+/// Explain target-directory settings. This is deliberately a pure config
+/// report: it performs no filesystem access.
 pub(crate) fn shared_target_hazards(cfg: &Config, gate_target_dir: &str) -> Vec<String> {
     let mut hazards = Vec::new();
     if !cfg.disk.shared_target_dir.is_empty() {
         hazards.push(format!(
-            "[disk] shared_target_dir is set to {:?}: every worktree of a repository builds into one CARGO_TARGET_DIR, and Cargo can reuse a crate compiled from another worktree's source (same relative paths); build one worktree at a time or leave it empty",
+            "[disk] shared_target_dir is set to {:?}: Cargo outputs are partitioned by worktree under this root; sccache remains available for compatible shared compilation",
             cfg.disk.shared_target_dir
         ));
     }
@@ -710,22 +775,87 @@ mod tests {
     }
 
     #[test]
+    fn fallback_reader_requires_regular_file_and_caps_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let regular = temp.path().join("fallback.log");
+        std::fs::write(&regular, b"0123456789").unwrap();
+        assert_eq!(
+            read_bounded_regular_file(&regular, 4),
+            Some(b"0123".to_vec())
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let target = temp.path().join("target");
+            std::fs::write(&target, b"secret").unwrap();
+            let link = temp.path().join("link");
+            symlink(&target, &link).unwrap();
+            assert_eq!(read_bounded_regular_file(&link, 64), None);
+            assert_eq!(std::fs::read(&target).unwrap(), b"secret");
+        }
+    }
+
+    #[test]
     fn build_env_vars_injects_shared_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
         let mut cfg = Config::default();
         cfg.disk.shared_target_dir = "shared-target".into();
-        let env = build_env_vars(&cfg, Path::new("/repo"));
-        // shared_target_dir present → CARGO_TARGET_DIR resolved against repo root.
+        let env = build_env_vars(&cfg, &repo);
+        let shared_target = repo.join("shared-target").join(format!(
+            "worktree-{}",
+            &thegn_core::util::hex_lower(Sha256::digest(repo.as_os_str().as_encoded_bytes()))[..16]
+        ));
+        // The configured shared directory provides one base, with local crate
+        // outputs isolated by worktree so Cargo cannot reuse another checkout's rlib.
         assert!(env.contains(&(
             "CARGO_TARGET_DIR".to_string(),
-            "/repo/shared-target".to_string()
+            shared_target.to_string_lossy().into_owned()
         )));
         // sccache off → no RUSTC_WRAPPER regardless of PATH.
         assert!(!env.iter().any(|(k, _)| k == "RUSTC_WRAPPER"));
 
-        // An absolute shared dir is used verbatim.
-        cfg.disk.shared_target_dir = "/abs/target".into();
-        let env = build_env_vars(&cfg, Path::new("/repo"));
-        assert!(env.contains(&("CARGO_TARGET_DIR".to_string(), "/abs/target".to_string())));
+        // Absolute shared roots are also partitioned by checkout.
+        let absolute_root = temp.path().join("abs-target");
+        cfg.disk.shared_target_dir = absolute_root.to_string_lossy().into_owned();
+        let env = build_env_vars(&cfg, &repo);
+        assert!(
+            env.contains(&(
+                "CARGO_TARGET_DIR".to_string(),
+                absolute_root
+                    .join(shared_target.file_name().unwrap())
+                    .to_string_lossy()
+                    .into_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn shared_target_isolated_between_worktrees_but_shared_for_same_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_a = temp.path().join("repo/worktree-a");
+        let repo_b = temp.path().join("repo/worktree-b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        let mut cfg = Config::default();
+        cfg.disk.shared_target_dir = temp
+            .path()
+            .join("cache/thegn")
+            .to_string_lossy()
+            .into_owned();
+
+        let target_a = build_env_vars(&cfg, &repo_a);
+        let target_a_again = build_env_vars(&cfg, &repo_a);
+        let target_b = build_env_vars(&cfg, &repo_b);
+
+        assert_eq!(target_a, target_a_again);
+        assert_ne!(target_a, target_b);
+        assert!(target_a[0].1.starts_with(&format!(
+            "{}/worktree-",
+            temp.path().join("cache/thegn").display()
+        )));
     }
 
     #[test]
@@ -744,7 +874,7 @@ mod tests {
         };
         let hazards = shared_target_hazards(&cfg, "/tmp/gate");
         assert_eq!(hazards.len(), 2);
-        assert!(hazards[0].contains("[disk] shared_target_dir"));
+        assert!(hazards[0].contains("partitioned by worktree"));
         assert!(hazards[1].contains("[merge_queue] gate_target_dir"));
     }
 
@@ -1103,9 +1233,9 @@ mod tests {
         for path in [&fake_sccache, &fake_compiler] {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let fallback_log = fallback_log_path();
-        let _ = std::fs::remove_file(&fallback_log);
-        let wrapper = write_fail_soft_wrapper(&fake_sccache.to_string_lossy()).unwrap();
+        let fallback_log = temp.path().join("fallback.log");
+        let wrapper =
+            write_fail_soft_wrapper_in(&fake_sccache.to_string_lossy(), temp.path()).unwrap();
 
         #[expect(
             clippy::disallowed_methods,
@@ -1121,6 +1251,9 @@ mod tests {
         assert!(!compiler_log.exists());
         assert!(!fallback_log.exists());
 
+        let protected_target = temp.path().join("protected-target");
+        std::fs::write(&protected_target, b"keep me").unwrap();
+        std::os::unix::fs::symlink(&protected_target, &fallback_log).unwrap();
         #[expect(
             clippy::disallowed_methods,
             reason = "test-only wrapper smoke waits for a local fake compiler, never on the event loop"
@@ -1133,9 +1266,32 @@ mod tests {
             .unwrap();
         assert!(transport_failure.success());
         assert!(compiler_log.exists());
+        assert_eq!(std::fs::read(&protected_target).unwrap(), b"keep me");
+        assert!(
+            std::fs::symlink_metadata(&fallback_log)
+                .is_ok_and(|metadata| metadata.file_type().is_file())
+        );
         assert!(
             std::fs::read_to_string(&fallback_log)
                 .is_ok_and(|log| log.contains("retried compiler directly"))
+        );
+
+        for _ in 0..100 {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test-only wrapper smoke waits for a local fake compiler, never on the event loop"
+            )]
+            let repeated_fallback = Command::new(&wrapper)
+                .arg(&fake_compiler)
+                .env("SCCACHE_IGNORE_SERVER_IO_ERROR", "1")
+                .env("THEGN_FAKE_SCCACHE_ENDPOINT", "unreachable")
+                .status()
+                .unwrap();
+            assert!(repeated_fallback.success());
+        }
+        assert!(
+            std::fs::metadata(&fallback_log).is_ok_and(|metadata| metadata.len() < 256),
+            "the diagnostic keeps only the latest fallback instead of growing per retry"
         );
     }
 

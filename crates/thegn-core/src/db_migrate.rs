@@ -208,7 +208,7 @@ pub(crate) fn migrate_tab_layout_v6(conn: &Connection) {
 /// pre-existing DB in place (every statement idempotent / ignored when
 /// already applied), so upgrades never reset user data. Called from
 /// `Db::init` after the base CREATEs.
-pub(crate) fn additive_schema(conn: &Connection) {
+pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
     // Additive: a pre-existing v3 worktrees table predates the remote-worktree
     // `location` column. Add it in place (ignored if already present) so local
     // worktree history survives — no full migration/reset needed.
@@ -301,8 +301,8 @@ pub(crate) fn additive_schema(conn: &Connection) {
     );
     // Backfill any unset positions deterministically by creation order
     // (path as the tie-breaker), giving pre-v8 worktrees a stable,
-    // collision-free order on first launch after upgrade. Runs once: after
-    // this every row has a position, and `put_worktree` assigns MAX+1.
+    // stable order on first launch after upgrade. New registrations are then
+    // inserted before the existing workspace sequence.
     // best-effort: idempotent additive migration: the ignore is the already-applied no-op
     let _ = conn.execute(
         "UPDATE worktrees SET position = (
@@ -484,6 +484,14 @@ pub(crate) fn additive_schema(conn: &Connection) {
         "ALTER TABLE merge_queue ADD COLUMN agent_attempts INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    // v122: persist whether the gate result used the sealed runner. Older
+    // rows predate the explicit runner record and remain false.
+    if !has_column(conn, "merge_queue", "isolated") {
+        conn.execute(
+            "ALTER TABLE merge_queue ADD COLUMN isolated INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     // v50: `attention_acks` is re-keyed (worktree_path) → (worktree_path, reason)
     // and gains `episode`. SQLite cannot ALTER a primary key, and the base
     // `CREATE TABLE IF NOT EXISTS` is a no-op against the old-shaped table, so
@@ -751,6 +759,7 @@ pub(crate) fn additive_schema(conn: &Connection) {
             [],
         );
     }
+    Ok(())
 }
 
 /// v63 companion: the monitor-ownership lease.
@@ -2761,6 +2770,286 @@ pub(crate) fn migrate_v118(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v119: normalize legacy pipeline roster issue ids and resolve unprefixed
+/// aliases only when exactly one provider identity exists for that key.
+pub(crate) fn migrate_v119(conn: &Connection) -> Result<Vec<String>> {
+    use std::collections::{BTreeSet, HashMap};
+
+    let mut stmt = conn.prepare("SELECT id, issue_id FROM agent_dispatches ORDER BY id")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    let mut providers: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for (_, issue_id) in &rows {
+        if let Some((Some(provider), key)) = normalized_issue_parts(issue_id) {
+            providers
+                .entry(key.to_ascii_lowercase())
+                .or_default()
+                .insert(provider);
+        }
+    }
+
+    let mut collisions = BTreeSet::new();
+    let tx = conn.unchecked_transaction()?;
+    for (id, issue_id) in rows {
+        let Some((provider, key)) = normalized_issue_parts(&issue_id) else {
+            continue;
+        };
+        let canonical = match provider {
+            Some(provider) => format!("{provider}:{key}"),
+            None => match providers.get(&key.to_ascii_lowercase()) {
+                Some(candidates) if candidates.len() == 1 => {
+                    format!("{}:{key}", candidates.first().expect("one provider"))
+                }
+                Some(candidates) if candidates.len() > 1 => {
+                    collisions.insert(format!(
+                        "{} (providers: {})",
+                        key,
+                        candidates.iter().cloned().collect::<Vec<_>>().join(", ")
+                    ));
+                    issue_id.clone()
+                }
+                _ => key,
+            },
+        };
+        if canonical != issue_id {
+            tx.execute(
+                "UPDATE agent_dispatches SET issue_id=?1 WHERE id=?2",
+                params![canonical, id],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(collisions.into_iter().collect())
+}
+
+/// v120: legacy undo marks were keyed by `GitLoc::path()`. Keep only marks
+/// whose key is still a registered host-side worktree key; remote sandbox
+/// paths such as `/workspace` are ambiguous and cannot be safely reassigned.
+pub(crate) fn migrate_v120(conn: &Connection) -> Result<usize> {
+    Ok(conn.execute(
+        "DELETE FROM undo_marks
+         WHERE worktree NOT IN (SELECT worktree FROM worktrees)",
+        [],
+    )?)
+}
+
+/// v121: retain the exact Lead lease proof that authorized each dispatch
+/// claim, so later pipeline terminal work cannot borrow a replacement holder's
+/// proof from the live lease row.
+pub(crate) fn migrate_v121(conn: &Connection) -> Result<()> {
+    for (column, definition) in [
+        ("lead_lease_owner", "TEXT"),
+        ("lead_lease_generation", "INTEGER"),
+    ] {
+        if !has_column(conn, "agent_dispatches", column) {
+            conn.execute(
+                &format!("ALTER TABLE agent_dispatches ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_v121_schema(conn: &Connection) -> Result<()> {
+    for column in ["lead_lease_owner", "lead_lease_generation"] {
+        if !has_column(conn, "agent_dispatches", column) {
+            bail!("schema v121 migration did not add agent_dispatches.{column}");
+        }
+    }
+    Ok(())
+}
+
+/// v123: quarantine legacy lease rows whose identity cannot pass the DB API's
+/// printable non-whitespace ASCII and 128-byte contract, then enforce it in
+/// SQLite as well. Quarantine stores the original identity bytes so malformed
+/// UTF-8 does not need to be decoded or echoed into diagnostics.
+pub(crate) fn migrate_v123(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pipeline_lease_quarantine (
+           legacy_rowid INTEGER PRIMARY KEY,
+           name_bytes BLOB NOT NULL,
+           owner_bytes BLOB NOT NULL,
+           acquired_at_ms INTEGER NOT NULL,
+           expires_at_ms INTEGER NOT NULL,
+           generation INTEGER NOT NULL,
+           quarantined_at_ms INTEGER NOT NULL
+         );",
+    )?;
+    let constrained = table_sql(&tx, "pipeline_leases")?
+        .is_some_and(|sql| sql.contains("lease_identity_bytes_v123"));
+    if !constrained {
+        tx.execute(
+            "INSERT OR IGNORE INTO pipeline_lease_quarantine
+               (legacy_rowid, name_bytes, owner_bytes, acquired_at_ms,
+                expires_at_ms, generation, quarantined_at_ms)
+             SELECT rowid, COALESCE(CAST(name AS BLOB), x''),
+                    COALESCE(CAST(owner AS BLOB), x''), acquired_at_ms,
+                    expires_at_ms, generation, ?1
+             FROM pipeline_leases
+             WHERE NOT (
+               typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128
+               AND name NOT GLOB '*[^!-~]*'
+               AND instr(name, char(0)) = 0
+               AND typeof(owner)='text' AND length(CAST(owner AS BLOB)) BETWEEN 1 AND 128
+               AND owner NOT GLOB '*[^!-~]*'
+               AND instr(owner, char(0)) = 0
+             )",
+            [crate::util::now_ms()],
+        )?;
+        tx.execute_batch(
+            "DELETE FROM pipeline_leases
+             WHERE NOT (
+               typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128
+               AND name NOT GLOB '*[^!-~]*'
+               AND instr(name, char(0)) = 0
+               AND typeof(owner)='text' AND length(CAST(owner AS BLOB)) BETWEEN 1 AND 128
+               AND owner NOT GLOB '*[^!-~]*'
+               AND instr(owner, char(0)) = 0
+             );
+             CREATE TABLE pipeline_leases_v123 (
+               name TEXT PRIMARY KEY
+                 CONSTRAINT lease_identity_bytes_v123 CHECK (
+                   typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128
+                   AND name NOT GLOB '*[^!-~]*'
+                   AND instr(name, char(0)) = 0
+                 ),
+               owner TEXT NOT NULL CONSTRAINT lease_owner_bytes_v123 CHECK (
+                 typeof(owner)='text' AND length(CAST(owner AS BLOB)) BETWEEN 1 AND 128
+                 AND owner NOT GLOB '*[^!-~]*'
+                 AND instr(owner, char(0)) = 0
+               ),
+               acquired_at_ms INTEGER NOT NULL,
+               expires_at_ms INTEGER NOT NULL,
+               generation INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO pipeline_leases_v123
+               (name, owner, acquired_at_ms, expires_at_ms, generation)
+             SELECT name, owner, acquired_at_ms, expires_at_ms, generation
+             FROM pipeline_leases;
+             DROP TABLE pipeline_leases;
+             ALTER TABLE pipeline_leases_v123 RENAME TO pipeline_leases;
+             CREATE INDEX idx_pipeline_leases_expiry
+               ON pipeline_leases(expires_at_ms);",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v123_schema(conn: &Connection) -> Result<()> {
+    let sql = table_sql(conn, "pipeline_leases")?
+        .ok_or_else(|| anyhow::anyhow!("schema v123 is missing pipeline_leases"))?;
+    if !sql.contains("lease_identity_bytes_v123") || !sql.contains("lease_owner_bytes_v123") {
+        bail!("schema v123 pipeline_leases is missing identity byte constraints");
+    }
+    conn.prepare(
+        "SELECT legacy_rowid, name_bytes, owner_bytes, acquired_at_ms,
+                expires_at_ms, generation, quarantined_at_ms
+         FROM pipeline_lease_quarantine LIMIT 0",
+    )
+    .map_err(|e| anyhow::anyhow!("schema v123 quarantine table is unusable ({e})"))?;
+    verify_v78_schema(conn)?;
+    Ok(())
+}
+
+/// v124: durable lane queue rows and append-only lane event records.
+pub(crate) fn migrate_v124(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS lanes (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           queue TEXT NOT NULL,
+           issue TEXT NOT NULL,
+           model TEXT,
+           reviewer TEXT,
+           base TEXT,
+           worktree TEXT,
+           branch TEXT,
+           state TEXT NOT NULL CHECK(state IN
+             ('queued','running','done','failed','rejected','interrupted')),
+           dispatch_id INTEGER,
+           pgid INTEGER,
+           started_ms INTEGER,
+           ended_ms INTEGER,
+           attempt INTEGER NOT NULL DEFAULT 0 CHECK(attempt >= 0),
+           brief_path TEXT,
+           priority INTEGER NOT NULL DEFAULT 0,
+           created_ms INTEGER NOT NULL,
+           UNIQUE(queue, issue, attempt)
+         );
+         CREATE INDEX IF NOT EXISTS idx_lanes_queue_state_priority
+           ON lanes(queue, state, priority DESC, id ASC);
+         CREATE TABLE IF NOT EXISTS lane_events (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           lane_id INTEGER NOT NULL REFERENCES lanes(id) ON DELETE CASCADE,
+           at_ms INTEGER NOT NULL,
+           kind TEXT NOT NULL,
+           detail TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_lane_events_lane_time
+           ON lane_events(lane_id, at_ms, id);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v124_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT id, queue, issue, model, reviewer, base, worktree, branch, state,
+                dispatch_id, pgid, started_ms, ended_ms, attempt, brief_path,
+                priority, created_ms FROM lanes LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v124 lanes table is unusable ({error})"))?;
+    conn.prepare("SELECT id, lane_id, at_ms, kind, detail FROM lane_events LIMIT 0")
+        .map_err(|error| anyhow::anyhow!("schema v124 lane_events table is unusable ({error})"))?;
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_lanes_queue_state_priority'",
+        [],
+        |_| Ok(()),
+    )?;
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_lane_events_lane_time'",
+        [],
+        |_| Ok(()),
+    )?;
+    let unique_indexes = {
+        let mut statement =
+            conn.prepare("SELECT name FROM pragma_index_list('lanes') WHERE \"unique\"=1")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut has_attempt_key = false;
+    for name in unique_indexes {
+        let columns = {
+            let mut statement =
+                conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
+            let rows = statement.query_map([name], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if columns == ["queue", "issue", "attempt"] {
+            has_attempt_key = true;
+            break;
+        }
+    }
+    if !has_attempt_key {
+        anyhow::bail!("schema v124 lanes table is missing UNIQUE(queue, issue, attempt)");
+    }
+    Ok(())
+}
+
+fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
+    let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
+    let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
+    Some((provider.map(str::to_string), key.to_string()))
+}
+
 pub(crate) fn verify_v118_schema(conn: &Connection) -> Result<()> {
     conn.prepare(
         "SELECT sandbox_key, sampled_at_ms, sample, prev_sample, provider_state \
@@ -3254,6 +3543,47 @@ mod tests {
     }
 
     #[test]
+    fn v119_resolves_only_unambiguous_legacy_issue_aliases() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agent_dispatches (id INTEGER PRIMARY KEY, issue_id TEXT NOT NULL);
+             INSERT INTO agent_dispatches (id, issue_id) VALUES
+                 (1, ' LINEAR:THE-74 '),
+                 (2, 'THE-74'),
+                 (3, 'linear:THE-75'),
+                 (4, 'jira:THE-75'),
+                 (5, 'THE-75');",
+        )
+        .unwrap();
+
+        let collisions = super::migrate_v119(&conn).unwrap();
+        assert_eq!(
+            collisions,
+            vec!["THE-75 (providers: jira, linear)".to_string()]
+        );
+        let mut stmt = conn
+            .prepare("SELECT id, issue_id FROM agent_dispatches ORDER BY id")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (1, "linear:THE-74".to_string()),
+                (2, "linear:THE-74".to_string()),
+                (3, "linear:THE-75".to_string()),
+                (4, "jira:THE-75".to_string()),
+                (5, "THE-75".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn v72_adds_native_session_id_idempotently_and_preserves_rows() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -3725,6 +4055,22 @@ mod tests {
         }
         let upgraded = Db::open_at(&path).unwrap();
         super::verify_v90_schema(upgraded.conn()).unwrap();
+    }
+
+    #[test]
+    fn v121_adds_claim_time_lead_proof_columns_idempotently() {
+        let fresh = Db::open_memory().unwrap();
+        super::verify_v121_schema(fresh.conn()).unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agent_dispatches (id INTEGER PRIMARY KEY); PRAGMA user_version=120;",
+        )
+        .unwrap();
+        assert!(super::verify_v121_schema(&conn).is_err());
+        super::migrate_v121(&conn).unwrap();
+        super::migrate_v121(&conn).unwrap();
+        super::verify_v121_schema(&conn).unwrap();
     }
 
     #[test]
@@ -5300,6 +5646,33 @@ mod tests {
     }
 
     #[test]
+    fn v120_keeps_registered_host_marks_and_drops_ambiguous_sandbox_marks() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE worktrees (worktree TEXT PRIMARY KEY);
+             CREATE TABLE undo_marks (
+               worktree TEXT NOT NULL, sha TEXT NOT NULL, ts INTEGER NOT NULL,
+               PRIMARY KEY (worktree, sha)
+             );
+             INSERT INTO worktrees(worktree) VALUES('/host/checkout');
+             INSERT INTO undo_marks VALUES('/host/checkout', 'local-oid', 1);
+             INSERT INTO undo_marks VALUES('/workspace', 'ambiguous-oid', 2);",
+        )
+        .unwrap();
+
+        assert_eq!(super::migrate_v120(&conn).unwrap(), 1);
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT worktree, sha FROM undo_marks")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows, vec![("/host/checkout".into(), "local-oid".into())]);
+        assert_eq!(super::migrate_v120(&conn).unwrap(), 0);
+    }
+
+    #[test]
     fn v117_adds_the_typed_refusal_columns_idempotently() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v116.db");
@@ -5604,6 +5977,94 @@ mod tests {
             conn.execute_batch(index_sql).unwrap();
             assert!(super::verify_v78_schema(&conn).is_err());
         }
+    }
+
+    #[test]
+    fn v123_quarantines_legacy_identity_bytes_and_constrains_new_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pipeline_leases (
+                 name TEXT PRIMARY KEY, owner TEXT NOT NULL,
+                 acquired_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
+                 generation INTEGER NOT NULL DEFAULT 0);
+             CREATE INDEX idx_pipeline_leases_expiry ON pipeline_leases(expires_at_ms);
+             INSERT INTO pipeline_leases VALUES ('repo:THE-506','lead-a',10,20,7);
+             INSERT INTO pipeline_leases VALUES ('bad name','lead-b',10,20,8);
+             INSERT INTO pipeline_leases VALUES ('bad-owner','lead name',10,20,9);
+             INSERT INTO pipeline_leases VALUES ('unicode-☃','lead-c',10,20,10);
+             INSERT INTO pipeline_leases VALUES (CAST(x'ff' AS TEXT),'lead-d',10,20,11);
+             INSERT INTO pipeline_leases VALUES ('nul'||char(0)||'name','lead-e',10,20,12);
+             INSERT INTO pipeline_leases VALUES ('nul-owner','lead'||char(0)||'e',10,20,13);",
+        )
+        .unwrap();
+
+        super::migrate_v123(&conn).unwrap();
+        super::migrate_v123(&conn).unwrap();
+        super::verify_v123_schema(&conn).unwrap();
+        let row: (String, String, i64) = conn
+            .query_row(
+                "SELECT name, owner, generation FROM pipeline_leases",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("repo:THE-506".into(), "lead-a".into(), 7));
+        let quarantined: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pipeline_lease_quarantine",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(quarantined, 6);
+        let raw_invalid_utf8: Vec<u8> = conn
+            .query_row(
+                "SELECT name_bytes FROM pipeline_lease_quarantine
+                 WHERE name_bytes=x'ff'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw_invalid_utf8, [0xff]);
+        let raw_nul_name: Vec<u8> = conn
+            .query_row(
+                "SELECT name_bytes FROM pipeline_lease_quarantine
+                 WHERE name_bytes=x'6e756c006e616d65'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw_nul_name, b"nul\0name");
+
+        let oversized = "n".repeat(129);
+        let oversized_owner = "o".repeat(129);
+        for (name, owner) in [
+            ("", "owner"),
+            ("a b", "owner"),
+            ("☃", "owner"),
+            ("nul\0name", "owner"),
+            (oversized.as_str(), "owner"),
+            ("valid", ""),
+            ("valid", "owner name"),
+            ("valid", "nul\0owner"),
+            ("valid", oversized_owner.as_str()),
+        ] {
+            assert!(
+                conn.execute(
+                    "INSERT INTO pipeline_leases(name, owner, acquired_at_ms, expires_at_ms)
+                     VALUES (?1, ?2, 10, 20)",
+                    rusqlite::params![name, owner],
+                )
+                .is_err(),
+                "schema accepted invalid identity {name:?}/{owner:?}"
+            );
+        }
+        conn.execute(
+            "INSERT INTO pipeline_leases(name, owner, acquired_at_ms, expires_at_ms)
+             VALUES (?1, ?2, 10, 20)",
+            rusqlite::params!["n".repeat(128), "o".repeat(128)],
+        )
+        .unwrap();
     }
 
     #[test]
@@ -5975,8 +6436,8 @@ mod tests {
             ..Default::default()
         };
         crate::store::CacheStore::put_pr_review_cache(&db, &snapshot).unwrap();
-        super::additive_schema(db.conn());
-        super::additive_schema(db.conn());
+        super::additive_schema(db.conn()).unwrap();
+        super::additive_schema(db.conn()).unwrap();
         let got = crate::store::CacheStore::get_pr_review_cache(&db, "/wt/a")
             .unwrap()
             .unwrap();
@@ -6747,12 +7208,18 @@ mod tests {
         // And the new column is writable on that migrated row.
         db.set_merge_agent_attempts("/wt/a", 2).unwrap();
         assert_eq!(db.list_merge_queue().unwrap()[0].agent_attempts, 2);
-        // `retry` clears both the status and the budget.
-        assert!(db.retry_merge_entry("/wt/a").unwrap());
+        // Held-only `retry` clears both the status and the budget.
+        assert_eq!(
+            db.retry_held_merge_entry("/wt/a").unwrap(),
+            crate::store::MergeRetryOutcome::Rearmed
+        );
         let r = &db.list_merge_queue().unwrap()[0];
         assert_eq!(r.status, "queued");
         assert_eq!(r.agent_attempts, 0);
-        assert!(!db.retry_merge_entry("/wt/nope").unwrap());
+        assert_eq!(
+            db.retry_held_merge_entry("/wt/nope").unwrap(),
+            crate::store::MergeRetryOutcome::NotQueued
+        );
         // best-effort: idempotent additive migration: the ignore is the already-applied no-op
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7209,5 +7676,40 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).unwrap();
         assert_eq!(claim, (None, 0, "unclaimed".into()));
+    }
+
+    #[test]
+    fn v124_creates_durable_lane_queue_and_event_tables_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        super::migrate_v124(&conn).unwrap();
+        super::migrate_v124(&conn).unwrap();
+        super::verify_v124_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO lanes (queue, issue, state, attempt, created_ms)
+             VALUES ('default', 'THE-2963', 'queued', 0, 1)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO lanes (queue, issue, state, attempt, created_ms)
+                 VALUES ('default', 'THE-2963', 'queued', 0, 2)",
+                [],
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO lanes (queue, issue, state, attempt, created_ms)
+                 VALUES ('default', 'THE-2964', 'unknown', 0, 2)",
+                [],
+            )
+            .is_err()
+        );
+        conn.execute(
+            "INSERT INTO lane_events (lane_id, at_ms, kind) VALUES (1, 1, 'queued')",
+            [],
+        )
+        .unwrap();
     }
 }

@@ -7,6 +7,10 @@ use std::time::Duration;
 use crate::model::{LoopMode, MediaKind, MediaState, PlaybackState};
 use crate::{MediaCaps, MediaError};
 
+/// Largest position or delta representable by a WinRT `TimeSpan` (100 ns
+/// ticks). Inputs beyond this signed range are rejected instead of clamped.
+pub(crate) const MAX_SMTC_TICKS: u128 = i64::MAX as u128;
+
 /// Fold raw SMTC metadata into the normalized state while it is still in the
 /// pure, Linux-testable decoder. WinRT's `HSTRING` values are provider input;
 /// clip them before they cross into the rest of the media pipeline.
@@ -54,11 +58,62 @@ pub(crate) fn decode_metadata(
 /// `None` means the individual WinRT property read failed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ControlFlags {
+    pub(crate) play: Option<bool>,
+    pub(crate) pause: Option<bool>,
     pub(crate) next: Option<bool>,
     pub(crate) previous: Option<bool>,
     pub(crate) position: Option<bool>,
     pub(crate) shuffle: Option<bool>,
     pub(crate) repeat: Option<bool>,
+}
+
+/// A mutating SMTC operation whose support can be reported by the live
+/// session. `PlayPause` selects the matching play/pause flag from status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionAction {
+    PlayPause,
+    Next,
+    Previous,
+    Seek,
+    Shuffle,
+    Repeat,
+}
+
+/// Whether a single captured session advertises an action. Unknown status and
+/// unreadable/missing flags fail closed; SMTC status values are Playing=4,
+/// Paused=5, Stopped=3.
+pub(crate) fn action_available(
+    flags: Option<ControlFlags>,
+    status: Option<i32>,
+    action: SessionAction,
+) -> bool {
+    let flags = flags.unwrap_or_default();
+    match action {
+        SessionAction::PlayPause => match status {
+            Some(4) => flags.pause.unwrap_or(false),
+            Some(3 | 5) => flags.play.unwrap_or(false),
+            _ => false,
+        },
+        SessionAction::Next => flags.next.unwrap_or(false),
+        SessionAction::Previous => flags.previous.unwrap_or(false),
+        SessionAction::Seek => flags.position.unwrap_or(false),
+        SessionAction::Shuffle => flags.shuffle.unwrap_or(false),
+        SessionAction::Repeat => flags.repeat.unwrap_or(false),
+    }
+}
+
+pub(crate) fn require_action(
+    flags: Option<ControlFlags>,
+    status: Option<i32>,
+    action: SessionAction,
+) -> Result<(), MediaError> {
+    if action_available(flags, status, action) {
+        Ok(())
+    } else {
+        Err(MediaError::Unsupported(format!(
+            "SMTC session does not enable {action:?}"
+        )))
+    }
 }
 
 /// Action availability derived from a session's live playback controls.
@@ -90,6 +145,26 @@ pub(crate) fn snapshot_caps(base: MediaCaps, session: SessionCaps) -> MediaCaps 
         loop_mode: session.loop_mode,
         seek: session.can_seek,
         ..base
+    }
+}
+
+/// Capabilities that are safe to report before observing a live SMTC session
+/// and successfully establishing its event subscriptions. Session-specific
+/// controls are added by `snapshot_caps`; signals remain disabled until the
+/// backend can tie that claim to live subscriptions.
+pub(crate) fn base_caps() -> MediaCaps {
+    MediaCaps {
+        shuffle: false,
+        loop_mode: false,
+        volume: false,
+        playlists: false,
+        signals: false,
+        seek: false,
+        art: false,
+        queue: false,
+        abs_volume: false,
+        chapters: false,
+        fullscreen: false,
     }
 }
 
@@ -133,6 +208,29 @@ pub(crate) fn seek_target(current: i64, delta: i64, forward: bool) -> Option<i64
     } else {
         Some(current.saturating_sub(delta).max(0))
     }
+}
+
+/// Validate a timeline before calculating relative seek. Position zero is a
+/// valid beginning-of-track position; an unreadable position is represented by
+/// `None` and must never be replaced with zero. A present end must be valid and
+/// at or after the position.
+pub(crate) fn relative_seek_target(
+    position: Option<i64>,
+    end: Option<i64>,
+    delta: i64,
+    forward: bool,
+) -> Option<i64> {
+    let position = position?;
+    if position < 0 || end.is_some_and(|end| end < position) {
+        return None;
+    }
+    seek_target(position, delta, forward)
+}
+
+/// Convert a duration to the signed WinRT tick range without saturation.
+pub(crate) fn ticks_from_duration(duration: Duration) -> Option<i64> {
+    let ticks = duration.as_nanos() / 100;
+    (ticks <= MAX_SMTC_TICKS).then_some(ticks as i64)
 }
 
 /// Map a `GlobalSystemMediaTransportControlsSessionPlaybackStatus` discriminant
@@ -402,6 +500,24 @@ mod tests {
     }
 
     #[test]
+    fn relative_seek_requires_a_valid_observed_timeline() {
+        assert_eq!(relative_seek_target(None, None, 1, true), None);
+        assert_eq!(relative_seek_target(Some(-1), None, 1, true), None);
+        assert_eq!(relative_seek_target(Some(11), Some(10), 1, true), None);
+        assert_eq!(relative_seek_target(Some(0), Some(-1), 1, true), None);
+        assert_eq!(relative_seek_target(Some(5), Some(10), 10, false), Some(0));
+        assert_eq!(relative_seek_target(Some(5), None, 2, true), Some(7));
+        assert_eq!(relative_seek_target(Some(i64::MAX), None, 1, true), None);
+    }
+
+    #[test]
+    fn duration_to_ticks_rejects_values_outside_winrt_timespan_range() {
+        let max = Duration::new(922_337_203_685, 477_580_700);
+        assert_eq!(ticks_from_duration(max), Some(i64::MAX));
+        assert_eq!(ticks_from_duration(max + Duration::from_nanos(100)), None);
+    }
+
+    #[test]
     fn status_maps_active_states() {
         assert_eq!(playback_state_from_status(4), PlaybackState::Playing);
         assert_eq!(playback_state_from_status(5), PlaybackState::Paused);
@@ -444,6 +560,8 @@ mod tests {
     #[test]
     fn session_caps_follow_each_flag() {
         let disabled = ControlFlags {
+            play: Some(false),
+            pause: Some(false),
             next: Some(false),
             previous: Some(false),
             position: Some(false),
@@ -509,6 +627,62 @@ mod tests {
     }
 
     #[test]
+    fn actions_require_the_matching_live_control_flag() {
+        let flags = ControlFlags {
+            play: Some(true),
+            pause: Some(false),
+            next: Some(true),
+            previous: Some(false),
+            position: Some(true),
+            shuffle: Some(false),
+            repeat: Some(true),
+        };
+        assert!(action_available(
+            Some(flags),
+            Some(5),
+            SessionAction::PlayPause
+        ));
+        assert!(!action_available(
+            Some(flags),
+            Some(4),
+            SessionAction::PlayPause
+        ));
+        assert!(action_available(
+            Some(flags),
+            Some(3),
+            SessionAction::PlayPause
+        ));
+        assert!(action_available(Some(flags), None, SessionAction::Next));
+        assert!(!action_available(
+            Some(flags),
+            None,
+            SessionAction::Previous
+        ));
+        assert!(action_available(Some(flags), None, SessionAction::Seek));
+        assert!(!action_available(Some(flags), None, SessionAction::Shuffle));
+        assert!(action_available(Some(flags), None, SessionAction::Repeat));
+    }
+
+    #[test]
+    fn unknown_status_and_missing_controls_reject_actions() {
+        for status in [None, Some(0), Some(1), Some(2), Some(99)] {
+            assert!(!action_available(
+                Some(ControlFlags {
+                    play: Some(true),
+                    pause: Some(true),
+                    ..ControlFlags::default()
+                }),
+                status,
+                SessionAction::PlayPause,
+            ));
+        }
+        assert!(matches!(
+            require_action(None, None, SessionAction::Next),
+            Err(MediaError::Unsupported(_))
+        ));
+    }
+
+    #[test]
     fn snapshot_caps_override_only_session_axes() {
         let base = MediaCaps {
             shuffle: true,
@@ -540,6 +714,11 @@ mod tests {
                 fullscreen: true,
             }
         );
+    }
+
+    #[test]
+    fn base_caps_do_not_advertise_unobserved_session_controls_or_signals() {
+        assert_eq!(base_caps(), MediaCaps::default());
     }
 
     #[test]

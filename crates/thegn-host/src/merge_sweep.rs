@@ -125,7 +125,7 @@ pub(crate) fn report_lines(report: &SweepReport) -> Vec<(Priority, String)> {
         lines.push((
             Priority::Info,
             format!(
-                "merge queue: worktree previously collected; branch {} and queue evidence retained for explicit cleanup (THE-596)",
+                "merge queue: worktree previously collected; branch {} and queue evidence retained for explicit cleanup because automatic cleanup cannot atomically prove direct ref identity (THE-596)",
                 safe_display(branch)
             ),
         ));
@@ -1375,7 +1375,11 @@ mod tests {
         cfg.merge_queue.on_landed = OnLanded::Expire;
         cfg.merge_queue.target_branch = "main".into();
         let key = thegn_core::workspace_overlay::legacy_key_for_root(&root).unwrap();
-        cfg.workspace.insert(key.clone(), Default::default());
+        let bound = thegn_core::config::WorkspaceConfig {
+            repo_path: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        cfg.workspace.insert(key.clone(), bound);
         cfg.workspace.insert(key.to_uppercase(), Default::default());
 
         // The entry resolves the MAIN checkout from a linked worktree. The old
@@ -2027,10 +2031,18 @@ mod tests {
             before,
             "source, victim and symbolic target all survive"
         );
-        db.retry_merge_entry(wt.to_str().unwrap()).unwrap();
+        assert_eq!(
+            db.retry_held_merge_entry(wt.to_str().unwrap()).unwrap(),
+            thegn_core::store::MergeRetryOutcome::NotRetryable {
+                status: "landed".into()
+            }
+        );
         let retried = db.list_merge_queue().unwrap().remove(0);
-        assert_eq!(retried.status, "queued");
-        assert!(retried.error_detail.is_none());
+        assert_eq!(retried.status, "landed");
+        assert_eq!(
+            retried.error_detail.as_deref(),
+            Some(merge_sweep::CleanupHold::BranchRetained.marker())
+        );
     }
 
     #[test]
@@ -2263,7 +2275,9 @@ mod tests {
                     util::sh_quote(&release.to_string_lossy()),
                 ),
                 wait: Some(true),
-                timeout_secs: Some(10),
+                // Generous bounds: on a loaded macOS host the sweep can take
+                // well over ten seconds to reach the hook. A pass returns early.
+                timeout_secs: Some(60),
                 on_failure: Some(thegn_core::hooks::HookFailure::Warn),
             },
         )];
@@ -2288,7 +2302,7 @@ mod tests {
                     }
                     let _release = Release(writer_release);
                     crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
                     while !writer_started.exists() && std::time::Instant::now() < deadline {
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
@@ -2769,7 +2783,7 @@ mod status_route_tests {
                 ),
                 (
                     Priority::Info,
-                    "merge queue: worktree previously collected; branch held and queue evidence retained for explicit cleanup (THE-596)".into()
+                    "merge queue: worktree previously collected; branch held and queue evidence retained for explicit cleanup because automatic cleanup cannot atomically prove direct ref identity (THE-596)".into()
                 ),
                 (
                     Priority::Info,

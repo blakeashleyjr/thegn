@@ -25,21 +25,29 @@ Getting text out of a pane, and finding it in the first place.
 | ----------------------------- | ----------------------------------------------------------------------- |
 | `Ctrl-Alt-c` / `Ctrl-Shift-c` | the current selection, or the whole visible pane if nothing is selected |
 
-Drag with the mouse to select; the drag itself copies on release. If
-there is no selection, the copy key takes the pane's **visible screen** —
+Drag with the mouse to select; the drag itself copies on release. A pane press
+never moves the viewport. Once a press becomes a drag, the pane's visible cells
+freeze until release, so streaming output and full-screen redraws cannot change
+the text being selected. PTY output continues in the background, and the live
+pane appears again after release. Dragging past the top or bottom edge ends the
+freeze and resumes live autoscroll. A quick press and release within one cell
+per direction focuses the pane without selecting or copying. Use `PageDown` or
+`Shift-PageDown` to scroll toward the live tail.
+
+If there is no selection, the copy key takes the pane's **visible screen** —
 including what you have scrolled back to, not just the live tail.
 
 Text goes out two ways at once, so it works whether or not you are over
 ssh: an **OSC 52** sequence to the outer terminal, and the local system
 clipboard. Anything copied also lands in the default register (`"`). A copy larger than
 the 4 MiB out-of-band limit is refused and reported in the status line.
-If a program in a pane sets the clipboard and the terminal write fails or is
-abandoned, the status line reports whether the terminal write failed or the
-writer stopped before sending; it never shows the copied text.
 When the terminal accepts the OSC 52 write, the status line reports that the
 copy was sent to the terminal clipboard.
 Copies thegn makes itself (the copy keys and drag-to-copy) report failed or
 abandoned OSC 52 writes the same way.
+Pane output cannot read the outer clipboard, and writes are opt-in through
+`[clipboard] allow_pane_writes`; see
+[[daemon-and-sessions]].
 The panel's Logs `y` and `Y` use the same system-clipboard and OSC 52 paths, as does the git Commits `y` (copy sha; see [[panel]]).
 
 Selections are anchored to their **content**, not the screen: scroll the

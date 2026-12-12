@@ -54,9 +54,8 @@ pub enum Action {
     Install {
         /// The `[mcp_servers.<name>]` to install.
         name: String,
-        /// Run an npm/cargo installer without bubblewrap containment when bwrap
-        /// is unavailable (interactive terminals only; install scripts then run
-        /// with your host files).
+        /// Run an npm/cargo installer without bubblewrap containment
+        /// (interactive terminals only; install scripts then run with your host files).
         #[arg(long)]
         unsafe_host_install: bool,
     },
@@ -136,10 +135,12 @@ pub enum Action {
         /// `agent_sessions`, `sessions_wait`, `sessions_snapshot`, `semantic_map`,
         /// `semantic_blast_radius`); the mutating tools (`sessions_open`,
         /// `sessions_input`, `sessions_kill`, `sessions_resize`, `sessions_split`,
-        /// `worktrees_open`, `notify_push`, `dispatches_put`,
+        /// `worktrees_open`, `agent_dispatch`, `agents_run`,
+        /// `notify_push`, `dispatches_put`,
         /// `dispatches_set_status`, `issues_update`, `issues_comment`) additionally need
-        /// `write`, `folders_assign` needs `git`, and `merge_add` and
-        /// `merge_drain` need `git`. Pass
+        /// `write`, `folders_assign`, `worktrees_create`, `merge_add` and `merge_drain`
+        /// need `git`. Explicit env
+        /// selection additionally requires `[mcp.serve] allowed_envs`. Pass
         /// `none` (or any empty/unknown set) to serve docs tools only.
         #[arg(long, value_delimiter = ',')]
         scopes: Option<Vec<String>>,
@@ -301,8 +302,12 @@ fn serve(
     // Current config as JSON with secrets masked, plus its schema.
     let mut config_val = serde_json::to_value(cfg).unwrap_or(serde_json::Value::Null);
     redact(&mut config_val);
-    let schema =
-        serde_json::to_value(schemars::schema_for!(Config)).unwrap_or(serde_json::Value::Null);
+    let schema = serde_json::to_value(
+        schemars::generate::SchemaSettings::draft07()
+            .into_generator()
+            .into_root_schema_for::<thegn_core::config::Config>(),
+    )
+    .unwrap_or(serde_json::Value::Null);
 
     let docs = vec![
         DocResource {
@@ -333,15 +338,19 @@ fn serve(
         clamp.as_str()
     ));
     let token_addressed = super::session::env_control_addr(&|k| std::env::var(k).ok()).is_some();
-    let allowed = without_local_orchestration(
+    let allowed_caps = with_terminal_search_opt_in(
         allowed_state_caps(scope_set, allow_session_input),
-        token_addressed,
+        cfg.mcp.terminal_search,
     );
+    let allowed = without_local_orchestration(allowed_caps, token_addressed);
+    let worktree_scope = Some(super::resolve_worktree(None).to_string_lossy().into_owned());
+    let fetch_worktree = worktree_scope.clone().unwrap_or_default();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let fetch = |cap: &str, args: &serde_json::Value| -> Result<serde_json::Value, String> {
-        rt.block_on(fetch_state(cfg, cap, args))
+    let fetch = |cap: &str, args: &serde_json::Value| {
+        rt.block_on(fetch_state(cfg, cap, args, &fetch_worktree))
+            .map_err(state_fetch_jsonrpc_error)
     };
 
     let router = DocsRouter::new(
@@ -353,7 +362,9 @@ fn serve(
         explain,
     )
     .with_state(
-        StateRouter::new(allowed, fetch).with_caller(thegn_core::mcp::caller::caller_from_env()),
+        StateRouter::new_with_error_codes(allowed, fetch)
+            .with_caller(thegn_core::mcp::caller::caller_from_env())
+            .with_worktree_scope(worktree_scope),
     );
 
     let stdin = io::stdin();
@@ -472,31 +483,53 @@ fn allowed_state_caps(
         .collect()
 }
 
-/// `agent.dispatch` writes its roster row from this MCP process, so it is
-/// neither listed nor runnable when the server reaches the daemon through a
-/// scoped control token (`THEGN_CONTROL_ADDR`, the Lead's path). Pure.
+fn with_terminal_search_opt_in(
+    mut caps: Vec<&'static str>,
+    terminal_search: bool,
+) -> Vec<&'static str> {
+    if !terminal_search {
+        caps.retain(|id| *id != "sessions.search");
+    }
+    caps
+}
+
+/// `agent.dispatch` and `agents.run` write their roster row from this MCP
+/// process, so they are neither listed nor runnable when the server reaches the
+/// daemon through a scoped control token (`THEGN_CONTROL_ADDR`, the Lead's path).
 fn without_local_orchestration(
     mut caps: Vec<&'static str>,
     token_addressed: bool,
 ) -> Vec<&'static str> {
     if token_addressed {
-        caps.retain(|id| *id != "agent.dispatch");
+        caps.retain(|id| !matches!(*id, "agent.dispatch" | "agents.run"));
     }
     caps
 }
 
-/// Admission for `agent.dispatch`, before any daemon contact: refuses a
-/// token-addressed caller, a non-absolute worktree, a bad identity, an unknown
-/// stage or a blank task. Returns `(agent, worktree, issue_id, prompt, stage)`.
+/// `(agent, worktree, issue_id, prompt, stage, exec_env, identity)` admitted by `agent.dispatch`.
+type AgentDispatchAdmit<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    Option<&'a str>,
+    Option<&'a str>,
+    (String, String),
+);
+
+/// Admission for the local agent launch MCP tools, before any daemon contact:
+/// refuses a token-addressed caller, a non-absolute worktree, a bad identity,
+/// an unknown stage or a blank task. Returns
+/// `(agent, worktree, issue_id, prompt, stage, exec_env, canonical identity)`.
 /// Pure over `cfg` and `args`.
 fn agent_dispatch_admit<'a>(
     cfg: &Config,
     args: &'a serde_json::Value,
     token_addressed: bool,
-) -> Result<(&'a str, &'a str, &'a str, &'a str, Option<&'a str>), String> {
+) -> Result<AgentDispatchAdmit<'a>, String> {
     if token_addressed {
         return Err(
-            "agent.dispatch is not available over a scoped control token; \
+            "agent launch is not available over a scoped control token; \
              the Lead opens a configured agent with sessions.open"
                 .to_string(),
         );
@@ -506,9 +539,17 @@ fn agent_dispatch_admit<'a>(
         return Err("`worktree` must be an absolute path".to_string());
     }
     let agent = str_arg(args, "agent").ok_or("missing `agent`")?;
+    thegn_core::identity::validate_path_identity_name(agent, "agent name", false)
+        .map_err(|error| error.to_string())?;
+    thegn_core::identity::validate_path_identity_name(agent.trim(), "agent name", false)
+        .map_err(|error| error.to_string())?;
     let issue_id = str_arg(args, "issue_id").ok_or("missing `issue_id`")?;
     let prompt = str_arg(args, "prompt").ok_or("missing `prompt`")?;
     let stage = str_arg(args, "stage");
+    let exec_env = str_arg(args, "exec_env");
+    if let Some(env_name) = exec_env {
+        admit_exec_env(cfg, env_name)?;
+    }
     super::session::open_preflight(
         cfg,
         stage,
@@ -519,10 +560,40 @@ fn agent_dispatch_admit<'a>(
         true,
     )
     .map_err(|e| e.to_string())?;
+    let identity =
+        super::dispatch::dispatch_identity(issue_id, worktree).map_err(|e| e.to_string())?;
     if let Some(stage) = stage {
         super::session::policy_admission(cfg, agent, stage).map_err(|e| e.to_string())?;
     }
-    Ok((agent, worktree, issue_id, prompt, stage))
+    Ok((agent, worktree, issue_id, prompt, stage, exec_env, identity))
+}
+
+fn admit_exec_env(cfg: &Config, env_name: &str) -> Result<(), String> {
+    thegn_core::identity::validate_path_identity_name(env_name, "execution env name", false)
+        .map_err(|error| error.to_string())?;
+    if !cfg.env.contains_key(env_name) {
+        return Err(format!("unknown execution env `{env_name}`"));
+    }
+    if !cfg
+        .mcp
+        .serve
+        .allowed_envs
+        .iter()
+        .any(|allowed| allowed == env_name)
+    {
+        return Err(format!(
+            "execution env `{env_name}` is not allowed for MCP; add it to `[mcp.serve] allowed_envs`"
+        ));
+    }
+    Ok(())
+}
+
+fn admit_create_branch(branch: &str) -> Result<(), String> {
+    thegn_core::identity::validate_path_identity_name(branch, "branch name", true)
+        .map_err(|error| error.to_string())?;
+    thegn_core::git_operand::branch_name(branch)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// The control call for an issue write. The route reads `repo` and `account`
@@ -730,6 +801,7 @@ async fn fetch_state(
     cfg: &Config,
     cap: &str,
     args: &serde_json::Value,
+    serving_worktree: &str,
 ) -> Result<serde_json::Value, String> {
     use serde_json::json;
     // Semantic read tools answer from the state DB + git listing directly — no
@@ -742,13 +814,39 @@ async fn fetch_state(
     }
     // Admit a dispatch (token path, worktree, identity, stage, task) before
     // connecting: nothing here touches the daemon or the roster.
-    let dispatch = if cap == "agent.dispatch" {
+    let dispatch = if matches!(cap, "agent.dispatch" | "agents.run") {
         let token_addressed =
             super::session::env_control_addr(&|k| std::env::var(k).ok()).is_some();
         Some(agent_dispatch_admit(cfg, args, token_addressed)?)
     } else {
         None
     };
+    let create_env = if cap == "worktrees.create" {
+        if let Some(branch) = str_arg(args, "branch") {
+            admit_create_branch(branch)?;
+        }
+        str_arg(args, "env")
+            .map(|env_name| {
+                admit_exec_env(cfg, env_name)?;
+                Ok::<_, String>(env_name)
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    if cap == "worktrees.open"
+        && let Some(branch) = str_arg(args, "branch")
+    {
+        admit_create_branch(branch)?;
+    }
+    if matches!(cap, "sessions.open" | "sessions.fork")
+        && let Some(agent) = str_arg(args, "agent")
+    {
+        thegn_core::identity::validate_path_identity_name(agent, "agent name", false)
+            .map_err(|error| error.to_string())?;
+        thegn_core::identity::validate_path_identity_name(agent.trim(), "agent name", false)
+            .map_err(|error| error.to_string())?;
+    }
     let client = super::session::connect(cfg).await;
     match cap {
         "fleet.list" => {
@@ -796,7 +894,22 @@ async fn fetch_state(
         "sessions.list" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let sessions = c.sessions().await.map_err(|e| e.to_string())?;
-            Ok(json!({ "sessions": sessions }))
+            Ok(json!({ "sessions": sessions_for_worktree(sessions, serving_worktree) }))
+        }
+        "sessions.search" => {
+            let c = client.map_err(|_| NO_DAEMON.to_string())?;
+            let query = str_arg(args, "query").ok_or("missing `query`")?;
+            let scope = "worktree";
+            let worktree = (scope == "worktree").then_some(serving_worktree);
+            let regex = args
+                .get("regex")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let reply = c
+                .search_sessions(query, scope, worktree, regex)
+                .await
+                .map_err(|error| error.to_string())?;
+            serde_json::to_value(reply).map_err(|error| error.to_string())
         }
         "preview.fetch" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
@@ -815,7 +928,7 @@ async fn fetch_state(
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let worktree = str_arg(args, "worktree")
                 .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| super::resolve_worktree(None));
+                .unwrap_or_else(|| std::path::PathBuf::from(serving_worktree));
             let mut params = serde_json::Map::new();
             params.insert(
                 "worktree".into(),
@@ -834,11 +947,7 @@ async fn fetch_state(
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let mut params = args.as_object().cloned().unwrap_or_default();
             if cap == "merge.add" && !params.contains_key("worktree") {
-                let worktree = super::resolve_worktree(None);
-                params.insert(
-                    "worktree".into(),
-                    json!(worktree.to_string_lossy().to_string()),
-                );
+                params.insert("worktree".into(), json!(serving_worktree));
             }
             let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
             c.call_raw(method, &path, body)
@@ -909,10 +1018,13 @@ async fn fetch_state(
         // THE-2197: the Lead's kill switch (no args; resume is never MCP).
         | "automations.pause" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
-            let params = args
+            let mut params = args
                 .as_object()
                 .cloned()
                 .ok_or("state tool arguments must be an object")?;
+            if cap == "notifications.list" && !params.contains_key("worktree") {
+                params.insert("worktree".into(), json!(serving_worktree));
+            }
             let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
             c.call_raw(method, &path, body)
                 .await
@@ -930,15 +1042,22 @@ async fn fetch_state(
                 .map(|rows| rows.into_iter().map(|r| r.worktree).collect())
                 .unwrap_or_default();
             let filter = thegn_svc::sessions::SessionFilter {
-                worktree: str_arg(args, "worktree"),
+                worktree: Some(serving_worktree),
                 harness: str_arg(args, "harness"),
             };
             let recs = thegn_svc::sessions::discover(cfg, &filter, &known);
             Ok(json!({ "sessions": recs }))
         }
         "sessions.wait" => {
-            let c = client.map_err(|_| NO_DAEMON.to_string())?;
+            let c = client.map_err(|_| format!("\0jsonrpc:-32003:{NO_DAEMON}"))?;
             let session = str_arg(args, "session").ok_or("missing `session`")?;
+            let sessions = c.sessions().await.map_err(state_control_error_message)?;
+            if !sessions_for_worktree(sessions, serving_worktree)
+                .iter()
+                .any(|info| info.id == session)
+            {
+                return Err("\0jsonrpc:-32004:session is not in the serving worktree".into());
+            }
             let condition_str = str_arg(args, "condition").ok_or("missing `condition`")?;
             let timeout_ms = args.get("timeout_ms").and_then(serde_json::Value::as_i64);
             if let Some(w) = super::session::keys::parse_screen_wait(condition_str)
@@ -955,27 +1074,69 @@ async fn fetch_state(
                 .map_err(|e| e.to_string())
         }
         "sessions.open" => {
-            let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let spec = open_spec_from_args(args)?;
+            let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let info = c.open(&spec).await.map_err(|e| e.to_string())?;
             serde_json::to_value(&info).map_err(|e| e.to_string())
         }
-        "agent.dispatch" => {
-            let (agent, worktree, issue_id, prompt, stage) =
-                dispatch.ok_or("agent.dispatch was not admitted")?;
-            let started = std::time::Instant::now();
+        "agent.dispatch" | "agents.run" => {
+            let (agent, _, _, prompt, stage, exec_env, (issue_id, worktree)) =
+                dispatch.ok_or("agent launch was not admitted")?;
+            let worktree = worktree.as_str();
+            let issue_id = issue_id.as_str();
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
+            let pinned_exec_env = if cap == "agents.run" {
+                let (cfg_for_pin, wt_for_pin, explicit_env) =
+                    (cfg.clone(), worktree.to_string(), exec_env.map(str::to_string));
+                tokio::task::spawn_blocking(move || {
+                    use thegn_core::store::WorkspaceStore;
+                    let db = thegn_core::db::Db::open()?;
+                    let repo_root = db
+                        .repo_root_for(&wt_for_pin)?
+                        .filter(|root| !root.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .or_else(|| {
+                            thegn_core::repo::main_worktree(std::path::Path::new(&wt_for_pin))
+                        })
+                        .unwrap_or_else(|| std::path::PathBuf::from(&wt_for_pin));
+                    crate::cmd::agent_spawn::pin_env_for_run(
+                        &cfg_for_pin,
+                        &db,
+                        &wt_for_pin,
+                        &repo_root,
+                        explicit_env.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|error| format!("could not pin agent run environment: {error}"))?
+                .map_err(|error| error.to_string())?
+            } else {
+                None
+            };
+            if cap != "agents.run" && let Some(env_name) = exec_env {
+                let path = worktree.to_string();
+                let env = env_name.to_string();
+                tokio::task::spawn_blocking(move || {
+                    use thegn_core::store::WorkspaceStore;
+                    thegn_core::db::Db::open()?.set_worktree_env(&path, &env)
+                })
+                .await
+                .map_err(|error| format!("could not pin execution env: {error}"))?
+                .map_err(|error| format!("could not pin execution env: {error}"))?;
+            }
+            let started = std::time::Instant::now();
             let (info, dispatch_id) = super::session::open_plain(
                 cfg,
                 &c,
                 super::session::PlainOpen {
                     agent: Some(agent.to_string()),
+                    backend: None,
                     stage: stage.map(str::to_string),
                     worktree: Some(worktree.to_string()),
                     prompt: prompt.to_string(),
                     headless: true,
-                    // Unlike `agent run --track`: no worktree agent binding, no
-                    // headless provisioning, env pin or CLI preflight.
+                    // Unlike `agent run --track`: no worktree agent binding,
+                    // headless provisioning or CLI preflight.
                     bind: false,
                     adopt: false,
                     track: Some(issue_id),
@@ -993,10 +1154,21 @@ async fn fetch_state(
                 "final_message": null,
                 "duration_ms": thegn_core::time_policy::saturating_i64(elapsed_ms),
                 "exit_status": null,
+                "exec_env": pinned_exec_env.or_else(|| exec_env.map(str::to_string)),
             }))
         }
-        "sessions.fork" => {
+        "worktrees.create" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
+            let request = thegn_svc::control::WorktreeCreateReq {
+                repo: str_arg(args, "repo").map(str::to_string),
+                issue: str_arg(args, "issue").map(str::to_string),
+                branch: str_arg(args, "branch").map(str::to_string),
+                env_name: create_env.map(str::to_string),
+            };
+            let info = c.worktree_create(&request).await.map_err(|e| e.to_string())?;
+            serde_json::to_value(&info).map_err(|e| e.to_string())
+        }
+        "sessions.fork" => {
             let spec = thegn_svc::control::ForkSpec {
                 session: str_arg(args, "session")
                     .ok_or("missing session")?
@@ -1018,6 +1190,7 @@ async fn fetch_state(
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false),
             };
+            let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let info = c.fork(&spec).await.map_err(|e| e.to_string())?;
             serde_json::to_value(&info).map_err(|e| e.to_string())
         }
@@ -1093,12 +1266,16 @@ async fn fetch_state(
             c.kill(session).await.map_err(|e| e.to_string())?;
             Ok(json!({ "killed": session }))
         }
-        // Reversible writes routed generically through the control catalog,
-        // under the same `write` scope the HTTP and plugin paths require (no
-        // extra interlock: neither sends input nor creates anything on disk).
+        // Writes routed generically through the control catalog, preserving
+        // each verb's catalog scope and the HTTP authorization check. Git
+        // staging and commits require `git`; the remaining writes require
+        // `write` and need no MCP-specific interlock.
         // The dispatch-roster writes need `write`, as `POST /v1/dispatches`
         // and `POST /v1/dispatches/{id}/status` do; no extra interlock.
-        "sessions.resize"
+        "git.stage"
+        | "git.commit"
+        | "calendar.ingest"
+        | "sessions.resize"
         | "sessions.split"
         | "worktrees.open"
         | "dispatches.put"
@@ -1111,7 +1288,7 @@ async fn fetch_state(
                 .map_err(|e| e.to_string())
         }
         "sessions.snapshot" => {
-            let c = client.map_err(|_| NO_DAEMON.to_string())?;
+            let c = client.map_err(|_| format!("\0jsonrpc:-32003:{NO_DAEMON}"))?;
             let session = str_arg(args, "session").ok_or("missing `session`")?;
             if session.is_empty()
                 || session == "."
@@ -1120,15 +1297,27 @@ async fn fetch_state(
             {
                 return Err("invalid `session` id".into());
             }
-            let (seq, rows, cols, ansi) = c.snapshot(session).await.map_err(|e| e.to_string())?;
+            let sessions = c.sessions().await.map_err(state_control_error_message)?;
+            if !sessions_for_worktree(sessions, serving_worktree)
+                .iter()
+                .any(|info| info.id == session)
+            {
+                return Err("\0jsonrpc:-32004:session is not in the serving worktree".into());
+            }
+            let (seq, rows, cols, ansi) = c
+                .snapshot(session)
+                .await
+                .map_err(state_control_error_message)?;
             let modes = super::session::keys::screen_modes(rows, cols, &ansi);
+            let text = super::session::snapshot_text(rows, cols, &ansi);
+            let (text, ansi) = redact_snapshot_credentials(text, ansi);
             Ok(json!({
                 "session": session,
                 "seq": seq,
                 "rows": rows,
                 "cols": cols,
                 "ansi_b64": base64::engine::general_purpose::STANDARD.encode(&ansi),
-                "text": super::session::snapshot_text(rows, cols, &ansi),
+                "text": text,
                 "cursor": { "row": modes.cursor_row, "col": modes.cursor_col },
                 "alt_screen": modes.alt_screen,
                 "app_cursor": modes.app_cursor,
@@ -1175,6 +1364,133 @@ async fn fetch_state(
         }
         other => Err(format!("unknown state capability `{other}`")),
     }
+}
+
+fn sessions_for_worktree(
+    sessions: Vec<thegn_svc::control::SessionInfo>,
+    worktree: &str,
+) -> Vec<thegn_svc::control::SessionInfo> {
+    sessions
+        .into_iter()
+        .filter(|session| session.worktree.as_deref() == Some(worktree))
+        .collect()
+}
+
+fn state_fetch_jsonrpc_error(message: String) -> (i32, String) {
+    if let Some(encoded) = message.strip_prefix("\0jsonrpc:")
+        && let Some((code, message)) = encoded.split_once(':')
+        && let Ok(code) = code.parse::<i32>()
+    {
+        return (code, message.to_string());
+    }
+    (-32000, message)
+}
+
+fn state_control_error_message(error: anyhow::Error) -> String {
+    let request_code = error
+        .downcast_ref::<thegn_svc::control::client::ControlRequestError>()
+        .and_then(|request| match request.code() {
+            Some(thegn_svc::control::ControlErrorCode::NotFound) => Some(-32004),
+            Some(thegn_svc::control::ControlErrorCode::Unavailable) => Some(-32003),
+            _ => None,
+        });
+    let is_transport_unavailable = error
+        .downcast_ref::<thegn_svc::control::client::ControlBoundError>()
+        .is_some_and(|bound| {
+            matches!(
+                bound,
+                thegn_svc::control::client::ControlBoundError::ConnectTimeout
+                    | thegn_svc::control::client::ControlBoundError::RequestTimeout
+            )
+        })
+        || error
+            .downcast_ref::<thegn_svc::control::client::ControlTransportError>()
+            .is_some();
+    let code = request_code
+        .or_else(|| is_transport_unavailable.then_some(-32003))
+        .unwrap_or(-32000);
+    format!("\0jsonrpc:{code}:{error}")
+}
+
+fn redact_snapshot_credentials(text: String, ansi: Vec<u8>) -> (String, Vec<u8>) {
+    let scrub = |input: &str| {
+        input
+            .split_inclusive(|ch: char| ch.is_whitespace())
+            .map(|part| {
+                let Some((key, _)) = part.split_once('=') else {
+                    return part.to_string();
+                };
+                let key = key.trim_matches(|ch: char| {
+                    !ch.is_ascii_alphanumeric() && ch != '_'
+                });
+                if !thegn_core::redact::is_sensitive(key) {
+                    return part.to_string();
+                }
+                let prefix_len = part.find('=').unwrap_or(0) + 1;
+                let suffix_len = part.len() - part.trim_end().len();
+                let suffix = &part[part.len() - suffix_len..];
+                format!(
+                    "{}{}{}",
+                    &part[..prefix_len],
+                    thegn_core::redact::PLACEHOLDER,
+                    suffix
+                )
+            })
+            .collect::<String>()
+    };
+    let text = scrub(&text);
+    let mut redacted_ansi = Vec::with_capacity(ansi.len());
+    let mut start = 0;
+    while start < ansi.len() {
+        let mut end = start;
+        while end < ansi.len() && !ansi[end].is_ascii_whitespace() {
+            end += 1;
+        }
+        let chunk = &ansi[start..end];
+        if let Some(equal) = chunk.iter().position(|byte| *byte == b'=') {
+            let mut key = Vec::new();
+            let mut index = 0;
+            while index < equal {
+                if ansi[start + index] == 0x1b
+                    && ansi.get(start + index + 1) == Some(&b'[')
+                {
+                    index += 2;
+                    while index < equal && !(b'@'..=b'~').contains(&ansi[start + index]) {
+                        index += 1;
+                    }
+                    if index < equal {
+                        index += 1;
+                    }
+                } else {
+                    key.push(ansi[start + index]);
+                    index += 1;
+                }
+            }
+            let key = key
+                .iter()
+                .copied()
+                .skip_while(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
+                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                .collect::<Vec<_>>();
+            let sensitive = std::str::from_utf8(&key)
+                .ok()
+                .is_some_and(thegn_core::redact::is_sensitive);
+            if sensitive {
+                redacted_ansi.extend_from_slice(&chunk[..=equal]);
+                redacted_ansi.extend_from_slice(thegn_core::redact::PLACEHOLDER.as_bytes());
+            } else {
+                redacted_ansi.extend_from_slice(chunk);
+            }
+        } else {
+            redacted_ansi.extend_from_slice(chunk);
+        }
+        if end < ansi.len() {
+            redacted_ansi.push(ansi[end]);
+        }
+        start = end.saturating_add(1);
+    }
+    let ansi = redacted_ansi;
+    (text, ansi)
 }
 
 /// A tool call's string argument by name (the JSON-RPC `arguments` object,
@@ -1300,6 +1616,7 @@ fn open_spec_from_args(args: &serde_json::Value) -> Result<thegn_svc::control::O
 
     let agent = str_arg(args, "agent").map(|agent| AgentLaunch {
         agent: agent.to_string(),
+        backend: None,
         prompt: str_arg(args, "prompt").unwrap_or_default().to_string(),
         headless: args.get("headless").and_then(serde_json::Value::as_bool),
         bind_worktree: args
@@ -1447,10 +1764,16 @@ fn install(cfg: &Config, name: &str, unsafe_host_install: bool) -> Result<()> {
 mod tests {
     use super::allowed_state_caps;
     use super::explain_key;
+    use super::fetch_state;
     use super::host_install_choice;
     use super::input_payload;
     use super::issue_write_call;
+    use super::redact_snapshot_credentials;
     use super::routed_params;
+    use super::sessions_for_worktree;
+    use super::state_fetch_jsonrpc_error;
+    use super::with_terminal_search_opt_in;
+    use thegn_core::config::Config;
     use thegn_core::control::ScopeSet;
 
     const READ_CAPS: &[&str] = &[
@@ -1459,6 +1782,7 @@ mod tests {
         "fleet.list",
         "env.status",
         "sessions.list",
+        "sessions.search",
         "worktrees.list",
         "worktrees.sandbox_profile",
         "preview.fetch",
@@ -1489,6 +1813,77 @@ mod tests {
         // b163.
         "producers.status",
     ];
+
+    #[test]
+    fn mcp_state_tool_scoped_to_worktree() {
+        let current = thegn_svc::control::SessionInfo {
+            worktree: Some("/repo/current".to_string()),
+            ..Default::default()
+        };
+        let other = thegn_svc::control::SessionInfo {
+            worktree: Some("/repo/other".to_string()),
+            ..Default::default()
+        };
+        let unbound = thegn_svc::control::SessionInfo::default();
+        let sessions = vec![current, other, unbound];
+        let router = thegn_core::mcp::state::StateRouter::new(vec!["sessions.list"], move |_, _| {
+            Ok(serde_json::json!({ "sessions": sessions_for_worktree(sessions.clone(), "/repo/current") }))
+        })
+        .with_worktree_scope(Some("/repo/current".to_string()));
+        let reply = router.call("sessions_list", &serde_json::json!({})).unwrap().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(
+            reply["content"][0]["text"].as_str().unwrap(),
+        ).unwrap();
+        let rows = payload["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["worktree"], "/repo/current");
+        let rejected = router
+            .call("sessions_list", &serde_json::json!({"worktree":"/repo/other"}))
+            .expect("known tool")
+            .unwrap_err();
+        assert_eq!(rejected.0, -32602);
+    }
+
+    #[test]
+    fn mcp_snapshot_redacts_credentials_in_text_and_ansi() {
+        let original = "API_TOKEN=mcp-snapshot-secret".to_string();
+        let (text, ansi) = redact_snapshot_credentials(
+            original.clone(),
+            original.as_bytes().to_vec(),
+        );
+        let router = thegn_core::mcp::state::StateRouter::new(vec!["sessions.snapshot"], move |_, _| {
+            Ok(serde_json::json!({
+                "text": text,
+                "ansi_b64": base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    ansi.clone(),
+                ),
+            }))
+        });
+        let reply = router
+            .call("sessions_snapshot", &serde_json::json!({"session":"s1"}))
+            .unwrap()
+            .unwrap();
+        let encoded = reply["content"][0]["text"].as_str().unwrap();
+        assert!(!encoded.contains("mcp-snapshot-secret"));
+        let payload: serde_json::Value = serde_json::from_str(encoded).unwrap();
+        assert!(!payload["text"].as_str().unwrap().contains("mcp-snapshot-secret"));
+        let ansi = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            payload["ansi_b64"].as_str().unwrap(),
+        ).unwrap();
+        assert!(!String::from_utf8(ansi).unwrap().contains("mcp-snapshot-secret"));
+    }
+
+    #[test]
+    fn mcp_snapshot_fetch_errors_keep_missing_and_unavailable_codes() {
+        for (code, message) in [(-32004, "session missing"), (-32003, "daemon unavailable")] {
+            assert_eq!(
+                state_fetch_jsonrpc_error(format!("\0jsonrpc:{code}:{message}")),
+                (code, message.to_string())
+            );
+        }
+    }
 
     /// The Lead's write-scoped MCP tools (THE-2172).
     const LEAD_WRITE_CAPS: &[&str] = &[
@@ -1536,7 +1931,18 @@ mod tests {
             sorted(READ_CAPS.to_vec()),
             "--scopes read"
         );
-        assert_eq!(READ_CAPS.len(), 30);
+        assert_eq!(READ_CAPS.len(), 31);
+    }
+
+    #[test]
+    fn session_search_is_read_scoped_and_requires_server_opt_in() {
+        let read = allowed_state_caps(ScopeSet::parse("read"), false);
+        assert!(read.contains(&"sessions.search"));
+        assert!(!with_terminal_search_opt_in(read.clone(), false).contains(&"sessions.search"));
+        assert!(with_terminal_search_opt_in(read, true).contains(&"sessions.search"));
+
+        let no_read = allowed_state_caps(ScopeSet::empty(), false);
+        assert!(!with_terminal_search_opt_in(no_read, true).contains(&"sessions.search"));
     }
 
     #[test]
@@ -1545,6 +1951,9 @@ mod tests {
         assert!(allowed.contains(&"sessions.open"), "{allowed:?}");
         assert!(allowed.contains(&"sessions.kill"), "{allowed:?}");
         assert!(allowed.contains(&"editor.open"), "{allowed:?}");
+        assert!(allowed.contains(&"calendar.ingest"), "{allowed:?}");
+        assert!(!allowed.contains(&"git.stage"), "{allowed:?}");
+        assert!(!allowed.contains(&"git.commit"), "{allowed:?}");
         assert!(!allowed.contains(&"sessions.input"), "{allowed:?}");
         assert!(!allowed.contains(&"tools.run"), "{allowed:?}");
         // read-scope tools are still covered (write implies read).
@@ -1554,12 +1963,16 @@ mod tests {
     }
 
     #[test]
-    fn read_plus_git_adds_exactly_folder_assignment_and_merge_add() {
-        // `git` grants merge enqueue alongside folder assignment.
+    fn read_plus_git_adds_git_actions_and_worktree_tools() {
+        // `git` grants commit/stage, merge enqueue and worktree operations,
+        // alongside folder assignment.
         let mut expected = READ_CAPS.to_vec();
+        expected.push("git.stage");
+        expected.push("git.commit");
         expected.push("folders.assign");
         expected.push("merge.add");
         expected.push("merge.drain");
+        expected.push("worktrees.create");
         assert_eq!(
             sorted(allowed_state_caps(ScopeSet::parse("read,git"), false)),
             sorted(expected),
@@ -2084,6 +2497,11 @@ api_key = "mcp-token-sentinel-9e0"
             "issue_id": "linear:THE 2586",
             "prompt": "private task text"
         });
+        let mut unsafe_agent = ok.clone();
+        unsafe_agent["agent"] = serde_json::json!("../worker");
+        let err =
+            super::agent_dispatch_admit(&cfg, &unsafe_agent, false).expect_err("unsafe agent name");
+        assert!(err.contains("agent name"), "got {err}");
         let err = super::agent_dispatch_admit(&cfg, &ok, false).expect_err("bad identity");
         assert!(err.contains("invalid pipeline issue id"), "got {err}");
         assert!(!err.contains("private task text"), "got {err}");
@@ -2103,13 +2521,94 @@ api_key = "mcp-token-sentinel-9e0"
     }
 
     #[test]
+    fn selected_execution_env_requires_owner_allowlist_and_known_env() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.env.insert("build".into(), Default::default());
+        let unsafe_name = super::admit_exec_env(&cfg, "../build").expect_err("unsafe env name");
+        assert!(unsafe_name.contains("execution env name"), "{unsafe_name}");
+        let denied = super::admit_exec_env(&cfg, "build").expect_err("empty allowlist");
+        assert!(denied.contains("not allowed"), "{denied}");
+        cfg.mcp.serve.allowed_envs.push("build".into());
+        super::admit_exec_env(&cfg, "build").expect("allowed env");
+        let unknown = super::admit_exec_env(&cfg, "missing").expect_err("unknown env");
+        assert!(unknown.contains("unknown execution env"), "{unknown}");
+
+        // Admission resolves the worktree root, so it must be a real git checkout.
+        let parent = tempfile::tempdir().expect("tempdir");
+        let repo = parent.path().join("repo");
+        std::fs::create_dir(&repo).expect("repository directory");
+        let root = std::fs::canonicalize(&repo).expect("canonical repo root");
+        assert!(thegn_core::util::git_ok(&root, &["init", "-q"]));
+        #[cfg(unix)]
+        let worktree = {
+            let alias = parent.path().join("repo-alias");
+            std::os::unix::fs::symlink(&root, &alias).expect("worktree alias");
+            alias
+        };
+        #[cfg(not(unix))]
+        let worktree = root.clone();
+        let args = serde_json::json!({
+            "agent": "worker",
+            "worktree": worktree.to_str().expect("utf-8 path"),
+            "issue_id": " LINEAR:THE-2586 ",
+            "prompt": "task",
+            "exec_env": "build"
+        });
+        let admitted = super::agent_dispatch_admit(&cfg, &args, false).expect("dispatch admitted");
+        assert_eq!(admitted.5, Some("build"));
+        assert_eq!(admitted.6.0, "linear:THE-2586");
+        assert_eq!(admitted.6.1, root.to_string_lossy());
+    }
+
+    #[test]
+    fn mcp_worktree_create_refuses_option_like_branch_names() {
+        let error = super::admit_create_branch("--help").expect_err("option-like branch");
+        assert!(error.contains("branch name"), "{error}");
+        assert!(super::admit_create_branch("feature/topic").is_ok());
+    }
+
+    #[tokio::test]
+    async fn mcp_entry_routes_refuse_names_before_connecting_or_forwarding() {
+        let cfg = Config::default();
+        for (cap, args, expected) in [
+            (
+                "worktrees.create",
+                serde_json::json!({"branch": "--help"}),
+                "branch name",
+            ),
+            (
+                "worktrees.open",
+                serde_json::json!({"branch": "\n"}),
+                "branch name",
+            ),
+            (
+                "sessions.open",
+                serde_json::json!({"agent": "-agent"}),
+                "agent name",
+            ),
+            (
+                "sessions.fork",
+                serde_json::json!({"agent": "../agent"}),
+                "agent name",
+            ),
+        ] {
+            let error = fetch_state(&cfg, cap, &args, "/repo/current")
+                .await
+                .expect_err("unsafe name should be rejected before the daemon call");
+            assert!(error.contains(expected), "{cap}: {error}");
+        }
+    }
+
+    #[test]
     fn agent_dispatch_is_not_listed_over_a_scoped_token() {
         let write = allowed_state_caps(ScopeSet::parse("write"), false);
         assert!(write.contains(&"agent.dispatch"));
+        assert!(write.contains(&"agents.run"));
         let local = super::without_local_orchestration(write.clone(), false);
         assert!(local.contains(&"agent.dispatch"));
         let token = super::without_local_orchestration(write, true);
         assert!(!token.contains(&"agent.dispatch"));
+        assert!(!token.contains(&"agents.run"));
         assert!(token.contains(&"sessions.open"));
     }
 }

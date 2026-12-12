@@ -6,11 +6,13 @@ checkout=$(cd "$(dirname "$0")/.." && pwd -P)
 home=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)
 [ -n "$home" ] || home="$HOME"
 
-root="$home/.thegn-devel"
-state="$root/state"
+layout="$checkout/instance-layout.txt"
+layout_path() { awk -F= -v key="$1" '$1 == key {print $2; exit}' "$layout"; }
+root="$home/$(layout_path dev_root)"
+state="$home/$(layout_path dev_state)"
 run="$root/run"
-cfg="$home/.config/thegn-dev"
-bin="${THEGN_DEVEL_BIN:-$root/bin/thegn}"
+cfg="$home/$(layout_path dev_config)"
+bin="${THEGN_DEVEL_BIN:-$home/$(layout_path dev_binary)}"
 bindir=$(dirname "$bin")
 pane_vars="THEGN_SESSION_ID THEGN_CONTROL_SOCKET THEGN_WORKTREE THEGN_BRANCH THEGN_WORKSPACE THEGN_REPO_ROOT THEGN_SANDBOX THEGN_SANDBOX_NETWORK THEGN_SANDBOX_ENABLED THEGN_FORKED_FROM THEGN_FORK_SCROLLBACK THEGN_ROUTE_TOKEN THEGN_ROUTE_ORIGIN THEGN_PROMPT THEGN_EVENT THEGN_BIN"
 

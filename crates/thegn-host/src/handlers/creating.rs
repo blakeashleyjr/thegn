@@ -78,12 +78,22 @@ pub(crate) fn open_tab(
         }
         return;
     }
-    let prev = session.active;
-    session.add_group(WorktreeGroup::new(tab.clone(), GroupKind::Branch, path));
-    // `add_group` focuses the new group; the background mode undoes that so the
-    // user stays put while only the sidebar dot marks the build.
-    if !focus {
-        session.switch_to(prev);
+    let previously_active = session
+        .worktrees
+        .get(session.active)
+        .map(|group| group.name.clone());
+    session.add_new_worktree_group(WorktreeGroup::new(tab.clone(), GroupKind::Branch, path));
+    // The background mode undoes the new-group focus so the user stays put
+    // while only the sidebar dot marks the build. Resolve by name because
+    // inserting directly after home can shift the previous active index.
+    if !focus
+        && let Some(name) = previously_active
+        && let Some(index) = session
+            .worktrees
+            .iter()
+            .position(|group| group.name == name)
+    {
+        session.switch_to(index);
     }
     let key = (tab.clone(), 0);
     creating_tabs.insert(key.clone());
@@ -300,7 +310,7 @@ pub(crate) fn adopt(
     path: &str,
 ) -> bool {
     if !creating_tabs.contains(&(tab.to_string(), 0)) {
-        session.add_group(WorktreeGroup::new(
+        session.add_new_worktree_group(WorktreeGroup::new(
             tab.to_string(),
             GroupKind::Branch,
             path.to_string(),
@@ -687,7 +697,7 @@ mod tests {
         name: &str,
         path: &str,
     ) {
-        session.add_group(WorktreeGroup::new(
+        session.add_new_worktree_group(WorktreeGroup::new(
             name.to_string(),
             GroupKind::Branch,
             path.to_string(),
@@ -901,7 +911,7 @@ mod tests {
         let mut creating_tabs: HashSet<Key> = HashSet::new();
         let mut gen_tab: GenTab = HashMap::new();
         // A LIVE tab already owns the name (NOT in creating_tabs).
-        session.add_group(WorktreeGroup::new(
+        session.add_new_worktree_group(WorktreeGroup::new(
             "repo/tg-fix-login".to_string(),
             GroupKind::Branch,
             "/wt/live".to_string(),
@@ -943,7 +953,7 @@ mod tests {
         let mut loading = LoadingState::default();
         let mut creating_tabs: HashSet<Key> = HashSet::new();
         let mut gen_tab: GenTab = HashMap::new();
-        session.add_group(WorktreeGroup::new(
+        session.add_new_worktree_group(WorktreeGroup::new(
             "repo/tg-fix-login".to_string(),
             GroupKind::Branch,
             "/wt/live".to_string(),
@@ -993,7 +1003,7 @@ mod tests {
         let mut loading = LoadingState::default();
         let mut creating_tabs: HashSet<Key> = HashSet::new();
         let mut gen_tab: GenTab = HashMap::new();
-        session.add_group(WorktreeGroup::new(
+        session.add_new_worktree_group(WorktreeGroup::new(
             "repo/live".to_string(),
             GroupKind::Branch,
             "/wt/live".to_string(),
@@ -1028,7 +1038,7 @@ mod tests {
         let mut loading = LoadingState::default();
         let mut creating_tabs: HashSet<Key> = HashSet::new();
         let mut gen_tab: GenTab = HashMap::new();
-        session.add_group(WorktreeGroup::new(
+        session.add_new_worktree_group(WorktreeGroup::new(
             "repo/live".to_string(),
             GroupKind::Branch,
             "/wt/live".to_string(),
@@ -1186,7 +1196,7 @@ mod tests {
         let mut wizard_cmd_tx = None;
 
         // A second, settled worktree so focus landing on the halted one is proven.
-        session.add_group(WorktreeGroup::new(
+        session.add_new_worktree_group(WorktreeGroup::new(
             "repo/other".to_string(),
             GroupKind::Branch,
             "/wt/other".to_string(),

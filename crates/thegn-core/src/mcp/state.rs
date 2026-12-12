@@ -44,6 +44,8 @@ pub enum ArgKind {
     Boolean,
     /// A JSON array whose elements must all be strings (`argv`, …).
     StringArray,
+    /// A JSON array whose elements must all be objects (`CalEvent`, …).
+    ObjectArray,
     /// An unstructured JSON object (`env`, …) — validated as "is an object";
     /// any deeper shape (e.g. that its values are themselves strings) is the
     /// host fetch closure's job, not this router's — it is specific to one
@@ -58,6 +60,7 @@ impl ArgKind {
             ArgKind::Integer => "integer",
             ArgKind::Boolean => "boolean",
             ArgKind::StringArray => "array",
+            ArgKind::ObjectArray => "array",
             ArgKind::Object => "object",
         }
     }
@@ -68,6 +71,7 @@ impl ArgKind {
             ArgKind::Integer => v.is_i64() || v.is_u64(),
             ArgKind::Boolean => v.is_boolean(),
             ArgKind::StringArray => v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+            ArgKind::ObjectArray => v.as_array().is_some_and(|a| a.iter().all(Value::is_object)),
             ArgKind::Object => v.is_object(),
         }
     }
@@ -120,6 +124,32 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
                       worktree, geometry, attached clients, lease state. Live state — \
                       requires a running daemon (start thegn or `thegn daemon`).",
         args: &[],
+    },
+    StateToolSpec {
+        cap: "sessions.search",
+        description: "Search daemon-retained, rendered terminal history. Results are redacted and \
+                      bounded by the daemon. Requires `read` scope; set \
+                      `[mcp] terminal_search = true` on the server to allow this tool.",
+        args: &[
+            ArgSpec {
+                name: "query",
+                kind: ArgKind::String,
+                required: true,
+                description: "Text or regular expression to find",
+            },
+            ArgSpec {
+                name: "scope",
+                kind: ArgKind::String,
+                required: false,
+                description: "`worktree` for the server's worktree; workspace-wide search is unavailable",
+            },
+            ArgSpec {
+                name: "regex",
+                kind: ArgKind::Boolean,
+                required: false,
+                description: "Interpret query as a regular expression",
+            },
+        ],
     },
     StateToolSpec {
         cap: "worktrees.list",
@@ -241,6 +271,44 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
         }],
     },
     StateToolSpec {
+        cap: "git.stage",
+        description: "Stage the selected paths in a worktree. Git-scoped (`--scopes git`); \
+                      requires a running daemon.",
+        args: &[
+            ArgSpec {
+                name: "worktree",
+                kind: ArgKind::String,
+                required: true,
+                description: "Absolute path of the worktree",
+            },
+            ArgSpec {
+                name: "paths",
+                kind: ArgKind::StringArray,
+                required: true,
+                description: "Paths to stage, relative to the worktree",
+            },
+        ],
+    },
+    StateToolSpec {
+        cap: "git.commit",
+        description: "Commit staged changes in a worktree. Git-scoped (`--scopes git`); \
+                      requires a running daemon.",
+        args: &[
+            ArgSpec {
+                name: "worktree",
+                kind: ArgKind::String,
+                required: true,
+                description: "Absolute path of the worktree",
+            },
+            ArgSpec {
+                name: "message",
+                kind: ArgKind::String,
+                required: true,
+                description: "Commit message",
+            },
+        ],
+    },
+    StateToolSpec {
         cap: "merge.list",
         description: "List the merge queue for a worktree's repository. Defaults to the \
                       server's resolved worktree when `worktree` is omitted. Read-scoped; \
@@ -360,6 +428,27 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
         description: "Read the resolved home and configured world clocks. Read-only; \
                       requires a running daemon.",
         args: &[],
+    },
+    StateToolSpec {
+        cap: "calendar.ingest",
+        description: "Push events into a calendar source's cache. Each event requires `uid`, \
+                      `title`, `start`, and `end`; it accepts the CalEvent fields from the \
+                      calendar plugin API. Write-scoped (`--scopes write`); requires a running \
+                      daemon.",
+        args: &[
+            ArgSpec {
+                name: "account",
+                kind: ArgKind::String,
+                required: true,
+                description: "Calendar source account id",
+            },
+            ArgSpec {
+                name: "events",
+                kind: ArgKind::ObjectArray,
+                required: true,
+                description: "CalEvent objects with required uid, title, start, and end fields",
+            },
+        ],
     },
     StateToolSpec {
         cap: "issues.list",
@@ -774,6 +863,90 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
                 kind: ArgKind::String,
                 required: false,
                 description: "Name of a configured `[[pipeline.stages]]` entry supplying model, environment and permission policy",
+            },
+            ArgSpec {
+                name: "exec_env",
+                kind: ArgKind::String,
+                required: false,
+                description: "Owner-allowlisted `[env.<name>]` to pin for this worktree before launch",
+            },
+        ],
+    },
+    StateToolSpec {
+        cap: "agents.run",
+        description: "Launch one configured agent headlessly in an isolated worktree and \
+                      durably track it against a real issue identity. Uses the native session \
+                      open path for sandbox, environment, credentials and roster settings. \
+                      No caller argv or environment. Not offered over a scoped control token. \
+                      Write-scoped (`--scopes write`); requires a running daemon.",
+        args: &[
+            ArgSpec {
+                name: "agent",
+                kind: ArgKind::String,
+                required: true,
+                description: "Configured [[agents]] entry or registered harness id",
+            },
+            ArgSpec {
+                name: "worktree",
+                kind: ArgKind::String,
+                required: true,
+                description: "Absolute path of the isolated worktree to launch in",
+            },
+            ArgSpec {
+                name: "issue_id",
+                kind: ArgKind::String,
+                required: true,
+                description: "Tracker identity such as linear:THE-123 for the dispatch row",
+            },
+            ArgSpec {
+                name: "prompt",
+                kind: ArgKind::String,
+                required: true,
+                description: "Non-empty first-turn task",
+            },
+            ArgSpec {
+                name: "stage",
+                kind: ArgKind::String,
+                required: false,
+                description: "Configured pipeline stage supplying model, environment and \
+                              permission policy",
+            },
+            ArgSpec {
+                name: "exec_env",
+                kind: ArgKind::String,
+                required: false,
+                description: "Owner-allowlisted [env.<name>] to pin for this worktree \
+                              before launch",
+            },
+        ],
+    },
+    StateToolSpec {
+        cap: "worktrees.create",
+        description: "Create a worktree through the daemon. Selecting an env requires the owner allow list in `[mcp.serve] allowed_envs` and Git scope.",
+        args: &[
+            ArgSpec {
+                name: "repo",
+                kind: ArgKind::String,
+                required: false,
+                description: "Path inside the repository (defaults to the daemon's repo)",
+            },
+            ArgSpec {
+                name: "branch",
+                kind: ArgKind::String,
+                required: false,
+                description: "New branch name; required unless `issue` is supplied",
+            },
+            ArgSpec {
+                name: "issue",
+                kind: ArgKind::String,
+                required: false,
+                description: "Tracker issue id (`provider:key`); may derive the branch",
+            },
+            ArgSpec {
+                name: "env",
+                kind: ArgKind::String,
+                required: false,
+                description: "Owner-allowlisted `[env.<name>]` to pin on the created worktree",
             },
         ],
     },
@@ -1355,12 +1528,15 @@ pub const MCP_STATE_CAPS: &[&str] = &[
     "fleet.list",
     "env.status",
     "sessions.list",
+    "sessions.search",
     "worktrees.list",
     "worktrees.sandbox_profile",
     "folders.assign",
     "editor.open",
     "preview.fetch",
     "git.status",
+    "git.stage",
+    "git.commit",
     "merge.list",
     "merge.add",
     "pr.status",
@@ -1370,6 +1546,7 @@ pub const MCP_STATE_CAPS: &[&str] = &[
     "ci.logs",
     "calendar.events",
     "calendar.clocks",
+    "calendar.ingest",
     "issues.list",
     "issues.get",
     "issues.update",
@@ -1381,6 +1558,8 @@ pub const MCP_STATE_CAPS: &[&str] = &[
     "sessions.wait",
     "sessions.open",
     "agent.dispatch",
+    "agents.run",
+    "worktrees.create",
     "sessions.fork",
     "sessions.input",
     "sessions.kill",
@@ -1417,6 +1596,10 @@ pub const MCP_STATE_CAPS: &[&str] = &[
 /// Arguments have already passed [`validate_args`] against the tool's
 /// declared [`ArgSpec`]s by the time this is called.
 pub type FetchFn<'a> = dyn Fn(&str, &Value) -> Result<Value, String> + 'a;
+pub type TypedFetchFn<'a> = dyn Fn(&str, &Value) -> Result<Value, (i32, String)> + 'a;
+
+/// Maximum encoded state payload returned through one MCP tool call.
+pub const MAX_STATE_RESULT_BYTES: usize = 64 * 1024;
 
 /// Routes `tools/list` entries and `tools/call`s for the state tools.
 /// Composed into [`super::docs::DocsRouter`] via `with_state`, so one MCP
@@ -1426,9 +1609,12 @@ pub struct StateRouter<'a> {
     /// tool-specific interlock, e.g. `--allow-session-input`).
     allowed: Vec<&'static str>,
     fetch: Box<FetchFn<'a>>,
+    typed_fetch: Option<Box<TypedFetchFn<'a>>>,
     /// Self-asserted caller label (`THEGN_CALLER`), audit-only: it is logged
     /// on every mutating call and never used for authorization.
     caller: Option<String>,
+    /// Worktree-bound tools may only target the server's own worktree.
+    worktree_scope: Option<String>,
 }
 
 impl<'a> StateRouter<'a> {
@@ -1439,7 +1625,23 @@ impl<'a> StateRouter<'a> {
         Self {
             allowed,
             fetch: Box::new(fetch),
+            typed_fetch: None,
             caller: None,
+            worktree_scope: None,
+        }
+    }
+
+    /// Construct a router whose host fetch can preserve JSON-RPC error codes.
+    pub fn new_with_error_codes(
+        allowed: Vec<&'static str>,
+        fetch: impl Fn(&str, &Value) -> Result<Value, (i32, String)> + 'a,
+    ) -> Self {
+        Self {
+            allowed,
+            fetch: Box::new(|_, _| Err("typed fetch is not installed".to_string())),
+            typed_fetch: Some(Box::new(fetch)),
+            caller: None,
+            worktree_scope: None,
         }
     }
 
@@ -1448,6 +1650,13 @@ impl<'a> StateRouter<'a> {
     #[must_use]
     pub fn with_caller(mut self, caller: Option<String>) -> Self {
         self.caller = caller;
+        self
+    }
+
+    /// Restrict arguments that name a worktree to this server's worktree.
+    #[must_use]
+    pub fn with_worktree_scope(mut self, worktree: Option<String>) -> Self {
+        self.worktree_scope = worktree;
         self
     }
 
@@ -1498,7 +1707,38 @@ impl<'a> StateRouter<'a> {
         {
             return Some(Err((-32602, msg)));
         }
+        // The startup worktree is a boundary for observation. Writes such as
+        // `sessions.open` and Lead dispatches remain subject to daemon auth,
+        // which can authorize a different target worktree.
         let mutating = lookup(spec.cap).is_some_and(|c| scope_of(c) != Scope::Read);
+        // These reads are worktree selectors themselves: sandbox profile
+        // lookup inspects a registered worktree, and merge queue state is
+        // exposed per repository. Keep their explicit target semantics; the
+        // remaining worktree-bearing reads are confined to this server.
+        let scoped_read = !matches!(spec.cap, "worktrees.sandbox_profile" | "merge.list");
+        if !mutating
+            && scoped_read
+            && let (Some(scope), Some(target)) = (
+                self.worktree_scope.as_deref(),
+                args.get("worktree").and_then(Value::as_str),
+            )
+            && target != scope
+        {
+            return Some(Err((
+                -32001,
+                format!("tool `{name}` is scoped to worktree `{scope}`"),
+            )));
+        }
+        if !mutating
+            && self.worktree_scope.is_some()
+            && spec.cap == "sessions.search"
+            && args.get("scope").and_then(Value::as_str) == Some("workspace")
+        {
+            return Some(Err((
+                -32001,
+                format!("tool `{name}` is scoped to the server's worktree"),
+            )));
+        }
         if mutating {
             tracing::info!(
                 target: "thegn::mcp",
@@ -1508,7 +1748,11 @@ impl<'a> StateRouter<'a> {
                 "mcp tool call",
             );
         }
-        let result = (self.fetch)(spec.cap, args);
+        let result = self
+            .typed_fetch
+            .as_ref()
+            .map(|fetch| fetch(spec.cap, args))
+            .unwrap_or_else(|| (self.fetch)(spec.cap, args).map_err(|error| (-32000, error)));
         if mutating {
             match &result {
                 Ok(_) => tracing::info!(
@@ -1521,15 +1765,81 @@ impl<'a> StateRouter<'a> {
                     target: "thegn::mcp",
                     cap = spec.cap,
                     caller = self.caller(),
-                    error = %e,
+                    error = ?e,
                     "mcp tool call failed"
                 ),
             }
         }
         Some(match result {
-            Ok(v) => Ok(super::docs::text_result(super::docs::pretty(&v))),
-            Err(msg) => Err((-32000, msg)),
+            Ok(mut v) => {
+                crate::redact::redact_json(&mut v);
+                let encoded = super::docs::pretty(&v);
+                let text = if encoded.len() > MAX_STATE_RESULT_BYTES {
+                    truncate_result(&mut v)
+                } else {
+                    encoded
+                };
+                Ok(super::docs::text_result(text))
+            }
+            Err(error) => Err(error),
         })
+    }
+}
+
+/// Drop part of a large payload while keeping it valid JSON and observable.
+fn truncate_result(value: &mut Value) -> String {
+    if let Value::Object(map) = value {
+        map.insert("truncated".into(), Value::Bool(true));
+    }
+    loop {
+        let text = super::docs::pretty(value);
+        if text.len() <= MAX_STATE_RESULT_BYTES {
+            return text;
+        }
+        if !shrink_result(value) {
+            return super::docs::pretty(&json!({ "truncated": true, "data": null }));
+        }
+    }
+}
+
+/// Remove complete rows in batches so large rosters do not require one full
+/// serialization per row. Strings are shortened only as a fallback.
+fn shrink_result(value: &mut Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            // Shrink the largest field first: with insertion-ordered maps a
+            // small leading array would otherwise be emptied row by row before
+            // a large trailing blob is touched.
+            let mut children: Vec<&mut Value> = map.values_mut().collect();
+            children.sort_by_cached_key(|child| {
+                std::cmp::Reverse(serde_json::to_vec(child).map_or(0, |bytes| bytes.len()))
+            });
+            children.into_iter().any(shrink_result)
+        }
+        Value::Array(items) => {
+            if items.len() > 1 {
+                items.truncate(items.len().div_ceil(2));
+                return true;
+            }
+            items.pop().is_some()
+        }
+        Value::String(text) if !text.is_empty() => {
+            if text.len() % 4 == 0
+                && text
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+            {
+                text.truncate((text.len() / 2 / 4) * 4);
+                return true;
+            }
+            let mut end = text.len() / 2;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -1545,8 +1855,10 @@ fn input_schema(args: &[ArgSpec]) -> Value {
     let mut required = Vec::new();
     for a in args {
         let mut prop = json!({ "type": a.kind.schema_type(), "description": a.description });
-        if a.kind == ArgKind::StringArray {
-            prop["items"] = json!({ "type": "string" });
+        match a.kind {
+            ArgKind::StringArray => prop["items"] = json!({ "type": "string" }),
+            ArgKind::ObjectArray => prop["items"] = json!({ "type": "object" }),
+            ArgKind::String | ArgKind::Integer | ArgKind::Boolean | ArgKind::Object => {}
         }
         properties.insert(a.name.to_string(), prop);
         if a.required {
@@ -1662,6 +1974,23 @@ fn validate_semantics(cap: &str, args: &Value) -> Result<(), String> {
             .is_some_and(|v| !v.trim().is_empty())
     };
     match cap {
+        "sessions.search" => {
+            if !non_empty("query") {
+                return Err("`query` must not be empty".into());
+            }
+            if args
+                .get("scope")
+                .and_then(Value::as_str)
+                .is_some_and(|scope| !matches!(scope, "worktree" | "workspace"))
+            {
+                return Err("`scope` must be `worktree` or `workspace`".into());
+            }
+        }
+        "calendar.ingest" => {
+            let events = args.get("events").cloned().ok_or("missing `events`")?;
+            serde_json::from_value::<Vec<crate::calendar::CalEvent>>(events)
+                .map_err(|error| format!("`events` contains an invalid calendar event: {error}"))?;
+        }
         "issues.update" => {
             if !non_empty("id") {
                 return Err("`id` must be a non-empty string".into());
@@ -1705,7 +2034,7 @@ fn validate_semantics(cap: &str, args: &Value) -> Result<(), String> {
                 ));
             }
         }
-        "agent.dispatch" => {
+        "agent.dispatch" | "agents.run" => {
             let worktree = args.get("worktree").and_then(Value::as_str).unwrap_or("");
             if !std::path::Path::new(worktree).is_absolute() {
                 return Err("`worktree` must be an absolute path".into());
@@ -1726,11 +2055,12 @@ fn text_digest(text: &str) -> String {
 }
 
 /// Redact a mutating tool call's arguments for the audit log: any value that
-/// can carry a secret (terminal input bytes, launch environment variables)
-/// becomes a non-reversible size descriptor, and free text (an issue comment
-/// body, a dispatch task) becomes a length-and-digest marker, rather than
-/// being omitted — the log still shows *that* a value was present and roughly
-/// how large it was, never its content. Every other field survives unredacted:
+/// can carry a secret (terminal input bytes, launch environment variables,
+/// calendar event payloads) becomes a non-reversible size descriptor, and free
+/// text (an issue comment body, a dispatch task) becomes a length-and-digest
+/// marker, rather than being omitted — the log still shows *that* a value was
+/// present and roughly how large it was, never its content. Every other field
+/// survives unredacted:
 /// they name what ran and where, not a secret.
 pub fn redact_for_audit(cap: &str, args: &Value) -> Value {
     let Value::Object(obj) = args else {
@@ -1738,6 +2068,15 @@ pub fn redact_for_audit(cap: &str, args: &Value) -> Value {
     };
     let mut out = obj.clone();
     match cap {
+        "calendar.ingest" => {
+            let digest = out
+                .get("events")
+                .filter(|v| v.is_array())
+                .map(|v| text_digest(&v.to_string()));
+            if let Some(digest) = digest {
+                out.insert("events".to_string(), json!(digest));
+            }
+        }
         "sessions.input" => {
             for key in ["text", "bytes_b64"] {
                 if let Some(v) = out.get(key).and_then(Value::as_str) {
@@ -1755,7 +2094,7 @@ pub fn redact_for_audit(cap: &str, args: &Value) -> Value {
                 out.insert("body".to_string(), json!(digest));
             }
         }
-        "agent.dispatch" => {
+        "agent.dispatch" | "agents.run" => {
             if let Some(v) = out.get("prompt").and_then(Value::as_str) {
                 let digest = text_digest(v);
                 out.insert("prompt".to_string(), json!(digest));
@@ -1803,6 +2142,57 @@ mod tests {
     }
 
     #[test]
+    fn session_search_tool_requires_nonempty_query_and_known_scope() {
+        assert!(
+            validate_args(
+                STATE_TOOLS
+                    .iter()
+                    .find(|tool| tool.cap == "sessions.search")
+                    .unwrap()
+                    .args,
+                &json!({"query": "error:"})
+            )
+            .and_then(|()| validate_semantics("sessions.search", &json!({"query": "error:"})))
+            .is_ok()
+        );
+        assert!(validate_semantics("sessions.search", &json!({"query": "  "})).is_err());
+        assert!(
+            validate_semantics(
+                "sessions.search",
+                &json!({"query": "error:", "scope": "pane"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn session_search_tool_is_refused_without_read_scope() {
+        let router = StateRouter::new(Vec::new(), |_, _| {
+            Err("unscoped search must not reach the daemon".into())
+        });
+        let result = router
+            .call("sessions_search", &json!({"query": "error:"}))
+            .expect("known tool is refused, not treated as unknown");
+        assert!(matches!(result, Err((-32001, message)) if message.contains("scope `read`")));
+    }
+
+    #[test]
+    fn session_search_tool_routes_validated_arguments() {
+        let router = StateRouter::new(vec!["sessions.search"], |cap, args| {
+            assert_eq!(cap, "sessions.search");
+            assert_eq!(args["query"], "error:");
+            Ok(json!({"hits": [], "truncated": false}))
+        });
+        let reply = router
+            .call("sessions_search", &json!({"query": "error:"}))
+            .expect("known tool")
+            .expect("validated read call");
+        let text = reply["content"][0]["text"].as_str().expect("text content");
+        let routed: Value = serde_json::from_str(text).expect("JSON text content");
+        assert_eq!(routed, json!({"hits": [], "truncated": false}));
+    }
+
+    #[test]
     fn tool_entries_advertise_only_allowed_tools() {
         let r = StateRouter::new(vec!["me", "worktrees.list"], |_, _| Ok(json!(null)));
         let names: Vec<String> = r
@@ -1833,6 +2223,140 @@ mod tests {
         assert_eq!(schema["properties"]["session"]["type"], "string");
         assert_eq!(schema["required"], json!(["session"]));
         assert_eq!(schema["additionalProperties"], json!(false));
+    }
+
+    #[test]
+    fn tools_run_refuses_caller_command_environment_and_cwd_overrides() {
+        let spec = STATE_TOOLS
+            .iter()
+            .find(|tool| tool.cap == "tools.run")
+            .expect("tools.run schema exists");
+        assert_eq!(
+            spec.args.iter().map(|arg| arg.name).collect::<Vec<_>>(),
+            vec!["name", "worktree"]
+        );
+
+        let router = StateRouter::new(vec!["tools.run"], |_, _| {
+            panic!("invalid tools.run overrides must be refused before dispatch")
+        });
+        for overrides in [
+            json!({"env": {"TOOL_MODE": "unsafe"}}),
+            json!({"cwd": "/workspace/sibling"}),
+            json!({"command": "untrusted-command"}),
+        ] {
+            let mut args = json!({"name": "build", "worktree": "/workspace/project"});
+            args.as_object_mut()
+                .expect("arguments are an object")
+                .extend(
+                    overrides
+                        .as_object()
+                        .expect("overrides are an object")
+                        .clone(),
+                );
+            assert!(matches!(
+                router.call("tools_run", &args),
+                Some(Err((-32602, _)))
+            ));
+        }
+    }
+
+    #[test]
+    fn git_stage_and_commit_are_git_scoped_tools_with_control_body_args() {
+        for cap in ["git.stage", "git.commit"] {
+            assert_eq!(scope_of(lookup(cap).unwrap()), Scope::Git);
+            let spec = STATE_TOOLS.iter().find(|tool| tool.cap == cap).unwrap();
+            assert!(spec.description.contains("`--scopes git`"));
+        }
+
+        let r = StateRouter::new(vec!["git.stage", "git.commit"], |cap, args| {
+            Ok(json!({ "cap": cap, "args": args }))
+        });
+        let entries = r.tool_entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["name"], "git_stage");
+        assert_eq!(
+            entries[0]["inputSchema"]["required"],
+            json!(["worktree", "paths"])
+        );
+        assert_eq!(
+            entries[0]["inputSchema"]["properties"]["paths"]["items"]["type"],
+            "string"
+        );
+        assert_eq!(entries[1]["name"], "git_commit");
+        assert_eq!(
+            entries[1]["inputSchema"]["required"],
+            json!(["worktree", "message"])
+        );
+
+        assert!(
+            r.call(
+                "git_stage",
+                &json!({ "worktree": "/repo/wt", "paths": ["src/lib.rs"] })
+            )
+            .unwrap()
+            .is_ok()
+        );
+        assert!(
+            r.call(
+                "git_commit",
+                &json!({ "worktree": "/repo/wt", "message": "finish task" })
+            )
+            .unwrap()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn calendar_ingest_is_write_scoped_with_account_path_and_event_objects() {
+        assert_eq!(scope_of(lookup("calendar.ingest").unwrap()), Scope::Write);
+        let r = StateRouter::new(vec!["calendar.ingest"], |cap, args| {
+            Ok(json!({ "cap": cap, "args": args }))
+        });
+        let entries = r.tool_entries();
+        let entry = &entries[0];
+        assert_eq!(entry["name"], "calendar_ingest");
+        assert_eq!(
+            entry["inputSchema"]["required"],
+            json!(["account", "events"])
+        );
+        assert_eq!(
+            entry["inputSchema"]["properties"]["events"]["items"]["type"],
+            "object"
+        );
+        assert!(
+            r.call(
+                "calendar_ingest",
+                &json!({
+                    "account": "calendar-account",
+                    "events": [{
+                        "uid": "event-1",
+                        "title": "Planning",
+                        "start": {
+                            "kind": "instant",
+                            "at": "2026-11-30T09:00:00Z"
+                        },
+                        "end": {
+                            "kind": "instant",
+                            "at": "2026-11-30T09:30:00Z"
+                        }
+                    }]
+                })
+            )
+            .unwrap()
+            .is_ok()
+        );
+        let (code, message) = r
+            .call(
+                "calendar_ingest",
+                &json!({
+                    "account": "calendar-account",
+                    "events": [{ "title": "missing required fields" }]
+                }),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(code, -32602);
+        assert!(message.contains("events"), "{message}");
     }
 
     #[test]
@@ -2114,6 +2638,30 @@ mod tests {
         assert_eq!(open["properties"]["repo"]["type"], "string");
         assert_eq!(open["properties"]["branch"]["type"], "string");
         assert_eq!(open["properties"].as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn worktrees_create_is_git_scoped_advertised_and_routes_arguments() {
+        let r = StateRouter::new(vec!["worktrees.create"], |cap, args| {
+            Ok(json!({ "cap": cap, "args": args }))
+        });
+        let tool = r
+            .tool_entries()
+            .into_iter()
+            .find(|entry| entry["name"] == "worktrees_create")
+            .expect("worktrees.create is advertised");
+        assert_eq!(tool["inputSchema"]["properties"]["env"]["type"], "string");
+        let reply = r
+            .call(
+                "worktrees_create",
+                &json!({ "repo": "/repo", "branch": "feature-x", "env": "build" }),
+            )
+            .unwrap()
+            .unwrap();
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("worktrees.create"), "{text}");
+        assert!(text.contains("feature-x"), "{text}");
+        assert_eq!(scope_of(lookup("worktrees.create").unwrap()), Scope::Git);
     }
 
     #[test]
@@ -2491,6 +3039,10 @@ mod tests {
         assert_eq!(code, -32001);
         assert!(message.contains("--scopes write"), "{message}");
         assert_eq!(scope_of(lookup("agent.dispatch").unwrap()), Scope::Write);
+        assert_eq!(scope_of(lookup("agents.run").unwrap()), Scope::Write);
+        let (code, message) = denied.call("agents_run", &args).unwrap().unwrap_err();
+        assert_eq!(code, -32001);
+        assert!(message.contains("--scopes write"), "{message}");
 
         let redacted = redact_for_audit("agent.dispatch", &args);
         let task = redacted["prompt"].as_str().unwrap();
@@ -2498,6 +3050,8 @@ mod tests {
         assert!(!task.contains("private task text"), "{task}");
         assert_eq!(redacted["agent"], args["agent"]);
         assert_eq!(redacted["stage"], args["stage"]);
+        let run_redacted = redact_for_audit("agents.run", &args);
+        assert_eq!(run_redacted["prompt"], text_digest("private task text"));
     }
 
     #[test]
@@ -2676,6 +3230,22 @@ mod tests {
     }
 
     #[test]
+    fn redact_for_audit_hides_calendar_event_payloads() {
+        let args = json!({
+            "account": "team-calendar",
+            "events": [{
+                "uid": "event-1",
+                "title": "Private meeting",
+                "description": "Sensitive notes"
+            }]
+        });
+        let redacted = redact_for_audit("calendar.ingest", &args);
+        assert_eq!(redacted["account"], "team-calendar");
+        assert!(redacted["events"].as_str().unwrap().contains("sha256:"));
+        assert!(redacted.to_string().find("Sensitive notes").is_none());
+    }
+
+    #[test]
     fn tool_entries_string_array_declares_items() {
         let r = StateRouter::new(vec!["sessions.open"], |_, _| Ok(json!(null)));
         let entries = r.tool_entries();
@@ -2693,6 +3263,96 @@ mod tests {
     }
 
     #[test]
+    fn state_router_rejects_cross_worktree_argument() {
+        let router = StateRouter::new(vec!["git.status"], |_, args| Ok(args.clone()))
+            .with_worktree_scope(Some("/repo/current".to_string()));
+        let denied = router
+            .call("git_status", &json!({ "worktree": "/repo/other" }))
+            .expect("known tool")
+            .unwrap_err();
+        assert_eq!(denied.0, -32001);
+
+        let write = StateRouter::new(vec!["sessions.open"], |_, args| Ok(args.clone()))
+            .with_worktree_scope(Some("/repo/current".to_string()));
+        assert!(write
+            .call("sessions_open", &json!({ "worktree": "/repo/other" }))
+            .expect("known write tool")
+            .is_ok(), "the server scope is a read boundary and does not veto daemon-authorized writes");
+        assert!(denied.1.contains("/repo/current"));
+
+        let allowed = router
+            .call("git_status", &json!({ "worktree": "/repo/current" }))
+            .expect("known tool")
+            .expect("matching worktree");
+        let payload: Value = serde_json::from_str(
+            allowed["content"][0]["text"].as_str().unwrap(),
+        )
+        .expect("JSON payload");
+        assert_eq!(payload["worktree"], "/repo/current");
+
+        let search = StateRouter::new(vec!["sessions.search"], |_, _| {
+            panic!("workspace search must not reach fetch")
+        })
+        .with_worktree_scope(Some("/repo/current".to_string()));
+        let denied = search
+            .call(
+                "sessions_search",
+                &json!({ "query": "needle", "scope": "workspace" }),
+            )
+            .expect("known tool")
+            .unwrap_err();
+        assert_eq!(denied.0, -32001);
+    }
+
+    #[test]
+    fn mcp_state_tool_redacts_secrets() {
+        let router = StateRouter::new(vec!["me"], |_, _| {
+            Ok(json!({ "api_token": "mcp-secret-sentinel", "name": "account" }))
+        });
+        let response = router.call("me", &json!({})).unwrap().unwrap();
+        let text = response["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).expect("JSON payload");
+        assert_eq!(payload["api_token"], crate::redact::PLACEHOLDER);
+        assert_eq!(payload["name"], "account");
+        assert!(!text.contains("mcp-secret-sentinel"));
+    }
+
+    #[test]
+    fn mcp_truncation_flagged() {
+        let router = StateRouter::new(vec!["sessions.list"], |_, _| {
+            Ok(json!({
+                "sessions": (0..5000).map(|i| json!({"id": i, "worktree": "/repo/current"})).collect::<Vec<_>>(),
+                "ansi_b64": "YWJj".repeat(20_000),
+            }))
+        });
+        let response = router.call("sessions_list", &json!({})).unwrap().unwrap();
+        let text = response["content"][0]["text"].as_str().unwrap();
+        let payload: Value =
+            serde_json::from_str(text).expect("truncation response remains valid JSON");
+        assert_eq!(payload["truncated"], true);
+        assert!(payload["sessions"].is_array());
+        assert_eq!(payload["sessions"][0]["id"], 0);
+        assert_eq!(payload["sessions"][0]["worktree"], "/repo/current");
+        assert!(payload.get("data").is_none());
+        assert!(payload["ansi_b64"].is_string());
+        use base64::Engine as _;
+        assert!(base64::engine::general_purpose::STANDARD
+            .decode(payload["ansi_b64"].as_str().unwrap())
+            .is_ok());
+        assert!(text.len() <= MAX_STATE_RESULT_BYTES);
+
+        let small = StateRouter::new(vec!["sessions.list"], |_, _| {
+            Ok(json!({ "sessions": [{"id":"s1", "worktree":"/repo/current"}], "ansi_b64":"YWJj" }))
+        });
+        let reply = small.call("sessions_list", &json!({})).unwrap().unwrap();
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert!(payload.get("truncated").is_none());
+        assert!(payload["sessions"].is_array());
+        assert!(payload["ansi_b64"].is_string());
+    }
+
+    #[test]
     fn call_surfaces_fetch_error() {
         let r = StateRouter::new(all_caps(), |_, _| {
             Err("daemon not reachable — start thegn or `thegn daemon`".to_string())
@@ -2700,6 +3360,21 @@ mod tests {
         let (code, msg) = r.call("me", &json!({})).unwrap().unwrap_err();
         assert_eq!(code, -32000);
         assert!(msg.contains("daemon not reachable"), "{msg}");
+    }
+
+    #[test]
+    fn call_preserves_typed_fetch_error_codes() {
+        for (expected, message) in [(-32004, "session missing"), (-32003, "daemon unavailable")] {
+            let router = StateRouter::new_with_error_codes(vec!["sessions.snapshot"], move |_, _| {
+                Err((expected, message.to_string()))
+            });
+            let (code, actual) = router
+                .call("sessions_snapshot", &json!({ "session": "s1" }))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(code, expected);
+            assert_eq!(actual, message);
+        }
     }
 
     #[test]
@@ -2829,6 +3504,7 @@ mod tests {
             "issues.get",
             "dispatches.list",
             "agent.sessions",
+            "sessions.search",
             "sessions.wait",
             "sessions.snapshot",
             "semantic.map",
@@ -2854,6 +3530,7 @@ mod tests {
             "dispatches.put",
             "dispatches.set_status",
             "agent.dispatch",
+            "agents.run",
             "issues.update",
             "issues.comment",
             "notifications.ack",
@@ -2862,9 +3539,15 @@ mod tests {
             "automations.enable",
             "approvals.request",
             "automations.pause",
+            "calendar.ingest",
         ];
         // Folder assignment is a repo-local worktree metadata mutation: Git.
-        let git = ["folders.assign"];
+        let git = [
+            "folders.assign",
+            "worktrees.create",
+            "git.stage",
+            "git.commit",
+        ];
         // Merge enqueue has its own single-verb scope (which `git` implies).
         let merge_add = ["merge.add", "merge.drain"];
         let exec = ["tools.run"];
@@ -2888,7 +3571,7 @@ mod tests {
             let c = lookup(cap).expect("state cap in catalog");
             assert_eq!(scope_of(c), Scope::MergeAdd, "{cap}");
         }
-        // Exhaustive: every implemented cap is in one of the two groups.
+        // Exhaustive: every implemented cap is in exactly one scope group.
         let mut grouped: Vec<&str> = read
             .iter()
             .chain(write.iter())
@@ -2952,6 +3635,11 @@ mod tests {
             (ArgKind::Integer, json!(5), json!("nope")),
             (ArgKind::Boolean, json!(true), json!("nope")),
             (ArgKind::StringArray, json!(["a", "b"]), json!(["a", 1])),
+            (
+                ArgKind::ObjectArray,
+                json!([{ "uid": "event" }]),
+                json!(["not an object"]),
+            ),
             (ArgKind::Object, json!({"a": "b"}), json!("nope")),
         ];
         for (kind, good, bad) in cases {

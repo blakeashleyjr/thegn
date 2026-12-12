@@ -32,3 +32,9 @@ and lets security/product findings disappear into prose.
 - Treating Termix/reference parity as a commitment.
 - Selecting a cloud/storage dependency before an accepted capability requires
   it.
+
+## Current artifact
+
+The initial repository audit is [docs/remote-access-audit.md](../../../docs/remote-access-audit.md).
+It records the implementation baseline and leaves Linear linkage, accepted
+follow-up issue creation, and strict OpenSpec validation as closure work.

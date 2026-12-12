@@ -419,6 +419,7 @@ fn config_enum_every_variant_roundtrips_canon_and_aliases() {
         ("nat", Network::Nat),
         ("host", Network::Host),
         ("none", Network::None),
+        ("allowlist", Network::Allowlist),
     ] {
         assert_eq!(Network::from_str_validated(s).unwrap(), v);
         assert_eq!(v.as_str(), s);
@@ -1133,8 +1134,10 @@ fn config_overlay_apply_sets_every_field() {
         diagnostics_crash_reports: Some(false),
         diagnostics_crash_retention: Some(4),
         diagnostics_ring_size: Some(64),
+        update_check: Some(false),
         database_migration_authority: Some(MigrationAuthority::Disabled),
         database_migration_executable: Some("/opt/thegn/bin/thegn".into()),
+        serve_browser_bundle_dir: Some("/opt/thegn/gui/dist".into()),
         disk_show_sizes: Some(false),
         disk_warn_threshold_gb: Some(250),
         activity_runaway_core_fraction: Some(0.75),
@@ -1214,11 +1217,13 @@ fn config_overlay_apply_sets_every_field() {
     assert!(!cfg.diagnostics.crash_reports);
     assert_eq!(cfg.diagnostics.crash_retention, 4);
     assert_eq!(cfg.diagnostics.ring_size, 64);
+    assert_eq!(cfg.update.check, Some(false));
     assert_eq!(
         cfg.database.migration_authority,
         MigrationAuthority::Disabled
     );
     assert_eq!(cfg.database.migration_executable, "/opt/thegn/bin/thegn");
+    assert_eq!(cfg.serve.browser_bundle_dir, "/opt/thegn/gui/dist");
     assert!(!cfg.disk.show_sizes);
     assert_eq!(cfg.disk.warn_threshold_gb, 250);
     assert_eq!(cfg.activity.runaway_core_fraction, 0.75);
@@ -1262,6 +1267,87 @@ fn config_overlay_empty_leaves_base_untouched() {
     assert_eq!(cfg.sandbox.enabled, before.sandbox.enabled);
     // An empty sandbox overlay must not be applied.
     assert!(ConfigOverlay::default().sandbox.is_empty());
+}
+
+#[test]
+fn resolve_list_merge_modes() {
+    let _state = crate::testenv::IsolatedState::new();
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("config.toml");
+    std::fs::write(
+        &global,
+        "[preview]\nports = [5173, 3000]\nfetch_timeout_ms = 500\nmax_body_bytes = 2048\n",
+    )
+    .unwrap();
+    let env = map_env(&[("THEGN_PROFILE", "work"), ("THEGN_PREVIEW_PORTS", "")]);
+    let profile = Config::profile_overlay_path(&env).unwrap();
+    std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+
+    std::fs::write(
+        &profile,
+        "[preview]\nports = [8080]\nfetch_timeout_ms = 750\n",
+    )
+    .unwrap();
+    let config = Config::load_layered(&env, &[], Some(global.clone()));
+    assert_eq!(config.preview.ports, vec![8080], "lists replace as a unit");
+    assert_eq!(config.preview.fetch_timeout_ms, 750, "scalars replace");
+    assert_eq!(
+        config.preview.max_body_bytes, 2048,
+        "omitted scalar values inherit"
+    );
+
+    std::fs::write(&profile, "[preview]\nfetch_timeout_ms = 750\n").unwrap();
+    let config = Config::load_layered(&env, &[], Some(global.clone()));
+    assert_eq!(
+        config.preview.ports,
+        vec![3000, 5173],
+        "an omitted profile list inherits and a blank env value leaves it intact"
+    );
+
+    std::fs::write(&profile, "[preview]\nports = []\n").unwrap();
+    let config = Config::load_layered(&env, &[], Some(global));
+    assert!(
+        config.preview.ports.is_empty(),
+        "an explicit empty trusted profile list clears the lower-layer value"
+    );
+}
+
+#[test]
+fn repo_network_allow_lists_narrow_or_deny_all_through_resolver() {
+    let approvals = crate::config_resolve::Approvals::deny_all();
+
+    let narrowing_repo = tempfile::tempdir().unwrap();
+    std::fs::write(
+        narrowing_repo.path().join(".thegn.toml"),
+        "[sandbox]\nnetwork_allow = [\"api.example.com\", \"evil.test\"]\n",
+    )
+    .unwrap();
+    let trusted: Config =
+        toml::from_str("[sandbox]\nnetwork_allow = [\"*.example.com\", \"trusted.test\"]\n")
+            .unwrap();
+    let narrowed = trusted.repo_sandbox_resolved(narrowing_repo.path(), &approvals);
+    assert_eq!(
+        narrowed.sandbox.network_allow,
+        vec!["api.example.com"],
+        "the resolver grants only repo entries covered by the trusted list"
+    );
+    assert!(narrowed.events.iter().any(|event| {
+        event.key == "sandbox.network_allow" && event.requested == serde_json::json!("evil.test")
+    }));
+
+    let deny_repo = tempfile::tempdir().unwrap();
+    std::fs::write(
+        deny_repo.path().join(".thegn.toml"),
+        "[sandbox]\nnetwork_allow = []\n",
+    )
+    .unwrap();
+    let trusted: Config =
+        toml::from_str("[sandbox]\nnetwork_allow = [\"api.example.com\"]\n").unwrap();
+    let denied = trusted.repo_sandbox_resolved(deny_repo.path(), &approvals);
+    assert!(
+        denied.sandbox.network_block.iter().any(|host| host == "*"),
+        "the resolver represents an explicit empty repo list as deny-all"
+    );
 }
 
 // ---- SandboxOverlay::apply remaining branches + is_empty ----
@@ -1675,6 +1761,31 @@ fn env_notify_ready_is_opt_in_per_env() {
 }
 
 #[test]
+fn agent_failover_is_opt_in_and_parses_local() {
+    use crate::config::AgentFailover;
+
+    let mut default = Config::default();
+    default.env.insert("remote".into(), EnvConfig::default());
+    assert_eq!(default.env["remote"].agent_failover, None);
+    let configured: Config =
+        toml::from_str("[env.remote]\nplacement = \"ssh\"\nagent_failover = \"local\"\n")
+            .expect("agent failover config parses");
+    assert_eq!(
+        configured.env["remote"].agent_failover,
+        Some(AgentFailover::Local)
+    );
+    assert_eq!(
+        configured.env["remote"].placement,
+        crate::config::PlacementMode::Ssh
+    );
+    let serialized = toml::to_string(&configured).expect("config serializes");
+    assert!(
+        serialized.contains("agent_failover = \"local\""),
+        "{serialized}"
+    );
+}
+
+#[test]
 fn failover_parses_legacy_bool_and_modern_string() {
     use crate::config::FailoverMode;
     // Legacy booleans still parse: true ⇒ auto, false ⇒ halt.
@@ -1793,19 +1904,13 @@ fn keybind_config_iter_and_into_iter_and_get() {
 
 #[test]
 fn config_path_uses_xdg_config_home() {
-    // A second instance (a dev build beside the stable one) relocates the whole
-    // config dir with THEGN_CONFIG_DIR, so both outcomes are correct here. The
-    // test used to assert only the default and failed for anyone running the
-    // suite inside that instance's own pane.
-    match std::env::var_os("THEGN_CONFIG_DIR") {
-        Some(dir) if std::path::Path::new(&dir).is_absolute() => {
-            assert_eq!(
-                Config::path(),
-                std::path::Path::new(&dir).join("config.toml")
-            );
-        }
-        _ => assert!(Config::path().ends_with("thegn/config.toml")),
-    }
+    let _env = crate::testenv::EnvGuard::unset(&[crate::util::THEGN_CONFIG_DIR_ENV]);
+    assert_eq!(
+        Config::path(),
+        crate::util::xdg_config_home()
+            .join("thegn")
+            .join("config.toml")
+    );
 }
 
 #[test]

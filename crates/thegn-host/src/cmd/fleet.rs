@@ -1,6 +1,7 @@
 //! `thegn fleet list|cost` — every provider sandbox across the configured
 //! `[env.<name>]` entries, joined to the worktree that owns it, with an
-//! estimated cost. Read-only: nothing is stopped or destroyed.
+//! estimated cost. `fleet lanes` is the separate durable agent-job queue; it
+//! does not inspect or control provider sandboxes.
 //!
 //! The read itself lives in [`crate::fleet_read`] (shared with the masthead
 //! `fleet` widget). Each env with an API provider is inventoried once (20 s
@@ -19,6 +20,8 @@
 //!   worktree, not listed by its (completely read) provider.
 //! - `view.down[]`: `worktree`, `provider`, `env`, `id` — recorded sandboxes
 //!   not listed and not locally provisioned (or already taken down).
+//!   Hidden by default in `fleet list`; `--all` includes them. The list report
+//!   carries `hidden_down` when rows are omitted.
 //! - `view.unrecorded`: count of rows marked `rows[].unrecorded`.
 //! - `view.partial[]`: `env`, `reason` — envs read partially or not at all.
 //! - `cost.per_row[]`: `provider`, `id`, `rate` (`null` = unpriced, else
@@ -57,12 +60,20 @@ use thegn_core::placement::fleet_cost::{self, FleetCost, FleetView};
 
 #[derive(clap::Subcommand, Clone)]
 pub enum Action {
+    /// Manage the durable agent lane queue (separate from sandbox inventory).
+    Lanes {
+        #[command(subcommand)]
+        action: super::fleet_lanes::Action,
+    },
     /// Every provider sandbox per env with its worktree (or ORPHAN), plus
     /// recorded sandboxes the provider no longer lists.
     List {
         /// Only this `[env.<name>]`.
         #[arg(long)]
         env: Option<String>,
+        /// Include rows for recorded sandboxes that were never provisioned or were taken down.
+        #[arg(long)]
+        all: bool,
         #[arg(long)]
         json: bool,
     },
@@ -76,6 +87,9 @@ pub enum Action {
     /// from the Sprites API without exec (`--policy` may wake a cold sprite;
     /// `--probe` runs one health exec inside it).
     Inspect(super::fleet_inspect::InspectArgs),
+    /// One table of every remote sandbox: state, load, memory, disk, lifetime
+    /// and spend, from the last stored health samples (never probes).
+    Remotes(super::fleet_remotes::RemotesArgs),
 }
 
 #[derive(serde::Serialize)]
@@ -83,12 +97,36 @@ struct FleetReport {
     generated_ms: i64,
     view: FleetView,
     cost: FleetCost,
+    #[serde(skip_serializing_if = "is_zero")]
+    hidden_down: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     vercel_usage: Option<Vec<VercelUsage>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sprites_usage: Option<Vec<SpritesUsage>>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     agents: std::collections::BTreeMap<String, FleetAgent>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ssh_worktrees: Vec<SshFleetWorktree>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct SshFleetWorktree {
+    worktree: String,
+    host: String,
+    state: String,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+fn list_view(view: &FleetView, all: bool) -> (FleetView, usize) {
+    let mut visible = view.clone();
+    let hidden = if all { 0 } else { visible.down.len() };
+    if !all {
+        visible.down.clear();
+    }
+    (visible, hidden)
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -99,11 +137,15 @@ struct FleetAgent {
     stage: Option<String>,
 }
 
-/// The list capability shares the CLI report shape but never makes the
-/// additional provider usage calls reserved for `fleet cost`.
+/// The list capability shares the CLI report shape and applies Sprites
+/// account usage pricing, as the fleet cost report does.
 pub(crate) fn control_report(cfg: &Config) -> Result<serde_json::Value> {
     let snapshot = crate::fleet_read::read(cfg)?;
-    fleet_list_json(&snapshot, remote_agents(&snapshot.view))
+    fleet_list_json(
+        &snapshot,
+        remote_agents(&snapshot.view),
+        ssh_worktrees(cfg, None),
+    )
 }
 
 /// The pure composition behind [`control_report`]: one snapshot's list
@@ -112,14 +154,27 @@ pub(crate) fn control_report(cfg: &Config) -> Result<serde_json::Value> {
 fn fleet_list_json(
     snapshot: &crate::fleet_read::FleetSnapshot,
     agents: std::collections::BTreeMap<String, FleetAgent>,
+    ssh_worktrees: Vec<SshFleetWorktree>,
 ) -> Result<serde_json::Value> {
+    fleet_list_json_with_all(snapshot, agents, ssh_worktrees, false)
+}
+
+fn fleet_list_json_with_all(
+    snapshot: &crate::fleet_read::FleetSnapshot,
+    agents: std::collections::BTreeMap<String, FleetAgent>,
+    ssh_worktrees: Vec<SshFleetWorktree>,
+    all: bool,
+) -> Result<serde_json::Value> {
+    let (view, hidden_down) = list_view(&snapshot.view, all);
     let report = FleetReport {
         generated_ms: snapshot.generated_ms,
-        view: snapshot.view.clone(),
+        view,
         cost: snapshot.cost.clone(),
+        hidden_down,
         vercel_usage: None,
         sprites_usage: None,
         agents,
+        ssh_worktrees,
     };
     let mut value = serde_json::to_value(report)?;
     sanitize_json(&mut value);
@@ -691,14 +746,66 @@ fn remote_agents(view: &FleetView) -> std::collections::BTreeMap<String, FleetAg
     }
 }
 
+/// SSH worktrees are not provider inventory rows. Read their registered location
+/// and make one bounded probe per worktree, on the command/control worker only.
+fn ssh_worktrees(cfg: &Config, only_env: Option<&str>) -> Vec<SshFleetWorktree> {
+    use thegn_core::store::WorkspaceStore;
+    let rows = match thegn_core::db::Db::open().and_then(|db| db.worktrees()) {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(target: "thegn::fleet", %error, "SSH worktree records unavailable");
+            return Vec::new();
+        }
+    };
+    rows.into_iter()
+        .filter_map(|row| {
+            let location = thegn_core::remote::GitLoc::from_db(&row.worktree, Some(&row.location));
+            let path = match &location {
+                thegn_core::remote::GitLoc::Remote { path, .. } => Some(path.as_str()),
+                thegn_core::remote::GitLoc::Local(_)
+                | thegn_core::remote::GitLoc::Provider { .. } => return None,
+            };
+            let env = match super::env::resolve_for(cfg, Some(row.worktree.clone())) {
+                Ok(env) => env,
+                Err(error) => {
+                    tracing::debug!(target: "thegn::fleet", worktree = %row.worktree, %error, "SSH worktree env unresolved");
+                    return None;
+                }
+            };
+            let thegn_core::placement::Placement::Ssh(ssh) = env.placement else {
+                return None;
+            };
+            if only_env.is_some_and(|name| name != env.name.as_str()) {
+                return None;
+            }
+            let status = crate::ssh_probe::probe(&ssh, path);
+            Some(SshFleetWorktree {
+                worktree: row.worktree,
+                host: status.host,
+                state: if status.reachable {
+                    "reachable".into()
+                } else {
+                    "unreachable".into()
+                },
+            })
+        })
+        .collect()
+}
+
 pub fn run(cfg: &Config, action: Action) -> Result<()> {
+    if let Action::Lanes { action } = &action {
+        return super::fleet_lanes::run(action.clone());
+    }
     if let Action::Inspect(args) = &action {
         return super::fleet_inspect::run(cfg, args.clone());
     }
-    let (only_env, json, list) = match action {
-        Action::List { env, json } => (env, json, true),
-        Action::Cost { json } => (None, json, false),
-        Action::Inspect(_) => unreachable!(),
+    if let Action::Remotes(args) = &action {
+        return super::fleet_remotes::run(cfg, args.clone());
+    }
+    let (only_env, json, all, list) = match action {
+        Action::List { env, json, all } => (env, json, all, true),
+        Action::Cost { json } => (None, json, false, false),
+        Action::Inspect(_) | Action::Remotes(_) | Action::Lanes { .. } => unreachable!(),
     };
     if let Some(name) = &only_env {
         anyhow::ensure!(
@@ -712,9 +819,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
     // them, so `--env` reports none rather than an undercount.
     let cost = if only_env.is_none() {
         let mut cost = crate::fleet_read::priced(cfg, &view, now_ms);
-        if !list {
-            crate::fleet_read::apply_sprites(cfg, &view, &mut cost, now_ms);
-        }
+        crate::fleet_read::apply_sprites(cfg, &view, &mut cost, now_ms);
         cost
     } else {
         fleet_cost::fleet_cost(
@@ -731,18 +836,37 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
     } else {
         std::collections::BTreeMap::new()
     };
+    let (display_view, hidden_down) = if list {
+        list_view(&view, all)
+    } else {
+        (view.clone(), 0)
+    };
+    let ssh_rows = if list {
+        ssh_worktrees(cfg, only_env.as_deref())
+    } else {
+        Vec::new()
+    };
     if json {
         return super::emit_json(&FleetReport {
             generated_ms: now_ms,
-            view,
+            view: display_view,
             cost,
+            hidden_down,
             vercel_usage: vercel,
             sprites_usage: sprites,
             agents,
+            ssh_worktrees: ssh_rows,
         });
     }
     let text = if list {
-        render_list(&view, &cost, now_ms, &agents)
+        render_list(
+            &display_view,
+            &cost,
+            now_ms,
+            &agents,
+            hidden_down,
+            &ssh_rows,
+        )
     } else {
         let text = render_cost(&view, &cost);
         let text = match vercel.as_deref() {
@@ -842,6 +966,8 @@ fn render_list(
     cost: &FleetCost,
     now_ms: i64,
     agents: &std::collections::BTreeMap<String, FleetAgent>,
+    hidden_down: usize,
+    ssh_worktrees: &[SshFleetWorktree],
 ) -> String {
     let mut rows = vec![
         [
@@ -910,6 +1036,19 @@ fn render_list(
         }
         out.push(table(&missing));
     }
+    if !ssh_worktrees.is_empty() {
+        out.push(String::new());
+        out.push("SSH worktrees:".into());
+        let mut ssh_rows = vec![["WORKTREE", "HOST", "STATE"].map(String::from).to_vec()];
+        ssh_rows.extend(ssh_worktrees.iter().map(|row| {
+            vec![
+                sanitize_text(&row.worktree, 256),
+                sanitize_text(&row.host, 128),
+                row.state.clone(),
+            ]
+        }));
+        out.push(table(&ssh_rows));
+    }
     if !view.down.is_empty() {
         out.push(String::new());
         out.push("not running (never provisioned, or env down)".into());
@@ -928,6 +1067,12 @@ fn render_list(
         }
         out.push(table(&down));
     }
+    if hidden_down > 0 {
+        out.push(format!(
+            "hidden not-running rows: {} (show with --all)",
+            hidden_down
+        ));
+    }
     partial_section(view, &mut out);
     out.push(String::new());
     out.push(format!(
@@ -935,7 +1080,7 @@ fn render_list(
         view.rows.len(),
         view.orphans,
         view.missing.len(),
-        view.down.len(),
+        view.down.len() + hidden_down,
         view.unrecorded,
     ));
     if view.unrecorded > 0 {
@@ -1082,7 +1227,7 @@ mod tests {
     fn list_table_aligns_marks_orphans_and_unpriced() {
         let view = view();
         let cost = fleet_cost::fleet_cost(&view, TABLE, &Default::default(), NOW);
-        let text = render_list(&view, &cost, NOW, &Default::default());
+        let text = render_list(&view, &cost, NOW, &Default::default(), 0, &[]);
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[0].starts_with("PROVIDER/ENV  ID"), "{text}");
         let id_col = lines[0].find("  ID").unwrap() + 2;
@@ -1116,6 +1261,24 @@ mod tests {
     }
 
     #[test]
+    fn fleet_list_parses_all_flag() {
+        use clap::Parser;
+
+        let parsed =
+            crate::Cli::try_parse_from(["thegn", "fleet", "list", "--all", "--json"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(crate::Command::Fleet {
+                action: Action::List {
+                    all: true,
+                    json: true,
+                    ..
+                }
+            })
+        ));
+    }
+
+    #[test]
     fn render_lists_down_and_unrecorded_with_review_hint() {
         let mut view = view();
         view.rows.push(FleetRow {
@@ -1133,7 +1296,7 @@ mod tests {
             id: "tg-down".into(),
         });
         let cost = fleet_cost::fleet_cost(&view, TABLE, &Default::default(), NOW);
-        let text = render_list(&view, &cost, NOW, &Default::default());
+        let text = render_list(&view, &cost, NOW, &Default::default(), 0, &[]);
         assert!(text.contains("UNRECORDED"), "{text}");
         assert!(
             text.contains("not running (never provisioned, or env down)"),
@@ -1154,6 +1317,48 @@ mod tests {
     }
 
     #[test]
+    fn fleet_list_hides_down_rows_unless_all_is_set() {
+        let mut view = FleetView::default();
+        view.down.push(RecordedSandbox {
+            worktree: "/wt/unused".into(),
+            provider: "sprites".into(),
+            env: "sp".into(),
+            id: "tg-unused".into(),
+        });
+        let (default, hidden) = list_view(&view, false);
+        assert!(default.down.is_empty());
+        assert_eq!(hidden, 1);
+        let (all, hidden) = list_view(&view, true);
+        assert_eq!(all.down, view.down);
+        assert_eq!(hidden, 0);
+        let snapshot = crate::fleet_read::FleetSnapshot {
+            view: view.clone(),
+            ..crate::fleet_read::FleetSnapshot::default()
+        };
+        let default_json =
+            fleet_list_json_with_all(&snapshot, Default::default(), Vec::new(), false).unwrap();
+        assert_eq!(default_json["view"]["down"].as_array().unwrap().len(), 0);
+        assert_eq!(default_json["hidden_down"], 1);
+        let all_json =
+            fleet_list_json_with_all(&snapshot, Default::default(), Vec::new(), true).unwrap();
+        assert_eq!(all_json["view"]["down"].as_array().unwrap().len(), 1);
+        assert!(all_json.get("hidden_down").is_none());
+        let text = render_list(
+            &default,
+            &fleet_cost::fleet_cost(&default, TABLE, &Default::default(), NOW),
+            NOW,
+            &Default::default(),
+            1,
+            &[],
+        );
+        assert!(
+            text.contains("hidden not-running rows: 1 (show with --all)"),
+            "{text}"
+        );
+        assert!(!text.contains("tg-unused"), "{text}");
+    }
+
+    #[test]
     fn list_marks_an_empty_unavailable_inventory_as_incomplete() {
         let view = FleetView {
             partial: vec![PartialEnv {
@@ -1163,7 +1368,7 @@ mod tests {
             ..FleetView::default()
         };
         let cost = fleet_cost::fleet_cost(&view, TABLE, &Default::default(), NOW);
-        let text = render_list(&view, &cost, NOW, &Default::default());
+        let text = render_list(&view, &cost, NOW, &Default::default(), 0, &[]);
         assert!(
             text.contains("No provider sandboxes confirmed; inventory is incomplete."),
             "{text}"
@@ -1178,7 +1383,7 @@ mod tests {
         let empty = FleetView::default();
         let cost = fleet_cost::fleet_cost(&empty, TABLE, &Default::default(), NOW);
         assert!(
-            render_list(&empty, &cost, NOW, &Default::default())
+            render_list(&empty, &cost, NOW, &Default::default(), 0, &[])
                 .starts_with("No provider sandboxes listed.")
         );
         let view = view();
@@ -1301,9 +1506,11 @@ mod tests {
             generated_ms: NOW,
             view: view.clone(),
             cost: cost.clone(),
+            hidden_down: 0,
             vercel_usage: None,
             sprites_usage: None,
             agents: Default::default(),
+            ssh_worktrees: Vec::new(),
         })
         .unwrap();
         assert!(json.get("vercel_usage").is_none(), "{json}");
@@ -1311,9 +1518,11 @@ mod tests {
             generated_ms: NOW,
             view,
             cost,
+            hidden_down: 0,
             vercel_usage: Some(vercel_fixture()),
             sprites_usage: None,
             agents: Default::default(),
+            ssh_worktrees: Vec::new(),
         })
         .unwrap();
         assert_eq!(with["vercel_usage"][0]["rows"][0]["name"], "tg-run");
@@ -1744,7 +1953,7 @@ mod tests {
             cost,
             ai: Default::default(),
         };
-        let json = fleet_list_json(&snapshot, agents).unwrap();
+        let json = fleet_list_json(&snapshot, agents, Vec::new()).unwrap();
 
         // The list envelope: exactly the list fields, no usage sections.
         let mut keys: Vec<&str> = json
@@ -1823,14 +2032,52 @@ mod tests {
             },
         );
 
-        let text = render_list(&view, &cost, NOW, &agents);
+        let text = render_list(&view, &cost, NOW, &agents, 0, &[]);
         assert!(text.contains("remote agents:"), "{text}");
         assert!(text.contains("WORKTREE  AGENT  STATUS   ISSUE"), "{text}");
         assert!(
             text.contains("/wt/a     coder  running  THE-2020"),
             "{text}"
         );
-        assert!(!render_list(&view, &cost, NOW, &Default::default()).contains("remote agents:"));
+        assert!(
+            !render_list(&view, &cost, NOW, &Default::default(), 0, &[]).contains("remote agents:")
+        );
+    }
+
+    #[test]
+    fn render_list_includes_ssh_worktrees_with_host_and_reachability() {
+        let view = view();
+        let cost = fleet_cost::fleet_cost(&view, TABLE, &Default::default(), NOW);
+        let ssh = crate::ssh_probe::probe_with(
+            &thegn_core::placement::SshPlacement::plain(
+                "test-host".into(),
+                22,
+                false,
+                thegn_core::placement::TransportKind::Ssh,
+            ),
+            Some("/srv/worktree"),
+            |_, timeout| {
+                assert_eq!(timeout, std::time::Duration::from_secs(6));
+                Some((
+                    crate::ssh_probe::SshProbeResult::Reachable,
+                    "THEGN_SSH_PROBE DTACH=1 MOSH=0".into(),
+                ))
+            },
+        );
+        let rows = vec![SshFleetWorktree {
+            worktree: ssh.worktree_path.unwrap(),
+            host: ssh.host,
+            state: if ssh.reachable {
+                "reachable"
+            } else {
+                "unreachable"
+            }
+            .into(),
+        }];
+        let text = render_list(&view, &cost, NOW, &Default::default(), 0, &rows);
+        assert!(text.contains("SSH worktrees:"), "{text}");
+        assert!(text.contains("test-host"), "{text}");
+        assert!(text.contains("reachable"), "{text}");
     }
 
     #[test]
@@ -1843,9 +2090,11 @@ mod tests {
             generated_ms: NOW,
             view: view.clone(),
             cost: cost.clone(),
+            hidden_down: 0,
             vercel_usage: None,
             sprites_usage: None,
             agents: Default::default(),
+            ssh_worktrees: Vec::new(),
         })
         .unwrap();
         assert!(without.get("sprites_usage").is_none());
@@ -1853,9 +2102,11 @@ mod tests {
             generated_ms: NOW,
             view,
             cost,
+            hidden_down: 0,
             vercel_usage: None,
             sprites_usage: Some(sprites_fixture()),
             agents: Default::default(),
+            ssh_worktrees: Vec::new(),
         })
         .unwrap();
         assert_eq!(with["sprites_usage"][0]["rows"][0]["name"], "tg-a");

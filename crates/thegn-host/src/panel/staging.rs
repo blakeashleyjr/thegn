@@ -411,11 +411,13 @@ mod tests {
     #[test]
     fn active_worktree_jj_reads_the_active_rows_glyphs() {
         let active = crate::sidebar::SidebarRow {
+            folder_gone: false,
             active: true,
             worktree_path: Some("/repo/wt".into()),
             ..crate::sidebar::SidebarRow::base(crate::sidebar::RowKind::Worktree, 1, "wt", "repo")
         };
         let inactive = crate::sidebar::SidebarRow {
+            folder_gone: false,
             worktree_path: Some("/repo/other".into()),
             ..crate::sidebar::SidebarRow::base(
                 crate::sidebar::RowKind::Worktree,
@@ -448,6 +450,7 @@ mod tests {
         assert!(!active_worktree_jj(&model));
 
         let pipeline = crate::sidebar::SidebarRow {
+            folder_gone: false,
             active: true,
             worktree_path: Some("/repo/pipeline".into()),
             ..crate::sidebar::SidebarRow::base(
@@ -469,6 +472,7 @@ mod tests {
 
         let model = crate::chrome::FrameModel {
             sidebar_rows: vec![crate::sidebar::SidebarRow {
+                folder_gone: false,
                 active: true,
                 worktree_path: Some("/repo/missing".into()),
                 ..crate::sidebar::SidebarRow::base(

@@ -1,0 +1,9 @@
+# Shared stable/dev installation layout; consumed by the core resolver and installers.
+stable_binary=.local/lib/thegn/thegn
+stable_config=.config/thegn
+stable_state=.local/state
+dev_binary=.thegn-devel/bin/thegn
+dev_root=.thegn-devel
+dev_config=.config/thegn-dev
+dev_state=.thegn-devel/state
+dev_home=.thegn-devel/home

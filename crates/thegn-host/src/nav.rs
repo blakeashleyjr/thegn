@@ -116,6 +116,7 @@ mod tests {
         let wt = crate::sidebar::DbWorktree {
             slug: "repo".into(),
             branch: "feat".into(),
+            folder_gone: false,
             repo_path: "/repo".into(),
             tab_name: "repo/feat".into(),
             path: "/wt/open".into(),

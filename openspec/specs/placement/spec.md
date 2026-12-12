@@ -141,6 +141,26 @@ time, never via idle polling (the 0%-idle invariant).
 - **THEN** the fits decision still evaluates against declared floors and the
   spec ceiling (measured is display + ranking hints only)
 
+### Requirement: Selected worktrees expose read-only placement evidence
+
+thegn SHALL expose the typed broker's dry-run plan and the newest recorded
+decision trace for the selected worktree from the Hosts or Fleet UI entry and
+the searchable command palette. The detail MUST show the exact worktree,
+chosen placement, and candidate eligibility or exclusion reasons; planning,
+recorded history, and unavailable data MUST be visually distinct. A result
+whose worktree no longer matches the selected detail MUST be ignored.
+
+#### Scenario: Disabled engine and empty history are explicit
+
+- **WHEN** the selected worktree has placement disabled or no recorded decision
+- **THEN** the detail labels the unavailable state instead of presenting it as
+  a fresh plan or an inferred decision
+
+#### Scenario: A late result cannot cross worktree selection
+
+- **WHEN** a plan for worktree A arrives after the user selected worktree B
+- **THEN** the UI keeps B's detail and discards A's result
+
 ### Requirement: Warm-pool spares occupy capacity for their whole life
 
 thegn SHALL reserve tenancy for a pool spare when it is minted, rebind the
@@ -153,6 +173,30 @@ never be double-counted across the claim transition.
 - **WHEN** a ready spare is claimed by a new worktree
 - **THEN** the host's reserved totals are unchanged by the claim (the row is
   rebound, not re-added)
+
+### Requirement: Fleet inventory defaults to actionable rows
+
+`thegn fleet list` SHALL use the same Sprites usage pricing source as
+`thegn fleet cost` when estimating Sprites burn. `thegn env status` SHALL
+price a Sprites sandbox from its per-sprite usage when no explicit price
+override exists. By default, `fleet list` SHALL hide down records and report
+their count; `fleet list --all` SHALL show them.
+
+#### Scenario: Warm Sprites sandbox has a usage-based cost
+
+- **WHEN** `env status` reads a Sprites sandbox whose usage API reports usage
+- **THEN** it reports the cost using the published Sprites CPU and memory
+  rates, matching the pricing source used by the fleet cost report
+
+#### Scenario: Fleet list hides down records by default
+
+- **WHEN** the fleet contains down records and the user runs `fleet list`
+- **THEN** the rows are omitted and one line reports how many are hidden
+
+#### Scenario: Fleet list shows all down records on request
+
+- **WHEN** the user runs `fleet list --all`
+- **THEN** the down records appear in the list
 
 ### Requirement: Independent hosts join the pool with probed capacity behind a conservative haircut
 
@@ -301,6 +345,26 @@ still flows through the zone floor and mode clamp.
   `pack_strategy = "spread"`
 - **THEN** the effective strategy is spread, with the preset supplying the
   remaining preferences (packed mode, queue on exhaustion)
+
+### Requirement: An ssh host with systemd lingering off is flagged once
+
+thegn SHALL, on the first successful connect to an ssh placement in a
+process, probe `loginctl show-user` for the `Linger` property and, when it
+is off, show a one-time notice naming the fix command
+`sudo loginctl enable-linger $USER`. A non-systemd host, a failed probe, or
+a probe past its short deadline SHALL show nothing and SHALL NOT fail or
+block the connect.
+
+#### Scenario: Linger off is named once
+
+- **WHEN** an ssh host reports `Linger=no` and is connected twice
+- **THEN** exactly one notice naming `sudo loginctl enable-linger $USER`
+  is shown, and both connects succeed
+
+#### Scenario: Unknown linger is silent
+
+- **WHEN** the host has no `loginctl`, or the probe fails or times out
+- **THEN** no notice is shown and the connect still succeeds
 
 ### Requirement: Repo overlays cannot touch fleet placement policy
 

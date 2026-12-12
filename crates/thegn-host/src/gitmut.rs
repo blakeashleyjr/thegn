@@ -391,6 +391,8 @@ pub enum GitOpResult {
         plan: thegn_core::reflog::UndoPlan,
         redo: bool,
     },
+    /// Undo or redo could not be planned because its mark history was unreadable.
+    UndoHistoryUnavailable(String),
     /// Captured custom-command output for the popup.
     Output(String),
     /// A commit was rejected by a pre-commit / commit-msg hook (item 329); the
@@ -476,13 +478,19 @@ fn marks_from(
     read: Result<Vec<String>>,
 ) -> std::result::Result<thegn_core::reflog::OurMarks, String> {
     read.map(thegn_core::reflog::OurMarks::new)
-        .map_err(|error| format!("undo provenance unavailable: {error:#}"))
+        .map_err(|error| format!("undo history unavailable: {error:#}"))
 }
 
 fn with_provenance_note(result: GitOpResult, label: &str, failure: Option<String>) -> GitOpResult {
     let Some(failure) = failure else {
         return result;
     };
+    tracing::warn!(
+        target: "thegn::git",
+        operation = label,
+        error = %failure,
+        "undo provenance was not recorded"
+    );
     match result {
         GitOpResult::Ok(note) => {
             let provenance = format!("undo provenance not recorded: {failure}");
@@ -875,7 +883,7 @@ fn execute_at_with_db(
         GitOp::UndoPlan { redo } => {
             let marks = match marks_from(open_db().and_then(|db| db.undo_marks(worktree_key))) {
                 Ok(marks) => marks,
-                Err(message) => return GitOpResult::Err(message),
+                Err(message) => return GitOpResult::UndoHistoryUnavailable(message),
             };
             let plan = if redo {
                 g.redo_plan(loc, &marks)
@@ -1128,12 +1136,47 @@ mod tests {
         assert!(matches!(
             unavailable,
             Err(message)
-                if message.starts_with("undo provenance unavailable")
+                if message.starts_with("undo history unavailable")
                     && message.contains("disk I/O error")
         ));
 
         let marks = marks_from(Ok(vec!["abc".into()])).unwrap();
         assert!(marks.contains("abc"));
+    }
+
+    #[test]
+    fn undo_plan_database_read_failure_is_a_visible_refusal() {
+        let loc = GitLoc::Local(std::path::PathBuf::from("/not-used"));
+        let result = execute_at_with_db(
+            GitOp::UndoPlan { redo: false },
+            &loc,
+            "/host/worktree",
+            false,
+            || Err(anyhow::anyhow!("simulated database read failure")),
+        );
+
+        assert!(
+            matches!(result, GitOpResult::UndoHistoryUnavailable(message)
+            if message.starts_with("undo history unavailable")
+                && message.contains("simulated database read failure"))
+        );
+    }
+
+    #[test]
+    fn remote_locations_with_the_same_sandbox_path_have_separate_marks() {
+        let first = GitLoc::provider(vec!["provider".into(), "one".into()], "/workspace");
+        let second = GitLoc::provider(vec!["provider".into(), "two".into()], "/workspace");
+        assert_eq!(first.path(), second.path());
+
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("marks.db");
+        let db = thegn_core::db::Db::open_at(&db_path).unwrap();
+        let first_key = GitLoc::worktree_cache_key(std::path::Path::new("/host/one"));
+        let second_key = GitLoc::worktree_cache_key(std::path::Path::new("/host/two"));
+        add_mark(&db, &first_key, &"a".repeat(40)).unwrap();
+
+        assert_eq!(db.undo_marks(&first_key).unwrap().len(), 1);
+        assert!(db.undo_marks(&second_key).unwrap().is_empty());
     }
 
     #[test]
@@ -2006,7 +2049,7 @@ timeout_secs = 1
     }
 
     #[test]
-    fn control_commit_reads_head_through_the_recorded_location() {
+    fn control_commit_resolves_the_recorded_location_and_refuses_remote_writes() {
         use thegn_core::store::WorkspaceStore;
         let _state = crate::testenv::IsolatedState::new();
         let host = tmp_repo("commit-head-host");
@@ -2031,9 +2074,19 @@ timeout_secs = 1
 
         std::fs::write(remote.join("new.txt"), "remote change\n").unwrap();
         git_out(&remote, &["add", "new.txt"]);
-        let head = control_commit(&host, "msg", None).unwrap();
-        assert_eq!(head, git_out(&remote, &["rev-parse", "HEAD"]));
-        assert_ne!(head, git_out(&host, &["rev-parse", "HEAD"]));
+        // Remote Git writes fail closed until an owned, generation-verified
+        // transaction exists (THE-2571): the recorded provider location is
+        // honoured, so the commit is refused rather than landing on the
+        // host checkout, and neither history moves.
+        let host_head = git_out(&host, &["rev-parse", "HEAD"]);
+        let remote_head = git_out(&remote, &["rev-parse", "HEAD"]);
+        let error = control_commit(&host, "msg", None).expect_err("remote commit is refused");
+        assert!(
+            format!("{error:#}").contains("owned remote mutation transaction"),
+            "{error:#}"
+        );
+        assert_eq!(git_out(&host, &["rev-parse", "HEAD"]), host_head);
+        assert_eq!(git_out(&remote, &["rev-parse", "HEAD"]), remote_head);
     }
 
     #[test]

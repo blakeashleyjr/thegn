@@ -291,6 +291,30 @@ fn index_matches(root: &Path, oid: &str) -> Result<()> {
     Ok(())
 }
 
+/// Setup and gate commands may prepare external caches, but they cannot leave
+/// undeclared inputs in the source checkout. Generated files belong in an
+/// explicitly configured output or cache root outside the worktree.
+fn verify_no_workspace_inputs(root: &Path) -> Result<()> {
+    // `ls-files --others` reads only the work tree and ignore rules. `git status`
+    // would also re-hash stat-dirty tracked files, running configured clean
+    // filters; the gate promises never to run filters outside materialization,
+    // and tracked content is verified separately by the snapshot check.
+    // Untracked, then ignored (`--others` alone hides ignored paths).
+    for extra in [
+        &["--exclude-standard"][..],
+        &["--ignored", "--exclude-standard"][..],
+    ] {
+        let mut args = vec!["ls-files", "-z", "--others"];
+        args.extend_from_slice(extra);
+        let found = probe(root, &args)?;
+        ensure!(
+            found.is_empty(),
+            "gate setup left untracked or ignored workspace inputs"
+        );
+    }
+    Ok(())
+}
+
 /// A pinned OID must mean its original object, not a mutable replacement ref.
 /// Keep this consistent for probes, preparation and fresh-index materialization.
 fn gate_git(root: &Path) -> std::process::Command {
@@ -913,7 +937,7 @@ impl Workspace {
                             "-c",
                             "core.hooksPath=/dev/null",
                             "clean",
-                            "-ffd",
+                            "-ffdx",
                             "-q"
                         ]
                     ),
@@ -960,6 +984,7 @@ impl Workspace {
         workspace.tracked_snapshot = Some(TrackedSnapshot::capture(
             workspace.checkout.worktree.path(),
         )?);
+        verify_no_workspace_inputs(workspace.checkout.worktree.path())?;
         Ok(workspace)
     }
 
@@ -1053,6 +1078,10 @@ impl Workspace {
         index_matches(self.checkout.worktree.path(), &self.oid)
     }
 
+    fn verify_no_workspace_inputs(&self) -> Result<()> {
+        verify_no_workspace_inputs(self.checkout.worktree.path())
+    }
+
     // Cleanup is filesystem-only: descriptor-relative `remove_tree` calls
     // remove the temporary checkout and registration without spawning a child.
     fn cleanup(&self) -> Result<()> {
@@ -1115,6 +1144,7 @@ impl Workspace {
         );
         let exec_confirmed =
             direct.is_some() && wrap != thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped;
+        let scope_wrapped = systemd_scope_argv(&argv);
         let mut command = std::process::Command::new(&argv[0]);
         command
             .args(&argv[1..])
@@ -1131,7 +1161,7 @@ impl Workspace {
             .env("THEGN_GATE", "1")
             .env("THEGN_WORKTREE", self.checkout.worktree.path())
             .env("THEGN_GATE_OID", &self.oid);
-        Ok((command, exec_confirmed, None))
+        Ok((command, exec_confirmed, None, scope_wrapped))
     }
 
     fn spawn(
@@ -1210,6 +1240,7 @@ impl NativeWorkspace {
             common: None,
         };
         this.verify()?;
+        this.verify_no_workspace_inputs()?;
         Ok(this)
     }
 
@@ -1241,6 +1272,10 @@ impl NativeWorkspace {
         self.verify()?;
         self.tracked_snapshot.verify(&self.worktree)?;
         index_matches(&self.worktree, &self.oid)
+    }
+
+    fn verify_no_workspace_inputs(&self) -> Result<()> {
+        verify_no_workspace_inputs(&self.worktree)
     }
 
     /// Record where this gate's commands run. A sealed run needs the git
@@ -1290,6 +1325,7 @@ impl NativeWorkspace {
         );
         let exec_confirmed =
             direct.is_some() && wrap != thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped;
+        let scope_wrapped = systemd_scope_argv(&argv);
         let mut command = std::process::Command::new(&argv[0]);
         command
             .args(&argv[1..])
@@ -1302,7 +1338,7 @@ impl NativeWorkspace {
         for key in util::GIT_ENV_VARS {
             command.env_remove(key);
         }
-        Ok((command, exec_confirmed, None))
+        Ok((command, exec_confirmed, None, scope_wrapped))
     }
 
     fn spawn(
@@ -1385,6 +1421,10 @@ fn run_native_isolated(
                 poisoned = true;
                 return Err(error);
             }
+            if let Err(error) = workspace.verify_no_workspace_inputs() {
+                poisoned = true;
+                return Err(error);
+            }
             if !setup_passed {
                 return Ok(setup_verdict);
             }
@@ -1394,6 +1434,10 @@ fn run_native_isolated(
         let (verdict, keep) = capture_verdict(output, false, exec_confirmed, &mode);
         poisoned = keep;
         if !keep && let Err(error) = workspace.verify_snapshot() {
+            poisoned = true;
+            return Err(error);
+        }
+        if !keep && let Err(error) = workspace.verify_no_workspace_inputs() {
             poisoned = true;
             return Err(error);
         }
@@ -1419,16 +1463,31 @@ pub(super) fn run(repo: &Path, oid: &str, config: &MergeQueueConfig) -> Result<G
         Err(reason) => return Ok(sandbox_unavailable(reason)),
     };
     // A sealed gate never builds in a configured (possibly shared) target.
-    let sealed_config;
-    let config = if matches!(exec, GateExec::Sealed(_)) && !config.gate_target_dir.is_empty() {
-        sealed_config = MergeQueueConfig {
-            gate_target_dir: String::new(),
-            ..config.clone()
-        };
-        &sealed_config
+    if matches!(exec, GateExec::Sealed(_)) {
+        let sealed_config = sealed_workspace_config(config);
+        run_with_config(repo, oid, &sealed_config, exec)
     } else {
-        config
-    };
+        run_with_config(repo, oid, config, exec)
+    }
+}
+
+fn sealed_workspace_config(config: &MergeQueueConfig) -> MergeQueueConfig {
+    // The sealed view intentionally hides $XDG_STATE_HOME/thegn, where the
+    // default reusable checkout and target live. Use the verified private
+    // temporary workspace for every sealed run.
+    MergeQueueConfig {
+        gate_reuse_worktree: false,
+        gate_target_dir: String::new(),
+        ..config.clone()
+    }
+}
+
+fn run_with_config(
+    repo: &Path,
+    oid: &str,
+    config: &MergeQueueConfig,
+    exec: GateExec,
+) -> Result<GateVerdict> {
     if !crate::platform::gate_path::verified_workspace_supported() {
         return run_native_isolated(repo, oid, config, exec);
     }
@@ -1465,6 +1524,11 @@ pub(super) fn run(repo: &Path, oid: &str, config: &MergeQueueConfig) -> Result<G
                 workspace.poison(&format!("{error:#}"));
                 return Err(error);
             }
+            if let Err(error) = workspace.verify_no_workspace_inputs() {
+                poisoned = true;
+                workspace.poison(&format!("{error:#}"));
+                return Err(error);
+            }
             if !setup_passed {
                 return Ok(setup_verdict);
             }
@@ -1478,6 +1542,10 @@ pub(super) fn run(repo: &Path, oid: &str, config: &MergeQueueConfig) -> Result<G
                 workspace.poison(reason);
             }
         } else if let Err(error) = workspace.verify_snapshot() {
+            poisoned = true;
+            workspace.poison(&format!("{error:#}"));
+            return Err(error);
+        } else if let Err(error) = workspace.verify_no_workspace_inputs() {
             poisoned = true;
             workspace.poison(&format!("{error:#}"));
             return Err(error);
@@ -1501,6 +1569,7 @@ type PreparedCommand = (
     std::process::Command,
     bool,
     Option<thegn_core::sandbox::SecretEnvFile>,
+    bool,
 );
 
 /// The sealed entry refused to build an argv: a sandbox start failure, so an
@@ -1557,7 +1626,8 @@ fn sealed_command(
     let mut command = std::process::Command::new(&argv[0]);
     command.args(&argv[1..]).current_dir(checkout);
     crate::gate_sandbox::scrub_sealed_env(&mut command, &spec.env);
-    Ok((command, false, env_file))
+    let scope_wrapped = systemd_scope_argv(&argv);
+    Ok((command, false, env_file, scope_wrapped))
 }
 
 /// Run a prepared gate command under the shared capture (timeout and reap).
@@ -1567,7 +1637,7 @@ fn spawn_prepared(
     timeout_secs: u64,
 ) -> Result<(super::super::gate_capture::CaptureResult, bool)> {
     use super::super::gate_capture::CaptureResult;
-    let (command, exec_confirmed, env_file) = match prepared {
+    let (command, exec_confirmed, env_file, scope_wrapped) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => match error.downcast::<SandboxEntryRefused>() {
             Ok(SandboxEntryRefused(reason)) => {
@@ -1582,12 +1652,47 @@ fn spawn_prepared(
             Err(error) => return Err(error),
         },
     };
-    let result =
+    let mut result =
         super::super::gate_capture::run(command, std::time::Duration::from_secs(timeout_secs));
+    result = scope_failure_outcome(result, scope_wrapped);
     // The child is reaped (or quarantined) by the capture: only now may the
     // secret env-file go.
     drop(env_file);
     Ok((result, exec_confirmed))
+}
+
+fn systemd_scope_argv(argv: &[String]) -> bool {
+    argv.iter()
+        .position(|word| word == "systemd-run")
+        .is_some_and(|index| argv[index..].iter().any(|word| word == "--scope"))
+}
+
+fn scope_start_diagnostic(log: &str) -> bool {
+    [
+        "Failed to connect to bus:",
+        "Failed to start transient scope unit:",
+        "Failed to start scope:",
+    ]
+    .iter()
+    .any(|needle| log.contains(needle))
+}
+
+fn scope_failure_outcome(
+    result: super::super::gate_capture::CaptureResult,
+    scope_wrapped: bool,
+) -> super::super::gate_capture::CaptureResult {
+    use super::super::gate_capture::CaptureResult;
+    match result {
+        CaptureResult::Completed { status, log }
+            if scope_wrapped && !status.success() && scope_start_diagnostic(&log) =>
+        {
+            CaptureResult::Infrastructure {
+                reason: "systemd scope could not start the sealed gate".to_owned(),
+                log,
+            }
+        }
+        result => result,
+    }
 }
 
 /// The verdict when the sealed gate cannot be resolved: an infrastructure

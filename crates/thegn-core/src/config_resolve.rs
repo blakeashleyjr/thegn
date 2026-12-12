@@ -100,6 +100,8 @@ pub enum RepoFieldRule {
     Floor,
     /// May only narrow a list (three-valued; deny-all encoded as a `*` block).
     CeilingIntersect,
+    /// Union with the trusted value; additions only make the policy stricter.
+    Accumulate,
     /// Union; each added entry is trust-on-first-use gated.
     AccumulateGated,
     /// Whole-value request, trust-on-first-use gated.
@@ -158,8 +160,6 @@ impl GatedRequest {
     /// object keys in insertion order, so we build the object with a fixed
     /// shape.
     pub fn canonical(&self) -> String {
-        // Values here are scalars/strings/arrays of strings, so their own
-        // serialization is already canonical.
         format!(
             "{{\"key\":{},\"value\":{}}}",
             serde_json::to_string(&self.key).unwrap_or_default(),
@@ -219,7 +219,8 @@ fn network_rank(n: Network) -> u8 {
     match n {
         Network::Host => 0,
         Network::Nat => 1,
-        Network::None => 2,
+        Network::Allowlist => 2,
+        Network::None => 3,
     }
 }
 
@@ -699,14 +700,11 @@ pub fn classify_repo_overlay(
             }
             if granted.is_empty() {
                 // Every requested host was outside the trusted ceiling, so the
-                // intersection is empty. An empty `network_allow` means "allow
-                // everything" (DnsPolicy treats [] as universe and the filter is
-                // never even started), which would *widen* egress to the full
-                // internet — the opposite of the deny we just logged. Encode the
+                // intersection is empty. Leaving `out.network_allow` = None
+                // here would instead inherit the trusted ceiling; encode this
                 // empty intersection as deny-all, exactly like the empty-request
-                // branch above. Leaving `out.network_allow` = None here would
-                // instead inherit the trusted ceiling; deny-all is the stricter,
-                // safer reading of "you may narrow but asked only for the denied".
+                // branch above. That is the stricter, safer reading of "you may
+                // narrow but asked only for the denied".
                 extra_block.push("*".to_string());
                 events.push(ClampEvent {
                     layer,
@@ -762,6 +760,13 @@ pub fn classify_repo_overlay(
                     union.push(m);
                 }
             } else {
+                events.push(ClampEvent::deny(
+                    layer,
+                    "sandbox.mounts",
+                    RepoFieldRule::AccumulateGated,
+                    json!(m),
+                    "mount request is pending explicit trust approval",
+                ));
                 pending.push(gr);
             }
         }
@@ -1157,16 +1162,30 @@ impl Config {
                 }
                 Feature::Providers => {
                     let was = !self.host.is_empty();
+                    // SSH itself is stable even though the managed host pool is
+                    // dev-only. Preserve the connection settings for a stable
+                    // SSH env that names a host before dropping `[host.*]`.
+                    // The stable env then uses the ordinary inline-SSH path.
+                    for env in self.env.values_mut() {
+                        if env.placement == crate::config::PlacementMode::Ssh
+                            && let Some(host) = self.host.get(env.host.trim())
+                            && host.reach == crate::host_config::HostReach::Ssh
+                        {
+                            env.ssh = host.ssh.clone();
+                            env.host.clear();
+                        }
+                    }
                     self.host.clear();
                     let env_count = self.env.len();
                     // Sprites and Vercel envs graduated to stable
                     // (`EnvProviderKind::stable_channel`); every other provider
                     // env (Fly / DO / Hetzner / Machine0 / Daytona / custom) and
-                    // the `[host.*]` pool stay dev-only.
+                    // the managed `[host.*]` pool stay dev-only.
                     self.env.retain(|_, env| {
                         let names_provider = env.placement
                             == crate::config::PlacementMode::Provider
-                            || !env.provider.provider.trim().is_empty();
+                            || (env.placement != crate::config::PlacementMode::AgentOnly
+                                && !env.provider.provider.trim().is_empty());
                         !names_provider
                             || crate::config::EnvProviderKind::of(&env.provider.provider)
                                 .stable_channel()
@@ -1231,6 +1250,13 @@ impl Config {
                 Feature::PrivateCopy => false,
                 // filled by WS11-P5-06
                 Feature::Escalation => false,
+                // Worker routing defaults do not start provider work on their own.
+                Feature::CloudWorkers => {
+                    let env_count = self.env.len();
+                    self.env
+                        .retain(|_, env| env.placement != crate::config::PlacementMode::AgentOnly);
+                    self.env.len() != env_count
+                }
             };
             if changed {
                 clamped.push(feat);
@@ -1320,7 +1346,9 @@ fn managed_placement_defaults_none(
     !env_set_backend
         && matches!(
             placement,
-            crate::placement::Placement::Provider(_) | crate::placement::Placement::K8s(_)
+            crate::placement::Placement::Provider(_)
+                | crate::placement::Placement::K8s(_)
+                | crate::placement::Placement::AgentOnly { .. }
         )
 }
 
@@ -2001,7 +2029,7 @@ pub fn resolve_environment(
             let env_set_backend = envc.sandbox.backend.is_some();
             envc.sandbox.clone().apply(&mut sb);
             let mut placement =
-                crate::envbuild::build_env_placement(envc, &sb, loc, worktree, repo_root);
+                crate::envbuild::build_env_placement(&name, envc, &sb, loc, worktree, repo_root);
             if managed_placement_defaults_none(&placement, env_set_backend) {
                 sb.backend = crate::config::SandboxBackend::None;
             }
@@ -2153,9 +2181,7 @@ pub fn explain_layers(
         .map_err(|_| "config source is not valid TOML; nothing can be explained".to_string())?;
     // The same raw schema walk admission runs, so a tolerant serde fallback
     // (a warn-and-default enum, an ignored unknown key) cannot hide a value.
-    let raw: toml::Value = normalized
-        .body
-        .parse()
+    let raw: toml::Value = toml::from_str(&normalized.body)
         .map_err(|_| "config source is not valid TOML; nothing can be explained".to_string())?;
     let raw_json = serde_json::to_value(raw).map_err(|_| {
         "config source violates the configuration schema; nothing can be explained".to_string()
@@ -2669,6 +2695,385 @@ mod tests {
 
     // ---- The security regression gate: hostile_repo_cannot_escape --------
 
+    /// Keep a reviewable classification table for every `[sandbox]` overlay
+    /// field. Each widening request is passed through the classifier so the
+    /// rule labels are checked against merge behavior, not just defaults.
+    #[test]
+    fn every_repo_sandbox_key_has_an_explicit_trust_classification() {
+        use RepoFieldRule::{
+            Accumulate, AccumulateGated, Allow, CeilingIntersect, Floor, Forbidden, Gated,
+        };
+
+        let base = sandbox_with_overlay(
+            &SandboxConfig::default(),
+            r#"
+                profile = "sealed"
+                network = "none"
+                file_access = "none"
+                devcontainer = "off"
+                on_dormant = "cancel"
+                auto_caches = false
+                compiler_cache = "off"
+                warm_direnv = "off"
+                network_audit = true
+                isolation_floor = "shared-kernel"
+                on_floor_miss = "fail"
+                on_missing = "fail"
+                limits.cpu = "1"
+                network_allow = ["safe.example"]
+                network_block = ["base.example"]
+            "#,
+        );
+        // Keep this destructure exhaustive too: a new overlay key must be
+        // added to the behavior table before the audit can compile.
+        let SandboxOverlay {
+            enabled: _,
+            backend: _,
+            default_backend: _,
+            default_env: _,
+            main_env: _,
+            backend_chain: _,
+            devcontainer: _,
+            image: _,
+            profile: _,
+            on_dormant: _,
+            network: _,
+            file_access: _,
+            ports: _,
+            gpu: _,
+            limits: _,
+            volumes: _,
+            compose: _,
+            env_passthrough: _,
+            auto_caches: _,
+            compiler_cache: _,
+            mounts: _,
+            init_script: _,
+            prepare: _,
+            warm_direnv: _,
+            devenv: _,
+            inject_devshell: _,
+            devshell: _,
+            nix_daemon: _,
+            shell: _,
+            on_missing: _,
+            isolation_floor: _,
+            on_floor_miss: _,
+            remote: _,
+            network_allow: _,
+            network_block: _,
+            network_audit: _,
+            vpn: _,
+            home: _,
+            git: _,
+        } = SandboxOverlay::default();
+        let cases: &[(&str, RepoFieldRule, &str)] = &[
+            ("sandbox.enabled", Floor, "enabled = false"),
+            ("sandbox.backend", Forbidden, "backend = 'none'"),
+            (
+                "sandbox.default_backend",
+                Forbidden,
+                "default_backend = 'none'",
+            ),
+            (
+                "sandbox.default_env",
+                Forbidden,
+                "default_env = 'untrusted'",
+            ),
+            ("sandbox.main_env", Forbidden, "main_env = 'untrusted'"),
+            (
+                "sandbox.backend_chain",
+                Forbidden,
+                "backend_chain = ['host']",
+            ),
+            ("sandbox.devcontainer", Floor, "devcontainer = 'auto'"),
+            ("sandbox.image", Gated, "image = 'untrusted-image'"),
+            ("sandbox.profile", Floor, "profile = 'open'"),
+            ("sandbox.on_dormant", Floor, "on_dormant = 'host'"),
+            ("sandbox.network", Floor, "network = 'host'"),
+            ("sandbox.file_access", Floor, "file_access = 'host'"),
+            ("sandbox.ports", Gated, "ports = ['8080:80']"),
+            ("sandbox.gpu", Gated, "gpu = 'all'"),
+            ("sandbox.limits", CeilingIntersect, "[limits]\ncpu = '8'"),
+            (
+                "sandbox.volumes",
+                AccumulateGated,
+                "volumes = { \"named-volume\" = '/data' }",
+            ),
+            ("sandbox.compose", Forbidden, "compose = 'compose.yaml'"),
+            (
+                "sandbox.env_passthrough",
+                Forbidden,
+                "env_passthrough = ['GITHUB_TOKEN']",
+            ),
+            ("sandbox.auto_caches", Floor, "auto_caches = true"),
+            ("sandbox.compiler_cache", Floor, "compiler_cache = 'auto'"),
+            (
+                "sandbox.mounts",
+                AccumulateGated,
+                "mounts = ['/tmp/untrusted']",
+            ),
+            (
+                "sandbox.init_script",
+                Gated,
+                "init_script = 'echo untrusted'",
+            ),
+            // `prepare` is deliberately not passed to this classifier. The
+            // config boundary folds it into the canonical hooks.post_create request;
+            // see hooks::tests::approved_repo_hooks_are_warn_only_and_legacy_prepare_is_first.
+            ("sandbox.warm_direnv", Floor, "warm_direnv = 'auto'"),
+            // These three preferences execute inside the sandbox and cannot
+            // change its outer isolation or egress policy.
+            ("sandbox.devenv", Allow, "devenv = true"),
+            ("sandbox.inject_devshell", Gated, "inject_devshell = true"),
+            ("sandbox.devshell", Allow, "devshell = 'sandbox'"),
+            ("sandbox.nix_daemon", Gated, "nix_daemon = true"),
+            ("sandbox.shell", Allow, "shell = 'bash'"),
+            ("sandbox.on_missing", Floor, "on_missing = 'warn'"),
+            ("sandbox.isolation_floor", Floor, "isolation_floor = 'off'"),
+            ("sandbox.on_floor_miss", Floor, "on_floor_miss = 'degrade'"),
+            (
+                "sandbox.remote",
+                Forbidden,
+                "[remote]\nhost = 'example-host'",
+            ),
+            (
+                "sandbox.network_allow",
+                CeilingIntersect,
+                "network_allow = ['evil.example']",
+            ),
+            (
+                "sandbox.network_block",
+                Accumulate,
+                "network_block = ['extra.example']",
+            ),
+            ("sandbox.network_audit", Floor, "network_audit = false"),
+            ("sandbox.vpn", Forbidden, "[vpn]\nmode = 'sidecar'"),
+            (
+                "sandbox.home",
+                Forbidden,
+                "[home]\nsetup_script = 'echo untrusted'",
+            ),
+            ("sandbox.git", Forbidden, "[git]\nmode = 'full'"),
+        ];
+        let keys = cases
+            .iter()
+            .map(|(key, _, _)| *key)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            cases.len(),
+            38,
+            "every sandbox overlay key needs a behavior case"
+        );
+        assert_eq!(
+            keys.len(),
+            cases.len(),
+            "each sandbox config key appears once"
+        );
+        let hint_keys = HINT_FIELDS
+            .iter()
+            .map(|(field, _)| hint_field_key(field))
+            .collect::<BTreeSet<_>>();
+        let mut expected_hint_keys = keys.clone();
+        // These SandboxConfig internals have no repo-overlay fields.
+        expected_hint_keys.extend([
+            "sandbox.failover",
+            "sandbox.oci_host",
+            "sandbox.oci_runtime",
+            "sandbox.prepare",
+        ]);
+        assert_eq!(
+            hint_keys, expected_hint_keys,
+            "repo audit and hint keys must stay aligned"
+        );
+
+        for (key, rule, source) in cases {
+            let overlay: SandboxOverlay = toml::from_str(source)
+                .unwrap_or_else(|error| panic!("invalid fixture for {key}: {error}"));
+            let classified = classify_repo_overlay(overlay, &base, &Approvals::deny_all());
+            match rule {
+                RepoFieldRule::Forbidden
+                | RepoFieldRule::Floor
+                | RepoFieldRule::CeilingIntersect => {
+                    assert!(
+                        classified.events.iter().any(|event| {
+                            (event.key == *key
+                                || (key.ends_with(".limits")
+                                    && event.key.starts_with("sandbox.limits.")))
+                                && event.rule == *rule
+                                && event.granted.is_null()
+                        }),
+                        "{key} must be denied or clamped under {rule:?}: {:?}",
+                        classified.events
+                    );
+                    let mut result = base.clone();
+                    classified.sanctioned.clone().apply(&mut result);
+                    assert_eq!(
+                        repo_hint_weakens(&base, &result, true),
+                        None,
+                        "{key} must not widen the resulting policy"
+                    );
+                }
+                RepoFieldRule::Gated | RepoFieldRule::AccumulateGated => {
+                    assert!(
+                        classified.pending.iter().any(|request| request.key == *key),
+                        "{key} must remain pending"
+                    );
+                    let mut result = base.clone();
+                    classified.sanctioned.apply(&mut result);
+                    if *key == "sandbox.mounts" {
+                        assert_eq!(result.mounts, base.mounts, "unapproved mount was granted");
+                    } else if *key == "sandbox.volumes" {
+                        assert_eq!(
+                            result.volumes, base.volumes,
+                            "unapproved volume was granted"
+                        );
+                    } else if *key == "sandbox.image" {
+                        assert_eq!(result.image, base.image, "unapproved image was granted");
+                    } else if *key == "sandbox.ports" {
+                        assert_eq!(result.ports, base.ports, "unapproved port was granted");
+                    } else if *key == "sandbox.gpu" {
+                        assert_eq!(result.gpu, base.gpu, "unapproved GPU was granted");
+                    } else if *key == "sandbox.init_script" {
+                        assert_eq!(
+                            result.init_script, base.init_script,
+                            "unapproved script was granted"
+                        );
+                    } else if *key == "sandbox.inject_devshell" {
+                        assert_eq!(
+                            result.inject_devshell, base.inject_devshell,
+                            "unapproved devshell injection was granted"
+                        );
+                    } else if *key == "sandbox.nix_daemon" {
+                        assert_eq!(
+                            result.nix_daemon, base.nix_daemon,
+                            "unapproved daemon socket was granted"
+                        );
+                    }
+                }
+                RepoFieldRule::Accumulate => {
+                    let requested: SandboxOverlay = toml::from_str(source).unwrap();
+                    let mut result = base.clone();
+                    classified.sanctioned.apply(&mut result);
+                    let requested_blocks = requested.network_block.unwrap();
+                    assert!(
+                        requested_blocks
+                            .iter()
+                            .all(|entry| result.network_block.contains(entry))
+                    );
+                    assert!(
+                        base.network_block
+                            .iter()
+                            .all(|entry| result.network_block.contains(entry))
+                    );
+                }
+                RepoFieldRule::Allow => {
+                    // In-sandbox preferences are safe because they cannot alter
+                    // host authority, isolation, credentials, or network policy.
+                }
+            }
+        }
+
+        // Git policy is owner-only field by field. The classifier reports the
+        // parent table as the denied key because the merge refuses the table
+        // atomically; each nested field is nevertheless exercised separately.
+        for source in [
+            "[git]\nmode = 'full'",
+            "[git]\ntransport = 'clone'",
+            "[git]\ncredential = 'user-token'",
+            "[git]\npush_refs = ['refs/heads/*']",
+            "[git]\ndeny_refs = []",
+            "[git]\ndeploy_key = '/tmp/untrusted-key'",
+        ] {
+            let overlay: SandboxOverlay = toml::from_str(source).unwrap();
+            let classified = classify_repo_overlay(overlay, &base, &Approvals::deny_all());
+            assert!(classified.events.iter().any(|event| {
+                event.key == "sandbox.git" && event.rule == Forbidden && event.granted.is_null()
+            }));
+        }
+
+        // Git policy is owner-only as a whole at the repo layer. Keep the
+        // nested keys listed too, so adding a Git knob cannot hide behind the
+        // parent field's classification.
+        let crate::config::SandboxGitOverlay {
+            mode,
+            transport,
+            credential,
+            push_refs,
+            deny_refs,
+            deploy_key,
+        } = crate::config::SandboxGitOverlay::default();
+        let git_fields = [
+            ("sandbox.git.mode", Forbidden, mode.is_none()),
+            ("sandbox.git.transport", Forbidden, transport.is_none()),
+            ("sandbox.git.credential", Forbidden, credential.is_none()),
+            ("sandbox.git.push_refs", Forbidden, push_refs.is_none()),
+            ("sandbox.git.deny_refs", Forbidden, deny_refs.is_none()),
+            ("sandbox.git.deploy_key", Forbidden, deploy_key.is_none()),
+        ];
+        assert_eq!(
+            git_fields.len(),
+            6,
+            "new git policy keys must be classified"
+        );
+        assert!(
+            git_fields
+                .iter()
+                .all(|(_, rule, unset)| *rule == Forbidden && *unset)
+        );
+    }
+
+    #[test]
+    fn every_repo_config_key_has_an_explicit_trust_classification() {
+        use crate::config_repo::RepoConfigFile;
+        let RepoConfigFile {
+            sandbox: _,
+            hooks: _,
+            keybinds: _,
+            notifications: _,
+            issues: _,
+            env: _,
+            devcontainer: _,
+            metrics: _,
+        } = RepoConfigFile::default();
+        let fields = [
+            ("sandbox", "classified per sandbox field"),
+            ("env", "hint; ignored when repo_hint_weakens is true"),
+            ("hooks", "trust-gated"),
+            ("metrics", "command collectors refused"),
+            ("devcontainer", "no sandbox-policy effect"),
+            ("keybinds", "no sandbox-policy effect"),
+            ("notifications", "no sandbox-policy effect"),
+            ("issues", "no sandbox-policy effect"),
+        ];
+        let keys = fields.iter().map(|(key, _)| *key).collect::<BTreeSet<_>>();
+        assert_eq!(
+            fields.len(),
+            8,
+            "every repo overlay key needs a classification"
+        );
+        assert_eq!(
+            keys.len(),
+            fields.len(),
+            "each repo config key appears once"
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|(key, rule)| key == &"env" && rule.contains("repo_hint_weakens"))
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|(key, rule)| key == &"hooks" && rule == &"trust-gated")
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|(key, rule)| key == &"metrics" && rule.contains("refused"))
+        );
+    }
+
     #[test]
     fn managed_placements_default_to_no_backend_unless_env_opts_in() {
         use crate::placement::{Placement, ProviderPlacement};
@@ -2702,6 +3107,42 @@ mod tests {
         let r = classify_repo_overlay(o, &base(), &Approvals::deny_all());
         assert_eq!(r.sanctioned.enabled, None, "disable must not be sanctioned");
         assert!(r.events.iter().any(|e| e.key == "sandbox.enabled"));
+    }
+
+    #[test]
+    fn repo_overlay_cannot_activate_any_sandbox_escape_hatch() {
+        use crate::config::{IsolationFloor, SandboxBackend, SandboxProfile};
+
+        let mut request = overlay();
+        request.enabled = Some(false);
+        request.backend = Some(SandboxBackend::None);
+        request.backend_chain = Some(vec!["none".into()]);
+        request.isolation_floor = Some(IsolationFloor::Off);
+        request.profile = Some(SandboxProfile::Open);
+        request.mounts = Some(vec!["/data:/data:rw".into()]);
+        request.env_passthrough = Some(vec!["EXAMPLE_TOKEN".into()]);
+
+        let trusted = base();
+        let result = classify_repo_overlay(request, &trusted, &Approvals::deny_all());
+        assert_eq!(result.sanctioned.enabled, None);
+        assert_eq!(result.sanctioned.backend, None);
+        assert_eq!(result.sanctioned.backend_chain, None);
+        assert_eq!(result.sanctioned.isolation_floor, None);
+        assert_eq!(result.sanctioned.profile, None);
+        assert_eq!(result.sanctioned.env_passthrough, None);
+        assert_eq!(result.pending.len(), 1, "the mount request stays gated");
+        assert_eq!(result.sanctioned.mounts, Some(trusted.mounts.clone()));
+        for key in [
+            "sandbox.enabled",
+            "sandbox.backend",
+            "sandbox.backend_chain",
+            "sandbox.isolation_floor",
+            "sandbox.profile",
+            "sandbox.env_passthrough",
+            "sandbox.mounts",
+        ] {
+            assert!(result.events.iter().any(|event| event.key == key), "{key}");
+        }
     }
 
     #[test]
@@ -3297,6 +3738,50 @@ mod tests {
     }
 
     #[test]
+    fn resolve_provenance_reports_source_layer() {
+        let _state = crate::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "picker = \"gum\"\nbranch_prefix = \"global/\"\n").unwrap();
+
+        let env = crate::config::MapEnv(
+            [("THEGN_PROFILE".to_string(), "work".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        let profile = crate::config::Config::profile_overlay_path(&env).unwrap();
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        std::fs::write(&profile, "picker = \"select\"\n").unwrap();
+
+        let layers =
+            explain_layers(&env, &["preview.enabled=true".to_string()], Some(file)).unwrap();
+        let origin = layers.origin("picker");
+        assert_eq!(origin.origin, TrustLevel::Profile);
+        assert_eq!(origin.value, serde_json::json!("select"));
+        assert_eq!(origin.trace[0].1, serde_json::json!("auto"));
+        assert_eq!(origin.trace[1].0, TrustLevel::UserGlobal);
+        assert_eq!(origin.trace[1].1, serde_json::json!("gum"));
+        assert_eq!(origin.trace[2].0, TrustLevel::Profile);
+        assert_eq!(origin.trace[2].1, serde_json::json!("select"));
+        assert_eq!(origin.trace[3].0, TrustLevel::Runtime);
+        assert_eq!(origin.trace[4].0, TrustLevel::Runtime);
+        assert_eq!(origin.trace[4].1, serde_json::json!("select"));
+
+        let global_origin = layers.origin("branch_prefix");
+        assert_eq!(global_origin.origin, TrustLevel::UserGlobal);
+        assert_eq!(global_origin.value, serde_json::json!("global/"));
+        assert_eq!(global_origin.trace[0].1, serde_json::json!("tg/"));
+        assert_eq!(global_origin.trace[1].1, serde_json::json!("global/"));
+        assert!(
+            global_origin
+                .trace
+                .iter()
+                .skip(1)
+                .all(|(_, value)| value == &serde_json::json!("global/"))
+        );
+    }
+
+    #[test]
     fn file_sets_reads_the_raw_table() {
         let _state = crate::testenv::IsolatedState::new();
         let dir = tempfile::tempdir().unwrap();
@@ -3394,16 +3879,17 @@ mod tests {
     }
 
     #[test]
-    fn stable_clamp_turns_a_dev_only_default_env_into_an_unresolved_selection() {
+    fn stable_clamp_keeps_a_provider_default_env_resolvable() {
         use crate::channel::{Channel, Feature};
         use crate::placement::Placement;
 
-        // A plain ssh env is stable now; one that also names a dev-only
-        // provider (fly) is still dropped by the `Providers` clamp.
+        // Remote offload is stable (THE-2633): an ssh env that names a
+        // provider is no longer dropped by the `Providers` clamp.
         let source = "[sandbox]\ndefault_env = \"box\"\n[env.box]\nplacement = \"ssh\"\n[env.box.ssh]\nhost = \"box.example\"\n[env.box.provider]\nprovider = \"fly\"\n";
         let mut stable: Config = toml::from_str(source).unwrap();
         let clamped = stable.clamp_to_channel(Channel::Stable);
-        assert!(clamped.contains(&Feature::Providers));
+        assert!(clamped.is_empty(), "{clamped:?}");
+        assert!(Feature::Providers.allowed_in(Channel::Stable));
         let loc = GitLoc::Local(std::path::PathBuf::from("/wt/x"));
         let (env, _) = resolve_environment(
             &stable,
@@ -3414,8 +3900,8 @@ mod tests {
             &Approvals::deny_all(),
         );
         assert_eq!(env.name, "box");
-        assert!(env.placement.is_local());
-        assert!(env.unresolved_selection);
+        assert!(matches!(env.placement, Placement::Ssh(_)));
+        assert!(!env.unresolved_selection);
 
         let mut dev: Config = toml::from_str(source).unwrap();
         assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
@@ -3432,25 +3918,54 @@ mod tests {
     }
 
     #[test]
+    fn stable_clamp_keeps_a_host_pinned_ssh_env_target() {
+        use crate::channel::Channel;
+        use crate::placement::Placement;
+
+        let source = "[env.box]\nplacement = \"ssh\"\nhost = \"builder\"\n\n[host.builder]\nreach = \"ssh\"\n\n[host.builder.ssh]\nhost = \"build@builder.invalid\"\ntransport = \"ssh\"\njump_host = \"bastion.invalid\"\n";
+        let mut cfg: Config = toml::from_str(source).expect("config parses");
+        // Providers is stable (THE-2633): the clamp is a no-op, so the host
+        // alias and `[host.*]` pool stay put and resolve through the pool.
+        assert!(cfg.clamp_to_channel(Channel::Stable).is_empty());
+
+        let env = cfg.env.get("box").expect("stable SSH env is retained");
+        assert_eq!(env.host, "builder");
+        assert!(!cfg.host.is_empty(), "host pool is kept on stable");
+
+        let loc = GitLoc::Local(std::path::PathBuf::from("/wt/x"));
+        let (resolved, _) = resolve_environment(
+            &cfg,
+            std::path::Path::new("/repo"),
+            &loc,
+            std::path::Path::new("/wt/x"),
+            &crate::sandbox_pin::EnvSelection::named("box"),
+            &Approvals::deny_all(),
+        );
+        assert!(
+            matches!(resolved.placement, Placement::Ssh(ref ssh) if ssh.host == "build@builder.invalid")
+        );
+    }
+
+    #[test]
     fn existing_channel_config_fixture_parses_and_keeps_its_channel_boundaries() {
         use crate::channel::{Channel, Feature};
 
-        // This fixture predates the nine programme gates. Keep it source-backed
-        // so parser and clamp compatibility are exercised against a real TOML
-        // shape already in use, not a newly invented config schema.
+        // Keep this source-backed so parser and clamp behavior are exercised
+        // against a real TOML shape already in use, not a newly invented schema.
         let source = include_str!("../tests/fixtures/release-channel-compat.toml");
         let mut stable: Config = toml::from_str(source).expect("legacy channel config parses");
         let clamped = stable.clamp_to_channel(Channel::Stable);
-        assert_eq!(clamped, [Feature::Placement, Feature::Voice]);
+        assert_eq!(clamped, [Feature::Observe]);
+        assert!(Feature::Placement.allowed_in(Channel::Stable));
+        assert!(stable.voice.enabled, "Voice is stable and keeps its opt-in");
         assert!(
             Feature::PROGRAMME
                 .iter()
                 .all(|feature| !clamped.contains(feature))
         );
-        assert!(stable.observe.enabled, "Observe remains stable");
+        assert!(!stable.observe.enabled, "Observe is clamped off on stable");
         assert_eq!(stable.apps.default_tab, "plugin:legacy");
-        assert!(!stable.placement.enabled);
-        assert!(!stable.voice.enabled);
+        assert!(stable.placement.enabled, "Placement is stable");
 
         let mut dev: Config = toml::from_str(source).expect("legacy channel config parses");
         assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
@@ -3458,6 +3973,18 @@ mod tests {
         assert!(dev.placement.enabled);
         assert!(dev.voice.enabled);
         assert_eq!(dev.apps.default_tab, "plugin:legacy");
+    }
+
+    #[test]
+    fn stable_config_with_voice_enabled_keeps_voice() {
+        use crate::channel::{Channel, Feature};
+
+        let mut cfg: Config = toml::from_str("[voice]\nenabled = true\n").expect("voice config");
+        let clamped = cfg.clamp_to_channel(Channel::Stable);
+        assert!(!clamped.contains(&Feature::Voice));
+        assert!(cfg.voice.enabled, "stable keeps an opted-in [voice] block");
+        let off: Config = toml::from_str("").expect("empty config");
+        assert!(!off.voice.enabled, "voice stays opt-in by default");
     }
 
     #[test]
@@ -3788,6 +4315,86 @@ mod tests {
             crate::sandbox_pin::EnvSelection::named,
         );
         resolve_environment(cfg, repo, &loc, repo, &selection, &Approvals::deny_all())
+    }
+
+    #[test]
+    fn placement_explicit_env_wins() {
+        let (repo, cfg) = repo_env_fixture(
+            r#"
+                [sandbox]
+                default_env = "default-box"
+                [env.default-box]
+                placement = "provider"
+                [env.default-box.provider]
+                provider = "sprites"
+                [env.repo-box]
+                placement = "ssh"
+                [env.repo-box.ssh]
+                host = "repo.example"
+                [env.explicit-box]
+                placement = "ssh"
+                [env.explicit-box.ssh]
+                host = "explicit.example"
+            "#,
+            "repo-box",
+        );
+
+        let (env, _) = resolve_fixture(repo.path(), &cfg, Some("explicit-box"));
+        assert_eq!(env.name, "explicit-box");
+        let crate::placement::Placement::Ssh(placement) = env.placement else {
+            panic!("explicit env should retain its SSH placement");
+        };
+        assert_eq!(placement.host, "explicit.example");
+
+        let (env, resolved) = resolve_fixture(repo.path(), &cfg, None);
+        assert_eq!(
+            env.name, "default-box",
+            "repo hints cannot select a non-local placement"
+        );
+        assert_eq!(env.placement.kind(), "sprites");
+        let clamp = resolved
+            .events
+            .iter()
+            .find(|event| event.key == "env")
+            .expect("rejected remote repo hint should record a clamp event");
+        assert!(clamp.reason.contains("placement"), "{}", clamp.reason);
+    }
+
+    #[test]
+    fn placement_unavailable_provider_falls_back_or_refuses() {
+        let (repo, cfg) = repo_env_fixture(
+            r#"
+                [sandbox]
+                default_env = "provider-box"
+                failover = "auto"
+                [env.provider-box]
+                placement = "provider"
+                failover = "ask"
+                [env.provider-box.provider]
+                provider = "sprites"
+                up_command = ["thegn-placement-test-command-that-does-not-exist"]
+            "#,
+            "provider-box",
+        );
+
+        let (missing, _) = resolve_fixture(repo.path(), &cfg, Some("missing-box"));
+        assert_eq!(missing.name, "missing-box");
+        assert!(missing.placement.is_local());
+        assert!(missing.unresolved_selection);
+
+        let (provider, _) = resolve_fixture(repo.path(), &cfg, Some("provider-box"));
+        assert_eq!(provider.placement.kind(), "sprites");
+        assert!(provider.placement.transport_refusal().is_none());
+        let failure = provider.placement.ensure().unwrap_err();
+        assert!(
+            failure.contains("thegn-placement-test-command-that-does-not-exist"),
+            "bring-up failure reason should survive: {failure}"
+        );
+        assert_eq!(
+            cfg.env_failover_mode(repo.path(), "provider-box"),
+            crate::config_placement::FailoverMode::Ask
+        );
+        assert!(cfg.env_failover_mode(repo.path(), "provider-box").blocks());
     }
 
     #[test]

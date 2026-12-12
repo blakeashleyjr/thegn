@@ -77,6 +77,8 @@ struct Reply {
     body: Vec<u8>,
     /// Omit `Content-Length` (a close-delimited body, as the log follow uses).
     no_length: bool,
+    /// Advertise one more byte than is written to model a dropped body.
+    incomplete: bool,
     /// Keep the connection open this long after writing (a live follow).
     hold: Duration,
 }
@@ -88,6 +90,7 @@ impl Reply {
             ctype: "application/json",
             body: value.to_string().into_bytes(),
             no_length: false,
+            incomplete: false,
             hold: Duration::ZERO,
         }
     }
@@ -238,8 +241,11 @@ fn handle(
         reply.status, reply.ctype
     );
     if !reply.no_length {
-        writeln!(head, "Content-Length: {}\r", reply.body.len())
-            .expect("writing to String cannot fail");
+        let length = reply
+            .body
+            .len()
+            .saturating_add(if reply.incomplete { 1 } else { 0 });
+        writeln!(head, "Content-Length: {length}\r").expect("writing to String cannot fail");
     }
     head.push_str("Connection: close\r\n\r\n");
     if stream.write_all(head.as_bytes()).is_err()
@@ -276,6 +282,12 @@ struct Script {
     /// Create the sandbox, then answer the create with an unreadable body (an
     /// ambiguous create: the sandbox exists but the reply says nothing).
     create_unreadable: bool,
+    /// Create remotely, then return a server error from the create request.
+    create_5xx: bool,
+    /// Fail a file upload after the sandbox has been created.
+    upload_fails: bool,
+    /// Close the logs response before its advertised body is complete.
+    stream_drops: bool,
     /// Run when the detached `cmd` start arrives.
     on_start: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -345,12 +357,16 @@ fn router(
                 let name = body["name"].as_str().unwrap_or("").to_owned();
                 state.tags = body["tags"].clone();
                 state.created = true;
+                if script.create_5xx {
+                    return Reply::server_error();
+                }
                 if script.create_unreadable {
                     return Reply {
                         status: "200 OK",
                         ctype: "application/json",
                         body: b"{".to_vec(),
                         no_length: false,
+                        incomplete: false,
                         hold: Duration::ZERO,
                     };
                 }
@@ -376,6 +392,9 @@ fn router(
                 Reply::ok()
             }
             ("POST", p) if p.ends_with("/fs/write") => {
+                if script.upload_fails {
+                    return Reply::server_error();
+                }
                 let cwd = req.headers.get("x-cwd").cloned().unwrap_or_default();
                 let (name, mode, data) = untar_single(&req.body);
                 let full = format!("{}/{name}", cwd.trim_end_matches('/'));
@@ -391,6 +410,7 @@ fn router(
                         ctype: "application/octet-stream",
                         body: bytes.clone(),
                         no_length: false,
+                        incomplete: false,
                         hold: Duration::ZERO,
                     },
                     None if wanted.ends_with(&format!("/{OUTPUT}")) => Reply {
@@ -398,6 +418,7 @@ fn router(
                         ctype: "application/octet-stream",
                         body: output.to_vec(),
                         no_length: false,
+                        incomplete: false,
                         hold: Duration::ZERO,
                     },
                     None => Reply::not_found(),
@@ -428,7 +449,8 @@ fn router(
                     status: "200 OK",
                     ctype: "application/x-ndjson",
                     body: body.into_bytes(),
-                    no_length: true,
+                    no_length: !script.stream_drops,
+                    incomplete: script.stream_drops,
                     hold: script.hold,
                 }
             }
@@ -455,6 +477,9 @@ fn script(logs: Vec<serde_json::Value>) -> Script {
         start_fails: false,
         start_rejected: false,
         create_unreadable: false,
+        create_5xx: false,
+        upload_fails: false,
+        stream_drops: false,
         on_start: None,
     }
 }
@@ -576,7 +601,7 @@ async fn a_pinned_attempt_runs_on_a_fresh_sandbox_and_reports_exit_and_digest() 
     assert!(receipt.sandbox_deleted);
     assert_eq!(
         receipt.outputs.get(OUTPUT),
-        Some(&format!("{:x}", Sha256::digest(b"built")))
+        Some(&thegn_core::util::hex_lower(Sha256::digest(b"built")))
     );
     assert!(!receipt.outputs_fenced);
 
@@ -738,7 +763,7 @@ async fn a_launcher_failure_records_its_exit_and_stderr_tail_in_the_ledger() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_deadline_kills_the_command_stops_the_sandbox_and_fences_outputs() {
+async fn vercel_exec_timeout_kills_command() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let (mock, _fs) = start(Script {
         logs: vec![stdout_line("tick\n")],
@@ -777,6 +802,199 @@ async fn the_deadline_kills_the_command_stops_the_sandbox_and_fences_outputs() {
     assert_eq!(record.state, AttemptState::TimedOut);
     assert!(record.outputs_fenced);
     assert_eq!(record.command.as_deref(), Some("cmd_1"));
+    mock.assert_custody();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vercel_exec_log_open_timeout_kills_command() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let fs = Arc::new(Mutex::new(State::default()));
+    let base = router(fs, script(Vec::new()), b"built");
+    let mock = Mock::start(move |req| {
+        if req.method == "GET" && req.path().ends_with("/cmd/cmd_1/logs") {
+            // Withhold the response headers past the attempt deadline.
+            thread::sleep(Duration::from_secs(8));
+        }
+        base(req)
+    });
+    let (_dir, store) = store();
+    let runner = runner(&mock, store.clone());
+    let content = content();
+
+    let receipt = tokio::time::timeout(
+        Duration::from_secs(5),
+        runner.run(
+            Recipe::CargoBuild,
+            &content.digest().unwrap(),
+            &content,
+            Duration::from_secs(1),
+        ),
+    )
+    .await
+    .expect("opening the log stream must respect the attempt deadline")
+    .unwrap();
+
+    assert_eq!(receipt.completion, SelectedCompletion::TimedOut);
+    assert_eq!(receipt.cleanup, Cleanup::Done);
+    let kill = mock
+        .requests()
+        .into_iter()
+        .find(|req| req.method == "POST" && req.path().ends_with("/cmd/cmd_1/kill"))
+        .expect("the command was killed");
+    assert_eq!(kill.json()["signal"], serde_json::json!(9));
+    assert_eq!(mock.count("DELETE", &receipt.sandbox), 1);
+    let record = store.read(1).unwrap().unwrap();
+    assert_eq!(record.state, AttemptState::TimedOut);
+    assert_eq!(record.cleanup, Cleanup::Done);
+    assert!(record.sandbox_deleted);
+    mock.assert_custody();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vercel_create_5xx_no_orphan() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let (mock, fs) = start(Script {
+        create_5xx: true,
+        ..script(Vec::new())
+    });
+    let (_dir, store) = store();
+    let runner = runner_with(&mock, store.clone(), options());
+    let content = content();
+
+    let refusal = runner
+        .run(
+            Recipe::CargoBuild,
+            &content.digest().unwrap(),
+            &content,
+            DEADLINE,
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(refusal, RunnerRefusal::NotStarted(_)));
+    let sandbox = mock
+        .requests()
+        .into_iter()
+        .find(|req| req.method == "POST" && req.path() == "/v3/sandboxes")
+        .expect("sandbox creation was attempted")
+        .json()["name"]
+        .as_str()
+        .expect("the create request names its sandbox")
+        .to_owned();
+    assert!(
+        fs.lock().unwrap().deleted,
+        "the ambiguous create was deleted"
+    );
+    assert_eq!(mock.count("DELETE", &sandbox), 1);
+    assert_eq!(mock.count("POST", "/cmd"), 0);
+    let record = store.read(1).unwrap().unwrap();
+    assert_eq!(record.state, AttemptState::Rejected);
+    assert_eq!(record.cleanup, Cleanup::NotNeeded);
+    mock.assert_custody();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vercel_upload_failure_rolls_back_sandbox() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let (mock, fs) = start(Script {
+        upload_fails: true,
+        ..script(Vec::new())
+    });
+    let (_dir, store) = store();
+    let runner = runner_with(&mock, store.clone(), options());
+    let content = content();
+
+    let refusal = runner
+        .run(
+            Recipe::CargoBuild,
+            &content.digest().unwrap(),
+            &content,
+            DEADLINE,
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(refusal, RunnerRefusal::NotStarted(_)));
+    let sandbox = mock
+        .requests()
+        .into_iter()
+        .find(|req| req.method == "POST" && req.path() == "/v3/sandboxes")
+        .expect("sandbox creation was attempted")
+        .json()["name"]
+        .as_str()
+        .expect("the create request names its sandbox")
+        .to_owned();
+    assert!(
+        fs.lock().unwrap().deleted,
+        "the partially provisioned sandbox was deleted"
+    );
+    assert!(mock.count("POST", "/fs/write") >= 1);
+    assert_eq!(mock.count("DELETE", &sandbox), 1);
+    assert!(
+        !mock.requests().iter().any(|req| {
+            req.method == "POST"
+                && req.path().ends_with("/cmd")
+                && req.json()["wait"] == serde_json::Value::Bool(false)
+        }),
+        "the detached recipe command was not dispatched"
+    );
+    let record = store.read(1).unwrap().unwrap();
+    assert_eq!(record.state, AttemptState::Rejected);
+    assert_eq!(record.cleanup, Cleanup::Done);
+    mock.assert_custody();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vercel_exec_stream_drop_reports_truncation() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let fs = Arc::new(Mutex::new(State::default()));
+    let base = router(
+        fs,
+        Script {
+            stream_drops: true,
+            ..script(vec![stdout_line("partial output\n")])
+        },
+        b"built",
+    );
+    let mock = Mock::start(move |req| {
+        if req.method == "GET" && req.path().ends_with("/cmd/cmd_1") {
+            return Reply::json(
+                "200 OK",
+                serde_json::json!({"command": {"id": "cmd_1", "exitCode": 0}}),
+            );
+        }
+        base(req)
+    });
+    let (_dir, store) = store();
+    let runner = runner_with(
+        &mock,
+        store.clone(),
+        AttemptOptions {
+            lease_heartbeat: Duration::from_millis(100),
+            ..options()
+        },
+    );
+    let content = content();
+
+    let receipt = runner
+        .run(
+            Recipe::CargoBuild,
+            &content.digest().unwrap(),
+            &content,
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(receipt.completion, SelectedCompletion::Exited(0));
+    assert!(receipt.truncated, "the missing tail was reported");
+    assert!(receipt.stdout_tail.contains("partial output"));
+    assert!(mock.count("GET", "/cmd/cmd_1") >= 1, "exit polling resumed");
+    assert_eq!(mock.count("POST", "/cmd/cmd_1/kill"), 0);
+    let record = store.read(1).unwrap().unwrap();
+    assert_eq!(record.state, AttemptState::Finished);
+    assert_eq!(record.cleanup, Cleanup::Done);
+    assert_eq!(mock.count("DELETE", &receipt.sandbox), 1);
     mock.assert_custody();
 }
 

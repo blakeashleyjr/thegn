@@ -118,10 +118,14 @@ pub(crate) struct RefAdvancedBookkeepingFailed {
 /// Why a branch didn't land — the material a fixing agent needs.
 enum Failure {
     Conflict {
+        target_base: String,
         paths: Vec<String>,
         submodule_conflicts: Vec<thegn_core::submodule::SubmoduleConflict>,
     },
-    Gate(String),
+    Gate {
+        target_base: String,
+        log: String,
+    },
 }
 
 #[derive(Debug)]
@@ -309,6 +313,7 @@ fn conflict_fields(
         result_oid: None,
         conflict_paths: (!paths.is_empty()).then(|| paths.join("\n")),
         error_detail: (!context.is_empty()).then_some(context),
+        isolated: false,
     }
 }
 
@@ -572,8 +577,65 @@ pub(crate) fn drive_queue(
                      target: &str,
                      failure: &Failure,
                      sandbox: Option<thegn_core::sandbox::SandboxSpec>| {
-                let result = run_agent(cfg, template, worktree, branch, target, failure, sandbox);
+                #[cfg(test)]
+                typed_read_tests::run_fixer_dispatch_test_hook();
                 let key = worktree.to_string();
+                let expected = expected_oids.borrow().get(&key).cloned();
+                let expected = match expected {
+                    Some(expected) => expected,
+                    None => {
+                        return crate::agent_run::AgentRunVerdict::NotStarted(
+                            thegn_core::merge_identity_drift::worktree_drift_detail(
+                                "queued candidate OID unavailable",
+                            ),
+                        );
+                    }
+                };
+                match db.merge_candidate(&key) {
+                    Ok(Some(_)) => match db.merge_enqueue_identity(&key) {
+                        Ok(Some(recorded)) => {
+                            if let Err(reason) =
+                                recorded_identity_drift(&recorded, Path::new(worktree), repo_root)
+                            {
+                                return crate::agent_run::AgentRunVerdict::NotStarted(
+                                    thegn_core::merge_identity_drift::worktree_drift_detail(
+                                        &reason,
+                                    ),
+                                );
+                            }
+                        }
+                        Ok(None) => {
+                            return crate::agent_run::AgentRunVerdict::NotStarted(
+                                thegn_core::merge_identity_drift::worktree_drift_detail(
+                                    "queued worktree identity unavailable",
+                                ),
+                            );
+                        }
+                        Err(error) => {
+                            return crate::agent_run::AgentRunVerdict::NotStarted(
+                                thegn_core::merge_identity_drift::worktree_drift_detail(&format!(
+                                    "could not read queued worktree identity: {error}"
+                                )),
+                            );
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(error) => {
+                        return crate::agent_run::AgentRunVerdict::NotStarted(
+                            thegn_core::merge_identity_drift::worktree_drift_detail(&format!(
+                                "could not read queued candidate: {error}"
+                            )),
+                        );
+                    }
+                }
+                if let Err(reason) =
+                    verify_fixer_checkout_for_dispatch(repo_root, worktree, branch, Some(&expected))
+                {
+                    return crate::agent_run::AgentRunVerdict::NotStarted(
+                        thegn_core::merge_identity_drift::worktree_drift_detail(&reason),
+                    );
+                }
+                let result = run_agent(cfg, template, worktree, branch, target, failure, sandbox);
                 match db.merge_candidate(&key) {
                     Ok(Some(_)) => {
                         let verified = verify_fixer_checkout(repo_root, worktree, branch, None)
@@ -1045,6 +1107,10 @@ fn drive_queue_with(
                 result_oid: oid.map(str::to_owned),
                 conflict_paths: None,
                 error_detail: detail.map(str::to_owned),
+                isolated: matches!(status.as_str(), "ready" | "gate_failed")
+                    && cfg.gate_on
+                    && !cfg.gate_command.trim().is_empty()
+                    && integrate::gate_isolated(cfg.gate_sandbox),
             };
             write_fields(db, status, &fields);
             fields
@@ -1053,7 +1119,13 @@ fn drive_queue_with(
             let fields = MergeStatusFields {
                 result_oid: Some(commit.to_owned()),
                 conflict_paths: None,
-                error_detail: None,
+                error_detail: (!integrate::gate_isolated(cfg.gate_sandbox)
+                    && cfg.gate_on
+                    && !cfg.gate_command.trim().is_empty())
+                .then(|| integrate::UNTRUSTED_GATE_LABEL.to_owned()),
+                isolated: cfg.gate_on
+                    && !cfg.gate_command.trim().is_empty()
+                    && integrate::gate_isolated(cfg.gate_sandbox),
             };
             let result = if let Some(claim) = claim.borrow().as_ref() {
                 claim.write_landed(db, &fields, target_base_oid)
@@ -1242,8 +1314,16 @@ fn drive_queue_with(
                             lifecycle_notes.borrow_mut().push(note.text().to_owned());
                         }
                     }
-                    *landed_step.borrow_mut() =
-                        Some((fields, commit[..commit.len().min(12)].to_owned()));
+                    let detail = if fields.error_detail.is_some() {
+                        format!(
+                            "{} — {}",
+                            &commit[..commit.len().min(12)],
+                            integrate::UNTRUSTED_GATE_LABEL
+                        )
+                    } else {
+                        commit[..commit.len().min(12)].to_owned()
+                    };
+                    *landed_step.borrow_mut() = Some((fields, detail));
                     out.landed.push(item.branch.clone());
                     break;
                 }
@@ -1256,19 +1336,25 @@ fn drive_queue_with(
                     break;
                 }
                 AttemptOutcome::Ready { tip } => {
-                    let fields = set(
-                        db,
-                        MqStatus::Ready,
-                        Some(&tip),
-                        Some("gated green — awaiting land"),
-                    );
+                    let detail = if cfg.gate_on
+                        && !cfg.gate_command.trim().is_empty()
+                        && !integrate::gate_isolated(cfg.gate_sandbox)
+                    {
+                        format!(
+                            "gated green — awaiting land\n{}",
+                            integrate::UNTRUSTED_GATE_LABEL
+                        )
+                    } else {
+                        "gated green — awaiting land".to_owned()
+                    };
+                    let fields = set(db, MqStatus::Ready, Some(&tip), Some(&detail));
                     stop_on_write_error!('attempt);
                     progress(&DriveStep {
                         fields: &fields,
                         worktree: &item.worktree,
                         branch: &item.branch,
                         status: MqStatus::Ready.as_str(),
-                        detail: "gated green — awaiting land",
+                        detail: &detail,
                     });
                     out.ready.push(item.branch.clone());
                     break;
@@ -1329,6 +1415,7 @@ fn drive_queue_with(
                     break;
                 }
                 AttemptOutcome::Conflict {
+                    base,
                     paths,
                     submodule_conflicts,
                     driver_refusal,
@@ -1367,11 +1454,12 @@ fn drive_queue_with(
                         break;
                     }
                     Failure::Conflict {
+                        target_base: base,
                         paths,
                         submodule_conflicts,
                     }
                 }
-                AttemptOutcome::GateFailed { log } => {
+                AttemptOutcome::GateFailed { base, log } => {
                     out.gate_verdicts.push(GateVerdictReport {
                         branch: item.branch.clone(),
                         verdict: "failed".into(),
@@ -1383,7 +1471,10 @@ fn drive_queue_with(
                             format!("gate_command failed: {}", tail_line(&log))
                         },
                     });
-                    Failure::Gate(log)
+                    Failure::Gate {
+                        target_base: base,
+                        log,
+                    }
                 }
             };
 
@@ -1591,6 +1682,7 @@ fn drive_queue_with(
             // one we never tried keeps the classic deferred/gate_failed status.
             match failure {
                 Failure::Conflict {
+                    target_base: _,
                     paths,
                     submodule_conflicts,
                 } => {
@@ -1629,7 +1721,7 @@ fn drive_queue_with(
                         out.deferred.push(item.branch.clone());
                     }
                 }
-                Failure::Gate(log) => {
+                Failure::Gate { log, .. } => {
                     let status = if agent_runs > 0 {
                         MqStatus::NeedsHuman
                     } else {
@@ -1638,15 +1730,25 @@ fn drive_queue_with(
                     // Persist the actual gate output, not a fixed two-word
                     // string: "breaks build" told the user nothing about WHY,
                     // and the log was otherwise discarded entirely.
-                    let detail = detail_with_log("breaks build", &log);
+                    let headline = if integrate::gate_isolated(cfg.gate_sandbox) {
+                        "breaks build".to_owned()
+                    } else {
+                        format!("breaks build — {}", integrate::UNTRUSTED_GATE_LABEL)
+                    };
+                    let detail = detail_with_log(&headline, &log);
                     let fields = set(db, status, None, Some(&detail));
                     stop_on_write_error!('attempt);
+                    let progress_detail = if integrate::gate_isolated(cfg.gate_sandbox) {
+                        tail_line(&log)
+                    } else {
+                        format!("{} — {}", tail_line(&log), integrate::UNTRUSTED_GATE_LABEL)
+                    };
                     progress(&DriveStep {
                         fields: &fields,
                         worktree: &item.worktree,
                         branch: &item.branch,
                         status: status.as_str(),
-                        detail: &tail_line(&log),
+                        detail: &progress_detail,
                     });
                     if agent_runs > 0 {
                         out.needs_human.push(item.branch.clone());
@@ -1732,6 +1834,13 @@ fn drive_queue_with(
 /// not be cfg-gated — gating it left `drive_queue`'s dispatch arm calling a
 /// function that did not exist on the Windows target.
 fn agent_not_started_detail(reason: &str, refund_failed: bool) -> String {
+    if thegn_core::merge_identity_drift::drift_reason(reason).is_some() {
+        return if refund_failed {
+            format!("{reason}; attempt refund failed")
+        } else {
+            reason.to_owned()
+        };
+    }
     if refund_failed {
         format!("agent did not start: {reason}; held (attempt refund failed)")
     } else {
@@ -1786,18 +1895,24 @@ fn compose(
 
     let (kind, vars) = match failure {
         Failure::Conflict {
+            target_base,
             paths,
             submodule_conflicts,
         } => (
             TaskKind::MergeConflict,
-            TaskVars::new().set("paths", format_paths(paths)).set(
-                "submodule_conflicts",
-                thegn_core::agent_task::format_submodule_conflicts(submodule_conflicts),
-            ),
+            TaskVars::new()
+                .set("target_base", target_base.as_str())
+                .set("paths", format_paths(paths))
+                .set(
+                    "submodule_conflicts",
+                    thegn_core::agent_task::format_submodule_conflicts(submodule_conflicts),
+                ),
         ),
-        Failure::Gate(log) => (
+        Failure::Gate { target_base, log } => (
             TaskKind::GateFailure,
-            TaskVars::new().set("log", tail_line(log)),
+            TaskVars::new()
+                .set("target_base", target_base.as_str())
+                .set("log", tail_line(log)),
         ),
     };
     let vars = vars
@@ -1900,6 +2015,8 @@ mod tests {
         Config {
             sandbox: thegn_core::config::SandboxConfig {
                 isolation_floor: Some(thegn_core::config::IsolationFloor::Off),
+                // Uncontained fixture: a `sealed` profile refuses a host run.
+                profile: thegn_core::config::SandboxProfile::Hardened,
                 ..thegn_core::config::SandboxConfig::default()
             },
             ..Config::default()
@@ -2047,6 +2164,7 @@ mod tests {
             "feat-x",
             "main",
             &Failure::Conflict {
+                target_base: "0123456789abcdef".into(),
                 paths: vec!["src/a.rs".into(), "src/b.rs".into()],
                 submodule_conflicts: Vec::new(),
             },
@@ -2054,6 +2172,7 @@ mod tests {
         .expect("built-in template renders");
         assert_eq!(kind, thegn_core::agent_task::TaskKind::MergeConflict);
         assert_eq!(vars.get("worktree"), Some("/w/x"));
+        assert_eq!(vars.get("target_base"), Some("0123456789abcdef"));
         assert!(p.contains("feat-x") && p.contains("main"));
         assert!(p.contains("src/a.rs") && p.contains("src/b.rs"));
         assert!(p.contains("Do NOT push"));
@@ -2068,10 +2187,14 @@ mod tests {
             "/w/x",
             "feat-x",
             "main",
-            &Failure::Gate("error: boom\n".into()),
+            &Failure::Gate {
+                target_base: "0123456789abcdef".into(),
+                log: "error: boom\n".into(),
+            },
         )
         .expect("built-in template renders");
         assert_eq!(kind, thegn_core::agent_task::TaskKind::GateFailure);
+        assert!(p.contains("0123456789abcdef"));
         assert!(p.contains("fails the test gate"));
         assert!(p.contains("boom"));
         assert!(p.contains("Do NOT push"));
@@ -2087,6 +2210,7 @@ mod tests {
             "feat-x",
             "main",
             &Failure::Conflict {
+                target_base: "0123456789abcdef".into(),
                 paths: vec!["src/a.rs".into()],
                 submodule_conflicts: Vec::new(),
             },
@@ -2107,6 +2231,7 @@ mod tests {
             "feat-x",
             "main",
             &Failure::Conflict {
+                target_base: "0123456789abcdef".into(),
                 paths: vec!["vendor/lib".into()],
                 submodule_conflicts: vec![thegn_core::submodule::SubmoduleConflict {
                     path: "vendor/lib".into(),
@@ -2127,7 +2252,17 @@ mod tests {
         // Whitespace-only counts as unset, so blanking a key in config.toml
         // restores the default rather than sending an empty prompt.
         cfg.prompts.gate_failure = "   \n ".into();
-        let (_, _, p) = compose(&cfg, "/w/x", "b", "main", &Failure::Gate("boom".into())).unwrap();
+        let (_, _, p) = compose(
+            &cfg,
+            "/w/x",
+            "b",
+            "main",
+            &Failure::Gate {
+                target_base: "0123456789abcdef".into(),
+                log: "boom".into(),
+            },
+        )
+        .unwrap();
         assert!(p.contains("Do NOT push"));
     }
 
@@ -2142,6 +2277,7 @@ mod tests {
                 "b",
                 "main",
                 &Failure::Conflict {
+                    target_base: "0123456789abcdef".into(),
                     paths: Vec::new(),
                     submodule_conflicts: Vec::new(),
                 }
@@ -2169,7 +2305,10 @@ mod tests {
             "/work/feature",
             "feature",
             "main",
-            &Failure::Gate(log),
+            &Failure::Gate {
+                target_base: "0123456789abcdef".into(),
+                log,
+            },
         )
         .unwrap();
         assert_eq!(kind, thegn_core::agent_task::TaskKind::GateFailure);
@@ -2187,6 +2326,7 @@ mod tests {
             "feature",
             "main",
             &Failure::Conflict {
+                target_base: "0123456789abcdef".into(),
                 paths,
                 submodule_conflicts: vec![],
             },
@@ -2256,26 +2396,29 @@ mod tests {
                     &shell,
                     b"#!/bin/sh\n[ \"$#\" -eq 2 ] || exit 97\ncase \"$1\" in -lc|-c) ;; *) exit 97 ;; esac\nexec /bin/sh -c \"$2\"\n",
                 ).unwrap();
-                let env = crate::testenv::EnvVarGuard::set(&[
-                    ("XDG_CONFIG_HOME", config.to_str().unwrap()),
-                    ("XDG_STATE_HOME", state.to_str().unwrap()),
-                    ("XDG_CACHE_HOME", cache.to_str().unwrap()),
-                    ("THEGN_DIR", thegn.to_str().unwrap()),
-                    ("THEGN_PROFILE", ""),
-                    ("TMPDIR", temporary.to_str().unwrap()),
-                    ("TMP", temporary.to_str().unwrap()),
-                    ("TEMP", temporary.to_str().unwrap()),
-                    ("APPDATA", appdata.to_str().unwrap()),
-                    ("LOCALAPPDATA", appdata.to_str().unwrap()),
-                    ("GIT_CONFIG_GLOBAL", global.to_str().unwrap()),
-                    ("GIT_CONFIG_NOSYSTEM", "1"),
-                    ("GIT_CONFIG_COUNT", "0"),
-                    ("GIT_CONFIG_PARAMETERS", ""),
-                    ("GIT_TEMPLATE_DIR", template.to_str().unwrap()),
-                    ("SHELL", shell.to_str().unwrap()),
-                    ("ENV", ""),
-                    ("BASH_ENV", ""),
-                ]);
+                let env = crate::testenv::EnvVarGuard::set_and_unset(
+                    &[
+                        ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+                        ("XDG_STATE_HOME", state.to_str().unwrap()),
+                        ("XDG_CACHE_HOME", cache.to_str().unwrap()),
+                        ("THEGN_DIR", thegn.to_str().unwrap()),
+                        ("THEGN_PROFILE", ""),
+                        ("TMPDIR", temporary.to_str().unwrap()),
+                        ("TMP", temporary.to_str().unwrap()),
+                        ("TEMP", temporary.to_str().unwrap()),
+                        ("APPDATA", appdata.to_str().unwrap()),
+                        ("LOCALAPPDATA", appdata.to_str().unwrap()),
+                        ("GIT_CONFIG_GLOBAL", global.to_str().unwrap()),
+                        ("GIT_CONFIG_NOSYSTEM", "1"),
+                        ("GIT_CONFIG_COUNT", "0"),
+                        ("GIT_CONFIG_PARAMETERS", ""),
+                        ("GIT_TEMPLATE_DIR", template.to_str().unwrap()),
+                        ("SHELL", shell.to_str().unwrap()),
+                        ("ENV", ""),
+                        ("BASH_ENV", ""),
+                    ],
+                    &[crate::gate_sandbox::REQUIRE_SEALED_ENV],
+                );
                 // CanonicalHistory uses its own on-disk connection, not the
                 // driver's in-memory queue cache. Bootstrap it in this fixture.
                 drop(Db::open().expect("initialize private canonical-history registry"));
@@ -2613,8 +2756,12 @@ mod tests {
         fn cfg(agent_command: &str, max: u32) -> MergeQueueConfig {
             MergeQueueConfig {
                 target_branch: "main".into(),
-                gate_on: false,
-                gate_command: String::new(),
+                gate_on: true,
+                gate_sandbox: thegn_core::config::GateSandbox::Off,
+                // The fixtures drive a host fixer under `uncontained_config()`; a
+                // contained agent needs a container runtime these tests do not have.
+                agent_sandbox: false,
+                gate_command: "true".into(),
                 agent_command: agent_command.into(),
                 agent_max_attempts: max,
                 agent_timeout_secs: 60,
@@ -2671,19 +2818,47 @@ mod tests {
         fn agent_resolves_conflict_and_branch_lands() {
             let (_fixture, root, feat_wt) = conflicting_repo("resolve");
             let before = out(&root, &["rev-parse", "main"]);
-            // The "agent": rebase feat onto main as a disjoint change so it folds clean.
-            let agent = "git reset --hard main -q && echo feat > feat.txt && \
-                         git add -A && git commit -q -m resolved";
+            let prompt_file = feat_wt.join("conflict-task.txt");
+            let gate_log = root.join("conflict-gate-runs.txt");
+            let outside = root.join("outside-write");
+            if !thegn_core::testenv::require_or_skip(
+                "bwrap with user namespaces",
+                thegn_core::sandbox_userns::status()
+                    == thegn_core::sandbox_userns::UsernsStatus::Available,
+            ) {
+                return;
+            }
+            let full = Config {
+                sandbox: thegn_core::config::SandboxConfig {
+                    enabled: true,
+                    backend: thegn_core::config::SandboxBackend::Bwrap,
+                    backend_chain: vec!["bwrap".into()],
+                    profile: thegn_core::config::SandboxProfile::Hardened,
+                    ..Default::default()
+                },
+                ..Config::default()
+            };
+            // Resolve the conflict, commit in the branch worktree, and probe a
+            // sibling path that is outside the agent's sandbox mounts.
+            let agent = format!(
+                "printf '%s' \"$THEGN_TASK_PROMPT\" > {} && \
+                 git reset --hard main -q && echo feat > repair.txt && \
+                 git add -A && git commit -q -m resolved && \
+                 {{ if printf pwned > {} 2>/dev/null; then \
+                      echo outside-write:succeeded; else echo outside-write:denied; fi; }}",
+                util::sh_quote(&prompt_file.to_string_lossy()),
+                util::sh_quote(&outside.to_string_lossy()),
+            );
             let db = Db::open_memory().unwrap();
             let queued = item(&db, &feat_wt);
-            let out_ = drive_queue(
-                &cfg(agent, 2),
-                &uncontained_config(),
-                &root,
-                &db,
-                vec![queued],
-                |_| {},
+            let mut mq = cfg(&agent, 2);
+            mq.agent_sandbox = true;
+            mq.gate_on = true;
+            mq.gate_command = format!(
+                "printf 'gated\\n' >> {}; test -f repair.txt",
+                util::sh_quote(&gate_log.to_string_lossy())
             );
+            let out_ = drive_queue(&mq, &full, &root, &db, vec![queued], |_| {});
             assert_eq!(
                 out_.landed,
                 ["feat"],
@@ -2691,6 +2866,81 @@ mod tests {
             );
             assert!(out_.needs_human.is_empty());
             assert_ne!(out(&root, &["rev-parse", "main"]), before, "main advanced");
+            let prompt = std::fs::read_to_string(prompt_file).unwrap();
+            assert!(prompt.contains("branch `feat`"), "{prompt}");
+            assert!(prompt.contains("onto `main`"), "{prompt}");
+            assert!(
+                prompt.contains(&before),
+                "target base {before} missing: {prompt}"
+            );
+            assert!(prompt.contains("base.txt"), "{prompt}");
+            assert!(!outside.exists(), "sandbox allowed an outside write");
+            assert_eq!(std::fs::read_to_string(gate_log).unwrap(), "gated\n");
+            assert_eq!(db.list_merge_queue().unwrap()[0].agent_attempts, 1);
+            assert_eq!(out(&feat_wt, &["log", "-1", "--format=%s"]), "resolved");
+            assert_eq!(
+                std::fs::read_to_string(root.join("repair.txt")).unwrap(),
+                "feat\n"
+            );
+        }
+
+        #[test]
+        fn gate_failure_handoff_includes_log_and_regates_after_agent() {
+            let (_fixture, root, feat_wt) = conflicting_repo("gate-handoff");
+            let prompt_file = root.join("gate-task.txt");
+            let gate_log = root.join("gate-runs.txt");
+            let agent_runs = root.join("agent-runs.txt");
+            let agent = format!(
+                "printf '%s' \"$THEGN_TASK_PROMPT\" > {}; \
+                 n=$(cat {} 2>/dev/null || echo 0); n=$((n + 1)); printf '%s' \"$n\" > {}; \
+                 if [ \"$n\" -eq 1 ]; then \
+                   git reset --hard main -q && echo resolved > resolved.txt && \
+                   git add -A && git commit -q -m resolved; \
+                 else \
+                   printf '%s' \"$THEGN_TASK_PROMPT\" | grep -Fq GATE-LOG-SENTINEL && \
+                   echo repair > gate-repair.txt && git add gate-repair.txt && \
+                   git commit -q -m gate-repair; \
+                 fi",
+                util::sh_quote(&prompt_file.to_string_lossy()),
+                util::sh_quote(&agent_runs.to_string_lossy()),
+                util::sh_quote(&agent_runs.to_string_lossy()),
+            );
+            let gate_command = format!(
+                "printf 'run\\n' >> {0}; \
+                 if [ -f gate-repair.txt ]; then exit 0; fi; \
+                 printf 'GATE-LOG-SENTINEL\\n'; exit 1",
+                util::sh_quote(&gate_log.to_string_lossy())
+            );
+            let before = out(&root, &["rev-parse", "main"]);
+            let mut mq = cfg(&agent, 2);
+            mq.gate_on = true;
+            mq.gate_command = gate_command;
+            mq.prompts.gate_failure = "Fix {branch} for {target} at {target_base}: {log}".into();
+
+            let db = Db::open_memory().unwrap();
+            let outcome = drive_queue(
+                &mq,
+                &uncontained_config(),
+                &root,
+                &db,
+                vec![item(&db, &feat_wt)],
+                |_| {},
+            );
+
+            assert_eq!(outcome.landed, ["feat"], "{outcome:?}");
+            let prompt = std::fs::read_to_string(prompt_file).unwrap();
+            assert!(prompt.contains("Fix feat for main"), "{prompt}");
+            assert!(
+                prompt.contains(&before),
+                "target base {before} missing: {prompt}"
+            );
+            assert!(prompt.contains("GATE-LOG-SENTINEL"), "{prompt}");
+            assert_eq!(std::fs::read_to_string(gate_log).unwrap(), "run\nrun\n");
+            assert_eq!(std::fs::read_to_string(agent_runs).unwrap(), "2");
+            let row = db.list_merge_queue().unwrap().remove(0);
+            assert_eq!(row.agent_attempts, 2);
+            assert_eq!(row.status, MqStatus::Landed.as_str());
+            assert!(root.join("gate-repair.txt").is_file());
         }
 
         #[test]
@@ -2736,6 +2986,37 @@ mod tests {
         }
 
         #[test]
+        fn give_up_after_bounded_retries_marks_needs_human() {
+            let (_fixture, root, feat_wt) = conflicting_repo("giveup-bounded");
+            let before = out(&root, &["rev-parse", "main"]);
+            let attempts_file = root.join("agent-runs.txt");
+            let agent = format!(
+                "printf 'run\\n' >> {} && true",
+                util::sh_quote(&attempts_file.to_string_lossy())
+            );
+            let db = Db::open_memory().unwrap();
+            let outcome = drive_queue(
+                &cfg(&agent, 2),
+                &uncontained_config(),
+                &root,
+                &db,
+                vec![item(&db, &feat_wt)],
+                |_| {},
+            );
+
+            assert_eq!(outcome.needs_human, ["feat"]);
+            assert!(outcome.landed.is_empty());
+            assert_eq!(out(&root, &["rev-parse", "main"]), before, "main held");
+            assert_eq!(
+                std::fs::read_to_string(attempts_file).unwrap(),
+                "run\nrun\n"
+            );
+            let row = db.list_merge_queue().unwrap().remove(0);
+            assert_eq!(row.status, MqStatus::NeedsHuman.as_str());
+            assert_eq!(row.agent_attempts, 2);
+        }
+
+        #[test]
         fn signing_infrastructure_failure_never_blames_branch_or_wakes_agent() {
             let (_fixture, root, feat_wt) = clean_repo("sign-infra");
             let before_main = out(&root, &["rev-parse", "main"]);
@@ -2757,6 +3038,46 @@ mod tests {
             assert!(!statuses.iter().any(|status| status == "needs_human"));
             assert_eq!(out(&root, &["rev-parse", "main"]), before_main);
             assert_eq!(out(&root, &["rev-parse", "feat"]), before_feat);
+        }
+
+        #[test]
+        fn drain_holds_a_clean_branch_when_gate_is_disabled() {
+            let (_fixture, root, feat_wt) = clean_repo("gate-disabled");
+            let before_main = out(&root, &["rev-parse", "main"]);
+            let db = Db::open_memory().unwrap();
+            let queued = item(&db, &feat_wt);
+            let mut mq = cfg("", 1);
+            mq.gate_on = false;
+            mq.gate_command.clear();
+
+            let outcome = drive_queue(&mq, &Config::default(), &root, &db, vec![queued], |_| {});
+
+            assert_eq!(outcome.gate_error, ["feat"]);
+            assert_eq!(out(&root, &["rev-parse", "main"]), before_main);
+            let row = db.list_merge_queue().unwrap().remove(0);
+            assert_eq!(row.status, "gate_error");
+            assert!(
+                row.error_detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("trusted attestation"))
+            );
+        }
+
+        #[test]
+        fn drain_holds_a_clean_branch_when_gate_fails() {
+            let (_fixture, root, feat_wt) = clean_repo("gate-failed");
+            let before_main = out(&root, &["rev-parse", "main"]);
+            let db = Db::open_memory().unwrap();
+            let queued = item(&db, &feat_wt);
+            let mut mq = cfg("", 1);
+            mq.gate_command = "false".into();
+
+            let outcome = drive_queue(&mq, &Config::default(), &root, &db, vec![queued], |_| {});
+
+            assert!(outcome.landed.is_empty());
+            assert_eq!(outcome.gate_verdicts[0].verdict, "failed");
+            assert_eq!(out(&root, &["rev-parse", "main"]), before_main);
+            assert_eq!(db.list_merge_queue().unwrap()[0].status, "gate_failed");
         }
 
         /// The fixing script, as a `sh` one-liner. Ends in `&& true` so the
@@ -3289,6 +3610,7 @@ mod tests {
                 DriveActions {
                     attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool| {
                         Ok(AttemptOutcome::Conflict {
+                            base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
                             paths: vec!["base.txt".into()],
                             submodule_conflicts: Vec::new(),
                             driver_refusal: None,
@@ -3344,6 +3666,43 @@ mod tests {
                 |_| {},
             );
             assert_eq!(outcome.landed, ["feat"]);
+        }
+
+        #[test]
+        fn checkout_changed_after_floor_gate_is_held_before_fixer_starts() {
+            let (_fixture, root, feat_wt) = conflicting_repo("dispatch-window-branch-switch");
+            let db = Db::open_memory().unwrap();
+            let queued = bound_item(&db, &feat_wt);
+            let sentinel = root.join("fixer-was-started");
+            let worktree = feat_wt.clone();
+            super::typed_read_tests::set_fixer_dispatch_test_hook(move || {
+                git(&worktree, &["switch", "-q", "-c", "other"]);
+            });
+
+            let outcome = drive_queue(
+                &cfg(&format!("touch {}", sentinel.display()), 2),
+                &uncontained_config(),
+                &root,
+                &db,
+                vec![queued],
+                |_| {},
+            );
+
+            assert_eq!(outcome.agent_blocked, ["feat"]);
+            assert!(
+                !sentinel.exists(),
+                "identity drift must prevent fixer launch"
+            );
+            let row = db.list_merge_queue().unwrap().remove(0);
+            assert_eq!(row.status, "agent_blocked");
+            assert_eq!(
+                row.agent_attempts, 0,
+                "a non-started fixer spends no attempt"
+            );
+            assert!(row.error_detail.as_deref().is_some_and(|detail| {
+                thegn_core::merge_identity_drift::drift_reason(detail)
+                    .is_some_and(|reason| reason.contains("refs/heads/feat"))
+            }));
         }
 
         #[test]
@@ -3642,6 +4001,7 @@ mod tests {
             let (_fixture, root, feat_wt) = conflicting_repo("byname");
             let full = Config {
                 agents: vec![thegn_core::config::NamedCommand {
+                    backends: Vec::new(),
                     name: "fixer".into(),
                     command: FIXER.into(),
                     hints: Vec::new(),
@@ -3880,6 +4240,18 @@ mod typed_read_tests {
 
     thread_local! {
         static DRAIN_LAND_TEST_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+        static FIXER_DISPATCH_TEST_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    pub(super) fn set_fixer_dispatch_test_hook(hook: impl FnOnce() + 'static) {
+        FIXER_DISPATCH_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_fixer_dispatch_test_hook() {
+        let hook = FIXER_DISPATCH_TEST_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     fn set_drain_land_test_hook(hook: impl FnOnce() + 'static) {

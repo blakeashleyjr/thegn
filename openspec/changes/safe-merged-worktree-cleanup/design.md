@@ -54,6 +54,10 @@ Normal requeue/retry clears the marker. Failed bookkeeping does not claim that
 a persistent hold was installed and requires manual reconciliation.
 Requested detach (keep branch) can complete its ordinary queue deletion.
 
+The hold report names the limitation: automatic cleanup cannot atomically prove
+direct source and target ref identity. This communicates the deliberate fallback
+without implying that automatic branch deletion is available.
+
 Git has bounded output and a 15-second completion/pipe deadline. At most two
 outstanding command budgets retain ownership across child and pipe workers. A
 single bounded reaper owns delayed waits; unknown reap states retain capacity

@@ -6,6 +6,55 @@ Adding, discovering, and removing workspaces (git repos and plain directories): 
 
 ## Requirements
 
+### Requirement: Validate worktree creation identities at every entry
+
+The CLI, control API, and MCP SHALL use shared admission rules for externally
+supplied worktree, branch, execution-environment, and agent names before
+normalizing them, resolving configuration, probing repositories, or launching
+processes. Names MUST reject empty or overlong input, parent traversal (`..`),
+absolute paths, leading dashes, NUL, and newline/control characters. Git branch
+names MAY contain hierarchy separators but MUST also satisfy Git ref-name
+rules; backslashes MUST be rejected for every name, including hierarchical
+branch names. Revision expressions use the shared Git operand checks while
+retaining supported syntax such as `HEAD~2` and `HEAD..HEAD~2`.
+
+Fields that represent actual paths, such as a repository or worktree path, MUST
+retain their path-specific validation and MUST NOT be reinterpreted as names.
+Supplied names are checked in their raw form before trimming, slugification,
+prefixing, or other normalization; omitted optional names remain distinct from
+malformed supplied values.
+
+#### Scenario: Option-like branch is refused
+
+- **WHEN** a CLI, control API, or MCP worktree-create request supplies a
+  branch beginning with `-`
+- **THEN** the request is rejected before that value reaches a Git or SSH
+  process operand
+
+#### Scenario: Unsafe environment or agent name is refused
+
+- **WHEN** a control API request supplies an environment or agent name with
+  traversal, path, control-character, or size hazards
+- **THEN** the request is rejected before config resolution or process launch
+
+#### Scenario: MCP admits the same names before forwarding
+
+- **WHEN** an MCP worktree, session, or agent tool supplies a malformed branch,
+  environment, or agent name
+- **THEN** it is rejected before connecting to or forwarding to the control API
+
+#### Scenario: Normalization does not repair malformed names
+
+- **WHEN** a CLI, control API, or MCP request supplies a name that becomes
+  acceptable only after trimming, slugification, or prefixing
+- **THEN** the raw supplied value is rejected before normalization
+
+#### Scenario: Path fields remain paths
+
+- **WHEN** a worktree or repository path is supplied to an API
+- **THEN** it is handled by that field's path validation and is not checked as
+  a worktree, branch, environment, or agent name
+
 ### Requirement: Create a workspace from a path or git URL
 
 The native host SHALL let the user create a workspace by entering a local path or a git URL, cloning a URL into the workspaces directory and validating a path as an existing git repository before registering the workspace and switching to it, and MUST reject invalid input (empty, non-existent path, or failed clone) with a clear error rather than registering a broken workspace.
@@ -19,6 +68,12 @@ The native host SHALL let the user create a workspace by entering a local path o
 
 - **WHEN** the user enters a git URL
 - **THEN** the repository is cloned into the workspaces directory, registered, and switched to
+
+#### Scenario: Reuse a URL destination only when it is a verified matching workspace
+
+- **WHEN** the canonical destination for a URL already exists
+- **THEN** it is reused only if the destination and Git metadata are real directories and regular files, it is a valid worktree with complete reachable objects, and its canonical `origin` matches the requested URL
+- **AND** an incomplete, symlinked, unreadable, or different-origin destination is refused without opening or replacing it
 
 #### Scenario: Directory that is not a git repository
 
@@ -42,7 +97,24 @@ When repositories exist under the configured root directories, the native create
 #### Scenario: No repos discovered
 
 - **WHEN** the user triggers the create action and no repositories are discovered
-- **THEN** the host opens the path-or-URL entry prompt directly
+- **THEN** the fuzzy picker opens with an empty seed and Tab opens the path-or-URL
+  entry prompt
+
+#### Scenario: Create offer appears for an unmatched picker query
+
+- **WHEN** the user types a non-empty query with no exact repo match in the
+  fuzzy workspace picker
+- **THEN** the final selectable row offers to create that name in the configured
+  projects directory, add an existing path, or clone a git URL
+- **AND** selecting the row uses the existing manual input flow, including its
+  create-project confirmation
+
+#### Scenario: Tab carries the active picker text
+
+- **WHEN** the user switches between fuzzy and manual picker modes with Tab
+- **THEN** the active field's text is carried into the other field with its
+  cursor at the end
+- **AND** when both fields differ, the field being switched from takes priority
 
 ### Requirement: Delete a workspace with confirmation, keeping files optional
 
@@ -57,6 +129,20 @@ Deleting a workspace SHALL require confirmation and MUST remove the database reg
 
 - **WHEN** the user deletes the only remaining workspace
 - **THEN** the session falls back to an empty home rather than leaving no context
+
+### Requirement: Forgetting a registered workspace by path is deliberate
+
+The offline `thegn repo forget` command SHALL resolve a nested path to a
+registered workspace only when that path names an existing directory, and MUST
+refuse an unmatched path without changing the registry. It MUST leave files
+and git worktrees untouched.
+
+#### Scenario: A nonexistent nested path does not forget its parent repo
+
+- **WHEN** `thegn repo forget --apply` receives a nonexistent path beneath a
+  registered workspace
+- **THEN** the command refuses and leaves the registry and filesystem
+  unchanged
 
 ### Requirement: A workspace may belong to a zone
 
@@ -127,6 +213,30 @@ completes.
   entries and the user deletes the worktree
 - **THEN** the global entries run first, then the workspace entries, before
   `git worktree remove`
+
+### Requirement: Remote checkout cleanup is bounded and best-effort
+
+After removing a local worktree registered at a remote or provider location,
+thegn SHALL attempt to remove that checkout remotely with a finite deadline of
+10 seconds. A failed or timed-out remote cleanup MUST warn and leave the local
+worktree removal successful, including when `--yes --discard-sandbox` is used.
+That forced-removal combination MUST NOT require a live remote branch read to
+resolve a registered worktree; it MAY use the recorded branch when the caller
+supplied a branch name. Deprecated `--force` has the same behavior.
+
+#### Scenario: An unreachable remote does not hold up forced removal
+
+- **WHEN** `thegn wt rm <path> --yes --discard-sandbox` removes a worktree whose remote cleanup
+  hangs or fails
+- **THEN** local removal completes after the bounded remote attempt and the
+  cleanup problem is reported as a warning
+
+#### Scenario: Forced removal resolves a registered remote while it is offline
+
+- **WHEN** `thegn wt rm <recorded-branch> --yes --discard-sandbox` removes a registered remote
+  worktree whose host cannot be reached
+- **THEN** the command uses the recorded branch to identify the worktree and
+  completes local removal without a live branch probe
 
 ### Requirement: Hook failure semantics are per-event with safe defaults
 
@@ -218,6 +328,59 @@ removal hostage.
   user-invoked delete
 - **THEN** the removal proceeds and the failure is surfaced as a warning
 
+### Requirement: Trusted workspace overlays refuse lossy repository names
+
+When selecting a trusted `[workspace.<slug>]` overlay by repository root,
+thegn SHALL use only a valid UTF-8 basename for the legacy slug. A root whose
+basename is not valid UTF-8 SHALL select no legacy overlay, so lossy path
+conversion cannot alias a trusted block. A registry path containing the Unicode
+replacement character SHALL be refused because it may be a lossy rendering of
+different filesystem bytes. An explicit path binding remains subject to the
+configured path matching rules when the path is representable without loss.
+When both the binding and checkout root exist, path matching SHALL compare
+their canonical paths; if either cannot be canonicalized, matching SHALL fall
+back to the lexical or repository-aware comparison.
+
+#### Scenario: Non-UTF-8 basename cannot select an ASCII overlay
+
+- **WHEN** a repository root has a basename containing invalid UTF-8 bytes and
+  a trusted overlay exists for its lossy ASCII spelling
+- **THEN** no trusted legacy overlay is selected for that repository
+
+#### Scenario: Lossy registry path cannot select an overlay
+
+- **WHEN** a repository is resolved from a registry path containing the Unicode
+  replacement character
+- **THEN** the overlay is refused before any trusted block is selected
+
+### Requirement: Legacy workspace keys cannot select root-scoped authority
+
+A trusted `[workspace.<key>]` block without an explicit `repo_path` binding
+SHALL NOT grant root-scoped policy. Root-based consumers SHALL refuse such a
+legacy block visibly and apply none of its trusted policy. Key-only display
+consumers may continue to read legacy presentation settings. An explicit path
+binding is a migration bridge; canonical path-plus-origin identity and shared
+config-generation admission remain outstanding.
+
+#### Scenario: Two same-named checkouts cannot share a legacy policy block
+
+- **WHEN** two distinct checkouts have the same basename and a trusted block
+  exists only under that legacy basename
+- **THEN** neither root-scoped lookup applies the block, and each reports that
+  the block needs an explicit checkout binding
+
+#### Scenario: Explicit path binding selects only its checkout
+
+- **WHEN** a trusted block has an explicit `repo_path` for one checkout and a
+  second checkout has the same basename
+- **THEN** only the bound checkout selects the block, and the other checkout
+  refuses it as bound elsewhere
+
+#### Scenario: Explicit path binding follows a symlink to the checkout
+
+- **WHEN** a trusted block's `repo_path` reaches a checkout through a symlink
+- **THEN** the checkout selects the block by canonical path identity
+
 ### Requirement: One-repository workspace presentation uses project vocabulary
 
 Sidebar chrome, palette/action labels, prompts, menus, help, configuration
@@ -250,3 +413,94 @@ with diagnostics excluded from machine-readable output.
 - **WHEN** a compatibility alias is used with machine-readable output
 - **THEN** the documented JSON schema/fields are unchanged and no warning is
   mixed into the JSON stream
+
+### Requirement: Merged worktree pruning skips missing or broken worktrees
+
+`thegn wt prune --merged` SHALL continue when a Git-registered worktree's
+directory is missing or its Git facts cannot be read, and report that worktree
+in `skipped` with a reason (`missing` or `broken: …`). This SHALL apply to
+dry-run and apply output, including JSON output.
+
+#### Scenario: Registered worktree directory is gone
+
+- **WHEN** `thegn wt prune --merged` encounters a registered worktree whose
+  directory no longer exists
+- **THEN** the worktree is skipped with reason `missing`, remaining worktrees
+  are processed, and the command does not fail for the missing directory
+
+#### Scenario: Registered worktree has broken Git metadata
+
+- **WHEN** `thegn wt prune --merged` cannot read Git facts for an existing
+  registered worktree directory
+- **THEN** the worktree is skipped with a `broken` reason, remaining worktrees
+  are processed, and the command does not fail for that worktree
+
+### Requirement: Worktree pruning classifies cherry-aware branch state
+
+`thegn wt prune --merged` SHALL classify each existing candidate branch as
+`ancestor`, `patch-equivalent`, `empty`, `unique`, or `unknown` (and as
+`contained` when `--contained` is enabled), and report the
+class in human and JSON inventory output. `--cherry` SHALL allow removal of
+patch-equivalent and empty branches in addition to ancestors. `--contained`
+SHALL independently allow a branch whose merged tree matches the target or a
+local ref already merged into it. Without either option, only ancestors are eligible. Patch classification SHALL be bounded
+to 256 branch-only commits; branches without a merge base or above that limit
+SHALL be `unknown`. Before removal, the command SHALL recheck the classification
+and existing safety guards, including clean state, live processes, provider
+sandbox binding, and branch-tip stability.
+
+#### Scenario: Cherry-picked branch is classified and optionally removed
+
+- **WHEN** every commit unique to a branch has a patch-equivalent commit in
+  the target
+- **THEN** the worktree is classified `patch-equivalent` and is eligible for
+  removal only when `--cherry` is set
+
+#### Scenario: Squash merge is not reported as merged
+
+- **WHEN** a multi-commit branch is squash-merged into the target
+- **THEN** the branch is classified `unique` or `unknown`, never
+  `patch-equivalent` based only on the combined squash commit
+
+#### Scenario: Empty and unbounded branches are reported honestly
+
+- **WHEN** a branch tip equals the target, has no merge base, or exceeds the
+  bounded unique-commit limit
+- **THEN** it is classified `empty`, `unknown`, or `unknown`, respectively
+
+### Requirement: Worktree pruning recognizes contained trees and missing rows
+
+`thegn wt prune --merged --contained` SHALL allow a branch when merging its tip
+into the target or a local branch already merged into the target produces the
+same tree as that containing ref, and SHALL report the containing ref.
+`thegn wt prune --missing` (alias `--orphaned`) SHALL offer missing local
+worktree database rows for removal. Remote and provider rows SHALL remain and
+report why they were skipped.
+
+#### Scenario: Branch changes are present through an integration branch
+
+- **WHEN** a branch's changes are present in a local integration branch whose
+  tip is merged into the target
+- **THEN** `--contained` classifies it as contained and identifies that ref
+
+#### Scenario: Missing local row is pruned safely
+
+- **WHEN** `--missing --apply` encounters a local database row with no folder
+- **THEN** it removes the stale row while leaving its branch intact
+
+### Requirement: Dirty stale worktrees preserve changes before pruning
+
+`thegn wt prune --stale-days N` SHALL require `--wip`. With both options, a
+dirty worktree recorded at least N days old SHALL be committed on its own
+branch as `wip: preserved before prune` before removal. Pruning SHALL retain
+branches by default. `--delete-branch` opts into deletion, except that a branch
+holding a newly preserved WIP commit SHALL be retained so the commit stays reachable.
+
+`--missing` SHALL remove only the stale local database row and path-keyed
+caches after revalidating confirmed absence, row identity, provider binding and
+cleanup holds. Any surviving Git worktree registration and its branch remain.
+
+#### Scenario: Old dirty worktree is preserved
+
+- **WHEN** `--wip --stale-days N --apply` prunes an old dirty worktree
+- **THEN** its uncommitted changes are committed before the folder is removed

@@ -25,6 +25,9 @@
 #   cpu-sample.sh [--scenario idle|steady-workload|soak|soak-daemon] [--bin PATH]
 #                 [--worktrees N] [--dirty N] [--settle-ms MS] [--window-ms MS]
 #                 [--ceiling CORES] [--record] [--json] [--baseline-dir DIR]
+#                 [--wake-ceiling WAKES_PER_S]
+#                 [--context-switch-ceiling SWITCHES_PER_S]
+#                 [--db-write-ceiling WAL_UPDATES_PER_WINDOW]
 #                 [--zombie-ceiling N] [--child-growth-ceiling N]
 #                 [--fd-growth-ceiling N] [--thread-growth-ceiling N]
 #                 [--syscr-rate-ceiling N] [--db-fd-ceiling N]
@@ -39,6 +42,8 @@
 
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=test/perf/lib/thread-growth-ceiling.sh disable=SC1091
+source "$HERE/lib/thread-growth-ceiling.sh"
 
 # Two sampling backends, because the 0%-idle invariant is the hardest contract
 # this project has and "unmeasured on that platform" is not a state it should be
@@ -83,6 +88,9 @@ WINDOW_MS=8000 # long enough to average the dashboard's 4s sysinfo cadence
 # pre-warmed dashboard collector; a true event-loop spin regression would be
 # 0.5-1.5 cores, far past this. Tighten once the dashboard poll is visibility-gated.
 CEILING=0.12
+WAKE_CEILING=""
+CONTEXT_SWITCH_CEILING=""
+DB_WRITE_CEILING=""
 # Resource ceilings. FIXED guards like CEILING, never baseline-derived: a
 # regressed baseline must not be able to raise the bar on a leak.
 #
@@ -101,6 +109,9 @@ CHILD_GROWTH_CEILING=4
 # Measured on a 14-worktree fixture: +2 over an 8s window, +1 over 45s — churn,
 # not accumulation (a real leak would scale with the window, not shrink).
 FD_GROWTH_CEILING=8
+# General host growth is small and remains fixed. The daemon's Tokio pool can
+# lazily add one worker per available CPU as pane traffic reaches it, so its
+# ceiling is derived from the online CPU count below.
 THREAD_GROWTH_CEILING=2
 # Absolute ceilings across the window (the incident: 74 descriptors on thegn.db
 # and its WAL, threads 53 -> 71 in 10 s). Measured on 2026-10-20 (release,
@@ -145,6 +156,7 @@ SPAWN_STRACE_FLAGS="-f -qq --seccomp-bpf -ttt -s 4096 -e signal=none -e trace=ex
 RECORD=0
 JSON_ONLY=0
 BASELINE_DIR="$HERE/baselines"
+THREAD_GROWTH_CEILING_GIVEN=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -176,6 +188,18 @@ while [ $# -gt 0 ]; do
     CEILING="$2"
     shift 2
     ;;
+  --wake-ceiling)
+    WAKE_CEILING="$2"
+    shift 2
+    ;;
+  --context-switch-ceiling)
+    CONTEXT_SWITCH_CEILING="$2"
+    shift 2
+    ;;
+  --db-write-ceiling)
+    DB_WRITE_CEILING="$2"
+    shift 2
+    ;;
   --zombie-ceiling)
     ZOMBIE_CEILING="$2"
     shift 2
@@ -190,6 +214,7 @@ while [ $# -gt 0 ]; do
     ;;
   --thread-growth-ceiling)
     THREAD_GROWTH_CEILING="$2"
+    THREAD_GROWTH_CEILING_GIVEN=1
     shift 2
     ;;
   --syscr-rate-ceiling)
@@ -231,6 +256,12 @@ while [ $# -gt 0 ]; do
     ;;
   esac
 done
+
+# A Tokio worker can be created lazily for each available CPU. Use the host's
+# online CPU count as the daemon growth ceiling unless a caller explicitly
+# supplies one. This is intentionally scoped to the daemon gate below.
+THREAD_GROWTH_CEILING="$(perf_thread_growth_ceiling "$SCENARIO" \
+  "$THREAD_GROWTH_CEILING_GIVEN" "$THREAD_GROWTH_CEILING")"
 
 SPAWN_ENABLED=0
 SPAWN_JSON="null"
@@ -275,6 +306,10 @@ release) BUILD=release ;;
 debug) BUILD=debug ;;
 *) BUILD=unknown ;;
 esac
+if { [ -n "$CONTEXT_SWITCH_CEILING" ] || [ -n "$DB_WRITE_CEILING" ]; } && [ "$SAMPLER" != proc ]; then
+  echo 'FAIL: context-switch and WAL write gates require Linux procfs' >&2
+  exit 1
+fi
 
 CLK_TCK="$(getconf CLK_TCK 2>/dev/null || echo 100)"
 GIT_SHA="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo unknown)"
@@ -424,6 +459,9 @@ if [ "$SCENARIO" = soak-daemon ]; then
   FRAME_BUDGET_US=16000
   LOG_ENV="THEGN_PERF=1 THEGN_PERF_INTERVAL_MS=1000 THEGN_PERF_WAKE_LIMIT=$WAKE_LIMIT THEGN_FRAME_BUDGET_US=$FRAME_BUDGET_US THEGN_LOG=thegn::perf=info,thegn::input=debug"
 fi
+if [ -n "$WAKE_CEILING" ]; then
+  LOG_ENV='THEGN_PERF=1 THEGN_PERF_INTERVAL_MS=2000 THEGN_LOG=thegn::perf=info,thegn::hydrate=debug'
+fi
 
 # Resolve and configure the isolated daemon socket before the UI starts: config
 # is read once at startup, and the UI must see the same path the harness binds.
@@ -486,7 +524,7 @@ WORKTREES_COLLECTED=0
 VERIFY_POLLS=$(((SETTLE_MAX_MS + 199) / 200))
 for _ in $(seq 1 "$VERIFY_POLLS"); do
   if [ -f "$LOG_FILE" ] && awk -v expected="$EXPECTED_WORKTREES" \
-    'index($0, "sidebar status collected") && match($0, "(^|[[:space:]])worktrees=" expected "([[:space:]]|$)") { found = 1 } END { exit !found }' \
+    'index($0, "sidebar status collected") && match($0, "(^|[[:space:]])(worktrees|considered)=" expected "([[:space:]]|$)") { found = 1 } END { exit !found }' \
     "$LOG_FILE"; then
     WORKTREES_COLLECTED="$EXPECTED_WORKTREES"
     break
@@ -501,7 +539,29 @@ if [ "$WORKTREES_COLLECTED" != "$EXPECTED_WORKTREES" ]; then
   fi
   exit 1
 fi
+# THE-2778 bounds sidebar hydration to two actual scans. The collection log is
+# emitted once per hydration and is already enabled by the isolated verify run.
+if ! awk '
+  index($0, "sidebar status collected") {
+    if (match($0, /scanned=[0-9]+/)) {
+      n = substr($0, RSTART + 8, RLENGTH - 8) + 0
+      if (n > 2) failed = 1
+      seen++
+    } else {
+      failed = 1
+    }
+  }
+  END { if (failed || seen == 0) exit 1 }
+' "$LOG_FILE"; then
+  perf_stop_process_group "$VERIFY_LAUNCHER" "$VERIFY_PIDFILE"
+  echo "FAIL: sidebar hydration scanned more than 2 worktrees or had no scan count in $LOG_FILE" >&2
+  exit 1
+fi
 perf_stop_process_group "$VERIFY_LAUNCHER" "$VERIFY_PIDFILE"
+MEASURE_LOG_LINE_START=0
+if [ -n "$WAKE_CEILING" ] && [ -f "$LOG_FILE" ]; then
+  MEASURE_LOG_LINE_START="$(wc -l <"$LOG_FILE")"
+fi
 if [ "$SPAWN_ENABLED" = 1 ] && [ "$SAMPLER" = proc ]; then
   # `$1`/`$@` are the bash -c positionals passed after `$0`, not outer values.
   # shellcheck disable=SC2016
@@ -528,7 +588,7 @@ if [ -n "$TIMEOUT_BIN" ]; then
   if [ "$WORKLOAD" = 1 ]; then
     # shellcheck disable=SC2016 # $0/$1 expand in the inner bash, not here
     "$TIMEOUT_BIN" "${DEADLINE_S}s" bash -c 'source "$0"; pty_run "$1"' \
-      "$HERE/../lib/pty.sh" "$INNER" <"$FIFO" >/dev/null 2>&1 &
+      "$HERE/../lib/pty.sh" "$INNER" < <(cat "$FIFO") >/dev/null 2>&1 &
   else
     # shellcheck disable=SC2016 # $0/$1 expand in the inner bash, not here
     "$TIMEOUT_BIN" "${DEADLINE_S}s" bash -c 'source "$0"; pty_run "$1"' \
@@ -539,7 +599,7 @@ else
   # own, so we lose only the belt-and-braces deadline.
   if [ "$WORKLOAD" = 1 ]; then
     # shellcheck disable=SC2016 # $0/$1 expand in the inner bash, not here
-    bash -c 'source "$0"; pty_run "$1"' "$HERE/../lib/pty.sh" "$INNER" <"$FIFO" >/dev/null 2>&1 &
+    bash -c 'source "$0"; pty_run "$1"' "$HERE/../lib/pty.sh" "$INNER" < <(cat "$FIFO") >/dev/null 2>&1 &
   else
     # shellcheck disable=SC2016 # $0/$1 expand in the inner bash, not here
     bash -c 'source "$0"; pty_run "$1"' "$HERE/../lib/pty.sh" "$INNER" </dev/null >/dev/null 2>&1 &
@@ -740,6 +800,9 @@ proc_threads() { # $1 = pid -> live thread count
   [ "$n" -gt 0 ] || return 1
   printf '%d' "$n"
 }
+
+# shellcheck source=test/perf/lib/thread-stability.sh disable=SC1091
+source "$HERE/lib/thread-stability.sh"
 
 # Read-syscall COUNT, not bytes. The runaway instance had made 4.5 TB of `rchar`
 # against 0.6 MB/s of real disk — i.e. it was re-reading the page cache, which
@@ -982,10 +1045,11 @@ THREAD_TABLE=""
 # Absent on darwin: none of these counters has a procfs-free equivalent, and
 # reporting an invented zero would read as "no leak" rather than "not measured".
 RES_JSON="null"
-# Same rule for memory: `ps -o rss=` is not part of the darwin branch's sample,
-# so an unmeasured RSS reports null rather than a fabricated zero.
+# RSS is sampled on both platforms. The Linux path uses procfs and the Darwin
+# path uses `ps -o rss=` through `proc_rss_kb` below.
 RSS_HOST_JSON="null"
 RSS_DAEMON_JSON="null"
+PERF_LOG_LINE_START=0
 
 if [ "$SAMPLER" = proc ]; then
   RESOURCE_SAMPLE_FAIL=0
@@ -1029,6 +1093,10 @@ if [ "$SAMPLER" = proc ]; then
     RESOURCE_SAMPLE_FAIL=1
     J0=0
   }
+  PERF_LOG_LINE_START=0
+  if [ -n "$WAKE_CEILING" ] && [ -f "$LOG_FILE" ]; then
+    PERF_LOG_LINE_START="$(wc -l <"$LOG_FILE")"
+  fi
   # Resources at window start — AFTER the settle, so hydration and the lazy opens
   # it triggers are already accounted and any growth from here is accumulation.
   SAMPLE0="$(res_sample "$PID")" || {
@@ -1069,6 +1137,15 @@ if [ "$SAMPLER" = proc ]; then
     fi
   fi
   if [ -n "$DPID" ] && [ "$DAEMON_SAMPLE_FAIL" = 0 ]; then
+    # Tokio's multi-thread runtime creates workers lazily as the first pane
+    # traffic arrives. The UI has its own quiescence settle, but daemon startup
+    # is independent; comparing its first-traffic workers to an earlier count
+    # falsely labels pool warm-up as thread growth. Start its growth window only
+    # after five equal one-second samples. If it keeps changing for 20 seconds,
+    # proceed anyway so a genuine ongoing leak remains visible to the gate.
+    if ! perf_wait_thread_count_stable "$DPID" 5 20 1; then
+      echo 'note: daemon thread count did not stabilize within 20s; measuring growth from the latest count' >&2
+    fi
     DSTART0="$DAEMON_STARTTIME"
     DSTART_SAMPLE="$(res_sample "$DPID")" || DSTART_SAMPLE=""
     DPID_AFTER_SAMPLE="$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)"
@@ -1135,7 +1212,19 @@ if [ "$SAMPLER" = proc ]; then
     rss_peak_sampler "$DPID" "$RSS_SAMPLES" "$PERF_TMP/rss.daemon.peak" &
     RSS_DAEMON_JOB=$!
   fi
+  IDLE_IO_JSON='null'
+  if [ -n "$CONTEXT_SWITCH_CEILING" ] || [ -n "$DB_WRITE_CEILING" ]; then
+    python3 "$HERE/idle-io-sample.py" "$PID" "$XDG_STATE_HOME/thegn/thegn.db" "$WINDOW_S" \
+      >"$PERF_TMP/idle-io.json" &
+    IDLE_IO_JOB=$!
+  fi
   sleep "$WINDOW_S"
+  if [ -n "${IDLE_IO_JOB:-}" ]; then
+    wait "$IDLE_IO_JOB"
+    IDLE_IO_JSON="$(cat "$PERF_TMP/idle-io.json")"
+    CONTEXT_SWITCH_RATE="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["context_switches_per_s"])' <<<"$IDLE_IO_JSON")"
+    DB_WRITE_COUNT="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["wal_updates"])' <<<"$IDLE_IO_JSON")"
+  fi
   # A process that died inside the window measured nothing: its counters read
   # back as zero/negative and would pass every ceiling. Fail every scenario, not
   # only the spawn-rate one.
@@ -1384,9 +1473,29 @@ else
   # /usr/bin/top explicitly: nix profiles on macOS can shadow `top` with procps'
   # Linux build, which has neither `-l` nor these `-stats`.
   sleep "$(awk "BEGIN{print $SETTLE_MS/1000}")"
+  if [ -n "$WAKE_CEILING" ] && [ -f "$LOG_FILE" ]; then
+    PERF_LOG_LINE_START="$(wc -l <"$LOG_FILE")"
+  fi
+  # Sample RSS across the same settled window. proc_rss_kb uses `ps -o rss=`
+  # when procfs is unavailable, preserving the harness's peak-over-window
+  # semantics on macOS too.
+  RSS_SAMPLES="$(awk "BEGIN{ n = int(($WINDOW_MS + 999) / 1000); print (n < 1 ? 1 : n) }")"
+  rss_peak_sampler "$PID" "$RSS_SAMPLES" "$PERF_TMP/rss.host.peak" &
+  RSS_HOST_JOB=$!
+  if [ "$SCENARIO" = soak-daemon ] && [ -n "${DAEMON_LAUNCHER:-}" ]; then
+    DPID="$DAEMON_LAUNCHER"
+    rss_peak_sampler "$DPID" "$RSS_SAMPLES" "$PERF_TMP/rss.daemon.peak" &
+    RSS_DAEMON_JOB=$!
+  fi
   PCT="$(/usr/bin/top -l 2 -s "$(awk "BEGIN{printf \"%d\", ($WINDOW_S + 0.5)}")" \
     -pid "$PID" -stats cpu 2>/dev/null |
     awk '/^%CPU/ { seen = 1; next } seen && NF { last = $1 } END { print last }')"
+  wait "$RSS_HOST_JOB" 2>/dev/null || true
+  RSS_HOST_JSON="$(cat "$PERF_TMP/rss.host.peak" 2>/dev/null || echo null)"
+  if [ -n "${RSS_DAEMON_JOB:-}" ]; then
+    wait "$RSS_DAEMON_JOB" 2>/dev/null || true
+    RSS_DAEMON_JSON="$(cat "$PERF_TMP/rss.daemon.peak" 2>/dev/null || echo null)"
+  fi
   [ -n "$PCT" ] || PCT=0
   # Same rule as the /proc path: a process that died inside the window measured
   # nothing (top prints a stale/zero sample), so fail rather than report it.
@@ -1395,6 +1504,24 @@ else
     SPAWN_FAIL=1
   fi
   CORES_TOTAL="$(awk "BEGIN{printf \"%.4f\", $PCT/100}")"
+fi
+
+WAKE_RATE_MAX="null"
+WAKE_ROLLUPS=0
+if [ -n "$WAKE_CEILING" ]; then
+  WAKE_STATS="$(tail -n +$((PERF_LOG_LINE_START + 1)) "$LOG_FILE" | awk '
+    index($0, "perf rollup") && match($0, /wakes_per_s=[0-9.]+/) {
+      rate = substr($0, RSTART + 12, RLENGTH - 12) + 0
+      if (count == 0 || rate > max) max = rate
+      count++
+    }
+    END { if (count > 0) printf "%d %.3f", count, max; else print "0 0" }
+  ')"
+  read -r WAKE_ROLLUPS WAKE_RATE_MAX <<<"$WAKE_STATS"
+  if [ "$WAKE_ROLLUPS" -eq 0 ]; then
+    echo 'FAIL: no event-loop wakeup rollup was emitted during the idle window' >&2
+    exit 1
+  fi
 fi
 
 # Every measurement is taken. Stop the subscriber before the UI it observes, then
@@ -1408,6 +1535,21 @@ if [ "$WORKLOAD" = 1 ]; then
   exec 3>&-
 fi
 perf_stop_process_group "$LAUNCHER" "$PIDFILE"
+if [ -n "$WAKE_CEILING" ] && ! tail -n +$((MEASURE_LOG_LINE_START + 1)) "$LOG_FILE" | awk '
+  index($0, "sidebar status collected") {
+    if (match($0, /scanned=[0-9]+/)) {
+      n = substr($0, RSTART + 8, RLENGTH - 8) + 0
+      if (n > 2) failed = 1
+      seen++
+    } else {
+      failed = 1
+    }
+  }
+  END { if (failed || seen == 0) exit 1 }
+'; then
+  echo 'FAIL: measured sidebar hydration scanned more than 2 worktrees or had no scan count' >&2
+  exit 1
+fi
 # Stop the daemon this run started. It lives in an isolated state dir, so a
 # leaked one would not corrupt anything — but it WOULD sit on a socket under a
 # temp dir the EXIT trap is about to delete, and outlive every future run.
@@ -1485,6 +1627,12 @@ if [ "$NATIVE_VIEWS_FAIL" != 0 ]; then
   NATIVE_VIEWS_JSON='{"status":"failed","topics":["sidebar","selected-panel:git"],"fresh":false}'
 fi
 RESULT="{\"scenario\":\"$SCENARIO\",\"build\":\"$BUILD\",\"worktrees\":$WORKTREES,\"worktrees_collected\":$WORKTREES_COLLECTED,\"window_ms\":$WINDOW_MS,\"settle_used_ms\":${SETTLE_USED_MS:-$SETTLE_MS},\"cores_total\":$CORES_TOTAL,\"rss_host_kb\":$RSS_HOST_JSON,\"rss_daemon_kb\":$RSS_DAEMON_JSON,\"threads\":$THREAD_JSON,\"resources\":$RES_JSON,\"spawn_rate\":$SPAWN_JSON,\"native_views\":$NATIVE_VIEWS_JSON,\"idle_wakes\":${WAKE_PROOF_JSON:-null},\"input\":$INPUT_JSON,\"git_sha\":\"$GIT_SHA\",\"host_tag\":\"$HOST_TAG\"}"
+if [ -n "$WAKE_CEILING" ]; then
+  RESULT="${RESULT%\}} ,\"wakes_per_s_max\":$WAKE_RATE_MAX,\"wake_rollups\":$WAKE_ROLLUPS,\"wake_ceiling\":$WAKE_CEILING}"
+fi
+if [ -n "$CONTEXT_SWITCH_CEILING" ] || [ -n "$DB_WRITE_CEILING" ]; then
+  RESULT="${RESULT%\}} ,\"context_switches_per_s\":$CONTEXT_SWITCH_RATE,\"wal_updates\":$DB_WRITE_COUNT}"
+fi
 
 BASELINE="$BASELINE_DIR/$HOST_TAG.$SCENARIO.json"
 if [ "$RECORD" = 1 ]; then
@@ -1499,6 +1647,12 @@ else
   echo "input: $INPUT_JSON"
   echo "binary=$BIN_ABS"
   echo "cores_total=$CORES_TOTAL  (host=$HOST_TAG sha=$GIT_SHA)"
+  if [ -n "$WAKE_CEILING" ]; then
+    echo "wakes_per_s_max=$WAKE_RATE_MAX rollups=$WAKE_ROLLUPS ceiling=$WAKE_CEILING"
+  fi
+  if [ -n "$CONTEXT_SWITCH_CEILING" ] || [ -n "$DB_WRITE_CEILING" ]; then
+    echo "context_switches_per_s=$CONTEXT_SWITCH_RATE ceiling=${CONTEXT_SWITCH_CEILING:-unset}; wal_updates=$DB_WRITE_COUNT ceiling=${DB_WRITE_CEILING:-unset}"
+  fi
   echo "top threads (cores comm tid):"
   if [ -n "$THREAD_TABLE" ]; then
     printf '%s' "$THREAD_TABLE" | sort -rn | head -8 | sed 's/^/  /'
@@ -1566,6 +1720,21 @@ if [ "$SCENARIO" = idle ] && [ "$BUILD" != debug ]; then
     exit 2
   fi
 fi
+if [ -n "$WAKE_CEILING" ] && [ "$BUILD" != debug ]; then
+  if awk "BEGIN{exit !($WAKE_RATE_MAX > $WAKE_CEILING)}"; then
+    echo "FAIL: idle wakes_per_s_max=$WAKE_RATE_MAX exceeds ceiling=$WAKE_CEILING" >&2
+    exit 2
+  fi
+fi
+if [ -n "$CONTEXT_SWITCH_CEILING" ] && [ "$BUILD" != debug ] &&
+  awk "BEGIN{exit !($CONTEXT_SWITCH_RATE > $CONTEXT_SWITCH_CEILING)}"; then
+  echo "FAIL: client context switches/s=$CONTEXT_SWITCH_RATE exceeds ceiling=$CONTEXT_SWITCH_CEILING" >&2
+  exit 2
+fi
+if [ -n "$DB_WRITE_CEILING" ] && [ "$BUILD" != debug ] && [ "$DB_WRITE_COUNT" -gt "$DB_WRITE_CEILING" ]; then
+  echo "FAIL: WAL updates=$DB_WRITE_COUNT exceeds settled-window ceiling=$DB_WRITE_CEILING" >&2
+  exit 2
+fi
 
 # Resource ceilings. These assert on every procfs scenario, not just `idle`: a
 # leak under a workload is still a leak, and `steady-workload` is where the diff
@@ -1584,8 +1753,10 @@ if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
     "children accumulating across a settled window"
   res_check fd_growth "$FD_GROWTH" "$FD_GROWTH_CEILING" \
     "descriptors accumulating across a settled window (db $FDDB0->$FDDB1, procfs $FDPR0->$FDPR1, sock $FDSK0->$FDSK1, pipe $FDPI0->$FDPI1)"
-  res_check thread_growth "$THREAD_GROWTH" "$THREAD_GROWTH_CEILING" \
-    "threads accumulating across a settled window (THE-448 leaks one per launch)"
+  if [ "$SCENARIO" != soak-daemon ]; then
+    res_check thread_growth "$THREAD_GROWTH" "$THREAD_GROWTH_CEILING" \
+      "host threads accumulating across a settled window (THE-448 leaks one per launch)"
+  fi
   res_check db_fds "$((FDDB0 > FDDB1 ? FDDB0 : FDDB1))" "$DB_FD_CEILING" \
     "thegn.db descriptors (main + WAL + shm) over the absolute ceiling (THE-700: 74 in the incident)"
   res_check thread_peak "$THREAD_PEAK" "$THREAD_PEAK_CEILING" \
@@ -1627,7 +1798,7 @@ PY
         "descriptors accumulating in daemon child processes"
     fi
     res_check daemon_thread_growth "$((${DTH1:-0} - ${DTH0:-0}))" "$THREAD_GROWTH_CEILING" \
-      "daemon threads accumulating across a settled window"
+      "daemon threads accumulating beyond the online-CPU worker allowance across a settled window"
     res_check daemon_db_fds "$((${DFDDB0:-0} > ${DFDDB1:-0} ? ${DFDDB0:-0} : ${DFDDB1:-0}))" "$DB_FD_CEILING" \
       "daemon thegn.db descriptors over the absolute ceiling"
   elif [ "$SCENARIO" = soak-daemon ]; then

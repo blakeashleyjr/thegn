@@ -90,7 +90,9 @@ requested (waiting for forge confirmation), and auto-merge armed separately.
 If a later poll confirms a requested merge at the same head, the row records
 `merged (confirmed on a later poll)` and the drain counts it as merged. A merge
 at a different head, or one not requested by thegn, is recorded as merged on
-the forge but is not counted as a thegn merge.
+the forge but is not counted as a thegn merge. Server merge-queue acceptance
+appears under `queued`; an ambiguous response appears under `merge_unknown`.
+Neither is included in `merged`, which contains confirmed completions only.
 
 Before a merge, CI rerun or agent dispatch, the PR queue re-attests a bound
 checkout and distinguishes a missing checkout from one Git could not read. A

@@ -14,6 +14,8 @@ struct Observations {
     daemon: Vec<u64>,
     containers: Vec<u64>,
     container_wakes: Vec<bool>,
+    stats: Vec<u64>,
+    stats_wakes: usize,
 }
 
 struct FixtureIo {
@@ -22,6 +24,7 @@ struct FixtureIo {
     finished: mpsc::SyncSender<()>,
     observed: Arc<Mutex<Observations>>,
     demand: Arc<std::sync::atomic::AtomicU8>,
+    stats_demand: Arc<std::sync::atomic::AtomicBool>,
     container_changed: Arc<std::sync::atomic::AtomicBool>,
     tick: u64,
 }
@@ -70,8 +73,14 @@ impl TickerIo for FixtureIo {
     fn connection_recovery_due(&self) -> bool {
         false
     }
+    fn stats_demand(&self) -> bool {
+        self.stats_demand.load(Ordering::Relaxed)
+    }
     fn send_stats_if_due(&mut self) -> Result<bool, ()> {
-        Ok(false)
+        let mut observed = self.observed.lock().unwrap();
+        observed.stats.push(self.tick);
+        observed.stats_wakes = observed.stats_wakes.saturating_add(1);
+        Ok(true)
     }
     fn container_demand(&self) -> ContainerDemand {
         ContainerDemand::from_signal(self.demand.load(Ordering::Relaxed))
@@ -102,6 +111,7 @@ struct Fixture {
     observed: Arc<Mutex<Observations>>,
     wakes: Arc<std::sync::atomic::AtomicUsize>,
     demand: Arc<std::sync::atomic::AtomicU8>,
+    stats_demand: Arc<std::sync::atomic::AtomicBool>,
     container_changed: Arc<std::sync::atomic::AtomicBool>,
     events: Vec<(u64, &'static str)>,
     tick: u64,
@@ -115,6 +125,7 @@ impl Fixture {
         let observed = Arc::new(Mutex::new(Observations::default()));
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let demand = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let stats_demand = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let container_changed = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let notify = wakes.clone();
         // Exactly the config-to-effective-cadence projection used by the live
@@ -129,6 +140,7 @@ impl Fixture {
                 finished,
                 observed: observed.clone(),
                 demand: demand.clone(),
+                stats_demand: stats_demand.clone(),
                 container_changed: container_changed.clone(),
                 tick: 0,
             },
@@ -145,6 +157,7 @@ impl Fixture {
             observed,
             wakes,
             demand,
+            stats_demand,
             container_changed,
             events: Vec::new(),
             tick: 0,
@@ -481,6 +494,22 @@ fn identical_container_snapshot_does_not_wake_but_a_change_does() {
 }
 
 #[test]
+fn idle_tick_schedules_no_new_wake() {
+    let mut fixture = Fixture::start(&configured());
+    fixture.advance_to(1);
+
+    assert!(
+        fixture.events.is_empty(),
+        "an idle slot schedules no refresh"
+    );
+    assert_eq!(
+        fixture.wakes.load(Ordering::Relaxed),
+        0,
+        "an idle slot does not pulse the event-loop waker"
+    );
+}
+
+#[test]
 fn adversarial_cadences_keep_the_running_shared_ticker_delivering_unrelated_work() {
     for value in [1u64 << 61, u64::MAX] {
         for family in ["ci", "prq", "calendar-global", "calendar-account", "all"] {
@@ -544,7 +573,7 @@ fn disabled_optional_cadences_remain_silent_in_the_running_shared_ticker() {
     }
     assert_eq!(ticker.ticks("pr"), [40, 80, 120]);
     assert_eq!(ticker.ticks("clock"), [120]);
-    assert_eq!(ticker.ticks("issues"), [120]);
+    assert!(ticker.ticks("issues").is_empty());
     ticker.finish();
 }
 
@@ -559,7 +588,7 @@ fn startup_and_periodic_requests_coalesce_in_the_running_shared_ticker() {
     assert!(!ticker.ticks("fetch").contains(&STARTUP_FETCH_SLOT));
     assert_eq!(ticker.ticks("prq"), [30, 60, 90, 120]);
     assert_eq!(ticker.ticks("calendar"), [120]);
-    assert_eq!(ticker.ticks("issues"), [120]);
+    assert!(ticker.ticks("issues").is_empty());
     assert!(!ticker.ticks("model").contains(&120));
     assert_eq!(ticker.ticks("pr"), [40, 80, 120]);
     ticker.finish();
@@ -594,11 +623,6 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
         fleet_every_slots: Some(10),
         pr_every_slots: 40,
     };
-    let middle = ScheduleConfig {
-        ci_every_slots: 3,
-        calendar_reminders: true,
-        ..old.clone()
-    };
     let new = ScheduleConfig {
         clock_period_secs: 2,
         ci_every_slots: 4,
@@ -632,6 +656,7 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
             finished,
             observed,
             demand: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            stats_demand: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             container_changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tick: 0,
         },
@@ -643,13 +668,69 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
         stop,
         worker: Some(worker),
     };
-    let mut owner =
-        crate::hydrate_schedule::ScheduleOwner::from_test(ticker, old, Arc::new(AtomicU64::new(1)));
-    // Two replacements before the worker's next boundary exercise the
-    // latest-value command slot and leave only generation 3 live.
-    owner.reconfigure_effective(middle);
-    owner.reconfigure_effective(new.clone());
-    owner.reconfigure_effective(new);
+    let mut owner = crate::hydrate_schedule::ScheduleOwner::from_test(
+        ticker,
+        old.clone(),
+        Arc::new(AtomicU64::new(1)),
+    );
+    // Exercise the same admission helper used after a successful host reload:
+    // a same-cadence Usage scope change still replaces the ticker generation,
+    // a cadence change advances it once, and an unchanged reload is a no-op.
+    let old_config = thegn_core::config::Config::default();
+    let mut usage_scope_configs = Vec::new();
+    let mut usage_scope_config = old_config.clone();
+    usage_scope_config.usage.allow_network = true;
+    usage_scope_configs.push(("network permission", usage_scope_config.clone()));
+    usage_scope_config
+        .usage
+        .profile_roots
+        .push("/synthetic/usage-root".into());
+    usage_scope_configs.push(("profile root", usage_scope_config.clone()));
+    usage_scope_config
+        .usage
+        .accounts
+        .push(thegn_core::usage::UsageAccount {
+            name: "synthetic".into(),
+            provider: "codex".into(),
+            dir: "/synthetic/account".into(),
+            ..Default::default()
+        });
+    usage_scope_configs.push(("account", usage_scope_config.clone()));
+    usage_scope_config
+        .usage
+        .providers
+        .push("synthetic-provider".into());
+    usage_scope_configs.push(("provider", usage_scope_config));
+
+    let mut cadence_config = usage_scope_configs.last().unwrap().1.clone();
+    cadence_config.ci.poll_interval_secs += 30;
+    let mut previous_usage = old_config.usage.clone();
+    for (label, scope_config) in &usage_scope_configs {
+        assert_eq!(
+            ScheduleConfig::from_config(&old_config),
+            ScheduleConfig::from_config(scope_config),
+            "{label} edit changed the effective ticker cadence"
+        );
+        owner.reconfigure_after_config_reload(
+            old.clone(),
+            &previous_usage,
+            &scope_config.usage,
+            false,
+        );
+        previous_usage.clone_from(&scope_config.usage);
+    }
+    assert_ne!(
+        ScheduleConfig::from_config(&usage_scope_configs.last().unwrap().1),
+        ScheduleConfig::from_config(&cadence_config),
+        "CI cadence edit did not change the effective ticker cadence"
+    );
+    owner.reconfigure_after_config_reload(
+        new.clone(),
+        &cadence_config.usage,
+        &cadence_config.usage,
+        true,
+    );
+    owner.reconfigure_after_config_reload(new, &cadence_config.usage, &cadence_config.usage, false);
     let stale = RefreshKind::Scheduled {
         generation: 1,
         kind: Box::new(RefreshKind::Ci { force: false }),
@@ -696,8 +777,8 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
         .collect()
     );
     assert!(
-        owner.is_current(3),
-        "unchanged effective schedule restarted"
+        owner.is_current(1 + usage_scope_configs.len() as u64 + 1),
+        "scope changes and cadence replacement must each advance exactly once"
     );
 
     // Disable all optional ticker classes while the same production worker is
@@ -934,6 +1015,38 @@ fn pr_cadence_follows_the_watch_interval() {
 }
 
 #[test]
+fn stats_worker_stays_idle_without_consumers_and_resumes_on_demand() {
+    let cfg = configured();
+    let mut ticker = Fixture::start(&cfg);
+    ticker.advance_to(4);
+    {
+        let observed = ticker.observed.lock().unwrap();
+        assert!(observed.stats.is_empty());
+        assert_eq!(observed.stats_wakes, 0);
+    }
+
+    ticker.stats_demand.store(true, Ordering::Relaxed);
+    ticker.advance_to(6);
+    {
+        let observed = ticker.observed.lock().unwrap();
+        assert_eq!(observed.stats, [5, 6]);
+        assert_eq!(observed.stats_wakes, 2);
+    }
+    ticker.finish();
+}
+
+#[test]
+fn idle_issue_refresh_cadence_is_bounded_to_twelve_passes_per_hour() {
+    let mut ticker = Fixture::start(&configured());
+    ticker.advance_to(7_200);
+    assert_eq!(
+        ticker.ticks("issues"),
+        (1..=12).map(|pass| pass * 600).collect::<Vec<_>>()
+    );
+    ticker.finish();
+}
+
+#[test]
 fn fleet_and_pr_slots_follow_a_live_reconfigure() {
     let base = ScheduleConfig::from_config(&configured());
     let armed = ScheduleConfig {
@@ -959,6 +1072,7 @@ fn fleet_and_pr_slots_follow_a_live_reconfigure() {
             finished,
             observed: Arc::new(Mutex::new(Observations::default())),
             demand: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            stats_demand: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             container_changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tick: 0,
         },

@@ -254,19 +254,23 @@ mod tests {
     }
 
     #[test]
-    fn due_selects_only_the_expired_and_keeps_order() {
+    fn sweep_removes_only_stale() {
         let now = 1_000_000;
         let entries = vec![
             e("fresh", now - 60),
-            e("stale", now - 2 * WEEK as i64),
             e("edge", now - WEEK as i64),
+            e("one-second-short", now - (WEEK as i64 - 1)),
+            e("oldest", now - 3 * WEEK as i64),
             e("alsofresh", now - (WEEK as i64 / 2)),
+            e("stale", now - 2 * WEEK as i64),
         ];
         let got: Vec<&str> = due(&entries, now, WEEK)
             .iter()
             .map(|x| x.branch.as_str())
             .collect();
-        assert_eq!(got, ["stale", "edge"]);
+        // The exact-boundary entry precedes an older expired entry in input;
+        // selection must keep input order rather than age-sort or collect early.
+        assert_eq!(got, ["edge", "oldest", "stale"]);
     }
 
     #[test]

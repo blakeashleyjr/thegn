@@ -1,6 +1,44 @@
 use super::*;
 
 #[test]
+fn mcp_terminal_search_is_opt_in_and_round_trips() {
+    let defaults = Config::default();
+    assert!(!defaults.mcp.terminal_search);
+
+    let enabled: Config = toml::from_str("[mcp]\nterminal_search = true\n").unwrap();
+    assert!(enabled.mcp.terminal_search);
+
+    let encoded = toml::to_string(&enabled).unwrap();
+    assert!(encoded.contains("terminal_search = true"));
+}
+
+#[test]
+fn agent_backends_parse_in_order_without_changing_single_backend_defaults() {
+    let legacy: Config = toml::from_str("[[agents]]\nname='legacy'\ncommand='claude'\n").unwrap();
+    assert!(legacy.agents[0].backends.is_empty());
+
+    let cfg: Config = toml::from_str(
+        "[[agents]]\nname='coder'\ncommand='claude'\n\
+         [[agents.backends]]\nname='pi'\nharness='pi'\nmodel='local/model'\n\
+         [agents.backends.env]\nPI_CODING_AGENT_DIR='~/.pi'\n\
+         [[agents.backends]]\nname='codex'\nharness='codex'\n",
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.agents[0]
+            .backends
+            .iter()
+            .map(|backend| backend.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["pi", "codex"]
+    );
+    assert_eq!(
+        cfg.agents[0].backends[0].env["PI_CODING_AGENT_DIR"],
+        "~/.pi"
+    );
+}
+
+#[test]
 fn forward_reverse_tunnel_caps_default_to_shipped_limits_and_parse() {
     let defaults = ForwardConfig::default();
     assert_eq!(defaults.reverse_max_connections, 256);
@@ -622,18 +660,20 @@ fn clipboard_defaults_are_on_with_a_10mib_cap() {
         !c.persist_registers,
         "copied text stays out of the DB by default"
     );
+    assert!(!c.allow_pane_writes, "pane clipboard writes are opt-in");
 }
 
 #[test]
 fn parses_clipboard_table() {
     let cfg: Config = toml::from_str(
-        "[clipboard]\nimage_paste = false\nmax_image_bytes = 2048\nremote_dir = \"/srv/drop\"\nkeep_hours = 6\n",
+        "[clipboard]\nimage_paste = false\nmax_image_bytes = 2048\nremote_dir = \"/srv/drop\"\nkeep_hours = 6\nallow_pane_writes = true\n",
     )
     .unwrap();
     assert!(!cfg.clipboard.image_paste);
     assert_eq!(cfg.clipboard.max_image_bytes, 2048);
     assert_eq!(cfg.clipboard.remote_dir, "/srv/drop");
     assert_eq!(cfg.clipboard.keep_hours, 6);
+    assert!(cfg.clipboard.allow_pane_writes);
     let on: Config = toml::from_str("[clipboard]\npersist_registers = true\n").unwrap();
     assert!(on.clipboard.persist_registers);
 }
@@ -1077,6 +1117,7 @@ fn workspace_sandbox_mounts_extend_global() {
     cfg.workspace.insert(
         slug,
         WorkspaceConfig {
+            repo_path: Some(dir.to_string_lossy().into_owned()),
             sandbox_mounts: vec!["~/datasets:ro".into()],
             ..Default::default()
         },
@@ -1263,6 +1304,20 @@ fn panel_sections_parse_and_default_empty() {
 }
 
 #[test]
+fn plain_terminal_panel_defaults_hidden_and_parses_modes() {
+    assert_eq!(
+        PanelConfig::default().plain_terminal,
+        PlainTerminalPanel::Hidden
+    );
+    let cfg: Config = toml::from_str("").unwrap();
+    assert_eq!(cfg.panel.plain_terminal, PlainTerminalPanel::Hidden);
+    let cfg: Config = toml::from_str("[panel]\nplain_terminal = \"collapsed\"\n").unwrap();
+    assert_eq!(cfg.panel.plain_terminal, PlainTerminalPanel::Collapsed);
+    let cfg: Config = toml::from_str("[panel]\nplain_terminal = \"shown\"\n").unwrap();
+    assert_eq!(cfg.panel.plain_terminal, PlainTerminalPanel::Shown);
+}
+
+#[test]
 fn panel_layout_hints_defaults_true_and_parses() {
     assert!(PanelConfig::default().layout_hints);
     let cfg: Config = toml::from_str("").unwrap();
@@ -1289,6 +1344,20 @@ fn panel_collapse_on_escape_defaults_true_and_parses() {
     // Explicit opt-out.
     let cfg: Config = toml::from_str("[panel]\ncollapse_on_escape = false\n").unwrap();
     assert!(!cfg.panel.collapse_on_escape);
+}
+
+#[test]
+fn update_check_defaults_on_and_parses() {
+    assert_eq!(UpdateConfig::default().check, None);
+    assert!(UpdateConfig::default().check_enabled(false));
+    assert!(!UpdateConfig::default().check_enabled(true));
+    let forced: Config = toml::from_str("[update]\ncheck = true\n").unwrap();
+    assert!(forced.update.check_enabled(true));
+    let defaults: Config = toml::from_str("").unwrap();
+    assert!(defaults.update.check_enabled(false));
+    let disabled: Config = toml::from_str("[update]\ncheck = false\n").unwrap();
+    assert!(!disabled.update.check_enabled(false));
+    assert!(!disabled.update.check_enabled(true));
 }
 
 #[test]
@@ -1467,6 +1536,95 @@ fn precedence_default_file_env_flag() {
     assert_eq!(c.picker, Picker::Select);
     // best-effort: test cleanup: scratch removal must never fail the test
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_precedence_matrix() {
+    // Pairwise checks for the preference cascade handled by Config::load_layered:
+    // defaults < file < environment < --set. Repo hints, worktree selection,
+    // and named-environment sandbox overlays have separate execution-resolver
+    // coverage below.
+    let cases = [
+        ("default/file", Some("file/"), None, None, "file/"),
+        ("default/env", None, Some("env/"), None, "env/"),
+        ("default/flag", None, None, Some("flag/"), "flag/"),
+        ("file/env", Some("file/"), Some("env/"), None, "env/"),
+        ("file/flag", Some("file/"), None, Some("flag/"), "flag/"),
+        ("env/flag", None, Some("env/"), Some("flag/"), "flag/"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+
+    for (pair, file_value, env_value, flag_value, expected) in cases {
+        let file_body = file_value
+            .map(|value| format!("branch_prefix = {value:?}\n"))
+            .unwrap_or_default();
+        std::fs::write(&file, file_body).unwrap();
+        let env = env_value
+            .map(|value| map_env(&[("THEGN_BRANCH_PREFIX", value)]))
+            .unwrap_or_default();
+        let flags = flag_value
+            .map(|value| vec![format!("branch_prefix={value}")])
+            .unwrap_or_default();
+
+        let config = Config::load_layered(&env, &flags, Some(file.clone()));
+        assert_eq!(config.branch_prefix, expected, "layer pair {pair}");
+    }
+}
+
+#[test]
+fn resolve_execution_env_repo_hint_worktree_pin_and_named_overlay() {
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join(".thegn.toml"), "env = \"repo\"\n").unwrap();
+    let config: Config = toml::from_str(
+        r#"
+        [sandbox]
+        network = "host"
+        default_env = "global"
+
+        [env.global.sandbox]
+        profile = "standard"
+
+        [env.repo.sandbox]
+        network = "none"
+
+        [env.worktree.sandbox]
+        network = "host"
+        profile = "sealed"
+        "#,
+    )
+    .unwrap();
+    let loc = crate::remote::GitLoc::Local(repo.path().to_path_buf());
+    let approvals = crate::config_resolve::Approvals::deny_all();
+
+    let (repo_selected, _) = config.resolve_env_with(
+        repo.path(),
+        &loc,
+        repo.path(),
+        &crate::sandbox_pin::EnvSelection::none(),
+        &approvals,
+    );
+    assert_eq!(
+        repo_selected.name, "repo",
+        "repo hint overrides global default"
+    );
+    assert_eq!(repo_selected.sandbox.network, Network::None);
+
+    let worktree_pin = crate::sandbox_pin::EnvSelection::named("worktree");
+    let (worktree_selected, _) =
+        config.resolve_env_with(repo.path(), &loc, repo.path(), &worktree_pin, &approvals);
+    assert_eq!(
+        worktree_selected.name, "worktree",
+        "worktree pin overrides repo hint"
+    );
+    assert_eq!(worktree_selected.sandbox.network, Network::Host);
+    assert_eq!(worktree_selected.sandbox.profile, SandboxProfile::Sealed);
+
+    let pinned_profile = worktree_pin.with_profile(SandboxProfile::Open);
+    let (profile_selected, _) =
+        config.resolve_env_with(repo.path(), &loc, repo.path(), &pinned_profile, &approvals);
+    assert_eq!(profile_selected.sandbox.profile, SandboxProfile::Open);
+    assert_eq!(profile_selected.sandbox.network, Network::Host);
 }
 
 #[test]
@@ -1812,6 +1970,7 @@ fn env_overlay_covers_every_knob() {
         ("THEGN_METRICS_MAX_BODY_BYTES", "2048"),
         ("THEGN_LOG_LEVEL", "debug"),
         ("THEGN_LOG_FILE", "true"),
+        ("THEGN_UPDATE_CHECK", "false"),
         ("THEGN_LOG_DIR", "/logs"),
         ("THEGN_LOG_ROTATION_SIZE_MB", "8"),
         ("THEGN_LOG_MAX_FILES", "4"),
@@ -1825,6 +1984,7 @@ fn env_overlay_covers_every_knob() {
             "THEGN_DATABASE_MIGRATION_EXECUTABLE",
             "/opt/thegn/bin/thegn",
         ),
+        ("THEGN_SERVE_BROWSER_BUNDLE_DIR", "/opt/thegn/gui/dist"),
         ("THEGN_SANDBOX_BACKEND", "docker"),
         ("THEGN_SANDBOX_NETWORK", "host"),
         ("THEGN_SANDBOX_IMAGE", "img:9"),
@@ -1904,6 +2064,7 @@ fn env_overlay_covers_every_knob() {
     assert_eq!(c.metrics.max_body_bytes, 2048);
     assert_eq!(c.log.level, LogLevel::Debug);
     assert!(c.log.file);
+    assert_eq!(c.update.check, Some(false));
     assert_eq!(c.log.dir, "/logs");
     assert_eq!(c.log.rotation_size_mb, 8);
     assert_eq!(c.log.max_files, 4);
@@ -1914,6 +2075,7 @@ fn env_overlay_covers_every_knob() {
     assert_eq!(c.diagnostics.ring_size, 128);
     assert_eq!(c.database.migration_authority, MigrationAuthority::Disabled);
     assert_eq!(c.database.migration_executable, "/opt/thegn/bin/thegn");
+    assert_eq!(c.serve.browser_bundle_dir, "/opt/thegn/gui/dist");
     assert_eq!(c.sandbox.backend, SandboxBackend::Docker);
     assert_eq!(c.sandbox.network, Network::Host);
     assert_eq!(c.sandbox.image, "img:9");
@@ -2190,15 +2352,34 @@ fn malformed_toml_falls_back_to_defaults() {
 
 #[test]
 fn path_is_under_xdg_config() {
-    assert!(Config::path().ends_with("thegn/config.toml"));
+    // Hermetic against the caller's THEGN_*: pin THEGN_CONFIG_DIR here instead of
+    // inheriting it. A dev instance exports THEGN_CONFIG_DIR (~/.config/thegn-dev),
+    // so asserting only the default shape failed for anyone running the suite
+    // inside that instance's own pane.
+    {
+        let _env = crate::testenv::EnvGuard::unset(&[util::THEGN_CONFIG_DIR_ENV]);
+        assert_eq!(
+            Config::path(),
+            util::xdg_config_home().join("thegn").join("config.toml")
+        );
+        assert!(Config::path().ends_with("thegn/config.toml"));
+    }
+    // The dev-instance override is asserted explicitly, not left to chance.
+    let dev = std::env::temp_dir().join("thegn-dev-config");
+    let dev_str = dev.to_str().expect("temp dir is UTF-8");
+    let _env = crate::testenv::EnvGuard::set(&[(util::THEGN_CONFIG_DIR_ENV, dev_str)]);
+    assert_eq!(Config::path(), dev.join("config.toml"));
 }
 
 #[test]
 fn repo_sandbox_expands_mount_tildes() {
-    let cfg = Config::default();
+    let mut cfg = Config::default();
+    // A configured tilde
+    // mount is still expanded with its mode preserved.
+    cfg.sandbox.mounts = vec!["~/.gitconfig:ro".into()];
     let dir = tmpdir("mounts");
     let sb = cfg.repo_sandbox(&dir);
-    // default mount "~/.gitconfig:ro" → tilde expanded, :ro preserved.
+    // configured mount "~/.gitconfig:ro" → tilde expanded, :ro preserved.
     assert!(
         sb.mounts
             .iter()
@@ -2214,6 +2395,7 @@ fn repo_sandbox_expands_mount_tildes() {
 fn agent_command() {
     let mut cfg = Config::default();
     cfg.agents.push(crate::config::NamedCommand {
+        backends: Vec::new(),
         name: "test".into(),
         command: "echo test".into(),
         hints: vec![],
@@ -2237,6 +2419,7 @@ fn default_agent_name_skips_the_shell_fallback() {
     // Only the shell configured ⇒ no default agent.
     let mut cfg = Config {
         agents: vec![NamedCommand {
+            backends: Vec::new(),
             name: "shell".into(),
             command: "__shell__".into(),
             hints: vec![],
@@ -2255,6 +2438,7 @@ fn default_agent_name_skips_the_shell_fallback() {
     assert_eq!(cfg.default_agent_name(), None);
     // The first real agent wins, even when the shell precedes it.
     cfg.agents.push(NamedCommand {
+        backends: Vec::new(),
         name: "codex".into(),
         command: "codex".into(),
         hints: vec![],
@@ -2269,6 +2453,7 @@ fn default_agent_name_skips_the_shell_fallback() {
         drawer_cwd: None,
     });
     cfg.agents.push(NamedCommand {
+        backends: Vec::new(),
         name: "claude".into(),
         command: "claude".into(),
         hints: vec![],
@@ -2289,6 +2474,7 @@ fn default_agent_name_skips_the_shell_fallback() {
 fn tool_command() {
     let mut cfg = Config::default();
     cfg.tools.push(crate::config::NamedCommand {
+        backends: Vec::new(),
         name: "test".into(),
         command: "echo test".into(),
         hints: vec![],
@@ -3036,6 +3222,7 @@ fn profile_toml_overlay_merges_over_base_and_preserves_untouched() {
 
 #[test]
 fn profile_overlay_path_none_for_default_some_for_named() {
+    let _env = crate::testenv::EnvGuard::unset(&[util::THEGN_CONFIG_DIR_ENV]);
     struct FakeEnv(Option<String>);
     impl EnvSource for FakeEnv {
         fn get(&self, k: &str) -> Option<String> {
@@ -3045,7 +3232,14 @@ fn profile_overlay_path_none_for_default_some_for_named() {
     assert!(Config::profile_overlay_path(&FakeEnv(None)).is_none());
     assert!(Config::profile_overlay_path(&FakeEnv(Some("default".into()))).is_none());
     let p = Config::profile_overlay_path(&FakeEnv(Some("work".into()))).unwrap();
-    assert!(p.ends_with("thegn/profiles/work/config.toml"));
+    assert_eq!(
+        p,
+        util::xdg_config_home()
+            .join("thegn")
+            .join("profiles")
+            .join("work")
+            .join("config.toml")
+    );
 }
 
 #[test]
@@ -3428,14 +3622,12 @@ fn validate_str_catches_wholesale_type_error() {
     // load_layered would discard the whole file. validate must report it.
     let body = "[sandbox]\nenabled = \"false\"\n";
     let errs = validate_str(body);
-    assert!(
-        !errs.is_empty(),
-        "type mismatch that breaks load must be reported: {errs:?}"
-    );
-    assert!(
-        errs.iter()
-            .any(|error| error.contains("sandbox.enabled: expected boolean, got string")),
-        "type mismatch should identify its dotted key and types: {errs:?}"
+    assert_eq!(
+        errs,
+        vec![
+            "config would be rejected on load: invalid value type; sandbox.enabled: expected boolean, got string (line 2, column 11)"
+                .to_string()
+        ]
     );
 
     // A clean config still validates.
@@ -3480,23 +3672,29 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
     cfg.sandbox.remote.host = "box.example".into();
     cfg.host.insert("gpu".into(), Default::default());
     cfg.voice.enabled = true;
+    cfg.observe.enabled = true;
     cfg.lead = Some(crate::config_lead::LeadConfig::default());
 
     let clamped = cfg.clamp_to_channel(Channel::Stable);
 
-    // Every gated master toggle is forced off.
-    assert!(!cfg.placement.enabled);
-    // SSH remotes ship on stable, so `[sandbox.remote]` survives the clamp.
+    // Remote offload (Remote/Providers/Placement) is stable (THE-2633), so
+    // its config survives the clamp.
+    assert!(cfg.placement.enabled);
     assert_eq!(cfg.sandbox.remote.host, "box.example");
-    assert!(cfg.host.is_empty());
-    assert!(!cfg.voice.enabled);
+    assert!(!cfg.host.is_empty());
+    for feature in [Feature::Remote, Feature::Providers, Feature::Placement] {
+        assert!(feature.allowed_in(Channel::Stable), "{feature}");
+        assert!(!clamped.contains(&feature), "{feature}");
+    }
+    // Voice graduated to stable, so its opt-in survives the clamp.
+    assert!(cfg.voice.enabled);
+    assert!(!clamped.contains(&Feature::Voice));
+    assert!(!cfg.observe.enabled);
+    assert!(clamped.contains(&Feature::Observe));
     assert!(cfg.lead.is_none());
     assert!(clamped.contains(&Feature::Lead));
-    // Every gated feature that changed reports as clamped; SSH remotes are
-    // stable now, so `Remote` has nothing to drop here.
-    assert!(!clamped.contains(&Feature::Remote));
-    assert_eq!(clamped.len(), 4);
-    assert!(!clamped.contains(&Feature::Observe));
+    // The still-experimental Observe and Lead report as clamped.
+    assert_eq!(clamped, [Feature::Observe, Feature::Lead]);
     assert!(!clamped.contains(&Feature::PluginApps));
 
     let mut graduated = Config::default();
@@ -3506,12 +3704,48 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
         .apps
         .tab_order
         .push("plugin:todoist:workspace".into());
-    assert!(graduated.clamp_to_channel(Channel::Stable).is_empty());
-    assert!(graduated.observe.enabled);
+    assert_eq!(graduated.clamp_to_channel(Channel::Stable), [Feature::Observe]);
+    assert!(!graduated.observe.enabled);
     assert_eq!(graduated.apps.default_tab, "plugin:todoist:workspace");
     assert_eq!(
         graduated.apps.tab_order,
         ["work", "plugin:todoist:workspace"]
+    );
+
+    let mut dev = Config::default();
+    dev.observe.enabled = true;
+    assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
+    assert!(dev.observe.enabled);
+}
+
+#[test]
+fn starter_replay_stays_enabled_when_stable_clamp_removes_dev_only_config() {
+    use crate::channel::{Channel, Feature};
+
+    let starter = include_str!("../../../config/starter.toml");
+    let starter_value: toml::Value = toml::from_str(starter).unwrap();
+    assert_eq!(
+        starter_value
+            .get("replay")
+            .and_then(|replay| replay.get("enabled"))
+            .and_then(toml::Value::as_bool),
+        Some(true),
+        "starter TOML explicitly enables replay"
+    );
+
+    let mut cfg: Config = toml::from_str(starter).unwrap();
+    cfg.lead = Some(crate::config_lead::LeadConfig::default());
+
+    let clamped = cfg.clamp_to_channel(Channel::Stable);
+
+    assert_eq!(clamped, [Feature::Lead]);
+    assert!(
+        cfg.lead.is_none(),
+        "dev-only Lead config is removed on stable"
+    );
+    assert!(
+        cfg.replay.enabled,
+        "starter replay remains enabled on stable"
     );
 }
 
@@ -3602,13 +3836,13 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
     let clamped = cfg.clamp_to_channel(Channel::Stable);
     assert_eq!(
         cfg.env.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["box", "plain"]
+        ["box", "fly", "hinted", "plain", "pod"]
     );
-    // Plain ssh/mosh envs are stable; the Kubernetes pod is not.
-    assert!(clamped.contains(&Feature::Remote));
-    assert!(clamped.contains(&Feature::Providers));
-    // The Providers arm clears `[host.*]` (WS09-P1-05 relies on it).
-    assert!(cfg.host.is_empty());
+    // Remote and Providers are stable: nothing is clamped on stable.
+    assert!(clamped.is_empty(), "{clamped:?}");
+    assert!(Feature::Remote.allowed_in(Channel::Stable));
+    assert!(Feature::Providers.allowed_in(Channel::Stable));
+    assert!(!cfg.host.is_empty());
 
     let mut dev = Config {
         env: BTreeMap::from([
@@ -3659,6 +3893,58 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
     assert_eq!(dev.env.len(), 5);
 }
 
+#[test]
+fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_in_dev() {
+    use crate::channel::{Channel, Feature};
+    use crate::config::{EnvConfig, PlacementMode};
+
+    let mut stable = Config {
+        env: BTreeMap::from([(
+            "cloud-dev".into(),
+            EnvConfig {
+                placement: PlacementMode::AgentOnly,
+                provider: EnvProviderConfig {
+                    provider: "claude-cloud".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    let clamped = stable.clamp_to_channel(Channel::Stable);
+    assert!(clamped.contains(&Feature::CloudWorkers), "{clamped:?}");
+    assert!(!stable.env.contains_key("cloud-dev"));
+
+    let mut dev = Config {
+        env: BTreeMap::from([(
+            "cloud-dev".into(),
+            EnvConfig {
+                placement: PlacementMode::AgentOnly,
+                provider: EnvProviderConfig {
+                    provider: "claude-cloud".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
+    assert!(dev.env.contains_key("cloud-dev"));
+}
+
+#[test]
+fn agent_only_env_requires_provider_identity() {
+    let diagnostics =
+        crate::config_validate::validate_diagnostics("[env.cloud]\nplacement = \"agent-only\"\n");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| { diagnostic.message.contains("env.cloud.provider.provider") })
+    );
+}
+
 fn k8s_only_config() -> Config {
     use crate::config::{EnvConfig, PlacementMode};
     Config {
@@ -3674,20 +3960,98 @@ fn k8s_only_config() -> Config {
 }
 
 #[test]
-fn clamp_removes_k8s_envs_in_stable() {
+fn clamp_keeps_k8s_envs_in_stable() {
     use crate::channel::{Channel, Feature};
     let mut cfg = k8s_only_config();
     let clamped = cfg.clamp_to_channel(Channel::Stable);
-    assert!(
-        cfg.env.is_empty(),
-        "{:?}",
-        cfg.env.keys().collect::<Vec<_>>()
-    );
-    assert!(clamped.contains(&Feature::Remote), "{clamped:?}");
+    // Remote offload is stable (THE-2633), so placement envs survive.
+    assert!(cfg.env.contains_key("k"));
+    assert!(clamped.is_empty(), "{clamped:?}");
+    assert!(Feature::Remote.allowed_in(Channel::Stable));
 }
 
 #[test]
-fn stable_clamp_keeps_sprites_and_vercel_envs_but_not_other_providers() {
+fn placement_channel_clamp() {
+    use crate::channel::{Channel, Feature};
+    use crate::config_placement::{PackStrategy, PlacementModePref};
+    use crate::placement::Placement;
+    use std::path::Path;
+
+    let source = r#"
+        [placement]
+        enabled = true
+        mode = "packed"
+        pack_strategy = "spread"
+        [env.sprites]
+        placement = "provider"
+        [env.sprites.provider]
+        provider = "sprites"
+        [env.vercel]
+        placement = "provider"
+        [env.vercel.provider]
+        provider = "vercel"
+    "#;
+    let mut stable: Config = toml::from_str(source).unwrap();
+    assert!(stable.clamp_to_channel(Channel::Stable).is_empty());
+    assert!(stable.placement.enabled);
+    let worktree = Path::new("/worktrees/feature");
+    let loc = crate::remote::GitLoc::Local(worktree.to_path_buf());
+    for (name, expected_provider) in [("sprites", "sprites"), ("vercel", "vercel")] {
+        let env = stable
+            .env
+            .get(name)
+            .expect("provider env survives stable clamp");
+        assert_eq!(env.provider.provider, expected_provider);
+        let placement = crate::envbuild::build_env_placement(
+            name,
+            env,
+            &stable.sandbox,
+            &loc,
+            worktree,
+            Path::new("/repo"),
+        );
+        let Placement::Provider(placement) = placement else {
+            panic!("{name} should resolve to a provider placement");
+        };
+        assert!(
+            placement.has_transport(),
+            "{name} must have usable transport"
+        );
+        let policy = crate::config_placement::resolve_placement(&stable, Some(env), None);
+        assert_eq!(policy.mode, PlacementModePref::Packed);
+        assert_eq!(policy.pack_strategy, PackStrategy::Spread);
+    }
+    assert!(Feature::Placement.allowed_in(Channel::Stable));
+
+    let mut dev: Config = toml::from_str(source).unwrap();
+    assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
+    assert!(dev.placement.enabled);
+    for (name, expected_provider) in [("sprites", "sprites"), ("vercel", "vercel")] {
+        let env = dev.env.get(name).expect("provider env survives dev clamp");
+        assert_eq!(env.provider.provider, expected_provider);
+        let placement = crate::envbuild::build_env_placement(
+            name,
+            env,
+            &dev.sandbox,
+            &loc,
+            worktree,
+            Path::new("/repo"),
+        );
+        let Placement::Provider(placement) = placement else {
+            panic!("{name} should resolve to a provider placement");
+        };
+        assert!(
+            placement.has_transport(),
+            "{name} must have usable transport"
+        );
+        let policy = crate::config_placement::resolve_placement(&dev, Some(env), None);
+        assert_eq!(policy.mode, PlacementModePref::Packed);
+        assert_eq!(policy.pack_strategy, PackStrategy::Spread);
+    }
+}
+
+#[test]
+fn stable_clamp_keeps_every_provider_env_now_that_providers_are_stable() {
     use crate::channel::{Channel, Feature};
     use crate::config::EnvProviderKind;
 
@@ -3704,17 +4068,13 @@ fn stable_clamp_keeps_sprites_and_vercel_envs_but_not_other_providers() {
 [sandbox.remote]\nhost = \"ssh.example\"\n";
     let mut stable: Config = toml::from_str(source).expect("config parses");
     let clamped = stable.clamp_to_channel(Channel::Stable);
-    // Plain ssh/mosh envs and `[sandbox.remote]` are stable; Kubernetes, other
-    // providers (also over ssh) and bare provider envs are dropped.
-    assert_eq!(
-        stable.env.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["box", "here", "spr", "vsb"]
-    );
+    // Remote/Providers are stable (THE-2633): nothing is dropped.
+    assert_eq!(stable.env.len(), 9);
     assert_eq!(stable.sandbox.remote.host, "ssh.example");
-    // The other providers (and the managed pool) are still dev-only.
-    assert!(clamped.contains(&Feature::Providers), "{clamped:?}");
-    assert!(clamped.contains(&Feature::Remote), "{clamped:?}");
-    assert!(!Feature::Providers.allowed_in(Channel::Stable));
+    assert!(clamped.is_empty(), "{clamped:?}");
+    assert!(Feature::Providers.allowed_in(Channel::Stable));
+    assert!(Feature::Remote.allowed_in(Channel::Stable));
+    assert!(!Feature::Lead.allowed_in(Channel::Stable));
 
     let stable_kinds = [
         EnvProviderKind::Custom,
@@ -3972,6 +4332,19 @@ fn require_enqueue_defaults_on_and_a_repo_can_opt_out() {
 }
 
 #[test]
+fn merge_queue_defaults_enabled_without_a_gate_command() {
+    let config = MergeQueueConfig::default();
+    assert!(
+        config.enabled,
+        "the local merge queue is enabled by default"
+    );
+    assert!(
+        config.gate_command.is_empty(),
+        "queue processing is ungated until gate_command is configured"
+    );
+}
+
+#[test]
 fn merge_queue_overlay_is_empty_only_when_nothing_is_set() {
     assert!(MergeQueueOverlay::default().is_empty());
     let o = MergeQueueOverlay {
@@ -3993,6 +4366,9 @@ fn merge_queue_overlay_is_empty_only_when_nothing_is_set() {
 #[test]
 fn merge_queue_agent_handoff_defaults_are_inert() {
     let d = MergeQueueConfig::default();
+    assert!(d.agent_sandbox);
+    assert_eq!(d.agent_isolation_floor, IsolationFloor::SharedKernel);
+    assert_eq!(d.agent_on_floor_miss, OnFloorMiss::Fail);
     // Both empty ⇒ no agent resolves ⇒ the handoff degrades to notify, which is
     // the behavior every existing config already has.
     assert_eq!(d.agent, "");
@@ -4134,6 +4510,7 @@ fn repo_merge_queue_applies_the_workspace_layer_for_that_repo_only() {
     cfg.workspace.insert(
         workspace_slug(&widgets),
         WorkspaceConfig {
+            repo_path: Some(widgets.to_string_lossy().into_owned()),
             merge_queue: MergeQueueOverlay {
                 gate_command: Some("pnpm install && pnpm test".into()),
                 target_branch: Some("ba/rearch".into()),
@@ -4181,6 +4558,7 @@ fn repo_git_applies_the_workspace_git_overlay_for_that_repo_only() {
     cfg.workspace.insert(
         workspace_slug(&acme),
         WorkspaceConfig {
+            repo_path: Some(acme.to_string_lossy().into_owned()),
             git: GitOverlay {
                 structural_diff: Some(StructuralDiff::Difft),
                 auto_fetch: Some(false),
@@ -4222,6 +4600,7 @@ fn repo_job_route_is_opt_in_per_project() {
     cfg.workspace.insert(
         workspace_slug(&a),
         WorkspaceConfig {
+            repo_path: Some(a.to_string_lossy().into_owned()),
             jobs: JobsOverlay {
                 runner: Some("sprite-a".into()),
                 route: Some("auto".into()),
@@ -4251,6 +4630,7 @@ fn repo_job_runner_prefers_the_project_binding_over_the_global_key() {
     cfg.workspace.insert(
         workspace_slug(&a),
         WorkspaceConfig {
+            repo_path: Some(a.to_string_lossy().into_owned()),
             jobs: JobsOverlay {
                 runner: Some(" sprite-a ".into()),
                 ..Default::default()
@@ -4282,6 +4662,7 @@ fn repo_ci_uses_only_the_trusted_workspace_overlay() {
     cfg.workspace.insert(
         workspace_slug(&dir),
         WorkspaceConfig {
+            repo_path: Some(dir.to_string_lossy().into_owned()),
             ci: CiAutofixOverlay {
                 mode: Some(CiAutofixMode::Auto),
             },
@@ -4323,17 +4704,64 @@ fn overlay_with_everything() -> WorkspaceConfig {
 }
 
 #[test]
-fn overlay_key_is_pure_and_matches_the_legacy_slug_for_repo_roots() {
-    // No git, no filesystem: a root that does not exist still derives.
+fn explicit_path_binding_selects_root_without_git_identity() {
+    // No git, no filesystem: an explicit path binding still selects a root
+    // that does not exist.
     let root = std::path::Path::new("/nonexistent/thegn-515/Sage.Widgets");
     let mut cfg = Config::default();
     cfg.workspace
         .insert("sage-widgets".into(), overlay_with_everything());
+    cfg.workspace.get_mut("sage-widgets").unwrap().repo_path = Some(root.display().to_string());
     assert_eq!(cfg.repo_merge_queue(root).gate_command, "overlay-gate");
     assert_eq!(cfg.repo_git(root).structural_diff, StructuralDiff::Difft);
     // A bare repository's `.git` suffix is not part of the key.
     let bare = std::path::Path::new("/nonexistent/thegn-515/sage.widgets.git");
-    assert_eq!(cfg.repo_merge_queue(bare).gate_command, "overlay-gate");
+    assert_eq!(
+        cfg.repo_merge_queue(bare).gate_command,
+        cfg.merge_queue.gate_command
+    );
+    assert!(matches!(
+        cfg.workspace_overlay(bare),
+        crate::workspace_overlay::WorkspaceOverlay::Refused(
+            crate::workspace_overlay::OverlayRefusal::BoundToOtherCheckout { .. }
+        )
+    ));
+}
+
+#[test]
+fn same_basename_roots_do_not_share_an_unbound_or_other_path_policy() {
+    let first = std::path::Path::new("/repos/org-a/shared");
+    let second = std::path::Path::new("/repos/org-b/shared");
+    let mut cfg = Config::default();
+    cfg.merge_queue.enabled = true;
+    cfg.workspace.insert(
+        "shared".into(),
+        WorkspaceConfig {
+            repo_path: Some(first.display().to_string()),
+            merge_queue: MergeQueueOverlay {
+                enabled: Some(true),
+                gate_command: Some("trusted-gate".into()),
+                ..MergeQueueOverlay::default()
+            },
+            ..WorkspaceConfig::default()
+        },
+    );
+
+    assert!(matches!(
+        cfg.workspace_overlay(first),
+        crate::workspace_overlay::WorkspaceOverlay::Selected { key: "shared", .. }
+    ));
+    assert!(matches!(
+        cfg.workspace_overlay(second),
+        crate::workspace_overlay::WorkspaceOverlay::Refused(
+            crate::workspace_overlay::OverlayRefusal::BoundToOtherCheckout { .. }
+        )
+    ));
+    assert_eq!(cfg.repo_merge_queue(first).gate_command, "trusted-gate");
+    assert_ne!(
+        cfg.repo_merge_queue(first).gate_command,
+        cfg.repo_merge_queue(second).gate_command
+    );
 }
 
 #[test]
@@ -4341,6 +4769,7 @@ fn empty_repository_slug_no_longer_falls_back_to_the_repo_block() {
     let mut cfg = Config::default();
     cfg.workspace
         .insert("repo".into(), overlay_with_everything());
+    cfg.workspace.get_mut("repo").unwrap().repo_path = Some("/nonexistent/thegn-515/repo".into());
     for name in ["___", "日本語", ".git"] {
         let root = std::path::Path::new("/nonexistent/thegn-515").join(name);
         assert_eq!(
@@ -4649,4 +5078,21 @@ mod apps_tests {
             );
         }
     }
+}
+
+#[test]
+fn network_allowlist_parses_with_aliases_and_fails_closed() {
+    for spelling in ["allowlist", "filtered", "egress-proxy"] {
+        let cfg: Config =
+            toml::from_str(&format!("[sandbox]\nnetwork = \"{spelling}\"\n")).unwrap();
+        assert_eq!(cfg.sandbox.network, Network::Allowlist, "{spelling}");
+        assert_eq!(cfg.sandbox.network.resolved(), Network::None, "{spelling}");
+    }
+    assert_eq!(Network::Nat.resolved(), Network::Nat);
+    assert_eq!(Network::Host.resolved(), Network::Host);
+    assert_eq!(Network::None.resolved(), Network::None);
+    assert_eq!(
+        crate::sandbox::lower_universal_deny(Network::Allowlist, &[]),
+        Network::None
+    );
 }

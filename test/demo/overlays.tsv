@@ -1,0 +1,6 @@
+# kind<TAB>start/end/text; zoom uses factor/pan-x/pan-y instead
+zoom	1.08	0.50	0.44
+caption	0.0	3.0	Open the worktree picker
+key	0.0	1.5	Alt+W
+caption	3.0	6.0	Split the terminal into real panes
+key	3.0	4.5	Alt+P

@@ -17,6 +17,7 @@ pub mod control_error;
 pub mod control_wire;
 pub mod term_snapshot;
 pub mod termcaps;
+pub mod terminal_text;
 pub mod theme;
 pub mod thread_name;
 pub mod view;

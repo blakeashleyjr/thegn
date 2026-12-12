@@ -494,6 +494,7 @@ impl PtyPane {
         let detach_on_drop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pid_cell = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let (lifetime, owner_gone) = tokio::sync::oneshot::channel();
+        let spawn_phase = crate::perf_timing::LaunchPhase::start("pane.stream_relay_schedule");
         rt.spawn(relay_exec_owned(
             id,
             source,
@@ -508,6 +509,7 @@ impl PtyPane {
             pid_cell.clone(),
             Some(owner_gone),
         ));
+        spawn_phase.finish();
         Self {
             io: PaneIo::Stream {
                 control: ctrl_tx,
@@ -677,6 +679,21 @@ impl PtyPane {
         if let Some(flag) = &self.detach_on_drop {
             flag.store(on, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// What a worktree delete must stop before the folder goes (THE-2736): the
+    /// PTY child's owner, or a daemon session's local child. `None` for a
+    /// remote/provider stream, whose process isn't on this host.
+    pub(crate) fn delete_stop(&self) -> Option<crate::worktree_lifecycle::PaneStop> {
+        if let Some(owner) = &self.child_process {
+            return Some(crate::worktree_lifecycle::PaneStop::Owned(owner.clone()));
+        }
+        if self.is_daemon_backed() {
+            return self
+                .live_pid()
+                .map(crate::worktree_lifecycle::PaneStop::Group);
+        }
+        None
     }
 
     /// Whether this pane is backed by the pane daemon (survives UI exit).
@@ -2171,12 +2188,16 @@ mod tests {
         // other env-reading tests in this binary; the guard restores the prior
         // value on drop.
         let _env = crate::testenv::EnvVarGuard::set(&[("GH_TOKEN", "leak-me-if-you-can")]);
+        let env = [("THEGN_SANDBOX_ENABLED".to_string(), "false".to_string())];
         let (tx, mut rx) = tokio_mpsc::channel(1024);
         let mut pane = PtyPane::spawn_with_env(
             0,
-            &sh(r#"printf 'PATH=%s TOK=[%s]' "${PATH:+set}" "$GH_TOKEN""#),
+            &sh(
+                r#"printf 'PATH=%s TOK=[%s] SB=[%s]' "${PATH:+set}" "$GH_TOKEN" \
+                    "$THEGN_SANDBOX_ENABLED""#,
+            ),
             None,
-            &[],
+            &env,
             24,
             80,
             tx,
@@ -2200,6 +2221,10 @@ mod tests {
         assert!(
             line.contains("TOK=[]"),
             "launcher-shell GH_TOKEN must be firewalled out of the pane: {line:?}"
+        );
+        assert!(
+            line.contains("SB=[]"),
+            "sandbox controls must not be forwarded into pane processes: {line:?}"
         );
     }
 

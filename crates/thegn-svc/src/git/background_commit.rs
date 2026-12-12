@@ -146,6 +146,7 @@ fn background_commit_timeout() -> Duration {
 /// The message pipe is written and then closed; no terminal, graphical
 /// askpass, or inherited GPG tty is available afterwards. On timeout the whole
 /// Unix process group is killed and the direct child is always reaped.
+#[track_caller]
 pub(crate) fn run(
     loc: &GitLoc,
     envs: &[(&str, &str)],
@@ -155,6 +156,7 @@ pub(crate) fn run(
     run_with_timeout(loc, envs, args, stdin, background_commit_timeout())
 }
 
+#[track_caller]
 pub(crate) fn run_with_timeout(
     loc: &GitLoc,
     envs: &[(&str, &str)],
@@ -162,6 +164,7 @@ pub(crate) fn run_with_timeout(
     stdin: &[u8],
     timeout: Duration,
 ) -> Result<String> {
+    super::require_remote_mutation_transaction(loc, args)?;
     if stdin.len() > MAX_BACKGROUND_COMMIT_MESSAGE_BYTES {
         return Err(BackgroundCommitFailure::MessageTooLarge {
             len: stdin.len(),

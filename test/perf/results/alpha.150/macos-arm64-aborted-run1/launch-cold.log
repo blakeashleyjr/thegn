@@ -1,0 +1,5 @@
+Benchmark 1: script -q /dev/null /bin/sh -c '/tmp/thegn-claim.dY1A6g/launch.sh' (30 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     94.5 ms  ±     5.9 ms      86.5 ms  …   109.9 ms
+  Memory        66.7 MiB ±     0.6 MiB     65.5 MiB …    67.8 MiB
+ 

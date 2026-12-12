@@ -64,6 +64,7 @@ steps:
   - expect_visible: {text: "type to filter repos", timeout_ms: 10000}
   - write: "projects/beta"
   - expect_visible: {text: "1 repos", timeout_ms: 10000}
+  - expect_visible: {text: "beta", timeout_ms: 10000}
   - key: {key: "enter"}
   - expect_visible: {text: "NORMAL", timeout_ms: 20000}
   - expect_visible: {regex: "│\\$ ", timeout_ms: 20000}
@@ -116,6 +117,7 @@ steps:
   - expect_visible: {text: "type to filter repos", timeout_ms: 10000}
   - write: "projects/beta"
   - expect_visible: {text: "1 repos", timeout_ms: 10000}
+  - expect_visible: {text: "beta", timeout_ms: 10000}
   - key: {key: "enter"}
   - expect_visible: {text: "NORMAL", timeout_ms: 20000}
   - expect_visible: {regex: "│\\$ ", timeout_ms: 20000}

@@ -33,6 +33,7 @@ pub(crate) const PROGRESS_EVERY: Duration = Duration::from_secs(60);
 /// Parsed `agent run` flags (the clap variant's fields, moved in).
 pub(crate) struct RunArgs {
     pub agent: String,
+    pub backend: Option<String>,
     pub worktree: String,
     pub env: Option<String>,
     pub brief_file: Option<String>,
@@ -47,6 +48,59 @@ pub(crate) struct RunArgs {
     pub keep_running: bool,
     pub timeout_secs: u64,
     pub json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModelCredentialsRequired {
+    agent: String,
+    env: String,
+}
+
+impl std::fmt::Display for ModelCredentialsRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            concat!(
+                "agent run: {} credentials are not forwarded to remote env {}; the headless agent ",
+                "would start logged out. Set model_credentials = \"upload\" in ",
+                "[env.{}.provider] to forward them (security: agent login files and model API ",
+                "keys become available in the remote sandbox); set login_homes.{} = ",
+                "\"/path/to/dedicated/home\" alongside upload to use a dedicated account"
+            ),
+            self.agent, self.env, self.env, self.agent
+        )
+    }
+}
+
+impl std::error::Error for ModelCredentialsRequired {}
+
+impl ModelCredentialsRequired {
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "error": "model_credentials_required",
+            "message": self.to_string(),
+        })
+    }
+}
+
+fn model_credentials_required(
+    env: &str,
+    agent: &str,
+    provider: &thegn_core::config::EnvProviderConfig,
+) -> Option<ModelCredentialsRequired> {
+    let agent = match agent.trim() {
+        "claude" | "claude-code" => "claude",
+        "codex" => "codex",
+        _ => return None,
+    };
+    let kind = EnvProviderKind::of(&provider.provider);
+    (kind == EnvProviderKind::Sprites
+        && provider.model_credentials == thegn_core::config::ModelCredentials::None
+        && !provider.model_credentials_is_explicit())
+    .then(|| ModelCredentialsRequired {
+        agent: agent.to_string(),
+        env: env.to_string(),
+    })
 }
 
 /// How a `--wait` ended.
@@ -406,6 +460,77 @@ pub(crate) fn env_choice(
     }
 }
 
+fn local_fallback_env(cfg: &Config, failed_env: &str) -> Option<String> {
+    let failed = cfg.env.get(failed_env)?;
+    if failed.agent_failover != Some(thegn_core::config::AgentFailover::Local)
+        || failed.placement == thegn_core::config::PlacementMode::Local
+    {
+        return None;
+    }
+    let mut locals: Vec<&str> = cfg
+        .env
+        .iter()
+        .filter(|(name, env)| {
+            name.as_str() != failed_env && env.placement == thegn_core::config::PlacementMode::Local
+        })
+        .map(|(name, _)| name.as_str())
+        .collect();
+    locals.sort_by_key(|name| match *name {
+        "default" => 0,
+        "local" => 1,
+        _ => 2,
+    });
+    locals.first().map(|name| (*name).to_string()).or_else(|| {
+        cfg.env
+            .get("default")
+            .is_none_or(|env| env.placement == thegn_core::config::PlacementMode::Local)
+            .then(|| "default".to_string())
+    })
+}
+
+fn fallback_json(fallback: Option<&(String, String, String)>) -> serde_json::Value {
+    match fallback {
+        Some((from, to, reason)) => serde_json::json!({
+            "from": from,
+            "to": to,
+            "reason": reason,
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
+async fn pin_local_fallback(cfg: &Config, wt: &str, env: &str) -> Result<Option<String>> {
+    let (cfg_for_pin, wt_for_pin, env_for_pin) = (cfg.clone(), wt.to_string(), env.to_string());
+    tokio::task::spawn_blocking(move || {
+        pin_env_blocking(&cfg_for_pin, &wt_for_pin, Some(&env_for_pin))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("agent run local fallback pin task failed: {e}"))?
+}
+
+async fn resolved_env_for_run(cfg: &Config, wt: &str) -> Result<String> {
+    let (cfg, wt) = (cfg.clone(), wt.to_string());
+    tokio::task::spawn_blocking(move || {
+        let db = Db::open()?;
+        let repo_root = repo_root_of(&db, &wt);
+        let repo = repo_root.to_string_lossy();
+        let selected = db.effective_env_checked(&wt, &repo)?;
+        let loc = thegn_core::remote::GitLoc::for_worktree(Path::new(&wt));
+        let env = cfg.resolve_env(
+            &repo_root,
+            &loc,
+            Path::new(&wt),
+            &thegn_core::sandbox_pin::EnvSelection {
+                name: selected,
+                profile: None,
+            },
+        );
+        Ok::<_, anyhow::Error>(env.name)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("agent run env resolution task failed: {e}"))?
+}
+
 /// The repo root a worktree's workspace/overlay selection is keyed by.
 fn repo_root_of(db: &Db, wt: &str) -> PathBuf {
     db.repo_root_for(wt)
@@ -437,10 +562,18 @@ pub(crate) fn pin_env_for_run(
     repo_root: &Path,
     explicit: Option<&str>,
 ) -> Result<Option<String>> {
+    if let Some(raw) = explicit {
+        thegn_core::identity::validate_path_identity_name(raw, "execution env name", false)
+            .map_err(anyhow::Error::new)?;
+    }
     let explicit = match explicit.map(str::trim) {
         Some("") => anyhow::bail!("--env needs an env name"),
         other => other,
     };
+    if let Some(effective) = explicit {
+        thegn_core::identity::validate_path_identity_name(effective, "execution env name", false)
+            .map_err(anyhow::Error::new)?;
+    }
     let repo_s = repo_root.to_string_lossy();
     let selected = db.effective_env_selection(wt, &repo_s)?.name;
     let provider_bound =
@@ -458,7 +591,7 @@ pub(crate) fn pin_env_for_run(
         EnvChoice::Pin(name) => {
             if name != "default" && !cfg.env.contains_key(&name) {
                 msg::warn(&format!(
-                    "environment {name:?} is not defined under [env.{name}]; it will resolve to the default until you add it"
+                    "environment {name} is not defined under [env.{name}]; it will resolve to the default until you add it"
                 ));
             }
             crate::cmd::wt::refuse_dev_env_on_stable_daemon(cfg, Some(&name))?;
@@ -488,6 +621,7 @@ pub(crate) fn run(cfg: &Config, args: RunArgs) -> Result<()> {
 async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     let RunArgs {
         agent,
+        backend,
         worktree,
         env,
         brief_file,
@@ -500,6 +634,11 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         timeout_secs,
         json,
     } = args;
+    thegn_core::identity::validate_path_identity_name(&agent, "agent name", false)
+        .map_err(anyhow::Error::new)?;
+    let effective_agent = agent.trim();
+    thegn_core::identity::validate_path_identity_name(effective_agent, "agent name", false)
+        .map_err(anyhow::Error::new)?;
     // Offline refusals first (no daemon needed): the brief, an empty task,
     // and `session open`'s own preflight (the `--track` identity check).
     let prompt = crate::cmd::session_brief::resolve_brief(
@@ -510,6 +649,15 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     if prompt.trim().is_empty() {
         anyhow::bail!("agent run needs a task: give a non-empty --prompt or --brief-file");
     }
+    let pinned_backend = backend.clone();
+    let mut backend = {
+        let (cfg, agent) = (cfg.clone(), agent.clone());
+        tokio::task::spawn_blocking(move || {
+            super::agent::choose_backend(&cfg, &agent, backend.as_deref())
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("agent backend selection task failed: {e}"))??
+    };
     crate::cmd::session::open_preflight(
         cfg,
         None,
@@ -519,6 +667,30 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         &prompt,
         true,
     )?;
+    // A headless open onto an unprovisioned provider worktree: provision it
+    // first, exactly as `session open` does for a prompted open.
+    let wt = crate::cmd::resolve_worktree(Some(worktree.clone()))
+        .to_string_lossy()
+        .into_owned();
+    // Pin the env before provisioning, so provisioning and the open both see
+    // it. Off the runtime: the stable-daemon probe blocks on its own runtime.
+    let mut pinned = {
+        let cfg = cfg.clone();
+        let wt = wt.clone();
+        tokio::task::spawn_blocking(move || pin_env_blocking(&cfg, &wt, env.as_deref()))
+            .await
+            .map_err(|e| anyhow::anyhow!("agent run env pin task failed: {e}"))??
+    };
+    let target = crate::provision_gate::provider_target(cfg, &wt)?;
+    if let Some((env_name, _)) = target
+        && let Some(env_cfg) = cfg.env.get(&env_name)
+        && let Some(error) = model_credentials_required(&env_name, &agent, &env_cfg.provider)
+    {
+        if json {
+            crate::cmd::emit_json(&error.json())?;
+        }
+        return Err(error.into());
+    }
     let client = match crate::cmd::session::connect(cfg).await {
         Ok(c) => c,
         Err(e) => {
@@ -528,21 +700,59 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             return Err(e);
         }
     };
-    // A headless open onto an unprovisioned provider worktree: provision it
-    // first, exactly as `session open` does for a prompted open.
-    let wt = crate::cmd::resolve_worktree(Some(worktree.clone()))
-        .to_string_lossy()
-        .into_owned();
-    // Pin the env before provisioning, so provisioning and the open both see
-    // it. Off the runtime: the stable-daemon probe blocks on its own runtime.
-    let pinned = {
-        let cfg = cfg.clone();
-        let wt = wt.clone();
-        tokio::task::spawn_blocking(move || pin_env_blocking(&cfg, &wt, env.as_deref()))
-            .await
-            .map_err(|e| anyhow::anyhow!("agent run env pin task failed: {e}"))??
+    let selected_env = match pinned.clone() {
+        Some(env) => env,
+        None => resolved_env_for_run(cfg, &wt).await?,
     };
-    let provision = crate::cmd::env::provision_for_headless_open(cfg, wt.clone()).await?;
+    let mut fallback_notice: Option<(String, String, String)> = None;
+    let provision = match crate::cmd::env::provision_for_headless_open(cfg, wt.clone()).await {
+        Ok(provision) => provision,
+        Err(error) => {
+            let failed_env = selected_env.clone();
+            let Some(local_env) = local_fallback_env(cfg, &failed_env) else {
+                if json {
+                    crate::cmd::emit_json(&serde_json::json!({
+                        "error": "environment_unavailable",
+                        "message": "The environment could not start; check its configuration and retry.",
+                        "fallback": null,
+                    }))?;
+                }
+                return Err(error);
+            };
+            let reason = "the selected environment could not start".to_string();
+            pinned = match pin_local_fallback(cfg, &wt, &local_env).await {
+                Ok(pinned) => pinned,
+                Err(pin_error) => {
+                    if json {
+                        crate::cmd::emit_json(&serde_json::json!({
+                            "error": "local_fallback_refused",
+                            "message": "The local fallback could not be selected; check the environment configuration and retry.",
+                            "fallback": null,
+                        }))?;
+                    }
+                    return Err(pin_error);
+                }
+            };
+            let notice = format!(
+                "agent run: remote env {failed_env} could not start ({reason}); falling back to local env {local_env} inside its configured sandbox"
+            );
+            msg::warn(&notice);
+            fallback_notice = Some((failed_env, local_env, reason));
+            match crate::cmd::env::provision_for_headless_open(cfg, wt.clone()).await {
+                Ok(provision) => provision,
+                Err(local_error) => {
+                    if json {
+                        crate::cmd::emit_json(&serde_json::json!({
+                            "error": "local_fallback_unavailable",
+                            "message": "The local environment could not start; check its configuration and retry.",
+                            "fallback": fallback_json(fallback_notice.as_ref()),
+                        }))?;
+                    }
+                    return Err(local_error);
+                }
+            }
+        }
+    };
     let warn = {
         let (cfg, wt, agent) = (cfg.clone(), wt.clone(), agent.clone());
         tokio::task::spawn_blocking(move || agent_cli_preflight_blocking(&cfg, &wt, &agent))
@@ -553,14 +763,15 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         thegn_core::msg::warn(&w);
     }
     let started = Instant::now();
-    let (info, row) = crate::cmd::session::open_plain(
+    let open = crate::cmd::session::open_plain(
         cfg,
         &client,
         crate::cmd::session::PlainOpen {
-            agent: Some(agent),
+            agent: Some(agent.clone()),
+            backend: backend.clone(),
             stage: None,
-            worktree: Some(worktree),
-            prompt,
+            worktree: Some(worktree.clone()),
+            prompt: prompt.clone(),
             headless: true,
             bind: true,
             adopt: false,
@@ -569,7 +780,39 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             widen_permissions: false,
         },
     )
-    .await?;
+    .await;
+    let (mut info, row) = match open {
+        Ok(opened) => opened,
+        Err(error) => {
+            if json {
+                crate::cmd::emit_json(&serde_json::json!({
+                    "error": "agent_open_failed",
+                    "message": "The agent session could not be opened; check the agent and worktree configuration, then retry.",
+                    "fallback": fallback_json(fallback_notice.as_ref()),
+                }))?;
+            }
+            return Err(error);
+        }
+    };
+    if let Some((from, to, reason)) = fallback_notice.as_ref() {
+        let note = format!("fell back from {from} to local env {to}: {reason}");
+        let worktree_for_notice = wt.clone();
+        let source = format!("agent-env-fallback:{}", info.id);
+        let recorded = tokio::task::spawn_blocking(move || {
+            let db = Db::open()?;
+            if let Some(row) = row {
+                db.append_dispatch_note(row, &note)?;
+            }
+            db.put_notification("automation", &source, &note, &worktree_for_notice)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        match recorded {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "could not record agent env fallback"),
+            Err(error) => tracing::warn!(%error, "agent env fallback record task failed"),
+        }
+    }
     if !wait {
         if json {
             crate::cmd::emit_json(&serde_json::json!({
@@ -577,25 +820,131 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 "row": row,
                 "env": pinned,
                 "provision": provision.as_str(),
+                "backend": backend,
+                "fallback": fallback_json(fallback_notice.as_ref()),
             }))?;
         } else {
             outln!("{}", display_cell(&info.id));
+            if let Some(backend) = backend.as_deref() {
+                outln!("backend {backend}");
+            }
             if let Some(row) = row {
                 outln!("dispatch {row} tracked");
             }
         }
         return Ok(crate::cmd::EXIT_OK);
     }
-    let (status, raw) = observe_until_exit(
+    let tracked_session = info.id.clone();
+    let mut observed = observe_until_exit(
         &client,
         &info.id,
         Duration::from_secs(timeout_secs),
         std::io::IsTerminal::is_terminal(&std::io::stderr()),
     )
     .await?;
+    // A quota response is the only failure that triggers an automatic retry.
+    // Retry at most once and only on a distinct backend with known headroom;
+    // an unknown snapshot may select the initial launch but cannot justify a
+    // quota failover. Operator pins are authoritative and never switched.
+    if let (Some(current), Some(role)) = (
+        backend.as_deref(),
+        cfg.agents.iter().find(|entry| entry.name == agent),
+    ) {
+        let harness = role
+            .backends
+            .iter()
+            .find(|candidate| candidate.name == current)
+            .map(|candidate| candidate.harness.as_str());
+        let quota_hit = matches!(observed.0, WaitStatus::Exited(Some(code)) if code != 0)
+            && harness.is_some_and(|harness| {
+                thegn_core::agent_error::is_quota_error(harness, &output_tail(&observed.1))
+            });
+        if quota_hit {
+            let (cfg_for_cooldown, agent_for_cooldown) = (cfg.clone(), agent.clone());
+            let current_backend = current.to_string();
+            let cooldown = tokio::task::spawn_blocking(move || {
+                super::agent::remember_quota_reset(
+                    &cfg_for_cooldown,
+                    &agent_for_cooldown,
+                    &current_backend,
+                )
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("agent quota cooldown task failed: {e}"))?;
+            if let Err(error) = cooldown {
+                tracing::warn!(%error, "could not persist agent backend quota cooldown");
+            }
+        }
+        if quota_hit && pinned_backend.is_none() {
+            let attempted = vec![current.to_string()];
+            let (cfg_for_select, agent_for_select) = (cfg.clone(), agent.clone());
+            let next = tokio::task::spawn_blocking(move || {
+                super::agent::choose_backend_for_retry_excluding(
+                    &cfg_for_select,
+                    &agent_for_select,
+                    &attempted,
+                )
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("agent failover selection task failed: {e}"))??;
+            if let Some(next_backend) = next {
+                thegn_core::msg::info(&format!(
+                    "agent run: quota limit on backend {current}; retrying once on {next_backend}"
+                ));
+                let (retry_info, _) = crate::cmd::session::open_plain(
+                    cfg,
+                    &client,
+                    crate::cmd::session::PlainOpen {
+                        agent: Some(agent),
+                        backend: Some(next_backend.clone()),
+                        stage: None,
+                        worktree: Some(worktree),
+                        prompt,
+                        headless: true,
+                        bind: true,
+                        adopt: false,
+                        track: None,
+                        permissions: Vec::new(),
+                        widen_permissions: false,
+                    },
+                )
+                .await?;
+                info = retry_info;
+                backend = Some(next_backend);
+                observed = observe_until_exit(
+                    &client,
+                    &info.id,
+                    Duration::from_secs(timeout_secs),
+                    std::io::IsTerminal::is_terminal(&std::io::stderr()),
+                )
+                .await?;
+            }
+        }
+    }
+    let (status, raw) = observed;
     let duration_ms = thegn_core::time_policy::saturating_i64(started.elapsed().as_millis());
     let tail = output_tail(&raw);
     let hint = exit_hint(status.exit_code());
+    if let (Some(row), Some(backend)) = (row, backend.as_deref()) {
+        // Dispatch status and lane history already surface progress notes; use
+        // that durable channel to retain the backend that ultimately ran.
+        let backend = backend.to_string();
+        let db_result = tokio::task::spawn_blocking(move || {
+            let db = Db::open()?;
+            db.append_dispatch_note(row, &format!("backend selected: {backend}"))?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        match db_result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not record agent backend attribution");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not record agent backend attribution");
+            }
+        }
+    }
     // A tracked `--wait` owns its row's verdict (THE-2681): once the agent
     // actually exited, close the row here — `done` on exit 0, `failed` for
     // any other exit — instead of leaving it `running` for a supervisor that
@@ -605,7 +954,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     // agent's exit code.
     let row_close = match (row, status) {
         (Some(row), WaitStatus::Exited(code)) => {
-            let session = info.id.clone();
+            let session = tracked_session.clone();
             let res = tokio::task::spawn_blocking(move || {
                 let db = Db::open()?;
                 close_tracked_row(&db, row, &session, code)
@@ -651,6 +1000,8 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             "exit_code": status.exit_code(),
             "output_tail": tail,
             "duration_ms": duration_ms,
+            "backend": backend,
+            "fallback": fallback_json(fallback_notice.as_ref()),
         });
         if let (Some(hint), Some(map)) = (hint, obj.as_object_mut()) {
             map.insert("exit_hint".to_string(), serde_json::json!(hint));
@@ -682,6 +1033,9 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
         if let Some(hint) = hint {
             outln!("[agent run: hint: {hint}]");
+        }
+        if let Some(backend) = backend.as_deref() {
+            outln!("[agent run: backend {backend}]");
         }
         if let Some(row) = row {
             outln!("dispatch {row} tracked");
@@ -1083,6 +1437,10 @@ pub(crate) fn stop_result(name: String, res: Result<()>) -> StopOutcome {
 pub(crate) const EXIT_RESULT_RUNNING: i32 = crate::cmd::EXIT_NOT_FOUND;
 /// How long `agent result` waits for the first output frame.
 const RESULT_TAIL_WAIT: Duration = Duration::from_secs(2);
+/// Briefly recheck a missing session: concurrent native launches can publish
+/// their dispatch row before the daemon's session roster reflects the session.
+const RESULT_STATUS_WAIT: Duration = Duration::from_secs(2);
+const RESULT_STATUS_POLL: Duration = Duration::from_millis(100);
 
 /// Parsed `agent result` flags.
 pub(crate) struct ResultArgs {
@@ -1138,6 +1496,53 @@ pub(crate) fn status_from_sessions(
         Some(s) if s.exited_at_ms.is_some() => ResultStatus::Exited(s.exit_code),
         Some(_) => ResultStatus::Running,
     }
+}
+
+/// Resolve a session against one daemon's roster, retrying only transient
+/// absence. The same client/profile and session id are used for every read;
+/// an unresolved session remains unknown rather than being treated as exited.
+async fn result_status_with<F, Fut>(
+    session: &str,
+    mut list_sessions: F,
+    wait: Duration,
+    poll: Duration,
+) -> Result<ResultStatus>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<thegn_svc::control::SessionInfo>>>,
+{
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let sessions = match tokio::time::timeout_at(deadline, list_sessions()).await {
+            Ok(Ok(sessions)) => sessions,
+            Ok(Err(error)) => return Err(crate::cmd::Retryable(error).into()),
+            Err(_) => {
+                return Err(crate::cmd::Retryable(anyhow::anyhow!(
+                    "agent result timed out while reading the daemon session roster"
+                ))
+                .into());
+            }
+        };
+        let status = status_from_sessions(&sessions, session);
+        if status != ResultStatus::Unknown {
+            return Ok(status);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(ResultStatus::Unknown);
+        }
+        tokio::time::sleep(poll.min(deadline - now)).await;
+    }
+}
+
+async fn result_status(client: &ControlClient, session: &str) -> Result<ResultStatus> {
+    result_status_with(
+        session,
+        || client.sessions(),
+        RESULT_STATUS_WAIT,
+        RESULT_STATUS_POLL,
+    )
+    .await
 }
 
 /// Pure: the process exit code for an `agent result` status.
@@ -1220,7 +1625,7 @@ async fn result_async(cfg: &Config, args: ResultArgs) -> Result<i32> {
             return Err(crate::cmd::Retryable(e).into());
         }
     };
-    let status = status_from_sessions(&client.sessions().await?, &session);
+    let status = result_status(&client, &session).await?;
     let (tail, tail_note) = if status == ResultStatus::Unknown {
         (
             None,
@@ -1329,17 +1734,68 @@ mod tests {
         CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY, TAIL_BYTES,
         TAIL_LINES, TailRing, TrackedClose, WaitStatus, agent_program, cli_check_argv,
         cli_check_outcome, cli_missing_warning, close_result, close_tracked_row, env_choice,
-        exit_hint, other_live_sessions, output_tail, pin_env_for_run, process_exit_code,
-        progress_line, pull_result, should_stop_after_run, stop_result, strip_ansi, tail_lines,
+        exit_hint, fallback_json, local_fallback_env, model_credentials_required,
+        other_live_sessions, output_tail, pin_env_for_run, process_exit_code, progress_line,
+        pull_result, should_stop_after_run, stop_result, strip_ansi, tail_lines,
         tracked_exit_status,
     };
     use std::time::Duration;
     use thegn_core::config::Config;
     use thegn_core::config::EnvProviderKind;
+    use thegn_core::config::{EnvProviderConfig, ModelCredentials};
     use thegn_core::db::Db;
     use thegn_core::issue::AgentDispatchStatus;
     use thegn_core::store::WorkspaceStore;
     use thegn_core::testenv::IsolatedState;
+
+    #[test]
+    fn agent_run_unset_sprites_credentials_refuse_with_typed_json_error() {
+        let provider = EnvProviderConfig {
+            provider: "sprites".into(),
+            ..EnvProviderConfig::default()
+        };
+        let error = model_credentials_required("remote", "claude", &provider)
+            .expect("unset Sprites credentials must refuse headless Claude runs");
+        let json = error.json();
+        assert_eq!(json["error"], "model_credentials_required");
+        assert!(
+            json["message"]
+                .as_str()
+                .expect("typed refusal message")
+                .contains("model_credentials = \"upload\"")
+        );
+        assert!(
+            json["message"]
+                .as_str()
+                .expect("typed refusal message")
+                .contains("login_homes.claude")
+        );
+        assert!(
+            json["message"]
+                .as_str()
+                .expect("typed refusal message")
+                .contains("security:")
+        );
+    }
+
+    #[test]
+    fn agent_run_credentials_refusal_preserves_explicit_and_other_choices() {
+        let mut provider = EnvProviderConfig {
+            provider: "sprites".into(),
+            ..EnvProviderConfig::default()
+        };
+        provider.model_credentials = ModelCredentials::None;
+        provider.mark_model_credentials_explicit();
+        assert!(model_credentials_required("remote", "claude", &provider).is_none());
+        provider.model_credentials = ModelCredentials::Upload;
+        assert!(model_credentials_required("remote", "claude", &provider).is_none());
+        provider.provider = "ssh".into();
+        provider.model_credentials = ModelCredentials::None;
+        assert!(model_credentials_required("remote", "claude", &provider).is_none());
+        provider.provider = "sprites".into();
+        provider.model_credentials_explicit = false;
+        assert!(model_credentials_required("remote", "pi", &provider).is_none());
+    }
 
     #[test]
     fn env_choice_table() {
@@ -1363,6 +1819,45 @@ mod tests {
             );
         }
         assert_eq!(PIPELINE_ENV, "pipeline");
+    }
+
+    #[test]
+    fn local_fallback_requires_remote_opt_in_and_selects_local_env() {
+        let cfg: Config = toml::from_str(
+            "[env.remote]\nplacement = \"ssh\"\nagent_failover = \"local\"\n\
+             [env.local]\nplacement = \"local\"\n[env.default]\nplacement = \"local\"\n",
+        )
+        .expect("config parses");
+        assert_eq!(
+            local_fallback_env(&cfg, "remote").as_deref(),
+            Some("default")
+        );
+        assert_eq!(local_fallback_env(&cfg, "local"), None);
+        let remote_default: Config = toml::from_str(
+            "[env.remote]\nplacement = \"ssh\"\nagent_failover = \"local\"\n\
+                             [env.default]\nplacement = \"provider\"\n",
+        )
+        .expect("config parses");
+        assert_eq!(local_fallback_env(&remote_default, "remote"), None);
+        let no_opt_in: Config = toml::from_str(
+            "[env.remote]\nplacement = \"ssh\"\n[env.local]\nplacement = \"local\"\n",
+        )
+        .expect("config parses");
+        assert_eq!(no_opt_in.env["remote"].agent_failover, None);
+        assert_eq!(local_fallback_env(&no_opt_in, "remote"), None);
+        assert_eq!(fallback_json(None), serde_json::Value::Null);
+        assert_eq!(
+            fallback_json(Some(&(
+                "remote".into(),
+                "local".into(),
+                "unreachable".into()
+            ))),
+            serde_json::json!({
+                "from": "remote",
+                "to": "local",
+                "reason": "unreachable",
+            })
+        );
     }
 
     fn cfg_with_envs() -> Config {
@@ -1403,6 +1898,37 @@ mod tests {
         let pinned = pin_env_for_run(&cfg_with_envs(), &db, &wt, &root, Some("host")).expect("pin");
         assert_eq!(pinned.as_deref(), Some("host"));
         assert_eq!(db.worktree_env(&wt).expect("read").as_deref(), Some("host"));
+    }
+
+    #[test]
+    fn agent_run_resolves_stable_host_pinned_ssh_target_after_env_pin() {
+        use thegn_core::channel::Channel;
+        use thegn_core::placement::Placement;
+
+        let state = IsolatedState::new();
+        let (wt, root) = worktree_fixture(&state);
+        let db = Db::open_memory().expect("db");
+        let mut cfg: Config = toml::from_str(
+            "[env.box]\nplacement = \"ssh\"\nhost = \"builder\"\n\n[host.builder]\nreach = \"ssh\"\n\n[host.builder.ssh]\nhost = \"build@builder.invalid\"\ntransport = \"ssh\"\n",
+        )
+        .expect("config parses");
+        cfg.clamp_to_channel(Channel::Stable);
+
+        let pinned = pin_env_for_run(&cfg, &db, &wt, &root, Some("box"))
+            .expect("agent run pins selected env");
+        assert_eq!(pinned.as_deref(), Some("box"));
+        let selection = db
+            .effective_env_selection(&wt, &root.to_string_lossy())
+            .expect("read env selection written by agent run");
+        let resolved = cfg.resolve_env(
+            &root,
+            &thegn_core::remote::GitLoc::Local(root.clone()),
+            std::path::Path::new(&wt),
+            &selection,
+        );
+        assert!(
+            matches!(resolved.placement, Placement::Ssh(ref ssh) if ssh.host == "build@builder.invalid")
+        );
     }
 
     #[test]
@@ -1469,6 +1995,23 @@ mod tests {
             None,
             "implicit pin skips a provider-bound worktree"
         );
+    }
+
+    #[test]
+    fn pin_env_rejects_raw_unsafe_selection_even_if_configured() {
+        let state = IsolatedState::new();
+        let (wt, root) = worktree_fixture(&state);
+        let db = Db::open_memory().expect("db");
+        let mut cfg = Config::default();
+        cfg.env.insert("../build".into(), Default::default());
+        cfg.env.insert("-evil".into(), Default::default());
+        let error = pin_env_for_run(&cfg, &db, &wt, &root, Some("../build"))
+            .expect_err("unsafe configured selection");
+        assert!(error.to_string().contains("execution env name"));
+        let error = pin_env_for_run(&cfg, &db, &wt, &root, Some(" -evil"))
+            .expect_err("trimmed option-like configured selection");
+        assert!(error.to_string().contains("execution env name"));
+        assert_eq!(db.worktree_env(&wt).expect("read selection"), None);
     }
 
     #[test]
@@ -1700,6 +2243,29 @@ mod tests {
     }
 
     #[test]
+    fn agent_run_accepts_a_named_backend_pin() {
+        let action = parse(&[
+            "thegn",
+            "agent",
+            "run",
+            "--agent",
+            "pipeline-coder",
+            "--backend",
+            "codex-pro",
+            "--worktree",
+            "/tmp/wt",
+            "--prompt",
+            "fix it",
+        ])
+        .expect("parse");
+        let crate::cmd::agent::Action::Run { agent, backend, .. } = action else {
+            panic!("expected agent run");
+        };
+        assert_eq!(agent, "pipeline-coder");
+        assert_eq!(backend.as_deref(), Some("codex-pro"));
+    }
+
+    #[test]
     fn agent_run_parses_brief_vars_track_wait() {
         let action = parse(&[
             "thegn",
@@ -1885,6 +2451,95 @@ mod tests {
         );
         assert_eq!(status_from_sessions(&all, "c"), ResultStatus::Exited(None));
         assert_eq!(status_from_sessions(&all, "z"), ResultStatus::Unknown);
+    }
+
+    #[tokio::test]
+    async fn result_status_retries_a_transient_roster_gap_on_the_same_lookup() {
+        use super::{ResultStatus, result_status_with};
+        use std::time::Duration;
+        use thegn_svc::control::SessionInfo;
+
+        let mut reads = 0;
+        let status = result_status_with(
+            "session-a",
+            || {
+                reads += 1;
+                std::future::ready(Ok(if reads == 1 {
+                    Vec::new()
+                } else {
+                    vec![SessionInfo {
+                        id: "session-a".into(),
+                        ..Default::default()
+                    }]
+                }))
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+        )
+        .await
+        .expect("roster read");
+
+        assert_eq!(status, ResultStatus::Running);
+        assert_eq!(reads, 2);
+    }
+
+    #[tokio::test]
+    async fn result_status_keeps_persistently_absent_session_unknown() {
+        use super::{ResultStatus, result_status_with};
+        use std::time::Duration;
+
+        let mut reads = 0;
+        let status = result_status_with(
+            "missing-session",
+            || {
+                reads += 1;
+                std::future::ready(Ok(Vec::new()))
+            },
+            Duration::from_millis(10),
+            Duration::from_millis(1),
+        )
+        .await
+        .expect("roster read");
+
+        assert_eq!(status, ResultStatus::Unknown);
+        assert!(reads > 1, "the roster must be retried before unknown");
+    }
+
+    #[tokio::test]
+    async fn result_status_reports_roster_failure_as_retryable_lookup_error() {
+        use super::result_status_with;
+        use std::time::Duration;
+
+        let error = result_status_with(
+            "session-a",
+            || std::future::ready(Err(anyhow::anyhow!("fixture roster failure"))),
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+        )
+        .await
+        .expect_err("a failed roster read is not evidence of absence");
+
+        assert!(error.downcast_ref::<crate::cmd::Retryable>().is_some());
+        assert!(error.to_string().contains("fixture roster failure"));
+    }
+
+    #[tokio::test]
+    async fn result_status_does_not_turn_an_incomplete_roster_read_into_unknown() {
+        use super::result_status_with;
+        use std::future::pending;
+        use std::time::Duration;
+
+        let error = result_status_with(
+            "session-a",
+            pending,
+            Duration::from_millis(10),
+            Duration::from_millis(1),
+        )
+        .await
+        .expect_err("a timed out roster read is not evidence of absence");
+
+        assert!(error.downcast_ref::<crate::cmd::Retryable>().is_some());
+        assert!(error.to_string().contains("timed out while reading"));
     }
 
     #[test]

@@ -27,6 +27,9 @@
 //! worktree. That is the price of parity and it is worth paying.
 
 use anyhow::{Context, Result, bail};
+use thegn_core::command_authority::{
+    Caps, CommandSpec, Receipt, Refusal, Shape, Source, admit_command,
+};
 use thegn_core::config::Config;
 use thegn_core::db::Db;
 use thegn_core::store::WorkspaceStore;
@@ -66,6 +69,26 @@ pub(crate) fn resolve(
     launch: &AgentLaunch,
     branch: Option<String>,
 ) -> Result<LaunchSpec> {
+    // Keep direct callers on the same admission boundary as sessions.open.
+    // A tools-only name must not become an agent merely because this resolver
+    // can otherwise find a command for it.
+    ensure_configured_agent(cfg, launch.agent.trim())?;
+    if launch.backend.is_some() {
+        anyhow::ensure!(
+            !launch.fork
+                && launch.resume.as_deref().is_none_or(str::is_empty)
+                && !launch.continue_last
+                && launch.stage.is_none(),
+            "a named backend can only be selected for a fresh, non-stage launch"
+        );
+    }
+    let backend_cfg;
+    let cfg = if let Some(backend_name) = launch.backend.as_deref() {
+        backend_cfg = config_with_backend(cfg, launch.agent.trim(), backend_name)?;
+        &backend_cfg
+    } else {
+        cfg
+    };
     if let Some(stage) = launch
         .stage
         .as_deref()
@@ -102,6 +125,48 @@ pub(crate) fn resolve(
     resolve_inner(cfg, db, spec, launch, None, branch)
 }
 
+/// Apply one named backend to a cloned role config. The daemon still resolves
+/// all credential and sandbox behavior through the ordinary launch path.
+fn config_with_backend(cfg: &Config, agent: &str, backend_name: &str) -> Result<Config> {
+    let mut selected = cfg.clone();
+    let entry = selected
+        .agents
+        .iter_mut()
+        .find(|entry| entry.name == agent)
+        .context("--backend requires a configured agent role")?;
+    let backend = entry
+        .backends
+        .iter()
+        .find(|backend| backend.name == backend_name)
+        .cloned()
+        .with_context(|| format!("unknown backend {backend_name:?} for agent role {agent:?}"))?;
+    let harness = thegn_core::harness::harness(&backend.harness)
+        .filter(|h| h.headless_template().is_some())
+        .with_context(|| format!("backend {backend_name:?} has an unavailable harness"))?;
+    entry.command = harness.interactive_command().to_string();
+    entry.provider = Some(backend.harness.clone());
+    entry.harness = Some(backend.harness.clone());
+    entry.model = backend.model.clone();
+    entry.env.extend(backend.env.clone());
+    if let Some(account) = backend
+        .account
+        .as_deref()
+        .map(thegn_core::util::expand_tilde)
+        .filter(|account| std::path::Path::new(account).is_absolute())
+    {
+        let key = match backend.harness.as_str() {
+            "claude" => "CLAUDE_CONFIG_DIR",
+            "codex" => "CODEX_HOME",
+            "pi" => "PI_CODING_AGENT_DIR",
+            _ => "",
+        };
+        if !key.is_empty() {
+            entry.env.insert(key.to_string(), account);
+        }
+    }
+    Ok(selected)
+}
+
 /// Resolve `tools.run` exclusively through a fresh trusted `[[tools]]` entry.
 /// An agent or bare harness with the same name is intentionally invisible.
 /// Takes no `Db`: the branch is read from git by the caller ([`read_branch`]),
@@ -127,15 +192,70 @@ pub(crate) fn resolve_tool(
     )
 }
 
+/// Admit the already-resolved configured tool command against its selected
+/// worktree. MCP callers cannot supply command, environment or cwd overrides;
+/// the trusted config remains the source of those launch values.
+///
+/// The resolver sets the pane cwd to the worktree itself, to nothing (remote
+/// placement), or to the local mountpoint of a projected (`sshfs`/`sync`)
+/// tree. A cwd under the worktree is admitted as its worktree-relative path,
+/// so `..` traversal is refused by the authority. A projected mountpoint lies
+/// outside the worktree path by construction and is the workspace root for
+/// that launch; it is admitted as the root only when it is a clean absolute
+/// path. Any other shape (relative, or carrying `..`) is refused.
+pub(crate) fn admit_tool_launch(
+    worktree: &str,
+    launch: &LaunchSpec,
+    source: Source,
+) -> Result<Receipt, Refusal> {
+    use std::path::Component;
+    let bad = |path: &std::path::Path| Refusal::BadCwd(path.to_string_lossy().into_owned());
+    let cwd = match launch.cwd.as_deref() {
+        Some(path) => match path.strip_prefix(std::path::Path::new(worktree)) {
+            Ok(relative) => relative.to_str().ok_or_else(|| bad(path))?.to_owned(),
+            Err(_)
+                if path.is_absolute()
+                    && path
+                        .components()
+                        .all(|c| matches!(c, Component::RootDir | Component::Normal(_))) =>
+            {
+                String::new()
+            }
+            Err(_) => return Err(bad(path)),
+        },
+        None => String::new(),
+    };
+    admit_command(
+        source,
+        &CommandSpec {
+            shape: Shape::Argv(launch.argv.clone()),
+            cwd,
+            hint: None,
+            outputs: Vec::new(),
+        },
+        None,
+        Caps::default(),
+    )
+}
+
 fn configured_tool_command<'a>(cfg: &'a Config, name: &str) -> Result<&'a str> {
     cfg.tool_command(name)
         .with_context(|| format!("unknown configured tool `{name}`"))
 }
 
 pub(crate) fn ensure_configured_agent(cfg: &Config, name: &str) -> Result<()> {
+    let tool_name = cfg.tools.iter().any(|tool| tool.name == name);
+    let configured = !tool_name && cfg.agents.iter().any(|agent| agent.name == name);
+    // Bare native names resolve only through the closed harness registry and
+    // must have a headless default. A configured tool owns its name and must
+    // never become reachable through the agent launch namespace.
+    let registered_default = !tool_name
+        && thegn_core::harness::harness(name)
+            .is_some_and(|harness| harness.headless_template().is_some());
     anyhow::ensure!(
-        cfg.agent_command(name).is_some(),
-        "unknown configured agent `{name}`"
+        configured || registered_default,
+        "unknown configured agent `{name}` (if it was added to config.toml after the daemon \
+         started, restart the daemon to load it)"
     );
     Ok(())
 }
@@ -152,12 +272,21 @@ pub(crate) fn resolve_fork(
     source_command: &str,
     branch: Option<String>,
 ) -> Result<LaunchSpec> {
-    validate_fork_harness(cfg, &launch.agent, source_harness)?;
+    // Forks enter this resolver directly, without the ordinary sessions.open
+    // admission in service.rs. Keep configured tools out of the native agent
+    // namespace on that route as well.
+    ensure_configured_agent(cfg, launch.agent.trim())?;
+    validate_fork_harness(cfg, &launch.agent, launch.stage.as_deref(), source_harness)?;
     resolve_inner(cfg, db, spec, launch, Some(source_command), branch)
 }
 
-fn validate_fork_harness(cfg: &Config, agent: &str, source_harness: &str) -> Result<()> {
-    let configured = harness_for_agent(cfg, agent)
+fn validate_fork_harness(
+    cfg: &Config,
+    agent: &str,
+    stage: Option<&str>,
+    source_harness: &str,
+) -> Result<()> {
+    let configured = harness_for_agent_stage(cfg, agent, stage)
         .with_context(|| format!("unknown agent `{agent}` — cannot fork"))?;
     if configured.id() != source_harness {
         bail!(
@@ -223,12 +352,12 @@ fn resolve_inner(
         let fork = if let Some(command) = fork_command {
             command.to_owned()
         } else {
-            fork_command_for(cfg, agent, native_id)?
+            fork_command_for(cfg, agent, stage, native_id)?
         };
         // A fork is a new process: it carries the same command-scoped grant
         // as any other launch of this agent (THE-440).
         let autonomous = if stage.is_some() {
-            match harness_for_agent(cfg, agent).and_then(|h| h.autonomous_args()) {
+            match harness_for_agent_stage(cfg, agent, stage).and_then(|h| h.autonomous_args()) {
                 Some(args) => args
                     .iter()
                     .map(|arg| format!(" {}", thegn_core::util::sh_quote(arg)))
@@ -275,7 +404,7 @@ fn resolve_inner(
         .native_session_id
         .as_deref()
         .filter(|id| fresh && thegn_core::harness::session_id_ok(id))
-        .and_then(|id| harness_for_agent(cfg, agent)?.assign_session_args(id))
+        .and_then(|id| harness_for_agent_stage(cfg, agent, stage)?.assign_session_args(id))
     {
         Some(args) => format!("{cmd} {args}"),
         None => cmd,
@@ -481,7 +610,7 @@ fn vouched_native_session_id(
     if launch.continue_last {
         return None;
     }
-    let harness = harness_for_agent(cfg, launch.agent.trim())?;
+    let harness = harness_for_agent_stage(cfg, launch.agent.trim(), launch.stage.as_deref())?;
     if let Some(id) = launch.resume.as_deref().filter(|s| !s.is_empty()) {
         if !thegn_core::harness::session_id_ok(id) || harness.resume_command(id).is_none() {
             return None;
@@ -601,7 +730,7 @@ fn command_for_with(
         if !thegn_core::harness::session_id_ok(id) {
             bail!("invalid resume session id `{id}`");
         }
-        let harness = harness_for_agent(cfg, agent)
+        let harness = harness_for_agent_stage(cfg, agent, stage)
             .with_context(|| format!("unknown agent `{agent}` — cannot resume"))?;
         // A headless resume (an autonomous retry) uses the harness's
         // non-interactive form so the worker exits when done and never waits on
@@ -626,7 +755,7 @@ fn command_for_with(
             .resume_command(id)
             .with_context(|| format!("agent `{agent}` does not support resume"))?;
         let autonomous = if stage.is_some() {
-            match harness_for_agent(cfg, agent).and_then(|h| h.autonomous_args()) {
+            match harness_for_agent_stage(cfg, agent, stage).and_then(|h| h.autonomous_args()) {
                 Some(args) => args
                     .iter()
                     .map(|arg| format!(" {}", thegn_core::util::sh_quote(arg)))
@@ -653,13 +782,13 @@ fn command_for_with(
     // as resume, but id-free — the harness picks up its own latest session in
     // the worktree, and the prompt (the nudge) rides as the opening message.
     if continue_last {
-        let harness = harness_for_agent(cfg, agent)
+        let harness = harness_for_agent_stage(cfg, agent, stage)
             .with_context(|| format!("unknown agent `{agent}` — cannot continue"))?;
         let cmd = harness
             .continue_command()
             .with_context(|| format!("agent `{agent}` does not support continue"))?;
         let autonomous = if stage.is_some() {
-            match harness_for_agent(cfg, agent).and_then(|h| h.autonomous_args()) {
+            match harness_for_agent_stage(cfg, agent, stage).and_then(|h| h.autonomous_args()) {
                 Some(args) => args
                     .iter()
                     .map(|arg| format!(" {}", thegn_core::util::sh_quote(arg)))
@@ -772,17 +901,20 @@ pub(crate) fn harness_for_agent(
     cfg: &Config,
     agent: &str,
 ) -> Option<&'static dyn thegn_core::harness::Harness> {
-    if let Some(entry) = cfg
-        .agents
-        .iter()
-        .chain(cfg.tools.iter())
-        .find(|a| a.name == agent)
-    {
-        // The same resolution the command builder (`effective_agent`) uses, so a
-        // harness-specific flag can never land on another harness's command.
-        return thegn_core::harness::harness(&thegn_core::agent_task::provider_id(entry));
-    }
-    thegn_core::harness::harness(agent)
+    harness_for_agent_stage(cfg, agent, None)
+}
+
+/// Resolve the harness from the same effective agent configuration that renders
+/// the command. A pipeline stage can replace the configured harness, so native
+/// ids, resume/fork operations and harness-specific suffixes must use it too.
+pub(crate) fn harness_for_agent_stage(
+    cfg: &Config,
+    agent: &str,
+    stage: Option<&str>,
+) -> Option<&'static dyn thegn_core::harness::Harness> {
+    let effective =
+        thegn_core::agent_task::effective_agent_with(cfg, agent, stage, &[], false).ok()?;
+    thegn_core::harness::harness(&effective.harness)
 }
 
 /// Resolve the vendor-owned native fork command. The generic daemon never
@@ -790,12 +922,13 @@ pub(crate) fn harness_for_agent(
 pub(crate) fn fork_command_for(
     cfg: &Config,
     agent: &str,
+    stage: Option<&str>,
     native_session_id: &str,
 ) -> Result<String> {
     if !thegn_core::harness::session_id_ok(native_session_id) {
         bail!("invalid fork session id {native_session_id}");
     }
-    let harness = harness_for_agent(cfg, agent)
+    let harness = harness_for_agent_stage(cfg, agent, stage)
         .with_context(|| format!("unknown agent {agent} — cannot fork"))?;
     harness
         .fork_command(native_session_id)
@@ -813,6 +946,7 @@ mod tests {
 
     fn named(name: &str, command: &str) -> thegn_core::config::NamedCommand {
         thegn_core::config::NamedCommand {
+            backends: Vec::new(),
             drawer_scope: Default::default(),
             drawer_cwd: Default::default(),
             name: name.into(),
@@ -835,13 +969,136 @@ mod tests {
         assert!(configured_tool_command(&c, "same").is_err());
         ensure_configured_agent(&c, "same").expect("configured agent");
 
+        // A duplicate tool name owns the name across both namespaces; the
+        // effective command resolver must not pick the agent entry instead.
+        c.tools.push(named("same", "synthetic-tool"));
+        assert!(ensure_configured_agent(&c, "same").is_err());
+
         let mut c = cfg();
         c.tools.push(named("same", "codex"));
         assert!(ensure_configured_agent(&c, "same").is_err());
         assert_eq!(configured_tool_command(&c, "same").unwrap(), "codex");
 
+        // A configured tool shadows a bare harness in effective command
+        // selection; admission must refuse that name as an agent.
+        let mut c = cfg();
+        c.tools.push(named("claude", "synthetic-tool"));
+        assert!(ensure_configured_agent(&c, "claude").is_err());
+
         assert!(configured_tool_command(&cfg(), "claude").is_err());
-        assert!(ensure_configured_agent(&cfg(), "claude").is_err());
+        ensure_configured_agent(&cfg(), "claude").expect("registered harness default");
+        ensure_configured_agent(&cfg(), "pi").expect("registered harness default");
+        assert!(ensure_configured_agent(&cfg(), "antigravity").is_err());
+        assert!(ensure_configured_agent(&cfg(), "sh -c evil").is_err());
+    }
+
+    #[test]
+    fn ordinary_resolver_rejects_a_configured_tool_name_before_resolution() {
+        let mut c = cfg();
+        c.tools.push(named("tool-only", "codex"));
+        let db = Db::open_memory().expect("in-memory db");
+        let mut launch = thegn_svc::control::AgentLaunch {
+            agent: "tool-only".into(),
+            backend: None,
+            prompt: String::new(),
+            headless: None,
+            bind_worktree: false,
+            resume: None,
+            continue_last: false,
+            stage: None,
+            permissions: Vec::new(),
+            widen_permissions: false,
+            fork: false,
+            native_session_id: None,
+        };
+        let err = resolve(&c, &db, &OpenSpec::default(), &launch, None)
+            .expect_err("tool names are not native agents");
+        assert!(err.to_string().contains("unknown configured agent"));
+        launch.agent = "claude".into();
+        assert!(ensure_configured_agent(&c, &launch.agent).is_ok());
+    }
+
+    #[test]
+    fn configured_tool_launch_is_admitted_within_its_worktree() {
+        let launch = LaunchSpec {
+            argv: vec!["trusted-tool".into(), "--version".into()],
+            cwd: Some("/workspace/project/packages/app".into()),
+            env: vec![("TOOL_MODE".into(), "safe".into())],
+            backend: "host".into(),
+            warnings: Vec::new(),
+            degraded: false,
+            remote: false,
+        };
+
+        let receipt = admit_tool_launch("/workspace/project", &launch, Source::Mcp)
+            .expect("in-worktree configured command is admitted");
+
+        assert_eq!(receipt.source, Source::Mcp);
+        assert_eq!(
+            receipt.lifetime,
+            thegn_core::command_authority::Lifetime::Finite {
+                deadline_secs: thegn_core::command_authority::DEFAULT_DEADLINE_SECS,
+            }
+        );
+    }
+
+    #[test]
+    fn configured_tool_launch_admits_a_projected_mountpoint_as_the_root() {
+        let launch = LaunchSpec {
+            argv: vec!["trusted-tool".into()],
+            cwd: Some("/mnt/thegn-projection/project".into()),
+            env: Vec::new(),
+            backend: "host".into(),
+            warnings: Vec::new(),
+            degraded: false,
+            remote: false,
+        };
+        let at_root = LaunchSpec {
+            cwd: None,
+            ..launch.clone()
+        };
+
+        let projected = admit_tool_launch("/remote/project", &launch, Source::Mcp)
+            .expect("an sshfs/sync mountpoint cwd is the launch's workspace root");
+        let root = admit_tool_launch("/remote/project", &at_root, Source::Mcp)
+            .expect("no cwd is the workspace root");
+        assert_eq!(projected.key, root.key);
+    }
+
+    #[test]
+    fn configured_tool_launch_refuses_a_relative_cwd() {
+        let launch = LaunchSpec {
+            argv: vec!["trusted-tool".into()],
+            cwd: Some("sibling".into()),
+            env: Vec::new(),
+            backend: "host".into(),
+            warnings: Vec::new(),
+            degraded: false,
+            remote: false,
+        };
+
+        assert!(matches!(
+            admit_tool_launch("/workspace/project", &launch, Source::Mcp),
+            Err(Refusal::BadCwd(_))
+        ));
+    }
+
+    #[test]
+    fn configured_tool_launch_refuses_cwd_parent_traversal() {
+        let launch = LaunchSpec {
+            argv: vec!["trusted-tool".into()],
+            cwd: Some("/workspace/project/../sibling".into()),
+            env: Vec::new(),
+            backend: "host".into(),
+            warnings: Vec::new(),
+            degraded: false,
+            remote: false,
+        };
+
+        assert!(matches!(
+            admit_tool_launch("/workspace/project", &launch, Source::Mcp),
+            Err(Refusal::BadCwd(_))
+        ));
     }
 
     #[test]
@@ -945,6 +1202,7 @@ mod tests {
     fn a_stage_model_lands_on_the_command() {
         let mut c = cfg();
         c.agents.push(thegn_core::config::NamedCommand {
+            backends: Vec::new(),
             name: "worker".into(),
             command: "claude".into(),
             hints: Vec::new(),
@@ -1143,6 +1401,7 @@ mod tests {
         };
         let launch = AgentLaunch {
             agent: "claude".into(),
+            backend: None,
             prompt: String::new(),
             headless: None,
             bind_worktree: false,
@@ -1160,9 +1419,49 @@ mod tests {
     }
 
     #[test]
+    fn named_backend_replaces_the_role_harness_model_and_account_home() {
+        let mut cfg = cfg();
+        cfg.agents.push(thegn_core::config::NamedCommand {
+            name: "pipeline-coder".into(),
+            command: "claude".into(),
+            provider: Some("claude".into()),
+            harness: Some("claude".into()),
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: None,
+            drawer_cwd: None,
+            hints: Vec::new(),
+            backends: vec![thegn_core::config::AgentBackend {
+                name: "codex-pro".into(),
+                harness: "codex".into(),
+                model: Some("gpt-6-luna".into()),
+                env: Default::default(),
+                account: Some("/tmp/codex-home".into()),
+            }],
+        });
+        let cfg = config_with_backend(&cfg, "pipeline-coder", "codex-pro").expect("backend");
+        let role = cfg
+            .agents
+            .iter()
+            .find(|entry| entry.name == "pipeline-coder")
+            .expect("role");
+        assert_eq!(role.harness.as_deref(), Some("codex"));
+        assert_eq!(role.provider.as_deref(), Some("codex"));
+        assert_eq!(role.model.as_deref(), Some("gpt-6-luna"));
+        assert_eq!(
+            role.env.get("CODEX_HOME").map(String::as_str),
+            Some("/tmp/codex-home")
+        );
+    }
+
+    #[test]
     fn native_fork_requires_the_configured_agent_provider_to_match() {
         let mut c = cfg();
         c.agents.push(thegn_core::config::NamedCommand {
+            backends: Vec::new(),
             drawer_scope: Default::default(),
             drawer_cwd: Default::default(),
             name: "worker".into(),
@@ -1176,13 +1475,100 @@ mod tests {
             env: Default::default(),
             permissions: Vec::new(),
         });
-        let mismatch = validate_fork_harness(&c, "worker", "claude").expect_err("must reject");
+        let mismatch =
+            validate_fork_harness(&c, "worker", None, "claude").expect_err("must reject");
         assert!(
             mismatch
                 .to_string()
                 .contains("configured for harness `codex`")
         );
-        validate_fork_harness(&c, "worker", "codex").expect("matching native harness");
+        validate_fork_harness(&c, "worker", None, "codex").expect("matching native harness");
+    }
+
+    #[test]
+    fn stage_harness_is_the_effective_identity_for_commands_ids_and_forks() {
+        for (configured, override_to, command_prefix, fork_prefix, assigns_id) in [
+            ("claude", "codex", "codex exec", "codex fork", false),
+            ("codex", "claude", "claude -p", "claude --resume", true),
+        ] {
+            let mut c = cfg();
+            c.agents.push(thegn_core::config::NamedCommand {
+                backends: Vec::new(),
+                drawer_scope: Default::default(),
+                drawer_cwd: Default::default(),
+                name: "worker".into(),
+                command: configured.into(),
+                hints: Vec::new(),
+                provider: Some(configured.into()),
+                harness: None,
+                resume: false,
+                route_via_proxy: false,
+                model: None,
+                env: Default::default(),
+                permissions: Vec::new(),
+            });
+            c.pipeline
+                .stages
+                .push(thegn_core::config_pipeline::PipelineStage {
+                    name: "review".into(),
+                    agent: "worker".into(),
+                    harness: Some(override_to.into()),
+                    ..Default::default()
+                });
+
+            assert_eq!(
+                harness_for_agent_stage(&c, "worker", Some("review"))
+                    .expect("effective stage harness")
+                    .id(),
+                override_to
+            );
+            let command = command_for(&c, "worker", "do it", true, None, false, Some("review"))
+                .expect("stage command");
+            assert!(command.starts_with(command_prefix), "{command}");
+            assert!(
+                fork_command_for(&c, "worker", Some("review"), "native-id")
+                    .expect("stage fork command")
+                    .starts_with(fork_prefix)
+            );
+            validate_fork_harness(&c, "worker", Some("review"), override_to)
+                .expect("fork source agrees with stage harness");
+
+            let mut launch = launch("worker", "do it");
+            launch.stage = Some("review".into());
+            let recipe = crate::daemon::fork::agent_recipe(&c, &launch, &OpenSpec::default())
+                .expect("stage agent recipe");
+            assert!(matches!(
+                recipe,
+                thegn_core::session_fork::DaemonRecipe::Agent { harness, .. }
+                    if harness == override_to
+            ));
+            let assigned = assign_native_session_id(&c, &mut launch, || Some([7; 16]));
+            assert_eq!(
+                assigned.is_some(),
+                assigns_id,
+                "{configured} -> {override_to}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_fork_keeps_configured_tools_out_of_the_agent_namespace() {
+        let mut c = cfg();
+        c.tools.push(named("tool-only", "codex"));
+        let db = Db::open_memory().expect("in-memory db");
+        let mut launch = launch("tool-only", "");
+        launch.fork = true;
+        let err = resolve_fork(
+            &c,
+            &db,
+            &OpenSpec::default(),
+            &launch,
+            "codex",
+            "codex --resume native-codex",
+            None,
+        )
+        .expect_err("a configured tool is not a native agent");
+        assert!(err.to_string().contains("unknown configured agent"));
     }
 
     #[test]
@@ -1194,6 +1580,7 @@ mod tests {
         let mut env = std::collections::BTreeMap::new();
         env.insert("THEGN_TEST_FORK_AGENT_ENV".into(), "fresh-context".into());
         c.agents.push(thegn_core::config::NamedCommand {
+            backends: Vec::new(),
             drawer_scope: Default::default(),
             drawer_cwd: Default::default(),
             name: "worker".into(),
@@ -1215,6 +1602,7 @@ mod tests {
         };
         let launch = AgentLaunch {
             agent: "worker".into(),
+            backend: None,
             prompt: String::new(),
             headless: Some(false),
             bind_worktree: false,
@@ -1248,6 +1636,7 @@ mod tests {
     fn launch(agent: &str, prompt: &str) -> thegn_svc::control::AgentLaunch {
         thegn_svc::control::AgentLaunch {
             agent: agent.into(),
+            backend: None,
             prompt: prompt.into(),
             headless: None,
             bind_worktree: false,
@@ -1375,6 +1764,7 @@ mod tests {
         };
         let headless = AgentLaunch {
             agent: "claude".into(),
+            backend: None,
             prompt: "do it".into(),
             headless: None,
             bind_worktree: false,
@@ -1475,7 +1865,8 @@ mod tests {
         let error = resolve(&config, &db, &spec, &launch, None).expect_err("unknown agent refuses");
         assert_eq!(
             error.to_string(),
-            "unknown configured agent `pipeline-smoke-agent-that-is-not-configured`"
+            "unknown configured agent `pipeline-smoke-agent-that-is-not-configured` (if it was \
+             added to config.toml after the daemon started, restart the daemon to load it)"
         );
     }
 
@@ -1617,6 +2008,7 @@ mod tests {
         };
         let launch = AgentLaunch {
             agent: "claude".into(),
+            backend: None,
             prompt: "x".repeat(200 * 1024),
             headless: Some(true),
             bind_worktree: true,
@@ -1716,6 +2108,7 @@ mod tests {
         };
         let launch = AgentLaunch {
             agent: "claude".into(),
+            backend: None,
             prompt: "x".repeat(4 * 1024),
             headless: Some(true),
             bind_worktree: true,
@@ -1813,6 +2206,7 @@ mod tests {
         };
         let launch = AgentLaunch {
             agent: "filer".into(),
+            backend: None,
             prompt,
             headless: Some(true),
             bind_worktree: false,
@@ -1942,6 +2336,7 @@ mod tests {
         let mut c = cfg();
         c.sandbox.enabled = false;
         c.agents.push(thegn_core::config::NamedCommand {
+            backends: Vec::new(),
             provider: Some("codex".into()),
             ..named("worker", "codex")
         });
@@ -1954,6 +2349,7 @@ mod tests {
         let limit = crate::agent_run::MAX_RENDERED_COMMAND_BYTES;
         let launch = AgentLaunch {
             agent: "worker".into(),
+            backend: None,
             prompt: "y".repeat(limit * 3),
             headless: Some(false),
             bind_worktree: false,

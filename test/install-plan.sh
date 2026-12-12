@@ -167,7 +167,7 @@ if ((freedesktop)); then
     echo "install did not write the .desktop entry ($desktop)" >&2
     exit 1
   }
-  [[ $(<"$desktop") == *"Exec=$tmp/bin/tg --standalone"* ]] || {
+  [[ $(<"$desktop") == *"Exec=\"$tmp/bin/tg\" --standalone"* ]] || {
     echo ".desktop entry should Exec 'tg --standalone'" >&2
     cat "$desktop" >&2
     exit 1
@@ -283,18 +283,68 @@ fi
 }
 
 if ((freedesktop)); then
-  for unsafe_suffix in 'with space' 'with%field'; do
-    unsafe_bin="$tmp/$unsafe_suffix"
-    if PATH="$fakebin:$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" \
-      "$install_repo/install.sh" --dry-run "$unsafe_bin" >"$tmp/unsafe-path.out" 2>&1; then
-      echo "dry-run accepted an unsafe freedesktop bindir: $unsafe_bin" >&2
-      exit 1
-    fi
-    [[ ! -e $unsafe_bin ]] || {
-      echo "unsafe bindir validation created a path: $unsafe_bin" >&2
+  # Desktop Exec uses freedesktop quoting and field-code rules. Paths with
+  # spaces, quotes, backslashes, percent, and a leading-dash component remain
+  # one executable argument; line breaks and '=' are rejected before writes.
+  unusual_bin="$tmp/with space/quote\"/back\\slash/%field/-dash"
+  unusual_out="$(PATH="$fakebin:$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" \
+    "$install_repo/install.sh" --dry-run "$unusual_bin")"
+  [[ $unusual_out == *"preflight passed"* && ! -e $unusual_bin ]] || {
+    echo "dry-run did not accept a safely representable desktop executable path" >&2
+    echo "$unusual_out" >&2
+    exit 1
+  }
+  unusual_desktop_data="$tmp/unusual desktop data"
+  PATH="$fakebin:$PATH" HOME="$tmp/unusual-home" XDG_CONFIG_HOME="$tmp/unusual-config" \
+    XDG_DATA_HOME="$unusual_desktop_data" "$install_repo/install.sh" "$unusual_bin" \
+    >"$tmp/unusual-install.out"
+  sed -n '/^desktop_quote_arg() {/,/^}/p; /^desktop_escape_string() {/,/^}/p' \
+    "$repo/install.sh" >"$tmp/desktop-quote.sh"
+  quoted_unusual_bin="$(bash -c 'source "$1"; desktop_quote_arg "$2"' _ "$tmp/desktop-quote.sh" "$unusual_bin/tg")"
+  escaped_unusual_bin="$(bash -c 'source "$1"; desktop_escape_string "$2"' _ "$tmp/desktop-quote.sh" "$unusual_bin/tg")"
+  expected_exec="\"$tmp/with space/quote\\\"/back\\\\\\\\slash/%%field/-dash/tg\""
+  expected_tryexec="$tmp/with space/quote\"/back\\\\slash/%field/-dash/tg"
+  [[ $quoted_unusual_bin == "$expected_exec" && $escaped_unusual_bin == "$expected_tryexec" ]] || {
+    echo "desktop serializers did not apply the specified Exec and string escaping" >&2
+    printf 'Exec actual: %q\nExec expected: %q\nTryExec actual: %q\nTryExec expected: %q\n' \
+      "$quoted_unusual_bin" "$expected_exec" "$escaped_unusual_bin" "$expected_tryexec" >&2
+    exit 1
+  }
+  grep -Fqx -- "Exec=$quoted_unusual_bin --standalone" "$unusual_desktop_data/applications/thegn.desktop" || {
+    echo "desktop Exec did not encode the unusual path as one argument plus --standalone" >&2
+    cat "$unusual_desktop_data/applications/thegn.desktop" >&2
+    exit 1
+  }
+  grep -Fqx -- "TryExec=$escaped_unusual_bin" "$unusual_desktop_data/applications/thegn.desktop" || {
+    echo "desktop TryExec did not preserve the path as a string value" >&2
+    exit 1
+  }
+  if command -v desktop-file-validate >/dev/null 2>&1; then
+    desktop-file-validate "$unusual_desktop_data/applications/thegn.desktop" || {
+      echo "desktop-file-validate rejected the unusual-path launcher" >&2
       exit 1
     }
-  done
+  fi
+  newline_bin="$tmp/line"$'\n'"break"
+  if PATH="$fakebin:$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" \
+    "$install_repo/install.sh" --dry-run "$newline_bin" >"$tmp/unsafe-path.out" 2>&1; then
+    echo "dry-run accepted a newline in the freedesktop executable path" >&2
+    exit 1
+  fi
+  [[ ! -e $newline_bin ]] || {
+    echo "newline path validation created a directory" >&2
+    exit 1
+  }
+  equals_bin="$tmp/path=bad"
+  if PATH="$fakebin:$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" \
+    "$install_repo/install.sh" --dry-run "$equals_bin" >"$tmp/equals-path.out" 2>&1; then
+    echo "dry-run accepted '=' in the freedesktop executable path" >&2
+    exit 1
+  fi
+  [[ ! -e $equals_bin ]] || {
+    echo "equals path validation created a directory" >&2
+    exit 1
+  }
 
   # A foreign launcher or icon is also a collision, even with a clean bindir.
   collision_bin="$tmp/desktop-collision-bin"
@@ -527,11 +577,11 @@ if PATH="$fakebin:$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/link-config" XDG
   exit 1
 fi
 [[ $(<"$tmp/link-real.out") == *"is a symlink"* && ! -e $tmp/real-bin/thegn && ! -e $tmp/real-bin/tg &&
-! -e $tmp/real-bin/tg-tui ]] || {
-  echo "real symlink refusal wrote through the bindir" >&2
-  cat "$tmp/link-real.out" >&2
-  exit 1
-}
+  ! -e $tmp/real-bin/tg-tui ]] || {
+    echo "real symlink refusal wrote through the bindir" >&2
+    cat "$tmp/link-real.out" >&2
+    exit 1
+  }
 
 # Exercise make-app input checks on Linux with a temporary Darwin platform shim.
 mac_test_bin="$tmp/mac-bin"
@@ -609,10 +659,10 @@ if [[ $(uname -s) == Linux ]]; then
     $batteries_dry_out == *"(host): $fakebin/alacritty"* &&
     $batteries_dry_out == *"https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.0/FiraCode.tar.xz"* &&
     $batteries_dry_out == *"32226dc81bb30ea421cdc49ba2134b93c2b43096992c829504a3004d2537420d"* ]] || {
-    echo "batteries dry-run omitted the terminal, font pin/destination, or config plan" >&2
-    echo "$batteries_dry_out" >&2
-    exit 1
-  }
+      echo "batteries dry-run omitted the terminal, font pin/destination, or config plan" >&2
+      echo "$batteries_dry_out" >&2
+      exit 1
+    }
   [[ ! -e $tmp/batteries-dry-data ]] || {
     echo "batteries dry-run created data files" >&2
     exit 1
@@ -638,14 +688,44 @@ if [[ $(uname -s) == Linux ]]; then
   [[ -f $tmp/data/fonts/thegn-nerd-fonts/FiraCodeNerdFont-Regular.ttf &&
     $(<"$tmp/data/thegn/batteries/marker") == *"alacritty_source=host"* &&
     -f $tmp/config/thegn/alacritty.toml ]] || {
-    echo "batteries install did not publish the verified font, host marker, and config" >&2
-    cat "$tmp/batteries-install.out" >&2
+      echo "batteries install did not publish the verified font, host marker, and config" >&2
+      cat "$tmp/batteries-install.out" >&2
+      exit 1
+    }
+  cmp -s "$install_repo/config/alacritty.toml" "$tmp/config/thegn/alacritty.toml" || {
+    echo "batteries install did not copy the generated Alacritty config on a fresh profile" >&2
     exit 1
   }
   TG_ALACRITTY_LOG="$tmp/batteries-alacritty.log" PATH="$fakebin:$PATH" "$tmp/bin/tg" --standalone
   [[ $(<"$tmp/batteries-alacritty.log") == *"$tmp/config/thegn/alacritty.toml"* ]] || {
     echo "batteries standalone wrapper did not pass the user-local config" >&2
     cat "$tmp/batteries-alacritty.log" >&2
+    exit 1
+  }
+
+  # batteries: a verified archive binary is installed byte-for-byte without a
+  # Thegn workspace build.
+  printf '#!/usr/bin/env sh\nprintf "archive release bytes\\n"\n' >"$tmp/verified-thegn"
+  chmod 0755 "$tmp/verified-thegn"
+  mkdir -p "$tmp/verified-bin"
+  cat >"$tmp/verified-bin/cargo" <<'EOF'
+#!/usr/bin/env sh
+printf '%s\n' "$*" >>"${TG_VERIFIED_CARGO_LOG:?}"
+exit 91
+EOF
+  chmod 0755 "$tmp/verified-bin/cargo"
+  TG_VERIFIED_CARGO_LOG="$tmp/verified-cargo.log" THEGN_INSTALL_BATTERIES_FONT_SRC="$tmp/FiraCode.tar.xz" \
+    PATH="$tmp/verified-bin:$fakebin:$PATH" HOME="$tmp/verified-home" \
+    XDG_CONFIG_HOME="$tmp/verified-config" XDG_DATA_HOME="$tmp/verified-data" \
+    "$install_repo/install.sh" --batteries --verified-binary "$tmp/verified-thegn" \
+    "$tmp/verified-install/bin" >"$tmp/verified-install.out"
+  cmp -s "$tmp/verified-thegn" "$tmp/verified-install/bin/thegn" || {
+    echo "verified-binary install changed the release archive bytes" >&2
+    exit 1
+  }
+  [[ ! -s $tmp/verified-cargo.log && $(<"$tmp/verified-install.out") == *"using verified release binary"* ]] || {
+    echo "verified-binary install invoked Cargo or omitted its selected input" >&2
+    cat "$tmp/verified-install.out" "$tmp/verified-cargo.log" >&2
     exit 1
   }
 
@@ -660,13 +740,13 @@ if [[ $(uname -s) == Linux ]]; then
     XDG_CONFIG_HOME="$tmp/mismatch-config" XDG_DATA_HOME="$tmp/mismatch-data" "$install_repo/install.sh" --batteries "$tmp/mismatch-bin" \
     >"$tmp/batteries-bad.out" 2>&1 || bad_status=$?
   [[ $bad_status == 1 && $(<"$tmp/batteries-bad.out") == *"digest mismatch"* &&
-  $(<"$tmp/mismatch-bin/tg") == "$prior_tg" &&
-  ! -e $tmp/mismatch-data/fonts/thegn-nerd-fonts/FiraCodeNerdFont-Regular.ttf &&
-  ! -e $tmp/mismatch-data/thegn/batteries/marker ]] || {
-    echo "batteries digest mismatch did not refuse and restore the existing install" >&2
-    cat "$tmp/batteries-bad.out" >&2
-    exit 1
-  }
+    $(<"$tmp/mismatch-bin/tg") == "$prior_tg" &&
+    ! -e $tmp/mismatch-data/fonts/thegn-nerd-fonts/FiraCodeNerdFont-Regular.ttf &&
+    ! -e $tmp/mismatch-data/thegn/batteries/marker ]] || {
+      echo "batteries digest mismatch did not refuse and restore the existing install" >&2
+      cat "$tmp/batteries-bad.out" >&2
+      exit 1
+    }
 
   # batteries: build prerequisites refused
   mkdir -p "$tmp/no-pkg-bin"
@@ -680,11 +760,11 @@ EOF
     XDG_CONFIG_HOME="$tmp/prereq-config" XDG_DATA_HOME="$tmp/prereq-data" \
     "$install_repo/install.sh" --batteries "$tmp/prereq-bin" >"$tmp/prereq.out" 2>&1 || prereq_status=$?
   [[ $prereq_status == 1 && $(<"$tmp/prereq.out") == *"pkg-config modules fontconfig freetype2 xkbcommon"* &&
-  ! -e $tmp/prereq-bin && ! -e $tmp/prereq-data ]] || {
-    echo "batteries prerequisite refusal did not name missing pkg-config modules before installing" >&2
-    cat "$tmp/prereq.out" >&2
-    exit 1
-  }
+    ! -e $tmp/prereq-bin && ! -e $tmp/prereq-data ]] || {
+      echo "batteries prerequisite refusal did not name missing pkg-config modules before installing" >&2
+      cat "$tmp/prereq.out" >&2
+      exit 1
+    }
 
   # batteries: user-local alacritty build
   mkdir -p "$tmp/build-bin"
@@ -718,11 +798,11 @@ EOF
     XDG_CONFIG_HOME="$tmp/build-config" XDG_DATA_HOME="$tmp/build-data" \
     "$install_repo/install.sh" --batteries "$tmp/build-bindir" >"$tmp/build-install.out"
   [[ $(<"$tmp/cargo-install.log") == *"install --locked --root $tmp/build-data/thegn/batteries alacritty --version 0.17.0"* &&
-  $(<"$tmp/build-data/thegn/batteries/marker") == *"alacritty_source=user-local"* ]] || {
-    echo "batteries did not build and record the pinned user-local Alacritty" >&2
-    cat "$tmp/cargo-install.log" "$tmp/build-install.out" >&2
-    exit 1
-  }
+    $(<"$tmp/build-data/thegn/batteries/marker") == *"alacritty_source=user-local"* ]] || {
+      echo "batteries did not build and record the pinned user-local Alacritty" >&2
+      cat "$tmp/cargo-install.log" "$tmp/build-install.out" >&2
+      exit 1
+    }
 
   # batteries: user-local launcher paths containing spaces remain literal
   space_data="$tmp/data root with spaces"
@@ -745,11 +825,15 @@ EOF
 
   # batteries: existing alacritty.toml is kept
   printf 'user-owned alacritty config\n' >"$tmp/config/thegn/alacritty.toml"
+  cp "$tmp/config/thegn/alacritty.toml" "$tmp/batteries-alacritty-config.before"
   THEGN_INSTALL_BATTERIES_FONT_SRC="$tmp/FiraCode.tar.xz" PATH="$fakebin:$PATH" HOME="$tmp/home" \
     XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" "$install_repo/install.sh" --batteries "$tmp/bin" \
     >"$tmp/batteries-kept.out"
-  [[ $(<"$tmp/config/thegn/alacritty.toml") == "user-owned alacritty config" ]] || {
+  cmp -s "$tmp/batteries-alacritty-config.before" "$tmp/config/thegn/alacritty.toml" && [[
+    $(<"$tmp/bin/tg") == *"--config-file $tmp/config/thegn/alacritty.toml"* &&
+    $(<"$tmp/data/thegn/batteries/marker") == *"alacritty_config=$tmp/config/thegn/alacritty.toml"* ]] || {
     echo "batteries install replaced an existing user Alacritty config" >&2
+    cat "$tmp/batteries-kept.out" >&2
     exit 1
   }
 
@@ -766,11 +850,11 @@ PATH="$tmp/nonlinux-bin:$PATH" HOME="$tmp/nonlinux-home" XDG_CONFIG_HOME="$tmp/n
   XDG_DATA_HOME="$tmp/nonlinux-data" "$install_repo/install.sh" --batteries --dry-run "$tmp/nonlinux-bindir" \
   >"$tmp/nonlinux.out" 2>&1 || nonlinux_status=$?
 [[ $nonlinux_status == 2 && $(<"$tmp/nonlinux.out") == *"Linux-only"* && ! -e $tmp/nonlinux-bindir &&
-! -e $tmp/nonlinux-data ]] || {
-  echo "batteries mode did not refuse non-Linux before changing anything" >&2
-  cat "$tmp/nonlinux.out" >&2
-  exit 1
-}
+  ! -e $tmp/nonlinux-data ]] || {
+    echo "batteries mode did not refuse non-Linux before changing anything" >&2
+    cat "$tmp/nonlinux.out" >&2
+    exit 1
+  }
 
 # batteries: plain install unchanged
 PATH="$fakebin:$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" \
@@ -843,10 +927,10 @@ uninstall_out="$(HOME="$case_home" XDG_CONFIG_HOME="$case_config" XDG_DATA_HOME=
 }
 [[ ! -e $case_bin/thegn && ! -e $case_bin/tg && ! -e $case_bin/tg-tui && ! -e $case_manifest &&
   ! -e $case_bin/.thegn-install.lock ]] || {
-  echo "clean uninstall left tracked artifacts, manifest, or lock" >&2
-  echo "$uninstall_out" >&2
-  exit 1
-}
+    echo "clean uninstall left tracked artifacts, manifest, or lock" >&2
+    echo "$uninstall_out" >&2
+    exit 1
+  }
 if ((freedesktop)); then
   [[ ! -e $case_data/icons/hicolor/scalable/apps/thegn.svg && ! -e $case_data/applications/thegn.desktop ]] || {
     echo "clean uninstall left desktop integration artifacts" >&2
@@ -865,12 +949,12 @@ uninstall_status=0
 uninstall_out="$(HOME="$case_home" XDG_CONFIG_HOME="$case_config" XDG_DATA_HOME="$case_data" \
   "$install_repo/install.sh" --uninstall "$case_bin" 2>&1)" || uninstall_status=$?
 [[ $uninstall_status == 1 && $(<"$case_bin/tg") == *"user change"* && ! -e $case_bin/thegn &&
-! -e $case_bin/tg-tui && -e $case_manifest &&
-$uninstall_out == *"kept $case_bin/tg: changed since install"* ]] || {
-  echo "modified artifact was not retained as an incomplete uninstall" >&2
-  echo "$uninstall_out" >&2
-  exit 1
-}
+  ! -e $case_bin/tg-tui && -e $case_manifest &&
+  $uninstall_out == *"kept $case_bin/tg: changed since install"* ]] || {
+    echo "modified artifact was not retained as an incomplete uninstall" >&2
+    echo "$uninstall_out" >&2
+    exit 1
+  }
 
 # uninstall-refuses-malformed-manifest: an invalid record refuses before touching any installed path.
 install_uninstall_fixture uninstall-refuses-malformed
@@ -880,10 +964,10 @@ uninstall_out="$(HOME="$case_home" XDG_CONFIG_HOME="$case_config" XDG_DATA_HOME=
   "$install_repo/install.sh" --uninstall "$case_bin" 2>&1)" || uninstall_status=$?
 [[ $uninstall_status == 1 && -e $case_bin/thegn && -e $case_bin/tg && -e $case_bin/tg-tui &&
   -e $case_manifest && $uninstall_out == *"manifest line"* ]] || {
-  echo "malformed manifest did not refuse before removal" >&2
-  echo "$uninstall_out" >&2
-  exit 1
-}
+    echo "malformed manifest did not refuse before removal" >&2
+    echo "$uninstall_out" >&2
+    exit 1
+  }
 
 # uninstall-refuses-duplicate-path: duplicate records refuse before any artifact is removed.
 install_uninstall_fixture uninstall-refuses-duplicate
@@ -894,10 +978,10 @@ uninstall_out="$(HOME="$case_home" XDG_CONFIG_HOME="$case_config" XDG_DATA_HOME=
   "$install_repo/install.sh" --uninstall "$case_bin" 2>&1)" || uninstall_status=$?
 [[ $uninstall_status == 1 && -e $case_bin/thegn && -e $case_bin/tg && -e $case_bin/tg-tui &&
   -e $case_manifest && $uninstall_out == *"duplicate path"* ]] || {
-  echo "duplicate manifest path did not refuse before removal" >&2
-  echo "$uninstall_out" >&2
-  exit 1
-}
+    echo "duplicate manifest path did not refuse before removal" >&2
+    echo "$uninstall_out" >&2
+    exit 1
+  }
 
 # uninstall-refuses-oversized-manifest: the size cap is checked before any artifact removal.
 install_uninstall_fixture uninstall-refuses-oversized
@@ -907,10 +991,10 @@ uninstall_out="$(HOME="$case_home" XDG_CONFIG_HOME="$case_config" XDG_DATA_HOME=
   "$install_repo/install.sh" --uninstall "$case_bin" 2>&1)" || uninstall_status=$?
 [[ $uninstall_status == 1 && -e $case_bin/thegn && -e $case_bin/tg && -e $case_bin/tg-tui &&
   -e $case_manifest && $uninstall_out == *"exceeds 65536 bytes"* ]] || {
-  echo "oversized manifest did not refuse before removal" >&2
-  echo "$uninstall_out" >&2
-  exit 1
-}
+    echo "oversized manifest did not refuse before removal" >&2
+    echo "$uninstall_out" >&2
+    exit 1
+  }
 
 # uninstall-refuses-forged-entry: an out-of-root path rejects the whole manifest before removal.
 install_uninstall_fixture uninstall-refuses-forged-entry
@@ -923,10 +1007,10 @@ uninstall_out="$(HOME="$case_home" XDG_CONFIG_HOME="$case_config" XDG_DATA_HOME=
   "$install_repo/install.sh" --uninstall "$case_bin" 2>&1)" || uninstall_status=$?
 [[ $uninstall_status == 1 && -e $case_bin/thegn && -e $case_bin/tg && -e $case_bin/tg-tui &&
   -e $victim_file && -e $case_manifest && $uninstall_out == *"outside this install's roots"* ]] || {
-  echo "forged manifest entry did not refuse before removal" >&2
-  echo "$uninstall_out" >&2
-  exit 1
-}
+    echo "forged manifest entry did not refuse before removal" >&2
+    echo "$uninstall_out" >&2
+    exit 1
+  }
 
 # uninstall-refuses-other-bindir: the manifest path set is bound to the supplied bindir.
 install_uninstall_fixture uninstall-refuses-other-bindir
@@ -935,10 +1019,10 @@ uninstall_out="$(HOME="$case_home" XDG_CONFIG_HOME="$case_config" XDG_DATA_HOME=
   "$install_repo/install.sh" --uninstall "$tmp/uninstall-other-bin" 2>&1)" || uninstall_status=$?
 [[ $uninstall_status == 1 && -e $case_bin/thegn && -e $case_bin/tg && -e $case_bin/tg-tui &&
   -e $case_manifest && $uninstall_out == *"outside this install's roots"* ]] || {
-  echo "uninstall with another bindir did not refuse before removal" >&2
-  echo "$uninstall_out" >&2
-  exit 1
-}
+    echo "uninstall with another bindir did not refuse before removal" >&2
+    echo "$uninstall_out" >&2
+    exit 1
+  }
 
 # uninstall-keeps-symlink: the link is kept and its target is never changed.
 install_uninstall_fixture uninstall-keeps-symlink
@@ -950,11 +1034,11 @@ uninstall_status=0
 uninstall_out="$(HOME="$case_home" XDG_CONFIG_HOME="$case_config" XDG_DATA_HOME="$case_data" \
   "$install_repo/install.sh" --uninstall "$case_bin" 2>&1)" || uninstall_status=$?
 [[ $uninstall_status == 1 && -L $case_bin/tg-tui && $(<"$victim_link_target") == 'symlink victim' &&
-! -e $case_bin/thegn && ! -e $case_bin/tg && -e $case_manifest && $uninstall_out == *"$case_bin/tg-tui"* ]] || {
-  echo "uninstall did not keep a symlink and its target safely" >&2
-  echo "$uninstall_out" >&2
-  exit 1
-}
+  ! -e $case_bin/thegn && ! -e $case_bin/tg && -e $case_manifest && $uninstall_out == *"$case_bin/tg-tui"* ]] || {
+    echo "uninstall did not keep a symlink and its target safely" >&2
+    echo "$uninstall_out" >&2
+    exit 1
+  }
 
 # uninstall-then-reinstall: a clean uninstall permits a fresh install and manifest publication.
 install_uninstall_fixture uninstall-then-reinstall
@@ -969,11 +1053,11 @@ HOME="$case_home" XDG_CONFIG_HOME="$case_config" XDG_DATA_HOME="$case_data" \
 PATH="$fakebin:$PATH" HOME="$case_home" XDG_CONFIG_HOME="$case_config" XDG_DATA_HOME="$case_data" \
   "$install_repo/install.sh" "$case_bin" >"$tmp/uninstall-then-reinstall.out"
 [[ $(head -n 1 "$case_manifest") == 'thegn-install-manifest 1' && -x $case_bin/thegn && -x $case_bin/tg &&
--x $case_bin/tg-tui ]] || {
-  echo "reinstall after uninstall did not publish a fresh complete install" >&2
-  cat "$tmp/uninstall-then-reinstall.out" >&2
-  exit 1
-}
+  -x $case_bin/tg-tui ]] || {
+    echo "reinstall after uninstall did not publish a fresh complete install" >&2
+    cat "$tmp/uninstall-then-reinstall.out" >&2
+    exit 1
+  }
 
 # uninstall-rejects-batteries: positive control; the existing unknown-option path already exits 2 at base.
 install_uninstall_fixture uninstall-rejects-batteries
@@ -1002,11 +1086,11 @@ if ((freedesktop)); then
   }
   dfv_logged_path="$(<"$dfv_log")"
   [[ $(basename "$dfv_logged_path") == thegn.desktop &&
-  $(dirname "$dfv_logged_path") != "$dfv_data/applications" &&
-  $dfv_logged_path != "$dfv_data"/* && -f $dfv_data/applications/thegn.desktop ]] || {
-    echo "desktop validator did not receive a private named copy before publication: $dfv_logged_path" >&2
-    exit 1
-  }
+    $(dirname "$dfv_logged_path") != "$dfv_data/applications" &&
+    $dfv_logged_path != "$dfv_data"/* && -f $dfv_data/applications/thegn.desktop ]] || {
+      echo "desktop validator did not receive a private named copy before publication: $dfv_logged_path" >&2
+      exit 1
+    }
 
   # desktop-validate-refusal-rolls-back: validator failure preserves the prior install and manifest.
   cp "$dfv_bin/thegn" "$tmp/dfv-thegn.before"
@@ -1026,12 +1110,12 @@ if ((freedesktop)); then
     dfv_status=$?
   fi
   [[ $dfv_status -ne 0 && $(<"$tmp/dfv-refusal.out") == *"invalid desktop entry"* &&
-  $(<"$tmp/dfv-refusal.out") == *"fixture rejection"* &&
-  $(<"$tmp/dfv-refusal.out") == *"restored the previous installation"* ]] || {
-    echo "desktop validator rejection did not visibly refuse and roll back" >&2
-    cat "$tmp/dfv-refusal.out" >&2
-    exit 1
-  }
+    $(<"$tmp/dfv-refusal.out") == *"fixture rejection"* &&
+    $(<"$tmp/dfv-refusal.out") == *"restored the previous installation"* ]] || {
+      echo "desktop validator rejection did not visibly refuse and roll back" >&2
+      cat "$tmp/dfv-refusal.out" >&2
+      exit 1
+    }
   if ! cmp -s "$tmp/dfv-thegn.before" "$dfv_bin/thegn" || ! cmp -s "$tmp/dfv-tg.before" "$dfv_bin/tg" ||
     ! cmp -s "$tmp/dfv-tg-tui.before" "$dfv_bin/tg-tui" ||
     ! cmp -s "$tmp/dfv-desktop.before" "$dfv_data/applications/thegn.desktop"; then
@@ -1064,9 +1148,10 @@ if ((freedesktop)); then
     # shellcheck disable=SC1091 # This extracted function file is generated just above.
     source "$tmp/vde.sh"
     vde_file="$tmp/vde-fixture.desktop"
+    vde_launcher="\"$tmp/bin/tg\""
     vde_expect() {
       local fixture="$1" expected_status="$2" actual_status=0
-      if validate_desktop_entry "$vde_file" "$tmp/bin/tg" >/dev/null 2>&1; then
+      if validate_desktop_entry "$vde_file" "$vde_launcher" "$tmp/bin/tg" >/dev/null 2>&1; then
         actual_status=0
       else
         actual_status=$?
@@ -1080,25 +1165,25 @@ if ((freedesktop)); then
     cp "$desktop" "$vde_file"
     vde_expect generated-entry 0 || exit 1
     printf 'Type=Application\nName=thegn\nX-Thegn-Installer=true\nExec=%s --standalone\nTryExec=%s\nIcon=thegn\n' \
-      "$tmp/bin/tg" "$tmp/bin/tg" >"$vde_file"
+      "$vde_launcher" "$vde_launcher" >"$vde_file"
     vde_expect missing-header 1 || exit 1
     printf '[Desktop Entry]\nType=Application\nName=thegn\nX-Thegn-Installer=true\nExec=%s --standalone\nTryExec=%s\nIcon=thegn\n[Other]\n' \
-      "$tmp/bin/tg" "$tmp/bin/tg" >"$vde_file"
+      "$vde_launcher" "$vde_launcher" >"$vde_file"
     vde_expect second-group 1 || exit 1
     printf '[Desktop Entry]\nType=Application\nName=thegn\nName=duplicate\nX-Thegn-Installer=true\nExec=%s --standalone\nTryExec=%s\nIcon=thegn\n' \
-      "$tmp/bin/tg" "$tmp/bin/tg" >"$vde_file"
+      "$vde_launcher" "$vde_launcher" >"$vde_file"
     vde_expect duplicate-name 1 || exit 1
     printf '[Desktop Entry]\nType=Application\nName=thegn\nX-Thegn-Installer=true\nExec=/wrong/tg --standalone\nTryExec=%s\nIcon=thegn\n' \
-      "$tmp/bin/tg" >"$vde_file"
+      "$vde_launcher" >"$vde_file"
     vde_expect wrong-exec 1 || exit 1
     printf '[Desktop Entry]\nType=Application\nName=thegn\nX-Thegn-Installer=true\nExec=%s --standalone\nIcon=thegn\n' \
-      "$tmp/bin/tg" >"$vde_file"
+      "$vde_launcher" >"$vde_file"
     vde_expect missing-tryexec 1 || exit 1
     printf '[Desktop Entry]\nType=Application\nName=bad\001name\nX-Thegn-Installer=true\nExec=%s --standalone\nTryExec=%s\nIcon=thegn\n' \
-      "$tmp/bin/tg" "$tmp/bin/tg" >"$vde_file"
+      "$vde_launcher" "$vde_launcher" >"$vde_file"
     vde_expect control-character 1 || exit 1
     printf '[Desktop Entry]\nType=Application\nnot a key\nName=thegn\nX-Thegn-Installer=true\nExec=%s --standalone\nTryExec=%s\nIcon=thegn\n' \
-      "$tmp/bin/tg" "$tmp/bin/tg" >"$vde_file"
+      "$vde_launcher" "$vde_launcher" >"$vde_file"
     vde_expect malformed-key 1 || exit 1
   ) || exit 1
 
@@ -1186,10 +1271,10 @@ enospc_binary_out="$(PATH="$enospc_bin:$fakebin:$TG_REAL_PATH" TG_ENOSPC_INSTALL
   exit 1
 }
 [[ $(tree_snapshot "$case_bin" "$case_config" "$case_data") == "$enospc_binary_before" &&
-$(<"$case_bin/thegn") == "$old_binary" ]] || {
-  echo "enospc-binary changed the previous install or left transaction artifacts" >&2
-  exit 1
-}
+  $(<"$case_bin/thegn") == "$old_binary" ]] || {
+    echo "enospc-binary changed the previous install or left transaction artifacts" >&2
+    exit 1
+  }
 
 # enospc-config: fail the config copy after platform artifacts have committed;
 # the install journal must remove every artifact from this clean install.
@@ -1207,10 +1292,10 @@ if ((freedesktop)); then
     enospc_config_status=$?
   [[ $enospc_config_status -ne 0 && $enospc_config_out == *"restored the previous installation"* &&
     $enospc_config_out == *"No space left on device"* ]] || {
-    echo "enospc-config did not fail and report rollback after the config copy" >&2
-    echo "$enospc_config_out" >&2
-    exit 1
-  }
+      echo "enospc-config did not fail and report rollback after the config copy" >&2
+      echo "$enospc_config_out" >&2
+      exit 1
+    }
   for enospc_root in "$enospc_config_bin" "$enospc_config_config" "$enospc_config_data"; do
     if [[ -e $enospc_root || -L $enospc_root ]]; then
       enospc_entries="$(find "$enospc_root" ! -type d -print -quit)"
@@ -1239,16 +1324,16 @@ while IFS=$'\t' read -r downgrade_hash downgrade_path; do
   fi
 done < <(tail -n +2 "$case_manifest")
 [[ $(<"$case_bin/thegn") == "$(printf 'build 1\n')" &&
-$downgrade_manifest_hash == "$(test_sha256 "$case_bin/thegn")" &&
-$(cut -f2 "$case_manifest" | LC_ALL=C sort) == "$downgrade_paths_before" ]] || {
-  echo "downgrade did not publish the older binary with a matching complete manifest" >&2
-  exit 1
-}
+  $downgrade_manifest_hash == "$(test_sha256 "$case_bin/thegn")" &&
+  $(cut -f2 "$case_manifest" | LC_ALL=C sort) == "$downgrade_paths_before" ]] || {
+    echo "downgrade did not publish the older binary with a matching complete manifest" >&2
+    exit 1
+  }
 [[ $(<"$case_bin/tg") == *"# generated by thegn install.sh"* &&
-$(<"$case_bin/tg-tui") == *"# generated by thegn install.sh"* ]] || {
-  echo "downgrade changed the installer-owned wrappers" >&2
-  exit 1
-}
+  $(<"$case_bin/tg-tui") == *"# generated by thegn install.sh"* ]] || {
+    echo "downgrade changed the installer-owned wrappers" >&2
+    exit 1
+  }
 cmp -s -- "$tmp/downgrade-config-original" "$case_config_file" || {
   echo "downgrade changed the user's config" >&2
   exit 1
@@ -1270,16 +1355,16 @@ HOME="$case_home" XDG_CONFIG_HOME="$case_config" XDG_DATA_HOME="$case_data" \
   uninstall_after_downgrade_status=$?
 [[ $uninstall_after_downgrade_status == 0 && ! -e $case_bin/thegn && ! -e $case_bin/tg &&
   ! -e $case_bin/tg-tui && ! -e $case_manifest ]] || {
-  echo "uninstall-after-downgrade did not remove the installed artifacts and manifest" >&2
-  cat "$tmp/uninstall-after-downgrade.out" >&2
-  exit 1
-}
+    echo "uninstall-after-downgrade did not remove the installed artifacts and manifest" >&2
+    cat "$tmp/uninstall-after-downgrade.out" >&2
+    exit 1
+  }
 if ((freedesktop)); then
   [[ ! -e $case_data/icons/hicolor/scalable/apps/thegn &&
     ! -e $case_data/applications/thegn.desktop ]] || {
-    echo "uninstall-after-downgrade left desktop integration artifacts" >&2
-    exit 1
-  }
+      echo "uninstall-after-downgrade left desktop integration artifacts" >&2
+      exit 1
+    }
 fi
 cmp -s -- "$tmp/downgrade-config-original" "$case_config_file" || {
   echo "uninstall-after-downgrade changed the user's config" >&2
@@ -1308,9 +1393,9 @@ parity_env() {
 parity_plan="$(parity_env "$install_repo/install.sh" --dry-run "$parity_bin")"
 [[ ! -e $parity_bin && ! -L $parity_bin && ! -e $parity_config && ! -L $parity_config &&
   ! -e $parity_data && ! -L $parity_data ]] || {
-  echo "fresh-tree dry-run-parity created an install directory" >&2
-  exit 1
-}
+    echo "fresh-tree dry-run-parity created an install directory" >&2
+    exit 1
+  }
 
 parity_env "$install_repo/install.sh" "$parity_bin" >"$tmp/parity-install.out"
 mapfile -t parity_manifest_paths < <(tail -n +2 "$parity_manifest" | cut -f2)

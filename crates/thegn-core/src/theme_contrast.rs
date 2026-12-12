@@ -381,7 +381,7 @@ mod tests {
     /// the default held to its stricter `text` bar. A regressed value fails
     /// here, naming the preset, the pair, the ratio, and the floor.
     #[test]
-    fn every_shipped_preset_satisfies_the_contrast_contract() {
+    fn every_builtin_theme_meets_contrast_for_core_pairs() {
         let mut failures = String::new();
         for name in PRESETS {
             let findings = audit(&resolved(name), bar_for(name));

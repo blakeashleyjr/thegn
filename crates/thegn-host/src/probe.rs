@@ -70,7 +70,16 @@ pub fn probe_outer_terminal_cli() -> Option<thegn_core::termcaps::ProbeResult> {
     let caps = Capabilities::new_from_env().ok()?;
     let mut term = new_terminal(caps).ok()?;
     term.set_raw_mode().ok()?;
-    let out = probe_outer_terminal();
+    let out = {
+        #[cfg(unix)]
+        {
+            unix::probe_outer_terminal_to(&mut std::io::stderr().lock())
+        }
+        #[cfg(not(unix))]
+        {
+            probe_outer_terminal()
+        }
+    };
     // best-effort: dropping `term` restores termios regardless, but ask first so
     // the restore is ordered rather than implicit.
     let _ = term.set_cooked_mode(); // best-effort: probe teardown: the terminal restores itself at exit
@@ -79,7 +88,7 @@ pub fn probe_outer_terminal_cli() -> Option<thegn_core::termcaps::ProbeResult> {
 
 #[cfg(unix)]
 mod unix {
-    use std::io::{IsTerminal as _, Read as _, Write as _};
+    use std::io::{IsTerminal as _, Read as _};
     use std::os::fd::AsRawFd as _;
     use std::time::{Duration, Instant};
 
@@ -105,10 +114,15 @@ mod unix {
     /// probe is skipped (not a tty, or disabled) so the caller keeps env detection.
     /// Never blocks longer than the probe budget.
     pub fn probe_outer_terminal() -> Option<ProbeResult> {
+        probe_outer_terminal_to(&mut std::io::stdout().lock())
+    }
+
+    /// CLI probes write terminal queries to stderr so machine-readable stdout
+    /// stays parseable when both streams are attached to a terminal.
+    pub fn probe_outer_terminal_to<W: std::io::Write>(out: &mut W) -> Option<ProbeResult> {
         let stdin = std::io::stdin();
-        let stdout = std::io::stdout();
         let in_fd = stdin.as_raw_fd();
-        if !stdin.is_terminal() || !stdout.is_terminal() {
+        if !stdin.is_terminal() || !std::io::stdout().is_terminal() {
             return None;
         }
         let deadline_budget = budget()?;
@@ -124,12 +138,9 @@ mod unix {
         // carries a private-parameter marker, and a sloppy parser that ignores
         // the marker would read it as `SGR 4` (underline) — the reset undoes
         // that. Don't drop it.
-        {
-            let mut out = stdout.lock();
-            out.write_all(thegn_core::termcaps::KEYBOARD_QUERIES).ok()?;
-            out.write_all(b"\x1b[>q\x1b[c").ok()?;
-            out.flush().ok()?;
-        }
+        out.write_all(thegn_core::termcaps::KEYBOARD_QUERIES).ok()?;
+        out.write_all(b"\x1b[>q\x1b[c").ok()?;
+        out.flush().ok()?;
 
         let deadline = Instant::now() + deadline_budget;
         let mut buf = Vec::with_capacity(64);

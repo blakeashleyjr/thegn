@@ -1,0 +1,6 @@
+- [x] Carry `WorktreeGeneration` and typed owner capability over acquire/verify/release RPCs.
+- [x] Bind the owner to Git's canonical registered worktree identity and bounded mutation lock.
+- [x] Reject missing, contended, sibling, stale, and replaced synthetic records; release on teardown.
+- [x] Exercise owner RPCs over the supported duplex bridge path with a private fixture.
+- [x] Preserve refusal of remote Git mutation without parent transaction composition.
+- [ ] Parent issue: prove an end-to-end remote Git mutation while holding this owner.

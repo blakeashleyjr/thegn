@@ -107,7 +107,7 @@ impl ThemeBuilder {
         let catalog = catalog(cfg, user_themes);
         let selected = catalog
             .iter()
-            .position(|item| item.name == cfg.theme.preset)
+            .position(|item| thegn_core::theme_identity::matches(&item.name, &cfg.theme.preset))
             .unwrap_or(0);
         let candidate = cfg.palette_with_user_themes(&cfg.theme.preset, user_themes);
         let draft = UserTheme::from_palette(&cfg.theme.preset, &candidate);
@@ -152,7 +152,7 @@ impl ThemeBuilder {
         if let Some(index) = self
             .catalog
             .iter()
-            .position(|item| item.name == self.active_name)
+            .position(|item| thegn_core::theme_identity::matches(&item.name, &self.active_name))
         {
             self.selected = index;
         }
@@ -706,8 +706,8 @@ impl ThemeBuilder {
         let mut users = self.users.clone();
         if !users
             .iter()
-            .any(|theme| theme.meta.name == self.active_name)
-            && thegn_core::theme::preset(&self.active_name).is_none()
+            .any(|theme| thegn_core::theme_identity::matches(&theme.meta.name, &self.active_name))
+            && !thegn_core::theme_identity::is_builtin(&self.active_name)
         {
             users.push(self.draft.clone());
         }
@@ -845,11 +845,9 @@ impl ThemeBuilder {
             Ok(theme) => {
                 self.store_completed(Ok(theme.clone()));
                 self.active_name = theme.meta.name.clone();
-                if let Some(index) = self
-                    .catalog
-                    .iter()
-                    .position(|item| item.name == theme.meta.name)
-                {
+                if let Some(index) = self.catalog.iter().position(|item| {
+                    thegn_core::theme_identity::matches(&item.name, &theme.meta.name)
+                }) {
                     if !self.catalog[index].builtin {
                         self.catalog[index].palette = thegn_core::theme_user::to_palette(&theme);
                         self.catalog[index].theme = theme;
@@ -896,8 +894,13 @@ fn catalog(cfg: &thegn_core::config::Config, users: &[UserTheme]) -> Vec<Catalog
             }
         })
         .collect::<Vec<_>>();
+    let mut identities = out
+        .iter()
+        .map(|item| thegn_core::theme_identity::identity(&item.name))
+        .collect::<std::collections::HashSet<_>>();
     for user in users {
-        if !out.iter().any(|item| item.name == user.meta.name) {
+        let identity = thegn_core::theme_identity::identity(&user.meta.name);
+        if !identity.is_empty() && identities.insert(identity) {
             out.push(CatalogItem {
                 name: user.meta.name.clone(),
                 theme: user.clone(),

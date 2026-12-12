@@ -6,6 +6,34 @@ use crate::store::{
 };
 use rusqlite::params;
 
+#[test]
+fn current_version_open_rejects_lanes_without_attempt_uniqueness() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing-lane-key.db");
+    drop(Db::open_at(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         DROP TABLE lanes;
+         CREATE TABLE lanes (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL, issue TEXT NOT NULL,
+           model TEXT, reviewer TEXT, base TEXT, worktree TEXT, branch TEXT,
+           state TEXT NOT NULL CHECK(state IN ('queued','running','done','failed','rejected','interrupted')),
+           dispatch_id INTEGER, pgid INTEGER, started_ms INTEGER, ended_ms INTEGER,
+           attempt INTEGER NOT NULL DEFAULT 0 CHECK(attempt >= 0), brief_path TEXT,
+           priority INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL
+         );
+         CREATE INDEX idx_lanes_queue_state_priority ON lanes(queue, state, priority DESC, id ASC);",
+    )
+    .unwrap();
+    drop(conn);
+    let error = match Db::open_at(&path) {
+        Ok(_) => panic!("current schema without lane attempt key must be refused"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("UNIQUE(queue, issue, attempt)"));
+}
+
 static BACKGROUND_WORKER_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn record_background_worker_name() {
@@ -342,7 +370,7 @@ fn migration_policy_subprocess_child() {
         }
         "bootstrap" => {
             let db = Db::open().expect("a fresh canonical DB may bootstrap without a controller");
-            assert_eq!(query_user_version(db.conn()), SCHEMA_VERSION);
+            assert_eq!(query_user_version(db.conn()).unwrap(), SCHEMA_VERSION);
             drop(db);
             drop(Db::open().expect("a current canonical DB needs no migration grant"));
             assert_eq!(stored_user_version(&canonical), SCHEMA_VERSION);
@@ -352,6 +380,28 @@ fn migration_policy_subprocess_child() {
             seed_stale_database(&temporary);
             drop(Db::open_at(&temporary).expect("a proven-distinct DB remains frictionless"));
             assert_eq!(stored_user_version(&temporary), SCHEMA_VERSION);
+        }
+        "concurrent-bootstrap" => {
+            install_migration_policy(
+                &crate::config::DatabaseConfig::default(),
+                MigrationActor::Controller,
+            )
+            .unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+            let workers: Vec<_> = (0..2)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        Db::open()
+                    })
+                })
+                .collect();
+            barrier.wait();
+            for worker in workers {
+                drop(worker.join().unwrap().unwrap());
+            }
+            assert_eq!(stored_user_version(&canonical), SCHEMA_VERSION);
         }
         "controller" | "client" | "any" | "disabled" | "pin-match" | "pin-mismatch" => {
             use crate::config::{DatabaseConfig, MigrationAuthority};
@@ -427,6 +477,7 @@ fn canonical_migration_without_policy_is_file_backed_and_fail_closed() {
         "tolerant-api",
         "bootstrap",
         "temporary",
+        "concurrent-bootstrap",
         "controller",
         "client",
         "any",
@@ -2776,6 +2827,25 @@ fn creation_folder_identity_update_accepts_current_name() {
 }
 
 #[test]
+fn creation_folder_identity_update_preserves_a_concurrent_user_move() {
+    let db = db();
+    db.put_workspace("/x/app", "app", "repo").unwrap();
+    db.put_worktree("app/feat", "/x/app", "/wt/feat", "tg/feat", None, None)
+        .unwrap();
+    let waiting = db
+        .ensure_folder("/x/app", "Waiting", "app", "repo")
+        .unwrap();
+    let manual = db.ensure_folder("/x/app", "Manual", "app", "repo").unwrap();
+    db.set_worktree_folder("/wt/feat", Some(manual)).unwrap();
+
+    assert!(
+        !db.set_worktree_folder_if_identity("/wt/feat", "/x/app", waiting, "Waiting")
+            .unwrap()
+    );
+    assert_eq!(db.worktrees().unwrap()[0].folder_id, Some(manual));
+}
+
+#[test]
 fn creation_folder_identity_update_refuses_worktree_from_another_repo() {
     let db = db();
     db.put_workspace("/x/app", "app", "repo").unwrap();
@@ -2950,11 +3020,10 @@ fn rename_worktree_rekeys_path_tab_and_branch() {
 }
 
 #[test]
-fn worktree_position_default_is_creation_order() {
+fn worktree_position_default_is_newest_first_and_upserts_preserve_order() {
     let db = db();
-    // Inserted a, b, c — `worktrees()` returns them in that creation order
-    // regardless of branch name (no alphabetizing), and positions are the
-    // dense 0,1,2 the appending MAX+1 insert assigns.
+    // New worktrees are prepended within their workspace, regardless of branch
+    // name. The sidebar pins home before this sequence separately.
     db.put_worktree("app/c", "/x/app", "/wt/c", "tg/c", None, None)
         .unwrap();
     db.put_worktree("app/a", "/x/app", "/wt/a", "tg/a", None, None)
@@ -2970,10 +3039,42 @@ fn worktree_position_default_is_creation_order() {
     assert_eq!(
         order,
         vec![
-            ("/wt/c".into(), 0),
-            ("/wt/a".into(), 1),
-            ("/wt/b".into(), 2),
+            ("/wt/b".into(), -3),
+            ("/wt/a".into(), -2),
+            ("/wt/c".into(), -1),
         ]
+    );
+
+    let manual_order = vec![
+        "/wt/c".to_string(),
+        "/wt/a".to_string(),
+        "/wt/b".to_string(),
+    ];
+    db.set_worktree_order(&manual_order).unwrap();
+
+    // An insertion into another workspace must not affect this workspace's
+    // positions or order.
+    db.put_worktree("other/one", "/x/other", "/wt/other", "one", None, None)
+        .unwrap();
+    db.put_worktree("app/d", "/x/app", "/wt/d", "tg/d", None, None)
+        .unwrap();
+    db.set_worktree_env("/wt/early", "python").unwrap();
+    db.put_worktree("app/early", "/x/app", "/wt/early", "tg/early", None, None)
+        .unwrap();
+    let app_order: Vec<_> = db
+        .worktrees()
+        .unwrap()
+        .into_iter()
+        .filter(|w| w.repo_root == "/x/app")
+        .map(|w| w.worktree)
+        .collect();
+    assert_eq!(
+        app_order,
+        vec!["/wt/early", "/wt/d", "/wt/c", "/wt/a", "/wt/b"]
+    );
+    assert_eq!(
+        db.worktree_env("/wt/early").unwrap().as_deref(),
+        Some("python")
     );
 
     // Re-registering an existing worktree (upsert) keeps its position — a
@@ -3000,7 +3101,8 @@ fn swap_worktree_positions_reorders() {
     db.put_worktree("app/c", "/x/app", "/wt/c", "tg/c", None, None)
         .unwrap();
 
-    // Swap the first two: order becomes b, a, c.
+    // New worktrees insert newest-first (c, b, a); swapping the last two
+    // adjacent rows makes the order c, a, b.
     db.swap_worktree_positions("/wt/a", "/wt/b").unwrap();
     let order: Vec<String> = db
         .worktrees()
@@ -3008,13 +3110,13 @@ fn swap_worktree_positions_reorders() {
         .into_iter()
         .map(|w| w.worktree)
         .collect();
-    assert_eq!(order, vec!["/wt/b", "/wt/a", "/wt/c"]);
+    assert_eq!(order, vec!["/wt/c", "/wt/a", "/wt/b"]);
 
-    // set_worktree_position is the persist-side primitive; moving c to the
+    // set_worktree_position is the persist-side primitive; moving b to the
     // front (a fresh min) floats it above the rest.
-    db.set_worktree_position("/wt/c", -1).unwrap();
+    db.set_worktree_position("/wt/b", -100).unwrap();
     let first = db.worktrees().unwrap().into_iter().next().unwrap().worktree;
-    assert_eq!(first, "/wt/c");
+    assert_eq!(first, "/wt/b");
 }
 
 #[test]
@@ -3213,6 +3315,70 @@ fn issue_link_ref_records_the_account_and_legacy_links_stay_unbound() {
     );
     db.unlink_issue("/wt/a", "linear:A-1").unwrap();
     assert_eq!(db.linked_issue_refs("/wt/a").unwrap().len(), 1);
+}
+
+#[test]
+fn issue_link_inventory_includes_main_checkout_and_skips_bad_rows() {
+    use crate::issue::IssueRef;
+
+    let db = db();
+    db.put_worktree("main", "/repo", "/repo/branch", "feature", None, None)
+        .unwrap();
+    let main = IssueRef::new("linear", "home", "linear:THE-1").unwrap();
+    let sibling = IssueRef::new("linear", "home", "linear:THE-2").unwrap();
+    let unrelated = IssueRef::new("linear", "other", "linear:AGE-1").unwrap();
+    db.link_issue_ref("/repo", &main).unwrap();
+    db.link_issue_ref("/repo/branch", &sibling).unwrap();
+    db.link_issue_ref("/other-repo", &unrelated).unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO issue_links(worktree_path,issue_id,linked_at,provider,account) VALUES('/repo/branch','linear:BAD-1',1,'linear',NULL)",
+            [],
+        )
+        .unwrap();
+
+    let links = db.issue_links_for_repo("/repo", "/repo/branch").unwrap();
+    assert!(links.iter().any(|(path, id, link, _)| {
+        path == "/repo" && id == "linear:THE-1" && link.as_ref() == Some(&main)
+    }));
+    assert!(links.iter().any(|(path, id, link, _)| {
+        path == "/repo/branch" && id == "linear:THE-2" && link.as_ref() == Some(&sibling)
+    }));
+    assert!(!links.iter().any(|(_, id, _, _)| id == "linear:AGE-1"));
+    assert_eq!(links.len(), 2, "the malformed sibling row is isolated");
+}
+
+#[test]
+fn issue_link_identity_writes_compare_the_expected_snapshot() {
+    use crate::issue::IssueRef;
+
+    let db = db();
+    let home = IssueRef::new("linear", "home", "linear:AGE-67").unwrap();
+    let work = IssueRef::new("linear", "work", "linear:AGE-67").unwrap();
+    let replacement = IssueRef::new("linear", "other", "linear:AGE-67").unwrap();
+    db.link_issue_ref("/repo", &home).unwrap();
+
+    assert!(
+        !db.replace_issue_link_ref_if_matches("/repo", &home.id, &replacement, Some(&work))
+            .unwrap()
+    );
+    assert_eq!(
+        db.linked_issue_refs("/repo").unwrap()[0].1,
+        Some(home.clone()),
+        "a stale confirmation must not replace the current account"
+    );
+    assert!(
+        db.replace_issue_link_ref_if_matches("/repo", &home.id, &replacement, Some(&home))
+            .unwrap()
+    );
+    assert!(
+        !db.unlink_issue_ref_if_matches("/repo", &home.id, Some(&home))
+            .unwrap()
+    );
+    assert!(
+        db.unlink_issue_ref_if_matches("/repo", &home.id, Some(&replacement))
+            .unwrap()
+    );
 }
 
 #[test]
@@ -3771,6 +3937,38 @@ fn dispatch_for_exit_prefers_the_session_id_over_the_worktree() {
     );
 }
 
+#[test]
+fn stage_exit_with_an_issue_alias_attributes_the_exact_roster_row() {
+    use crate::issue::{AgentDispatchStatus as S, ExitAttribution, NewDispatch};
+    let db = Db::open_memory().unwrap();
+    let architect = db
+        .put_agent_dispatch(NewDispatch {
+            stage: Some("architect"),
+            session_id: Some("sess-architect"),
+            ..NewDispatch::new("THE-74", "/wt/alias", "architect")
+        })
+        .unwrap();
+    let coder = db
+        .put_agent_dispatch(NewDispatch {
+            stage: Some("code"),
+            parent_id: Some(architect),
+            session_id: Some("sess-code"),
+            ..NewDispatch::new("linear:THE-74", "/wt/alias", "coder")
+        })
+        .unwrap();
+    db.update_dispatch_status(architect, S::Running).unwrap();
+    db.update_dispatch_status(coder, S::Running).unwrap();
+
+    let ExitAttribution::Exact(run) = db
+        .dispatch_for_exit("/wt/alias", Some("sess-code"))
+        .unwrap()
+    else {
+        panic!("stage exit must resolve to its exact row")
+    };
+    assert_eq!(run.id, coder);
+    assert_eq!(run.issue_id, "linear:THE-74");
+}
+
 /// The matched run of an exit attribution as `(row id, issue id)`; `None` for
 /// every non-matching outcome.
 fn exit_row(attribution: crate::issue::ExitAttribution) -> Option<(i64, String)> {
@@ -4183,6 +4381,33 @@ fn put_worktree_records_folder_id_and_remote_location() {
         )
         .unwrap();
     assert_eq!(fid, Some(folder), "upsert with None preserves folder_id");
+}
+
+#[test]
+fn put_worktree_repairs_an_unknown_creation_timestamp() {
+    let db = db();
+    db.put_worktree("app/feat", "/x/app", "/wt/feat", "tg/feat", None, None)
+        .unwrap();
+    db.conn
+        .execute(
+            "UPDATE worktrees SET created_at=0 WHERE worktree=?1",
+            params!["/wt/feat"],
+        )
+        .unwrap();
+
+    let before = crate::util::now();
+    db.put_worktree("app/feat", "/x/app", "/wt/feat", "tg/feat", None, None)
+        .unwrap();
+    let created_at: i64 = db
+        .conn
+        .query_row(
+            "SELECT created_at FROM worktrees WHERE worktree=?1",
+            params!["/wt/feat"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let after = crate::util::now();
+    assert!(created_at >= before && created_at <= after);
 }
 
 #[test]
@@ -4717,6 +4942,79 @@ fn claim_refuses_a_second_row_for_work_already_open() {
     }
     // Refusing must not have written a row.
     assert_eq!(db.list_dispatches().unwrap().len(), 1);
+}
+
+#[test]
+fn prefixed_and_unprefixed_claims_share_the_admitted_row_and_artifact() {
+    let db = Db::open_memory().unwrap();
+    let mut first = crate::issue::NewDispatch::new("linear:THE-74", "/wt/a", "coder");
+    first.stage = Some("architect");
+    let id = db.claim_dispatch(first, 3, None).unwrap().unwrap();
+
+    let mut alias = crate::issue::NewDispatch::new("THE-74", "/wt/a", "coder");
+    alias.stage = Some("architect");
+    assert!(matches!(
+        db.claim_dispatch(alias, 3, None).unwrap(),
+        Err(crate::pipeline_claim::ClaimDecision::DuplicateOf { id: duplicate, .. })
+            if duplicate == id
+    ));
+
+    let rows = db.list_dispatch_roster().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].artifact_path.as_deref(),
+        Some(crate::pipeline_run::artifact_path("linear:THE-74", "architect", id).as_str())
+    );
+
+    let mut alias_stage = crate::issue::NewDispatch::new("THE-74", "/wt/a", "reviewer");
+    alias_stage.stage = Some("code");
+    alias_stage.parent_id = Some(id);
+    let review_id = db.claim_dispatch(alias_stage, 3, None).unwrap().unwrap();
+    let review = db.get_dispatch(review_id).unwrap().unwrap();
+    let review_artifact = review.artifact_path.unwrap();
+    assert_eq!(
+        review_artifact,
+        crate::pipeline_run::artifact_path("linear:THE-74", "code", review_id)
+    );
+}
+
+#[test]
+fn unprefixed_admission_uses_provider_identity_from_a_prior_terminal_row() {
+    use crate::issue::{AgentDispatchStatus as S, NewDispatch};
+    let db = Db::open_memory().unwrap();
+    let mut first = NewDispatch::new("linear:THE-74", "/wt/old", "coder");
+    first.stage = Some("code");
+    let first_id = db.claim_dispatch(first, 3, None).unwrap().unwrap();
+    db.update_dispatch_status(first_id, S::Done).unwrap();
+
+    let mut alias = NewDispatch::new("THE-74", "/wt/new", "reviewer");
+    alias.stage = Some("review");
+    let alias_id = db.claim_dispatch(alias, 3, None).unwrap().unwrap();
+    let alias_row = db.get_dispatch(alias_id).unwrap().unwrap();
+    assert_eq!(alias_row.issue_id, "linear:THE-74");
+    assert_eq!(
+        alias_row.artifact_path.as_deref(),
+        Some(crate::pipeline_run::artifact_path("linear:THE-74", "review", alias_id).as_str())
+    );
+}
+
+#[test]
+fn separate_providers_remain_distinct_roster_identities() {
+    let db = Db::open_memory().unwrap();
+    let mut linear = crate::issue::NewDispatch::new("linear:THE-74", "/wt/a", "coder");
+    linear.stage = Some("code");
+    let linear_id = db.claim_dispatch(linear, 3, None).unwrap().unwrap();
+
+    let mut jira = crate::issue::NewDispatch::new("jira:THE-74", "/wt/a", "coder");
+    jira.stage = Some("code");
+    let jira_id = db.claim_dispatch(jira, 3, None).unwrap().unwrap();
+    let rows = db.list_dispatch_roster().unwrap();
+
+    assert_eq!(rows.len(), 2);
+    assert_ne!(
+        db.get_dispatch(linear_id).unwrap().unwrap().artifact_path,
+        db.get_dispatch(jira_id).unwrap().unwrap().artifact_path
+    );
 }
 
 #[test]
@@ -5570,6 +5868,7 @@ fn opening_a_newer_database_fails_with_the_actionable_error() {
         conn.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION + 5))
             .unwrap();
     }
+    let original = std::fs::read(&path).unwrap();
     // `Db` is not `Debug`, so unwrap the error by hand rather than `expect_err`.
     let error = match Db::open_at(&path) {
         Ok(_) => panic!("a newer on-disk schema must refuse the open"),
@@ -5589,8 +5888,103 @@ fn opening_a_newer_database_fails_with_the_actionable_error() {
         msg.contains(&format!("v{}", SCHEMA_VERSION + 5)),
         "the error must name the on-disk version: {msg}"
     );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
     // best-effort: test cleanup
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opening_a_truncated_database_preserves_it_and_points_to_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.db");
+    let original = b"SQLite format 3\0truncated fixture";
+    std::fs::write(&path, original).unwrap();
+
+    let error = match Db::open_at(&path) {
+        Ok(_) => panic!("a truncated database must not be treated as a fresh database"),
+        Err(error) => error,
+    };
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("corrupt") || message.contains("integrity"),
+        "{message}"
+    );
+    assert!(message.contains("pre-migration backup"), "{message}");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn opening_a_version_zero_database_with_tables_does_not_reset_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE preserved_state(value TEXT); INSERT INTO preserved_state VALUES ('keep');",
+        )
+        .unwrap();
+    }
+    let original = std::fs::read(&path).unwrap();
+
+    let error = match Db::open_at(&path) {
+        Ok(_) => panic!("a schema-less database containing state must not be initialized as fresh"),
+        Err(error) => error,
+    };
+    let message = format!("{error:#}");
+    assert!(message.contains("schema version 0"), "{message}");
+    assert!(
+        message.contains("could discard existing state"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn opening_a_database_with_a_negative_schema_stamp_preserves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE preserved_state(value TEXT); INSERT INTO preserved_state VALUES ('keep'); PRAGMA user_version = -1;")
+            .unwrap();
+    }
+    let original = std::fs::read(&path).unwrap();
+
+    let error = match Db::open_at(&path) {
+        Ok(_) => panic!("a negative schema stamp must be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("invalid negative schema version -1")
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn version_zero_state_on_a_non_utf8_path_is_preserved() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut name = b"state-".to_vec();
+    name.push(0xff);
+    name.extend_from_slice(b".db");
+    let path = dir.path().join(std::ffi::OsString::from_vec(name));
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE preserved_state(value TEXT); INSERT INTO preserved_state VALUES ('keep');")
+            .unwrap();
+    }
+    let original = std::fs::read(&path).unwrap();
+
+    let error = match Db::open_at(&path) {
+        Ok(_) => panic!("a non-UTF-8 version-zero database containing state must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("schema version 0"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
 }
 
 #[test]
@@ -5662,6 +6056,7 @@ fn newer_db_takes_the_tolerant_read_only_path() {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
             .unwrap();
     }
+    let original = std::fs::read(&path).unwrap();
 
     // Reopen under the override: tolerant fast path, reads without writes.
     {
@@ -5681,6 +6076,7 @@ fn newer_db_takes_the_tolerant_read_only_path() {
             "an older build must not write a newer-schema DB"
         );
     }
+    assert_eq!(std::fs::read(&path).unwrap(), original);
 
     // Second reopen: mismatch stays reported and the rejected write did not
     // leave a row behind.
@@ -5698,6 +6094,7 @@ fn newer_db_takes_the_tolerant_read_only_path() {
             .unwrap();
         assert_eq!(ver, SCHEMA_VERSION + 1);
     }
+    assert_eq!(std::fs::read(&path).unwrap(), original);
 
     // best-effort: test cleanup: scratch removal must never fail the test
     let _ = std::fs::remove_dir_all(&dir);
@@ -5903,6 +6300,54 @@ fn v57_retires_the_unread_agent_attention_backlog_once() {
     assert_eq!(db.get_unread_notifications().unwrap().len(), 2);
     // best-effort: test cleanup: scratch removal must never fail the test
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// THE-2732 boot sweep: a missing unregistered worktree or a dead session
+/// resolves its attention rows; registered (possibly remote) worktrees, live
+/// sessions, lane rows on a live worktree and other kinds stay.
+#[test]
+fn boot_sweep_resolves_orphaned_attention_only() {
+    let db = Db::open_memory().unwrap();
+    let live_dir = tempfile::TempDir::new().unwrap();
+    let live = live_dir.path().to_string_lossy().into_owned();
+    let gone = "/nonexistent/thegn-2732/gone";
+    let remote = "/nonexistent/thegn-2732/remote";
+    db.put_worktree("tab", "/repo", remote, "b", Some("ssh:box"), None)
+        .unwrap();
+    db.put_notification("agent_attention", "escalation:1@abcdefg:x", "lane", gone)
+        .unwrap();
+    db.put_notification(
+        "agent_attention",
+        "escalation:2@abcdefg:x",
+        "remote",
+        remote,
+    )
+    .unwrap();
+    db.put_notification("agent_attention", "escalation:3@abcdefg:x", "lane", &live)
+        .unwrap();
+    db.put_notification("agent_attention", "0123456789abcdef", "dead hand", &live)
+        .unwrap();
+    db.put_notification("agent_attention", "fedcba9876543210", "live hand", &live)
+        .unwrap();
+    db.put_notification("agent_failed", "", "boom", gone)
+        .unwrap();
+    let resolved = db
+        .resolve_orphan_attention(|session| session == "fedcba9876543210")
+        .unwrap();
+    assert_eq!(resolved, 2);
+    let mut left: Vec<String> = db
+        .get_unread_notifications()
+        .unwrap()
+        .into_iter()
+        .map(|n| n.message)
+        .collect();
+    left.sort();
+    assert_eq!(left, ["boom", "lane", "live hand", "remote"]);
+    assert_eq!(
+        db.resolve_orphan_attention(|_| true).unwrap(),
+        0,
+        "idempotent"
+    );
 }
 
 #[test]
@@ -6270,6 +6715,8 @@ fn my_work_cache_scope_transition_keeps_global_and_originless_tracker_work() {
         note: "source note".into(),
         source_repo: Some(origin.clone()),
         cache_version: 1,
+        issue_scope: None,
+        issue_scope_accounts: Vec::new(),
     };
     db.put_my_work_cache("/repo", &serde_json::to_string(&feed).unwrap())
         .unwrap();
@@ -6292,6 +6739,36 @@ fn my_work_cache_scope_transition_keeps_global_and_originless_tracker_work() {
         ..local
     };
     assert!(legacy.for_scope(None, false).rows.is_empty());
+}
+
+#[test]
+fn my_work_cache_skips_identical_payload_but_replaces_with_empty_feed() {
+    let db = Db::open_memory().unwrap();
+    let feed = crate::work::MyWorkFeed {
+        rows: vec![crate::work::WorkRow {
+            kind: crate::work::WorkKind::Issue,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let populated = serde_json::to_string(&feed).unwrap();
+    db.put_my_work_cache("/repo", &populated).unwrap();
+
+    let changes_before: i64 = db
+        .conn()
+        .query_row("SELECT total_changes()", [], |row| row.get(0))
+        .unwrap();
+    db.put_my_work_cache("/repo", &populated).unwrap();
+    let changes_after: i64 = db
+        .conn()
+        .query_row("SELECT total_changes()", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(changes_after, changes_before);
+
+    let empty_feed = serde_json::to_string(&crate::work::MyWorkFeed::default()).unwrap();
+    db.put_my_work_cache("/repo", &empty_feed).unwrap();
+    let (stored, _) = db.get_my_work_cache("/repo").unwrap().unwrap();
+    assert_eq!(stored, empty_feed);
 }
 
 /// THE-516: two legacy rows that share a slugged tab name (the old

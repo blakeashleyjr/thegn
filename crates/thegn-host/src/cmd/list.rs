@@ -16,14 +16,22 @@ fn is_managed(path: &str, branch: &str, cfg: &Config) -> bool {
         || branch.starts_with(&cfg.branch_prefix)
 }
 
+fn age_label(created_at: i64) -> String {
+    if created_at <= 0 {
+        "?".to_string()
+    } else {
+        util::age(created_at)
+    }
+}
+
 /// All thegn-managed worktrees across known repos, with live git status.
 pub fn collect(cfg: &Config) -> Result<Vec<WorktreeView>> {
     let db = Db::open()?;
 
-    let meta: HashMap<String, (i64, String)> = db
-        .worktrees()?
-        .into_iter()
-        .map(|w| (w.worktree, (w.created_at, w.agent)))
+    let registry = db.worktrees()?;
+    let meta: HashMap<String, (i64, String)> = registry
+        .iter()
+        .map(|w| (w.worktree.clone(), (w.created_at, w.agent.clone())))
         .collect();
 
     let sessions: HashMap<String, String> = db
@@ -67,6 +75,46 @@ pub fn collect(cfg: &Config) -> Result<Vec<WorktreeView>> {
                 ));
             }
         }
+    }
+    let mut ambient_cache = HashMap::new();
+    let mut git_cache = HashMap::new();
+    for row in registry {
+        let is_remote = crate::hydrate::row_is_remote_effective(
+            &db,
+            cfg,
+            &row.location,
+            row.env_name.as_deref(),
+            &row.repo_root,
+            &mut ambient_cache,
+        );
+        if is_remote {
+            continue;
+        }
+        let checkout_present = crate::hydrate::checkout_present(&row.worktree, &row.repo_root);
+        let path_exists = Path::new(&row.worktree).try_exists().unwrap_or(true);
+        let git_listed =
+            crate::hydrate::row_is_git_listed(&row.repo_root, &row.worktree, &mut git_cache);
+        if !crate::hydrate::is_folder_gone(false, checkout_present, path_exists, git_listed)
+            || out
+                .iter()
+                .any(|listed: &WorktreeView| listed.path == row.worktree)
+        {
+            continue;
+        }
+        let workspace = sessions
+            .get(&row.repo_root)
+            .cloned()
+            .unwrap_or_else(|| repo::repo_name_from_path(Path::new(&row.repo_root)));
+        let mut gone = view(
+            &row.worktree,
+            &row.branch,
+            &workspace,
+            &row.repo_root,
+            None,
+            &meta,
+        );
+        gone.folder_gone = true;
+        out.push(gone);
     }
     Ok(out)
 }
@@ -119,6 +167,7 @@ fn view(
         behind,
         created_at,
         exists,
+        folder_gone: false,
     }
 }
 
@@ -214,11 +263,25 @@ pub fn run(cfg: &Config, json: bool) -> Result<()> {
         } else {
             r.agent.clone()
         };
+        let branch_label = if r.folder_gone {
+            let prefix: String = r.branch.chars().take(10).collect();
+            let ellipsis = if r.branch.chars().count() > 10 {
+                "…"
+            } else {
+                ""
+            };
+            format!("{prefix}{ellipsis} [folder gone]")
+        } else {
+            r.branch.clone()
+        };
         outln!(
             "{} {} {} {} {} {}  {}",
             c(theme::TEXT, &format!("{:<16.16}", r.workspace)),
-            c(&accent, &format!("{:<26.26}", r.branch)),
-            c(theme::DIM, &format!("{:>5}", util::age(r.created_at))),
+            c(
+                if r.folder_gone { theme::GHOST } else { &accent },
+                &format!("{:<26.26}", branch_label),
+            ),
+            c(theme::DIM, &format!("{:>5}", age_label(r.created_at))),
             ahead,
             behind,
             files,
@@ -230,8 +293,14 @@ pub fn run(cfg: &Config, json: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{count_pair, dirty_count, parse_left_right};
+    use super::{age_label, count_pair, dirty_count, parse_left_right};
     use std::path::Path;
+
+    #[test]
+    fn zero_created_at_is_rendered_as_unknown_age() {
+        assert_eq!(age_label(0), "?");
+        assert_eq!(age_label(-1), "?");
+    }
 
     #[test]
     fn parse_left_right_reads_behind_then_ahead() {

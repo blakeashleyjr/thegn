@@ -193,6 +193,9 @@ pub struct MenuOverlay {
     selected: usize,
     /// A non-selectable note row above the items (the confirm body).
     body: Option<String>,
+    /// Additional non-selectable note rows for prompts with several visible
+    /// pieces of context.
+    body_lines: Vec<String>,
 }
 
 /// What a key delivered to the menu meant.
@@ -238,6 +241,7 @@ impl MenuOverlay {
             items,
             selected,
             body: None,
+            body_lines: Vec::new(),
         }
     }
 
@@ -246,9 +250,19 @@ impl MenuOverlay {
         self
     }
 
+    #[must_use]
+    pub fn with_body_lines(mut self, lines: impl IntoIterator<Item = String>) -> Self {
+        self.body_lines = lines.into_iter().collect();
+        self
+    }
+
     /// The note row above the items, if any.
     pub fn body(&self) -> Option<&str> {
         self.body.as_deref()
+    }
+
+    pub fn body_lines(&self) -> &[String] {
+        &self.body_lines
     }
 
     pub fn items(&self) -> &[MenuItem] {
@@ -335,6 +349,7 @@ impl MenuOverlay {
             .iter()
             .map(row)
             .chain(self.body.iter().map(|b| b.chars().count()))
+            .chain(self.body_lines.iter().map(|line| line.chars().count()))
             .chain(self.title.chars().count().checked_add(6))
             .max()
             .unwrap_or(0)
@@ -345,7 +360,7 @@ impl MenuOverlay {
     /// the selected row accent-tinted behind a `❯` marker, danger labels red.
     /// Sized to content (open_layer clamps to the screen) like the palette.
     pub fn render(&self, surface: &mut Surface, screen: Rect) {
-        let body_rows = usize::from(self.body.is_some());
+        let body_rows = usize::from(self.body.is_some()) + self.body_lines.len();
         let spec = LayerSpec {
             title: self.title.clone(),
             badge: Some(" menu ".into()),
@@ -359,7 +374,12 @@ impl MenuOverlay {
         };
         let panel = Tok::Slot(S::Panel);
 
-        if let Some(body) = &self.body {
+        let action_rows = self.items.len().min(inner.rows);
+        let body_capacity = inner.rows.saturating_sub(action_rows);
+        let mut rendered_body_rows = 0usize;
+        if let Some(body) = &self.body
+            && rendered_body_rows < body_capacity
+        {
             seg::draw_line(
                 surface,
                 inner.x,
@@ -368,9 +388,31 @@ impl MenuOverlay {
                 &Line::segs(vec![seg(Tok::Slot(S::Dim), body.clone())]),
                 panel,
             );
+            rendered_body_rows += 1;
         }
 
-        for (row, it) in self.items.iter().take(inner.rows - body_rows).enumerate() {
+        for body in self
+            .body_lines
+            .iter()
+            .take(body_capacity.saturating_sub(rendered_body_rows))
+        {
+            seg::draw_line(
+                surface,
+                inner.x,
+                inner.y + rendered_body_rows,
+                inner.cols,
+                &Line::segs(vec![seg(Tok::Slot(S::Dim), body.clone())]),
+                panel,
+            );
+            rendered_body_rows += 1;
+        }
+
+        for (row, it) in self
+            .items
+            .iter()
+            .take(inner.rows.saturating_sub(rendered_body_rows))
+            .enumerate()
+        {
             let selected = row == self.selected;
             let pad = if selected { Tok::SelAccent } else { panel };
             let mut left: Vec<Seg> = vec![if selected {
@@ -402,7 +444,7 @@ impl MenuOverlay {
             seg::draw_line(
                 surface,
                 inner.x,
-                inner.y + body_rows + row,
+                inner.y + rendered_body_rows + row,
                 inner.cols,
                 &Line::split(left, right),
                 pad,
@@ -458,6 +500,119 @@ pub fn delete_worktree_menu(targets: usize, names_csv: &str) -> MenuOverlay {
     .with_body(format!("the branch and its commits are kept: {names_csv}"))
 }
 
+/// Delete confirmation for remote worktrees. The labels describe the existing
+/// pull-back/teardown choices; the location is supplied by hydration so opening
+/// the menu performs no I/O.
+pub fn delete_remote_worktree_menu(
+    targets: usize,
+    names_csv: &str,
+    placements_csv: &str,
+    unpulled: bool,
+    provider: bool,
+) -> MenuOverlay {
+    let delete_label = if provider {
+        "pull back commits, then destroy sandbox"
+    } else {
+        "delete remote checkout and sandbox"
+    };
+    let force_label = if provider {
+        "delete anyway (skip pull-back; destroy sandbox)"
+    } else {
+        "delete anyway (ignore blocking hooks; destroy remote checkout)"
+    };
+    let mut body = format!("{placements_csv}; the local branch is kept");
+    if unpulled {
+        body.push_str(" · WARNING: sandbox commits have not been pulled back");
+    }
+    MenuOverlay::new_with_default(
+        MenuKindTag::Confirm,
+        format!("Delete {targets} worktree(s)?"),
+        vec![
+            item(
+                Some('y'),
+                delete_label,
+                MenuChoice::ConfirmDeleteWorktrees {
+                    keep_files: false,
+                    force: false,
+                },
+            )
+            .danger(),
+            item(
+                Some('a'),
+                force_label,
+                MenuChoice::ConfirmDeleteWorktrees {
+                    keep_files: false,
+                    force: true,
+                },
+            )
+            .danger(),
+            item(
+                Some('f'),
+                "keep sandbox running (cancel delete)",
+                MenuChoice::Dismiss,
+            ),
+            item(Some('n'), "cancel", MenuChoice::Dismiss),
+        ],
+        2,
+    )
+    .with_body(format!("{body}: {names_csv}"))
+}
+
+pub fn delete_remote_worktree_menu_dirty(
+    dirty: usize,
+    dirty_csv: &str,
+    placements_csv: &str,
+    unpulled: bool,
+    provider: bool,
+) -> MenuOverlay {
+    let delete_label = if provider {
+        "pull back commits, then destroy sandbox"
+    } else {
+        "delete remote checkout and sandbox"
+    };
+    let force_label = if provider {
+        "delete anyway (skip pull-back; destroy sandbox)"
+    } else {
+        "delete anyway (ignore blocking hooks; destroy remote checkout)"
+    };
+    let mut body = format!("uncommitted work will be LOST in: {dirty_csv}; {placements_csv}");
+    if unpulled {
+        body.push_str(" · WARNING: sandbox commits have not been pulled back");
+    }
+    MenuOverlay::new_with_default(
+        MenuKindTag::Confirm,
+        format!("Delete {dirty} worktree(s) with UNCOMMITTED changes?"),
+        vec![
+            item(
+                Some('y'),
+                delete_label,
+                MenuChoice::ConfirmDeleteWorktrees {
+                    keep_files: false,
+                    force: false,
+                },
+            )
+            .danger(),
+            item(
+                Some('a'),
+                force_label,
+                MenuChoice::ConfirmDeleteWorktrees {
+                    keep_files: false,
+                    force: true,
+                },
+            )
+            .danger(),
+            item(
+                Some('f'),
+                "keep sandbox running (cancel delete)",
+                MenuChoice::Dismiss,
+            ),
+            item(Some('n'), "cancel", MenuChoice::Dismiss),
+        ],
+        3,
+    )
+    .with_body(body)
+}
+
 /// The sidebar's unified close-or-delete chooser (`d` / `Delete`): a
 /// *disambiguation* modal, not just a confirmation, so it always opens
 /// regardless of `confirm_delete`. Close (safe, default) forgets the worktree
@@ -500,6 +655,121 @@ pub fn close_or_delete_menu(targets: usize, names_csv: &str) -> MenuOverlay {
         0,
     )
     .with_body(names_csv)
+}
+
+pub fn close_or_delete_remote_menu(
+    targets: usize,
+    names_csv: &str,
+    placements_csv: &str,
+    unpulled: bool,
+    provider: bool,
+) -> MenuOverlay {
+    let delete_label = if provider {
+        "pull back commits, then destroy sandbox"
+    } else {
+        "delete remote checkout and sandbox"
+    };
+    let force_label = if provider {
+        "delete anyway (skip pull-back; destroy sandbox)"
+    } else {
+        "delete anyway (ignore blocking hooks; destroy remote checkout)"
+    };
+    let title = if targets == 1 {
+        "Close or delete this worktree?".to_string()
+    } else {
+        format!("Close or delete {targets} worktrees?")
+    };
+    let mut body = format!("{names_csv} · {placements_csv}");
+    if unpulled {
+        body.push_str(" · WARNING: sandbox commits have not been pulled back");
+    }
+    MenuOverlay::new_with_default(
+        MenuKindTag::Confirm,
+        title,
+        vec![
+            item(
+                Some('c'),
+                "keep sandbox running (cancel delete)",
+                MenuChoice::Dismiss,
+            ),
+            item(
+                Some('y'),
+                delete_label,
+                MenuChoice::ConfirmDeleteWorktrees {
+                    keep_files: false,
+                    force: false,
+                },
+            )
+            .danger(),
+            item(
+                Some('a'),
+                force_label,
+                MenuChoice::ConfirmDeleteWorktrees {
+                    keep_files: false,
+                    force: true,
+                },
+            )
+            .danger(),
+            item(Some('n'), "cancel", MenuChoice::Dismiss),
+        ],
+        0,
+    )
+    .with_body(body)
+}
+
+pub fn close_or_delete_remote_menu_dirty(
+    dirty: usize,
+    dirty_csv: &str,
+    placements_csv: &str,
+    unpulled: bool,
+    provider: bool,
+) -> MenuOverlay {
+    let delete_label = if provider {
+        "pull back commits, then destroy sandbox"
+    } else {
+        "delete remote checkout and sandbox"
+    };
+    let force_label = if provider {
+        "delete anyway (skip pull-back; destroy sandbox)"
+    } else {
+        "delete anyway (ignore blocking hooks; destroy remote checkout)"
+    };
+    let mut body = format!("uncommitted work will be LOST in: {dirty_csv}; {placements_csv}");
+    if unpulled {
+        body.push_str(" · WARNING: sandbox commits have not been pulled back");
+    }
+    MenuOverlay::new_with_default(
+        MenuKindTag::Confirm,
+        format!("Delete {dirty} worktree(s) with UNCOMMITTED changes?"),
+        vec![
+            item(
+                Some('c'),
+                "keep sandbox running (cancel delete)",
+                MenuChoice::Dismiss,
+            ),
+            item(
+                Some('y'),
+                delete_label,
+                MenuChoice::ConfirmDeleteWorktrees {
+                    keep_files: false,
+                    force: false,
+                },
+            )
+            .danger(),
+            item(
+                Some('a'),
+                force_label,
+                MenuChoice::ConfirmDeleteWorktrees {
+                    keep_files: false,
+                    force: true,
+                },
+            )
+            .danger(),
+            item(Some('n'), "cancel", MenuChoice::Dismiss),
+        ],
+        3,
+    )
+    .with_body(body)
 }
 
 /// The dirty-tree variant of [`close_or_delete_menu`]: preserves the
@@ -785,7 +1055,7 @@ pub fn pr_merge_menu(number: u64, blockers: &[String]) -> MenuOverlay {
 /// The System ▸ Hosts action menu (opened with `m` on a host row): a
 /// discoverable list mirroring the per-key accelerators, plus remove. Every
 /// item resolves to a `Confirm { tag, arg: host_id }` routed by
-/// [`crate::handlers::host::intercept_menu_choice`]. `remove host` is offered
+/// `crate::handlers::host::intercept_menu_choice`. `remove host` is offered
 /// only for runtime-added (DB) hosts — declarative `config.toml` hosts are
 /// edited in the file.
 pub fn host_actions_menu(name: &str, id: &str, is_db_def: bool) -> MenuOverlay {
@@ -1988,6 +2258,10 @@ mod tests {
                 true,
             ),
             delete_worktree_menu(2, "a, b"),
+            delete_remote_worktree_menu(1, "a", "Vercel sandbox sandbox-test", false, true),
+            delete_remote_worktree_menu_dirty(1, "a", "SSH example.test:/workspace/a", true, false),
+            close_or_delete_remote_menu(1, "a", "Vercel sandbox sandbox-test", false, true),
+            close_or_delete_remote_menu_dirty(1, "a", "SSH example.test:/workspace/a", true, false),
             delete_worktree_menu_dirty(2, "a, b"),
             delete_workspace_menu("myrepo"),
         ];
@@ -2129,6 +2403,86 @@ mod tests {
         assert!(
             body.contains("the branch and its commits are kept") && body.contains("feat-x"),
             "body names the kept branch: {body:?}"
+        );
+    }
+
+    #[test]
+    fn remote_delete_dialog_render_names_vercel_sandbox_and_pullback() {
+        let menu =
+            delete_remote_worktree_menu(1, "app/feature", "Vercel sandbox sandbox-42", false, true);
+        let mut surface = Surface::new(110, 24);
+        menu.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 110,
+                rows: 24,
+            },
+        );
+        let rendered = surface.screen_chars_to_string();
+        assert!(
+            rendered.contains("Vercel sandbox sandbox-42"),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains("pull back commits, then destroy sandbox"));
+        assert!(rendered.contains("keep sandbox running (cancel delete)"));
+        assert_eq!(
+            menu.items()[0].choice,
+            MenuChoice::ConfirmDeleteWorktrees {
+                keep_files: false,
+                force: false,
+            }
+        );
+        assert_eq!(menu.items()[2].choice, MenuChoice::Dismiss);
+    }
+
+    #[test]
+    fn remote_delete_dialog_render_names_ssh_host_and_path() {
+        let menu = delete_remote_worktree_menu(
+            1,
+            "app/feature",
+            "SSH example.test:/workspace/app-feature",
+            false,
+            false,
+        );
+        let mut surface = Surface::new(110, 24);
+        menu.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 110,
+                rows: 24,
+            },
+        );
+        let rendered = surface.screen_chars_to_string();
+        assert!(
+            rendered.contains("SSH example.test:/workspace/app-feature"),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains("delete remote checkout and sandbox"));
+        assert!(rendered.contains("keep sandbox running (cancel delete)"));
+    }
+
+    #[test]
+    fn remote_delete_dialog_warns_about_unpulled_sandbox_commits() {
+        let menu =
+            delete_remote_worktree_menu(1, "app/feature", "Vercel sandbox sandbox-42", true, true);
+        let mut surface = Surface::new(200, 24);
+        menu.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 200,
+                rows: 24,
+            },
+        );
+        let rendered = surface.screen_chars_to_string();
+        assert!(
+            rendered.contains("WARNING: sandbox commits have not been pulled back"),
+            "{rendered:?}"
         );
     }
 
@@ -2416,6 +2770,35 @@ mod tests {
     }
 
     #[test]
+    fn short_confirmation_screen_keeps_confirm_and_cancel_visible() {
+        let menu = confirm_menu_default_cancel(
+            "Unfamiliar account?",
+            "Target worktree",
+            "test-confirm",
+            "payload".into(),
+        )
+        .with_body_lines(vec![
+            "Path: /repo/branch".into(),
+            "Tracker account: home".into(),
+            "Warning: team AGE is unfamiliar".into(),
+            "Extra context line".into(),
+        ]);
+        let mut surface = Surface::new(50, 7);
+        menu.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 50,
+                rows: 7,
+            },
+        );
+        let rendered = surface.screen_chars_to_string();
+        assert!(rendered.contains("confirm"), "{rendered:?}");
+        assert!(rendered.contains("cancel"), "{rendered:?}");
+    }
+
+    #[test]
     fn confirm_menu_yields_tagged_confirm_or_dismiss() {
         let mut m = confirm_menu(
             "discard?",
@@ -2435,6 +2818,55 @@ mod tests {
         );
         assert_eq!(
             m.handle_key(&KeyCode::Char('n'), NONE),
+            MenuOutcome::Pick(MenuChoice::Dismiss)
+        );
+    }
+
+    #[test]
+    fn live_usage_consent_is_readable_on_narrow_terminal_and_enter_cancels() {
+        let mut menu =
+            confirm_menu_default_cancel("Live usage consent", "", "usage-network", String::new())
+                .with_body_lines([
+                    "Claude token goes to api.anthropic.com.".into(),
+                    "Antigravity token goes to Google's quota API.".into(),
+                    "Codex app-server queries OpenAI for quota.".into(),
+                    "Requests run once per usage poll (60s minimum).".into(),
+                    "Claude OAuth is intended for native apps;".into(),
+                    "third-party token routing is unsupported.".into(),
+                ]);
+        assert_eq!(menu.selected(), 1);
+        assert_eq!(
+            menu.handle_key(&KeyCode::Enter, NONE),
+            MenuOutcome::Pick(MenuChoice::Dismiss)
+        );
+
+        let mut menu =
+            confirm_menu_default_cancel("Live usage consent", "", "usage-network", String::new())
+                .with_body_lines([
+                    "Claude token goes to api.anthropic.com.".into(),
+                    "Antigravity token goes to Google's quota API.".into(),
+                    "Codex app-server queries OpenAI for quota.".into(),
+                    "Requests run once per usage poll (60s minimum).".into(),
+                    "Claude OAuth is intended for native apps;".into(),
+                    "third-party token routing is unsupported.".into(),
+                ]);
+        let mut surface = Surface::new(52, 12);
+        menu.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 52,
+                rows: 12,
+            },
+        );
+        let rendered = surface.screen_chars_to_string();
+        assert!(rendered.contains("api.anthropic.com"), "{rendered:?}");
+        assert!(rendered.contains("OpenAI for quota"), "{rendered:?}");
+        assert!(rendered.contains("60s minimum"), "{rendered:?}");
+        assert!(rendered.contains("third-party token"), "{rendered:?}");
+        assert_eq!(
+            menu.handle_key(&KeyCode::Char('n'), NONE),
             MenuOutcome::Pick(MenuChoice::Dismiss)
         );
     }

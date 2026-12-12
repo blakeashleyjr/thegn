@@ -121,7 +121,7 @@ fn hash_file(path: &Path, cancel: &AtomicBool) -> Result<String> {
         }
         hash.update(&buf[..n]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(thegn_core::util::hex_lower(hash.finalize()))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

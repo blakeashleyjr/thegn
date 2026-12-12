@@ -113,6 +113,9 @@ pub(crate) async fn spawn_session(
     };
     // Insert before spawning: actor teardown removes its own entry, so an
     // instantly-exiting child must never race registration and leave a phantom.
+    // Hold the registry lock until both the session and its join receipt exist;
+    // shutdown takes the same lock before snapshotting either collection.
+    let mut actor_tasks = service.actor_tasks.lock().await;
     let mut sessions = service.sessions.lock().await;
     if !service.accepting.load(std::sync::atomic::Ordering::Acquire) {
         drop(sessions);
@@ -142,10 +145,10 @@ pub(crate) async fn spawn_session(
             process: Some(process_owner),
             // Marked by the confined open once every Lead check passed.
             lead_opener: None,
+            draft: Default::default(),
         },
     );
     drop(sessions);
-    let mut actor_tasks = service.actor_tasks.lock().await;
     actor_tasks.retain(|task| !task.is_finished());
     let task = tokio::spawn(actor.run(pane_rx, msg_rx));
     actor_tasks.push(task);
@@ -162,6 +165,12 @@ pub(crate) fn run<'a>(
     spec: ForkSpec,
 ) -> BoxFuture<'a, ControlResult<SessionInfo>> {
     Box::pin(async move {
+        if let Some(agent) = spec.agent.as_deref() {
+            thegn_core::identity::validate_path_identity_name(agent, "agent name", false)
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+            thegn_core::identity::validate_path_identity_name(agent.trim(), "agent name", false)
+                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
+        }
         let (source, source_tx, source_geometry) = if let Some(harness) = spec.harness.clone() {
             (
                 thegn_core::session_fork::ForkSource::HarnessSession {
@@ -270,6 +279,7 @@ pub(crate) fn run<'a>(
                     worktree: worktree.clone(),
                     agent: Some(thegn_svc::control::AgentLaunch {
                         agent: agent.clone(),
+                        backend: None,
                         prompt: String::new(),
                         headless: Some(false),
                         bind_worktree: false,
@@ -476,7 +486,8 @@ pub(crate) fn agent_recipe(
     launch: &thegn_svc::control::AgentLaunch,
     spec: &thegn_svc::control::OpenSpec,
 ) -> Option<DaemonRecipe> {
-    let harness = super::agent_open::harness_for_agent(cfg, &launch.agent)?;
+    let harness =
+        super::agent_open::harness_for_agent_stage(cfg, &launch.agent, launch.stage.as_deref())?;
     Some(DaemonRecipe::Agent {
         harness: harness.id().to_string(),
         native_session_id: launch.native_session_id.clone(),

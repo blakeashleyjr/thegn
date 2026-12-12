@@ -14,6 +14,9 @@
 # registry discovery rejects a symlinked socket and accepts a same-user socket.
 # `snapshot/fs_tests.rs` has whole-file `#![cfg(unix)]` because its tests rely
 # on Unix symlink and permission semantics.
+# voice.rs: only a `#[cfg(unix)]` test inside its `#[cfg(test)]` module; it writes
+# an executable fake `hex` script (`PermissionsExt::set_mode`), which has no
+# cross-platform equivalent. No production voice logic is cfg'd.
 # Prefer a compile-time `cfg!()` early return wherever an OS-specific runtime
 # dependency (such as `/proc`) is required; Wine maps `/` to `Z:`, so filesystem
 # probes can succeed on Windows even though the API is unavailable.
@@ -45,8 +48,16 @@ inbox/command_tests.rs
 issue/gh_run.rs
 issue/github.rs
 plugin/proc.rs
+# projection/mod.rs: one TEST-ONLY `#[cfg(not(unix))]` test (THE-251) asserting the
+# non-Unix refusal to run an unbounded projection transport; no production cfg.
+projection/mod.rs
 share/tests.rs
+voice.rs
 vpn/tests.rs
 vps/ssh_shim.rs
 
 snapshot/fs_tests.rs
+# TEST-ONLY cfg, not per-OS production code (THE-536D): one macOS-only test
+# asserts the live backend there is sandbox-exec; the shared live isolation tests
+# run on every platform. Production backend selection is in plugin/sandbox.rs.
+plugin/sandbox_tests.rs

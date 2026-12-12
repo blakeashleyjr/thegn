@@ -6,6 +6,51 @@ TBD - created by archiving change bound-public-share-output. Update Purpose afte
 
 ## Requirements
 
+### Requirement: Reconcile uncertain sidecar serve startup
+
+When the command that starts tailscale serve/funnel returns a transport error
+or unsuccessful completion, the share service SHALL read effective ingress
+state from the recorded sidecar before reporting the start failure. If ingress
+is present, it SHALL request teardown on that same sidecar and verify absence.
+If status or teardown cannot confirm absence, the service SHALL return a typed
+retryable teardown failure.
+
+#### Scenario: Startup response is lost after ingress takes effect
+
+- **WHEN** the serve command reports a transport error or unsuccessful
+  completion but status shows the requested port active
+- **THEN** teardown runs against the recorded runtime and immutable sidecar ID
+- **AND** the start failure is returned only after status confirms the port is
+  absent
+
+#### Scenario: Startup response and status are both unavailable
+
+- **WHEN** the serve command response is lost and the recorded sidecar cannot
+  report effective ingress state
+- **THEN** startup returns a typed unverified teardown failure so the caller
+  retains visible retryable state
+
+### Requirement: Retain unverified exposure after a failed state commit
+
+When a foreground share provider starts but committing its `up` state fails,
+the CLI SHALL request verified child teardown. If teardown cannot be verified,
+it SHALL retain the generation's saved row as `failed` (without publishing an
+uncommitted URL) and return a nonzero error that explains the uncertain
+teardown. It SHALL NOT delete the pending row in that case.
+
+#### Scenario: State commit and child teardown both fail
+
+- **WHEN** the provider is running, the `up` row cannot be committed, and child
+  teardown reports failure
+- **THEN** `share start` exits with an error and retains a `failed` row for the
+  same generation with no public URL
+
+#### Scenario: State commit fails but teardown succeeds
+
+- **WHEN** the provider is running, the `up` row cannot be committed, and child
+  teardown is verified
+- **THEN** `share start` exits with an error and removes only its pending row
+
 ### Requirement: Bound tunnel-client output while preserving URL discovery
 
 Share startup SHALL bound retained output lines and queues, discard oversized
@@ -74,3 +119,57 @@ The planner SHALL serialize server, optional token authentication and one proxy 
 - **AND** IPv6 is unbracketed in the FRP server field and bracketed in a derived host-port URL
 - **AND** a zero configured virtual-host port retains the existing omitted URL suffix behavior
 - **AND** a 63-byte worktree label remains accepted for a TCP proxy name
+
+### Requirement: Isolate public-share client credentials and environment
+
+Direct share clients SHALL start with an empty environment and receive only the
+typed runtime allowlist plus provider-specific values declared by their plan.
+The ambient allowlist SHALL be limited to executable lookup, locale and
+temporary-directory settings; host credentials, home directories, IPC sockets,
+cloud/runtime connection settings and control-plane variables SHALL NOT pass to
+the client. Plan environment and generated credential-file contents SHALL use
+redacted, zeroizing secret wrappers where practical, and credential files SHALL
+be private and removed during failed-start or normal-stop cleanup.
+
+Provider credentials SHALL use a provider-supported non-argv channel. Bore
+secrets SHALL use its `BORE_SECRET` environment variable. FRP tokens SHALL be
+written only to the private generated client configuration file. A provider
+that cannot accept credentials through a supported environment, file, stdin or
+file-descriptor channel SHALL fail closed unless a future explicit unsafe mode
+is approved. Share diagnostics and debug formatting SHALL not include resolved
+credentials.
+
+#### Scenario: Launching a client does not inherit host credentials
+
+- **WHEN** a share client is launched with ambient tracker, model, Git, cloud,
+  signing, IPC or control credentials present
+- **THEN** its environment contains only typed allowlisted runtime keys and
+  provider-specific plan keys
+- **AND** captured argv, environment and diagnostic output contain no unrelated
+  ambient credential
+
+#### Scenario: Provider credential uses its supported channel
+
+- **WHEN** a Bore client is configured with a secret
+- **THEN** its argv contains no secret flag or secret value and the secret is
+  supplied through `BORE_SECRET`
+- **WHEN** an FRP client is configured with a token
+- **THEN** its argv and environment contain no token and the token is present
+  only in its private generated configuration file
+
+#### Scenario: Legacy secret argv configuration is migrated safely
+
+- **WHEN** legacy Bore `extra_args` contains `--secret`, `--secret=…`, `-s` or
+  `-s…`
+- **THEN** planning refuses to launch without echoing the supplied value
+- **AND** the error directs the operator to the dedicated `secret` setting,
+  which resolves to `BORE_SECRET`
+- **AND** an installed Bore client must support `BORE_SECRET`; the client is not
+  retried with an argv secret if the environment channel is unavailable
+
+#### Scenario: Credential files follow share lifecycle
+
+- **WHEN** a generated provider credential file is needed by the client
+- **THEN** it is materialized with private permissions before spawn and removed
+  after a failed start or normal stop
+- **AND** the serialized plan and cleanup diagnostics redact its contents

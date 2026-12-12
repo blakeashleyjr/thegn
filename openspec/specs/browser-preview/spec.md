@@ -36,6 +36,17 @@ credentials.
 - **WHEN** any preview surface is used
 - **THEN** no installed-browser profile or OS-keychain material is accessed
 
+#### Scenario: Remote loopback is not presented as client loopback
+
+- **WHEN** the selected worktree is on a remote placement without a
+  client-reachable private preview forward
+- **THEN** open and copy report that the placement is unsupported and do not
+  hand its loopback URL to the client's browser or clipboard
+
+- **FOLLOW-UP** Add an authorized private forward bound to the selected
+  placement generation, then allow open/copy only while that forward is live.
+  Cover restart, missing-forward, wrong-workspace, stop, and reconnect behavior.
+
 ### Requirement: Live app opening preserves its own top-level session
 
 thegn SHALL open the selected development app URL unchanged in an ordinary

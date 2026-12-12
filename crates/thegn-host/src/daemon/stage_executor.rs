@@ -258,7 +258,7 @@ async fn reconcile() {
     let Some(h) = active() else { return };
     let issues = tokio::task::spawn_blocking(|| -> anyhow::Result<Vec<String>> {
         let db = Db::open()?;
-        let (rows, truncated) = db.list_dispatches_with_status(
+        let (rows, truncated) = db.list_roster_dispatches_with_status(
             &[
                 AgentDispatchStatus::Running,
                 AgentDispatchStatus::Done,
@@ -603,7 +603,7 @@ fn run_in_sandbox(
         Ok(guarded) => guarded.into_parts(),
         Err(error) => return SandboxedRun::Refused(format!("{NEEDS_SEALED} ({error})")),
     };
-    let argv = thegn_core::sandbox_cpucap::wrap_background_argv_tagged(
+    let argv = thegn_core::sandbox_cpucap::wrap_background_argv_tagged_scrubbed(
         inner,
         &thegn_core::sandbox_cpucap::ScopeTag {
             kind: thegn_core::sandbox_cpucap::ScopeKind::Agent,
@@ -626,7 +626,33 @@ fn run_in_sandbox(
         cmd.env_remove(var);
     }
     let run = bounded_validation::run(&mut cmd, timeout_secs, cancel);
+    if let Some(reason) = scope_setup_failure(&argv, &run.end, &run.text) {
+        return SandboxedRun::Refused(reason);
+    }
     sandboxed_end(run.end, timeout_secs, run.text)
+}
+
+fn scope_setup_failure(
+    argv: &[String],
+    end: &crate::platform::bounded_validation::ValidationEnd,
+    text: &str,
+) -> Option<String> {
+    use crate::platform::bounded_validation::ValidationEnd;
+    if !matches!(end, ValidationEnd::Exited(Some(code)) if *code != 0) {
+        return None;
+    }
+    let wrapper = argv
+        .iter()
+        .position(|word| word == "systemd-run")
+        .is_some_and(|index| argv[index..].iter().any(|word| word == "--scope"));
+    let diagnostic = [
+        "Failed to connect to bus:",
+        "Failed to start transient scope unit:",
+        "Failed to start scope:",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle));
+    (wrapper && diagnostic).then(|| format!("systemd scope could not start validation: {text}"))
 }
 
 /// Map a bounded run's end to a validation result.
@@ -1071,7 +1097,7 @@ pub(crate) fn chain_of(rows: &[(i64, Option<i64>)], leaf: i64) -> Vec<i64> {
 async fn lane_ctx(lane: &Lane) -> Option<LaneCtx> {
     let leaf = lane.row.id;
     let first_parent = lane.row.parent_id;
-    let links = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(i64, Option<i64>)>> {
+    let links = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let db = Db::open()?;
         let mut links = vec![(leaf, first_parent)];
         let mut next = first_parent;
@@ -1084,10 +1110,11 @@ async fn lane_ctx(lane: &Lane) -> Option<LaneCtx> {
             links.push((id, parent));
             next = parent;
         }
-        Ok(links)
+        let root = links.last().map(|(id, _)| *id).unwrap_or(leaf);
+        Ok((links, db.dispatch_lead_proof(root)?))
     })
     .await;
-    let links = match links {
+    let (links, lead_proof) = match links {
         Ok(Ok(links)) => links,
         Ok(Err(error)) => {
             tracing::warn!(target: "thegn::supervise", row = leaf, error = %format!("{error:#}"), "could not read the lane chain");
@@ -1106,6 +1133,7 @@ async fn lane_ctx(lane: &Lane) -> Option<LaneCtx> {
         head_sha: lane.facts.head_sha.clone(),
         facts: lane.facts.clone(),
         chain: chain_of(&links, leaf),
+        lead_proof,
     })
 }
 
@@ -1240,6 +1268,33 @@ mod tests {
             sandboxed_end(ValidationEnd::Failed("unsettled".into()), 60, String::new()),
             SandboxedRun::Refused(_)
         ));
+    }
+
+    #[test]
+    fn a_scope_bringup_failure_is_an_environment_error_with_its_diagnostic() {
+        use crate::platform::bounded_validation::ValidationEnd;
+        let argv = [
+            "env",
+            "XDG_RUNTIME_DIR=/runtime/test",
+            "systemd-run",
+            "--scope",
+        ]
+        .map(str::to_owned);
+        let reason = scope_setup_failure(
+            &argv,
+            &ValidationEnd::Exited(Some(1)),
+            "Failed to connect to bus: No medium found",
+        )
+        .expect("scope bring-up failure must be refused");
+        assert!(reason.contains("Failed to connect to bus"));
+        assert!(
+            scope_setup_failure(
+                &["command".into()],
+                &ValidationEnd::Exited(Some(1)),
+                "Failed to connect to bus: No medium found",
+            )
+            .is_none()
+        );
     }
 
     #[test]

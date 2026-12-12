@@ -12,6 +12,39 @@ use std::sync::{
 
 use thegn_core::config::Config;
 
+/// Compare the complete Usage input to a gather without going through JSON.
+/// `UsageConfig` deliberately admits non-finite display thresholds with a
+/// warning; `serde_json::to_value` cannot represent those values and would
+/// otherwise turn two failed serializations into a false unchanged result.
+pub(crate) fn usage_config_changed(
+    old: &thegn_core::config::UsageConfig,
+    new: &thegn_core::config::UsageConfig,
+) -> bool {
+    let float_changed = |left: f32, right: f32| left.to_bits() != right.to_bits();
+    let alerts_changed = old.alerts.enabled != new.alerts.enabled
+        || old.alerts.notify != new.alerts.notify
+        || old.alerts.sustain_secs != new.alerts.sustain_secs
+        || old.alerts.repeat_secs != new.alerts.repeat_secs
+        || float_changed(old.alerts.clear_margin, new.alerts.clear_margin)
+        || old.alerts.notify_clear != new.alerts.notify_clear
+        || float_changed(old.alerts.used.warn, new.alerts.used.warn)
+        || float_changed(old.alerts.used.critical, new.alerts.used.critical);
+    old.enabled != new.enabled
+        || old.allow_network != new.allow_network
+        || old.hidden != new.hidden
+        || old.statusbar != new.statusbar
+        || float_changed(old.warn_percent, new.warn_percent)
+        || float_changed(old.crit_percent, new.crit_percent)
+        || old.discover_profiles != new.discover_profiles
+        || old.token_rollups != new.token_rollups
+        || old.history_days != new.history_days
+        || old.poll_interval_secs != new.poll_interval_secs
+        || old.providers != new.providers
+        || old.profile_roots != new.profile_roots
+        || old.accounts != new.accounts
+        || alerts_changed
+}
+
 pub(crate) type ScheduleFence = (Arc<AtomicU64>, u64);
 
 /// The drain coalesces scheduled and event-driven requests for each class.
@@ -148,11 +181,17 @@ impl ScheduleConfig {
                 .get()
             }),
             calendar_reminders: cfg.calendar.reminders_enabled,
-            disk_every_slots: thegn_core::scan_sched::pump_slots(
-                cfg.disk.scan_interval_secs,
+            // Disk's quiet backoff is at least ten minutes; watcher and
+            // lifecycle signals cover prompt updates.
+            disk_every_slots: thegn_core::time_policy::cadence_slots(
+                crate::hydrate::DISK_PUMP_FLOOR_SECS,
                 crate::hydrate::DISK_PUMP_FLOOR_SECS,
                 500,
-            ),
+            )
+            .get(),
+            // `Some` only while `[loc]` is enabled (a disabled LOC must stay
+            // silent, including its startup kick). The pump is only a backstop:
+            // the scan itself goes idle until a change signal arrives.
             loc_every_slots: cfg.loc.enabled.then(|| {
                 thegn_core::scan_sched::pump_slots(
                     cfg.loc.scan_interval_secs,
@@ -211,6 +250,9 @@ impl ScheduleOwner {
         daemon_slot: crate::snapshot_slot::SnapshotSlot<crate::chrome::DaemonStatus>,
         stats_interval_ms: Arc<AtomicU64>,
         stats_live: Arc<std::sync::atomic::AtomicBool>,
+        stats_demand: Arc<std::sync::atomic::AtomicBool>,
+        base_stats_demand: Arc<std::sync::atomic::AtomicBool>,
+        process_stats_live: Arc<std::sync::atomic::AtomicBool>,
         containers_live: Arc<std::sync::atomic::AtomicBool>,
         container_demand: Arc<std::sync::atomic::AtomicU8>,
         disk_path: std::path::PathBuf,
@@ -227,6 +269,9 @@ impl ScheduleOwner {
             daemon_slot,
             stats_interval_ms,
             stats_live,
+            stats_demand,
+            base_stats_demand,
+            process_stats_live,
             containers_live,
             container_demand,
             disk_path,
@@ -239,17 +284,35 @@ impl ScheduleOwner {
         }
     }
 
-    pub(crate) fn reconfigure(&mut self, cfg: &Config) {
-        self.reconfigure_effective(ScheduleConfig::from_config(cfg));
-    }
-
-    pub(crate) fn reconfigure_effective(&mut self, next: ScheduleConfig) {
-        if next == self.effective {
+    pub(crate) fn reconfigure_after_reload(&mut self, next: ScheduleConfig, invalidate_work: bool) {
+        if next == self.effective && !invalidate_work {
             return;
         }
         self.effective = next.clone();
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.ticker.reconfigure(next, generation);
+    }
+
+    /// Apply the same admission rule used by the host's successful config
+    /// reload path. Usage scope changes invalidate in-flight work even when
+    /// no effective ticker cadence moved; cadence-only changes replace the
+    /// ticker generation through `reschedule`.
+    pub(crate) fn reconfigure_after_config_reload(
+        &mut self,
+        next: ScheduleConfig,
+        old_usage: &thegn_core::config::UsageConfig,
+        new_usage: &thegn_core::config::UsageConfig,
+        reschedule: bool,
+    ) {
+        let usage_scope_changed = usage_config_changed(old_usage, new_usage);
+        if reschedule || usage_scope_changed {
+            self.reconfigure_after_reload(next, usage_scope_changed);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reconfigure_effective(&mut self, next: ScheduleConfig) {
+        self.reconfigure_after_reload(next, false);
     }
 
     #[cfg(test)]
@@ -390,6 +453,16 @@ mod tests {
     }
 
     #[test]
+    fn proxy_budget_poll_remains_armed_when_usage_tracking_is_off() {
+        let mut cfg = Config::default();
+        cfg.usage.enabled = false;
+        cfg.model_proxy.enabled = true;
+        cfg.model_proxy.budget.enabled = true;
+        let schedule = ScheduleConfig::from_config(&cfg);
+        assert!(schedule.usage_every_slots.is_some());
+    }
+
+    #[test]
     fn fake_time_rearms_every_named_class_without_an_immediate_refresh() {
         let classes = [
             ("clock", Some(2), Some(5)),
@@ -444,6 +517,19 @@ mod tests {
         assert!(!generation_is_current(Some(&fence)));
         // The untagged path has no fence and remains publishable.
         assert!(generation_is_current(None));
+    }
+
+    #[test]
+    fn usage_config_comparison_handles_non_finite_display_values() {
+        let mut old = thegn_core::config::UsageConfig {
+            warn_percent: f32::NAN,
+            ..Default::default()
+        };
+        let same = old.clone();
+        assert!(!usage_config_changed(&old, &same));
+
+        old.profile_roots.push("/synthetic/usage-root".into());
+        assert!(usage_config_changed(&same, &old));
     }
 
     #[test]

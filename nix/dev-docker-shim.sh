@@ -29,22 +29,18 @@ if [ -z "${DOCKER_HOST:-}" ] && command -v podman >/dev/null 2>&1 && [ -S "$_pod
       printf '%s\n' "dev-docker-shim: preserving existing $_home_docker/docker.sock; configure DOCKER_HOST or move it aside" >&2
     elif [ -w "$_home_docker" ]; then
       if ! ln -s "$_pod" "$_home_docker/docker.sock" 2>/dev/null; then
-        # Another shell may have created the same link between the absence
-        # check and ln. Treat that as an idempotent result; never replace it.
-        if [ ! -L "$_home_docker/docker.sock" ] || [ "$(readlink "$_home_docker/docker.sock" 2>/dev/null)" != "$_pod" ]; then
-          printf '%s\n' "dev-docker-shim: could not create $_home_docker/docker.sock; check directory permissions and existing Docker configuration" >&2
-        fi
+        # The link is optional: DOCKER_HOST already points at the socket. A
+        # concurrent shell may have installed it, or this path may be on a
+        # read-only mount whose permissions still pass `test -w` (notably as
+        # root). In either case, leave the filesystem alone and stay quiet.
+        :
       fi
     fi
   elif [ -w "$HOME" ]; then
     if mkdir "$_home_docker" 2>/dev/null; then
-      if ! ln -s "$_pod" "$_home_docker/docker.sock" 2>/dev/null; then
-        printf '%s\n' "dev-docker-shim: could not create $_home_docker/docker.sock; check directory permissions and existing Docker configuration" >&2
-      fi
+      ln -s "$_pod" "$_home_docker/docker.sock" 2>/dev/null || :
     elif [ -L "$_home_docker" ]; then
       printf '%s\n' "dev-docker-shim: refusing symlinked $_home_docker; remove the symlink or configure DOCKER_HOST" >&2
-    elif [ ! -d "$_home_docker" ]; then
-      printf '%s\n' "dev-docker-shim: could not create $_home_docker; check directory permissions" >&2
     fi
   fi
   unset _home_docker

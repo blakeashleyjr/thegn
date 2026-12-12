@@ -62,6 +62,7 @@ fn record(scope: &OwnerScope, name: &str, state: &str, created_at: i64) -> VpsRe
         created_at,
         owner: scope.owner.clone(),
         account: scope.account.clone(),
+        worktree: String::new(),
     }
 }
 
@@ -196,6 +197,15 @@ pub fn adopt_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Resul
             bail!("sprites: {name} is recorded by another controller/account; refusing to adopt it")
         }
         None => {
+            // The registry refuses a different owner or account before it calls
+            // the check above, so those arrive here rather than as `OtherScope`.
+            if let Err(ReserveError::OwnedByOther { .. } | ReserveError::OtherAccount { .. }) =
+                &reserved
+            {
+                bail!(
+                    "sprites: {name} is recorded by another controller/account; refusing to adopt it"
+                )
+            }
             reserved.map_err(|error| reserve_error(name, error))?;
             Ok(AdoptOutcome::Adopted)
         }

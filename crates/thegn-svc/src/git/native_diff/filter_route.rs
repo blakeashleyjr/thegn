@@ -160,10 +160,11 @@ impl ProcessDrivers {
             },
             || {
                 let command_context = repo.command_context().map_err(std::io::Error::other)?;
-                let mut command: std::process::Command = gix::command::prepare(&process_command)
+                let prepare = gix::command::prepare(&process_command)
                     .command_may_be_shell_script()
-                    .with_context(command_context)
-                    .into();
+                    .with_context(command_context);
+                let mut command =
+                    std::process::Command::try_from(prepare).map_err(std::io::Error::other)?;
                 command.current_dir(&spawn_workdir);
                 Ok(command)
             },
@@ -256,7 +257,7 @@ impl gix::objs::Find for Overlay<'_> {
         &self,
         id: &gix::hash::oid,
         buffer: &'a mut Vec<u8>,
-    ) -> Result<Option<gix::objs::Data<'a>>, gix::objs::find::Error> {
+    ) -> gix::Result<Option<gix::objs::Data<'a>>> {
         if id == self.id.as_ref() {
             buffer.clear();
             buffer.extend_from_slice(self.bytes);
@@ -271,10 +272,7 @@ impl gix::objs::Find for Overlay<'_> {
 }
 
 impl gix::objs::FindHeader for Overlay<'_> {
-    fn try_header(
-        &self,
-        id: &gix::hash::oid,
-    ) -> Result<Option<gix::objs::Header>, gix::objs::find::Error> {
+    fn try_header(&self, id: &gix::hash::oid) -> gix::Result<Option<gix::objs::Header>> {
         if id == self.id.as_ref() {
             return Ok(Some(gix::objs::Header {
                 kind: gix::objs::Kind::Blob,

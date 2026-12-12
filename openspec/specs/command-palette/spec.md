@@ -5,8 +5,8 @@
 The command palette is the in-process launcher and search surface: a single
 keybind opens a fuzzy palette that can run any bound action, launch a program,
 jump to any workspace/worktree, open files, and search file contents. It is a
-native TUI with prefix-routed modes backed by a fuzzy matcher and embedded
-ripgrep.
+native TUI with prefix-routed modes backed by an in-process fuzzy matcher and
+ignore-aware content search.
 
 ## Requirements
 
@@ -24,14 +24,98 @@ A keybind SHALL open a fuzzy command palette that searches bound actions, launch
 - **WHEN** the user selects an action result
 - **THEN** that action runs
 
+### Requirement: Class-ranked action search with snapshot providers
+
+Palette search providers SHALL query in-memory snapshots through the
+substrate-free core search contract. Non-empty action queries SHALL rank exact
+label matches, label prefixes, word prefixes, then fuzzy subsequences, with
+frecency breaking ties only within a class. Empty action queries SHALL retain
+their input frecency order. The section merge SHALL use the fixed order
+Actions, Worktrees, Files, Terminal output, PRs and CI, Issues, Settings, Help,
+with all-mode caps of 6, 4, 4, 3, 3, 3, 3, and 2 rows respectively. Help SHALL
+be suppressed when an action or worktree has a word-prefix or better match.
+Terminal output and issue body matches SHALL require a literal smart-case
+substring.
+
+In mixed All results, Actions with exact, label-prefix, or word-prefix scores
+SHALL rank before non-action rows, with frecency breaking ties within a score
+class. Prefixes SHALL select one source: `:` Actions, `?` Help, `=` Settings,
+`^` PRs and CI, `&` Issues, and `|` Terminal output. A source prefix SHALL
+exclude every other source and lift that source's All-mode section cap;
+provider budgets still apply. A leading space and an unknown prefix character
+SHALL remain ordinary query text. Tab SHALL cycle through All and every
+prefix-routed mode, and the mode chip SHALL name the active source.
+
+All-mode results SHALL render in source sections, in the fixed merge order,
+with headers only for sections that contain hits. Section headers SHALL not be
+selectable; the selected index SHALL continue to refer only to result rows.
+
+#### Scenario: Find a common action before fuzzy matches
+
+- **WHEN** the user searches actions for `new pane` or `split`
+- **THEN** the matching new-pane or split action ranks before lower-class
+  matches, regardless of frecency
+
+#### Scenario: Preserve empty-query action order
+
+- **WHEN** the action query is empty
+- **THEN** actions remain in their existing input frecency order
+
+#### Scenario: Search one source without its All-mode cap
+
+- **WHEN** the user enters a source prefix and a query matching more than that
+  source's All-mode cap
+- **THEN** only that source's results are shown, up to its provider budget
+
+#### Scenario: Reset an empty prefix or dismiss All
+
+- **WHEN** the user presses Escape or Backspace while only a mode prefix is
+  present
+- **THEN** the palette returns to All mode with an empty query
+- **WHEN** the user presses Escape in All mode
+- **THEN** the palette closes and the underlying frame is restored unchanged
+
 ### Requirement: Prefix-routed search modes
 
-The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Symbols); Content/Files searches MUST use the fuzzy matcher and embedded ripgrep rather than shelling out to an external palette process.
+The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Symbols). Files search MUST use a synchronous, gitignore-aware in-process walk and the pure-Rust fuzzy matcher, with gitignored paths available as a second pass. Content search MUST use the in-process ignore walker and regex matcher rather than shelling out to an external palette process. Search work runs off the event loop.
 
 #### Scenario: Content search mode
 
 - **WHEN** the user enters the content-search prefix and a query
 - **THEN** the palette returns ripgrep matches across the workspace
+
+### Requirement: Bounded file provider work
+
+File search SHALL run outside the event loop. If a focused-worktree file query
+has not completed within 150 ms of dispatch, including time spent queued or
+waiting for a cold file index, the palette SHALL display a dim `partial` marker
+in a visible row and continue accepting input. Editing the query SHALL clear
+the previous file rows and partial state. A result or timeout from an older
+query generation SHALL not replace the current query's state, and file-index
+readiness SHALL only restart a query for the focused root.
+
+#### Scenario: File search exceeds its budget
+
+- **WHEN** the file provider takes longer than 150 ms
+- **THEN** the palette displays a dim `partial` marker without blocking input
+
+#### Scenario: A stale file timeout arrives
+
+- **WHEN** a timeout belongs to an older query generation
+- **THEN** the palette discards it without changing the current result state
+
+#### Scenario: A cold file index exceeds its budget
+
+- **WHEN** a file query is dispatched while the focused worktree index is cold
+  and index preparation takes longer than 150 ms
+- **THEN** the palette displays `partial` while keeping the event loop
+  responsive
+
+#### Scenario: A file index for another root completes
+
+- **WHEN** a file index build for a worktree other than the focused root
+  completes while the palette is open
+- **THEN** the palette does not use it to restart the focused file query
 
 ### Requirement: Quick-Open two-pass ranking
 
@@ -40,6 +124,10 @@ in a first pass and gitignored or untracked files surface in a second pass after
 them, ensuring a tracked file outranks a gitignored file at an equal fuzzy score
 while still keeping gitignored files reachable; this ranking uses the existing
 fuzzy matcher and depends on no AI/agent layer.
+
+File ranking MAY apply best-effort frecency and exact-query completion boosts
+from the existing SQLite state database. Failure to read or write those cache
+tables MUST leave file search available without the boosts.
 
 #### Scenario: Tracked files rank before gitignored at equal score
 
@@ -71,3 +159,48 @@ Every command-palette row SHALL be either an `ActionSpec` (dispatched through `A
 
 - **WHEN** the user sets `[keybinds] connect-root = "Alt ."`
 - **THEN** that chord performs connect-to-root and the palette row shows it
+
+### Requirement: Worktree CLI aliases find their typed UI actions
+
+The command palette SHALL index the `wt new`, `wt new --from-issue`, and `wt rm`
+task names with their typed UI actions. Selecting a result MUST use the
+registered action dispatch and its normal context, validation, confirmation,
+and result handling; a search alias MUST NOT invoke the CLI as a subprocess.
+Other CLI task names require their own mapped-action coverage before they are
+claimed as discoverable in the palette.
+
+#### Scenario: Find worktree creation by its CLI spelling
+
+- **WHEN** the user searches the palette for `wt new`
+- **THEN** the registered New worktree action is selectable and runs its
+  existing worktree creation flow
+
+#### Scenario: Find worktree removal by its CLI spelling
+
+- **WHEN** the user searches the palette for `wt rm`
+- **THEN** the registered Remove worktree action is selectable and runs its
+  existing confirmation and cleanup flow
+
+#### Scenario: Find issue-based worktree creation by its CLI spelling
+
+- **WHEN** the user searches the palette for `wt new --from-issue`
+- **THEN** the registered action uses the selected issue in Issues or My Work
+  and runs the existing linked-worktree creation flow; from another screen it
+  opens Issues and asks the user to select an issue before running it again
+
+### Requirement: System CLI names find their existing read-only sections
+
+The command palette SHALL index `keys list`, `keys validate`, and `keys hints`
+to the typed action that opens System → Keys, and `logs tail` and `logs count`
+to the typed action that opens System → Logs. Selecting these results MUST
+navigate to the existing in-process views and MUST NOT execute the CLI.
+
+#### Scenario: Find keybindings from a CLI command name
+
+- **WHEN** the user searches the palette for `keys validate`
+- **THEN** the System keybindings action is selectable
+
+#### Scenario: Find diagnostic logs from a CLI command name
+
+- **WHEN** the user searches the palette for `logs tail`
+- **THEN** the System diagnostic logs action is selectable

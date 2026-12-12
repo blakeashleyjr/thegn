@@ -52,6 +52,11 @@ Plugin API v0.2 SHALL add a `RpcResponse` carrying `id` plus either `result` or 
 - **WHEN** a manifest names an extension point this host does not know
 - **THEN** the manifest parses with that contribution marked unknown and negotiation rejects only that contribution
 
+#### Scenario: A host call needs its exact declared control capability
+
+- **WHEN** a plugin has the scope required by a host verb but omits the matching `control:<verb>` capability
+- **THEN** the host refuses that call before dispatch and records a denied host-call decision
+
 ### Requirement: The runtime honours the wire contract
 
 The shipped runtime SHALL speak exactly the v0.2 wire shapes (`RpcMessage`, `RpcResponse`, `RpcError`, callback method names) pinned by the schema snapshot, and the bundled example plugin (`examples/plugins/hello.sh`) SHALL load and register through the real loader + apply path in a test.
@@ -80,6 +85,25 @@ mark that surface supported.
 
 - **WHEN** help calls a reserved extension point wired
 - **THEN** the contract drift test fails naming that extension point
+
+### Requirement: Non-UI adapter vocabulary stays explicitly deferred
+
+`Automation`, `HarnessAdapter`, `ProgramAdapter`, `CiProvider`, and
+`ForgeProvider` SHALL remain wire-compatible but reserved in API 0.6. The host
+SHALL reject each contribution before adapter activation, and `plugin check` SHALL
+report the unsupported contribution. Their surface capability names SHALL NOT
+grant scopes, callbacks, lifecycle, network access, or process-launch authority.
+Automation remains owned by the native rule engine; harness plugins await an
+open runtime registry; program adapters await a plugin-facing selection and
+lifecycle contract; CI and forge providers await dynamic provider selection.
+Changing any row to wired requires an owner issue, a defined lifecycle,
+resource, and trust boundary, and conformance fixtures.
+
+#### Scenario: A deferred adapter is requested
+
+- **WHEN** a plugin manifest requests any of the five deferred adapter contribution points
+- **THEN** decoding preserves the wire value, negotiation records a typed rejected contribution, and `plugin check` reports it unsupported before adapter activation
+- **AND** no adapter callback, scope, or adapter-specific resource is started
 
 ### Requirement: Plugin API v0.3 is additive over v0.2
 
@@ -120,3 +144,88 @@ response for work that did not occur.
 - **WHEN** a plugin sends an `io` request (network or command)
 - **THEN** it receives an `unsupported` RPC error that names the verb as
   reserved and the request performs no operation
+
+### Requirement: Unseeded host values fail explicitly
+
+The `host.value` host verb SHALL be advertised as `reserved` in the host verb
+support matrix and SHALL be refused with an `unsupported` RPC error naming it as
+reserved before dispatch, until the host seeds the values it answers. A request
+MUST NOT receive a success-shaped `null` for a value the host never provides.
+
+#### Scenario: A plugin reads a host value
+
+- **WHEN** a resident plugin sends a `host.value` request for any key
+- **THEN** it receives an `unsupported` RPC error that names the verb as
+  reserved
+
+### Requirement: Plugin subprocesses run sandboxed or with explicit trust
+
+An enabled plugin whose user-owned `[[plugins]]` configuration does not set
+`trusted_native = true` SHALL launch only inside the plugin sandbox: on Linux,
+bwrap; on macOS, `sandbox-exec` with a Seatbelt profile generated for that
+plugin. The macOS profile SHALL deny by default: file reads, mapping and
+process execution only under the plugin's own paths, its state directory,
+declared `fs:` paths and read-only system paths that hold no user data; file
+writes only under its state directory and `fs:rw:` paths; signals only within
+the sandbox; and no sockets unless `network:any`, which grants IP traffic and
+name resolution but never Unix-domain sockets. On Linux bwrap presents the
+host read-only; `$HOME`, thegn's own config, state, data and
+cache dirs, the agent harness homes, the runtime dir and the daemon
+control-socket dirs hidden; only the plugin's own directory and program
+(read-only), its private state directory (read-write) and the paths named by
+its `fs:/path` / `fs:rw:/path` capabilities bound back; a private network
+namespace unless it declares `network:any`; and its own PID namespace and
+session, dying with its launcher. Admission and launch SHALL refuse such a
+plugin, naming the missing piece and the `trusted_native = true` escape hatch,
+when no sandbox backend is usable on the host or when it declares a capability
+the sandbox cannot enforce (a
+per-destination `network:` target, `process:`, or a kind other than `surface`,
+`control`, `host`, `background`, `fs` and `network`). A launch SHALL NOT fall
+back to an unsandboxed process. Invalid plugin specifications SHALL retain
+their validation diagnostics. A `trusted_native` value from a plugin directory
+manifest SHALL NOT grant trust.
+
+#### Scenario: A surface-only plugin loads sandboxed
+
+- **WHEN** an enabled plugin declares only `surface:*` capabilities, has no
+  user-owned native trust opt-in, and the platform sandbox is usable
+- **THEN** admission accepts it and it launches under bwrap or sandbox-exec
+- **AND** it cannot read a file in `$HOME`, connect to a host listener, or run
+  a host binary the sandbox hides
+
+#### Scenario: A missing backend refuses with the escape hatch
+
+- **WHEN** no plugin sandbox backend is usable
+- **THEN** admission refuses the plugin before any subprocess starts
+- **AND** the diagnostic names the missing backend and `trusted_native = true`
+
+#### Scenario: Explicit native trust permits launch
+
+- **WHEN** the user's `[[plugins]]` entry sets `trusted_native = true`
+- **THEN** admission may start the plugin unsandboxed with the user's full OS
+  authority
+
+### Requirement: Event verbs have observable direction and delivery semantics
+
+The host SHALL accept `subscribe` only for the host-to-plugin
+`thegn.worktree_scanned` event and only for plugins with an accepted
+`WorktreeField` contribution. The event carries the changed path and branch;
+delivery SHALL be coalesced per plugin and worktree in the bounded resident
+writer queue, and queue-full or closed delivery SHALL drop the event. The host
+SHALL refuse plugin-to-host `emit` with a typed `unsupported` error until a
+host consumer exists. This direction boundary prevents a plugin event from
+being fed back as a host event.
+
+#### Scenario: An eligible plugin subscribes to a scan event
+
+- **WHEN** a resident plugin with an accepted `WorktreeField` contribution
+  sends `subscribe` for `thegn.worktree_scanned`
+- **THEN** changed scans are delivered as host-to-plugin `on_event` messages,
+  with at most one pending message per plugin and worktree
+
+#### Scenario: Unsupported event verbs have no success-shaped no-op
+
+- **WHEN** a plugin subscribes to another event name, has no eligible field,
+  or sends `emit`
+- **THEN** the host returns `unsupported` or `denied` and creates no event
+  effect

@@ -187,11 +187,14 @@ fn map_capture_reports_each_end_with_fixed_messages() {
 #[test]
 fn map_capture_timeout_keeps_the_merge_cleanup_substring() {
     // merge_cleanup.rs matches this text to classify an OCI probe timeout.
-    let message = mapped_error(
+    let error = map_capture(
         fake_run(End::TimedOut, GroupState::Terminated, reaped()),
         None,
-    );
-    assert!(message.contains("exceeded cleanup deadline"), "{message}");
+        "Git",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("exceeded cleanup deadline"));
+    assert_eq!(error.kind(), ProbeErrorKind::Timeout);
 }
 
 #[test]

@@ -1,7 +1,8 @@
 //! The sidebar's derived pipeline **folders**: under each workspace, one
 //! `Pipelines` folder holding one folder per pipeline the dispatch roster
 //! knows — named from the roster's canonical issue identity — with every
-//! worktree that pipeline's roster rows reference inside it. Unprefixed ids
+//! worktree that pipeline's roster rows reference inside it. A settled leaf
+//! can be omitted later when it has no sidebar target. Unprefixed ids
 //! join a matching provider lane only when that key identifies one provider.
 //!
 //! Pure — a fold over roster rows already in memory. It runs on the hydration
@@ -9,14 +10,12 @@
 //! (`monitor_pipeline::{stage_badges, summary, stage_blocked}`), so it opens no
 //! DB, spawns nothing and adds no wake source.
 //!
-//! The one structural rule worth stating up front: **every roster row
-//! participates, whatever its status**. The roster is SQLite state that
-//! outlives the sessions and the UI process, so the folders survive a restart
-//! and a finished lane stays until its rows are removed — the point of the
-//! fold is that a pipeline's worktrees are findable by default, not only while
-//! its agents are live. (A lane with no rows does not exist; there is nothing
-//! to reap and nothing persisted — the lanes are a view of the roster, never
-//! state of their own.)
+//! **Every roster row participates, whatever its status**. The roster is
+//! SQLite state that outlives the sessions and UI process, so the folders
+//! survive a restart. The sidebar can hide a settled leaf whose worktree no
+//! longer resolves, while unresolved leaves with active or unknown rows stay
+//! visible. (A lane with no rows does not exist; the lanes are a view of the
+//! roster, never state of their own.)
 
 use thegn_core::issue::AgentDispatch;
 
@@ -59,6 +58,11 @@ pub(crate) struct Lane {
     /// (degrading to the worktree basename when the rows carry none); its
     /// worktrees hang below it as leaves, so the label needs no suffix.
     pub label: String,
+    /// True when every roster row of the lane is terminal (merged, done,
+    /// failed, abandoned). Lanes with no roster rows are never finished.
+    pub finished: bool,
+    /// Latest dispatch or exit time across the lane's rows (ms); `0` with no rows.
+    pub last_ms: i64,
     /// Every worktree the lane's roster rows reference — rows of **any**
     /// status — deduped by path, oldest reference first.
     pub worktrees: Vec<LaneWorktree>,
@@ -74,6 +78,8 @@ pub(crate) struct LaneWorktree {
     /// The earliest dispatch in this lane referencing the worktree (ms): the
     /// leaf order is the order work arrived in it.
     pub at_ms: i64,
+    /// True when every roster row in this lane that names this path is terminal.
+    pub settled: bool,
 }
 
 /// Fold the roster into the sidebar's lane folders.
@@ -105,6 +111,21 @@ pub(crate) fn lanes_with_persisted_paths(
     persisted_paths: &[String],
 ) -> Vec<Lane> {
     use std::collections::{HashMap, HashSet};
+
+    // A worktree can be referenced by rows in more than one displayed lane.
+    // Its unresolved leaf is settled only when every roster row naming the
+    // path is terminal, regardless of which lane owns the visible copy.
+    let mut settled_by_path: HashMap<String, bool> = HashMap::new();
+    for dispatch in dispatches {
+        let path = dispatch.worktree_path.trim();
+        if path.is_empty() {
+            continue;
+        }
+        settled_by_path
+            .entry(path_identity(path))
+            .and_modify(|settled| *settled &= dispatch.status.is_terminal())
+            .or_insert_with(|| dispatch.status.is_terminal());
+    }
 
     // Count distinct providers per canonical key before assigning unprefixed
     // rows; an unprefixed id cannot choose between multiple providers.
@@ -180,11 +201,10 @@ pub(crate) fn lanes_with_persisted_paths(
                 if path.is_empty() {
                     continue;
                 }
-                if let Some(w) = seen
-                    .iter_mut()
-                    .find(|w| path_identity(&w.path) == path_identity(path))
-                {
+                let path_key = path_identity(path);
+                if let Some(w) = seen.iter_mut().find(|w| path_identity(&w.path) == path_key) {
                     w.at_ms = w.at_ms.min(d.dispatched_at_ms);
+                    w.settled &= d.status.is_terminal();
                 } else {
                     seen.push(LaneWorktree {
                         path: path.to_string(),
@@ -192,16 +212,25 @@ pub(crate) fn lanes_with_persisted_paths(
                             thegn_core::util::basename(path),
                         ),
                         at_ms: d.dispatched_at_ms,
+                        settled: d.status.is_terminal(),
                     });
                 }
             }
             seen.sort_by(|a, b| a.at_ms.cmp(&b.at_ms).then_with(|| a.name.cmp(&b.name)));
             let earliest = rows.iter().map(|d| d.dispatched_at_ms).min()?;
+            let finished = rows.iter().all(|d| d.status.is_terminal());
+            let last_ms = rows
+                .iter()
+                .map(|d| d.dispatched_at_ms.max(d.exited_at_ms.unwrap_or(0)))
+                .max()
+                .unwrap_or(0);
             Some((
                 earliest,
                 Lane {
-                    label: thegn_core::pipeline_report::display_cell(&key),
+                    label: thegn_core::pipeline_report::display_cell(lane_label(&key)),
                     key,
+                    finished,
+                    last_ms,
                     worktrees: seen,
                 },
             ))
@@ -209,7 +238,17 @@ pub(crate) fn lanes_with_persisted_paths(
         .collect();
 
     lanes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.key.cmp(&b.1.key)));
-    let mut lanes: Vec<Lane> = lanes.into_iter().map(|(_, lane)| lane).collect();
+    let mut lanes: Vec<Lane> = lanes
+        .into_iter()
+        .map(|(_, mut lane)| {
+            for worktree in &mut lane.worktrees {
+                if let Some(settled) = settled_by_path.get(&path_identity(&worktree.path)) {
+                    worktree.settled = *settled;
+                }
+            }
+            lane
+        })
+        .collect();
     let mut seen_paths: HashSet<String> = lanes
         .iter()
         .flat_map(|lane| {
@@ -227,13 +266,48 @@ pub(crate) fn lanes_with_persisted_paths(
     lanes.extend(durable_only.into_iter().map(|path| Lane {
         key: format!("worktree:{path}"),
         label: thegn_core::pipeline_report::display_cell(thegn_core::util::basename(path)),
+        finished: false,
+        last_ms: 0,
         worktrees: vec![LaneWorktree {
             path: path.to_string(),
             name: thegn_core::pipeline_report::display_cell(thegn_core::util::basename(path)),
             at_ms: i64::MAX,
+            settled: false,
         }],
     }));
     lanes
+}
+
+/// A lane's display name: its key without the `local:` provider prefix, which
+/// says nothing to a reader (other providers' prefixes still disambiguate).
+pub(crate) fn lane_label(key: &str) -> &str {
+    key.strip_prefix("local:").unwrap_or(key)
+}
+
+/// True for the integration and release worktrees of a batch
+/// (`tg/b171-integration`, `tg-b171-release`, ...). No issue pipeline drives
+/// them, so the sidebar files them with ordinary worktrees. Takes a path or a
+/// branch name; only the last path segment is read.
+pub(crate) fn is_integration_path(path: &str) -> bool {
+    let name = thegn_core::util::basename(path.trim());
+    let rest = name
+        .strip_prefix("tg-")
+        .or_else(|| name.strip_prefix("tg/"))
+        .unwrap_or(name);
+    let Some((token, tail)) = rest.split_once('-') else {
+        return false;
+    };
+    let letters = token.chars().take_while(char::is_ascii_alphabetic).count();
+    let digits = token.len() - letters;
+    if !(1..=3).contains(&letters) || !(1..=6).contains(&digits) {
+        return false;
+    }
+    if !token[letters..].chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    ["integration", "release"]
+        .iter()
+        .any(|word| tail == *word || tail.strip_prefix(word).is_some_and(|r| r.starts_with('-')))
 }
 
 /// Drop worktrees whose directory is gone, then every lane left with none.
@@ -353,6 +427,61 @@ mod tests {
     // rows of ANY status, and the roster is SQLite state — so the same fold
     // over the same rows after a restart yields the same folders. A lane does
     // not vanish when its last dispatch goes terminal.
+    #[test]
+    fn integration_and_release_worktrees_are_recognized() {
+        for yes in [
+            "tg/b171-integration",
+            "/wt/tg-b171-release",
+            "tg-b9-integration-2",
+            "b215-release",
+        ] {
+            assert!(is_integration_path(yes), "{yes}");
+        }
+        for no in [
+            "tg/b171-factory",
+            "tg-integration",
+            "main",
+            "tg/the-2741-release-notes",
+            "tg/b171-integrations",
+        ] {
+            assert!(!is_integration_path(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn the_label_drops_the_local_prefix_and_keeps_other_providers() {
+        assert_eq!(lane_label("local:tg-b1-x"), "tg-b1-x");
+        assert_eq!(lane_label("linear:THE-5"), "linear:THE-5");
+    }
+
+    #[test]
+    fn a_lane_is_finished_only_when_every_row_is_terminal() {
+        let both = lanes(&[
+            dispatch(1, "THE-1", "/wt/a", AgentDispatchStatus::Merged, 10),
+            dispatch(2, "THE-1", "/wt/a", AgentDispatchStatus::Failed, 20),
+        ]);
+        assert!(both[0].finished);
+        assert!(both[0].worktrees[0].settled);
+        assert_eq!(both[0].last_ms, 20);
+        let mixed = lanes(&[
+            dispatch(1, "THE-2", "/wt/b", AgentDispatchStatus::Merged, 10),
+            dispatch(2, "THE-2", "/wt/b", AgentDispatchStatus::Running, 20),
+        ]);
+        assert!(!mixed[0].finished);
+        assert!(!mixed[0].worktrees[0].settled);
+    }
+
+    #[test]
+    fn a_path_stays_unsettled_when_another_lane_has_a_nonterminal_row() {
+        let lanes = lanes(&[
+            dispatch(1, "THE-1", "/wt/shared", AgentDispatchStatus::Done, 10),
+            dispatch(2, "THE-2", "/wt/shared", AgentDispatchStatus::Unknown, 20),
+        ]);
+
+        assert_eq!(lanes.len(), 2);
+        assert!(lanes.iter().all(|lane| !lane.worktrees[0].settled));
+    }
+
     #[test]
     fn a_lane_survives_its_rows_going_terminal() {
         let rows = vec![dispatch(
@@ -508,6 +637,8 @@ mod tests {
         let out = lanes(&rows);
         assert_eq!(out[0].worktrees.len(), 1);
         assert_eq!(out[0].worktrees[0].at_ms, 1_000);
+        // One alias is still Running, so the single leaf is not settled.
+        assert!(!out[0].worktrees[0].settled);
     }
 
     #[test]

@@ -9,9 +9,10 @@
 //! list-sessions` for sessions; this is a cache + history layer. rusqlite is
 //! bundled, so there's no system sqlite dependency.
 
+pub use crate::db_lanes::{LaneRow, NewLane};
 use crate::util;
-use anyhow::Result;
-use rusqlite::Connection;
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -246,9 +247,17 @@ mod db_open_memo;
 /// v118: remote_health (latest + previous sampler reading per remote sandbox)
 /// and remote_events (bounded journal), OpenSpec remote-sandbox-visibility
 /// (THE-2712). Purely additive new tables.
-/// v119: pairings.allow_topics, the user-level view topics a pairing may read (default none).
-/// v120: control_idempotency, durable exactly-once claims and replay responses for control API mutations.
-pub const SCHEMA_VERSION: i64 = 120;
+/// v119: canonicalize pipeline roster issue identities, resolving unprefixed
+/// aliases only when one provider is present and reporting ambiguous aliases.
+/// v120: drops legacy undo marks whose key is not a registered host-side
+/// worktree key; ambiguous sandbox paths cannot be safely migrated.
+/// v121: stores the claim-time Lead holder and lease generation on dispatches.
+/// v122: stores whether the merge-gate result used the sealed runner.
+/// v123: quarantines invalid legacy pipeline lease identities and constrains stored identity bytes.
+/// v124: durable lane queue rows and lane event log (THE-2963).
+/// v125: pairings.allow_topics, the user-level view topics a pairing may read (default none).
+/// v126: control_idempotency, durable exactly-once claims and replay responses for control API mutations.
+pub const SCHEMA_VERSION: i64 = 126;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -369,7 +378,7 @@ impl std::fmt::Display for MigrationAccessError {
             ),
             Self::OldSchemaInUse { database } => write!(
                 f,
-                "refusing database schema migration for {}: another thegn process is still using the old schema. An older thegn (usually its background daemon, which keeps your panes alive) is still running after the upgrade. Run `{STOP_DAEMON_COMMAND}` (this ends that instance's panes), then start thegn again",
+                "cannot migrate {} while an older thegn process holds its schema; run `{STOP_DAEMON_COMMAND}` to stop it, then retry",
                 database.display()
             ),
         }
@@ -786,7 +795,7 @@ fn wait_for_bootstrap_lease(
 
         match file.try_lock_shared() {
             Ok(()) => {
-                let version = query_user_version(conn);
+                let version = query_user_version(conn)?;
                 if version >= SCHEMA_VERSION {
                     return Ok(BootstrapLease::Joined(version));
                 }
@@ -821,9 +830,8 @@ fn wait_for_bootstrap_lease(
     }
 }
 
-fn query_user_version(conn: &Connection) -> i64 {
-    conn.query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap_or(0)
+fn query_user_version(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
 }
 
 fn validate_schema_operation(
@@ -901,7 +909,7 @@ impl MigrationGuard {
         // then observe its version below and refuse this now-older process.
         file.lock_shared()
             .map_err(|e| anyhow::anyhow!("join shared schema lease: {e}"))?;
-        let observed = query_user_version(conn);
+        let observed = query_user_version(conn)?;
         if schema_refusal(observed, SCHEMA_VERSION, false).is_some() {
             let _ = file.unlock();
             return Err(MigrationAccessError::NewerSchema {
@@ -963,7 +971,7 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
         && lease.database == database
     {
         return Ok(SchemaAccess {
-            version: query_user_version(conn),
+            version: query_user_version(conn)?,
             _migration: None,
         });
     }
@@ -975,7 +983,7 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
     if observed >= SCHEMA_VERSION {
         let file = open_schema_lock(database)?;
         try_shared_lock(&file, database)?;
-        observed = query_user_version(conn);
+        observed = query_user_version(conn)?;
         if observed >= SCHEMA_VERSION {
             *slot = Some(MigrationLease {
                 database: database.to_path_buf(),
@@ -1030,7 +1038,7 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
     } else {
         try_exclusive_lock(&file, database)?;
     }
-    observed = query_user_version(conn);
+    observed = query_user_version(conn)?;
     if observed >= SCHEMA_VERSION {
         // Another authorized controller completed the migration before this
         // process won the lock. Join as a normal lifetime reader.
@@ -1192,6 +1200,118 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
 }
 
 impl Db {
+    /// Open an existing database for writes without bootstrapping, migrating,
+    /// changing journal mode, or running startup pruning. Callers must hold the
+    /// shared maintenance lease before using the returned handle.
+    pub fn open_existing_write_at(path: &std::path::Path) -> Result<Option<Db>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let ver = query_user_version(&conn).with_context(|| {
+            format!(
+                "cannot read schema version from database at {}",
+                path.display()
+            )
+        })?;
+        if ver < 0 {
+            anyhow::bail!("database schema version {ver} is negative");
+        }
+        if schema_refusal(ver, SCHEMA_VERSION, false).is_some() {
+            return Err(MigrationAccessError::NewerSchema {
+                observed: ver,
+                supported: SCHEMA_VERSION,
+            }
+            .into());
+        }
+        Ok(Some(Db {
+            conn,
+            schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            _slot: None,
+        }))
+    }
+
+    /// Worktree paths whose repository association is missing, location is
+    /// local, dispatch is inactive, and checkout folder is definitely absent.
+    pub fn orphaned_worktree_rows(&self) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT worktree FROM worktrees WHERE (repo_path IS NULL OR repo_path = '') AND (location IS NULL OR location = '' OR location = 'local') ORDER BY worktree",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            let worktree = row?;
+            if !self.worktree_has_active_dispatch(&worktree)? && checkout_folder_absent(&worktree) {
+                candidates.push(worktree);
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// Remove eligible worktree rows whose directories are absent. Eligibility
+    /// is rechecked under the write transaction so a concurrent dispatch or
+    /// repo-path repair preserves the row.
+    pub fn remove_orphaned_worktree_rows(&self, worktrees: &[String]) -> Result<Vec<String>> {
+        self.transaction_immediate(|db| {
+            let mut removed = Vec::new();
+            for worktree in worktrees {
+                if !checkout_folder_absent(worktree)
+                    || !db.worktree_repo_path_is_empty(worktree)?
+                    || !db.worktree_location_is_local(worktree)?
+                    || db.worktree_has_active_dispatch(worktree)?
+                {
+                    continue;
+                }
+                let count = db.conn().execute(
+                    "DELETE FROM worktrees WHERE worktree = ?1 AND (repo_path IS NULL OR repo_path = '')",
+                    [worktree],
+                )?;
+                if count > 0 {
+                    removed.push(worktree.clone());
+                }
+            }
+            Ok(removed)
+        })
+    }
+
+    fn worktree_repo_path_is_empty(&self, worktree: &str) -> Result<bool> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT repo_path IS NULL OR repo_path = '' FROM worktrees WHERE worktree = ?1",
+                [worktree],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    fn worktree_location_is_local(&self, worktree: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT location IS NULL OR location = '' OR location = 'local' FROM worktrees WHERE worktree = ?1",
+            [worktree],
+            |row| row.get(0),
+        ).optional()?.unwrap_or(false))
+    }
+
+    fn worktree_has_active_dispatch(&self, worktree: &str) -> Result<bool> {
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT status FROM agent_dispatches WHERE worktree_path = ?1")?;
+        let statuses = stmt.query_map([worktree], |row| row.get::<_, String>(0))?;
+        for status in statuses {
+            if crate::issue::AgentDispatchStatus::parse(&status?).is_active() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Connection accessor for sibling `impl Db` query modules (`conn` stays private).
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
@@ -1202,6 +1322,14 @@ impl Db {
     #[cfg(test)]
     pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
+    }
+}
+
+fn checkout_folder_absent(worktree: &str) -> bool {
+    match std::path::Path::new(worktree).metadata() {
+        Ok(metadata) => !metadata.is_dir(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
     }
 }
 
@@ -1230,6 +1358,8 @@ pub struct MergeQueueRow {
     /// Persisted (v49) so `agent_max_attempts` is a budget for the branch, not
     /// for one invocation of the drain.
     pub agent_attempts: u32,
+    /// Whether the recorded gate result ran in the sealed sandbox.
+    pub isolated: bool,
 }
 
 impl MergeQueueRow {
@@ -1248,7 +1378,7 @@ impl serde::Serialize for MergeQueueRow {
     ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
 
-        let mut state = serializer.serialize_struct("MergeQueueRow", 14)?;
+        let mut state = serializer.serialize_struct("MergeQueueRow", 15)?;
         state.serialize_field("worktree", &self.worktree)?;
         state.serialize_field("branch", &self.branch)?;
         state.serialize_field("target_branch", &self.target_branch)?;
@@ -1260,6 +1390,7 @@ impl serde::Serialize for MergeQueueRow {
         state.serialize_field("error_detail", &self.error_detail)?;
         state.serialize_field("location", &self.location)?;
         state.serialize_field("agent_attempts", &self.agent_attempts)?;
+        state.serialize_field("isolated", &self.isolated)?;
         let drift = self
             .identity_drift()
             .map(|reason| crate::merge_identity_drift::IdentityDrift { reason });
@@ -1518,6 +1649,49 @@ fn shared_db_path(path: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+fn add_open_context(error: anyhow::Error, path: &Path) -> anyhow::Error {
+    // These errors already carry the exact refusal and remedy. Wrapping them
+    // would make ordinary `Display` show only generic open guidance and hide
+    // instructions such as the migration grant or `thegn daemon stop`.
+    if error.downcast_ref::<MigrationAccessError>().is_some() {
+        return error;
+    }
+    let sqlite = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<rusqlite::Error>());
+    let io = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>());
+    let remedy = if io.is_some_and(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied) {
+        "Make the state directory and database writable, then retry."
+    } else {
+        match sqlite {
+            Some(rusqlite::Error::SqliteFailure(code, _)) => match code.code {
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+                    "Close the process holding the database lock and retry."
+                }
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase => {
+                    "The database is corrupt or is not a SQLite database. Preserve it and restore a verified pre-migration backup. See docs/help/upgrading-and-uninstalling.md."
+                }
+                rusqlite::ErrorCode::ReadOnly => {
+                    "Make the state directory and database writable, then retry."
+                }
+                rusqlite::ErrorCode::CannotOpen | rusqlite::ErrorCode::PermissionDenied => {
+                    "Check that the state directory is writable and the database path is accessible."
+                }
+                rusqlite::ErrorCode::DiskFull => "Free disk space, then retry.",
+                _ => "See docs/help/upgrading-and-uninstalling.md for recovery steps.",
+            },
+            _ => "See docs/help/upgrading-and-uninstalling.md for recovery steps.",
+        }
+    };
+    let context = format!(
+        "could not open state database at {}: {error}. {remedy}",
+        path.display()
+    );
+    error.context(context)
+}
+
 impl Db {
     #[track_caller]
     pub fn open() -> Result<Db> {
@@ -1547,7 +1721,7 @@ impl Db {
         // dirs (every test that isolates `XDG_STATE_HOME`), and a state dir
         // removed underneath a running thegn would stop being recreated.
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), &path))?;
             // Owner-only (0700) on the state dir + 0600 on the DB file below:
             // thegn.db holds some live bearer credentials (iroh pair secrets)
             // sent verbatim, plus per-repo history — it must not be
@@ -1557,9 +1731,10 @@ impl Db {
             // `kaneo_auth` row now holds only a `file:`/`env:` SecretRef.)
             let _ = crate::fsperm::restrict_dir_to_owner(dir); // best-effort: hardening: a failed chmod must never block DB open
         }
-        let conn = Self::open_connection(&path)?;
+        let conn = Self::open_connection(&path).map_err(|error| add_open_context(error, &path))?;
         let shared = shared_db_path(&path);
-        let db = Self::init_shared(conn, &shared)?;
+        let db = Self::init_shared(conn, &shared, &path)
+            .map_err(|error| add_open_context(error, &path))?;
         let _ = crate::fsperm::restrict_to_owner(&path); // best-effort: hardening: a failed chmod must never block DB open
         // The common fast-path init (user_version already current) skips the
         // startup prunes so a plain open takes NO write lock. Run them once
@@ -1594,16 +1769,18 @@ impl Db {
     pub fn open_at(path: &std::path::Path) -> Result<Db> {
         refuse_real_state_write(path);
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
             let _ = crate::fsperm::restrict_dir_to_owner(dir);
         }
-        let conn = Self::open_connection(path)?;
+        let conn = Self::open_connection(path).map_err(|error| add_open_context(error, path))?;
         if let Some(shared) = canonical_shared_database(path) {
-            let db = Self::init_shared(conn, &shared)?;
+            let db = Self::init_shared(conn, &shared, path)
+                .map_err(|error| add_open_context(error, path))?;
             let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
             Ok(db)
         } else {
-            let db = Self::init(conn)?;
+            let db = Self::init_with(conn, schema_downgrade_allowed(), None, Some(path))
+                .map_err(|error| add_open_context(error, path))?;
             let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
             Ok(db)
         }
@@ -1671,7 +1848,7 @@ impl Db {
         // Re-read only after joining the lease: if a controller won the race,
         // this observes its completed stamp; if we won, the controller cannot
         // advance the shape until the returned handle is dropped.
-        let observed = query_user_version(&conn);
+        let observed = query_user_version(&conn)?;
         if schema_refusal(observed, SCHEMA_VERSION, false).is_some() {
             return Err(MigrationAccessError::NewerSchema {
                 observed,
@@ -1707,9 +1884,12 @@ impl Db {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        let ver: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap_or(0);
+        let ver = query_user_version(&conn).with_context(|| {
+            format!(
+                "cannot read schema version from read-only database at {}",
+                path.display()
+            )
+        })?;
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
@@ -1738,9 +1918,12 @@ impl Db {
                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        let ver: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap_or(0);
+        let ver = query_user_version(&conn).with_context(|| {
+            format!(
+                "cannot read schema version from read-only database at {}",
+                path.display()
+            )
+        })?;
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
@@ -1818,9 +2001,12 @@ impl Db {
     /// not understand after the tolerant open succeeds.
     fn open_connection(path: &std::path::Path) -> Result<Connection> {
         let conn = Connection::open(path)?;
-        let ver: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap_or(0);
+        let ver = query_user_version(&conn).with_context(|| {
+            format!(
+                "cannot read schema version from database at {}",
+                path.display()
+            )
+        })?;
         if ver > SCHEMA_VERSION {
             drop(conn);
             return Ok(Connection::open_with_flags(
@@ -1833,11 +2019,12 @@ impl Db {
 
     /// Apply pragmas, migration, and schema to a fresh connection.
     fn init(conn: Connection) -> Result<Db> {
-        Self::init_with(conn, schema_downgrade_allowed(), None)
+        let file = conn.path().map(PathBuf::from);
+        Self::init_with(conn, schema_downgrade_allowed(), None, file.as_deref())
     }
 
-    fn init_shared(conn: Connection, path: &Path) -> Result<Db> {
-        Self::init_with(conn, schema_downgrade_allowed(), Some(path))
+    fn init_shared(conn: Connection, path: &Path, file: &Path) -> Result<Db> {
+        Self::init_with(conn, schema_downgrade_allowed(), Some(path), Some(file))
     }
 
     /// Open at an explicit path, tolerating a newer on-disk schema (read-only)
@@ -1847,25 +2034,42 @@ impl Db {
     pub fn open_at_allowing_older_build(path: &std::path::Path) -> Result<Db> {
         refuse_real_state_write(path);
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
         }
-        let conn = Self::open_connection(path)?;
+        let conn = Self::open_connection(path).map_err(|error| add_open_context(error, path))?;
         let shared = canonical_shared_database(path);
-        Self::init_with(conn, true, shared.as_deref())
+        Self::init_with(conn, true, shared.as_deref(), Some(path))
+            .map_err(|error| add_open_context(error, path))
     }
 
     fn init_with(
         conn: Connection,
         allow_downgrade: bool,
         shared_path: Option<&Path>,
+        filesystem_path: Option<&Path>,
     ) -> Result<Db> {
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        let initial_ver = query_user_version(&conn);
+        let initial_ver = query_user_version(&conn).with_context(|| {
+            format!(
+                "cannot read state database schema version at {}",
+                filesystem_path.map_or_else(|| "<memory>".to_string(), |p| p.display().to_string())
+            )
+        })?;
         // The returned exclusive guard (when any) stays in scope until the
         // final `user_version` stamp and every gated migration are complete.
         // Fast/current opens retain a process-lifetime shared lease instead.
         let schema_access = if let Some(path) = shared_path {
-            prepare_schema_access(&conn, path, initial_ver)?
+            prepare_schema_access(&conn, path, initial_ver).map_err(|error| {
+                if initial_ver > SCHEMA_VERSION {
+                    MigrationAccessError::NewerSchema {
+                        observed: initial_ver,
+                        supported: SCHEMA_VERSION,
+                    }
+                    .into()
+                } else {
+                    error
+                }
+            })?
         } else {
             SchemaAccess {
                 version: initial_ver,
@@ -1874,6 +2078,47 @@ impl Db {
         };
         let ver = schema_access.version;
         let mut migration_guard = schema_access._migration;
+
+        if ver < 0 {
+            anyhow::bail!(
+                "state database has invalid negative schema version {ver}; preserve the database and investigate before retrying"
+            );
+        }
+
+        if let Some(file) = filesystem_path.filter(|file| !file.as_os_str().is_empty()) {
+            let metadata = std::fs::metadata(file).with_context(|| {
+                format!(
+                    "inspect state database file {} before initialization",
+                    file.display()
+                )
+            })?;
+            if metadata.len() > 0 {
+                let verdict: String = conn
+                    .query_row("PRAGMA quick_check", [], |row| row.get(0))
+                    .with_context(|| {
+                        format!("check state database integrity at {}", file.display())
+                    })?;
+                if verdict != "ok" {
+                    anyhow::bail!(
+                        "state database at {} is corrupt (quick_check: {verdict}); preserve it and restore a verified pre-migration backup from the same directory. See docs/help/upgrading-and-uninstalling.md",
+                        file.display()
+                    );
+                }
+            }
+            if ver == 0 && metadata.len() > 0 {
+                let has_application_tables: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if has_application_tables {
+                    anyhow::bail!(
+                        "state database at {} contains tables but has schema version 0; refusing to initialize it as fresh because that could discard existing state",
+                        file.display()
+                    );
+                }
+            }
+        }
 
         // A newer DB is opened read-only. In particular, do not change its
         // journal mode or run the startup prune: those are writes even though
@@ -1997,8 +2242,9 @@ impl Db {
                     crate::db_migrate::verify_v116_shape(&conn)?;
                     crate::db_migrate::verify_v117_schema(&conn)?;
                     crate::db_migrate::verify_v118_schema(&conn)?;
-                    crate::db_control::verify_v119_schema(&conn)?;
-                    crate::db_control::verify_v120_schema(&conn)?;
+                    crate::db_migrate::verify_v124_schema(&conn)?;
+                    crate::db_control::verify_v125_schema(&conn)?;
+                    crate::db_control::verify_v126_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -2283,7 +2529,6 @@ impl Db {
               value TEXT,
               PRIMARY KEY (scope, key)
             );
-            -- Switch/panel-resolve hot path: worktree lookup keyed by the tab.
             CREATE INDEX IF NOT EXISTS idx_worktrees_session_tab
               ON worktrees (session_name, tab_name);
             -- v7: reflog undo bookkeeping — the reset targets WE wrote, so the
@@ -2504,7 +2749,8 @@ impl Db {
               -- survives the drain that spent it. It used to be a per-call local,
               -- so a `needs_human` row that had already exhausted
               -- `agent_max_attempts` got the full budget again on every drain.
-              agent_attempts INTEGER NOT NULL DEFAULT 0
+              agent_attempts INTEGER NOT NULL DEFAULT 0,
+              isolated       INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_merge_queue_status
               ON merge_queue (status, queued_at);
@@ -2662,7 +2908,7 @@ impl Db {
             COMMIT;
             "#,
         )?;
-        crate::db_migrate::additive_schema(&conn);
+        crate::db_migrate::additive_schema(&conn)?;
         // v6: flat v4/v5 `tab_layout` → worktree groups (idempotent).
         migrate_tab_layout_v6(&conn);
         crate::host_db::migrate_v30(&conn)?;
@@ -2728,8 +2974,30 @@ impl Db {
         crate::db_migrate::migrate_v116(&conn)?;
         crate::db_migrate::migrate_v117(&conn)?;
         crate::db_migrate::migrate_v118(&conn)?;
-        crate::db_control::migrate_v119(&conn)?;
-        crate::db_control::migrate_v120(&conn)?;
+        if ver < 119 {
+            for collision in crate::db_migrate::migrate_v119(&conn)? {
+                tracing::warn!(
+                    target: "thegn::db",
+                    collision = %collision,
+                    "pipeline roster issue alias is ambiguous; leaving the unprefixed identity unchanged"
+                );
+            }
+        }
+        if ver < 120 {
+            let dropped = crate::db_migrate::migrate_v120(&conn)?;
+            if dropped > 0 {
+                tracing::warn!(
+                    target: "thegn::db",
+                    dropped,
+                    "dropped ambiguous legacy undo marks keyed by sandbox paths"
+                );
+            }
+        }
+        crate::db_migrate::migrate_v121(&conn)?;
+        crate::db_migrate::migrate_v123(&conn)?;
+        crate::db_migrate::migrate_v124(&conn)?;
+        crate::db_control::migrate_v125(&conn)?;
+        crate::db_control::migrate_v126(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -2785,13 +3053,17 @@ impl Db {
             crate::db_migrate::verify_v116_schema(&conn)?;
             crate::db_migrate::verify_v117_schema(&conn)?;
             crate::db_migrate::verify_v118_schema(&conn)?;
-            crate::db_control::verify_v119_schema(&conn)?;
-            crate::db_control::verify_v120_schema(&conn)?;
+            crate::db_migrate::verify_v121_schema(&conn)?;
+            crate::db_migrate::verify_v123_schema(&conn)?;
+            crate::db_control::verify_v125_schema(&conn)?;
+            crate::db_control::verify_v126_schema(&conn)?;
         }
         // v69 is an authority ledger, not an optional cache. Verify its full
         // shape even on the fast/current-version path so a malformed table can
         // never be treated as an admitted identity store.
         crate::db_migrate::verify_v69_schema(&conn)?;
+        crate::db_migrate::verify_v121_schema(&conn)?;
+        crate::db_migrate::verify_v123_schema(&conn)?;
         // v46: one-time cleanup of the spurious `process_failed` notification
         // pile that accrued while routine shell teardown (and unreapable /
         // relay-lost `None` exits) were mis-classified as failures — see
@@ -2841,6 +3113,7 @@ impl Db {
         // OLD version on disk so the next open re-runs the (idempotent) steps
         // instead of skipping a migration that never completed.
         if ver < SCHEMA_VERSION {
+            crate::db_migrate::verify_v124_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {

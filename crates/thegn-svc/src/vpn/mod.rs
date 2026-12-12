@@ -99,6 +99,10 @@ impl OciRuntime {
 pub struct RecordedSidecar {
     pub runtime: OciRuntime,
     pub id: String,
+    /// Persisted owner and placement for share operations across restart.
+    pub worktree: Option<String>,
+    pub placement: Option<String>,
+    pub generation: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -501,7 +505,7 @@ fn record_sidecar_for_worktree(
         container: container.to_string(),
         prefix: rt.prefix.clone(),
         id: id.clone(),
-        worktree: Some(worktree),
+        worktree: Some(worktree.clone()),
         generation: Some(generation),
         placement: Some(placement.into()),
         pending_teardown: carried_pending_teardown(previous.as_ref(), &id),
@@ -510,6 +514,9 @@ fn record_sidecar_for_worktree(
     Ok(RecordedSidecar {
         runtime: rt.clone(),
         id,
+        worktree: Some(worktree),
+        placement: Some(placement.into()),
+        generation: Some(generation),
     })
 }
 
@@ -609,6 +616,44 @@ pub fn clear_teardown_pending(container: &str, worktree: &Path, port: u16) -> Re
     })
 }
 
+/// Generation-fenced pending state for a share operation.
+pub fn mark_share_teardown_pending(
+    container: &str,
+    worktree: &Path,
+    expected: &RecordedSidecar,
+    port: u16,
+) -> Result<()> {
+    update_pending_teardown_checked(container, worktree, Some(expected), |pending| match pending
+        .binary_search(&port)
+    {
+        Ok(_) => Ok(false),
+        Err(_) if pending.len() >= MAX_PENDING_TEARDOWN => bail!(
+            "vpn: sidecar {container} already has {MAX_PENDING_TEARDOWN} pending share teardowns (the cap); port {port} was not recorded"
+        ),
+        Err(index) => {
+            pending.insert(index, port);
+            Ok(true)
+        }
+    })
+}
+
+pub fn clear_share_teardown_pending(
+    container: &str,
+    worktree: &Path,
+    expected: &RecordedSidecar,
+    port: u16,
+) -> Result<()> {
+    update_pending_teardown_checked(container, worktree, Some(expected), |pending| match pending
+        .binary_search(&port)
+    {
+        Ok(index) => {
+            pending.remove(index);
+            Ok(true)
+        }
+        Err(_) => Ok(false),
+    })
+}
+
 /// Ports whose share teardown is still unverified for `container`.
 pub fn pending_teardowns(container: &str) -> Result<Vec<u16>> {
     Ok(read_validated_sidecar_record(container, None, None)?.pending_teardown)
@@ -679,12 +724,33 @@ fn update_pending_teardown(
     worktree: &Path,
     update: impl FnOnce(&mut Vec<u16>) -> Result<bool>,
 ) -> Result<()> {
+    update_pending_teardown_checked(container, worktree, None, update)
+}
+
+fn update_pending_teardown_checked(
+    container: &str,
+    worktree: &Path,
+    expected: Option<&RecordedSidecar>,
+    update: impl FnOnce(&mut Vec<u16>) -> Result<bool>,
+) -> Result<()> {
     let caller = canonical_caller_worktree(worktree)?;
     let _lock = match sidecar_record_dir_existing()? {
         Some(dir) => Some(lock_sidecar_record(&dir, container)?),
         None => None,
     };
     let mut record = read_validated_sidecar_record(container, Some(&caller), None)?;
+    if let Some(expected) = expected {
+        let current = RecordedSidecar {
+            runtime: OciRuntime::new(record.prefix.clone()),
+            id: record.id.clone(),
+            worktree: record.worktree.clone(),
+            placement: record.placement.clone(),
+            generation: record.generation,
+        };
+        if current != *expected {
+            bail!("vpn: refusing to update pending share teardown for a changed sidecar identity");
+        }
+    }
     if update(&mut record.pending_teardown)? {
         write_sidecar_record(container, &record)?;
     }
@@ -713,6 +779,39 @@ pub fn recorded_sidecar_for_worktree(
     recorded_sidecar_with_context(container, Some(&caller), generation)
 }
 
+/// Require a complete owner, placement and generation record for share access.
+pub fn recorded_sidecar_for_share(container: &str, worktree: &Path) -> Result<RecordedSidecar> {
+    let recorded = recorded_sidecar_for_worktree(container, worktree, None)?;
+    if recorded.worktree.is_none() || recorded.placement.is_none() || recorded.generation.is_none()
+    {
+        bail!(
+            "vpn: sidecar {container} record lacks share placement/generation identity; restart the worktree sandbox"
+        );
+    }
+    Ok(recorded)
+}
+
+/// Re-read persistent identity and inspect the target immediately before a
+/// share command, fencing stale generations and same-name runtime targets.
+pub fn attest_sidecar_for_share(
+    container: &str,
+    worktree: &Path,
+    expected: &RecordedSidecar,
+) -> Result<()> {
+    let current = recorded_sidecar_for_share(container, worktree)?;
+    if current != *expected {
+        bail!(
+            "vpn: sidecar identity changed during share operation (generation/runtime/placement mismatch)"
+        );
+    }
+    let observed_id = sidecar_container_id(&current.runtime, container)
+        .context("vpn: could not attest the recorded share sidecar")?;
+    if observed_id != current.id {
+        bail!("vpn: share sidecar target does not match the recorded immutable container id");
+    }
+    Ok(())
+}
+
 fn recorded_sidecar_with_context(
     container: &str,
     caller_worktree: Option<&Path>,
@@ -722,6 +821,9 @@ fn recorded_sidecar_with_context(
     Ok(RecordedSidecar {
         runtime: OciRuntime::new(parsed.prefix),
         id: parsed.id,
+        worktree: parsed.worktree,
+        placement: parsed.placement,
+        generation: parsed.generation,
     })
 }
 

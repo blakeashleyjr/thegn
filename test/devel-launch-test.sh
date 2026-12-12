@@ -109,6 +109,8 @@ fi
 
 mkdir -p "$tmp/co/scripts"
 cp "$launcher" "$tmp/co/scripts/devel-launch.sh"
+# The launcher reads instance-layout.txt from its checkout root (THE-3087 class: fixtures must carry it).
+cp "$(dirname "$launcher")/../instance-layout.txt" "$tmp/co/instance-layout.txt"
 chmod +x "$tmp/co/scripts/devel-launch.sh"
 if HOME="$tmp/home" PATH="$tmp/bin:$PATH" THEGN_DEVEL_BIN="$tmp/missing" \
   "$tmp/co/scripts/devel-launch.sh" >"$tmp/missing.out" 2>"$tmp/missing.err"; then

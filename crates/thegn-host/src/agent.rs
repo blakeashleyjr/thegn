@@ -13,6 +13,7 @@ use crate::agent_configs::with_provision_timeout;
 use crate::remote_sync::ssh_none_guard;
 use anyhow::Context;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use thegn_core::config::Config;
 use thegn_core::db::Db;
 
@@ -228,6 +229,104 @@ pub struct SandboxHalt {
     /// This halt is a hides-home profile refusal that failover, backend `none`,
     /// disabled sandboxing, or an isolation-floor change cannot bypass.
     pub sealed_home: bool,
+}
+
+fn local_backend_failure(requested: thegn_core::config::SandboxBackend) -> Option<String> {
+    let backend = thegn_core::sandbox::Backend::from_config(requested)?;
+    match backend {
+        thegn_core::sandbox::Backend::Bwrap => {
+            use thegn_core::sandbox_userns::{BwrapFailure, UsernsStatus};
+            if !thegn_core::sandbox_backend::backend_installed_locally(backend) {
+                return Some(
+                    "bwrap is not installed; install bubblewrap or use systemd/rootless Podman"
+                        .into(),
+                );
+            }
+            match thegn_core::sandbox_userns::status() {
+                UsernsStatus::Available | UsernsStatus::SetuidBwrap => None,
+                UsernsStatus::DisabledSysctl(key) => Some(format!(
+                    "bwrap user namespaces are disabled by `{key}`; enable them or use rootless Podman"
+                )),
+                UsernsStatus::AppArmorRestricted { .. } => Some(
+                    "AppArmor blocks bwrap user namespaces; install the bwrap user namespace profile or use rootless Podman".into(),
+                ),
+                UsernsStatus::Denied(BwrapFailure::UidMapDenied) => Some(
+                    "bwrap could not set up its uid map (Permission denied); user namespaces are blocked by host/container policy, so enable them or use rootless Podman".into(),
+                ),
+                UsernsStatus::Denied(BwrapFailure::NoPermissionNs) => Some(
+                    "bwrap was denied permission to create user namespaces; check AppArmor/container policy or use rootless Podman".into(),
+                ),
+                UsernsStatus::Denied(BwrapFailure::RtmNewaddr) => Some(
+                    "bwrap could not create its network namespace; check host policy or use rootless Podman".into(),
+                ),
+                UsernsStatus::Denied(BwrapFailure::Other(_)) | UsernsStatus::Unknown(_) => Some(
+                    "bwrap namespace probe failed; check host namespace policy or use rootless Podman".into(),
+                ),
+            }
+        }
+        thegn_core::sandbox::Backend::Systemd => {
+            if !thegn_core::sandbox_backend::backend_installed_locally(backend) {
+                return Some(
+                    "systemd-run is not installed; install systemd or use bwrap/rootless Podman"
+                        .into(),
+                );
+            }
+            let evidence = thegn_core::sandbox_backend::systemd_probe_failure_evidence()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if evidence.contains("failed to connect to bus")
+                || evidence.contains("no medium found")
+                || (evidence.contains("user@") && evidence.contains("not found"))
+            {
+                Some("systemd-run cannot reach this login's user manager; start the user manager or use bwrap/rootless Podman".into())
+            } else {
+                Some("systemd-run could not launch a user service; check the systemd user manager or use bwrap/rootless Podman".into())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn missing_ssh_client_halt(
+    env_name: &str,
+    placement: &str,
+    ssh_placement: bool,
+    ssh_available: bool,
+) -> Option<SandboxHalt> {
+    (ssh_placement && !ssh_available).then(|| SandboxHalt {
+        env_name: env_name.to_string(),
+        placement: placement.to_string(),
+        reason: "the local OpenSSH client `ssh` is missing; install an OpenSSH client \
+            (for example, openssh-client on Debian or Ubuntu, or openssh on macOS)"
+            .into(),
+        ask: false,
+        dormant: None,
+        sealed_home: false,
+    })
+}
+
+fn missing_backend_tool_hints(reason: &mut String, tools: &[String]) {
+    if !tools.is_empty() {
+        let hints = tools
+            .iter()
+            .map(|tool| format!("`{tool}` is missing; install {tool}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        reason.push_str(&format!("; {hints}"));
+    }
+}
+
+fn missing_git_sync_halt(env_name: &str, placement: &str, ask: bool) -> SandboxHalt {
+    SandboxHalt {
+        env_name: env_name.to_string(),
+        placement: placement.to_string(),
+        reason: "remote worktree sync requires `git`, but the local Git executable is missing; \
+            install Git and retry"
+            .into(),
+        ask,
+        dormant: None,
+        sealed_home: false,
+    }
 }
 
 #[derive(Debug)]
@@ -475,6 +574,31 @@ pub fn prepare_sandbox_env_with_selection(
     selection: &thegn_core::sandbox_pin::EnvSelection,
     db: Option<&Db>,
 ) -> anyhow::Result<SandboxOutcome> {
+    prepare_sandbox_env_with_selection_on_host_os(
+        cfg,
+        repo_root,
+        worktree,
+        loc,
+        backend_choice,
+        choice_is_explicit,
+        selection,
+        db,
+        thegn_core::sandbox_backend::host_os(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_sandbox_env_with_selection_on_host_os(
+    cfg: &Config,
+    repo_root: &Path,
+    worktree: &str,
+    loc: &GitLoc,
+    backend_choice: Option<&str>,
+    choice_is_explicit: bool,
+    selection: &thegn_core::sandbox_pin::EnvSelection,
+    db: Option<&Db>,
+    host_os: thegn_core::sandbox_backend::HostOs,
+) -> anyhow::Result<SandboxOutcome> {
     use crate::handlers::repo_trust::resolve_env_trusted;
     let generation =
         crate::config_startup::display().map_or(0, |admitted| admitted.revision().generation);
@@ -517,7 +641,7 @@ pub fn prepare_sandbox_env_with_selection(
         return Err(SandboxHalt {
             env_name: env_name.clone(),
             placement: placement_label.clone(),
-            reason,
+            reason: reason.to_string(),
             ask: false,
             dormant: None,
             sealed_home: false,
@@ -580,6 +704,18 @@ pub fn prepare_sandbox_env_with_selection(
     } else {
         None
     };
+    // `Placement::probe_runtime` intentionally folds an ssh spawn failure into
+    // `Unreachable`. Check the local transport first so a missing client gets
+    // an actionable typed halt, including a bare SSH launch that probes no
+    // container runtime at all.
+    if let Some(halt) = missing_ssh_client_halt(
+        &env_name,
+        &placement_label,
+        matches!(&placement, thegn_core::placement::Placement::Ssh(_)),
+        thegn_core::util::which_path("ssh").is_some(),
+    ) {
+        return Err(halt.into());
+    }
     // Set when a provider bring-up failure degrades this open to the host (below),
     // so the outcome can heal a stale remote `worktrees.location` back to local.
     let mut degraded_from_provider = false;
@@ -625,6 +761,7 @@ pub fn prepare_sandbox_env_with_selection(
             crate::devcontainer_provider::startup::StartInputs {
                 workspace: Path::new(worktree),
                 config_path: &dc.config_path,
+                config_identity: &dc.config_identity,
                 digest: &dc.config_digest,
                 content: &dc.config_content,
                 env: &sb.passthrough_env(),
@@ -809,6 +946,8 @@ pub fn prepare_sandbox_env_with_selection(
     // Same, for a sealed profile whose `$HOME` confidentiality no candidate met.
     let mut home_miss: Option<String> = None;
     let mut compose_miss: Option<String> = None;
+    let mut missing_backend_tools = Vec::new();
+    let mut local_runtime_miss: Option<String> = None;
     // A provider placement resolves against its OWN location blob: a stale
     // Local `loc` (a DB row written while the provider had no transport) would
     // otherwise `cd` into the HOST worktree path on the remote.
@@ -820,19 +959,43 @@ pub fn prepare_sandbox_env_with_selection(
     };
     let loc = provider_loc.as_ref().unwrap_or(loc);
     for candidate in thegn_core::launch_backend::candidates(&sb) {
+        // A Compose policy refusal is global to this requested launch. Do not
+        // reinterpret the same request as an uncontained host launch after an
+        // OCI candidate rejected it.
+        if compose_miss.is_some() && candidate.backend == thegn_core::config::SandboxBackend::None {
+            break;
+        }
         // `resolve_placed_exact`, not `resolve_placed`: `launch_backend::candidates` has
         // ALREADY expanded the chain into one explicit candidate per entry, so a
         // resolver that degrades into the chain on a miss makes each candidate
         // re-walk every entry — N² probes and N copies of the host-fallback
         // warning for one spawn. The single fallback notice is emitted below,
         // after the last candidate.
-        if let Some(mut spec) = sandbox::resolve_placed_exact(
+        let backend_phase =
+            crate::perf_timing::LaunchPhase::start("pane.sandbox_backend_and_mount_plan");
+        let resolved = sandbox::resolve_placed_exact(
             &candidate,
             loc,
             &cname,
             hardening,
             exec_placement.clone(),
-        ) {
+        );
+        backend_phase.finish();
+        if resolved.is_none()
+            && exec_placement.is_local()
+            && let Some(backend) = sandbox::Backend::from_config(candidate.backend)
+        {
+            let binary = backend.binary();
+            if !binary.is_empty()
+                && thegn_core::util::which_path(binary).is_none()
+                && !missing_backend_tools
+                    .iter()
+                    .any(|missing| missing == binary)
+            {
+                missing_backend_tools.push(binary.to_string());
+            }
+        }
+        if let Some(mut spec) = resolved {
             if spec.backend == sandbox::Backend::None {
                 // Local `none` = run on the host (plain-shell fallback below). A
                 // remote SSH placement degrading to `none` fails loud (no
@@ -856,9 +1019,17 @@ pub fn prepare_sandbox_env_with_selection(
                     }
                     .into());
                 }
+                // The session `[h]` pin from the no-runtime halt (THE-2729) counts
+                // as an explicit `backend = "none"` here: the placement stays ssh,
+                // so the pane runs bare on that host, never as a local shell.
+                let configured_backend = if force_host_requested(worktree) {
+                    thegn_core::config::SandboxBackend::None
+                } else {
+                    sb.backend
+                };
                 ssh_none_guard(
                     &spec,
-                    sb.backend,
+                    configured_backend,
                     degrade_allowed,
                     ask,
                     &env_name,
@@ -936,11 +1107,33 @@ pub fn prepare_sandbox_env_with_selection(
                 recursive_submodules,
                 &mut warnings,
             );
+            if remote_plan.is_some() && thegn_core::util::which_path("git").is_none() {
+                return Err(missing_git_sync_halt(&env_name, &placement_label, ask).into());
+            }
             // Validate the fully composed spec after Ready-host/remote fixups,
             // before VPN attachment or any ensure/secret-file/container effect.
             // A malformed named-volume source is terminal for this launch, not
             // an ordinary backend miss that may fall through to host execution.
             admit_final_sandbox_spec(&spec)?;
+            // Compose cannot enforce several requested sandbox restrictions.
+            // Refuse that launch before candidate admission can turn it into a
+            // generic miss and before any host or container entry path.
+            if let Some(m) = thegn_core::sandbox::compose_policy_refusal(&spec) {
+                if explicit_choice {
+                    return Err(SandboxHalt {
+                        env_name: env_name.clone(),
+                        placement: placement_label.clone(),
+                        reason: format!("{m} for {worktree}"),
+                        ask,
+                        dormant: None,
+                        sealed_home: sb.profile.hides_home(),
+                    }
+                    .into());
+                }
+                thegn_core::msg::warn(&format!("{m} for {worktree}; trying next backend"));
+                compose_miss = Some(m);
+                continue;
+            }
             // Isolation floor: compare the HONEST class of what this launch would
             // enter (after the runtime degrade `finalize_*` just applied) against
             // the demanded floor. A fail-closed miss must abort BEFORE anything
@@ -958,7 +1151,15 @@ pub fn prepare_sandbox_env_with_selection(
                     // remember the miss and try a stronger candidate. The
                     // end-of-loop halt fires only if no candidate meets the floor.
                     if explicit_choice {
-                        anyhow::bail!("{} for {worktree}", miss.refusal());
+                        return Err(SandboxHalt {
+                            env_name: env_name.clone(),
+                            placement: placement_label.clone(),
+                            reason: format!("{} for {worktree}", miss.refusal()),
+                            ask,
+                            dormant: None,
+                            sealed_home: sb.profile.hides_home(),
+                        }
+                        .into());
                     }
                     floor_miss = Some(miss);
                     continue;
@@ -970,7 +1171,15 @@ pub fn prepare_sandbox_env_with_selection(
             // backend/config that would expose it — same doctrine as the floor.
             if let Some(m) = thegn_core::sandbox_floor::home_gate(&spec) {
                 if explicit_choice {
-                    anyhow::bail!("{m} for {worktree}");
+                    return Err(SandboxHalt {
+                        env_name: env_name.clone(),
+                        placement: placement_label.clone(),
+                        reason: format!("{m} for {worktree}"),
+                        ask,
+                        dormant: None,
+                        sealed_home: sb.profile.hides_home(),
+                    }
+                    .into());
                 }
                 thegn_core::msg::warn(&format!("{m} for {worktree}; trying next backend"));
                 home_miss = Some(m);
@@ -978,18 +1187,18 @@ pub fn prepare_sandbox_env_with_selection(
             }
             if let Some(m) = thegn_core::sandbox_floor::strict_gate(&spec) {
                 if explicit_choice {
-                    anyhow::bail!("{m} for {worktree}");
+                    return Err(SandboxHalt {
+                        env_name: env_name.clone(),
+                        placement: placement_label.clone(),
+                        reason: format!("{m} for {worktree}"),
+                        ask,
+                        dormant: None,
+                        sealed_home: sb.profile.hides_home(),
+                    }
+                    .into());
                 }
                 thegn_core::msg::warn(&format!("{m} for {worktree}; trying next backend"));
                 home_miss = Some(m);
-                continue;
-            }
-            if let Some(m) = thegn_core::sandbox::compose_policy_refusal(&spec) {
-                if explicit_choice {
-                    anyhow::bail!("{m} for {worktree}");
-                }
-                thegn_core::msg::warn(&format!("{m} for {worktree}; trying next backend"));
-                compose_miss = Some(m);
                 continue;
             }
             if !spec.backend.is_oci() && spec.compose.is_some() {
@@ -1008,6 +1217,9 @@ pub fn prepare_sandbox_env_with_selection(
                     dropped.join(", ")
                 ));
             }
+            warnings.extend(thegn_core::sandbox::local_resource_limit_warnings(
+                &spec, host_os,
+            ));
             if let Some(note) = thegn_core::sandbox::hostname_rules_note(&spec) {
                 warnings.push(note);
             }
@@ -1027,6 +1239,15 @@ pub fn prepare_sandbox_env_with_selection(
                 ));
                 continue;
             }
+            if let Some(reason) = static_vpn_refusal(&spec) {
+                if explicit_choice {
+                    anyhow::bail!("{reason} for {worktree}");
+                }
+                let message = format!("{reason} for {worktree}");
+                thegn_core::msg::warn(&format!("{message}; trying next backend"));
+                warnings.push(message);
+                continue;
+            }
             if let Some(plan) = remote_plan.as_ref() {
                 crate::remote_sync::apply_remote_sync(&mut spec, plan, worktree, &mut warnings);
                 // The retarget replaced the mounts: re-run the sealed-$HOME gate on what will be entered.
@@ -1038,20 +1259,24 @@ pub fn prepare_sandbox_env_with_selection(
                     home_miss = Some(m);
                     continue;
                 }
+                // Revalidate the rewritten mounts before provider upload or
+                // projection/VPN/container effects. In particular, systemd
+                // property syntax must be checked on the exact entered plan.
+                admit_final_sandbox_spec(&spec)?;
             }
-            upload_provider_sync_once(
-                cfg,
-                env_data,
-                &placement,
-                &env_name,
-                worktree,
-                &mut provider_sync_done,
-                &mut warnings,
-            );
-            // Keep the final validation adjacent to the effects it protects:
-            // VPN attachment and container ensure/exec are reached only after
-            // the fully composed spec has passed the admission gate.
+            // Keep final admission adjacent to every launch effect. Provider
+            // sync transmits the worktree, so it must stay behind the same gate
+            // as projection acquisition, VPN attachment and container entry.
             let launch = admit_final_sandbox_spec_then(&mut spec, |spec| {
+                upload_provider_sync_once(
+                    cfg,
+                    env_data,
+                    &placement,
+                    &env_name,
+                    worktree,
+                    &mut provider_sync_done,
+                    &mut warnings,
+                );
                 if projection_lease.is_none()
                     && let Some(pspec) = &projection
                 {
@@ -1147,11 +1372,22 @@ pub fn prepare_sandbox_env_with_selection(
         } else if candidate.backend == thegn_core::config::SandboxBackend::None {
             break;
         } else if explicit_choice {
-            anyhow::bail!(
-                "sandbox backend '{}' could not be resolved for {worktree}",
-                candidate.backend
-            );
+            let reason = local_backend_failure(candidate.backend).unwrap_or_else(|| {
+                format!("sandbox backend '{}' is unavailable", candidate.backend)
+            });
+            return Err(SandboxHalt {
+                env_name: env_name.clone(),
+                placement: placement_label.clone(),
+                reason: format!("{reason} for {worktree}"),
+                ask,
+                dormant: None,
+                sealed_home: sb.profile.hides_home(),
+            }
+            .into());
         } else if candidate.backend != thegn_core::config::SandboxBackend::Auto {
+            if local_runtime_miss.is_none() {
+                local_runtime_miss = local_backend_failure(candidate.backend);
+            }
             warnings.push(format!("sandbox {} unavailable", candidate.backend));
         }
     }
@@ -1231,11 +1467,26 @@ pub fn prepare_sandbox_env_with_selection(
     // a fallback preference; the floor admission below still applies.
     if !(degrade_allowed || (placement.is_local() && auto_chain_names_host(&sb))) {
         let reachable = sandbox::placement_reachable(&exec_placement, &sb.backend_chain);
+        let mut reason = local_runtime_miss
+            .clone()
+            .unwrap_or_else(|| crate::remote_sync::no_backend_reason(reachable, &warnings));
+        missing_backend_tool_hints(&mut reason, &missing_backend_tools);
+        // THE-2644: a local host with no ready backend (a clean Mac) names the
+        // backends and their install/start fix, and always offers the explicit,
+        // session-only `[h] run on host` choice — the same doctrine as the
+        // dormant-runtime modal. Nothing is degraded until the user picks it.
+        let local_no_backend = placement.is_local() && reachable;
+        if local_no_backend {
+            reason = format!(
+                "{reason}; {}",
+                thegn_core::sandbox_floor::no_backend_fix_here()
+            );
+        }
         return Err(SandboxHalt {
             env_name: env_name.clone(),
             placement: placement_label.clone(),
-            reason: crate::remote_sync::no_backend_reason(reachable, &warnings),
-            ask,
+            reason,
+            ask: ask || local_no_backend,
             dormant: None,
             sealed_home: false,
         }
@@ -1306,13 +1557,29 @@ pub fn prepare_sandbox_env_with_selection(
     }
     // No runnable candidate remains. Admission must compare the actual host
     // fallback even when no earlier candidate reached the floor check at all.
-    let admission = crate::sandbox_admission::admit(
+    // A floor miss here is a policy refusal like every other one in this
+    // function: it must be a typed `SandboxHalt` on every OS, never a bare
+    // error that the spawn site cannot route to the halt modal.
+    let admission = match crate::sandbox_admission::admit(
         &sb,
         thegn_core::capabilities::IsolationClass::HostProcess,
         worktree,
         force_host_requested(worktree),
         &mut warnings,
-    )?;
+    ) {
+        Ok(admission) => admission,
+        Err(refusal) => {
+            return Err(SandboxHalt {
+                env_name: env_name.clone(),
+                placement: placement_label.clone(),
+                reason: format!("{refusal:#}"),
+                ask,
+                dormant: None,
+                sealed_home: sb.profile.hides_home(),
+            }
+            .into());
+        }
+    };
     // Every candidate is spent and we are opening a bare host shell. Say it once
     // here — under `Fallthrough::Exact` the resolver deliberately stays quiet,
     // because only this loop knows which candidate was the last one.
@@ -1355,6 +1622,14 @@ pub fn prepare_sandbox_env_with_selection(
     }
     if let Some(guard) = provisioned.take() {
         guard.commit();
+    }
+    if exec_placement.is_local() && !env_is_remote {
+        let host_spec = sandbox::SandboxSpec {
+            limits: sandbox::SandboxLimits::from(&sb.limits),
+            pids_limit: sb.profile.pids_limit(),
+            ..Default::default()
+        };
+        warnings.extend(sandbox::local_resource_limit_warnings(&host_spec, host_os));
     }
     Ok(SandboxOutcome {
         spec: None,
@@ -1402,8 +1677,32 @@ fn admit_final_sandbox_spec(spec: &thegn_core::sandbox::SandboxSpec) -> anyhow::
     thegn_core::sandbox::admit_volumes(spec)
         .map_err(anyhow::Error::new)
         .context("sandbox volume admission failed")?;
+    thegn_core::sandbox::validate_systemd_mount_plan(spec)
+        .map_err(anyhow::Error::msg)
+        .context("sandbox mount plan admission failed")?;
     thegn_core::sandbox::tunnel_admission(spec).map_err(anyhow::Error::new)?;
     Ok(())
+}
+
+/// Refuse statically unsupported `on_error = fail` VPN plans before any data
+/// transfer. The effectful attach path reports the same failures, but reaching
+/// it would be too late for provider sync or remote worktree materialization.
+fn static_vpn_refusal(spec: &thegn_core::sandbox::SandboxSpec) -> Option<String> {
+    let vpn = spec.vpn.as_ref()?;
+    if vpn.on_error != thegn_core::config::VpnOnError::Fail {
+        return None;
+    }
+    if !sidecar_capable(spec, vpn.mode) {
+        return Some(format!(
+            "vpn: provider '{}' in mode '{}' needs a local OCI backend (got '{}')",
+            vpn.provider,
+            vpn.mode,
+            spec.backend.label()
+        ));
+    }
+    thegn_core::sandbox::oci_runtime_prefix(spec.backend)
+        .is_none()
+        .then(|| "vpn: no OCI runtime for backend".to_string())
 }
 
 /// Run the effectful launch phase only after the final spec passes admission.
@@ -1778,7 +2077,18 @@ pub(crate) fn deproject(path: &str) {
         .and_then(|mut r| r.remove(path));
     if let Some(spec) = spec {
         let backend = thegn_svc::projection::for_data_mode(&spec);
-        let _ = backend.unmount(&spec); // best-effort: teardown: unmount of a possibly-already-gone mount
+        report_projection_teardown(path, backend.unmount(&spec));
+    }
+}
+
+fn report_projection_teardown(path: &str, result: anyhow::Result<()>) {
+    if let Err(error) = result {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            %error,
+            worktree = path,
+            "projection teardown failed"
+        );
     }
 }
 
@@ -1799,17 +2109,17 @@ mod native_health {
 
     const COOLDOWN: Duration = Duration::from_secs(30);
 
-    fn reg() -> &'static Mutex<HashMap<String, Instant>> {
-        static R: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    fn reg() -> &'static Mutex<HashMap<String, (Instant, bool)>> {
+        static R: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
         R.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    pub(super) fn report(provider: &str, ok: bool) {
+    pub(super) fn report(provider: &str, ok: bool, reported_at: Instant) {
         let mut g = reg().lock().unwrap();
-        if ok {
-            g.remove(provider);
-        } else {
-            g.insert(provider.to_string(), Instant::now());
+        if g.get(provider)
+            .is_none_or(|(existing_at, _)| reported_at >= *existing_at)
+        {
+            g.insert(provider.to_string(), (reported_at, ok));
         }
     }
 
@@ -1818,14 +2128,21 @@ mod native_health {
             .lock()
             .unwrap()
             .get(provider)
-            .is_none_or(|t| t.elapsed() >= COOLDOWN)
+            .is_none_or(|(reported_at, ok)| *ok || reported_at.elapsed() >= COOLDOWN)
     }
 }
 
 /// Report a native-exec connect/exec outcome for `provider` (drives the
 /// `exec = "auto"` fallback cooldown). Called from the pane relay + the bridge.
 pub(crate) fn native_exec_report(provider: &str, ok: bool) {
-    native_health::report(provider, ok);
+    native_health::report(provider, ok, Instant::now());
+}
+
+/// Report an outcome at the time it was observed, even when resolving its
+/// provider required off-thread I/O. Older observations cannot replace newer
+/// recovery reports.
+pub(crate) fn native_exec_report_at(provider: &str, ok: bool, reported_at: Instant) {
+    native_health::report(provider, ok, reported_at);
 }
 
 /// Whether `provider`'s native exec is currently considered healthy (no recent
@@ -3267,6 +3584,68 @@ fn provision_provider_env_inner(
     mode: ProvisionMode,
     progress: &mut impl FnMut(&[ProvisionStepView]),
 ) -> anyhow::Result<ProvisionOutcome> {
+    let mut created_sandbox = None;
+    let result = provision_provider_env_inner_run(
+        cfg,
+        worktree,
+        env_name,
+        name_override,
+        mode,
+        progress,
+        &mut created_sandbox,
+    );
+    finish_provisioning_with_rollback(result, created_sandbox)
+}
+
+fn finish_provisioning_with_rollback(
+    result: anyhow::Result<ProvisionOutcome>,
+    created_sandbox: Option<ProvisionedSandbox>,
+) -> anyhow::Result<ProvisionOutcome> {
+    match result {
+        Ok(outcome) if outcome.provisioned => {
+            if let Some(sandbox) = created_sandbox {
+                sandbox.commit();
+            }
+            Ok(outcome)
+        }
+        Ok(outcome) => match created_sandbox {
+            Some(mut sandbox) => match sandbox.rollback() {
+                Ok(()) => Err(anyhow::anyhow!(
+                    "provider provisioning did not complete; newly created sandbox {} was destroyed",
+                    sandbox.name
+                )),
+                Err(destroy_error) => Err(anyhow::anyhow!(
+                    "provider provisioning did not complete; newly created sandbox {} could not be destroyed: {destroy_error:#}",
+                    sandbox.name
+                )),
+            },
+            None => Ok(outcome),
+        },
+        Err(error) => match created_sandbox {
+            Some(mut sandbox) => match sandbox.rollback() {
+                Ok(()) => Err(anyhow::anyhow!(
+                    "{error:#}; newly created sandbox {} was destroyed after provisioning failed",
+                    sandbox.name
+                )),
+                Err(destroy_error) => Err(anyhow::anyhow!(
+                    "{error:#}; newly created sandbox {} could not be destroyed after provisioning failed: {destroy_error:#}",
+                    sandbox.name
+                )),
+            },
+            None => Err(error),
+        },
+    }
+}
+
+fn provision_provider_env_inner_run(
+    cfg: &Config,
+    worktree: &str,
+    env_name: &str,
+    name_override: Option<&str>,
+    mode: ProvisionMode,
+    progress: &mut impl FnMut(&[ProvisionStepView]),
+    created_sandbox: &mut Option<ProvisionedSandbox>,
+) -> anyhow::Result<ProvisionOutcome> {
     use thegn_core::envplan::{self, EnvPlan, PlanOpts, StepKind};
     use thegn_core::model_credential_consent::Launch;
     use thegn_core::provision_journal::{self as journal, Phase};
@@ -3320,7 +3699,7 @@ fn provision_provider_env_inner(
         None
     };
     let Some(provider) =
-        crate::provider_factory::provider_for_named_owned(pc, &id, owner.as_deref())
+        crate::provider_factory::provider_for_named_owned(pc, &id, owner.as_deref(), worktree)
     else {
         return Ok(ProvisionOutcome::not_provisioned());
     };
@@ -3482,6 +3861,27 @@ fn provision_provider_env_inner(
         }
     };
     tracing::debug!(target: "thegn::startup", %id, created, "sandbox ensured");
+    if created {
+        let destroy_config = pc.clone();
+        let destroy_owner = owner.clone();
+        let destroy_worktree = worktree.to_string();
+        let provisioned_name = id.clone();
+        *created_sandbox = provision_guard_for_ensure_result(
+            true,
+            id.clone(),
+            Box::new(move |sandbox_name| {
+                let destroy_provider = crate::provider_factory::provider_for_named_owned(
+                    &destroy_config,
+                    sandbox_name,
+                    destroy_owner.as_deref(),
+                    &destroy_worktree,
+                )
+                .ok_or_else(|| anyhow::anyhow!("provider could not be rebuilt for destroy"))?;
+                block_on_provider(|| async move { destroy_provider.destroy(sandbox_name).await })
+            }),
+        );
+        tracing::debug!(target: "thegn::startup", %provisioned_name, "registered new sandbox rollback guard");
+    }
 
     // A freshly created sprite cold-boots (Firecracker) for a few seconds; gate the
     // first fs/exec on a bounded readiness probe so we don't race the boot — the
@@ -3923,6 +4323,10 @@ fn provision_provider_env_inner(
         }
     }
 
+    if let Some(hint) = nix_egress_hint(kind, pc, &plan.steps) {
+        anyhow::bail!("{hint}");
+    }
+
     // Host-parity (Phase 2): push the host's home-shell closure to the configured
     // binary cache so the in-sandbox `home_closure` step can substitute it and the
     // exact host dotfiles resolve. Host-side (uses the host's `nix`), best-effort:
@@ -4153,7 +4557,7 @@ fn provision_provider_env_inner(
                     );
                     crate::agent_configs::agent_configs_step_result(configs, &account_failures)
                 };
-                // Same agents, in the sandbox: wire MCP + seed the skill.
+                // Same agents in the sandbox: remove unusable MCP entries and seed the skill.
                 crate::agent_integrate::integrate_sandbox_agents(
                     &provider,
                     &id,
@@ -4548,7 +4952,7 @@ fn push_home_closure(cache_url: &str, roots: &[String]) -> anyhow::Result<()> {
     let out = std::process::Command::new("nix")
         .args(&argv)
         .output()
-        .map_err(|e| anyhow::anyhow!("spawn `nix copy`: {e}"))?;
+        .map_err(nix_spawn_error)?;
     if out.status.success() {
         Ok(())
     } else {
@@ -4557,6 +4961,17 @@ fn push_home_closure(cache_url: &str, roots: &[String]) -> anyhow::Result<()> {
             out.status.code().unwrap_or(-1),
             tail_lines(&String::from_utf8_lossy(&out.stderr), 4)
         ))
+    }
+}
+
+fn nix_spawn_error(error: std::io::Error) -> anyhow::Error {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        anyhow::anyhow!(
+            "spawn `nix copy`: `nix` is missing; install Nix to enable \
+             host-parity cache pushes"
+        )
+    } else {
+        anyhow::anyhow!("spawn `nix copy`: {error}")
     }
 }
 
@@ -4644,18 +5059,85 @@ mod shell_path_probe_tests {
         let token = executable.to_string_lossy().into_owned();
         assert_eq!(path_for_shell_token(&token), Some(token));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_wrappers_are_exclusive_private_and_ignore_the_legacy_fixed_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = tempfile::tempdir().expect("temporary key directory");
+        let key = parent.path().join("id_ed25519");
+        let planted = parent.path().join("nix-copy-proxy.sh");
+        let sentinel = parent.path().join("sentinel");
+        std::fs::write(&sentinel, "untouched").unwrap();
+        std::os::unix::fs::symlink(&sentinel, &planted).unwrap();
+
+        let (first_dir, first) = write_proxy_wrapper(&key, "safe-proxy").unwrap();
+        let (second_dir, second) = write_proxy_wrapper(&key, "other-proxy").unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "untouched");
+        assert!(
+            std::fs::symlink_metadata(&planted)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&first).unwrap(),
+            "#!/bin/sh\nexec safe-proxy\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&second).unwrap(),
+            "#!/bin/sh\nexec other-proxy\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(first_dir.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        drop(first_dir);
+        assert!(!first.exists());
+        assert!(second.exists());
+        drop(second_dir);
+    }
 }
 
-/// Write a tiny no-arg wrapper script for ssh's `ProxyCommand` next to the managed
-/// key. `NIX_SSHOPTS` is whitespace-split by `nix`, so a space-bearing
-/// ProxyCommand (`<thegn> sprite-proxy <wt>`) can't go inline — the wrapper is a
-/// single token. Returns its path.
-fn write_proxy_wrapper(key: &Path, proxy_cmd: &str) -> anyhow::Result<PathBuf> {
+/// Write a tiny no-arg wrapper script for ssh's `ProxyCommand` in a private
+/// attempt directory under the managed key directory. `NIX_SSHOPTS` is
+/// whitespace-split by `nix`, so a space-bearing ProxyCommand (`<thegn>
+/// sprite-proxy <wt>`) can't go inline — the wrapper is a single token. Returns
+/// its owning directory and path.
+fn write_proxy_wrapper(
+    key: &Path,
+    proxy_cmd: &str,
+) -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
     let dir = key.parent().unwrap_or_else(|| Path::new("."));
-    let script = dir.join("nix-copy-proxy.sh");
-    std::fs::write(&script, format!("#!/bin/sh\nexec {proxy_cmd}\n"))?;
-    crate::managed_tool::make_executable(&script)?;
-    Ok(script)
+    // Each copy attempt owns a private directory and an exclusive wrapper. The
+    // old fixed path followed planted symlinks and let concurrent attempts
+    // replace each other's ProxyCommand; TempDir also scopes cleanup to this
+    // attempt alone.
+    let wrapper_dir = tempfile::Builder::new()
+        .prefix("nix-copy-proxy-")
+        .tempdir_in(dir)?;
+    // tempfile's directory mode follows the umask on macOS; this one sits next to
+    // the SSH key, so make it owner-only on every platform.
+    thegn_core::fsperm::restrict_dir_to_owner(wrapper_dir.path())?;
+    let script = wrapper_dir.path().join("proxy.sh");
+    thegn_core::fsperm::write_owner_only_new(
+        &script,
+        format!("#!/bin/sh\nexec {proxy_cmd}\n").as_bytes(),
+    )?;
+    thegn_core::fsperm::make_owner_executable(&script)?;
+    Ok((wrapper_dir, script))
 }
 
 /// Host-side host-parity **p2p** push: copy the closure of `roots` straight into
@@ -4678,7 +5160,7 @@ fn push_home_closure_p2p(
         thegn_core::util::sh_quote(thegn_exe),
         thegn_core::util::sh_quote(worktree),
     );
-    let proxy_script = write_proxy_wrapper(ssh_key, &proxy)?;
+    let (_proxy_dir, proxy_script) = write_proxy_wrapper(ssh_key, &proxy)?;
     // Host-key policy from the one chokepoint (LoopbackTunneled over the
     // authenticated sprite WSS transport). See `thegn_core::hostkey`.
     let hostkey_opts = thegn_core::hostkey::host_key_opts_str(
@@ -5136,6 +5618,13 @@ impl ProvisionedSandbox {
     fn commit(mut self) {
         self.destroy = None;
     }
+
+    fn rollback(&mut self) -> anyhow::Result<()> {
+        match self.destroy.take() {
+            Some(destroy) => destroy(&self.name),
+            None => Ok(()),
+        }
+    }
 }
 
 fn provision_guard_for_ensure_result(
@@ -5155,10 +5644,48 @@ impl Drop for ProvisionedSandbox {
                 target: "thegn::sandbox",
                 %error,
                 name = %self.name,
-                "could not destroy a provider sandbox created by a refused launch"
+                "could not destroy a provider sandbox whose provisioning did not complete"
             );
         }
     }
+}
+
+fn nix_egress_hint(
+    kind: thegn_core::config::EnvProviderKind,
+    pc: &thegn_core::config::EnvProviderConfig,
+    plan: &[thegn_core::envplan::ProvisionStep],
+) -> Option<String> {
+    if kind != thegn_core::config::EnvProviderKind::Vercel
+        || !plan.iter().any(|step| step.id == "nix")
+    {
+        return None;
+    }
+    let allowed = thegn_core::vercel::egress::resolve(pc.egress, &pc.egress_allow).ok()?;
+    let required = [
+        "nixos.org",
+        "cache.nixos.org",
+        "releases.nixos.org",
+        "github.com",
+    ];
+    if required.iter().all(|host| {
+        allowed.iter().any(|entry| {
+            entry == "*"
+                || entry == host
+                || entry
+                    .strip_prefix("*.")
+                    .is_some_and(|suffix| host.ends_with(&format!(".{suffix}")))
+        })
+    }) {
+        return None;
+    }
+    Some(
+        "Nix provisioning requires network egress to nixos.org, cache.nixos.org, \
+         releases.nixos.org, and github.com. The Vercel provider's `egress` policy blocks \
+         one or more of those hosts; add them to `egress_allow` in [env.<name>.provider]: \
+         egress_allow = [\"nixos.org\", \"cache.nixos.org\", \
+         \"releases.nixos.org\", \"github.com\"]"
+            .to_string(),
+    )
 }
 
 /// Warm-on-open (8-E): for a provider env with `auto_provision`, create the
@@ -5223,7 +5750,7 @@ fn auto_provision_sandbox(
     // notification instead of silently opening a host/bwrap shell.
     let owner = crate::provider_factory::provider_sandbox_owner(cfg, worktree, env_name);
     let Some(provider) =
-        crate::provider_factory::provider_for_named_owned(pc, &name, owner.as_deref())
+        crate::provider_factory::provider_for_named_owned(pc, &name, owner.as_deref(), worktree)
     else {
         anyhow::bail!(
             "env '{env_name}' provider '{}' could not be built (token or managed keypair unresolved)",
@@ -5296,7 +5823,7 @@ fn auto_provision_sandbox(
 /// Prefers the resident bridge; otherwise runs the clone over the provider API
 /// exec (the same channel provisioning uses), never the vendor CLI (THE-2014).
 /// When neither channel is available the open fails with
-/// [`no_exec_channel_message`](crate::provider_git::no_exec_channel_message)
+/// `no_exec_channel_message`
 /// instead of continuing onto an empty sandbox. A clone that runs and fails
 /// warns and leaves the env as-is.
 // off-loop by contract: runs inside launch_spec_with_key, which is documented
@@ -5365,7 +5892,7 @@ fn provision_provider_repo(
     let provider = id.as_deref().and_then(|id| {
         let pc = &cfg.env.get(env_name)?.provider;
         let owner = crate::provider_factory::provider_sandbox_owner(cfg, worktree, env_name);
-        crate::provider_factory::provider_for_named_owned(pc, id, owner.as_deref())
+        crate::provider_factory::provider_for_named_owned(pc, id, owner.as_deref(), worktree)
             .map(|provider| (provider, id.to_string()))
     });
     let Some((provider, id)) = provider else {
@@ -5837,6 +6364,15 @@ fn deprovision_sync_in(dir: &Path, cfg: &Config, path: &str) -> Result<(), Strin
                 entry.env_name
             ));
         };
+        if env.placement == thegn_core::config::PlacementMode::AgentOnly {
+            return Err(thegn_core::placement::Placement::AgentOnly {
+                provider: env.provider.provider.clone(),
+                environment: entry.env_name,
+            }
+            .transport_refusal()
+            .map(|reason| reason.to_string())
+            .unwrap_or_else(|| "agent-only environment does not support sync".to_string()));
+        }
         let Some((provider, id, workdir)) = provider_sync_target(cfg, &entry.env_name) else {
             return Err(format!(
                 "provider sync journal entry for {path} names environment {} whose provider sync target is unavailable; keeping the entry",
@@ -5891,6 +6427,17 @@ fn deprovision_sync_in(dir: &Path, cfg: &Config, path: &str) -> Result<(), Strin
         return finish_provider_sync(dir, path, &entry.env_name, result);
     };
 
+    if let Some(env) = cfg.env.get(&env_name)
+        && env.placement == thegn_core::config::PlacementMode::AgentOnly
+    {
+        return Err(thegn_core::placement::Placement::AgentOnly {
+            provider: env.provider.provider.clone(),
+            environment: env_name,
+        }
+        .transport_refusal()
+        .map(|reason| reason.to_string())
+        .unwrap_or_else(|| "agent-only environment does not support sync".to_string()));
+    }
     let result = match provider_sync_target(cfg, &env_name) {
         Some((provider, id, workdir)) => {
             if let Ok(Some(entry)) = thegn_svc::sync_journal::load_at(dir, path)
@@ -6169,7 +6716,10 @@ pub struct LaunchExtras<'a> {
 ///   would silently run a provider/remote env on the host.
 pub(crate) fn host_argv_refusal(sb: &SandboxOutcome) -> Option<String> {
     match &sb.spec {
-        Some(spec) => spec.placement.transport_refusal(),
+        Some(spec) => spec
+            .placement
+            .transport_refusal()
+            .map(|reason| reason.to_string()),
         None if sb.is_remote || sb.location.is_some() => {
             Some("refusing to run a provider/remote env on the host".to_string())
         }
@@ -6555,6 +7105,9 @@ pub fn launch_spec_full(
     daemon_persistent: bool,
     extras: LaunchExtras<'_>,
 ) -> anyhow::Result<LaunchSpec> {
+    let _phase = crate::perf_timing::LaunchPhase::start(
+        "pane.worktree_environment_and_toolchain_resolution",
+    );
     // One state-DB handle for the whole resolution (each open re-runs the
     // pragmas). The location read hands back the handle it opened, so the
     // state reads below reuse it instead of opening SQLite a second time —
@@ -6798,7 +7351,7 @@ pub fn launch_spec_full(
             )?,
         }
     }
-    let resolved = (!loc.is_remote())
+    let mut resolved = (!loc.is_remote())
         .then_some(db.as_ref())
         .flatten()
         .map(|db| {
@@ -6807,6 +7360,80 @@ pub fn launch_spec_full(
             bundle::compose_at_launch(cfg, db, worktree, slug.as_deref(), Some(choice))
         })
         .unwrap_or_default();
+    if !loc.is_remote()
+        && let Some(provider) = thegn_core::account::provider_for(cfg, choice)
+    {
+        let mut config_dirs = Vec::new();
+        for (key, dir) in &resolved.overrides {
+            if key == provider.home_env && Path::new(dir).is_absolute() {
+                let path = PathBuf::from(dir);
+                if !config_dirs.contains(&path) {
+                    config_dirs.push(path);
+                }
+            }
+        }
+        if let Ok(value) = std::env::var(provider.home_env)
+            && !value.is_empty()
+        {
+            let path = PathBuf::from(thegn_core::util::expand_tilde(&value));
+            if path.is_absolute() && !config_dirs.contains(&path) {
+                config_dirs.push(path);
+            }
+        } else if let Ok(home) = std::env::var("HOME") {
+            let path = PathBuf::from(home).join(provider.default_dir);
+            if path.is_absolute() && !config_dirs.contains(&path) {
+                config_dirs.push(path);
+            }
+        }
+        for dir in config_dirs {
+            // The config home may not exist on a first launch. Create it at
+            // admission with owner-only permissions before preparing entries.
+            if let Err(error) = crate::agent_exec_config::ensure_config_dir(&dir) {
+                let notice = format!(
+                    "could not prepare {}: {error}; executable-config pins skipped",
+                    dir.display()
+                );
+                tracing::warn!(target: "thegn::sandbox", %notice, "agent executable config preparation failed");
+                for entry in thegn_core::sandbox_mounts::agent_exec_config_entries(provider.id) {
+                    let failed = dir.join(entry.path).to_string_lossy().into_owned();
+                    resolved.mounts.retain(|mount| mount.dest != failed);
+                }
+                crate::launch_notice::post(worktree, &notice);
+                continue;
+            }
+            let preparation = crate::agent_exec_config::prepare_for_placement(
+                provider.id,
+                &dir,
+                !loc.is_remote(),
+            );
+            for failed in &preparation.failed {
+                let failed = failed.to_string_lossy();
+                resolved.mounts.retain(|mount| mount.dest != failed);
+            }
+            let (pins, _) = thegn_core::sandbox_mounts::agent_exec_config_paths(provider.id, &dir);
+            for path in pins {
+                let path = path.to_string_lossy().into_owned();
+                if preparation
+                    .failed
+                    .iter()
+                    .any(|failed| failed.to_string_lossy() == path)
+                {
+                    continue;
+                }
+                if !resolved.mounts.iter().any(|mount| mount.dest == path) {
+                    resolved.mounts.push(thegn_core::sandbox::Mount {
+                        host: path.clone(),
+                        dest: path,
+                        ro: true,
+                        cache: false,
+                    });
+                }
+            }
+            for notice in preparation.notices {
+                crate::launch_notice::post(worktree, &notice);
+            }
+        }
+    }
     bundle_read_gate(cfg, worktree, choice, &resolved.unreadable)?;
     // Credential/HOME dirs the child writes into must exist before launch.
     for dir in &resolved.ensure_dirs {
@@ -6864,9 +7491,10 @@ pub fn launch_spec_full(
     }
 
     // Shared build env (sccache / CARGO_TARGET_DIR) from `[disk]`, so an
-    // interactive `cargo build` dedups compilation / shares a target across
-    // worktrees. Inside a sandbox it must ride the container env (overrides +
-    // unblock); on the host it rides the pane env below.
+    // interactive `cargo build` can share compatible compiler results while
+    // keeping local Cargo outputs separate by worktree. Inside a sandbox it
+    // must ride the container env (overrides + unblock); on the host it rides
+    // the pane env below.
     let build_env = crate::build_cache::build_env_vars(cfg, &repo_root);
 
     if let Some(spec) = outcome.spec.as_mut() {
@@ -7231,22 +7859,18 @@ pub(crate) fn dotfiles_launch_gate(
 }
 
 pub(crate) fn dotfiles_launch_gate_with_notice(
-    cfg: &Config,
+    _cfg: &Config,
     worktree: &str,
     choice: &str,
     failure: anyhow::Error,
     notify: impl FnOnce(&str, &str),
 ) -> anyhow::Result<()> {
-    if is_configured_entry(cfg, choice) {
-        let detail = format!("{failure:#}");
-        return Err(failure.context(format!(
-            "refusing to launch `{choice}`: its bundle HOME could not be prepared: {detail}"
-        )));
-    }
-    let text = format!("{failure:#}; the shell launches without it");
+    let text = format!(
+        "refusing to launch `{choice}`: its bundle HOME could not be prepared: {failure:#}"
+    );
     thegn_core::msg::warn(&text);
     notify(worktree, &text);
-    Ok(())
+    Err(failure.context(text))
 }
 
 fn is_configured_entry(cfg: &Config, choice: &str) -> bool {

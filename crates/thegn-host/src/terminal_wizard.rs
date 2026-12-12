@@ -54,6 +54,16 @@ pub enum Outcome {
     Submit(TerminalChoice),
 }
 
+/// Consume a cancelled wizard outcome in the UI, dismissing the modal and
+/// updating its status without touching terminal persistence.
+pub(crate) fn apply_cancel(
+    slot: &mut Option<TerminalWizard>,
+    model: &mut crate::chrome::FrameModel,
+) {
+    *slot = None;
+    model.status = "new terminal cancelled".into();
+}
+
 /// The resolved form on submit — everything the loop needs to create + spawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalChoice {
@@ -648,6 +658,89 @@ mod tests {
         cfg
     }
 
+    fn frame(w: &TerminalWizard) -> String {
+        let mut surface = Surface::new(100, 30);
+        w.render(&mut surface, crate::compositor::Rect::full(100, 30));
+        surface.screen_chars_to_string()
+    }
+
+    #[test]
+    fn wizard_provider_host_steps_render() {
+        let mut w = TerminalWizard::new(&cfg_with_hosts(), &[]);
+        assert_eq!(
+            w.handle_key(&KeyCode::Enter, Modifiers::NONE),
+            Outcome::Pending
+        );
+        assert_eq!(w.focus, Field::Host);
+        assert!(frame(&w).contains("host ‹ local shell ›"));
+        assert_eq!(
+            w.handle_key(&KeyCode::RightArrow, Modifiers::NONE),
+            Outcome::Pending
+        );
+        let registered = frame(&w);
+        assert!(registered.contains("build-box · ssh"));
+        assert!(!registered.contains("connect"));
+
+        assert_eq!(
+            w.handle_key(&KeyCode::RightArrow, Modifiers::NONE),
+            Outcome::Pending
+        );
+        assert_eq!(
+            w.handle_key(&KeyCode::RightArrow, Modifiers::NONE),
+            Outcome::Pending
+        );
+        assert!(frame(&w).contains("host ‹ manual… ›"));
+        assert_eq!(
+            w.handle_key(&KeyCode::Enter, Modifiers::NONE),
+            Outcome::Pending
+        );
+        assert_eq!(w.focus, Field::Connection);
+        let manual = frame(&w);
+        assert!(manual.contains("connect ❯ · local shell (ssh user@host for remote)"));
+
+        let mut local = TerminalWizard::new(&Config::default(), &[]);
+        assert_eq!(
+            local.handle_key(&KeyCode::Enter, Modifiers::NONE),
+            Outcome::Pending
+        );
+        assert_eq!(
+            local.handle_key(&KeyCode::Enter, Modifiers::NONE),
+            Outcome::Pending
+        );
+        assert_eq!(local.focus, Field::Sandbox);
+        assert!(frame(&local).contains("sandbox"));
+    }
+
+    #[test]
+    fn wizard_validation_error_frame() {
+        let mut w = wiz();
+        w.name = "lead".into();
+        w.name_edited = true;
+        let reserved = frame(&w);
+        assert!(reserved.contains(TerminalWizard::RESERVED_NAME_MESSAGE));
+        assert!(!reserved.contains("esc cancel"));
+        w.name = "safe-name".into();
+        assert!(frame(&w).contains("esc cancel"));
+        w.name = "lead".into();
+        assert_eq!(
+            w.handle_key(&KeyCode::Enter, Modifiers::NONE),
+            Outcome::Pending
+        );
+        assert_eq!(w.focus, Field::Host);
+        assert_eq!(
+            w.handle_key(&KeyCode::Enter, Modifiers::NONE),
+            Outcome::Pending
+        );
+        assert_eq!(w.focus, Field::Sandbox);
+        assert_eq!(
+            w.handle_key(&KeyCode::Enter, Modifiers::NONE),
+            Outcome::Pending
+        );
+        let rendered = frame(&w);
+        assert!(rendered.contains(TerminalWizard::RESERVED_NAME_MESSAGE));
+        assert!(!rendered.contains("esc cancel"));
+    }
+
     #[test]
     fn local_shell_derives_name_and_carries_sandbox() {
         let mut w = wiz();
@@ -776,10 +869,51 @@ mod tests {
 
     #[test]
     fn escape_cancels() {
+        let _state = crate::testenv::IsolatedState::new();
+        let state_db_path = thegn_core::db::state_db_path();
+        assert!(!state_db_path.exists());
         let mut w = wiz();
+        for c in "leave-untouched".chars() {
+            w.handle_key(&KeyCode::Char(c), Modifiers::NONE);
+        }
         assert_eq!(
-            w.handle_key(&KeyCode::Escape, Modifiers::NONE),
-            Outcome::Cancel
+            w.handle_key(&KeyCode::Enter, Modifiers::NONE),
+            Outcome::Pending
         );
+        assert_eq!(w.focus, Field::Host);
+        let mut slot = Some(w);
+        let mut model = crate::chrome::FrameModel::default();
+        let registered_before = model.sidebar_db_terminals.clone();
+        let outcome = slot
+            .as_mut()
+            .expect("wizard is present")
+            .handle_key(&KeyCode::Escape, Modifiers::NONE);
+        assert_eq!(outcome, Outcome::Cancel);
+        apply_cancel(&mut slot, &mut model);
+        assert!(slot.is_none());
+        assert_eq!(model.status, "new terminal cancelled");
+        assert_eq!(model.sidebar_db_terminals, registered_before);
+        assert!(!state_db_path.exists());
+        assert!(!Config::path().exists());
+    }
+
+    #[test]
+    fn wizard_back_preserves_input() {
+        let mut w = wiz();
+        for c in "keep-me".chars() {
+            w.handle_key(&KeyCode::Char(c), Modifiers::NONE);
+        }
+        assert_eq!(
+            w.handle_key(&KeyCode::Enter, Modifiers::NONE),
+            Outcome::Pending
+        );
+        assert_eq!(w.focus, Field::Host);
+        assert!(frame(&w).contains("host ‹ local shell ›"));
+        assert_eq!(
+            w.handle_key(&KeyCode::UpArrow, Modifiers::NONE),
+            Outcome::Pending
+        );
+        assert_eq!(w.focus, Field::Name);
+        assert!(frame(&w).contains("name    ❯ keep-me"));
     }
 }

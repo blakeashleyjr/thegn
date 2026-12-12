@@ -25,6 +25,9 @@ a workspace with the palette action **Assign workspace to zone…** or
 `thegn zone assign`; unassigning or moving zones confirms with cancel as the
 default. See [[panel]] and [[sidebar]].
 
+Programs group repos for cross-repo work; [[workspaces-and-worktrees]] covers
+the individual projects and worktree lifecycle.
+
 > **Not the tracker “project”.** `[issues] project_key` / `project_id` in your
 > config name a project in your issue tracker (GitHub/GitLab/Linear/…). That is
 > unrelated to `thegn program`, which groups repos in a multi-repo program.

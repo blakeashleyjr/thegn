@@ -25,6 +25,36 @@ rule events.
 - **WHEN** an account with 500 existing items is first polled
 - **THEN** no `inbox_item` rule fires
 
+#### Scenario: New item after the baseline
+
+- **WHEN** a later successful poll finds a previously unseen, valid item
+- **THEN** the daemon submits one `inbox_item` fact containing the sanitized
+  account, kind, id, URL, labels and title for evaluation against matching
+  inbox rules
+- **AND** notification routing may omit the stored row while the fact is still
+  submitted
+- **AND** a replay with the notification row already stored suppresses the
+  duplicate fact
+- **AND** a matching rule may be skipped by policy, including budget or pause
+- **AND** any admitted run is capped at `review` autonomy
+
+#### Scenario: Normalized fixture item
+
+- **WHEN** `test/fixtures/automation/inbox_item.json` is evaluated by an
+  `inbox_item` rule matching account `work` and label `urgent`
+- **THEN** the fact exposes the item identity and sanitized title as data,
+  never as an executable command or trusted instruction
+- **AND** the rule's effective autonomy is no higher than `review`
+
+#### Scenario: Replay after an interrupted emit
+
+- **WHEN** the daemon restarts after emitting an item but before persisting
+  the account seen-set, then polls that item again
+- **THEN** an already-recorded notification does not emit a duplicate
+  `inbox_item` fact
+- **AND** an item whose notification was not recorded remains eligible for
+  routing on replay
+
 ### Requirement: Untrusted items and secret custody
 
 Every item field SHALL be sanitized and length-capped, and item text SHALL never
@@ -36,3 +66,17 @@ literal `token` or `password` SHALL fail validation.
 
 - **WHEN** an account sets `token = "abc"`
 - **THEN** `config validate` refuses it
+
+### Requirement: Panel reports failed account refreshes
+
+The native Notifications panel SHALL display the stored refresh error beside
+its account name when an inbox account's latest provider poll fails. A failure
+for one account SHALL remain visible while rows from other accounts continue
+to render.
+
+#### Scenario: One account fails while another has items
+
+- **WHEN** the `work` account's latest poll failed and the `personal` account
+  has inbox items
+- **THEN** the panel shows a user-visible `work` refresh error
+- **AND** it continues to list the `personal` account's items

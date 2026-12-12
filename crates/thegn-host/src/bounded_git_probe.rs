@@ -28,16 +28,39 @@ impl CaptureLane {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeErrorKind {
+    Timeout,
+    Other,
+}
+
 #[derive(Debug)]
-pub(crate) struct ProbeError(String);
+pub(crate) struct ProbeError {
+    message: String,
+    kind: ProbeErrorKind,
+}
+impl ProbeError {
+    pub(crate) fn kind(&self) -> ProbeErrorKind {
+        self.kind
+    }
+}
 impl std::fmt::Display for ProbeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 impl std::error::Error for ProbeError {}
 fn probe_error(message: impl Into<String>) -> ProbeError {
-    ProbeError(message.into())
+    ProbeError {
+        message: message.into(),
+        kind: ProbeErrorKind::Other,
+    }
+}
+fn timeout_error(message: impl Into<String>) -> ProbeError {
+    ProbeError {
+        message: message.into(),
+        kind: ProbeErrorKind::Timeout,
+    }
 }
 
 pub(crate) fn capture(
@@ -97,7 +120,7 @@ fn budget_for(
         CaptureLane::Capability => 1,
     };
     counter
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < slots).then_some(n + 1)
         })
         .map(|_| Arc::new(GitBudget(counter)))
@@ -207,7 +230,7 @@ fn map_capture(
     match run.end {
         End::Spawn(error) => return Err(probe_error(format!("{prefix} could not start: {error}"))),
         End::TimedOut => {
-            return Err(probe_error(format!(
+            return Err(timeout_error(format!(
                 "{prefix} operation exceeded cleanup deadline"
             )));
         }

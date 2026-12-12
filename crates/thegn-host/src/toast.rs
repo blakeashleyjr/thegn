@@ -168,6 +168,18 @@ mod tests {
     }
 
     #[test]
+    fn evicting_earliest_toast_removes_its_expiry_deadline() {
+        let mut toasts = Toasts::default();
+        let now = Instant::now();
+        toasts.info_ttl("earliest", now, Duration::from_secs(1));
+        toasts.info_ttl("later one", now, Duration::from_secs(5));
+        toasts.info_ttl("later two", now, Duration::from_secs(6));
+        toasts.info_ttl("newest", now, Duration::from_secs(7));
+
+        assert_eq!(toasts.next_expiry(), Some(now + Duration::from_secs(5)));
+    }
+
+    #[test]
     fn push_then_prune_after_ttl_empties_the_stack() {
         let t0 = base();
         let mut toasts = Toasts::default();

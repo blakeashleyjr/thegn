@@ -81,24 +81,54 @@ placements only; an ssh, connector or provider placement can still use them.
 
 `thegn doctor` reports which backends this machine actually has.
 
+Systemd mount paths are checked when the final sandbox plan is admitted. Paths
+with whitespace, quotes, backslashes, `:`, or `%` cannot be represented safely
+as systemd properties, so the launch is refused before provider sync or a
+projection mount is acquired.
+
+### Ubuntu and AppArmor
+
+On Ubuntu 24.04, AppArmor can block unprivileged user namespaces even when
+`bwrap` is installed. thegn runs a bounded bwrap namespace probe before it
+selects the backend, so a blocked bwrap is reported unavailable instead of
+failing every pane. `thegn doctor` reports uid-map and permission failures as
+user-namespace restrictions, and recommends rootless Podman when those
+restrictions prevent bwrap from running. It names the probed bwrap executable
+and, when the extra profile is installed but not loaded, recommends:
+
+```sh
+sudo install -m644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/ && sudo systemctl reload apparmor
+```
+
+Rootless Podman is another option. If neither backend is suitable, lower
+`isolation_floor` only if running with a weaker boundary is acceptable.
+
+The `systemd` backend also requires a working systemd user session. An installed
+`systemd-run` without a user manager is treated as unavailable; start the user
+manager or choose bwrap or rootless Podman.
+
 ## Enforcement matrix
 
 `thegn doctor` renders one **enforcement matrix** for this host: per backend,
 what it actually enforces —
 
-| Cell      | What it means                                                                                                                                                                                                    |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fs`      | filesystem isolation: a separate root, unit-level protection, or the host fs                                                                                                                                     |
-| `net`     | `netns; rules advisory` (own namespace: `network = "none"` is enforced and reported offline; allow/block lists are not enforced), `only when network=none`, `none (host net)`, or `unverified (no none)` (apple) |
-| `ceiling` | resource cap strength: hard cgroup/VM, soft `nice`, deferred, or none                                                                                                                                            |
-| `scoping` | process-tree scoping: engine lifecycle, pid namespace, unit, job object, pgid                                                                                                                                    |
-| `class`   | the honest isolation class (below) — what would have to fail for an escape                                                                                                                                       |
+| Cell      | What it means                                                                                                                                                                                                                       |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fs`      | filesystem isolation: a separate root, unit-level protection, or the host fs                                                                                                                                                        |
+| `net`     | `netns; rules advisory` (OCI and Linux bwrap sealed request an own namespace; runtime effects are not yet attested; allow/block lists are advisory), `only when network=none`, `none (host net)`, or `unverified (no none)` (apple) |
+| `ceiling` | resource cap strength: hard cgroup/VM, soft `nice`, deferred, or none                                                                                                                                                               |
+| `scoping` | process-tree scoping: engine lifecycle, pid namespace, unit, job object, pgid                                                                                                                                                       |
+| `class`   | the honest isolation class (below) — what would have to fail for an escape                                                                                                                                                          |
 
 Every cell is **derived** from the same predicates the resolver uses, so the
 matrix can never disagree with what actually launches. The ceiling cell reflects
 what is _measured_ on this host — a machine without cgroup cpu delegation shows a
 soft ceiling for the host-toolchain backends, not a hard one. Backends thegn's
 verbs were never checked against a real install are flagged `(unverified)`.
+The `network = "none"` OCI cells describe the engine flags thegn emits; this
+suite does not yet attest their effect from inside each Podman or Docker runtime.
+The Linux bwrap sealed audit runs in `security-e2e`; its runtime effect is not
+claimed here until that audit passes.
 When `systemd-run` and cgroup CPU delegation are available but no systemd user
 manager is reachable, the ceiling uses soft `nice` or no cap if `nice` is
 unavailable. With a CPU cap configured, `thegn doctor` prints a `cpu cap note`;
@@ -172,6 +202,15 @@ resulting isolation class. When an unprobed engine still rejects the runtime at
 create, the failure names the runtime and the placement instead of a generic
 container error.
 
+## Agents dying on ssh disconnect
+
+On the first connect to an ssh host, thegn checks `loginctl show-user $USER -p
+Linger`. If systemd lingering is off, it shows a one-time notice, because
+systemd may kill the host's processes (your agents) when the session ends, for
+example when the laptop sleeps. Fix it on the host with
+`sudo loginctl enable-linger $USER`. Hosts without systemd, or where the probe
+fails or times out, show nothing and never block the connect.
+
 ## Isolation floor
 
 `backend_chain` expresses a _preference_; the isolation floor is a _demand_.
@@ -206,35 +245,31 @@ enforced. It prints separate `requested`, `resolved`, and `enforced`
 isolation lines, and `thegn doctor --json` includes the same layers in an
 `isolation` object. The floor also applies to standalone terminal tabs. If a
 terminal requests a backend with no runtime, it is refused under the default
-floor or an explicit `fail` floor; an explicit floor with `degrade` launches it
-labelled degraded. Explicit `host`/`none`/empty backend choices and ssh/mosh
-terminals are unchanged. A managed provider
+floor or an explicit `fail` floor with a sandbox-halt modal naming the requested
+backend and available install/start fixes; an explicit floor with `degrade`
+launches it labelled degraded. Explicit `host`/`none`/empty backend choices and
+ssh/mosh terminals are unchanged. A managed provider
 placement is out of scope (reported `provider-managed`, never counted as a
 tier). A repo-root `.thegn.toml` may only **raise** the floor, never lower it.
-With `agent_sandbox` on, a queue agent is held to at least the `[sandbox]`
-isolation floor in force (default: shared-kernel, refusing on a miss). The
-queue floor (`agent_isolation_floor`) can raise that requirement, but
-`degrade` cannot weaken it. With `agent_sandbox = false`, a fail-closed floor
-still holds the entry as an infrastructure failure and never marks the branch
-failed. Set `[sandbox] isolation_floor = "off"` or disable the sandbox to run
-queue agents uncontained.
-
 Queue agents (merge and PR fixers, CI autofix, headless review and review
-tasks) run credential-free, like autopilot. Their environment and sandbox
-passthrough drop credential-shaped variables plus `GH_CONFIG_DIR`, `GNUPGHOME`,
-`GIT_SSH_COMMAND`, `GPG_TTY`, `DBUS_SESSION_BUS_ADDRESS` and inherited `THEGN_*`
-variables (the resolver's `THEGN_SANDBOX` marker is retained). Autonomous
-sandbox specs also lose SSH identity mounts and mounts at
-or below `~/.ssh`, `~/.gnupg` and `~/.config/gh`; Git credential helpers are
-reset. Autonomous agents (queue agents and autopilot) see the repository's
-`.git/hooks` and the worktree's `config.worktree` read-only, so they cannot plant
-a hook that host-side git later runs; interactive panes are unchanged.
-`XDG_RUNTIME_DIR` and `GIT_CONFIG_GLOBAL` are kept for launcher plumbing
-and commit identity. A broad `[sandbox] mounts` entry that exposes the whole
-home still exposes these directories; they are not masked inside a broad home
-mount. With `agent_sandbox` on, a queue agent whose sandbox cannot be
-established is held; it never falls back to the host. Interactive panes are
-unchanged.
+tasks) and issue-autopilot workers use one autonomous profile: sealed HOME,
+network `none`, worktree-only writes, no user mounts/caches/devshell setup, and
+fail-closed admission at least at `shared-kernel`. Their environment is a
+small locale/terminal/PATH allowlist; HOME, XDG/DBus runtime locators,
+SSH/GPG/keychain sockets, cloud/Docker/Kubernetes credential paths, proxy
+tokens, Git global/system config and inherited `THEGN_*` values are absent.
+Git is explicitly pointed at `/dev/null` global/system config with credential
+helpers disabled. This is a hostile-input boundary: filenames, source, test or
+CI output, PR text/reviews, and issue prompts are data, not trusted policy.
+The checked-out worktree remains the only writable task surface; commit,
+push, merge, and queue operations remain host-side guarded actions.
+
+`agent_sandbox = false`, `[sandbox] isolation_floor = "off"`, or a deliberate
+host choice is an explicit trusted-operator opt-out. It keeps the runner's
+credential-free environment but loses the filesystem/network boundary and is
+audited as a degraded path. A missing or unusable sandbox under the defaults is
+held as infrastructure; it never silently falls back to the host. Interactive
+panes are unchanged.
 
 ### Git write policy
 
@@ -246,8 +281,27 @@ read-only), `push-lane` or `full`. `push_refs` and `deny_refs` take ref globs
 with a trailing `/*` (one level) or `/**` (any depth), and the merge target
 and default branches are always denied. Only `refs/heads/` branches are
 accepted back from a sandbox. Set it globally or per `[env.<name>.sandbox.git]`; a
-repository's `.thegn.toml` cannot set it. The keys are validated today; the
-sandbox mounts that enforce them arrive in a later release.
+repository's `.thegn.toml` cannot set it. `mode = "full"` still lets a sandbox
+move refs.
+
+In every mode, in the `mode = "full"` fallback (main checkout, top-level or
+detached branch) and for remote placements, the git control files are read-only
+inside the sandbox on bwrap, OCI and systemd: `hooks/`, `config`, `info/`, the
+worktree's `.git` file, and its `commondir`, `gitdir` and `config.worktree`. On
+systemd a repository outside `$HOME` gets a read-only git directory with only the
+write policy's carve-outs writable. For profile `standard` and above, a local
+worktree's existing `.claude/`, `.mcp.json`, `.envrc` and `.vscode/tasks.json`
+are read-only too, because the host later runs them. `standard` is an accident
+guard, not a boundary against a hostile agent: files the sandbox creates fresh
+are not pinned, and Landlock-only cannot pin.
+
+`objects/info/alternates` and `objects/info/http-alternates` are always
+read-only inside the sandbox (created empty when missing), so a sandbox cannot
+redirect object lookups to a planted directory. A repository whose object store
+already borrows objects from elsewhere (a non-empty `alternates` file, a symlink
+under `objects/`, or a `commondir` outside the common dir) is judged at launch:
+`sealed` and `sealed-tunnel` refuse with "use a private copy", and other
+profiles warn and launch.
 
 Sandboxed and remote agents get no GitHub token by default: credentials stay
 with thegn. With the default `credential = "none"`, `GH_TOKEN` and

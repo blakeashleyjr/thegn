@@ -41,6 +41,9 @@ pub mod backoff;
 pub mod blame;
 pub mod brief_render;
 pub mod budget_alert;
+pub mod builder_image;
+pub mod builder_status;
+pub mod builder_tree;
 pub mod bundle;
 pub mod calendar;
 pub mod capabilities;
@@ -49,6 +52,8 @@ pub mod capacity;
 pub mod channel;
 pub mod ci;
 pub mod ci_log;
+// Shared MCP/native-shell command admission and receipt policy (THE-2336).
+pub mod command_authority;
 pub mod commit_msg;
 pub mod completion;
 pub mod config;
@@ -77,6 +82,7 @@ pub mod config_jobs;
 pub mod config_lead;
 pub mod config_loc;
 pub mod config_media;
+pub mod config_merge;
 pub mod config_model_proxy;
 pub mod config_network;
 pub mod config_notifications;
@@ -97,8 +103,10 @@ pub mod config_ui;
 pub mod config_validate;
 pub mod config_voice;
 pub mod config_vpn;
+pub mod config_workers;
 pub mod config_weather;
 pub mod config_write;
+pub mod connections;
 pub mod connectivity;
 pub mod control;
 pub mod control_audit;
@@ -124,6 +132,7 @@ pub mod db_compute;
 mod db_control;
 mod db_dispatch;
 mod db_dispatch_capability;
+mod schema_compat;
 pub use db_dispatch_capability::{
     CapabilityGrant, CapabilityMint, CapabilityRefusal, CapabilityVerb, MAX_CAPABILITY_TTL_MS,
     capability_token_digest, parse_capability_token,
@@ -136,6 +145,7 @@ mod db_hibernate;
 pub mod db_inbox;
 mod db_intent;
 mod db_iroh;
+mod db_lanes;
 pub mod db_merge_landed;
 pub mod db_migrate;
 mod db_model_proxy;
@@ -167,10 +177,12 @@ pub mod db_workspace_forget;
 mod db_worktree_identity;
 mod db_zones;
 pub mod debug;
+pub mod delivery_registry;
 pub mod devcontainer;
 pub mod devcontainer_features;
 pub mod devcontainer_inventory;
 pub mod devcontainer_overlay;
+pub mod devcontainer_privilege;
 pub mod devcontainer_select;
 pub mod devenv;
 pub mod diff_highlight;
@@ -204,10 +216,12 @@ pub mod github;
 pub mod gitrefs;
 pub mod gitviz;
 pub mod grants;
+pub mod palette_search;
 // The one SSH host-key verification policy table (4 connection classes + one
 // argv chokepoint). See the module docs; a shrink-only ratchet keeps host-key
 // literals out of every other call site.
 pub mod hostkey;
+pub mod input_hold;
 pub mod jj;
 // Bounded, TTL'd holding pen for recently-dead things (the daemon's exited
 // sessions), so a supervisor that polls a moment late still gets an answer.
@@ -226,6 +240,7 @@ pub mod host_db;
 pub mod host_db_capture;
 mod host_db_snapshot;
 pub mod host_definition_snapshot;
+pub mod host_exec_paths;
 pub mod host_machine;
 pub mod host_probe;
 pub mod i18n;
@@ -240,6 +255,7 @@ pub mod inbox;
 pub mod info_facts;
 pub mod info_model;
 pub mod info_resolve;
+pub mod instance;
 pub mod inventory;
 pub mod iroh_wire;
 pub mod issue;
@@ -274,6 +290,7 @@ pub mod merge_guard;
 pub mod merge_identity_drift;
 pub mod merge_lifecycle;
 pub mod merge_queue_view;
+pub mod merge_strategy;
 pub mod merge_sweep;
 pub mod metrics;
 pub mod migrate_brand;
@@ -294,9 +311,10 @@ pub mod push_inbox;
 // instead of thegn guessing from CPU and silence.
 pub mod osc_attention;
 pub mod out;
-pub mod outward_gate;
-// Bounded compilation of caller-supplied `wait --until match:<regex>` patterns.
 pub mod output_match;
+pub mod outward_gate;
+// Pure lane attempt transitions and queue scheduling policy.
+pub mod lanes;
 pub mod overview;
 pub mod pane_memwatch;
 pub mod paste_drop;
@@ -316,6 +334,7 @@ pub mod pipeline_resume;
 pub mod pipeline_run;
 pub mod pipeline_supervise;
 pub mod pipeline_validate;
+pub mod pipeline_verdict;
 pub mod placement;
 #[cfg(test)]
 mod platform_ratchet_tests;
@@ -342,6 +361,7 @@ pub mod pull_progress;
 pub mod rebase_todo;
 pub mod recipe_header;
 pub mod remote_health;
+pub mod remote_table;
 #[cfg(test)]
 mod spawn_ratchet_tests;
 // The canonical secret-redaction seam: one sensitive-key predicate + JSON
@@ -392,12 +412,16 @@ pub mod sandbox_runtime_escape;
 pub mod sandbox_support;
 pub mod sandbox_tmp_hint;
 pub mod sandbox_truth;
+pub mod sandbox_userns;
 pub mod sandbox_volume_owner;
 pub mod sandbox_worker_ready;
 pub mod scan_sched;
 pub mod scheduler;
 pub mod seam;
 pub mod search;
+pub mod seatbelt_sbpl;
+pub mod seatbelt_sbpl_lint;
+pub mod seatbelt_violation;
 pub mod session_fork;
 pub mod session_migration;
 pub mod skills;
@@ -411,6 +435,8 @@ pub mod search_replace;
 pub mod secret_store;
 // The typed secret-reference vocabulary (keyring/env/file/literal), parsed once
 // at config load; redacted Debug, no Display/Serialize of a literal value.
+#[cfg(test)]
+mod secret_test_corpus;
 pub mod secretref;
 pub mod semantic;
 pub mod semantic_graph;
@@ -421,6 +447,7 @@ pub mod series_window;
 // function, two observers -- see the module docs).
 pub mod session_activity;
 pub mod share;
+pub mod shared_layout;
 pub mod shellinv;
 pub mod snapshot_meta;
 pub mod spillover;
@@ -434,8 +461,10 @@ pub mod syncstate;
 pub mod tailnet;
 pub use thegn_proto::term_snapshot;
 pub use thegn_proto::termcaps;
+pub use thegn_proto::terminal_text;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_support;
+pub mod ui_text;
 // Public under `test-utils` so dependent crates get the SAME guard rather than
 // growing their own — `testenv`'s whole point is one mutex per resource, and a
 // per-crate copy is how that invariant erodes. Compiled out of a normal build.
@@ -443,6 +472,7 @@ pub mod test_support;
 pub mod testenv;
 pub mod theme;
 pub mod theme_contrast;
+pub mod theme_identity;
 pub mod theme_import;
 pub mod theme_resolve;
 pub mod theme_user;
@@ -455,6 +485,7 @@ pub mod transport_error;
 pub mod trust_class;
 pub mod url_launch;
 pub mod usage;
+pub mod worker;
 pub mod usage_alert;
 pub mod usage_tokens;
 pub mod usage_view;
@@ -464,6 +495,7 @@ pub mod vercel;
 pub mod viz;
 pub mod viz_raster;
 pub mod voice;
+pub mod voice_text;
 pub mod weather;
 pub mod work;
 pub mod workspace_mode;

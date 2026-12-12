@@ -13,12 +13,14 @@ use crate::sidebar_view::{build_sidebar, max_sidebar_scroll, sidebar_geom};
 /// A workspace header plus `n` worktrees — more than any test rect can show.
 fn rows(n: usize) -> Vec<SidebarRow> {
     let mut v = vec![SidebarRow {
+        folder_gone: false,
         pin_key: "app".into(),
         ..SidebarRow::base(RowKind::Workspace, 0, "app", "app")
     }];
     for i in 0..n {
         let name = format!("wt{i}");
         v.push(SidebarRow {
+            folder_gone: false,
             worktree_path: Some(format!("/wt/{name}")),
             pin_key: format!("app/{name}"),
             ..SidebarRow::base(RowKind::Worktree, 1, &name, "app")

@@ -37,6 +37,10 @@ backend = "auto"
 # Keep panes alive after quitting; false runs panes in-process. Default: true.
 enabled = true
 
+[replay]
+# Keep bounded per-pane history available to scrub with Alt+r. Default: true.
+enabled = true
+
 [editor]
 # Detect an installed editor automatically. Default: auto.
 provider = "auto"

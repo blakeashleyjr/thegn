@@ -484,35 +484,53 @@ fn collect_attention_inner(
             _ => (ActivityKind::None, None),
         };
         // Latest cached CI run (newest first in the cache), last-known-good.
-        let cache =
-            match ci {
-                Some(ci) => db.get_ci_cache_entry(path).ok().flatten().and_then(
-                    |(json, cached_branch, _)| {
-                        if ci
-                            .branches
-                            .get(path)
-                            .and_then(|branch| branch.branch())
-                            .is_some_and(|current| {
-                                thegn_core::ci::foreign_cache_note(&cached_branch, current)
-                                    .is_some()
-                            })
-                        {
-                            return None;
-                        }
-                        let loc = ci.locations.loc(std::path::Path::new(path));
-                        let current = crate::ci_refresh::reader_cache_context(&loc, ci.cfg);
-                        crate::ci_refresh::cached_runs_for_reader(&json, current.as_deref())
-                            .ok()
-                            .flatten()
-                    },
-                ),
-                None => db
-                    .get_ci_cache(path)
-                    .ok()
-                    .flatten()
-                    .and_then(|(json, _)| thegn_core::ci::decode_run_cache(&json)),
-            };
-        let refresh_failing = crate::ci_refresh::note_for(path).is_some();
+        let cache = match ci {
+            Some(ci) => ci
+                .branches
+                .get(path)
+                .and_then(|branch| branch.branch())
+                .and_then(|branch| {
+                    crate::ci_refresh::get_ci_cache_entry_for_branch(
+                        db,
+                        std::path::Path::new(path),
+                        branch,
+                    )
+                })
+                .or_else(|| db.get_ci_cache_entry(path).ok().flatten())
+                .and_then(|(json, cached_branch, _)| {
+                    if ci
+                        .branches
+                        .get(path)
+                        .and_then(|branch| branch.branch())
+                        .is_some_and(|current| {
+                            thegn_core::ci::foreign_cache_note(&cached_branch, current).is_some()
+                        })
+                    {
+                        return None;
+                    }
+                    let loc = ci.locations.loc(std::path::Path::new(path));
+                    let current = crate::ci_refresh::reader_cache_context(&loc, ci.cfg);
+                    crate::ci_refresh::cached_runs_for_reader(&json, current.as_deref())
+                        .ok()
+                        .flatten()
+                }),
+            None => db
+                .get_ci_cache(path)
+                .ok()
+                .flatten()
+                .and_then(|(json, _)| thegn_core::ci::decode_run_cache(&json)),
+        };
+        let refresh_key = ci
+            .and_then(|ci| ci.branches.get(path))
+            .and_then(|branch| branch.branch())
+            .map(|branch| {
+                let path = std::path::Path::new(path);
+                let repo_root =
+                    thegn_core::repo::main_worktree(path).unwrap_or_else(|| path.to_path_buf());
+                crate::ci_refresh::repo_branch_ci_cache_key(&repo_root, branch)
+            })
+            .unwrap_or_else(|| path.clone());
+        let refresh_failing = crate::ci_refresh::note_for(&refresh_key).is_some();
         let ci_signals = cached_ci_signals(cache.as_ref(), refresh_failing);
         if let Some(badge) = ci_badge(cache.as_ref(), refresh_failing) {
             ci_states.insert(path.clone(), badge);
@@ -771,12 +789,18 @@ mod tests {
         order_memo().lock().unwrap().clear();
         let repo = tempfile::tempdir().unwrap();
         add_github_origin(repo.path());
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
         let path = repo.path().to_str().unwrap();
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.put_worktree("app/c", "/repo", path, "topic", None, None)
             .unwrap();
-        db.put_ci_cache(path, "topic", &failing_cache("github:github.com/o/b"))
-            .unwrap();
+        db.put_ci_cache(
+            path,
+            "topic",
+            &failing_cache("github:github.com/o/b#account:41"),
+        )
+        .unwrap();
         let locations = thegn_core::remote::WorktreeLocations::from_rows(&db.worktrees().unwrap());
         let cfg = thegn_core::config::CiConfig::default();
         let ci = CiReader {
@@ -796,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_context_keeps_cached_ci_attention() {
+    fn unknown_context_withholds_cached_ci_attention() {
         order_memo().lock().unwrap().clear();
         let path = "/wt/none";
         let db = thegn_core::db::Db::open_memory().unwrap();
@@ -816,7 +840,8 @@ mod tests {
 
         collect_attention_with_ci(&session, &db, &mut status, &ci);
 
-        assert_eq!(
+        // An unknown current provider context cannot vouch for cached rows.
+        assert_ne!(
             status.attention[path].reason,
             thegn_core::attention::AttentionReason::CiFailed
         );
@@ -825,12 +850,20 @@ mod tests {
     #[test]
     fn unknown_current_branch_keeps_cached_ci_attention() {
         order_memo().lock().unwrap().clear();
-        let path = "/wt/none";
+        let repo = tempfile::tempdir().unwrap();
+        add_github_origin(repo.path());
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+        let path = repo.path().to_str().unwrap();
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.put_worktree("app/c", "/repo", path, "topic", None, None)
             .unwrap();
-        db.put_ci_cache(path, "old-topic", &failing_cache("github:github.com/o/a"))
-            .unwrap();
+        db.put_ci_cache(
+            path,
+            "old-topic",
+            &failing_cache("github:github.com/o/b#account:41"),
+        )
+        .unwrap();
         let locations = thegn_core::remote::WorktreeLocations::from_rows(&db.worktrees().unwrap());
         let cfg = thegn_core::config::CiConfig::default();
         let branches = std::collections::HashMap::from([(
@@ -917,11 +950,20 @@ mod tests {
     #[test]
     fn matching_branch_ci_failure_still_raises_attention() {
         order_memo().lock().unwrap().clear();
-        let path = "/wt/none";
+        let repo = tempfile::tempdir().unwrap();
+        add_github_origin(repo.path());
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+        let path = repo.path().to_str().unwrap();
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.put_worktree("app/c", "/repo", path, "topic", None, None)
             .unwrap();
-        db.put_ci_cache(path, "topic", &failing_cache("")).unwrap();
+        db.put_ci_cache(
+            path,
+            "topic",
+            &failing_cache("github:github.com/o/b#account:41"),
+        )
+        .unwrap();
         let locations = thegn_core::remote::WorktreeLocations::from_rows(&db.worktrees().unwrap());
         let cfg = thegn_core::config::CiConfig::default();
         let branches = std::collections::HashMap::from([(
@@ -1340,6 +1382,7 @@ mod tests {
             error_detail: None,
             location: String::new(),
             agent_attempts: 0,
+            isolated: false,
         };
         let facts = mq_facts(&row);
         assert_eq!(facts.status, MqStatus::NeedsHuman);

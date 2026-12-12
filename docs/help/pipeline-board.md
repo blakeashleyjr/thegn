@@ -30,6 +30,8 @@ the model; `stage: opus` means the stage overrode it; `model: none` means
 neither supplied one. A resolution failure is shown as `model error`, never as
 a blank. That arrow chain is the org chart: it is what makes the board read as
 a pipeline rather than as a row of unrelated buckets.
+Adjacent stage labels have a visible separator, and long names end in an
+ellipsis when the rail runs short of room.
 
 Every configured stage gets a column **even with no rows in it**, so a stage
 nobody has reached yet is visibly waiting rather than missing. Stages that show
@@ -136,6 +138,14 @@ existing `worktrees.create` control operation. Those doors use the shared
 `post_destroy` hooks apply when the worktree is later removed. There is no
 pipeline-specific hook configuration.
 
+For `pipeline.start` launches, `[pipeline].exec_env` chooses the named
+`[env.<name>]` for a newly created lane worktree. A stage's `exec_env` overrides
+that default. The selected environment must exist and remain available on the
+running channel; configurations that drop an env on the running channel are
+refused by config validation or launch. `pipeline.start` reuses an issue-linked
+worktree when one is already registered, and pins that worktree to the selected
+environment before opening the stage.
+
 `thegn wt folder <worktree> <name>` assigns a repo-local sidebar folder;
 `thegn wt folder <worktree> --clear` unfiles it without deleting the folder.
 Control clients use the Git-scoped `folders.assign` capability: pass exactly one
@@ -173,6 +183,15 @@ republished while the report is being filed, the report is refused with "was
 republished while its report was being filed" and the old run's report is never
 attached to the new run; re-file it for the current run.
 
+Remote stage workers should treat the worktree and committed artifact as their
+handoff. They can report the commit, summary, validation status and any
+unverified checks in the stage artifact. The host-side Lead then reads that
+artifact and records the roster report with `thegn dispatch report <row>
+--text 'verdict: ...\ngate: ...'`. A provider shell must not assume host paths
+such as `$THEGN_BIN` or the host's `CODEX_HOME` are mounted there; use the
+daemon-backed report route when the worker environment provides it, otherwise
+have the Lead submit the report from the host.
+
 Before `thegn dispatch set-status <row> done` on a stage row with a worktree,
 the Lead runs
 `thegn dispatch gate <row>` to record an attestation for the committed HEAD;
@@ -185,6 +204,13 @@ and status changes to its owner; see [[cli]] for `--lease`, `--owner`,
 changes between claim and launch, launch is refused and the row is marked
 `failed` for retry. Changes to the `[sandbox]` policy in that window do not
 refuse launch; the daemon applies the policy it resolves at launch.
+
+Daemon exit handling, retry parking/publication, and reaping apply checked
+transitions. Retry parking and settling require the current `running` or
+`spawning` state; publication requires a current `spawning` reservation. A stale
+run is checked against its session and run generation, and an illegal edge
+leaves the row untouched. Successful retry publication increments the
+generation.
 `thegn dispatch lease acquire` prints the lease generation,
 including as `generation` in `--json`. Each new acquisition gets a higher
 generation; a live same-owner reacquire returns the current generation.
@@ -195,11 +221,22 @@ Further `thegn dispatch note` requests are refused with a pointer to
 controls and invisible format characters become U+FFFD (`�`) instead of being
 removed; reports keep line breaks, while notes replace line breaks with spaces.
 
-A pipeline row uses its own handoff file,
-`.thegn/pipeline/<issue>/<stage>/<row>.md`. `thegn dispatch verify`,
+A pipeline row receives its own handoff path when its row is inserted, including
+through daemon/API creation paths that do not go through `dispatch claim`. The
+path is committed with the reservation and stays fixed for that row. The worker
+publishes the session against that identity; until a real handoff, report and
+gate evidence exist, the done gate refuses completion. A pipeline row uses its
+own handoff file,
+`.thegn/pipeline/<provider-and-issue>/<stage>/<row>.md`. Provider identity is
+part of the directory so two trackers with the same issue key cannot share a
+handoff. Prefixed and unprefixed issue aliases still resolve to one admitted
+row. Existing rows keep their recorded handoff paths through migration.
+`thegn dispatch verify`,
 `set-status done` and the wake handoff refuse a different artifact or an
 empty committed handoff. `dispatch put` and `dispatch claim` refuse
 `--artifact` on a staged row; the path is always assigned for you.
+Chunk-scope refusals use a safe summary, keeping the requested repository-relative
+chunk name and conflicting dispatch row ids while omitting raw chunk metadata.
 Plain dispatch rows keep their existing behavior except
 that a `spawning` reservation needs a published session before `set-status done`
 succeeds. A handoff must be valid text no larger than 1 MiB or 8,192 lines;

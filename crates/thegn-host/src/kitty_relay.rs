@@ -955,7 +955,7 @@ fn decode_base64(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len().saturating_mul(3) / 4);
-    for (index, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let val = |b: u8| -> Option<u8> {
             match b {
                 b'A'..=b'Z' => Some(b - b'A'),

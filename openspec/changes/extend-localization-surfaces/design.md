@@ -44,10 +44,13 @@ this phase.
 
 ### Plugin strings
 
-Plugins register stable namespaced keys and their fallback text through a
-versioned host contract. The host chooses locale/fallback and sanitizes output;
-plugins do not mutate the host's global Fluent loader or supply terminal escape
-sequences. THE-106 must document the exact version/scope support matrix.
+API 0.6 plugin-visible strings are plugin-selected plain text. The host renders
+the supplied text without looking it up in its catalog or negotiating a locale
+with the plugin, while each surface keeps its existing sanitization and size
+limits. Plugins own their translated text and provide a readable default when
+they lack a translation. Locale-keyed bundles would require a new negotiated API
+version, namespaced keys, explicit fallback, bounded bundle size, and documented
+older-host behavior. Plugins do not mutate the host's global Fluent loader.
 
 ## Runtime invariants
 

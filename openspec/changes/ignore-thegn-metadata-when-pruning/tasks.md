@@ -1,0 +1,3 @@
+- [x] Classify porcelain status so only untracked root `.thegn/` paths are ignored.
+- [x] Preserve dirty path details in prune refusal output.
+- [x] Cover metadata-only and other-untracked plan outcomes with unit tests.

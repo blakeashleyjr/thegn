@@ -9,6 +9,7 @@ fn register_local(db: &Db, repo_root: &str, worktree: &str, branch: &str) {
 
 fn config() -> MergeQueueConfig {
     MergeQueueConfig {
+        gate_sandbox: thegn_core::config::GateSandbox::Off,
         target_branch: "main".into(),
         organize_folders: false,
         conflict_handoff: ConflictHandoff::Notify,
@@ -377,6 +378,7 @@ fn failed_attempt_reservation_prevents_agent_dispatch() {
         DriveActions {
             attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool| {
                 Ok(AttemptOutcome::GateFailed {
+                    base: "target-base".into(),
                     log: "failure".into(),
                 })
             },
@@ -441,6 +443,7 @@ fn failed_conflict_write_falls_back_to_gate_error_and_stops_drain() {
             attempt: |branch: &str, _: &thegn_core::remote::GitLoc, _: bool| {
                 assert_eq!(branch, "feature", "persistence failure aborts later rows");
                 Ok(AttemptOutcome::Conflict {
+                    base: "target-base".into(),
                     paths: vec!["src/a.rs".into()],
                     submodule_conflicts: Vec::new(),
                     driver_refusal: None,
@@ -554,6 +557,7 @@ fn actual_conflict_paths_are_separate_from_submodule_context() {
     for attempts in [0, 2] {
         let (saved, out) = one_outcome(
             Ok(AttemptOutcome::Conflict {
+                base: "target-base".into(),
                 paths: vec!["src/a.rs".into(), "vendor/lib".into()],
                 submodule_conflicts: vec![thegn_core::submodule::SubmoduleConflict {
                     path: "vendor/lib".into(),
@@ -608,6 +612,7 @@ fn gate_and_unreachable_errors_never_become_conflict_paths() {
         ),
         (
             Ok(AttemptOutcome::GateFailed {
+                base: "target-base".into(),
                 log: "compile error".into(),
             }),
             "gate_failed",
@@ -687,6 +692,7 @@ fn infrastructure_hold_stops_after_one_attempt_and_admission_without_spending_bu
                 attempts += 1;
                 assert_eq!(attempts, 1, "hold must not retry the fold");
                 Ok(AttemptOutcome::Conflict {
+                    base: "target-base".into(),
                     paths: vec!["a.rs".into()],
                     submodule_conflicts: vec![],
                     driver_refusal: None,
@@ -767,6 +773,7 @@ fn remote_and_unparseable_locations_hold_before_local_fixer_dispatch() {
                 attempt: |_branch: &str, _location: &thegn_core::remote::GitLoc, _: bool| {
                     attempts += 1;
                     Ok(AttemptOutcome::Conflict {
+                        base: "target-base".into(),
                         paths: vec!["conflict.rs".into()],
                         submodule_conflicts: vec![],
                         driver_refusal: None,
@@ -829,6 +836,7 @@ fn remote_identifier_collision_leaves_local_directory_untouched() {
         DriveActions {
             attempt: |_branch: &str, _location: &thegn_core::remote::GitLoc, _: bool| {
                 Ok(AttemptOutcome::Conflict {
+                    base: "target-base".into(),
                     paths: vec!["conflict.rs".into()],
                     submodule_conflicts: vec![],
                     driver_refusal: None,
@@ -953,6 +961,7 @@ impl AuditFixture {
                     result_oid: None,
                     conflict_paths: None,
                     error_detail: Some(format!("agent fixing ({}/3)", saved.agent_attempts)),
+                    isolated: false,
                 }
             );
         }
@@ -1073,11 +1082,13 @@ impl RetryFailure {
     fn attempt(self) -> AttemptOutcome {
         match self {
             Self::Conflict => AttemptOutcome::Conflict {
+                base: "target-base".into(),
                 paths: vec!["src/conflict.rs".into(), "second.txt".into()],
                 submodule_conflicts: vec![],
                 driver_refusal: None,
             },
             Self::RedGate => AttemptOutcome::GateFailed {
+                base: "target-base".into(),
                 log: "private-red-gate: compilation failed".into(),
             },
         }
@@ -1090,12 +1101,13 @@ impl RetryFailure {
                 Failure::Conflict {
                     paths,
                     submodule_conflicts,
+                    ..
                 },
             ) => {
                 assert_eq!(paths, &["src/conflict.rs", "second.txt"]);
                 assert!(submodule_conflicts.is_empty());
             }
-            (Self::RedGate, Failure::Gate(log)) => {
+            (Self::RedGate, Failure::Gate { log, .. }) => {
                 assert_eq!(log, "private-red-gate: compilation failed")
             }
             _ => panic!("runner must receive original borrowed failure"),
@@ -1370,7 +1382,9 @@ fn unchanged_agent_result_exhausts_only_remaining_budget_for_conflict_and_red_ga
                 assert!(saved.conflict_paths.is_none());
                 assert_eq!(
                     saved.error_detail.as_deref(),
-                    Some("breaks build\nprivate-red-gate: compilation failed")
+                    Some(
+                        "breaks build — untrusted: ran on host, not isolated\nprivate-red-gate: compilation failed"
+                    )
                 );
             }
         }
@@ -1465,6 +1479,7 @@ fn driver_refusal_goes_to_needs_human_without_the_agent() {
             attempt: |branch: &str, _location: &thegn_core::remote::GitLoc, _: bool| {
                 if branch == "refused" {
                     Ok(AttemptOutcome::Conflict {
+                        base: "target-base".into(),
                         paths: vec!["data.txt".into()],
                         submodule_conflicts: Vec::new(),
                         driver_refusal: Some("custom merge driver not run by folds: data.txt (merge=takeours); resolve by hand".into()),

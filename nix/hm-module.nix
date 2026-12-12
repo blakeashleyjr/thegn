@@ -85,7 +85,7 @@ self: {
         description = "OCI image. Empty = host-toolchain mode (bwrap/systemd). Unset (null) = the binary's default.";
       };
       network = lib.mkOption {
-        type = lib.types.nullOr (lib.types.enum ["nat" "host" "none"]);
+        type = lib.types.nullOr (lib.types.enum ["nat" "host" "none" "allowlist"]);
         default = null;
         description = "Sandbox network mode (agents need egress). Unset (null) = the binary's default.";
       };
@@ -398,6 +398,7 @@ self: {
     ui.confirm_delete_project = cfg.uiConfirmDeleteProject;
     ui.confirm_quit = cfg.uiConfirmQuit;
     ui.full_mode_chip = cfg.uiFullModeChip;
+    ui.tab_title_from_terminal = cfg.uiTabTitleFromTerminal;
     ui.dismiss_overlay_on_click_outside = cfg.uiDismissOverlayOnClickOutside;
     ui.sidebar_freeze_sort = cfg.uiSidebarFreezeSort;
     ui.sidebar_nav_skips_collapsed = cfg.uiSidebarNavSkipsCollapsed;
@@ -432,6 +433,7 @@ self: {
     ui.sidebar_group_row_limit = cfg.uiSidebarGroupRowLimit;
     ui.sidebar_group_row_limits = cfg.uiSidebarGroupRowLimits;
     ui.sidebar_batch_group_min = cfg.uiSidebarBatchGroupMin;
+    ui.sidebar_finished_pipeline_days = cfg.uiSidebarFinishedPipelineDays;
     search.max_results = cfg.searchMaxResults;
     search.respect_gitignore = cfg.searchRespectGitignore;
     search.include_hidden = cfg.searchIncludeHidden;
@@ -449,6 +451,7 @@ self: {
     clipboard.remote_dir = cfg.clipboardRemoteDir;
     clipboard.keep_hours = cfg.clipboardKeepHours;
     clipboard.persist_registers = cfg.clipboardPersistRegisters;
+    clipboard.allow_pane_writes = cfg.clipboardAllowPaneWrites;
     loc.enabled = cfg.locEnabled;
     loc.scan_interval_secs = cfg.locScanIntervalSecs;
     loc.max_scan_per_round = cfg.locMaxScanPerRound;
@@ -640,6 +643,8 @@ self: {
     daemon.idle_exit_secs = cfg.daemonIdleExitSecs;
     daemon.lease_grace_secs = cfg.daemonLeaseGraceSecs;
     daemon.stream_gap_window_secs = cfg.daemonStreamGapWindowSecs;
+    daemon.input_hold_quiet_secs = cfg.daemonInputHoldQuietSecs;
+    daemon.input_hold_cap_secs = cfg.daemonInputHoldCapSecs;
     network.mode = cfg.networkMode;
     network.offline_after_failures = cfg.networkOfflineAfterFailures;
     network.recovery_probe_secs = cfg.networkRecoveryProbeSecs;
@@ -876,6 +881,12 @@ in {
       description = "Whether to display the full word for the mode chip. Unset (null) = the binary's default.";
     };
 
+    uiTabTitleFromTerminal = lib.mkOption {
+      type = lib.types.nullOr (lib.types.bool);
+      default = null;
+      description = "Label tabs with the focused pane's terminal title instead of a number. Unset (null) = the binary's default (true).";
+    };
+
     uiDismissOverlayOnClickOutside = lib.mkOption {
       type = lib.types.nullOr (lib.types.bool);
       default = null;
@@ -1082,6 +1093,12 @@ in {
       description = "Loose worktrees sharing a batch token fold into one sidebar row once this many share it; 0 = off. Unset (null) = the binary's default.";
     };
 
+    uiSidebarFinishedPipelineDays = lib.mkOption {
+      type = lib.types.nullOr (lib.types.ints.u32);
+      default = null;
+      description = "Days a finished pipeline stays in the sidebar Pipelines section before it ages out; 0 = never. The worktree is never deleted. Unset (null) = the binary's default.";
+    };
+
     searchMaxResults = lib.mkOption {
       type = lib.types.nullOr (lib.types.ints.unsigned);
       default = null;
@@ -1183,6 +1200,12 @@ in {
       type = lib.types.nullOr (lib.types.bool);
       default = null;
       description = "Keep yanked text in the state database across restarts (default off: registers stay in memory). Unset (null) = the binary's default.";
+    };
+
+    clipboardAllowPaneWrites = lib.mkOption {
+      type = lib.types.nullOr (lib.types.bool);
+      default = null;
+      description = "Allow pane OSC 52 sets to write the outer terminal clipboard (default off; reads remain disabled). Unset (null) = the binary's default.";
     };
 
     locEnabled = lib.mkOption {
@@ -1939,7 +1962,7 @@ in {
     diskScanIntervalSecs = lib.mkOption {
       type = lib.types.nullOr (lib.types.ints.between 0 2678400);
       default = null;
-      description = "Per-worktree size TTL in seconds and the scan pump cadence; the active worktree is measured at most every 120 s. Unset (null) = the binary's default.";
+      description = "Per-worktree size TTL in seconds; the scan pump has a fixed ten-minute quiet backstop. The active worktree is measured at most every 120 s. Unset (null) = the binary's default.";
     };
 
     diskMaxScanPerRound = lib.mkOption {
@@ -2006,6 +2029,18 @@ in {
       type = lib.types.nullOr (lib.types.ints.between 0 315360000);
       default = null;
       description = "Seconds of repeated attach-stream sequence gaps before a pane is ended; 0 never ends it. Unset (null) = the binary's default.";
+    };
+
+    daemonInputHoldQuietSecs = lib.mkOption {
+      type = lib.types.nullOr (lib.types.ints.between 0 315360000);
+      default = null;
+      description = "Seconds without user input before an injected send may enter an unfinished draft. Unset (null) = the binary's default.";
+    };
+
+    daemonInputHoldCapSecs = lib.mkOption {
+      type = lib.types.nullOr (lib.types.ints.between 0 240);
+      default = null;
+      description = "Maximum seconds an injected send can wait for a draft to become quiet. Unset (null) = the binary's default.";
     };
 
     networkOfflineAfterFailures = lib.mkOption {

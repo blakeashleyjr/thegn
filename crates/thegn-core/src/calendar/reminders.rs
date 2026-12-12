@@ -9,7 +9,7 @@
 use chrono::{DateTime, Utc};
 use std::sync::Arc;
 
-use super::{CalEvent, GapPolicy};
+use super::{CalEvent, GapPolicy, event_status_policy};
 
 /// The longest reminder lead that can fire: 28 days, in minutes.
 ///
@@ -134,7 +134,7 @@ where
     let mut out = Vec::new();
     for e in events {
         // A cancelled meeting should not nag.
-        if e.status == super::EventStatus::Cancelled {
+        if !event_status_policy(e.status).reminders_and_next_event {
             continue;
         }
         let Some(start) = e.start.instant_in(home, GapPolicy::ShiftForward) else {
@@ -179,7 +179,7 @@ pub fn next_event(
 ) -> Option<&CalEvent> {
     events
         .iter()
-        .filter(|e| e.status != super::EventStatus::Cancelled)
+        .filter(|e| event_status_policy(e.status).reminders_and_next_event)
         .filter_map(|e| {
             e.start
                 .instant_in(home, GapPolicy::ShiftForward)

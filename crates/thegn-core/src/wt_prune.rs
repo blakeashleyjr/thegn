@@ -11,13 +11,14 @@
 //! 3. [`KeepReason::ProviderSandbox`] — a provider sandbox must be landed or
 //!    taken down explicitly.
 //! 4. [`KeepReason::DetachedHead`] — no branch to prove merged.
-//! 5. [`KeepReason::NotMerged`] — the branch is not an ancestor of the target
-//!    (or Git could not say; unknown is never "merged").
-//! 6. [`KeepReason::NoWork`] — the branch tip equals the target tip (freshly
-//!    cut, never worked), so "merged" proves nothing.
+//! 5. [`KeepReason::NotMerged`] — the branch is neither an ancestor nor an
+//!    enabled patch-equivalent or empty branch (or Git could not say).
+//! 6. [`KeepReason::NoWork`] — the branch tip equals the target tip and the
+//!    cherry-aware mode is disabled.
 //! 7. [`KeepReason::Dirty`] — uncommitted or untracked files.
 //! 8. [`KeepReason::LiveProcess`] — a process has its cwd inside the worktree.
-//! 9. [`KeepReason::LiveSession`] — held by a live session or a queue row.
+//! 9. [`KeepReason::LiveSession`] — held by a live session, active dispatch, or
+//!    explicitly pinned lane.
 
 /// Facts about one worktree, gathered by the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,16 +32,47 @@ pub struct PruneFacts {
     pub is_target_branch: bool,
     /// The branch is an ancestor of the target (unknown counts as `false`).
     pub ancestor_of_target: bool,
+    /// Every unique commit has an equivalent patch in the target.
+    pub patch_equivalent: bool,
+    /// The branch has no commits beyond the target.
+    pub empty: bool,
+    /// Allow patch-equivalent and empty branches in addition to ancestors.
+    pub cherry_enabled: bool,
     /// The branch tip is the very commit the target points at.
     pub tip_equals_target: bool,
-    /// `git status --porcelain` is empty (unknown counts as `false`).
+    /// No user changes remain after ignoring untracked root `.thegn/` files.
     pub tree_clean: bool,
+    /// First path reported as dirty, for explaining a refusal.
+    pub dirty_path: Option<String>,
     /// Pids whose cwd lies inside the worktree.
     pub live_cwd_pids: Vec<u32>,
     /// Held by a running session or an active queue row.
     pub held_by_session: bool,
     /// Bound to a provider sandbox, which prune never destroys.
     pub provider_sandbox: bool,
+}
+
+/// Return the first status path that should keep a worktree from pruning.
+/// Untracked files inside thegn's root metadata directory are disposable state;
+/// every other porcelain entry, including tracked changes under `.thegn/`, is
+/// still dirty.
+pub fn status_dirty_path(status: &str) -> Option<String> {
+    status.lines().find_map(|line| {
+        if line.is_empty() {
+            return None;
+        }
+        let Some((code, path)) = line.split_at_checked(2) else {
+            return Some(line.to_string());
+        };
+        let Some(path) = path.strip_prefix(' ') else {
+            return Some(line.to_string());
+        };
+        if code == "??" && path.starts_with(".thegn/") {
+            None
+        } else {
+            Some(path.to_string())
+        }
+    })
 }
 
 /// Why a worktree is kept.
@@ -83,7 +115,7 @@ impl KeepReason {
             Self::NoWork => "branch tip equals the target (no work on it yet)",
             Self::Dirty => "uncommitted or untracked changes",
             Self::LiveProcess => "a process is running inside it",
-            Self::LiveSession => "held by a live session",
+            Self::LiveSession => "held by a live session or pinned dispatch",
             Self::ProviderSandbox => {
                 "bound to a provider sandbox: `thegn land --release-sandbox` or `thegn env down --worktree <wt>` first (prune never destroys a sandbox)"
             }
@@ -94,7 +126,7 @@ impl KeepReason {
 /// The verdict for one worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PruneDecision {
-    /// Remove the worktree; `delete_branch` also deletes its (merged) branch.
+    /// Remove the worktree; `delete_branch` also deletes its eligible branch.
     Remove {
         delete_branch: bool,
     },
@@ -116,10 +148,10 @@ pub fn decide(f: &PruneFacts) -> PruneDecision {
     if f.branch.as_deref().is_none_or(str::is_empty) {
         return PruneDecision::Keep(DetachedHead);
     }
-    if !f.ancestor_of_target {
+    if !f.ancestor_of_target && !(f.cherry_enabled && (f.patch_equivalent || f.empty)) {
         return PruneDecision::Keep(NotMerged);
     }
-    if f.tip_equals_target {
+    if f.tip_equals_target && !(f.cherry_enabled && f.empty) {
         return PruneDecision::Keep(NoWork);
     }
     if !f.tree_clean {
@@ -179,8 +211,12 @@ mod tests {
             is_primary: false,
             is_target_branch: false,
             ancestor_of_target: true,
+            patch_equivalent: false,
+            empty: false,
+            cherry_enabled: false,
             tip_equals_target: false,
             tree_clean: true,
+            dirty_path: None,
             live_cwd_pids: vec![],
             held_by_session: false,
             provider_sandbox: false,
@@ -194,6 +230,38 @@ mod tests {
             PruneDecision::Remove {
                 delete_branch: true
             }
+        );
+    }
+
+    #[test]
+    fn plan_removes_worktree_with_only_thegn_metadata_untracked() {
+        let status = "?? .thegn/state.json\n?? .thegn/cache/item";
+        let dirty_path = status_dirty_path(status);
+        assert_eq!(dirty_path, None);
+        let mut facts = removable();
+        facts.tree_clean = dirty_path.is_none();
+        facts.dirty_path = dirty_path;
+        assert!(matches!(
+            plan(vec![facts])[0].1,
+            PruneDecision::Remove { .. }
+        ));
+    }
+
+    #[test]
+    fn plan_keeps_worktree_with_other_untracked_file_and_names_it() {
+        let dirty_path = status_dirty_path("?? user-data.txt");
+        assert_eq!(dirty_path.as_deref(), Some("user-data.txt"));
+        assert_eq!(
+            status_dirty_path(" M .thegn/state.json").as_deref(),
+            Some(".thegn/state.json")
+        );
+        let mut facts = removable();
+        facts.tree_clean = dirty_path.is_none();
+        facts.dirty_path = dirty_path;
+        assert_eq!(facts.dirty_path.as_deref(), Some("user-data.txt"));
+        assert_eq!(
+            plan(vec![facts])[0].1,
+            PruneDecision::Keep(KeepReason::Dirty)
         );
     }
 

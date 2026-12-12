@@ -25,6 +25,27 @@ CI SHALL be modeled as a normalized `run → job → step → log` shape behind 
   the capability
 - **THEN** the mutation is refused rather than attempted
 
+#### Scenario: GitLab pipeline creation lacks an explicit ref contract
+
+- **WHEN** a GitLab trigger is requested
+- **THEN** the provider refuses it before any request until the API accepts an
+  explicit validated ref and correctly structured inputs
+- **AND** GitLab does not advertise trigger support to callers
+
+#### Scenario: GitHub workflow trigger support is unknown
+
+- **WHEN** workflow discovery reports only workflow state without trigger evidence
+- **THEN** the workflow is not presented as dispatchable
+- **AND** callers do not infer `workflow_dispatch` support from an active state
+
+#### Scenario: GitLab retry has no eligible jobs or incomplete job evidence
+
+- **WHEN** a failed-or-canceled retry is requested for a GitLab pipeline
+- **AND** the complete job list contains no failed or canceled jobs, or the job
+  evidence is incomplete or contains malformed rows
+- **THEN** the provider refuses the retry before sending the mutation request
+- **AND** a complete successful pipeline is not submitted as a retry
+
 ### Requirement: CI rollup in the panel and statusbar
 
 CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + summary chip) and a statusbar badge that is red on failure, amber while running, and silent when green.
@@ -34,6 +55,22 @@ CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + sum
 - **WHEN** the latest CI run has failures
 - **THEN** the statusbar shows a red CI badge and the panel section reflects the
   failure
+
+#### Scenario: Find CI actions in the command palette
+
+- **WHEN** the user searches the command palette for a CI run action such as
+  trigger, rerun, retry, or cancel
+- **THEN** the CI runs panel is offered as the entry point to the selected run
+  and its available actions
+
+#### Scenario: Trigger the selected workflow from the CI screen
+
+- **WHEN** the user presses `t` on a visible CI run in the panel or CI run list
+- **THEN** the selected run's workflow is triggered for the active worktree
+  using provider defaults
+- **AND** the workflow target remains visible while the action runs
+- **AND** unavailable providers and invalid or unsupported workflows report an
+  error without sending a mutation request
 
 ### Requirement: CI refresh runs off the event loop
 
@@ -75,6 +112,20 @@ optional agent handoff consumes the scan's output and never replaces it.
 - **WHEN** the host fetches runs from `spawn_blocking`
 - **THEN** it calls the provider directly with no `block_on`
 
+### Requirement: CI subprocesses require shared process-tree supervision
+
+CLI-backed CI operations SHALL use the shared bounded subprocess runner. A
+platform without process-tree termination support SHALL refuse the operation
+before spawning a provider process; it MUST NOT fall back to direct-child-only
+termination.
+
+#### Scenario: Process-tree supervision is unavailable
+
+- **WHEN** a CLI-backed CI operation is requested on a platform where the
+  shared runner cannot terminate the complete process tree
+- **THEN** the operation returns an explicit unsupported error before spawn
+- **AND** no provider process is started
+
 ### Requirement: CI run JSON reports degraded provider results
 
 `thegn ci runs --json` SHALL emit a JSON array when the provider returns a
@@ -114,6 +165,48 @@ logs per worktree so the table stays bounded.
   have been cached
 - **THEN** the oldest runs' log rows are evicted on write
 
+### Requirement: CI cache reads require known matching provider context
+
+Run and log cache reads SHALL be treated as current only when the cached
+provider context and the current provider context are both known and equal.
+The provider context SHALL include the authenticated account principal for the
+provider host and project. It MUST use a stable user identity, never a token or
+other credential, so changing accounts invalidates cached run and log data.
+When current context cannot be resolved, cached CI data MAY be exposed only as
+explicitly stale data with provenance; it SHALL NOT suppress refreshes, satisfy
+cache-first API reads, or count as current failure evidence.
+
+#### Scenario: Current provider context is unavailable
+
+- **WHEN** a run or log cache read cannot resolve the current provider context
+- **THEN** the cached row is not accepted as current and any stale presentation
+  identifies its provenance
+
+#### Scenario: Authenticated account changes for the same project
+
+- **WHEN** a user switches to another authenticated account for the same
+  provider host and project
+- **THEN** cached run and log data from the previous account are not current
+
+### Requirement: Asynchronous CI detail fills match the selected run identity
+
+An asynchronous run-detail response SHALL fill a drill only when its worktree,
+run id, branch, head SHA, and provider run attempt match the identity captured
+when that drill was opened or repolled. A response for another head or rerun
+attempt SHALL leave the current drill pending rather than replacing its data.
+
+#### Scenario: The run head changes while detail is in flight
+
+- **WHEN** a detail response has the selected run id and worktree but a
+  different branch or head SHA
+- **THEN** the response is discarded and the selected drill remains pending
+
+#### Scenario: A rerun finishes while detail is in flight
+
+- **WHEN** a detail response has the selected run id, worktree, branch, and
+  head SHA but a different provider attempt
+- **THEN** the response is discarded and the selected drill remains pending
+
 ### Requirement: Log content is redacted before it is stored or leaves the process
 
 CI log text SHALL pass through a single pure redaction chokepoint
@@ -138,6 +231,21 @@ indication that lines were redacted and/or the tail truncated.
 - **WHEN** any code path stores CI log text in the log cache
 - **THEN** it does so via the redaction chokepoint (pinned by a test that no
   other writer exists)
+
+### Requirement: Terminal-facing provider text uses the shared sanitizer
+
+CI run names, branch names, titles, errors, job names, and detail metadata SHALL
+use the shared terminal text sanitizer before terminal output. Metadata shown
+in tabular output SHALL be sanitized as a single line and clipped/padded by
+display cells. Log line breaks and tabs remain intact; existing caret and
+Unicode escape spellings for terminal controls remain stable, and
+bidi/invisible format controls are removed.
+
+#### Scenario: A CI title attempts to add a line or reverse its display
+
+- **WHEN** provider text contains a line control or bidi formatting control
+- **THEN** terminal output keeps its intended row layout and shows no bidi
+  formatting control
 
 ### Requirement: Malformed and oversized CI log input follows one conservative policy
 
@@ -217,3 +325,30 @@ ordinary pane sandboxing, with a recipe in the example config and help.
   it from the picker
 - **THEN** it runs as a plain pane command in the active worktree, and no
   thegn code path interprets or executes workflow definitions itself
+
+### Requirement: GitLab CI is bound to the selected credential generation
+
+Each GitLab client SHALL resolve its credential mode once at construction and
+use that snapshot for all provider calls and cache identity. CLI-managed local
+commands MUST clear inherited `GITLAB_TOKEN`; an explicitly configured token
+that fails resolution MUST refuse every provider request. Configured token
+material MUST NOT appear in cache identity, argv, diagnostics, or logs. Doctor
+output SHALL identify CLI-managed account identity and remote auth placement as
+unverified where the provider cannot attest them.
+
+#### Scenario: A configured token rotates
+
+- **WHEN** a new client is constructed with a different resolved GitLab token
+- **THEN** its cache identity changes without containing either token value
+
+#### Scenario: CLI-managed local auth has an ambient token
+
+- **WHEN** GitLab CI runs in CLI-managed mode while the parent environment has
+  `GITLAB_TOKEN` set
+- **THEN** the local `glab` process receives no `GITLAB_TOKEN` value
+
+#### Scenario: CLI-managed remote placement is selected
+
+- **WHEN** GitLab CI runs through SSH or a managed provider transport
+- **THEN** the report marks remote authentication as unverified and the
+  configured token is never forwarded through a command string

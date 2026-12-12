@@ -156,15 +156,17 @@ impl std::fmt::Display for RecurError {
 /// the spelling every calendar tool already speaks, and one a shell plugin can
 /// emit by hand. A JSON object with twelve `by_*` arrays would be neither.
 impl schemars::JsonSchema for RRule {
-    fn schema_name() -> String {
-        "RRule".to_string()
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "RRule".into()
     }
-    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         // Serialized as the RFC 5545 string, not as the struct's fields.
-        let mut schema = generator.subschema_for::<String>().into_object();
-        schema.metadata().description =
-            Some("RFC 5545 RRULE value, e.g. `FREQ=WEEKLY;BYDAY=MO`".to_string());
-        schemars::schema::Schema::Object(schema)
+        let mut schema = generator.subschema_for::<String>();
+        let _previous_description = schema.insert(
+            "description".to_string(),
+            serde_json::Value::from("RFC 5545 RRULE value, e.g. `FREQ=WEEKLY;BYDAY=MO`"),
+        );
+        schema
     }
 }
 

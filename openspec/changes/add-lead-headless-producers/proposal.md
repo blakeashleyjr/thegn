@@ -1,5 +1,9 @@
 # Lead headless producers
 
+The producer implementation is present, but its live no-window wake and lease
+handoff have not been verified. Treat this as source-backed behavior until the
+pending live check in `tasks.md` is completed.
+
 ## Why
 
 Rules fired only while a UI was open, so a Lead with no window saw nothing.

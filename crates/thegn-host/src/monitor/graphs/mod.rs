@@ -4,6 +4,7 @@
 use crate::chrome;
 use crate::seg::{self, Line, Tok};
 use std::cell::RefCell;
+use termwiz::cell::{Cell, Intensity, Underline};
 use termwiz::color::ColorAttribute;
 use thegn_core::termcaps::ColorDepth;
 use thegn_core::theme::{Band, Palette, RampId, SeriesRole, band_of};
@@ -13,12 +14,18 @@ mod graph;
 mod heatmap;
 mod minicore;
 mod mirrored;
+mod scatter;
 mod spark;
 mod stacked;
 
 thread_local! {
     static GRAPH_OUT: RefCell<GraphOut> = RefCell::new(GraphOut::default());
     static PALETTE: RefCell<(u64, Option<Palette>)> = const { RefCell::new((u64::MAX, None)) };
+    /// The history graph's resolved colours, keyed by palette generation, ramp
+    /// and colour depth. Resolving a ramp builds contrast-blended colour
+    /// strings, which dominated the steady-state allocation cost of a repaint.
+    static HISTORY_RESOLVED: RefCell<Option<(u64, RampId, ColorDepth, Resolved)>> =
+        const { RefCell::new(None) };
 }
 
 /// Use one cloned palette per thread and palette generation for graph paints.
@@ -162,6 +169,76 @@ impl Resolved {
         });
         style
     }
+
+    fn emit_surface(
+        &self,
+        cells: &CellBuf,
+        rect: crate::compositor::Rect,
+        surface: &mut termwiz::surface::Surface,
+        pad_bg: ColorAttribute,
+    ) {
+        let (surface_cols, surface_rows) = surface.dimensions();
+        let cols = rect
+            .cols
+            .min(cells.width())
+            .min(surface_cols.saturating_sub(rect.x));
+        let rows = rect
+            .rows
+            .min(cells.height())
+            .min(surface_rows.saturating_sub(rect.y));
+        // Attribute sets are built once per distinct style and reused across
+        // every cell and row: termwiz boxes colour state, so rebuilding or
+        // mutating one per style change allocated on every row and broke the
+        // steady-state allocation budget.
+        const KNOWN: usize = 12;
+        let build = |style: Style| {
+            let mut attrs = termwiz::cell::CellAttributes::default();
+            attrs
+                .set_foreground(style.fg)
+                .set_background(style.bg.unwrap_or(pad_bg))
+                .set_intensity(if style.bold {
+                    Intensity::Bold
+                } else {
+                    Intensity::Normal
+                })
+                .set_italic(false)
+                .set_underline(Underline::None);
+            attrs
+        };
+        let mut known: [Option<(Style, termwiz::cell::CellAttributes)>; KNOWN] = Default::default();
+        let mut lines = surface.screen_cells();
+        for row in 0..rows {
+            let Some(dest_row) = lines.get_mut(rect.y + row) else {
+                break;
+            };
+            for col in 0..cols {
+                let Some(cell) = cells.get(col, row) else {
+                    break;
+                };
+                let style = self.cell(*cell);
+                let index = known
+                    .iter()
+                    .position(|entry| entry.as_ref().is_none_or(|(known, _)| *known == style))
+                    .unwrap_or(KNOWN - 1);
+                if known[index]
+                    .as_ref()
+                    .is_none_or(|(known, _)| *known != style)
+                {
+                    known[index] = Some((style, build(style)));
+                }
+                let Some((_, attrs)) = &known[index] else {
+                    continue;
+                };
+                let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
+                let mut encoded = [0; 4];
+                let text = ch.encode_utf8(&mut encoded);
+                let dest = &mut dest_row[rect.x + col];
+                if dest.attrs() != attrs || dest.str() != text {
+                    *dest = Cell::new(ch, attrs.clone());
+                }
+            }
+        }
+    }
 }
 
 /// Reusable raster and emitted rows.
@@ -254,33 +331,41 @@ pub(crate) fn paint_history_graph(
     GRAPH_OUT.with(|scratch| {
         let mut out = scratch.borrow_mut();
         with_palette(|palette| {
-            graph::paint_graph(
-                &mut out,
-                graph::GraphPaint {
-                    kind: graph::GraphKind::Area,
-                    vals: values,
-                    lo: None,
-                    w: rect.cols,
-                    h: rect.rows,
-                    paint: Paint::Ramp {
-                        id: ramp,
-                        warn: 0.7,
-                        crit: 0.9,
-                    },
-                },
-                palette,
-            );
+            out.cells.reset(rect.cols, rect.rows);
+            thegn_core::viz_raster::area(values, table(), &mut out.cells);
+            let generation = chrome::palette_generation();
+            let depth = crate::caps::color_depth();
+            HISTORY_RESOLVED.with(|cached| {
+                let mut cached = cached.borrow_mut();
+                let fresh = cached
+                    .as_ref()
+                    .is_some_and(|(g, r, d, _)| *g == generation && *r == ramp && *d == depth);
+                if !fresh {
+                    *cached = Some((
+                        generation,
+                        ramp,
+                        depth,
+                        Resolved::new(
+                            palette,
+                            Paint::Ramp {
+                                id: ramp,
+                                warn: 0.7,
+                                crit: 0.9,
+                            },
+                            depth,
+                        ),
+                    ));
+                }
+                if let Some((_, _, _, resolved)) = cached.as_ref() {
+                    resolved.emit_surface(
+                        &out.cells,
+                        rect,
+                        surface,
+                        chrome::theme_color(chrome::slot_rgb(palette, crate::chrome::S::Panel)),
+                    );
+                }
+            });
         });
-        for (row, line) in out.lines.iter().enumerate() {
-            crate::seg::draw_line(
-                surface,
-                rect.x,
-                rect.y + row,
-                rect.cols,
-                line,
-                crate::seg::Tok::Slot(crate::chrome::S::Panel),
-            );
-        }
     });
 }
 
@@ -405,6 +490,7 @@ fn palette_resolution_count() -> usize {
 #[cfg(test)]
 fn reset_palette_cache() {
     PALETTE.with(|cached| *cached.borrow_mut() = (u64::MAX, None));
+    HISTORY_RESOLVED.with(|cached| *cached.borrow_mut() = None);
     PALETTE_RESOLUTIONS.with(|count| count.set(0));
 }
 

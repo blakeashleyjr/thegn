@@ -335,6 +335,20 @@ impl VercelClient {
     /// `base` is admitted by `validate_api_base` (https, or http on loopback;
     /// no userinfo, query or fragment).
     pub fn new(base: &str, token: VercelToken, scope: Scope) -> Result<Self> {
+        Self::new_with_http_client(base, token, scope, provider_http_client())
+    }
+
+    /// Construct a client with an explicitly configured HTTP client.
+    ///
+    /// This is public for integration-test harnesses that need to isolate
+    /// loopback requests from ambient proxy configuration.
+    #[doc(hidden)]
+    pub fn new_with_http_client(
+        base: &str,
+        token: VercelToken,
+        scope: Scope,
+        http: reqwest::Client,
+    ) -> Result<Self> {
         let validated = validate_api_base(base)?;
         let authority = authority_key(&validated)?;
         let base = url::Url::parse(&validated).map_err(|_| anyhow!("invalid provider api_base"))?;
@@ -348,7 +362,7 @@ impl VercelClient {
             authority,
             token,
             scope,
-            http: provider_http_client(),
+            http,
             token_kind,
             interactive_hosts: Vec::new(),
         })

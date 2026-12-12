@@ -200,6 +200,12 @@ mode = "tabs"
 [git]
 override_gpg = true
 
+# Landing now requires either an executable gate or a matching trusted
+# attestation. Keep this general smoke fixture's successful land paths explicit.
+[merge_queue]
+gate_command = "true"
+gate_sandbox = "off"
+
 # Lifecycle hooks (THE-19): exercise successful setup and make one teardown
 # intentionally veto until --force is supplied. These markers stay in the
 # throwaway repo/worktrees and never touch the checkout that runs smoke.
@@ -327,7 +333,7 @@ check "config set of a valid key survives a pre-existing bad value elsewhere" \
 
 # Model proxy (THE-58): opt-in and additive — disabled by default, nothing runs.
 check "model proxy is disabled by default" \
-  "'$SZ' proxy status --json | grep -q '\"enabled\":false'"
+  "'$SZ' proxy status --json | python3 -c 'import json,sys; s=json.load(sys.stdin); p=s[\"tgproxy\"]; status=s[\"tgproxy_status\"]; assert s[\"enabled\"] is False; assert (p is None and \"not installed\" in status and \"cargo install --path crates/thegn-proxy\" in status) or (p is not None and status == p), s'"
 # SecretRef-only key custody: a raw literal api_key must fail `config validate`.
 check "config validate rejects a raw-literal model_proxy api_key" \
   "D=\$(mktemp -d); mkdir -p \"\$D/thegn\"; printf '[model_proxy]\nenabled = true\n\n[[model_proxy.providers]]\nname = \"x\"\nkind = \"openai\"\nbase_url = \"https://x\"\napi_key = \"sk-raw-literal\"\n' > \"\$D/thegn/config.toml\"; ! XDG_CONFIG_HOME=\"\$D\" '$SZ' config validate >/dev/null 2>&1"
@@ -583,17 +589,18 @@ check "list runs without error" \
 check "recent runs without error" \
   "'$SZ' recent >/dev/null 2>&1"
 
-# ci log is cache-first (OpenSpec add-ci-logs-and-autofix task 19): a seeded
-# cache row is served with no provider, re-redacted on read, and a miss never
-# claims a cache source. WT comes from mktemp and contains no single quote.
+# ci log cache rows are bound to the provider context they were captured for
+# (THE-543): with no provider known for this worktree, a seeded row is never
+# served, a credential in it never leaks, and a miss never claims a cache
+# source. WT comes from mktemp and contains no single quote.
 if command -v sqlite3 >/dev/null 2>&1; then
   CIDB="$XDG_STATE_HOME/thegn/thegn.db"
   CIHEAD="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   sqlite3 "$CIDB" "INSERT OR REPLACE INTO ci_log_cache (worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted, fetched_at) VALUES ('$WT', '7101', '7202', 'build', '$CIHEAD', 'smoke cached failure line' || char(10) || 'token=smoke-secret-value' || char(10), 0, 2, $(date +%s))"
-  check "ci log --json serves a cached entry with no provider" \
-    "'$SZ' ci log 7101 7202 --worktree '$WT' --json | grep -q '\"source\":\"cache\"'"
-  check "ci log prints the cached text" \
-    "'$SZ' ci log 7101 7202 --worktree '$WT' | grep -q 'smoke cached failure line'"
+  check "ci log withholds a cached entry when no provider context is known" \
+    "! '$SZ' ci log 7101 7202 --worktree '$WT' --json 2>/dev/null | grep -q '\"source\":\"cache\"'"
+  check "ci log does not print unbound cached text" \
+    "! '$SZ' ci log 7101 7202 --worktree '$WT' 2>/dev/null | grep -q 'smoke cached failure line'"
   check "ci log re-redacts a cached credential on read" \
     "! '$SZ' ci log 7101 7202 --worktree '$WT' --json | grep -q 'smoke-secret-value'"
   check "ci log never reports a cache source for an uncached job" \
@@ -977,6 +984,31 @@ check "merge drain lands the clean branch" \
 # No pipe into `grep -q` here: under pipefail it can exit at the first match and fail the check through git's SIGPIPE.
 check "drain advanced the target to include the branch's commit" \
   "[[ -n \"\$(git -C '$R' log --oneline --grep='smoke merge change')\" ]]"
+# Prove the shipped defaults can queue and land a branch without any config
+# file or gate command. Use separate config/state roots so the earlier seeded
+# smoke config and merge rows cannot affect this acceptance case.
+DEFAULT_CONFIG="$TMP/default-config"
+DEFAULT_STATE="$TMP/default-state"
+DEFAULT_WT="$TMP/default-merge-wt"
+default_config_thegn() {
+  env XDG_CONFIG_HOME="$DEFAULT_CONFIG" XDG_STATE_HOME="$DEFAULT_STATE" "$@"
+}
+git -C "$R" worktree add -qb smoke-default-merge "$DEFAULT_WT" main
+echo default >"$DEFAULT_WT/default-merge.txt"
+git -C "$DEFAULT_WT" add default-merge.txt
+git -C "$DEFAULT_WT" commit -q -m "smoke default merge"
+check "default-config merge add queues without a config file" \
+  "default_config_thegn '$SZ' merge add '$DEFAULT_WT' | grep -q 'queued'"
+# Queue admission succeeds, then integration must fail closed without a gate
+# command or a matching trusted attestation, leaving the target untouched.
+set +e
+default_integrate_out="$(default_config_thegn "$SZ" integrate --yes 2>&1)"
+default_integrate_rc=$?
+set -e
+check "default-config integrate holds without a gate or trusted attestation" \
+  "[[ \$default_integrate_rc -ne 0 ]] && grep -q 'requires a matching trusted attestation' <<<\"\$default_integrate_out\""
+check "default-config integrate did not advance the target" \
+  "[[ -z \"\$(git -C '$R' log --oneline --grep='smoke default merge')\" ]]"
 # organize_folders + on_landed = "expire" are on by default: a clean land KEEPS
 # the merged worktree and its branch, filed into merged_folder, until the
 # merged_ttl_secs grace period is up. The worktree directory holds gitignored
@@ -1270,7 +1302,10 @@ echo hi >"$GP/smoke-gate.txt"
 git -C "$GP" add -A && git -C "$GP" commit -q -m "smoke gate change"
 "$SZ" merge add "$GP" >/dev/null 2>&1
 AGENT_MARK="$XDG_STATE_HOME/agent-fired"
+# gate_sandbox=off: this checks the host gate's spawn error; the sealed default
+# would hold the row when no container runtime is present.
 GATE_DRAIN_OUTPUT="$("$SZ" --set merge_queue.gate_on=true \
+  --set merge_queue.gate_sandbox=off \
   --set merge_queue.gate_command=definitely-not-a-real-binary \
   --set merge_queue.conflict_handoff=agent \
   --set "merge_queue.agent_command=touch $AGENT_MARK" \
@@ -1287,12 +1322,14 @@ check "merge list shows the run's effective target" \
   "'$SZ' merge list | grep -q '$GB'"
 # Per-repo `[merge_queue]`: the whole table used to be global-only, so a repo
 # whose gate or integration branch differed from the user's defaults could only
-# be handled with `--set` flags on every invocation.
+# be handled with `--set` flags on every invocation. THE-515: a trusted overlay
+# must carry an explicit absolute `repo_path`; basename-only blocks are refused.
 WSLUG="$(basename "$R")"
 cat >>"$XDG_CONFIG_HOME/thegn/config.toml" <<EOF
 
-[workspace.$WSLUG.merge_queue]
-target_branch = "smoke-target"
+[workspace.$WSLUG]
+repo_path = "$R"
+merge_queue.target_branch = "smoke-target"
 EOF
 check "a [workspace.<slug>] block refines merge_queue for that repo" \
   "[[ \$('$SZ' config explain merge_queue.target_branch --repo '$R' --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"value\"])') == 'smoke-target' ]]"
@@ -2333,11 +2370,9 @@ cgate_out="$($SZ dispatch put linear:SMOKE-6 "$CWT" claude --stage smoke-chunk -
 cgate_rc=$?
 set -e
 cgate_ok=1
-[[ $cgate_rc -ne 0 ]] && grep -q 'chunk scope gate refused' <<<"$cgate_out" || cgate_ok=0
-grep -q 'collides with' <<<"$cgate_out" || cgate_ok=0
-grep -q 'active row' <<<"$cgate_out" || cgate_ok=0
-# The atomic admission message no longer advertises --force; it names the pair.
-grep -q 'chunk-2.md vs chunk-1:' <<<"$cgate_out" || cgate_ok=0
+[[ $cgate_rc -ne 0 ]] && grep -q 'chunk scope admission was refused' <<<"$cgate_out" || cgate_ok=0
+grep -q 'chunk-2.md' <<<"$cgate_out" || cgate_ok=0
+grep -q "row $CA_ROW" <<<"$cgate_out" || cgate_ok=0
 check "dispatch put --chunk refuses an overlapping ACTIVE sibling" \
   "[[ $cgate_ok -eq 1 ]]"
 check "dispatch put --chunk --force overrides the gate and says so" \
@@ -2347,7 +2382,9 @@ cafter_out="$($SZ dispatch put linear:SMOKE-6 "$CWT" claude --stage smoke-chunk 
 cafter_rc=$?
 set -e
 cafter_ok=1
-[[ $cafter_rc -ne 0 ]] && grep -q 'after chunk-1 is not done' <<<"$cafter_out" || cafter_ok=0
+[[ $cafter_rc -ne 0 ]] && grep -q 'chunk scope admission was refused' <<<"$cafter_out" || cafter_ok=0
+grep -q 'chunk-3.md' <<<"$cafter_out" || cafter_ok=0
+grep -q "row $CA_ROW" <<<"$cafter_out" || cafter_ok=0
 check "an after: chunk whose prerequisite is not done is refused" \
   "[[ $cafter_ok -eq 1 ]]"
 # Finishing chunk-1 (done) flips the after-gate open — the normal pipeline
@@ -2403,10 +2440,9 @@ if command -v curl >/dev/null 2>&1; then
     --issue linear:SMOKE-FAILED-OPEN --worktree "$R" --json 2>&1)"
   failed_stage_rc=$?
   set -e
-  failed_stage_row="$(sed -n 's/.*dispatch \([0-9][0-9]*\) failed.*/\1/p' <<<"$failed_stage_out" | head -1)"
+  failed_stage_row="$(sed -n 's/.*dispatch \([0-9][0-9]*\) session open did not complete.*/\1/p' <<<"$failed_stage_out" | head -1)"
   failed_stage_ok=1
   [[ $failed_stage_rc -ne 0 && -n $failed_stage_row ]] || failed_stage_ok=0
-  grep -q 'unknown configured agent' <<<"$failed_stage_out" || failed_stage_ok=0
   "$SZ" dispatch list --json | grep -Eq \
     "\{[^}]*\"id\":$failed_stage_row,[^}]*\"status\":\"failed\"" || failed_stage_ok=0
   check "a failed stage session open names and closes its roster row" \
@@ -2439,8 +2475,16 @@ if command -v curl >/dev/null 2>&1; then
   fi
   check "stage worker exits cleanly after committing and reporting" \
     "[[ $live_stage_exit_ok -eq 1 ]]"
-  check "stage worker's artifact is tracked and its report verifies" \
-    "'$SZ' dispatch verify '$live_stage_row' --json | grep -q '\"ok\":true'"
+  set +e
+  live_stage_verify_out="$("$SZ" dispatch verify "$live_stage_row" --json 2>&1)"
+  live_stage_verify_rc=$?
+  set -e
+  check "stage worker artifact is tracked and report verifies without trusted attestation" \
+    "[[ -f '$R/$live_stage_artifact' ]] && git -C '$R' ls-files --error-unmatch '$live_stage_artifact' >/dev/null 2>&1 && \
+     [[ \$live_stage_verify_rc -eq 2 ]] && grep -q '\"ok\":false' <<<\"\$live_stage_verify_out\" && \
+     grep -q '\"report_present\":true' <<<\"\$live_stage_verify_out\" && \
+     grep -q '\"report_gate_valid\":true' <<<\"\$live_stage_verify_out\" && \
+     grep -q 'trusted_gate' <<<\"\$live_stage_verify_out\" && grep -q 'worker_gate_claim' <<<\"\$live_stage_verify_out\""
   set +e
   live_untrusted_done_out="$("$SZ" dispatch set-status "$live_stage_row" "done" 2>&1)"
   live_untrusted_done_rc=$?
@@ -2611,17 +2655,20 @@ check "migration honors THEGN_NO_MIGRATE" \
 rm -rf "$MIG"
 
 # --- release channels (stable vs dev) -------------------------------------
-# The smoke run above is dev-channel; here we assert the STABLE channel refuses
-# the experimental verbs and clamps the experimental config toggles.
+# The smoke run above is dev-channel; here we assert graduated host inventory,
+# the dev-only Lead refusal, and stable-channel config behavior.
 echo "release channels:"
-check "stable channel refuses an experimental verb (host)" \
-  "! env THEGN_CHANNEL=stable '$SZ' host list >/dev/null 2>&1"
-check "the refusal names the dev channel" \
-  "{ env THEGN_CHANNEL=stable '$SZ' host list 2>&1 || true; } | grep -q 'dev-channel feature'"
-check "dev channel allows the same verb" \
+check "stable channel allows the graduated host inventory" \
+  "env THEGN_CHANNEL=stable '$SZ' host list >/dev/null 2>&1"
+check "stable channel refuses the dev-only Lead command and names the channel" \
+  "set +e; out=\$(env THEGN_CHANNEL=stable '$SZ' lead status 2>&1); rc=\$?; set -e; \
+   [[ \$rc -eq 1 ]] && grep -q 'dev-channel feature' <<<\"\$out\""
+check "dev channel allows the Lead command" \
+  "env THEGN_CHANNEL=dev '$SZ' lead status >/dev/null 2>&1"
+check "dev channel allows the graduated host inventory" \
   "env THEGN_CHANNEL=dev '$SZ' host list >/dev/null 2>&1"
-check "doctor reports the stable channel, the remote gate off, and remote as partly stable" \
-  "env THEGN_CHANNEL=stable '$SZ' doctor --json | grep -q '\"channel\": \"stable\"' && env THEGN_CHANNEL=stable '$SZ' doctor --json | sed -n '/\"features\"/,/}/p' | grep -q '\"remote\": false' && env THEGN_CHANNEL=stable '$SZ' doctor | grep -q '^  remote .*partly stable: stable = ssh/mosh'"
+check "doctor reports stable remote support and the safe loopback transport" \
+  "env THEGN_CHANNEL=stable '$SZ' doctor --json | grep -q '\"channel\": \"stable\"' && env THEGN_CHANNEL=stable '$SZ' doctor --json | sed -n '/\"features\"/,/}/p' | grep -q '\"remote\": true' && env THEGN_CHANNEL=stable '$SZ' doctor | grep -q '^  remote        safe-loopback (direct)'"
 check "doctor reports the dev channel + dev-only remote extras on" \
   "env THEGN_CHANNEL=dev '$SZ' doctor --json | sed -n '/\"features\"/,/}/p' | grep -q '\"remote\": true'"
 # The provider-seams registry: every configured seam reports a probe, and
@@ -2634,8 +2681,8 @@ check "plugin list is empty-clean and check passes with no plugins" \
   "'$SZ' plugin list | grep -q 'no plugins configured' && '$SZ' plugin check | grep -q 'plugins: ok'"
 CHCFG="$TMP/channel.toml"
 printf '[observe]\nenabled = true\n' >"$CHCFG"
-check "stable honours observe toggles" \
-  "env THEGN_CHANNEL=stable '$SZ' --config '$CHCFG' config show | grep -A1 '^\[observe\]' | grep -q 'enabled = true'"
+check "stable clamps observe toggles" \
+  "env THEGN_CHANNEL=stable '$SZ' --config '$CHCFG' config show | grep -A1 '^\[observe\]' | grep -q 'enabled = false'"
 check "dev honours the same toggles" \
   "env THEGN_CHANNEL=dev '$SZ' --config '$CHCFG' config show | grep -A1 '^\[observe\]' | grep -q 'enabled = true'"
 

@@ -2,7 +2,7 @@
 //! (`[env.<name>]`). An environment bundles a *placement* (where a worktree's
 //! processes run — local / ssh / k8s / provider), a sandbox *isolation* overlay,
 //! and a *data* mode. Selection layers worktree → workspace → repo `.thegn.*`
-//! → global `[sandbox] default_env` → the implicit `default`.
+//! → branch-aware `[sandbox] main_env`/`default_env` → implicit `default`.
 
 use crate::agent::{ProvisionState, ProvisionStepView};
 use crate::egress_admit::EgressSteps;
@@ -47,6 +47,9 @@ pub enum Action {
         /// Apply to the whole workspace (repo) instead of just this worktree.
         #[arg(long)]
         workspace: bool,
+        /// Skip the confirmation when a workspace selection affects existing worktrees.
+        #[arg(long, requires = "workspace")]
+        yes: bool,
         #[command(flatten)]
         target: super::target::WorktreeTarget,
     },
@@ -54,6 +57,9 @@ pub enum Action {
     Clear {
         #[arg(long)]
         workspace: bool,
+        /// Skip the confirmation when a workspace selection affects existing worktrees.
+        #[arg(long, requires = "workspace")]
+        yes: bool,
         #[command(flatten)]
         target: super::target::WorktreeTarget,
     },
@@ -238,9 +244,14 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
         Action::Set {
             name,
             workspace,
+            yes,
             target,
-        } => set(cfg, &name, target.get(), workspace),
-        Action::Clear { workspace, target } => set(cfg, "", target.get(), workspace),
+        } => set(cfg, &name, target.get(), workspace, yes),
+        Action::Clear {
+            workspace,
+            yes,
+            target,
+        } => set(cfg, "", target.get(), workspace, yes),
         Action::Up {
             target,
             shell_ready,
@@ -750,7 +761,11 @@ fn test(cfg: &Config, name: &str) -> Result<()> {
 /// worktree's resolved env, or explain why not.
 fn api_provider(cfg: &Config, worktree: Option<String>) -> Result<thegn_svc::provider::Provider> {
     use thegn_svc::provider::{DaytonaProvider, Provider, SpritesProvider};
+    let diagnostic_worktree = worktree.clone();
     let env = resolve_for(cfg, worktree)?;
+    if let Some(reason) = env.placement.transport_refusal() {
+        anyhow::bail!("{reason}");
+    }
     let envc = cfg
         .env
         .get(&env.name)
@@ -855,7 +870,11 @@ fn api_provider(cfg: &Config, worktree: Option<String>) -> Result<thegn_svc::pro
                 _ => String::new(),
             };
             crate::provider_factory::vercel_provider_for(pc, &id)
-                .map(Provider::Vercel)
+                .map(|provider| {
+                    Provider::Vercel(
+                        provider.with_worktree(diagnostic_worktree.clone().unwrap_or_default()),
+                    )
+                })
                 .ok_or_else(|| vercel_token_error(pc))
         }
         other => anyhow::bail!(
@@ -1138,6 +1157,27 @@ fn lifecycle(cfg: &Config, worktree: Option<String>, action: Lifecycle) -> Resul
                     .into_owned();
                 return down_provider(cfg, &env, &p.id, &wt, opts);
             }
+            if let thegn_core::placement::Placement::Ssh(_) = &env.placement {
+                if opts.mode == DownMode::Stop {
+                    anyhow::bail!(
+                        "env down --stop cannot park SSH worktrees; {} is {}",
+                        env.name,
+                        env.placement.label()
+                    );
+                }
+                let wt = super::resolve_worktree(worktree)
+                    .to_string_lossy()
+                    .into_owned();
+                let loc = GitLoc::for_worktree_op(Path::new(&wt), "env down")
+                    .map_err(anyhow::Error::msg)?;
+                if let GitLoc::Remote {
+                    ssh: remote_ssh,
+                    path,
+                } = loc
+                {
+                    return down_ssh(cfg, &env, &wt, &remote_ssh, &path);
+                }
+            }
             if opts.mode == DownMode::Stop {
                 anyhow::bail!(
                     "env down --stop parks provider sandboxes; {} is {}",
@@ -1151,6 +1191,61 @@ fn lifecycle(cfg: &Config, worktree: Option<String>, action: Lifecycle) -> Resul
             outln!("env {} is down", env.name);
         }
     }
+    Ok(())
+}
+
+/// Pull an SSH worktree's commits back, then remove its remote directory and
+/// clear the recorded location so the next `env up` can seed it again.
+fn down_ssh(
+    cfg: &Config,
+    env: &thegn_core::env::Environment,
+    wt: &str,
+    ssh: &thegn_core::remote::SshTarget,
+    path: &str,
+) -> Result<()> {
+    let (report, dirty) = crate::provider_git::pull_back_ssh(cfg, wt, &env.name, ssh, path)?;
+    outln!("pull-back: {}", report.summary());
+    if dirty != Some(0) {
+        let reason = match dirty {
+            Some(count) => format!("it has {count} uncommitted or untracked path(s)"),
+            None => "its uncommitted state could not be checked".to_string(),
+        };
+        anyhow::bail!(
+            "env down: remote worktree kept at {path}; {reason}. Commit or remove the changes before retrying"
+        );
+    }
+    match report.outcome {
+        crate::provider_git::PullOutcome::UpToDate
+        | crate::provider_git::PullOutcome::FastForwarded { .. } => {}
+        crate::provider_git::PullOutcome::Diverged { .. }
+        | crate::provider_git::PullOutcome::LocalDirty { .. } => {
+            anyhow::bail!(
+                "env down: remote worktree kept at {path}; resolve the pull-back before retrying"
+            )
+        }
+    }
+    if let Err(error) =
+        crate::worktree_lifecycle::reap_ssh_worktree_sessions_with_program(ssh, path, "ssh")
+    {
+        msg::warn(&format!(
+            "could not reap remote SSH sessions for {path}: {error}"
+        ));
+    }
+    let transport = crate::ssh_seed::SshSeed::new(ssh.clone());
+    let removed = transport.remove_worktree(path)?;
+    let db = Db::open().context("open the state DB to clear the removed SSH worktree location")?;
+    db.set_worktree_location(wt, "local")
+        .with_context(|| format!("clear the removed SSH worktree location for {wt}"))?;
+    let recorded = db.location_for(wt)?;
+    anyhow::ensure!(
+        recorded.as_deref() == Some("local"),
+        "env down: removed {path}, but could not record {wt} as local"
+    );
+    outln!(
+        "env {} is down; remote worktree directory {}",
+        env.name,
+        if removed { "removed" } else { "already absent" }
+    );
     Ok(())
 }
 
@@ -1872,6 +1967,9 @@ fn sshfs(env: &thegn_core::env::Environment, mount: bool) -> Result<()> {
 /// Forward a port from the resolved environment to localhost (foreground).
 fn forward(cfg: &Config, worktree: Option<String>, spec: &str) -> Result<()> {
     let env = resolve_for(cfg, worktree)?;
+    if let Some(reason) = env.placement.transport_refusal() {
+        anyhow::bail!("{reason}");
+    }
     let Some(argv) = env.placement.port_forward_argv(spec) else {
         anyhow::bail!(
             "env {} ({}) does not support port forwarding",
@@ -1911,6 +2009,40 @@ fn pull(cfg: &Config, worktree: Option<String>) -> Result<()> {
                 == thegn_core::config::EnvProviderKind::Vercel
             {
                 crate::vercel_pull_marker::clear_for_worktree(cfg, &wt);
+            }
+            Ok(())
+        }
+        thegn_core::placement::Placement::AgentOnly { .. } => {
+            anyhow::bail!(
+                "{}",
+                env.placement
+                    .transport_refusal()
+                    .map(|reason| reason.to_string())
+                    .unwrap_or_default()
+            );
+        }
+        thegn_core::placement::Placement::Ssh(ssh) => {
+            let loc = thegn_core::remote::GitLoc::for_worktree_op(Path::new(&wt), "env pull")
+                .map_err(anyhow::Error::msg)?;
+            let thegn_core::remote::GitLoc::Remote { path, .. } = loc else {
+                outln!(
+                    "nothing to pull: {} has no recorded remote worktree",
+                    env.name
+                );
+                return Ok(());
+            };
+            let (report, dirty) = crate::provider_git::pull_back_ssh(
+                cfg,
+                &wt,
+                &env.name,
+                &crate::ssh_seed::ssh_target(ssh),
+                &path,
+            )?;
+            outln!("{}", report.summary());
+            if let Some(count) = dirty.filter(|count| *count > 0) {
+                msg::warn(&format!(
+                    "SSH worktree has {count} uncommitted or untracked path(s); they remain on the remote"
+                ));
             }
             Ok(())
         }
@@ -2019,6 +2151,9 @@ fn list(cfg: &Config, json: bool) -> Result<()> {
             }
             thegn_core::config::PlacementMode::Provider => {
                 format!(" ({}:{})", e.provider.provider, e.provider.id)
+            }
+            thegn_core::config::PlacementMode::AgentOnly => {
+                format!(" (worker provider {})", e.provider.provider)
             }
         };
         let mark = if name == default { " *" } else { "" };
@@ -2174,7 +2309,7 @@ fn env_isolation(
 ) -> Option<thegn_core::capabilities::IsolationClass> {
     use thegn_core::placement::Placement;
     match env.placement {
-        Placement::Provider(_) | Placement::K8s(_) => Some(
+        Placement::Provider(_) | Placement::K8s(_) | Placement::AgentOnly { .. } => Some(
             thegn_core::capabilities::Capabilities::from_parts(
                 thegn_core::sandbox::Backend::None,
                 &env.placement,
@@ -2202,7 +2337,24 @@ fn env_isolation(
     }
 }
 
-fn set(cfg: &Config, name: &str, worktree: Option<String>, workspace: bool) -> Result<()> {
+fn set(
+    cfg: &Config,
+    name: &str,
+    worktree: Option<String>,
+    workspace: bool,
+    yes: bool,
+) -> Result<()> {
+    if !name.is_empty() {
+        thegn_core::identity::validate_path_identity_name(name, "execution env name", false)
+            .map_err(anyhow::Error::new)?;
+        if name.trim().is_empty() {
+            anyhow::bail!(
+                "execution env name must not be empty (use `thegn env clear` to clear it)"
+            );
+        }
+        thegn_core::identity::validate_path_identity_name(name.trim(), "execution env name", false)
+            .map_err(anyhow::Error::new)?;
+    }
     let name = name.trim();
     if !name.is_empty() && name != "default" && !cfg.env.contains_key(name) {
         msg::warn(&format!(
@@ -2219,7 +2371,26 @@ fn set(cfg: &Config, name: &str, worktree: Option<String>, workspace: bool) -> R
     if workspace {
         let repo_root = repo_root_for(&wt);
         let repo_s = repo_root.to_string_lossy().into_owned();
+        let rows = db.worktrees()?;
+        let main_env = local_main_env_for_remote_workspace(cfg, name);
+        let main_has_explicit_selection = db.worktree_env(&repo_s)?.is_some();
+        let main_stays_local = main_env.is_some() && !main_has_explicit_selection;
+        let affected = workspace_affected_count(&rows, &repo_s, main_stays_local);
+        let message = workspace_affected_message(&repo_s, name, affected);
+        outln!("{message}");
+        if affected > 0 && !yes {
+            use std::io::IsTerminal;
+            if !std::io::stdin().is_terminal() {
+                anyhow::bail!("{message}; refusing without a TTY — pass --yes to confirm");
+            }
+            if !super::confirm(&format!("{message}. Continue?")) {
+                anyhow::bail!("workspace environment selection cancelled");
+            }
+        }
         db.set_workspace_env(&repo_s, name)?;
+        if let Some(main_env) = main_env.filter(|_| !main_has_explicit_selection) {
+            db.set_worktree_env(&repo_s, main_env)?;
+        }
         if name.is_empty() {
             outln!("cleared project env for {repo_s}");
         } else {
@@ -2291,6 +2462,135 @@ fn set(cfg: &Config, name: &str, worktree: Option<String>, workspace: bool) -> R
         reconcile_location_after_set(cfg, &db, &wt, old_env.as_ref().ok())?;
     }
     Ok(())
+}
+
+fn local_main_env_for_remote_workspace<'a>(cfg: &'a Config, name: &str) -> Option<&'a str> {
+    let workspace_env = cfg.env.get(name.trim())?;
+    if matches!(
+        workspace_env.placement,
+        thegn_core::config::PlacementMode::Local
+    ) {
+        return None;
+    }
+    let main_env = cfg.sandbox.main_env.trim();
+    let main_config = cfg.env.get(main_env)?;
+    matches!(
+        main_config.placement,
+        thegn_core::config::PlacementMode::Local
+    )
+    .then_some(main_env)
+}
+
+fn workspace_affected_message(repo_root: &str, name: &str, affected: usize) -> String {
+    if name.is_empty() {
+        format!(
+            "clearing project env for {repo_root}; this affects {affected} existing worktree(s) without a worktree env selection"
+        )
+    } else {
+        format!(
+            "project {repo_root} → env {name}; this affects {affected} existing worktree(s) without a worktree env selection"
+        )
+    }
+}
+
+fn workspace_affected_count(
+    rows: &[thegn_core::models::WorktreeRow],
+    repo_root: &str,
+    main_stays_local: bool,
+) -> usize {
+    rows.iter()
+        .filter(|row| row.repo_root == repo_root && row.env_name.is_none())
+        .filter(|row| !(main_stays_local && row.worktree == repo_root))
+        .count()
+}
+
+#[cfg(test)]
+mod workspace_set_tests {
+    use super::{
+        local_main_env_for_remote_workspace, workspace_affected_count, workspace_affected_message,
+    };
+    use thegn_core::config::{Config, EnvConfig, PlacementMode};
+    use thegn_core::db::Db;
+    use thegn_core::models::WorktreeRow;
+    use thegn_core::store::WorkspaceStore;
+
+    fn row(worktree: &str, repo_root: &str, env_name: Option<&str>) -> WorktreeRow {
+        WorktreeRow {
+            worktree: worktree.into(),
+            branch: String::new(),
+            agent: String::new(),
+            created_at: 0,
+            repo_root: repo_root.into(),
+            tab_name: String::new(),
+            session_name: String::new(),
+            location: String::new(),
+            position: 0,
+            sandbox_backend: None,
+            observed_backend: None,
+            folder_id: None,
+            env_name: env_name.map(str::to_string),
+            sandbox_profile: None,
+        }
+    }
+
+    #[test]
+    fn remote_workspace_keeps_configured_main_checkout_local() {
+        let mut cfg = Config::default();
+        cfg.sandbox.main_env = "host".into();
+        cfg.env.insert(
+            "host".into(),
+            EnvConfig {
+                placement: PlacementMode::Local,
+                ..EnvConfig::default()
+            },
+        );
+        cfg.env.insert(
+            "remote".into(),
+            EnvConfig {
+                placement: PlacementMode::Provider,
+                ..EnvConfig::default()
+            },
+        );
+        let main_env = local_main_env_for_remote_workspace(&cfg, "remote").unwrap();
+
+        let db = Db::open_memory().unwrap();
+        db.put_workspace("/repo", "repo", "repo").unwrap();
+        db.set_workspace_env("/repo", "remote").unwrap();
+        db.set_worktree_env("/repo", main_env).unwrap();
+
+        assert_eq!(
+            db.effective_env_checked("/repo", "/repo")
+                .unwrap()
+                .as_deref(),
+            Some("host")
+        );
+        assert_eq!(
+            db.effective_env_checked("/repo/wt", "/repo")
+                .unwrap()
+                .as_deref(),
+            Some("remote")
+        );
+    }
+
+    #[test]
+    fn workspace_set_reports_only_existing_worktrees_it_changes() {
+        let rows = [
+            row("/repo", "/repo", None),
+            row("/repo/a", "/repo", None),
+            row("/repo/b", "/repo", Some("pinned")),
+            row("/other/wt", "/other", None),
+        ];
+
+        assert_eq!(workspace_affected_count(&rows, "/repo", true), 1);
+        assert_eq!(
+            workspace_affected_message("/repo", "remote", 1),
+            "project /repo → env remote; this affects 1 existing worktree(s) without a worktree env selection"
+        );
+        assert_eq!(
+            workspace_affected_message("/repo", "", 1),
+            "clearing project env for /repo; this affects 1 existing worktree(s) without a worktree env selection"
+        );
+    }
 }
 
 fn set_notice(
@@ -2728,6 +3028,33 @@ mod selection_tests {
             .expect("selected env resolves");
         assert_eq!(actual.name, "box");
         assert!(!actual.unresolved_selection);
+    }
+
+    #[test]
+    fn env_up_resolution_keeps_stable_host_pinned_ssh_target() {
+        use thegn_core::channel::Channel;
+        use thegn_core::placement::Placement;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().expect("temporary worktree");
+        let wt = dir.path().to_string_lossy().into_owned();
+        let mut cfg: Config = toml::from_str(
+            "[env.box]\nplacement = \"ssh\"\nhost = \"builder\"\n\n[host.builder]\nreach = \"ssh\"\n\n[host.builder.ssh]\nhost = \"build@builder.invalid\"\ntransport = \"ssh\"\n",
+        )
+        .expect("config parses");
+        cfg.clamp_to_channel(Channel::Stable);
+
+        let actual = resolve_with_selection(
+            &cfg,
+            &wt,
+            dir.path(),
+            &GitLoc::Local(dir.path().to_path_buf()),
+            Ok(Some("box".into())),
+        )
+        .expect("env up resolves selected environment");
+        assert!(
+            matches!(actual.placement, Placement::Ssh(ref ssh) if ssh.host == "build@builder.invalid")
+        );
     }
 
     #[test]
@@ -3562,7 +3889,7 @@ mod down_tests {
 
 #[cfg(test)]
 mod env_safety_tests {
-    use super::{env_changed, owner_of, rm_refusal, set_notice};
+    use super::{env_changed, owner_of, rm_refusal, set, set_notice};
     use crate::provider_git::OfflineBinding;
 
     #[test]
@@ -3609,6 +3936,18 @@ mod env_safety_tests {
         );
         assert!(!refusal.contains("/six"), "{refusal}");
         assert!(rm_refusal("sprites", &[]).is_none());
+    }
+
+    #[test]
+    fn env_set_rejects_a_configured_unsafe_name_before_persisting() {
+        let _state = crate::testenv::IsolatedState::new();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.env.insert("../build".into(), Default::default());
+        cfg.env.insert("-evil".into(), Default::default());
+        let error = set(&cfg, "../build", None, false, true).unwrap_err();
+        assert!(error.to_string().contains("execution env name"));
+        let error = set(&cfg, " -evil", None, false, true).unwrap_err();
+        assert!(error.to_string().contains("execution env name"));
     }
 
     #[test]
@@ -3709,6 +4048,181 @@ mod set_location_tests {
             .expect("reconcile succeeds");
         let stored = db.location_for(&wt).expect("read location");
         assert!(stored.as_deref().unwrap_or("").is_empty(), "{stored:?}");
+    }
+}
+
+#[cfg(test)]
+mod ssh_down_tests {
+    use super::down_ssh;
+    use std::path::Path;
+    use thegn_core::config::Config;
+    use thegn_core::db::Db;
+    use thegn_core::placement::{Placement, SshPlacement, TransportKind};
+    use thegn_core::remote::{GitLoc, SshTarget};
+    use thegn_core::store::WorkspaceStore;
+
+    #[expect(clippy::disallowed_methods, reason = "test fixture command")]
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = thegn_core::util::git_cmd(dir)
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn prepare(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let local = root.join("local");
+        let remote = root.join("remote");
+        std::fs::create_dir_all(&local).unwrap();
+        git(&local, &["init", "-q", "-b", "main"]);
+        git(&local, &["config", "user.name", "SSH Down Test"]);
+        git(
+            &local,
+            &["config", "user.email", "ssh-down@example.invalid"],
+        );
+        std::fs::write(local.join("base"), "base\n").unwrap();
+        git(&local, &["add", "base"]);
+        git(&local, &["commit", "-q", "-m", "base"]);
+        let main = git(&local, &["rev-parse", "HEAD"]);
+        git(&local, &["update-ref", "refs/remotes/origin/main", &main]);
+        git(
+            &local,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        git(&local, &["checkout", "-q", "-b", "lane"]);
+        git(
+            &local,
+            &[
+                "clone",
+                "--quiet",
+                local.to_str().unwrap(),
+                remote.to_str().unwrap(),
+            ],
+        );
+        // The clone already checked out `lane` (the source repo's HEAD), tracking origin/lane.
+        git(&remote, &["config", "user.name", "SSH Down Test"]);
+        git(
+            &remote,
+            &["config", "user.email", "ssh-down@example.invalid"],
+        );
+        let target = SshTarget::plain("127.0.0.1".into(), 22, false);
+        let location = GitLoc::remote_db_string_for(&target, remote.to_str().unwrap());
+        Db::open()
+            .unwrap()
+            .put_worktree(
+                "test",
+                local.to_str().unwrap(),
+                local.to_str().unwrap(),
+                "lane",
+                Some(&location),
+                None,
+            )
+            .unwrap();
+        (local, remote)
+    }
+
+    fn fake_ssh(root: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ssh = bin.join("ssh");
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\nfor arg do previous=$remote; remote=$arg; done\nprintf '%s\\n' \"$previous\" >> {}\nexec /bin/sh -c \"$remote\"\n",
+                thegn_core::util::sh_quote(&root.join("ssh.log").to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        )
+    }
+
+    fn placement() -> SshPlacement {
+        SshPlacement::plain(
+            "changed-config-host.invalid".into(),
+            2200,
+            false,
+            TransportKind::Ssh,
+        )
+    }
+
+    fn environment() -> thegn_core::env::Environment {
+        thegn_core::env::Environment {
+            name: "ssh-test".into(),
+            placement: Placement::Ssh(placement()),
+            sandbox: Default::default(),
+            data: thegn_core::config::DataMode::InEnv,
+            unresolved_selection: false,
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn env_down_pulls_then_removes_and_divergence_keeps_remote_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let path = fake_ssh(root.path());
+        let _state = crate::testenv::IsolatedState::with_env(&[("PATH", &path)]);
+        let (local, remote) = prepare(root.path());
+        std::fs::write(remote.join("remote"), "remote commit\n").unwrap();
+        git(&remote, &["add", "remote"]);
+        git(&remote, &["commit", "-q", "-m", "remote commit"]);
+        let remote_head = git(&remote, &["rev-parse", "HEAD"]);
+        down_ssh(
+            &Config::default(),
+            &environment(),
+            local.to_str().unwrap(),
+            &SshTarget::plain("127.0.0.1".into(), 22, false),
+            remote.to_str().unwrap(),
+        )
+        .unwrap();
+        let ssh_log = std::fs::read_to_string(root.path().join("ssh.log")).unwrap();
+        assert!(ssh_log.contains("127.0.0.1"), "{ssh_log}");
+        assert!(
+            !ssh_log.contains("changed-config-host.invalid"),
+            "{ssh_log}"
+        );
+        assert_eq!(git(&local, &["rev-parse", "HEAD"]), remote_head);
+        assert!(!remote.exists());
+        assert_eq!(
+            Db::open()
+                .unwrap()
+                .location_for(local.to_str().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some("local")
+        );
+
+        let diverged = root.path().join("diverged");
+        let (local, remote) = prepare(&diverged);
+        std::fs::write(local.join("local"), "local commit\n").unwrap();
+        git(&local, &["add", "local"]);
+        git(&local, &["commit", "-q", "-m", "local commit"]);
+        let local_head = git(&local, &["rev-parse", "HEAD"]);
+        std::fs::write(remote.join("remote"), "remote commit\n").unwrap();
+        git(&remote, &["add", "remote"]);
+        git(&remote, &["commit", "-q", "-m", "remote commit"]);
+        let error = down_ssh(
+            &Config::default(),
+            &environment(),
+            local.to_str().unwrap(),
+            &SshTarget::plain("127.0.0.1".into(), 22, false),
+            remote.to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("remote worktree kept at"));
+        assert_eq!(git(&local, &["rev-parse", "HEAD"]), local_head);
+        assert!(remote.exists());
     }
 }
 

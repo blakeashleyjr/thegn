@@ -250,7 +250,7 @@ pub fn discover_repo_overlay(repo_root: &Path) -> RepoOverlayDiscovery {
 pub fn parse_overlay_value(body: &str, format: OverlayFormat) -> Result<serde_json::Value, String> {
     match format {
         OverlayFormat::Toml => {
-            let value: toml::Value = body.parse::<toml::Value>().map_err(|e| e.to_string())?;
+            let value: toml::Value = toml::from_str(body).map_err(|e| e.to_string())?;
             serde_json::to_value(value).map_err(|e| e.to_string())
         }
         OverlayFormat::Yaml => {
@@ -384,6 +384,19 @@ pub struct RepoOverlayParseError {
     pub error: String,
     pub selected_env: String,
 }
+
+impl std::fmt::Display for RepoOverlayParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "repo overlay {} failed to parse: {}",
+            self.path.display(),
+            self.error
+        )
+    }
+}
+
+impl std::error::Error for RepoOverlayParseError {}
 
 /// Return a parse error for the selected candidate, if any.  This mirrors the
 /// tolerant loader's precedence: a malformed winner does not fall through.

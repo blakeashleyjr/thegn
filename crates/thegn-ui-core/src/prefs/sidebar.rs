@@ -44,6 +44,9 @@ pub struct SidebarPrefs {
     pub more_open: BTreeSet<String>,
     /// Batch rows (`batch:{slug}/{token}`) the user opened; absent = collapsed.
     pub batch_open: BTreeSet<String>,
+    /// "Clear finished" cut-off per workspace slug (epoch ms): pipeline lanes
+    /// that finished by then stay hidden.
+    pub finished_cleared: BTreeMap<String, i64>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -81,6 +84,19 @@ impl SidebarPrefs {
                     self.other_open.remove(k);
                 }
             }
+        } else if let Some(k) = key.strip_prefix("finished_cleared:") {
+            match value.parse::<i64>() {
+                Ok(cut)
+                    if key_ok(k)
+                        && (self.finished_cleared.contains_key(k)
+                            || self.finished_cleared.len() < MAX_KEYS) =>
+                {
+                    self.finished_cleared.insert(k.to_string(), cut);
+                }
+                _ => {
+                    self.finished_cleared.remove(k);
+                }
+            }
         } else {
             match key {
                 "sort_mode" => self.sort = bounded(value),
@@ -107,6 +123,8 @@ impl SidebarPrefs {
             self.batch_open.remove(k);
         } else if let Some(k) = key.strip_prefix("other_open:") {
             self.other_open.remove(k);
+        } else if let Some(k) = key.strip_prefix("finished_cleared:") {
+            self.finished_cleared.remove(k);
         } else {
             match key {
                 "sort_mode" => self.sort = None,

@@ -2,15 +2,21 @@
 
 The CI workflow is the source of truth for triggers, jobs, and runner labels.
 Linux jobs default to GitHub-hosted `ubuntu-latest`. Self-hosted runners are an
-explicit opt-in through the repository variable `CI_RUNS_ON`. The macOS job
-uses GitHub-hosted `macos-15`; Windows jobs use `windows-latest`.
+explicit opt-in through `CI_RUNS_ON` plus the dispatch, ref, SHA, approved
+actor, readiness, and protected-environment gates documented below. The macOS
+job uses GitHub-hosted `macos-15`; Windows jobs use `windows-latest`.
 
 ## Security prerequisites
 
 Assume the repository is public and all repository content, build scripts, and
 dependencies are hostile. Fork pull requests run the lean CI jobs on
 GitHub-hosted runners with a read-only token and no secrets; heavy jobs run on
-nightly or dispatch. A dispatch run can execute the selected branch's code. A
+nightly or dispatch. Self-hosted selection requires the canonical workflow on
+`main` and the run ref on `main`, with matching workflow and run SHAs. A
+repository variable names one approved dispatch actor, and reruns must be
+initiated by that same actor. An environment named `self-hosted-ci` must require
+review from a trusted owner. This closes arbitrary branch selection through
+manual dispatch; it does not make code on `main` safe. A
 persistent self-hosted runner gives that code access to its host account and
 may let it poison `/nix/store`, sccache, `CARGO_HOME`, and the runner's `_work`
 directory for later jobs.
@@ -40,7 +46,9 @@ root-only token file and removes it from its environment. The operator's `gh`
 login is not used, and the token is never stored in the runner account or
 passed to a job. `NIX_GITHUB_TOKEN` is optional: all flake inputs are public, so
 no token is needed. Keep it unset because setup refuses it and it is not written
-to a runner `nix.conf`.
+to a runner `nix.conf`. CI does not pass `NIX_GITHUB_TOKEN` to workflow code on
+hosted or self-hosted runners; handle a rate-limit failure without exposing a
+PAT to repository-controlled jobs.
 
 To enter the token without putting it in shell history, run:
 
@@ -75,15 +83,57 @@ argv of the `thegn-ci`-owned runner process.
 
 The Nix multi-user daemon and `/nix/store` remain shared. There is no shared
 writable Cargo registry or sccache, no runner cache bin directory on PATH, and
-each job's HOME is wiped before use. The setup script verifies the exact
-Determinate Nix installer v3.24.2 Linux x86_64 release asset by its pinned
-size and SHA-256 before execution. Its digest is taken from GitHub's official
-release asset metadata, so this check still depends on GitHub's release
-metadata and HTTPS delivery. The Actions runner archive remains selected from
-the mutable `releases/latest` endpoint and is not authenticated against a
-reviewed pinned digest (THE-413). Untrusted-event rejection, task-bound
+each job's HOME is wiped before use. Untrusted-event rejection, task-bound
 short-lived credentials for protected jobs, authenticated shared caches, and
 canary jobs also remain open on THE-414.
+
+## Bootstrap artifacts are authenticated before execution
+
+Setup executes no artifact it has not authenticated. The Nix multi-user daemon
+comes from the exact Determinate Nix installer v3.24.2 Linux x86_64 release
+asset; the Actions runner comes from the pinned
+`actions-runner-linux-x64-2.338.2.tar.gz` release asset, not from
+`releases/latest`. The version, exact byte size, SHA-256, and byte/time caps for
+both live in `scripts/ci/ageless-runner-setup.sh` as reviewed data, shared with
+`setup-macos.sh` through `scripts/lib/bootstrap-artifacts.sh`.
+
+Each artifact is downloaded into a private staging directory over HTTPS with a
+connect timeout, a stalled-transfer abort, a total time budget, and a hard byte
+cap. Redirects are limited to HTTPS and their final origin must be an approved
+GitHub release host, so a redirect cannot silently move the transfer elsewhere.
+The pinned digest, not the host, decides what may execute: downloaded bytes are
+checked against the reviewed size and SHA-256 before they run or are promoted
+into a root-owned path. A runner archive already on disk is re-authenticated on
+every run, so existence never substitutes for integrity. Before extraction, the
+archive's member list is validated: paths must stay inside the tree, symlinks
+must not escape it, and hardlinks, device nodes, duplicate destinations, empty
+or malformed archives, and oversized expansions are refused.
+
+The bare (no-Nix) macOS path in `setup-macos.sh` authenticates rustup the same
+way: the pinned `rustup-init` 1.29.3 binary for the host architecture from
+`static.rust-lang.org`, verified by size and SHA-256, then run. It no longer
+pipes a remote shell script into `sh`, so the executable that runs cannot
+change between review and use.
+
+## Refresh a pinned bootstrap artifact
+
+Pins are reviewed repository data, never fetched at run time. To move one:
+
+1. Choose the exact release tag or tool version; never use a mutable
+   `latest` endpoint.
+2. Download the asset, record its byte size, and record its SHA-256. Cross-check
+   the digest against a second source when the publisher provides one (for
+   rustup, the official `rustup-init.sha256` next to the binary). The pins in
+   this repository come from the GitHub release asset `digest` for the pinned
+   tag (Determinate Nix installer, `actions/runner`) and from
+   `https://static.rust-lang.org/rustup/archive/<version>/<target>/rustup-init.sha256`
+   (rustup).
+3. Update the version, size, digest, and any new byte/time cap together in one
+   reviewed commit, so a partially refreshed pin can never validate.
+4. If the artifact legitimately moves to a new origin host, extend the
+   `GITHUB_RELEASE_HOSTS` / `RUSTUP_INIT_HOSTS` allowlist in the same commit.
+5. Run `just test-bootstrap`, which exercises the pins, the origin allowlist,
+   archive validation, and every refusal without touching the network or sudo.
 
 Two isolation gaps remain open: all concurrent jobs use the same `thegn-ci`
 UID, so one job may inspect or modify another job's processes and files; and
@@ -111,25 +161,31 @@ for the current job list and gates.
 
 ## Runner selection
 
-The workflow uses this expression for Linux jobs:
+The workflow applies this runner gate to each variable-selected Linux job:
 
 ```yaml
-runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }}
+runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }}
+environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }}
 ```
 
 ### Opt in to self-hosted Linux runners
 
-Only after the security prerequisites above are met, run:
+Only after the security prerequisites above are met, configure the trusted
+actor and approval gates, then set the runner labels:
 
 ```sh
+gh variable set CI_RUNNER_APPROVED_ACTOR --body <account>
+gh variable set CI_RUNNER_ISOLATION_READY --body true
 gh variable set CI_RUNS_ON --body '["self-hosted", "ageless"]'
 ```
 
-Self-hosted runners are selected only for `workflow_dispatch` runs of
-`blakeashleyjr/thegn`; re-runs keep that event, and GitHub restricts dispatch and
-re-run to users with write access. Every other event and every fork uses
-GitHub-hosted `ubuntu-latest`, even if triggers such as `push`, `pull_request`,
-`pull_request_target`, or `schedule` are restored.
+Every selected Linux job also uses the `self-hosted-ci` environment. Configure
+it with required trusted reviewers and a deployment branch rule limited to
+`main`. Pull requests, `pull_request_target`, `workflow_call`, forks, schedules,
+non-main refs, SHA mismatches, unapproved actors, and reruns by another actor
+select GitHub-hosted `ubuntu-latest`. Regression tests model these cases in
+`packaging/tests/test_ci_runner_policy.py`. CI jobs do not pass
+`NIX_GITHUB_TOKEN` to the setup action on any runner.
 
 ### Roll back to the GitHub-hosted default
 

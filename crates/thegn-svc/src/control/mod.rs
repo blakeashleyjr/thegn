@@ -19,6 +19,7 @@ use thegn_core::control::Scope;
 pub use thegn_core::control_error::ControlErrorCode;
 use thegn_core::control_wire::{EventFrame, PairingState};
 pub use thegn_core::plugin_status::PluginStatusRow;
+pub use thegn_core::shared_layout::{LayoutBinding, LayoutSeed, LayoutSnapshot, LayoutUpdate};
 use thegn_core::store::LeaseRow;
 
 /// The `agent.sessions` response row — re-exported from the harness seam so the
@@ -128,6 +129,69 @@ impl EditorOpenRequest {
             self.col,
         )
     }
+}
+
+/// One bounded terminal-history search hit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionSearchHit {
+    pub session_id: String,
+    pub worktree: Option<String>,
+    /// The daemon owns a PTY per session; its stable id is the pane identifier.
+    pub pane: String,
+    pub line: String,
+    /// Unix milliseconds when the history line was captured.
+    pub captured_at_ms: Option<u64>,
+    /// Unix milliseconds when the session exited, for a tombstone hit.
+    pub closed_at_ms: Option<u64>,
+}
+
+/// Search output is capped by both hit count and serialized byte size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionSearchReply {
+    pub hits: Vec<SessionSearchHit>,
+    pub truncated: bool,
+}
+
+/// A stable pointer to one line in a retained closed-session history tail.
+/// The daemon identity and close timestamp fence an id that has since been
+/// reused by another daemon instance or a new pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TombstoneMatchLocator {
+    pub daemon_id: String,
+    pub session_id: String,
+    pub closed_at_ms: u64,
+    /// Index into the retained tail, with zero denoting its oldest line.
+    pub line_index: usize,
+}
+
+/// One bounded match from closed-session history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TombstoneSearchHit {
+    pub session_id: String,
+    pub worktree: Option<String>,
+    pub pane: String,
+    /// The closed pane's program name, suitable for a result label.
+    pub label: String,
+    pub line: String,
+    pub closed_at_ms: u64,
+    pub locator: TombstoneMatchLocator,
+}
+
+/// Bounded tombstone-only search output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TombstoneSearchReply {
+    pub hits: Vec<TombstoneSearchHit>,
+    pub truncated: bool,
+}
+
+/// The retained history needed to open replay at a tombstone search match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TombstoneReplayTail {
+    pub session_id: String,
+    pub closed_at_ms: u64,
+    pub lines: Vec<String>,
+    /// Index within `lines` of the matched line.
+    pub match_line_index: usize,
 }
 
 /// Who is asking for an MCP proxy profile's env (`mcp_proxy.profile_env`,
@@ -517,6 +581,9 @@ pub struct WorktreeCreateReq {
     /// choices the client applies to the new worktree's tab. Unknown: refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// Optional `[env.<name>]` selection recorded on the created worktree.
+    #[serde(default)]
+    pub env_name: Option<String>,
 }
 
 /// Assign or clear a worktree's repo-local sidebar folder (`folders.assign`).
@@ -592,6 +659,66 @@ pub struct SandboxProfileReply {
     pub worktree: String,
     /// The pinned profile's wire name, or null when inheriting.
     pub profile: Option<String>,
+}
+
+/// List configured zones, optionally including one repository's assignment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneListReq {
+    /// Absolute repository/worktree path whose membership should be returned.
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+/// Available zone choices and the selected repository's current membership.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ZoneListReply {
+    pub zones: Vec<String>,
+    pub current: Option<String>,
+}
+
+/// The resulting zone membership after an assignment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ZoneAssignReply {
+    pub repo: String,
+    pub zone: Option<String>,
+}
+
+/// Assign or clear a repository's zone. A possible policy widening is refused
+/// unless the normal picker has obtained explicit confirmation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneAssignReq {
+    /// Absolute repository/worktree path; resolved to its main worktree.
+    pub repo: String,
+    /// Zone to assign. Mutually exclusive with `clear`.
+    #[serde(default)]
+    pub zone: Option<String>,
+    /// Explicitly remove the repository's zone assignment.
+    #[serde(default)]
+    pub clear: bool,
+    /// Explicit confirmation for a change that may widen policy.
+    #[serde(default)]
+    pub confirm_widen: bool,
+}
+
+impl ZoneAssignReq {
+    /// Validate that assignment or clearing was explicit.
+    pub fn action(&self) -> ControlResult<Option<&str>> {
+        match (self.zone.as_deref(), self.clear) {
+            (Some(zone), false) if !zone.trim().is_empty() => Ok(Some(zone)),
+            (None, true) => Ok(None),
+            (Some(_), true) => Err(ControlError::InvalidArgument(
+                "zones.assign takes either `zone` or `clear: true`, not both".into(),
+            )),
+            (None, false) => Err(ControlError::InvalidArgument(
+                "zones.assign needs `zone` (assign) or `clear: true`".into(),
+            )),
+            (Some(_), false) => Err(ControlError::InvalidArgument(
+                "zones.assign zone name must not be empty".into(),
+            )),
+        }
+    }
 }
 
 /// The validated intent of a [`FolderAssignReq`].
@@ -813,7 +940,10 @@ impl std::fmt::Display for ControlError {
             ControlError::ActionRouteRefused { code, action } => {
                 write!(f, "action {action} refused: {code}")
             }
-            ControlError::Internal(e) => write!(f, "{e:#}"),
+            ControlError::Internal(_) => write!(
+                f,
+                "the daemon could not complete the request; check daemon health with `thegn doctor` and retry"
+            ),
         }
     }
 }
@@ -860,6 +990,86 @@ pub trait ControlApi: Send + Sync + 'static {
     }
 
     fn list_sessions(&self) -> BoxFuture<'_, ControlResult<Vec<SessionInfo>>>;
+
+    /// Admit an authenticated attach client to the session's shared layout.
+    /// The daemon records the pairing identity; client ids are not identities.
+    fn admit_layout<'a>(
+        &'a self,
+        _ctx: &'a auth::AuthCtx,
+        _client_id: &'a str,
+        _session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn release_layout<'a>(
+        &'a self,
+        _ctx: &'a auth::AuthCtx,
+        _client_id: &'a str,
+        _session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Read the layout bound to this authenticated session and owner.
+    fn shared_layout<'a>(
+        &'a self,
+        _ctx: &'a auth::AuthCtx,
+        _session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
+        Box::pin(async { Err(ControlError::Unimplemented("shared layout read")) })
+    }
+
+    /// Apply a roster update after validating identity, workspace, owner,
+    /// epoch, sequence, and every pane against the daemon's live roster.
+    fn apply_shared_layout<'a>(
+        &'a self,
+        _ctx: &'a auth::AuthCtx,
+        _update: LayoutUpdate,
+    ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
+        Box::pin(async { Err(ControlError::Unimplemented("shared layout write")) })
+    }
+
+    fn search_sessions<'a>(
+        &'a self,
+        _query: &'a str,
+        _worktree: Option<&'a str>,
+        _regex: bool,
+    ) -> BoxFuture<'a, ControlResult<SessionSearchReply>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "session search is not available",
+            ))
+        })
+    }
+
+    /// Search only recent closed-session tails held by the active daemon
+    /// profile. A worktree filter is confined to that profile's registry.
+    fn search_tombstones<'a>(
+        &'a self,
+        _query: &'a str,
+        _worktree: Option<&'a str>,
+        _regex: bool,
+    ) -> BoxFuture<'a, ControlResult<TombstoneSearchReply>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "closed-session search is not available",
+            ))
+        })
+    }
+
+    /// Resolve a match only while its exact tombstone remains retained in the
+    /// active daemon profile.
+    fn tombstone_replay_tail(
+        &self,
+        _locator: TombstoneMatchLocator,
+    ) -> BoxFuture<'_, ControlResult<TombstoneReplayTail>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "closed-session replay is not available",
+            ))
+        })
+    }
 
     /// Read-only provider fleet report (`fleet.list`). The payload is the
     /// existing CLI JSON report so the control surface cannot drift models.
@@ -1109,6 +1319,18 @@ pub trait ControlApi: Send + Sync + 'static {
             self.send_input(session, bytes).await?;
             Ok(seq)
         })
+    }
+
+    /// Keystrokes the user typed into the pane (the attach socket's input),
+    /// as opposed to a message a supervisor injects through
+    /// [`ControlApi::send_input`]. The default is plain input; the daemon
+    /// overrides it to record the user's unfinished draft.
+    fn send_typed_input<'a>(
+        &'a self,
+        session: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.send_input(session, bytes)
     }
 
     fn resize<'a>(
@@ -1864,6 +2086,21 @@ pub trait ControlApi: Send + Sync + 'static {
         Box::pin(async {
             Err(ControlError::Unimplemented(
                 "notification state is not available",
+            ))
+        })
+    }
+
+    /// List configured zones and optionally the selected repository's current
+    /// assignment (`zones.list`).
+    fn zone_list(&self, _req: ZoneListReq) -> BoxFuture<'_, ControlResult<ZoneListReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("zone listing is not available")) })
+    }
+
+    /// Assign or clear a repository's zone (`zones.assign`).
+    fn zone_assign(&self, _req: ZoneAssignReq) -> BoxFuture<'_, ControlResult<ZoneAssignReply>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "zone assignment is not available",
             ))
         })
     }

@@ -6,6 +6,35 @@ An acquire-and-pin resolver that provisions and version-pins managed developer t
 
 ## Requirements
 
+### Requirement: npm and Cargo installers run without host credentials or network
+
+Managed npm and Cargo installers SHALL run with a synthetic home and a
+credential-minimal environment. The contained profile SHALL isolate its
+network namespace and SHALL NOT inherit proxy settings or user package-manager
+configuration. Until a registry broker can restrict authentication and
+destinations, contained installs may use only already-available local cache
+data. When containment is unavailable, installation SHALL fail before
+installer code runs unless the user explicitly selects the interactive unsafe
+host-install option.
+
+#### Scenario: Contained installer has no ambient network
+
+- **WHEN** a managed npm or Cargo installer runs under bubblewrap
+- **THEN** it cannot use the host network or inherited proxy configuration
+
+#### Scenario: Containment failure prevents execution by default
+
+- **WHEN** bubblewrap is unavailable or unusable
+- **THEN** the installer is refused before package code runs unless the user
+  explicitly opts into an interactive unsafe host install
+
+#### Scenario: Explicit unsafe install bypasses containment
+
+- **WHEN** the user selects `--unsafe-host-install` from an interactive
+  terminal
+- **THEN** the installer runs without bubblewrap and the CLI warns that it has
+  host access
+
 ### Requirement: A managed tool is described by a declarative spec
 
 thegn SHALL represent each externally-acquired tool as a declarative

@@ -53,12 +53,20 @@ pub static ROUTES: &[Route] = &[
     route("/v1/launch/open", &["launch.open"], || {
         post(http::launch_open)
     }),
+    route("/v1/sessions/search", &["sessions.search"], || {
+        get(http::search_sessions)
+    }),
     route("/v1/sessions/fork", &["sessions.fork"], || {
         post(http::fork_session)
     }),
     route("/v1/sessions/{s}/snapshot", &["sessions.snapshot"], || {
         get(http::snapshot)
     }),
+    route(
+        "/v1/sessions/{s}/layout",
+        &["sessions.layout", "sessions.layout_update"],
+        || get(http::shared_layout).post(http::apply_shared_layout),
+    ),
     route("/v1/sessions/{s}/input", &["sessions.input"], || {
         post(http::send_input)
     }),
@@ -112,6 +120,10 @@ pub static ROUTES: &[Route] = &[
         &["worktrees.sandbox_profile_set"],
         || post(http::set_worktree_sandbox_profile),
     ),
+    route("/v1/zones", &["zones.list"], || get(http::zone_list)),
+    route("/v1/zones/assign", &["zones.assign"], || {
+        post(http::zone_assign)
+    }),
     route("/v1/editor/open", &["editor.open"], || {
         post(http::open_editor)
     }),
@@ -328,11 +340,14 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("actions.invoke", "POST", "/v1/actions/invoke"),
     ("auth.ws_ticket", "POST", "/v1/auth/ws-ticket"),
     ("sessions.list", "GET", "/v1/sessions"),
+    ("sessions.search", "GET", "/v1/sessions/search"),
     ("sessions.open", "POST", "/v1/sessions"),
     ("launch.catalog", "GET", "/v1/launch/catalog"),
     ("launch.open", "POST", "/v1/launch/open"),
     ("sessions.fork", "POST", "/v1/sessions/fork"),
     ("sessions.snapshot", "GET", "/v1/sessions/{s}/snapshot"),
+    ("sessions.layout", "GET", "/v1/sessions/{s}/layout"),
+    ("sessions.layout_update", "POST", "/v1/sessions/{s}/layout"),
     ("sessions.input", "POST", "/v1/sessions/{s}/input"),
     ("sessions.resize", "POST", "/v1/sessions/{s}/resize"),
     ("sessions.wait", "POST", "/v1/sessions/{s}/wait"),
@@ -358,6 +373,8 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
         "POST",
         "/v1/worktrees/sandbox-profile/set",
     ),
+    ("zones.list", "GET", "/v1/zones"),
+    ("zones.assign", "POST", "/v1/zones/assign"),
     ("worktrees.open", "POST", "/v1/worktrees/open"),
     ("skills.list", "GET", "/v1/skills"),
     ("editor.open", "POST", "/v1/editor/open"),
@@ -521,12 +538,20 @@ pub fn api_call_for(cap: &str) -> Option<(&'static str, &'static str)> {
         .map(|(_, m, p)| (*m, *p))
 }
 
+fn api_query_fields(cap: &str) -> &'static [&'static str] {
+    match cap {
+        "issues.update" | "issues.comment" => &["account", "repo"],
+        _ => &[],
+    }
+}
+
 /// Resolve a `(method, path, body)` HTTP call for a capability from JSON params
 /// — the shared spine of `thegn api call` (the generic CLI client) and the push
 /// command inbox (the daemon's in-process dispatch). `{placeholders}` in the
 /// path template are filled from `params` (and removed); remaining params ride
-/// the percent-encoded query string on `GET`/`DELETE` and the JSON body on
-/// `POST`. Non-string query values, including arrays, retain their existing
+/// the percent-encoded query string on `GET`/`DELETE`; declared query values
+/// do so on every method. Other values ride in the JSON body on `POST`.
+/// Non-string query values, including arrays, retain their existing
 /// JSON text representation as one value; an empty query value remains
 /// `name=`. `Err` names the problem (unknown/unrouted cap, streaming cap,
 /// missing or unsafe placeholder).
@@ -549,29 +574,47 @@ pub fn build_call(
         ));
     }
     let mut path = fill_path(template, &mut params)?;
+    let mut query = serde_json::Map::new();
+    for key in api_query_fields(cap) {
+        if let Some(value) = params.remove(*key) {
+            query.insert((*key).to_string(), value);
+        }
+    }
     let body = if method == "GET" || method == "DELETE" {
-        if !params.is_empty() {
-            let qs: Vec<String> = params
-                .iter()
-                .map(|(k, v)| {
-                    let v = match v {
-                        serde_json::Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
-                    format!(
-                        "{}={}",
-                        encode_query_component(k),
-                        encode_query_component(&v)
-                    )
-                })
-                .collect();
-            path = format!("{path}?{}", qs.join("&"));
+        for (key, value) in params {
+            query.insert(key, value);
+        }
+        if !query.is_empty() {
+            path = format!("{path}?{}", encode_query(&query));
         }
         None
     } else {
+        if !query.is_empty() {
+            path = format!("{path}?{}", encode_query(&query));
+        }
         Some(serde_json::Value::Object(params))
     };
     Ok((method, path, body))
+}
+
+fn encode_query(query: &serde_json::Map<String, serde_json::Value>) -> String {
+    let mut entries: Vec<_> = query.iter().collect();
+    entries.sort_unstable_by_key(|(left, _)| *left);
+    entries
+        .into_iter()
+        .map(|(k, v)| {
+            let v = match v {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            format!(
+                "{}={}",
+                encode_query_component(k),
+                encode_query_component(&v)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 /// Fill `{placeholders}` in a path template from `params`, removing the used
@@ -1059,6 +1102,40 @@ mod tests {
         let (_, path, body) = build_call("sessions.input", params).unwrap();
         assert_eq!(path, "/v1/sessions/abc/input");
         assert_eq!(body.unwrap()["b64"], "AA==");
+    }
+
+    #[test]
+    fn issue_write_calls_put_account_in_query_and_keep_payload_in_body() {
+        for (cap, params, expected_path, expected_body) in [
+            (
+                "issues.comment",
+                serde_json::json!({
+                    "id": "linear:THE-1",
+                    "account": "a",
+                    "repo": "/r",
+                    "body": "x"
+                }),
+                "/v1/issues/linear%3ATHE-1/comment?account=a&repo=%2Fr",
+                serde_json::json!({ "body": "x" }),
+            ),
+            (
+                "issues.update",
+                serde_json::json!({
+                    "id": "linear:THE-1",
+                    "account": "a",
+                    "repo": "/r",
+                    "title": "x"
+                }),
+                "/v1/issues/linear%3ATHE-1?account=a&repo=%2Fr",
+                serde_json::json!({ "title": "x" }),
+            ),
+        ] {
+            let params = serde_json::from_value(params).unwrap();
+            let (method, path, body) = build_call(cap, params).unwrap();
+            assert_eq!(method, "POST");
+            assert_eq!(path, expected_path);
+            assert_eq!(body, Some(expected_body));
+        }
     }
 
     #[test]

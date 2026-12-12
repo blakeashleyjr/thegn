@@ -192,9 +192,9 @@ fn decode_definition(raw: &str) -> Result<HostConfig, HostDefinitionReadError> {
     serde_json::from_value(value).map_err(|_| HostDefinitionReadError::InvalidDefinition)
 }
 
-fn host_schema() -> &'static schemars::schema::RootSchema {
-    static SCHEMA: OnceLock<schemars::schema::RootSchema> = OnceLock::new();
-    SCHEMA.get_or_init(|| schemars::schema_for!(HostConfig))
+fn host_schema() -> &'static crate::schema_compat::RootSchema {
+    static SCHEMA: OnceLock<crate::schema_compat::RootSchema> = OnceLock::new();
+    SCHEMA.get_or_init(crate::schema_compat::RootSchema::for_type::<HostConfig>)
 }
 
 struct JsonBudget {

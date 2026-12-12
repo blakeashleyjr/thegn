@@ -155,6 +155,25 @@ pub(crate) fn observe_rows_cheap(
     )
 }
 
+/// Hydration's sidebar projection must not turn every registered row into a
+/// Git read. Use only observations already produced by a scoped glyph scan;
+/// absent entries stay `Unavailable`, allowing `display_branch` to use the
+/// registry label without presenting it as a verified branch.
+pub(crate) fn observe_rows_cached(
+    rows: &[WorktreeRow],
+    cached: impl Fn(&str) -> Option<String>,
+) -> HashMap<String, BranchObservation> {
+    rows.iter()
+        .map(|row| {
+            let observation = cached(&row.worktree)
+                .as_deref()
+                .map(from_branch_name)
+                .unwrap_or(BranchObservation::Unavailable);
+            (row.worktree.clone(), observation)
+        })
+        .collect()
+}
+
 /// How long an in-process HEAD read is trusted. Rows reach the gix read only
 /// when the glyph cache has no entry (a workspace not visited this session, or
 /// a glyph read that errored), and each read is a repository open (~0.2-1 ms
@@ -521,6 +540,25 @@ mod tests {
         assert_eq!(
             detached["/definitely/not/on/disk"],
             BranchObservation::Detached
+        );
+    }
+
+    #[test]
+    fn cached_hydration_observation_keeps_uncached_rows_unavailable() {
+        let rows: Vec<_> = (0..1000)
+            .map(|index| row(&format!("/repo/wt-{index}"), "registry"))
+            .collect();
+        let observations = observe_rows_cached(&rows, |path| {
+            (path == "/repo/wt-10").then(|| "cached-feature".to_string())
+        });
+        assert_eq!(
+            observations["/repo/wt-10"],
+            BranchObservation::Branch("cached-feature".into())
+        );
+        assert_eq!(
+            observations["/repo/wt-11"],
+            BranchObservation::Unavailable,
+            "an absent cached observation is not a verified registry branch"
         );
     }
 

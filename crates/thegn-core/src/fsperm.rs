@@ -256,6 +256,17 @@ pub enum SecretFileError {
     Refused(String),
 }
 
+impl std::fmt::Display for SecretFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("secret file not found"),
+            Self::Refused(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for SecretFileError {}
+
 /// Read a `file:` SecretRef after checking its resolved target's owner, mode, link, size and UTF-8.
 ///
 /// Final-component symlinks are followed. Group access is allowed with a one-time warning; world
@@ -385,6 +396,57 @@ pub fn restrict_to_owner(path: &Path) -> std::io::Result<()> {
 /// the traverse bit matters; the Windows DACL treatment is identical to files).
 pub fn restrict_dir_to_owner(path: &Path) -> std::io::Result<()> {
     restrict(path, 0o700)
+}
+
+/// Exclusively create an owner-only directory without replacing an existing
+/// path. Unix applies mode 0700 at creation; other platforms apply their
+/// owner-only permission mechanism immediately after creation.
+pub fn create_owner_only_dir_exclusive(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path)?;
+        restrict_created_dir(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(path)?;
+        restrict_created_dir(path)
+    }
+}
+
+fn restrict_created_dir(path: &Path) -> std::io::Result<()> {
+    if let Err(error) = restrict_dir_to_owner(path) {
+        if let Err(cleanup_error) = std::fs::remove_dir(path) {
+            tracing::debug!(
+                %cleanup_error,
+                path = %path.display(),
+                "could not remove an insecure temporary directory"
+            );
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Make an owner-private file executable (`0o700` on Unix; a no-op where
+/// permission bits carry no execute meaning). Keeps platform `#[cfg]` out of
+/// call sites.
+pub fn make_owner_executable(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(path, permissions)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 /// Make a test-only helper executable without leaking platform-specific
@@ -1207,12 +1269,27 @@ impl PrivateDir {
             if append {
                 flags |= OFlag::O_APPEND;
             }
-            let fd = openat(
-                &self.fd,
-                name_path,
-                flags,
-                nix::sys::stat::Mode::from_bits_truncate(0o600),
-            )
+            // APFS can fail one of two racing O_CREAT opens of the same new
+            // name with ENOENT (macOS: two threads creating one lock or log
+            // file). The parent stays open and the name is a single
+            // component, so ENOENT here is transient; retry it a few times.
+            // Sleep rather than yield: on a loaded host the racing creator can
+            // be preempted mid-create for longer than a handful of yields.
+            let mut enoent_retries: u64 = 0;
+            let fd = loop {
+                match openat(
+                    &self.fd,
+                    name_path,
+                    flags,
+                    nix::sys::stat::Mode::from_bits_truncate(0o600),
+                ) {
+                    Err(nix::errno::Errno::ENOENT) if enoent_retries < 8 => {
+                        enoent_retries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(enoent_retries));
+                    }
+                    other => break other,
+                }
+            }
             .map_err(|error| {
                 if error == nix::errno::Errno::EISDIR {
                     std::io::Error::new(
@@ -1703,6 +1780,66 @@ impl RootedDir {
         &self.path
     }
 
+    /// Clone the held directory handle without reopening its path.
+    pub fn try_clone(&self) -> std::io::Result<RootedDir> {
+        #[cfg(unix)]
+        {
+            use nix::fcntl::{OFlag, openat};
+            use nix::sys::stat::Mode;
+            let fd = openat(
+                &self.fd,
+                ".",
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(nix_io_error)?;
+            Ok(RootedDir {
+                path: self.path.clone(),
+                fd,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(RootedDir {
+                path: self.path.clone(),
+            })
+        }
+    }
+
+    /// Read one entry's metadata relative to this held handle without
+    /// following a leaf symlink. A missing entry is `None`.
+    ///
+    /// On Linux/Android the entry is opened `O_PATH | O_NOFOLLOW` (no read
+    /// access, no device side effects) and stat'ed through that fd, so the
+    /// answer is pinned to this directory. Other platforms fall back to a
+    /// path-based `symlink_metadata`, like the non-unix [`Self::remove_file`].
+    pub fn metadata_nofollow(&self, name: &str) -> std::io::Result<Option<std::fs::Metadata>> {
+        let name_path = single_component(name)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use nix::fcntl::{OFlag, openat};
+            let fd = match openat(
+                &self.fd,
+                name_path,
+                OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                nix::sys::stat::Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(nix::errno::Errno::ENOENT) => return Ok(None),
+                Err(error) => return Err(nix_io_error(error)),
+            };
+            std::fs::File::from(fd).metadata().map(Some)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            match std::fs::symlink_metadata(self.path.join(name_path)) {
+                Ok(metadata) => Ok(Some(metadata)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+    }
+
     /// Open or create one child directory without following a symlink.
     pub fn ensure_child_dir(&self, name: &str) -> std::io::Result<RootedDir> {
         let name_path = single_component(name)?;
@@ -1954,9 +2091,20 @@ impl RootedDir {
     /// Read an existing regular child file without following a symlink, up to
     /// `limit` bytes. A missing child is reported as `None`.
     pub fn read_regular(&self, name: &str, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+        self.read_regular_entry(name, limit)
+            .map(|entry| entry.map(|(bytes, _)| bytes))
+    }
+
+    /// Read an existing regular child and return metadata from the opened file
+    /// handle, so mode decisions cannot race a path replacement.
+    pub fn read_regular_entry(
+        &self,
+        name: &str,
+        limit: u64,
+    ) -> std::io::Result<Option<(Vec<u8>, std::fs::Metadata)>> {
         let name_path = single_component(name)?;
         #[cfg(unix)]
-        let file = {
+        let mut file = {
             use nix::fcntl::{OFlag, openat};
             use nix::sys::stat::{Mode, SFlag, fstat};
 
@@ -1986,7 +2134,7 @@ impl RootedDir {
             std::fs::File::from(fd)
         };
         #[cfg(not(unix))]
-        let file = {
+        let mut file = {
             let path = self.path.join(name_path);
             let metadata = match std::fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
@@ -2001,17 +2149,56 @@ impl RootedDir {
             }
             std::fs::File::open(path)?
         };
+        let metadata = file.metadata()?;
         use std::io::Read;
         let read_limit = limit.saturating_add(1);
         let mut bytes = Vec::new();
-        file.take(read_limit).read_to_end(&mut bytes)?;
+        (&mut file).take(read_limit).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > limit {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "local file exceeds the comparison limit",
             ));
         }
-        Ok(Some(bytes))
+        if file_metadata_changed(&metadata, &file.metadata()?) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "local file changed while it was being read",
+            ));
+        }
+        Ok(Some((bytes, metadata)))
+    }
+
+    /// Read a symlink's exact target bytes relative to this held directory.
+    /// The leaf is never followed.
+    pub fn read_symlink(&self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        let name_path = single_component(name)?;
+        #[cfg(unix)]
+        {
+            use nix::fcntl::readlinkat;
+            use std::os::unix::ffi::OsStringExt;
+            match readlinkat(&self.fd, name_path) {
+                Ok(target) => Ok(Some(target.into_vec())),
+                Err(nix::errno::Errno::ENOENT) => Ok(None),
+                Err(error) => Err(nix_io_error(error)),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match std::fs::read_link(self.path.join(name_path)) {
+                Ok(target) => target
+                    .to_str()
+                    .map(|target| Some(target.as_bytes().to_vec()))
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "symlink target is not representable as UTF-8",
+                        )
+                    }),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
     }
 
     /// Return whether `path` still names the directory held by this handle.
@@ -2480,6 +2667,12 @@ pub fn mode_bits_from_metadata(_metadata: &std::fs::Metadata) -> Option<u32> {
     }
 }
 
+fn file_metadata_changed(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    before.len() != after.len()
+        || before.modified().ok() != after.modified().ok()
+        || mode_bits_from_metadata(before) != mode_bits_from_metadata(after)
+}
+
 /// Set a directory's mode to the mode a normal `mkdir` would receive under
 /// the current process umask. This uses a sibling directory as a probe, so it
 /// does not need to inspect or temporarily change the process-wide umask.
@@ -2517,6 +2710,15 @@ fn restrict(path: &Path, unix_mode: u32) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // Skip a redundant chmod: concurrent writers all re-assert the same mode on
+        // a shared registry root, and on macOS a chmod racing an `openat(O_CREAT)`
+        // in that directory can make the open fail spuriously with ENOENT.
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.is_dir()
+            && meta.permissions().mode() & 0o7777 == unix_mode
+        {
+            return Ok(());
+        }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(unix_mode))
     }
     #[cfg(windows)]

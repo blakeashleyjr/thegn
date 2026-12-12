@@ -8,9 +8,9 @@ use crate::seg::{Seg, Tok};
 use thegn_core::theme::Hue;
 
 /// **The** attention chip — the one statusbar signal that something needs the
-/// user. Counts the rows the unified popup's "Needs you" + "Alerts" groups
-/// show (attention tiers T0–T2 for this repo's worktrees, plus unread
-/// alert-priority inbox rows not already covered by one of those worktrees):
+/// user. Counts the live (under a day old) needs-you and alert items the
+/// unified popup shows (attention tiers T0–T2 for this repo's worktrees, plus
+/// unread alert-priority inbox rows not already covered by one of those worktrees):
 /// red while anything is blocked/failing, amber when only finished work waits.
 /// When nothing needs the user but notice-priority unread rows exist, a quiet
 /// blue `✉ N` inbox count takes its place; info-priority rows never show.
@@ -238,8 +238,8 @@ pub(crate) fn push_prq_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec
     }
 }
 
-/// AI-account usage chip (`[usage]`): the most-consumed rate-limit window across
-/// every tracked account, as `◔ 87% 2h14m`, toned green/amber/red at the
+/// AI-account usage chip (`[usage]`): the tightest rate-limit window across
+/// every tracked account, as `claude 82% · 5h`, toned by severity at the
 /// configured thresholds. Activating it opens the full per-account overlay.
 ///
 /// Unlike the other badges this one is **not** silent when healthy. The rest of
@@ -257,37 +257,49 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
     if !cfg.enabled || !cfg.statusbar {
         return;
     }
-    let Some((idx, w)) = thegn_core::usage::peak_across(&model.usage) else {
+    let visible: Vec<_> = model
+        .usage
+        .iter()
+        .filter(|account| {
+            !cfg.hidden.iter().any(|hidden| {
+                hidden == &account.account_label
+                    || account.home.as_ref().is_some_and(|home| {
+                        thegn_core::util::expand_tilde(hidden) == home.display().to_string()
+                    })
+            })
+        })
+        .cloned()
+        .collect();
+    let Some((idx, w)) = thegn_core::usage::peak_across(&visible) else {
         return;
     };
-    let hue = match thegn_core::usage::tone_at(w.used_percent, cfg.warn_percent, cfg.crit_percent) {
-        thegn_core::usage::UsageTone::Ok => Hue::Green,
-        thegn_core::usage::UsageTone::Warn => Hue::Amber,
-        thegn_core::usage::UsageTone::Crit => Hue::Red,
+    let account = visible.get(idx);
+    let stale = account.is_some_and(|a| a.stale);
+    let tone = if stale {
+        Tok::Slot(crate::chrome::S::Dim)
+    } else {
+        Tok::Hue(
+            match thegn_core::usage::tone_at(w.used_percent, cfg.warn_percent, cfg.crit_percent) {
+                thegn_core::usage::UsageTone::Ok => Hue::Green,
+                thegn_core::usage::UsageTone::Warn => Hue::Amber,
+                thegn_core::usage::UsageTone::Crit => Hue::Red,
+            },
+        )
     };
-    let g = crate::caps::active_glyphs();
-    // The countdown is the actionable half — "91%" tells you to stop, "91%,
-    // resets in 12m" tells you to get a coffee. Omitted when unknown rather
-    // than padded, so the chip shrinks instead of showing an empty slot.
-    let resets = thegn_core::usage::fmt_resets_in(w.resets_at, thegn_core::util::now())
-        .map(|r| format!(" {r}"))
+    let now = thegn_core::util::now();
+    let age = account
+        .filter(|_| stale)
+        .and_then(|a| a.fetched_at)
+        .map(|at| format!(" as of {} ago", thegn_core::usage::fmt_age_ago(at, now)))
         .unwrap_or_default();
-    let mut segs = vec![Seg::chip(
-        Tok::Hue(hue),
-        format!(" {} {:.0}%{resets} ", g.gauge, w.used_percent),
+    let provider_label = account.map(|a| a.provider.as_str()).unwrap_or("usage");
+    let segs = vec![Seg::chip(
+        tone,
+        format!(
+            " {provider_label} {:.0}% · {}{age} ",
+            w.used_percent, w.label
+        ),
     )];
-    // Which account is peaking only matters when there is more than one; with a
-    // single account the label is noise on every frame.
-    if model.usage.len() > 1
-        && let Some(a) = model.usage.get(idx)
-    {
-        let short = a.short_label();
-        let label = crate::seg::take_cols(&short, 14);
-        segs.push(Seg::chip(
-            Tok::Slot(crate::chrome::S::Dim),
-            format!("{label} "),
-        ));
-    }
     items.push((BarItemId::Badge(BarBadge::Usage), segs));
 }
 
@@ -392,7 +404,7 @@ mod tests {
             kind,
             source_ref: "src".into(),
             message: "msg".into(),
-            created_at_ms: 0,
+            created_at_ms: thegn_core::util::now(),
             read,
             worktree_path: path.into(),
         }
@@ -613,6 +625,7 @@ mod tests {
             error_detail: None,
             location: String::new(),
             agent_attempts: 0,
+            isolated: false,
         }
     }
 
@@ -629,7 +642,10 @@ mod tests {
     fn usage_model(pcts: &[(&str, f32)]) -> FrameModel {
         use thegn_core::usage::{AccountUsage, UsageWindow};
         FrameModel {
-            usage_cfg: thegn_core::config::UsageConfig::default(),
+            usage_cfg: thegn_core::config::UsageConfig {
+                enabled: true,
+                ..Default::default()
+            },
             usage: pcts
                 .iter()
                 .map(|(label, pct)| {
@@ -672,14 +688,51 @@ mod tests {
     }
 
     #[test]
-    fn usage_badge_reports_the_worst_window_and_names_it() {
-        // With one account the label would be noise on every frame.
-        let (text, _) = usage_chip(&usage_model(&[("solo", 40.0)])).unwrap();
-        assert!(!text.contains("solo"), "{text}");
-        // With several, the chip has to say WHICH one is peaking.
-        let (text, _) = usage_chip(&usage_model(&[("calm", 10.0), ("hot", 91.0)])).unwrap();
-        assert!(text.contains("91%"), "{text}");
-        assert!(text.contains("hot"), "{text}");
+    fn usage_badge_names_the_selected_provider_and_ignores_hidden_accounts() {
+        let (text, _) = usage_chip(&usage_model(&[("work", 13.0)])).expect("a chip");
+        assert_eq!(text.trim(), "claude 13% · 5h");
+
+        let mut model = usage_model(&[("work", 13.0), ("test", 99.0)]);
+        model.usage[1].account_label = "Test".into();
+        model.usage_cfg.hidden = vec!["Test".into()];
+        let (text, _) = usage_chip(&model).expect("visible account remains");
+        assert!(text.contains("13%"), "{text}");
+        assert!(!text.contains("99%"), "{text}");
+    }
+
+    #[test]
+    fn usage_badge_selects_the_tightest_window_across_accounts() {
+        use thegn_core::usage::{AccountUsage, UsageWindow};
+        let mut model = usage_model(&[("calm", 10.0), ("hot", 91.0)]);
+        model.usage[0].provider = "claude".into();
+        model.usage[0].windows = vec![UsageWindow::new("5h", 10.0, None)];
+        model.usage[1].provider = "codex".into();
+        model.usage[1].windows = vec![
+            UsageWindow::new("5h", 40.0, None),
+            UsageWindow::new("7d", 91.0, None),
+        ];
+        let (text, _) = usage_chip(&model).unwrap();
+        assert_eq!(text.trim(), "codex 91% · 7d");
+
+        model.usage[1] = AccountUsage::ok(
+            "codex",
+            "hot",
+            None,
+            vec![UsageWindow::new("5h", 91.0, None)],
+        );
+        let (text, _) = usage_chip(&model).unwrap();
+        assert_eq!(text.trim(), "codex 91% · 5h");
+    }
+
+    #[test]
+    fn stale_usage_badge_is_dim_and_reports_snapshot_age() {
+        let now = thegn_core::util::now();
+        let mut model = usage_model(&[("work", 95.0)]);
+        model.usage[0].stale = true;
+        model.usage[0].fetched_at = Some(now - 7_200);
+        let (text, seg) = usage_chip(&model).expect("a stale snapshot still has a gauge");
+        assert!(text.contains("as of 2h ago"), "{text}");
+        assert_eq!(seg.bg, Some(Tok::Slot(crate::chrome::S::Dim)));
     }
 
     #[test]

@@ -12,8 +12,11 @@ actions: [integrate, merge-drain, open-merge-queue, sweep-merged]
 A **local** merge queue: finished branches queue up, and a fold-actor
 lands them on `main` one by one — fold, gate, advance the ref — without
 ever checking `main` out. It is on by default (`[merge_queue] enabled = true`);
-set `enabled = false` to turn it off. It is only useful once you set a
-`gate_command`.
+set `enabled = false` to turn it off. A landing requires a successful
+`gate_command` on the folded tip. If the command is empty or `gate_on = false`,
+the queue holds the branch; `thegn land --trust-gate` can skip the run only when
+a trusted attestation matches both the branch commit and current target tip.
+Set `gate_command` to run a check on each folded tip before it lands.
 
 ## Queueing
 
@@ -45,13 +48,22 @@ branch, when that history should be landed.
 ## Landing
 
 - **Integrate** (palette, or the section's key) drains the queue once:
-  each queued branch is folded into `main` and gated before the ref
-  advances; conflicted branches stay queued.
+  each queued branch is folded into `main` and the configured gate must pass
+  before the ref advances. Without an enabled gate command, clean branches
+  stay queued with a gate setup error.
 - **Drain warning.** A drain prints one line (and adds it to `--json`
   `warnings`) for each queued worktree on a provider env, since commits inside
   the sandbox are not in the drain until pulled. It still drains them.
-- **Drain (agent autopilot)** hands conflicts to a coding agent to
-  resolve, then continues.
+- **Drain (agent autopilot)** hands a textual conflict or red gate to a coding
+  agent admitted by the configured isolation floor, then retries the fold and
+  gate. The built-in task prompt includes the target branch and base commit OID,
+  plus conflicted paths or the bounded gate-log tail; a custom prompt controls
+  which of its available fields are included. Gate output is available only
+  when the fold succeeds and a gate is enabled. A textual conflict stops before
+  the gate runs, so that task has conflict details rather than gate output. The
+  agent works in the queued branch's worktree, while the merge queue still
+  performs the final fold and target advance. A sandbox refusal holds the row without
+  spending an attempt; exhausting `agent_max_attempts` marks it `needs_human`.
   Each eligible row is claimed by the drain working it, so a concurrent drain
   skips that row with a warning; an expired claim on a still-claimable row can
   be taken over after about five minutes.
@@ -247,9 +259,10 @@ not admitted by thegn. The event row carries the same values.
 `on_landed` decides what happens to a worktree whose branch just landed.
 The default is **`expire`**: the worktree is filed into the _Merged_
 folder and kept there for `merged_ttl_secs` (7 days out of the box),
-then the worktree is swept away. Automatic cleanup keeps the branch ref (it
-does not delete branches yet); `thegn merge sweep` reports each retained branch
-as a THE-596 branch hold.
+then the worktree is swept away. Automatic cleanup keeps the branch ref because
+it cannot atomically prove that both source and target refs are direct refs.
+`thegn merge sweep` reports this limitation and retains the queue evidence for
+explicit cleanup.
 
 The grace period exists because the two halves of a land are not equally
 recoverable. The branch ref is the merge commit's second parent, so it
@@ -409,9 +422,10 @@ an explicit error and never creates a remote-local fallback row. If inbound
 secure serving is unavailable, select `remote_mode = "push"` deliberately.
 
 The control URL handed to a remote environment comes only from a live
-`thegn serve` daemon in this state directory, and must be a plain origin using
-the configured scheme. If live servers advertise different URLs, enqueue
-refuses until only one origin is advertised.
+`thegn serve` daemon in this state directory. Its heartbeat must be current and
+within the freshness window, and the URL must be a plain origin using the
+configured scheme. If live servers advertise different URLs, enqueue refuses
+until only one origin is advertised.
 
 For a branch on another host, the drain fetches its tip into a private
 per-attempt ref and removes that ref afterwards. Just before moving the target
@@ -438,36 +452,56 @@ so a drain says so out loud when `agent` names nothing that exists.
 **Write placeholders bare.** Values are shell-quoted for you, so
 `-p {prompt}` is right and `-p "{prompt}"` hands the agent a prompt
 wrapped in literal quote characters. `thegn config validate` catches it.
+POSIX shell brace groups such as `{ printf '%s' {branch}; }` are supported in
+command templates. The outer braces remain shell syntax and bare placeholders
+inside the group are validated and substituted as usual; unknown placeholders
+remain errors.
 
 `{prompt_file}` (for example, `my-agent --prompt-file {prompt_file}`) passes
-the agent an owner-only file under the worktree's git directory instead of
-putting the prompt on the command line or in `$THEGN_TASK_PROMPT`. thegn deletes
-the file when the run ends; a remote sandbox placement refuses the run. A
-prompt file left by an interrupted run is removed when a later local agent run
-prepares that directory, if the regular `prompt-*` file is over 30 days old.
-Without `{prompt_file}`, an oversized prompt is shortened to fit (about
-100 KiB) with a `... task data omitted ...` marker. The
-`$THEGN_TASK_PROMPT` and `$THEGN_MERGE_PROMPT` copies have the same limit,
-so a large prompt does not prevent the agent from starting.
+the agent an owner-only file under the worktree's git directory. Its contents
+are kept out of the rendered command and `$THEGN_TASK_PROMPT`; the file path
+itself is visible in the command line. thegn deletes the file when the run
+ends; a remote sandbox placement refuses the run. A prompt file left by an
+interrupted run is removed when a later local agent run prepares that
+directory, if the regular `prompt-*` file is over 30 days old. Without
+`{prompt_file}`, an oversized prompt is shortened to fit (about 100 KiB) with
+a `... task data omitted ...` marker. The `$THEGN_TASK_PROMPT` and
+`$THEGN_MERGE_PROMPT` copies have the same limit, so a large prompt does not
+prevent the agent from starting.
+
+Headless agent launches do not hide process metadata from other processes.
+Depending on host permissions, `/proc/<pid>/cmdline` or `/proc/<pid>/environ`
+may expose command arguments or environment values. In particular, `{prompt}`
+puts prompt text in the shell command line, and credentials supplied through
+environment variables remain in the child environment. Use `{prompt_file}` to
+keep prompt contents out of argv and environment; use credential homes for
+provider authentication, while remembering that their paths can still appear
+in process metadata. Owner-only file permissions protect the prompt file from
+other users, not other processes running as the same user; a same-user process
+that can read its visible path can read the prompt while the run is active.
 
 If a queue agent is refused at sandbox entry, it is not started and its row
 records the refusal class and fix; merge-queue rows stay
 `agent_blocked`, while PR-queue rows need `needs_human`. Autopilot records the
-same refusal hint in its failure state.
+same refusal hint in its failure state. A systemd user-scope wrapper that
+cannot connect to the user bus is also held as infrastructure before an agent
+attempt is spent, with the wrapper diagnostic recorded on the row.
 
 What the agent is _told_ is yours to change. Leave a prompt empty for
 thegn's built-in instructions, or override one per blocker kind:
 
 ```toml
 [merge_queue.prompts]
-conflict = "Fix {branch} for {target}. Conflicts:\n{paths}"
-# gate_failure gets {log} instead of {paths}
+conflict = "Fix {branch} for {target} at {target_base}. Conflicts:\n{paths}"
+# gate_failure also gets {target_base} and {log}
 ```
 
 Placeholders are checked against the kind (`conflict` gets `{branch}`,
-`{target}`, `{worktree}`, `{paths}`, and `{submodule_conflicts}`;
-`gate_failure` swaps the conflict fields for `{log}`) — a typo is a config
-error, never a blank sent to the agent.
+`{target}`, `{target_base}`, `{worktree}`, `{paths}`, and
+`{submodule_conflicts}`; `gate_failure` gets `{branch}`, `{target}`,
+`{target_base}`, `{worktree}`, and `{log}`) — a typo is a config error, never a
+blank sent to the agent. The target base is the OID of the target commit used for that
+fold attempt.
 A repo can carry its own via `[project.<slug>.merge_queue.prompts]`,
 merged key by key with your global ones.
 
@@ -490,16 +524,12 @@ the host without isolation, with access to its environment, files, and network.
 `thegn doctor` lists these under “Host execution (no isolation)”; a non-empty
 failed or errored gate log starts with a line identifying host execution.
 
-Provision it with `gate_setup_command`, which runs first and is **not**
-part of the verdict:
-
-```toml
-[merge_queue]
-gate_setup_command = "pnpm install --frozen-lockfile"
-gate_command = "pnpm test"
-gate_setup_timeout_secs = 1800
-gate_timeout_secs = 3600
-```
+Provision tools and dependencies with `gate_setup_command`, which runs first
+and is **not** part of the verdict. Setup and gate commands must leave the
+source worktree free of untracked and ignored files; put generated files and
+reusable caches in an external output or cache directory instead. A setup
+command that writes into the checkout is an infrastructure error, even if the
+gate command would pass.
 
 `gate_setup_timeout_secs` defaults to `1800` seconds (30 minutes), while
 `gate_timeout_secs` defaults to `3600` seconds. Set either to `0` to disable its
@@ -515,9 +545,10 @@ With `gate_reuse_worktree = true` (the default), the gate reuses a stable
 per-repository target under thegn's state directory. An explicit
 `gate_target_dir` is split into a per-repository directory, so repositories do
 not share a target. A gate that does not reuse its worktree always builds in a
-private target and ignores `gate_target_dir`. `thegn doctor` warns that
-`[disk] shared_target_dir` can let Cargo reuse a crate built from another
-worktree's source. When `gate_target_dir` is set, doctor reports its
+private target and ignores `gate_target_dir`. `[disk] shared_target_dir` is a
+shared root with a stable target subdirectory per worktree, which prevents local
+crates from being reused across checkouts while leaving compatible compiler
+results available through sccache. When `gate_target_dir` is set, doctor reports its
 `<dir>/repo-<id>` layout.
 
 Pressing Ctrl-C or sending SIGTERM during `thegn integrate`, `thegn land`, or
@@ -553,10 +584,12 @@ one of them is about your branch:
   `thegn integrate` and `thegn land` include the same `(phase/class)` pair in
   their gate-error messages.
 
-Before each candidate, a reused gate worktree is cleaned of untracked files;
-ignored files such as build output remain as a warm cache. Its tracked files are
-hashed after setup and checked again after the gate. A changed tracked file
-makes the gate an error, not a pass.
+Before each candidate, a reused gate worktree is cleaned of untracked and
+ignored files. Its tracked files and index are checked after setup and after
+the gate, and both commands must leave the worktree free of untracked and
+ignored files. A changed tracked file or leftover workspace input makes the
+gate an infrastructure error, not a pass. Build caches belong outside the
+worktree.
 
 ## Driving it from an agent pane
 

@@ -11,6 +11,63 @@ gate.
 
 ## Requirements
 
+### Requirement: Tiny terminal frame feedback
+
+The full workspace renderer SHALL show a clipped `Terminal too small` message
+when the terminal is narrower than 20 columns or shorter than 5 rows. At or
+above those dimensions, full-frame layout SHALL keep every chrome and pane
+rectangle within the terminal bounds, and text clipping SHALL preserve whole
+wide glyphs. A pane's inset content rectangle SHALL remain within its frame,
+including when pane padding collapses the content to zero width.
+
+#### Scenario: Terminal is below the minimum frame size
+
+- **WHEN** a full frame is rendered below 20 columns or 5 rows
+- **THEN** the frame shows the clipped minimum-size message without attempting
+  to render the workspace chrome or panes
+
+#### Scenario: Large terminal frame stays within bounds
+
+- **WHEN** a full frame is laid out at a common large terminal size
+- **THEN** every chrome and pane rectangle remains within the terminal and text
+  clipping does not split wide glyphs
+
+### Requirement: Text cell measurement is shared UI-core data
+
+Text layout used by chrome builders and fitters SHALL measure plain text with
+the substrate-free UI-core cell-width contract. Frontends MAY use that measure
+to allocate cells, but SHALL keep painting, glyph shaping, color resolution,
+and renderer-specific cell handling in the frontend. A built and fitted
+statusbar item list SHALL be the same list consumed by painting and hit testing.
+
+#### Scenario: Statusbar fitting agrees with the TUI row measure
+
+- **WHEN** a statusbar item contains wide or combining text
+- **THEN** fitting uses the shared UI-core cell measure, and the terminal
+  frontend paints the surviving rows within the same measured cell budget
+
+### Requirement: The host cursor follows the focused pane at frame end
+
+The host SHALL hide its hardware cursor while writing a frame, then position
+and show it at the focused pane's snapshot cursor when that pane reports the
+cursor visible. It SHALL preserve the pane's requested cursor shape and blink
+mode when the pane owns the host cursor. It SHALL leave the cursor hidden when
+the pane hides it or no pane owns focus. The final visibility, position, and
+shape controls SHALL be serialized after cell and chrome changes so incremental
+and overlay rendering cannot leave the cursor hidden or expose an intermediate
+pane cursor position.
+
+#### Scenario: A focused pane shows its cursor
+
+- **WHEN** the focused pane's cursor is visible in the frame snapshot
+- **THEN** the frame bytes end with the pane cursor position followed by cursor
+  show, and preserve its requested shape and blink mode
+
+#### Scenario: The pane hides its cursor or no pane is focused
+
+- **WHEN** the pane reports its cursor hidden, or no pane owns focus
+- **THEN** the frame ends with cursor hide and contains no cursor show
+
 ### Requirement: Pure render-decision function
 
 The render decision SHALL be computed by a pure function (`render_plan::plan`) from the three damage channels (`full`, `chrome`, `dirty_panes`), MUST NOT perform I/O or mutate state, and MUST return exactly one of `Skip`, `Panes`, or `Full`.
@@ -45,6 +102,24 @@ The render decision SHALL be computed by a pure function (`render_plan::plan`) f
 ### Requirement: Render-decision invariants are CI-enforced
 
 The Skip/Panes/Full work-shape SHALL be covered by exhaustive unit tests that run in `just ci`, and a change that reintroduces a full recompose on pane-only output MUST fail those tests.
+
+#### Scenario: CI rejects a render-plan regression
+
+- **WHEN** `just ci` runs the exhaustive render-plan tests
+- **THEN** a changed Skip/Panes/Full mapping fails the gate
+
+### Requirement: Pane output composition follows emulator damage
+
+An incremental pane-output frame SHALL snapshot and compose only the damaged
+visible emulator rows, and MUST restrict the surface diff to those rows. Full
+frames SHALL continue to compose the complete pane and preserve the snapshot
+cursor with the cells it represents.
+
+#### Scenario: A single-cell update arrives on a large pane
+
+- **WHEN** one cell changes in a 200×60 pane
+- **THEN** the incremental path copies, composes, and diffs only the damaged
+  row or rows, rather than scanning all 12,000 cells
 
 #### Scenario: Regression gate
 

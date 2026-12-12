@@ -132,13 +132,15 @@ const FILES: &[SectionKey] = &[
     k('O', "O", "editor"),
     k('y', "y", "yazi"),
 ];
+// The strip fits six. Keep board selection and all task mutations visible;
+// the Issues body's hint row also lists the existing navigation actions.
 const ISSUES: &[SectionKey] = &[
-    nav("j/k", "row"),
-    nav("↵", "link"),
-    k('o', "o", "browser"),
-    k('a', "a", "assign me"),
-    k('b', "b", "branch"),
-    k('D', "D", "dispatch"),
+    k('p', "p", "project/board"),
+    k('n', "n", "new task"),
+    k('c', "c", "comment"),
+    k('L', "L", "label"),
+    k('m', "m", "move"),
+    nav("↵", "details"),
 ];
 const NOTIFICATIONS: &[SectionKey] = &[
     // `x`, not `r` — the old hint advertised a key that did nothing. Labels
@@ -194,15 +196,17 @@ const FORWARD: &[SectionKey] = &[
     k('a', "a", "add forward"),
     k('x', "x", "remove"),
 ];
+// The strip holds six keys; `P` (worktree plan) and `D` (last decision) are
+// advertised in the section body's hint rows.
 const HOSTS: &[SectionKey] = &[
-    k('n', "n", "new"),
+    k('n', "n", "add host"),
     k('p', "p", "provision"),
-    k('r', "r", "probe"),
-    k('m', "m", "menu"),
-    k('c', "c", "grant"),
+    k('r', "r", "re-probe"),
+    k('m', "m", "more"),
+    k('c', "c", "allow install"),
     // `x` forgets the cached host state (confirmed) — actual host REMOVAL
     // lives behind `m`; labelling this "remove" made users expect deletion.
-    danger('x', "x", "forget cache"),
+    danger('x', "x", "forget state"),
 ];
 const ENVIRONMENTS: &[SectionKey] = &[
     nav("j/k", "row"),

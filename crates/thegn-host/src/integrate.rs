@@ -100,7 +100,7 @@ fn configured_merge_drivers(dir: &Path) -> Result<RefusedDrivers> {
         stderr: Stream::Tail { cap: 4096 },
         ..Limits::silent(Duration::from_secs(30))
     };
-    thegn_core::util::note_core_git_spawn();
+    thegn_core::util::note_core_git_spawn_at_site();
     let result = thegn_proc::run(&mut command, &limits, &AtomicBool::new(false));
     match (&result.end, &result.leader) {
         (End::LeaderExited, Leader::Reaped(status)) if status.success() => {
@@ -638,7 +638,7 @@ fn configured_conflict_drivers(
         stderr: Stream::Tail { cap: 4096 },
         ..Limits::silent(Duration::from_secs(30))
     };
-    thegn_core::util::note_core_git_spawn();
+    thegn_core::util::note_core_git_spawn_at_site();
     let result = thegn_proc::run(&mut command, &limits, &AtomicBool::new(false));
     anyhow::ensure!(
         matches!((&result.end, &result.leader), (End::LeaderExited, Leader::Reaped(status)) if status.success()),
@@ -655,7 +655,7 @@ fn configured_conflict_drivers(
         "invalid git check-attr output"
     );
     let mut matches = BTreeMap::new();
-    for item in fields.chunks_exact(3) {
+    for item in fields.as_chunks::<3>().0 {
         let path = std::str::from_utf8(item[0])?.to_owned();
         let value = std::str::from_utf8(item[2])?;
         if refused.names.contains(value) || (value == "unspecified" && refused.default.is_some()) {
@@ -861,7 +861,7 @@ fn run_driver_merge(dir: &Path, args: &[&str], timeout: Duration) -> DriverRun {
         .current_dir(dir)
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0");
-    thegn_core::util::note_core_git_spawn();
+    thegn_core::util::note_core_git_spawn_at_site();
     run_driver_command(command, timeout)
 }
 
@@ -1006,7 +1006,7 @@ fn regenerate_merge(
         // (not conflict-marked), then the regen command reconciles it.
         for p in conflict_paths {
             scratch.verify().ok()?;
-            thegn_core::util::note_core_git_spawn();
+            thegn_core::util::note_core_git_spawn_at_site();
             let _ = git_fence::cmd(&tmp) // best-effort: regenerate paths are rewritten below; the unmerged check catches the rest
                 .args(["checkout", "--theirs", "--", p])
                 .output();
@@ -1015,7 +1015,7 @@ fn regenerate_merge(
         // merge baseline before running the configured command.
         let mut add_args = vec!["--literal-pathspecs", "add", "--"];
         add_args.extend(conflict_paths.iter().map(String::as_str));
-        thegn_core::util::note_core_git_spawn();
+        thegn_core::util::note_core_git_spawn_at_site();
         let staged = git_fence::cmd(&tmp).args(&add_args).output().ok()?;
         if !staged.status.success() {
             return None;
@@ -1096,7 +1096,7 @@ fn regenerate_merge(
             return None;
         }
         scratch.verify().ok()?;
-        thegn_core::util::note_core_git_spawn();
+        thegn_core::util::note_core_git_spawn_at_site();
         let staged = git_fence::cmd(&tmp).args(&add_args).output().ok()?;
         if !staged.status.success() {
             return None;
@@ -1107,7 +1107,7 @@ fn regenerate_merge(
         scratch.verify().ok()?;
         // With -z, rename records include a second NUL field containing only
         // the old path. Disable rename detection so every field has a status.
-        thegn_core::util::note_core_git_spawn();
+        thegn_core::util::note_core_git_spawn_at_site();
         let status = git_fence::cmd(&tmp)
             .args([
                 "status",
@@ -1177,7 +1177,7 @@ fn regenerate_merge(
 /// failed Git probe rejects the result.
 #[expect(clippy::disallowed_methods)]
 fn tree_changes_confined(dir: &Path, baseline_tree: &str, tree: &str, approved: &[String]) -> bool {
-    thegn_core::util::note_core_git_spawn();
+    thegn_core::util::note_core_git_spawn_at_site();
     let diff = git_fence::cmd(dir)
         .args([
             "diff-tree",
@@ -1228,7 +1228,7 @@ fn parse_raw_tree_changes(stdout: &[u8]) -> Option<Vec<RawTreeChange>> {
         return None;
     }
     let mut changes = Vec::with_capacity(fields.len() / 2);
-    for record in fields[..fields.len() - 1].chunks_exact(2) {
+    for record in fields[..fields.len() - 1].as_chunks::<2>().0 {
         let metadata = record[0];
         let path = record[1];
         if path.is_empty() || metadata.first() != Some(&b':') {
@@ -1291,7 +1291,7 @@ fn regeneration_audit(
 /// What the test-gate decided about the folded tip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateOutcome {
-    /// No gate configured (or nothing landed to gate).
+    /// Nothing landed to gate.
     Skipped,
     /// The folded tip built/tested green.
     Passed,
@@ -1307,6 +1307,18 @@ pub enum GateOutcome {
         phase: Option<GatePhase>,
         class: Option<GateErrorClass>,
     },
+}
+
+/// The presentation label for a gate result produced by the host runner.
+pub(crate) const UNTRUSTED_GATE_LABEL: &str = "untrusted: ran on host, not isolated";
+
+pub(crate) fn gate_isolated(sandbox: thegn_core::config::GateSandbox) -> bool {
+    sandbox == thegn_core::config::GateSandbox::Sealed
+}
+
+#[cfg(test)]
+pub(crate) fn gate_result_label(sandbox: thegn_core::config::GateSandbox) -> Option<&'static str> {
+    (!gate_isolated(sandbox)).then_some(UNTRUSTED_GATE_LABEL)
 }
 
 /// A branch that landed in this fold.
@@ -1833,6 +1845,16 @@ pub(crate) fn gate_tip(repo_root: &Path, oid: &str, cfg: &MergeQueueConfig) -> R
             }
         }),
     )
+}
+
+fn gate_refusal_reason(cfg: &MergeQueueConfig) -> String {
+    if !cfg.gate_on {
+        "merge gate is disabled (`gate_on = false`); landing requires a matching trusted attestation"
+            .to_owned()
+    } else {
+        "no `[merge_queue] gate_command` configured; landing requires a matching trusted attestation"
+            .to_owned()
+    }
 }
 
 /// Keep the last `max` bytes of `s` on a char boundary (gate logs can be huge; the
@@ -2422,7 +2444,7 @@ fn run_fold_admitted(
     let mut opts = land_opts(cfg, &target_branch);
     opts.stop_at_first_conflict = stop_at_first_conflict;
 
-    let gate_on = cfg.gate_on && !cfg.gate_command.is_empty();
+    let gate_on = cfg.gate_on && !cfg.gate_command.trim().is_empty();
     let mut excluded: HashSet<String> = HashSet::new();
     let mut gate_offenders: Vec<String> = Vec::new();
     let mut cas_attempts = 0u32;
@@ -2716,7 +2738,22 @@ fn run_fold_admitted(
                 return Ok(report);
             }
         } else {
-            GateOutcome::Skipped
+            let reason = gate_refusal_reason(cfg);
+            let mut report = build_report(
+                &target_branch,
+                &original,
+                &plan,
+                &gate_offenders,
+                GateOutcome::Errored {
+                    reason,
+                    phase: Some(GatePhase::Gate),
+                    class: Some(GateErrorClass::SetupFailed),
+                },
+                cas_attempts,
+                &diagnostics,
+            );
+            attach_driver_refusals(&mut report, &adapter.refusals);
+            return Ok(report);
         };
 
         if crate::fold_cancel::requested() {
@@ -2906,13 +2943,19 @@ pub(crate) enum AttemptOutcome {
     Ready { tip: String },
     /// A textual (or unresolved regenerable) conflict against the current target.
     Conflict {
+        /// Target base commit OID against which this fold was planned.
+        base: String,
         paths: Vec<String>,
         submodule_conflicts: Vec<thegn_core::submodule::SubmoduleConflict>,
         driver_refusal: Option<String>,
     },
     /// Merged clean but the gate went red. `log` is the tail of the gate output.
     /// A verdict about the *branch* — this is the one a fixing agent can act on.
-    GateFailed { log: String },
+    GateFailed {
+        /// Target base commit OID against which the red gate's fold was made.
+        base: String,
+        log: String,
+    },
     /// Merged clean, but the gate could not RUN (missing binary, unprovisioned
     /// gate worktree, killed). A fact about the *environment*, so the branch is
     /// not blamed and the fixing agent is never dispatched — it cannot help.
@@ -2980,7 +3023,7 @@ pub(crate) fn attempt_land_pinned(
     })
 }
 
-/// Like [`attempt_land_pinned`], but only skips the gate while the target is
+/// Like `attempt_land_pinned`, but only skips the gate while the target is
 /// still the trusted base and the fold remains a fast-forward of the attested
 /// branch tree.
 pub(crate) fn attempt_land_trusted(
@@ -3067,7 +3110,7 @@ fn attempt_land_admitted(
         refusals: Mutex::new(BTreeMap::new()),
     };
     let opts = land_opts(cfg, &target_branch);
-    let gate_on = cfg.gate_on && !cfg.gate_command.is_empty();
+    let gate_on = cfg.gate_on && !cfg.gate_command.trim().is_empty();
     let mut cas_attempts = 0u32;
     loop {
         if crate::fold_cancel::requested() {
@@ -3160,6 +3203,7 @@ fn attempt_land_admitted(
                 .and_then(|refusals| refusal_summary(&paths, &refusals))
                 .or_else(|| deferred.and_then(deferral_refusal));
             return Ok(AttemptOutcome::Conflict {
+                base,
                 paths,
                 submodule_conflicts,
                 driver_refusal,
@@ -3168,6 +3212,14 @@ fn attempt_land_admitted(
         let folded_tip = plan.final_tip.clone();
         let skip_gate =
             skip_gate_if_tree_unchanged(repo_root, &base, &folded_tip, &branch_tip, trusted_base)?;
+        if !gate_on && !skip_gate {
+            return Ok(AttemptOutcome::GateError {
+                reason: gate_refusal_reason(cfg),
+                log: String::new(),
+                phase: GatePhase::Gate,
+                class: GateErrorClass::SetupFailed,
+            });
+        }
         if gate_on && !skip_gate {
             if crate::fold_cancel::requested() {
                 return Ok(AttemptOutcome::GateError {
@@ -3184,7 +3236,10 @@ fn attempt_land_admitted(
             match verdict {
                 GateVerdict::Passed => {}
                 GateVerdict::Failed { log } => {
-                    return Ok(AttemptOutcome::GateFailed { log });
+                    return Ok(AttemptOutcome::GateFailed {
+                        base: base.clone(),
+                        log,
+                    });
                 }
                 GateVerdict::Error {
                     reason,
@@ -3379,6 +3434,18 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn host_gate_result_label_is_untrusted_and_sealed_gate_is_not() {
+        assert_eq!(
+            gate_result_label(thegn_core::config::GateSandbox::Off),
+            Some("untrusted: ran on host, not isolated")
+        );
+        assert_eq!(
+            gate_result_label(thegn_core::config::GateSandbox::Sealed),
+            None
+        );
+    }
+
+    #[test]
     fn parse_merge_config_collects_driver_names_and_default() {
         let parsed = parse_merge_config(b"merge.foo.driver\ncommand\0merge.dotted.name.driver\nother\0merge.default\nfallback\0").unwrap();
         assert_eq!(
@@ -3561,11 +3628,20 @@ mod tests {
         assert!(ok, "git {} failed in {}", args.join(" "), dir.display());
     }
     fn cfg(gate: &str) -> MergeQueueConfig {
+        let gate_command = if gate == "true" {
+            match thegn_core::shellinv::flavor_of(&thegn_core::util::shell()) {
+                thegn_core::shellinv::ShellFlavor::Cmd => "exit /b 0",
+                _ => "exit 0",
+            }
+        } else {
+            gate
+        };
         MergeQueueConfig {
             enabled: true,
+            gate_sandbox: thegn_core::config::GateSandbox::Off,
             target_branch: "main".into(),
-            gate_command: gate.into(),
-            gate_on: !gate.is_empty(),
+            gate_command: gate_command.into(),
+            gate_on: !gate_command.is_empty(),
             bisect_on_red: true,
             snapshot_dirty: false,
             regenerate_paths: vec!["Cargo.lock".into()],
@@ -3809,7 +3885,7 @@ mod tests {
             ],
         );
         let before = repo.out(&["rev-parse", "main"]);
-        let mut c = cfg("");
+        let mut c = cfg("true");
         c.land_strategy = thegn_core::config::LandStrategy::Squash;
 
         let report = run_fold(&c, &repo.dir, repo.branch_set()).unwrap();
@@ -3871,7 +3947,7 @@ mod tests {
         repo.commit("main.txt", "m\n", "main moves");
 
         let before = repo.out(&["rev-parse", "main"]);
-        let mut c = cfg("");
+        let mut c = cfg("true");
         c.land_strategy = thegn_core::config::LandStrategy::Rebase;
         let report = run_fold(&c, &repo.dir, repo.branch_set()).unwrap();
         assert!(report.advanced, "{report:?}");
@@ -4379,7 +4455,7 @@ mod tests {
             git(&repo.dir, &["branch", "-q", "-D", "b2"]);
 
             let strategy_label = format!("{strategy:?}");
-            let mut c = cfg("");
+            let mut c = cfg("true");
             c.land_strategy = strategy;
             let report = run_fold(&c, &repo.dir, repo.branch_set()).unwrap();
 
@@ -4520,7 +4596,7 @@ mod tests {
         git(&repo.dir, &["config", "user.signingkey", fingerprint]);
 
         let before = repo.out(&["rev-parse", "main"]);
-        let mut config = cfg("");
+        let mut config = cfg("true");
         config.sign_commits = true;
         let outcome =
             attempt_land(&config, &repo.dir, "b1", &GitLoc::Local(repo.dir.clone())).unwrap();
@@ -5064,7 +5140,7 @@ mod tests {
         // Advance main's base.txt so `bad` truly conflicts.
         repo.commit("base.txt", "mainline\n", "main edits base");
 
-        let report = run_fold(&cfg(""), &repo.dir, repo.branch_set()).unwrap();
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
         assert!(report.advanced, "the clean branch should land");
         assert_eq!(
             report
@@ -5118,6 +5194,55 @@ mod tests {
         assert_eq!(report.prepared[0].branch, "b2");
         assert!(report.deferred.is_empty());
         assert!(report.diagnostics.contains("[base] failed"));
+    }
+
+    #[test]
+    fn disabled_gate_holds_a_batch_before_target_advance() {
+        let repo = Repo::new("gate-disabled");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        repo.feature("b1", "a.txt", "a\n");
+        let before = repo.out(&["rev-parse", "main"]);
+
+        let report = run_fold(&cfg(""), &repo.dir, repo.branch_set()).unwrap();
+
+        assert!(!report.advanced);
+        assert!(report.landed.is_empty());
+        match &report.gate {
+            GateOutcome::Errored {
+                reason,
+                class: Some(GateErrorClass::SetupFailed),
+                ..
+            } => {
+                assert!(reason.contains("`gate_on = false`"));
+                assert!(reason.contains("trusted attestation"));
+            }
+            other => panic!("expected disabled-gate refusal, got {other:?}"),
+        }
+        assert_eq!(repo.out(&["rev-parse", "main"]), before);
+    }
+
+    #[test]
+    fn empty_configured_gate_names_the_missing_command() {
+        let repo = Repo::new("gate-empty-command");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        repo.feature("b1", "a.txt", "a\n");
+        let before = repo.out(&["rev-parse", "main"]);
+        let mut config = cfg("");
+        config.gate_on = true;
+
+        let report = run_fold(&config, &repo.dir, repo.branch_set()).unwrap();
+
+        assert!(!report.advanced);
+        assert!(matches!(
+            &report.gate,
+            GateOutcome::Errored { reason, .. }
+                if reason.contains("no `[merge_queue] gate_command` configured")
+        ));
+        assert_eq!(repo.out(&["rev-parse", "main"]), before);
     }
 
     #[test]
@@ -5724,7 +5849,7 @@ mod tests {
             repo_root: repo.dir.clone(),
             regenerate_paths: Vec::new(),
             regenerate_command: String::new(),
-            gate_sandbox: Default::default(),
+            gate_sandbox: thegn_core::config::GateSandbox::Off,
             sign: true,
             rerere: false,
             refused: RefusedDrivers::default(),
@@ -5775,7 +5900,7 @@ mod tests {
             repo_root: repo.dir.clone(),
             regenerate_paths: Vec::new(),
             regenerate_command: String::new(),
-            gate_sandbox: Default::default(),
+            gate_sandbox: thegn_core::config::GateSandbox::Off,
             sign: false,
             rerere: false,
             refused: RefusedDrivers::default(),
@@ -5827,7 +5952,7 @@ mod tests {
             repo_root: repo.dir.clone(),
             regenerate_paths: Vec::new(),
             regenerate_command: String::new(),
-            gate_sandbox: Default::default(),
+            gate_sandbox: thegn_core::config::GateSandbox::Off,
             sign: false,
             rerere: false,
             refused: RefusedDrivers::default(),
@@ -5881,7 +6006,7 @@ mod tests {
             repo_root: repo.dir.clone(),
             regenerate_paths: Vec::new(),
             regenerate_command: String::new(),
-            gate_sandbox: Default::default(),
+            gate_sandbox: thegn_core::config::GateSandbox::Off,
             sign: false,
             rerere: false,
             refused: RefusedDrivers::default(),
@@ -6058,7 +6183,7 @@ mod tests {
             return;
         }
         repo.feature("b1", "a.txt", "candidate\n");
-        let mut config = cfg("");
+        let mut config = cfg("true");
         config.auto_land = false;
         let report = run_fold(&config, &repo.dir, repo.branch_set()).unwrap();
         assert!(report.advanced);
@@ -6191,7 +6316,7 @@ mod tests {
         if !repo.history_supported_or_refused() {
             return;
         }
-        let mut c = cfg("");
+        let mut c = cfg("true");
         c.regenerate_command = "printf 'regenerated\\n' > Cargo.lock".into();
 
         let report = run_fold(&c, &repo.dir, repo.branch_set()).unwrap();
@@ -6226,7 +6351,7 @@ mod tests {
             "unrelated.txt merge=unrelated\n",
             "unrelated driver path",
         );
-        let mut config = cfg("");
+        let mut config = cfg("true");
         config.regenerate_command = "printf 'regenerated\\n' > Cargo.lock".into();
 
         let report = run_fold(&config, &repo.dir, repo.branch_set()).unwrap();
@@ -6402,7 +6527,7 @@ mod tests {
         if !repo.history_supported_or_refused() {
             return;
         }
-        let mut c = cfg("");
+        let mut c = cfg("true");
         c.regenerate_command = "printf 'regenerated\\n' > Cargo.lock".into();
 
         let report = run_fold(&c, &repo.dir, repo.branch_set()).unwrap();
@@ -6661,7 +6786,7 @@ mod tests {
         // Before the fold the main checkout holds only base.txt on disk.
         assert!(!repo.dir.join("a.txt").exists());
 
-        let report = run_fold(&cfg(""), &repo.dir, repo.branch_set()).unwrap();
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
         assert!(report.advanced);
         // The resync fast-forwarded the working tree in place, so the folded
         // files now exist on disk and `git status` is clean (no pending diff).
@@ -6680,7 +6805,7 @@ mod tests {
         // Genuine uncommitted edit in the main checkout.
         std::fs::write(repo.dir.join("base.txt"), "MY LOCAL EDIT\n").unwrap();
 
-        let report = run_fold(&cfg(""), &repo.dir, repo.branch_set()).unwrap();
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
         assert!(report.advanced, "the ref still advances");
         // The dirty edit survived — resync detected real work and skipped rather
         // than reset --hard over it.
@@ -6701,12 +6826,42 @@ mod tests {
         repo.feature("b1", "a.txt", "a\n");
         let before = repo.out(&["rev-parse", "main"]);
 
-        match attempt_land(&cfg(""), &repo.dir, "b1", &GitLoc::Local(repo.dir.clone())).unwrap() {
+        match attempt_land(
+            &cfg("true"),
+            &repo.dir,
+            "b1",
+            &GitLoc::Local(repo.dir.clone()),
+        )
+        .unwrap()
+        {
             AttemptOutcome::Landed { commit, .. } => assert!(!commit.is_empty()),
             o => panic!("expected Landed, got {o:?}"),
         }
         assert_ne!(repo.out(&["rev-parse", "main"]), before, "main advanced");
         assert!(repo.dir.join("a.txt").exists());
+    }
+
+    #[test]
+    fn attempt_land_refuses_disabled_gate_without_a_matching_attestation() {
+        let repo = Repo::new("al-gate-disabled");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        repo.feature("b1", "a.txt", "a\n");
+        let before = repo.out(&["rev-parse", "main"]);
+
+        let outcome =
+            attempt_land(&cfg(""), &repo.dir, "b1", &GitLoc::Local(repo.dir.clone())).unwrap();
+
+        assert!(matches!(
+            outcome,
+            AttemptOutcome::GateError {
+                class: GateErrorClass::SetupFailed,
+                phase: GatePhase::Gate,
+                ..
+            }
+        ));
+        assert_eq!(repo.out(&["rev-parse", "main"]), before);
     }
 
     #[test]
@@ -6794,10 +6949,22 @@ mod tests {
             return;
         }
         repo.feature("b1", "a.txt", "a\n");
-        attempt_land(&cfg(""), &repo.dir, "b1", &GitLoc::Local(repo.dir.clone())).unwrap(); // land it
+        attempt_land(
+            &cfg("true"),
+            &repo.dir,
+            "b1",
+            &GitLoc::Local(repo.dir.clone()),
+        )
+        .unwrap(); // land it
         // A second attempt sees b1's tip already an ancestor of main.
         assert!(matches!(
-            attempt_land(&cfg(""), &repo.dir, "b1", &GitLoc::Local(repo.dir.clone())).unwrap(),
+            attempt_land(
+                &cfg("true"),
+                &repo.dir,
+                "b1",
+                &GitLoc::Local(repo.dir.clone())
+            )
+            .unwrap(),
             AttemptOutcome::UpToDate { .. }
         ));
     }
@@ -6813,7 +6980,7 @@ mod tests {
         let before = repo.out(&["rev-parse", "main"]);
 
         let outcome = attempt_land_pinned(
-            &cfg(""),
+            &cfg("true"),
             &repo.dir,
             "b1",
             &GitLoc::Local(repo.dir.clone()),
@@ -6847,7 +7014,7 @@ mod tests {
 
         assert!(matches!(
             attempt_land_pinned(
-                &cfg(""),
+                &cfg("true"),
                 &repo.dir,
                 "b1",
                 &GitLoc::Local(repo.dir.clone()),
@@ -6860,7 +7027,7 @@ mod tests {
     }
 
     #[test]
-    fn attempt_land_trusted_lands_without_running_the_gate() {
+    fn attempt_land_trusted_skips_gate_when_disabled_and_attestation_matches() {
         let repo = Repo::new("al-trusted-current");
         if !repo.history_supported_or_refused() {
             return;
@@ -6868,10 +7035,8 @@ mod tests {
         repo.feature("b1", "a.txt", "a\n");
         let verified = repo.out(&["rev-parse", "b1"]);
         let trusted_base = repo.out(&["rev-parse", "main"]);
-        let config = cfg("false");
-        if !repo.gate_supported_or_refused(&config) {
-            return;
-        }
+        let mut config = cfg("");
+        config.gate_on = false;
 
         assert!(matches!(
             attempt_land_trusted(
@@ -6888,7 +7053,7 @@ mod tests {
     }
 
     #[test]
-    fn attempt_land_trusted_runs_the_gate_after_the_target_moves() {
+    fn stale_trusted_target_falls_back_to_gate_and_refuses_when_gate_is_disabled() {
         let repo = Repo::new("al-trusted-moved-base");
         if !repo.history_supported_or_refused() {
             return;
@@ -6898,10 +7063,7 @@ mod tests {
         let trusted_base = repo.out(&["rev-parse", "main"]);
         repo.commit("main.txt", "main\n", "main moved");
         let before = repo.out(&["rev-parse", "main"]);
-        let config = cfg("false");
-        if !repo.gate_supported_or_refused(&config) {
-            return;
-        }
+        let config = cfg("");
 
         assert!(matches!(
             attempt_land_trusted(
@@ -6913,7 +7075,12 @@ mod tests {
                 &trusted_base,
             )
             .unwrap(),
-            AttemptOutcome::GateFailed { .. }
+            AttemptOutcome::GateError {
+                reason,
+                class: GateErrorClass::SetupFailed,
+                phase: GatePhase::Gate,
+                ..
+            } if reason.contains("`gate_on = false`")
         ));
         assert_eq!(repo.out(&["rev-parse", "main"]), before);
     }
@@ -7307,7 +7474,7 @@ mod tests {
         git(&repo.dir, &["config", "merge.takeours.driver", &driver]);
         repo.feature("clean", "c.txt", "c\n");
         let original = repo.out(&["rev-parse", "main"]);
-        let config = cfg("");
+        let config = cfg("true");
         let report = run_fold_with_cas(&config, &repo.dir, repo.branch_set(), |_, _, _, _, _| {
             Err(anyhow::anyhow!("cas boom"))
         })
@@ -7462,7 +7629,7 @@ mod tests {
         );
         let before = snapshot(&shared);
 
-        let mut config = cfg("");
+        let mut config = cfg("true");
         config.rerere = true;
         let report = run_fold(&config, &repo.dir, repo.branch_set()).unwrap();
 
@@ -7563,7 +7730,7 @@ mod tests {
         repo.feature("feat", "data.txt", "feature\n");
         repo.commit("data.txt", "main\n", "main edit");
         git(&repo.dir, &["config", "rerere.enabled", "true"]);
-        let mut config = cfg("");
+        let mut config = cfg("true");
         config.rerere = true;
 
         let first = run_fold(&config, &repo.dir, repo.branch_set()).unwrap();

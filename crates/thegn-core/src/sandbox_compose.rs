@@ -315,9 +315,22 @@ impl ComposeGuard {
                 protected.push(path);
                 classes.push(class.to_owned());
             };
-            add(crate::util::xdg_state_home().join("thegn"), "thegn state");
-            if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-                add(PathBuf::from(runtime).join("thegn"), "thegn runtime");
+            let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+            for (index, path) in crate::sandbox_runtime_escape::thegn_control_paths(
+                &crate::util::xdg_state_home(),
+                runtime.as_deref(),
+            )
+            .into_iter()
+            .enumerate()
+            {
+                add(
+                    path,
+                    if index == 0 {
+                        "thegn state"
+                    } else {
+                        "thegn runtime"
+                    },
+                );
             }
             if let Some(home) = std::env::var_os("HOME") {
                 let home = PathBuf::from(home);
@@ -333,21 +346,13 @@ impl ComposeGuard {
                 ] {
                     add(home.join(path), "credential");
                 }
-                add(home.join(".docker/run/docker.sock"), "engine socket");
             }
-            for path in [
-                "/var/run/docker.sock",
-                "/run/docker.sock",
-                "/run/podman/podman.sock",
-                "/run/containerd/containerd.sock",
-            ] {
-                add(PathBuf::from(path), "engine socket");
-            }
-            if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-                add(
-                    PathBuf::from(runtime).join("podman/podman.sock"),
-                    "engine socket",
-                );
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            for path in crate::sandbox_runtime_escape::engine_socket_paths(
+                home.as_deref(),
+                runtime.as_deref(),
+            ) {
+                add(path, "engine socket");
             }
             for path in extra {
                 add(path.clone(), "control socket");
@@ -499,6 +504,56 @@ fn protected_binds_with_classes(
                 source,
                 class,
             }));
+        }
+    }
+    Ok(None)
+}
+
+/// Refuse service environments that restore keys removed by the resolved
+/// sandbox policy. `compose config` has already resolved `env_file` and
+/// interpolation, so this checks the model that `up` will launch.
+fn blocked_environment_refusal(
+    config_json: &str,
+    blocked: &[String],
+) -> Result<Option<(String, String)>, ConfigParseError> {
+    if blocked.is_empty() {
+        return Ok(None);
+    }
+    let root: serde_json::Value =
+        serde_json::from_str(config_json).map_err(|error| ConfigParseError(error.to_string()))?;
+    let services = root
+        .get("services")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            ConfigParseError("effective Compose config has no services object".into())
+        })?;
+    for (service, definition) in services {
+        let Some(environment) = definition.get("environment") else {
+            continue;
+        };
+        let keys = if let Some(values) = environment.as_object() {
+            values.keys().cloned().collect::<Vec<_>>()
+        } else if let Some(values) = environment.as_array() {
+            values
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(|entry| {
+                    entry
+                        .split_once('=')
+                        .map_or(entry, |(key, _)| key)
+                        .to_owned()
+                })
+                .collect()
+        } else {
+            return Err(ConfigParseError(format!(
+                "effective Compose service '{service}' has an invalid environment section"
+            )));
+        };
+        if let Some(key) = blocked
+            .iter()
+            .find(|key| keys.iter().any(|set| set == *key))
+        {
+            return Ok(Some((service.clone(), key.clone())));
         }
     }
     Ok(None)
@@ -702,12 +757,19 @@ pub(crate) fn owner_label_override_with_policy(
 ) -> Option<String> {
     let (managed_key, managed_value) = OWNED_LABEL.split_once('=')?;
     let mut labelled = serde_json::Map::new();
-    for service in services.iter().filter(|service| {
-        !service.is_empty()
-            && service
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-    }) {
+    let mut services: Vec<_> = services
+        .iter()
+        .filter(|service| {
+            !service.is_empty()
+                && service
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        })
+        .cloned()
+        .collect();
+    services.sort_unstable();
+    services.dedup();
+    for service in services {
         let mut labels = serde_json::Map::new();
         labels.insert(
             managed_key.into(),
@@ -723,7 +785,7 @@ pub(crate) fn owner_label_override_with_policy(
                 serde_json::Value::String(policy.into()),
             );
         }
-        labelled.insert(service.clone(), serde_json::json!({"labels": labels}));
+        labelled.insert(service, serde_json::json!({"labels": labels}));
     }
     (!labelled.is_empty()).then(|| serde_json::json!({"services": labelled}).to_string())
 }
@@ -1121,11 +1183,53 @@ fn runtime_attestation(
     };
     match judge_runtime_inspect(&inspect, guard) {
         Ok(Some(refusal)) => RuntimeAttestation::Refused(refusal),
-        Ok(None) => RuntimeAttestation::Clean,
+        Ok(None) if runtime_inspect_covers_ids(&ids, &inspect) => RuntimeAttestation::Clean,
+        Ok(None) => RuntimeAttestation::Unverified(
+            "container inspect did not attest every listed container ID".into(),
+        ),
         Err(error) => RuntimeAttestation::Unverified(format!(
             "container inspect could not be parsed: {error}"
         )),
     }
+}
+
+fn runtime_inspect_covers_ids(ids: &[String], inspect: &str) -> bool {
+    let Ok(containers) = serde_json::from_str::<serde_json::Value>(inspect) else {
+        return false;
+    };
+    let Some(containers) = containers.as_array() else {
+        return false;
+    };
+    if ids.is_empty() || containers.len() != ids.len() {
+        return false;
+    }
+    let inspected_ids = containers
+        .iter()
+        .filter_map(|container| container.get("Id").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>();
+    if inspected_ids.len() != ids.len() || inspected_ids.iter().any(|id| id.is_empty()) {
+        return false;
+    }
+    let mut matched = vec![false; inspected_ids.len()];
+    for listed in ids {
+        if listed.is_empty() {
+            return false;
+        }
+        let candidates = inspected_ids
+            .iter()
+            .enumerate()
+            .filter(|(_, inspected)| inspected.starts_with(listed.as_str()))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let [index] = candidates.as_slice() else {
+            return false;
+        };
+        if matched[*index] {
+            return false;
+        }
+        matched[*index] = true;
+    }
+    matched.into_iter().all(|was_matched| was_matched)
 }
 
 struct ProjectInspection {
@@ -1450,6 +1554,7 @@ fn up_attested(
     up: &[String],
     ps: &[String],
     guard: &ComposeGuard,
+    blocked_env: &[String],
     timeouts: (Duration, Duration, Duration),
     pin: impl FnOnce(&str) -> anyhow::Result<PinnedLaunch>,
 ) -> anyhow::Result<EnsureReport> {
@@ -1467,22 +1572,39 @@ fn up_attested(
         ProcOutcome::Exited { status, .. } => Some((status.success(), status.code())),
         ProcOutcome::Timeout | ProcOutcome::Spawn | ProcOutcome::Wait | ProcOutcome::Read => None,
     };
+    if !blocked_env.is_empty() && !matches!(status, Some((true, _))) {
+        return Err(anyhow::anyhow!(
+            "Compose environment policy could not be verified; refusing to launch while blocked environment keys are configured"
+        ));
+    }
     let mut inspected_config = None;
     let verified = match status {
         Some((true, _)) => match inspection.into_stdout() {
             Some((true, output)) => {
                 match protected_binds_with_classes(&output, &guard.protected, &guard.classes) {
                     Ok(Some(refusal)) => return Err(anyhow::Error::new(refusal)),
-                    Ok(None) => {
-                        inspected_config = Some(output);
-                        None
-                    }
+                    Ok(None) => {}
                     Err(error) => {
                         return Err(anyhow::anyhow!(
                             "effective Compose config could not be verified: {error}"
                         ));
                     }
                 }
+                match blocked_environment_refusal(&output, blocked_env) {
+                    Ok(Some((service, key))) => {
+                        return Err(anyhow::anyhow!(
+                            "Compose service '{service}' sets environment key '{key}' that the sandbox policy blocks; remove it from the Compose environment"
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        return Err(anyhow::anyhow!(
+                            "effective Compose environment could not be verified: {error}"
+                        ));
+                    }
+                }
+                inspected_config = Some(output);
+                None
             }
             Some((false, _)) | None => {
                 return Err(anyhow::anyhow!(
@@ -1587,6 +1709,7 @@ pub(crate) fn up_and_verify(
         &up,
         &ps,
         guard,
+        &spec.env_block,
         (
             COMPOSE_CONFIG_TIMEOUT,
             COMPOSE_UP_TIMEOUT,
@@ -1638,6 +1761,65 @@ pub(crate) fn exec_argv(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compose_guard_list_unchanged() {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let extra = PathBuf::from("/tmp/extra-control.sock");
+        let guard = ComposeGuard::for_host(std::slice::from_ref(&extra));
+
+        let mut expected = vec![(crate::util::xdg_state_home().join("thegn"), "thegn state")];
+        if let Some(runtime) = &runtime {
+            expected.push((runtime.join("thegn"), "thegn runtime"));
+        }
+        if let Some(home) = &home {
+            for path in [
+                ".ssh",
+                ".aws",
+                ".gnupg",
+                ".config/gh",
+                ".kube",
+                ".docker",
+                ".netrc",
+                ".git-credentials",
+            ] {
+                expected.push((home.join(path), "credential"));
+            }
+        }
+        // Snapshot of the engine-socket entries `for_host` listed inline before
+        // they moved to `engine_socket_paths`; do not derive this from it.
+        if let Some(home) = &home {
+            expected.push((home.join(".docker/run/docker.sock"), "engine socket"));
+        }
+        for path in [
+            "/var/run/docker.sock",
+            "/run/docker.sock",
+            "/run/podman/podman.sock",
+            "/run/containerd/containerd.sock",
+        ] {
+            expected.push((PathBuf::from(path), "engine socket"));
+        }
+        if let Some(runtime) = &runtime {
+            expected.push((runtime.join("podman/podman.sock"), "engine socket"));
+        }
+        expected.push((extra, "control socket"));
+
+        assert_eq!(
+            guard.protected,
+            expected
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            guard.classes,
+            expected
+                .iter()
+                .map(|(_, class)| (*class).to_owned())
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn compose_error_display_covers_every_variant() {
@@ -2445,6 +2627,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn effective_compose_environment_refuses_keys_blocked_by_sandbox_policy() {
+        let blocked = vec!["GIT_DIR".to_owned(), "MASTER_TOKEN".to_owned()];
+        for (environment, expected_key) in [
+            (serde_json::json!({"GIT_DIR": "/host/repo"}), "GIT_DIR"),
+            (
+                serde_json::json!(["MASTER_TOKEN=interpolated", "PATH=/usr/bin"]),
+                "MASTER_TOKEN",
+            ),
+            (serde_json::json!(["GIT_DIR"]), "GIT_DIR"),
+        ] {
+            let config = serde_json::json!({
+                "services": {"worker": {"environment": environment}}
+            })
+            .to_string();
+            assert_eq!(
+                blocked_environment_refusal(&config, &blocked).unwrap(),
+                Some(("worker".into(), expected_key.into()))
+            );
+        }
+        let clear = r#"{"services":{"worker":{"environment":{"PATH":"/usr/bin"}}}}"#;
+        assert_eq!(blocked_environment_refusal(clear, &blocked).unwrap(), None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlinks_credentials_and_engine_socket_sources_are_refused() {
@@ -2518,6 +2724,7 @@ mod tests {
             &shell(&up_script),
             &ps,
             &guard,
+            &[],
             (
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -2536,6 +2743,7 @@ mod tests {
             &shell(&up_script),
             &ps,
             &guard,
+            &[],
             (
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -2553,6 +2761,7 @@ mod tests {
             &shell(&up_script),
             &ps,
             &guard,
+            &[],
             (
                 Duration::from_millis(200),
                 Duration::from_secs(2),
@@ -2591,6 +2800,7 @@ mod tests {
                 &shell(&up_script),
                 &ps,
                 &guard,
+                &[],
                 (
                     Duration::from_secs(2),
                     Duration::from_secs(2),
@@ -2605,6 +2815,61 @@ mod tests {
                 "up must not run after verification failure"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocked_compose_environment_refuses_before_up() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("private tempdir");
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = root.path().join("up-ran");
+        let config = r#"{"services":{"worker":{"environment":{"GIT_DIR":"/host/repo"}}}}"#;
+        let config_script = format!("printf '%s' '{}'", config.replace('\'', "'\\''"));
+        let up_script = format!("touch '{}'", marker.display());
+        let guard = ComposeGuard::default();
+        let error = up_attested(
+            &shell(&config_script),
+            &shell(&up_script),
+            &shell("printf 'container-id\\n'"),
+            &guard,
+            &["GIT_DIR".into()],
+            (
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            ),
+            |_| {
+                Err(anyhow::anyhow!(
+                    "pin must not run after environment refusal"
+                ))
+            },
+        )
+        .expect_err("blocked service environment must refuse before launch");
+        assert!(error.to_string().contains("GIT_DIR"), "{error:#}");
+        assert!(
+            !marker.exists(),
+            "up must not run after environment refusal"
+        );
+        let uninspectable = up_attested(
+            &shell("exit 1"),
+            &shell(&up_script),
+            &shell("printf 'container-id\\n'"),
+            &guard,
+            &["GIT_DIR".into()],
+            (
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            ),
+            |_| Err(anyhow::anyhow!("pin must not run after inspection failure")),
+        )
+        .expect_err("blocked env policy must refuse if effective config is unavailable");
+        assert!(uninspectable.to_string().contains("could not be verified"));
+        assert!(
+            !marker.exists(),
+            "up must not run without environment attestation"
+        );
     }
 
     #[test]
@@ -2695,10 +2960,50 @@ mod tests {
             runtime_attestation(Some("id".into()), Some("not-json".into()), &guard),
             RuntimeAttestation::Unverified(_)
         ));
-        assert_eq!(
+        assert!(matches!(
             runtime_attestation(Some("id".into()), Some(r#"[{}]"#.into()), &guard),
+            RuntimeAttestation::Unverified(_)
+        ));
+        assert_eq!(
+            runtime_attestation(
+                Some("container-id".into()),
+                Some(r#"[{"Id":"container-id-full"}]"#.into()),
+                &guard
+            ),
             RuntimeAttestation::Clean
         );
+        assert!(matches!(
+            runtime_attestation(
+                Some("container-id".into()),
+                Some(r#"[{"Id":"different-container"}]"#.into()),
+                &guard
+            ),
+            RuntimeAttestation::Unverified(_)
+        ));
+        assert!(matches!(
+            runtime_attestation(
+                Some("container-id-full".into()),
+                Some(r#"[{"Id":"container-id"}]"#.into()),
+                &guard
+            ),
+            RuntimeAttestation::Unverified(_)
+        ));
+        assert!(matches!(
+            runtime_attestation(
+                Some("one two".into()),
+                Some(r#"[{"Id":"one-full"}]"#.into()),
+                &guard
+            ),
+            RuntimeAttestation::Unverified(_)
+        ));
+        assert!(matches!(
+            runtime_attestation(
+                Some("container container-id".into()),
+                Some(r#"[{"Id":"container-id-full"},{"Id":"other"}]"#.into()),
+                &guard
+            ),
+            RuntimeAttestation::Unverified(_)
+        ));
         assert!(matches!(
             judge_runtime_inspect("{}", &guard),
             Err(ConfigParseError(_))
@@ -2820,6 +3125,7 @@ mod tests {
             &shell("false"),
             &shell("false"),
             &guard,
+            &[],
             (
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -2871,6 +3177,7 @@ mod tests {
             &shell(&up_script),
             &shell("printf 'container-id\\n'"),
             &guard,
+            &[],
             (
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -2900,6 +3207,7 @@ mod tests {
             &shell(&up_script),
             &shell("printf 'container-id\\n'"),
             &guard,
+            &[],
             (
                 Duration::from_secs(2),
                 Duration::from_secs(2),

@@ -16,7 +16,7 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::Term;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::{self, Timeout};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -108,7 +108,7 @@ pub enum CellColor {
 }
 
 /// A `Copy` cell for the reusable-buffer snapshot path: the glyph is a plain
-/// `char`, exactly what [`conv_cell`] reduces alacritty's cell to before
+/// `char`, exactly what `conv_cell` reduces alacritty's cell to before
 /// calling `.to_string()` on it. The `String` per cell was ~10k mallocs per
 /// 200×50 pane per composed frame — pure overhead, since the compositor only
 /// ever appends the glyph to a run buffer.
@@ -145,6 +145,9 @@ pub struct GridSnapshot {
     pub rows: usize,
     pub cols: usize,
     pub cells: Vec<SnapCell>,
+    /// Visible rows copied by a damage snapshot, stored as `(row, left, right)`.
+    /// `cells` stores these rows densely, in this order.
+    pub damaged_rows: Vec<(usize, usize, usize)>,
 }
 
 impl GridSnapshot {
@@ -202,6 +205,11 @@ pub trait PaneEmulator: Send {
     fn grid_snapshot(&self) -> Option<Vec<Vec<GridCell>>> {
         None
     }
+    /// Visible cells and the viewport offset captured from the same grid state.
+    fn grid_snapshot_with_offset(&self) -> Option<(Vec<Vec<GridCell>>, usize)> {
+        let offset = self.scrollback();
+        self.grid_snapshot().map(|grid| (grid, offset))
+    }
     /// Zero-alloc variant of [`Self::grid_snapshot`]: refill the caller's
     /// reusable [`GridSnapshot`] buffer and return `true`, or return `false`
     /// (buffer untouched) to send the caller down the allocating fallback
@@ -209,6 +217,11 @@ pub trait PaneEmulator: Send {
     /// implementation must also latch [`Self::snapshot_cursor`] under that
     /// lock.
     fn grid_snapshot_into(&self, _out: &mut GridSnapshot) -> bool {
+        false
+    }
+    /// Copy only damaged visible rows into `out`, returning false when the
+    /// emulator has no damage-aware snapshot implementation.
+    fn grid_damage_snapshot_into(&self, _out: &mut GridSnapshot) -> bool {
         false
     }
     /// The OSC window title (OSC 0/2) the app last set, if any. `None` when the
@@ -233,6 +246,15 @@ pub trait PaneEmulator: Send {
     /// back to the live cursor.
     fn snapshot_cursor(&self) -> (u16, u16) {
         self.cursor()
+    }
+    /// Whether the inner application had its cursor visible in the last grid snapshot.
+    fn snapshot_cursor_visible(&self) -> bool {
+        true
+    }
+    /// Cursor shape and blink mode as of the last grid snapshot.
+    /// `None` is the terminal default (no DECSCUSR, or a hidden/hollow shape).
+    fn snapshot_cursor_shape(&self) -> Option<crate::modes::CursorStyle> {
+        None
     }
     /// Scroll the viewport up into history by `n` rows (copy-mode / scrollback).
     fn scroll_up(&mut self, _n: usize) {}
@@ -516,6 +538,17 @@ pub struct EventProxy {
     shared: Arc<Shared>,
 }
 
+/// Limit retained terminal titles before they reach tabs and other chrome.
+const MAX_TERMINAL_TITLE_CHARS: usize = 128;
+
+fn safe_terminal_title(raw: &str) -> String {
+    let bounded: String = raw.chars().take(MAX_TERMINAL_TITLE_CHARS * 4).collect();
+    thegn_proto::terminal_text::display_text(&bounded)
+        .chars()
+        .take(MAX_TERMINAL_TITLE_CHARS)
+        .collect()
+}
+
 impl EventProxy {
     fn new() -> Self {
         Self {
@@ -533,7 +566,7 @@ impl EventProxy {
 /// versus per-pane bookkeeping.
 static TITLE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The current title generation (see [`TITLE_GEN`]).
+/// The current title generation (see `TITLE_GEN`).
 pub fn title_generation() -> u64 {
     TITLE_GEN.load(Ordering::Relaxed)
 }
@@ -543,7 +576,7 @@ impl EventListener for EventProxy {
         match event {
             AlacrittyEvent::Title(t) => {
                 if let Ok(mut g) = self.title.lock() {
-                    *g = Some(t.clone());
+                    *g = Some(safe_terminal_title(&t));
                 }
                 TITLE_GEN.fetch_add(1, Ordering::Relaxed);
                 self.shared.push(TermEvent::Title(Some(t)));
@@ -586,7 +619,7 @@ pub struct AlacrittyEmulator {
     title: Arc<Mutex<Option<String>>>,
     shared: Arc<Shared>,
     /// The cursor read inside the last [`PaneEmulator::grid_snapshot`] lock,
-    /// packed `row << 16 | col` ([`NO_SNAP_CURSOR`] until the first snapshot).
+    /// packed `row << 16 | col` (`NO_SNAP_CURSOR` until the first snapshot).
     /// An atomic because the compositor holds only `&dyn PaneEmulator`, and it
     /// keeps the render hot path lock-free — same pattern as the undercurl
     /// atomic in `seg.rs` and the caps atomics in `caps.rs`.
@@ -597,6 +630,8 @@ pub struct AlacrittyEmulator {
     /// see (selection, search, an adopted snapshot): the next
     /// `take_damage_into` reports `Full`.
     overlay_dirty: bool,
+    snap_cursor_visible: AtomicBool,
+    snap_cursor_shape: AtomicU8,
 }
 
 /// `snap_cursor` sentinel: no snapshot has been taken yet, so
@@ -610,6 +645,33 @@ fn pack_cursor(row: u16, col: u16) -> u32 {
 
 fn unpack_cursor(v: u32) -> (u16, u16) {
     ((v >> 16) as u16, (v & 0xffff) as u16)
+}
+
+fn pack_cursor_shape(style: alacritty_terminal::vte::ansi::CursorStyle) -> u8 {
+    use alacritty_terminal::vte::ansi::CursorShape;
+    match (style.shape, style.blinking) {
+        (CursorShape::Block, true) => 1,
+        (CursorShape::Block, false) => 2,
+        (CursorShape::Underline, true) => 3,
+        (CursorShape::Underline, false) => 4,
+        (CursorShape::Beam, true) => 5,
+        (CursorShape::Beam, false) => 6,
+        (CursorShape::HollowBlock | CursorShape::Hidden, _) => 0,
+    }
+}
+
+fn unpack_cursor_shape(value: u8) -> Option<crate::modes::CursorStyle> {
+    use crate::modes::{CursorShape, CursorStyle};
+    let (shape, blinking) = match value {
+        1 => (CursorShape::Block, true),
+        2 => (CursorShape::Block, false),
+        3 => (CursorShape::Underline, true),
+        4 => (CursorShape::Underline, false),
+        5 => (CursorShape::Beam, true),
+        6 => (CursorShape::Beam, false),
+        _ => return None,
+    };
+    Some(CursorStyle { shape, blinking })
 }
 
 #[derive(Clone, Copy)]
@@ -660,6 +722,8 @@ impl AlacrittyEmulator {
             snap_cursor: AtomicU32::new(NO_SNAP_CURSOR),
             search: None,
             overlay_dirty: false,
+            snap_cursor_visible: AtomicBool::new(true),
+            snap_cursor_shape: AtomicU8::new(0),
         }
     }
 }
@@ -883,6 +947,12 @@ impl PaneEmulator for AlacrittyEmulator {
             pack_cursor(cursor.line.0 as u16, cursor.column.0 as u16),
             Ordering::Relaxed,
         );
+        self.snap_cursor_visible.store(
+            term.mode().contains(TermMode::SHOW_CURSOR),
+            Ordering::Relaxed,
+        );
+        self.snap_cursor_shape
+            .store(pack_cursor_shape(term.cursor_style()), Ordering::Relaxed);
         let mut out = Vec::with_capacity(rows);
         for row in 0..rows {
             let mut line = Vec::with_capacity(cols);
@@ -898,10 +968,33 @@ impl PaneEmulator for AlacrittyEmulator {
         Some(out)
     }
 
-    fn grid_snapshot_into(&self, out: &mut GridSnapshot) -> bool {
+    fn grid_snapshot_with_offset(&self) -> Option<(Vec<Vec<GridCell>>, usize)> {
         let term = self.term.lock();
         let (rows, cols) = (term.screen_lines(), term.columns());
+        let display_offset = term.grid().display_offset();
+        let grid = term.grid();
+        let mut out = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut line = Vec::with_capacity(cols);
+            for col in 0..cols {
+                let point = alacritty_terminal::index::Point::new(
+                    alacritty_terminal::index::Line(row as i32 - display_offset as i32),
+                    alacritty_terminal::index::Column(col),
+                );
+                line.push(conv_cell(&grid[point]));
+            }
+            out.push(line);
+        }
+        Some((out, display_offset))
+    }
+
+    fn grid_snapshot_into(&self, out: &mut GridSnapshot) -> bool {
+        let mut term = self.term.lock();
+        let (rows, cols) = (term.screen_lines(), term.columns());
         let display_offset = term.grid().display_offset() as i32;
+        // A complete compose supersedes all pending incremental damage.
+        let _ = term.damage();
+        term.reset_damage();
         let grid = term.grid();
         // Same lock, same instant as the cells: the caret this frame paints
         // must belong to the grid this frame paints. See `snapshot_cursor`.
@@ -910,12 +1003,75 @@ impl PaneEmulator for AlacrittyEmulator {
             pack_cursor(cursor.line.0 as u16, cursor.column.0 as u16),
             Ordering::Relaxed,
         );
+        self.snap_cursor_visible.store(
+            term.mode().contains(TermMode::SHOW_CURSOR),
+            Ordering::Relaxed,
+        );
+        self.snap_cursor_shape
+            .store(pack_cursor_shape(term.cursor_style()), Ordering::Relaxed);
         out.rows = rows;
         out.cols = cols;
         out.cells.clear();
+        out.damaged_rows.clear();
         out.cells.reserve(rows * cols);
         for row in 0..rows {
             for col in 0..cols {
+                use alacritty_terminal::term::cell::Flags;
+                let point = alacritty_terminal::index::Point::new(
+                    alacritty_terminal::index::Line(row as i32 - display_offset),
+                    alacritty_terminal::index::Column(col),
+                );
+                let cell = &grid[point];
+                out.cells.push(SnapCell {
+                    ch: cell.c,
+                    fg: conv_color(cell.fg),
+                    bg: conv_color(cell.bg),
+                    bold: cell.flags.contains(Flags::BOLD),
+                    italic: cell.flags.contains(Flags::ITALIC),
+                    underline: cell.flags.contains(Flags::UNDERLINE),
+                    inverse: cell.flags.contains(Flags::INVERSE),
+                });
+            }
+        }
+        true
+    }
+
+    fn grid_damage_snapshot_into(&self, out: &mut GridSnapshot) -> bool {
+        let mut term = self.term.lock();
+        let (rows, cols) = (term.screen_lines(), term.columns());
+        let display_offset = term.grid().display_offset() as i32;
+        out.rows = rows;
+        out.cols = cols;
+        out.cells.clear();
+        out.damaged_rows.clear();
+        match term.damage() {
+            alacritty_terminal::term::TermDamage::Full => {
+                out.damaged_rows
+                    .extend((0..rows).map(|row| (row, 0, cols.saturating_sub(1))));
+            }
+            alacritty_terminal::term::TermDamage::Partial(lines) => {
+                out.damaged_rows
+                    .extend(lines.map(|line| (line.line, line.left, line.right)));
+            }
+        }
+        term.reset_damage();
+        let grid = term.grid();
+        let cursor = grid.cursor.point;
+        self.snap_cursor.store(
+            pack_cursor(cursor.line.0 as u16, cursor.column.0 as u16),
+            Ordering::Relaxed,
+        );
+        self.snap_cursor_visible.store(
+            term.mode().contains(TermMode::SHOW_CURSOR),
+            Ordering::Relaxed,
+        );
+        self.snap_cursor_shape
+            .store(pack_cursor_shape(term.cursor_style()), Ordering::Relaxed);
+        for &(row, left, right) in &out.damaged_rows {
+            if row >= rows || left >= cols || right < left {
+                continue;
+            }
+            for col in left..=right {
                 use alacritty_terminal::term::cell::Flags;
                 let point = alacritty_terminal::index::Point::new(
                     alacritty_terminal::index::Line(row as i32 - display_offset),
@@ -958,6 +1114,15 @@ impl PaneEmulator for AlacrittyEmulator {
             NO_SNAP_CURSOR => self.cursor(),
             packed => unpack_cursor(packed),
         }
+    }
+
+    fn snapshot_cursor_visible(&self) -> bool {
+        self.snap_cursor_visible.load(Ordering::Relaxed)
+    }
+
+    fn snapshot_cursor_shape(&self) -> Option<crate::modes::CursorStyle> {
+        let value = self.snap_cursor_shape.load(Ordering::Relaxed);
+        unpack_cursor_shape(value)
     }
 
     fn scroll_up(&mut self, n: usize) {
@@ -1523,6 +1688,27 @@ mod tests {
     }
 
     #[test]
+    fn one_cell_damage_copies_only_a_few_rows_on_a_large_pane() {
+        let mut e = AlacrittyEmulator::new(60, 200, 0);
+        let mut snap = GridSnapshot::default();
+        assert!(e.grid_damage_snapshot_into(&mut snap));
+        assert_eq!(
+            snap.cells.len(),
+            60 * 200,
+            "the initial frame is full damage"
+        );
+
+        e.advance(b"x");
+        assert!(e.grid_damage_snapshot_into(&mut snap));
+        assert!(
+            snap.damaged_rows.len() <= 2,
+            "cursor movement damages at most its old and new rows"
+        );
+        assert!(snap.cells.len() <= 2 * 200);
+        assert!(snap.cells.len() < 60 * 200);
+    }
+
+    #[test]
     fn cursor_packing_round_trips_to_the_grid_edges() {
         for (row, col) in [(0u16, 0u16), (0, 65534), (65534, 0), (4095, 511)] {
             assert_eq!(unpack_cursor(pack_cursor(row, col)), (row, col));
@@ -1607,6 +1793,25 @@ mod tests {
 
         e.scroll_reset();
         assert_eq!(e.scrollback(), 0);
+    }
+
+    #[test]
+    fn scrolled_view_stays_on_the_same_lines_when_output_arrives() {
+        let mut e = AlacrittyEmulator::new(3, 20, 100);
+        for i in 1..=8 {
+            e.advance(format!("line{i}\r\n").as_bytes());
+        }
+
+        e.scroll_up(1);
+        let pinned: Vec<String> = (0..3).map(|r| e.row_text(r).unwrap_or_default()).collect();
+        assert!(e.scrollback() > 0, "one row enters scrollback");
+
+        for i in 9..=12 {
+            e.advance(format!("line{i}\r\n").as_bytes());
+        }
+
+        let after_output: Vec<String> = (0..3).map(|r| e.row_text(r).unwrap_or_default()).collect();
+        assert_eq!(after_output, pinned, "new output must not move the view");
     }
 
     #[test]
@@ -1933,5 +2138,35 @@ mod tests {
         // Output after widening is bounded by the configured limit again.
         fill(&mut e, 500);
         assert_eq!(e.history_len(), configured);
+    }
+
+    #[test]
+    fn hostile_osc_titles_are_sanitized_and_bounded() {
+        let mut e = AlacrittyEmulator::new(24, 80, 0);
+        let hostile = format!("safe\u{202e}{}", "x".repeat(10_000));
+        let wire = format!("\x1b]2;{hostile}\x07");
+        e.advance(wire.as_bytes());
+        let title = e.title().expect("title event should be retained");
+        assert!(title.starts_with("safe"));
+        assert!(!title.contains('\n'));
+        assert!(!title.contains('\u{202e}'));
+        assert!(title.chars().count() <= MAX_TERMINAL_TITLE_CHARS);
+        assert_eq!(safe_terminal_title("line\n\u{202e}"), "line��");
+    }
+
+    #[test]
+    fn osc8_uri_parameters_are_control_sequences_not_cell_content() {
+        let mut e = AlacrittyEmulator::new(2, 40, 0);
+        e.advance(
+            b"\x1b]8;;javascript:alert(1)\x07bad1\x1b]8;;\x07\
+              \x1b]8;;file:///etc/passwd\x07bad2\x1b]8;;\x07safe",
+        );
+        assert_eq!(e.title(), None);
+        let row = e.row_text(0).expect("visible row");
+        assert!(row.contains("bad1"));
+        assert!(row.contains("bad2"));
+        assert!(row.contains("safe"));
+        assert!(!row.contains("javascript:"));
+        assert!(!row.contains("file:///"));
     }
 }

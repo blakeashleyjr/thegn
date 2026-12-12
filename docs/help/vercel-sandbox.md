@@ -6,14 +6,15 @@ parent: sandboxing
 
 # Vercel sandboxes
 
-> **Dev channel only.** Provider environments are removed on the stable channel;
-> set `THEGN_CHANNEL=dev` to use them. See [[release-channels]].
+> **Stable since alpha.132.** Vercel Sandbox environments are opt-in and require
+> a Vercel access token plus team and project IDs. See [[release-channels]].
+> For the stable remote-offload overview and readiness checks, see
+> [[remote-offload]].
 
 An environment with `provider = "vercel"` runs a worktree in a Vercel Sandbox
 microVM. thegn drives it through Vercel's HTTP API and a hidden `thegn
-vercel-exec` bridge; there is no SSH. Vercel environments are supported on the
-stable channel, including `thegn job run` with a Vercel runner (see
-[[release-channels]]).
+vercel-exec` bridge; there is no SSH. The alpha.144 release proofs pass live
+on Linux and macOS.
 
 ## Setup
 
@@ -39,14 +40,23 @@ size = "2"
   Only the host is written, never the URL query or the ticket.
 - Network egress is **denied by default**: a new sandbox cannot reach any
   host. `egress = "registries"` allows only package registries and git hosts;
-  `egress = "allow-all"` opens it. See [Network egress](#network-egress).
+  `egress = "allow-all"` opens it. See **Network egress** below.
 - `max_instances` defaults to 2; `max_lifetime_secs` defaults to 24 hours.
+- `max_instances` counts the union of relevant ledger records and
+  controller-tagged sandboxes in the account inventory. Stopped sandboxes and
+  tagged orphans both occupy slots. A full local ledger or incomplete provider
+  listing can refuse creation. Set a higher value in `[env.<name>.provider]`
+  to raise the cap; `0` selects the default of 2. This is an instance limit,
+  not a spend cap.
 
 ## What works
 
 - Terminal panes (an interactive PTY) and headless agent lanes.
-- The repo is copied in as a git bundle. Nothing is cloned inside the VM.
-- A stopped sandbox keeps its filesystem and resumes when you open a pane (resume behaviour is unverified).
+- The repo is copied in as a git bundle, or as a boundary-aware Git pack when
+  the local checkout is shallow. Nothing is cloned from an origin inside the VM.
+- A stopped sandbox resumes when you open a pane. The alpha.144 live proof
+  confirms Vercel reports it running after resume; filesystem persistence
+  across resume has not been verified live.
 
 ## What does not
 
@@ -70,21 +80,28 @@ resize or full-screen programs.
 
 ## Cost
 
-Vercel bills usage. A stopped sandbox costs no compute or memory, but its snapshot storage still bills (thegn does not estimate that or data transfer). A session is created
-with a 30 minute timeout and is extended only while a thegn bridge is running,
-never at idle. Cost shown in thegn is an upper-bound estimate.
+Vercel bills usage. A stopped sandbox costs no compute or memory, but its
+snapshot storage still bills. `thegn fleet cost` estimates snapshot storage
+for the current session; it does not estimate data transfer. A session is
+created with a 30 minute timeout and is extended only while a thegn bridge is
+running, never at idle. Cost shown in thegn is an upper-bound estimate.
 
 ## Teardown and results
 
-At the lifetime ceiling thegn stops the sandbox and deletes it seven days later,
-or at once when its worktree is gone. Pull work back first:
+At the configured `max_lifetime_secs` ceiling, the background Vercel reaper
+stops a billing sandbox so compute drops to zero, then deletes the sandbox and
+its snapshots after a seven-day grace period. Cleanup happens on an eligible
+background pass while a thegn client is active; the reaper does not resume
+sandboxes. A recorded sandbox whose owner is proven gone can be deleted before
+the ceiling. Unknown provider age prevents deletion. Pull work back before
+deletion:
 
 ```sh
 thegn env pull
 ```
 
 `thegn env down --stop` parks the sandbox without deleting it. A stop and the
-lifetime ceiling both run before any resume.
+lifetime ceiling both run before terminal resume.
 
 ## Stop, resume and expired snapshots
 
@@ -94,9 +111,11 @@ lifetime ceiling both run before any resume.
   file transfers (uploads, downloads and the login upload). It happens only
   when Vercel refused the request before starting anything, so nothing runs or
   is written twice; a second refusal is reported as the error.
-- If Vercel reports that a stopped sandbox's saved snapshot has expired, thegn
-  refuses to resume it and says to destroy it (`thegn env down`) and create a
-  new one. thegn never deletes it on its own.
+- A stopped sandbox past the configured lifetime ceiling is refused for
+  terminal resume. An explicit `thegn env pull` can still wake it. If a resume
+  fails because Vercel has expired its snapshot, thegn leaves the sandbox in
+  place at that time; the background reaper can still delete it under its own
+  rules.
 - Stopping a session that is already stopped counts as success.
 
 This fetches the bundle into `refs/thegn/pull/<worktree>`; only the lane's own
@@ -125,14 +144,15 @@ branch fast-forwards. See [[sandboxing]].
   WARN rather than fail when a field is missing.
   Steps `8s` and `8r` prove that a stop and a resume reached Vercel.
 - **Fixtures.** `crates/thegn-svc/tests/fixtures/vercel/README.md` records
-  that those JSON files are the shapes thegn parses, not captured bodies.
-  After the first live run (THE-2234), replace each file with a captured body
-  (secrets removed) so a parse change fails CI instead of the next paid run.
-  Until then the destroy proof is UNVERIFIED live.
+  that those JSON files are the shapes thegn parses, not captured bodies. A
+  captured body (with secrets removed) would make a parse change fail CI
+  instead of waiting for the next paid run. The alpha.144 live proof covers
+  destruction in step 9 and the resulting fleet state in step 9c.
 
 ## Model credentials
 
-One key, per environment, default `none`:
+One key, per environment, default `none`. On Vercel, an omitted setting sends
+no login file; upload happens only when your own config explicitly opts in:
 
 ```toml
 [env.cloud.provider]
@@ -150,7 +170,7 @@ there).
 | Mode     | What leaves the machine                                                                           |
 | -------- | ------------------------------------------------------------------------------------------------- |
 | `none`   | nothing: no model credential is sent; model-backed agents cannot log in                           |
-| `upload` | your login file(s) are copied into the sandbox's memory (tmpfs) at each terminal open             |
+| `upload` | copies your login file(s) into sandbox memory (tmpfs) at each terminal open                       |
 | `proxy`  | refused: not implemented                                                                          |
 | `inject` | refused: would hand the model key to Vercel's firewall (the key is stored by Vercel); not offered |
 
@@ -165,8 +185,10 @@ there).
 - Files go to `/dev/shm/thegn-login-<nonce>/<agent>/` (dir 0700, files 0600,
   checked with `stat`). If `/dev/shm` is not tmpfs, thegn refuses; there is no
   disk fallback. Agents find it through `CLAUDE_CONFIG_DIR` or `CODEX_HOME`.
-- Memory only: a stop, suspend or delete destroys it, and every terminal open
-  re-uploads if it is missing (unverified that the persistent auto snapshot excludes it; see Unverified).
+- The bridge removes its login directory when the terminal session ends.
+  `thegn env down` stops or deletes the sandbox, which destroys its tmpfs too.
+  Every terminal open re-uploads if the directory is missing (unverified that
+  the persistent auto snapshot excludes it; see Unverified).
 - Only in a terminal pane or a headless session, which are explicit user
   actions. Never in capture mode, the reaper, provisioning, doctor, fleet or
   any read.
@@ -275,13 +297,21 @@ unless the owner overrides.
 ## Reaping orphans
 
 ```sh
-thegn env reap --provider vercel            # dry run: names, ages, tags, estimate
-thegn env reap --provider vercel --apply    # typed yes on a tty, or --yes
+thegn env reap --provider vercel               # dry run: names, ages, tags, estimate
+thegn env reap --provider vercel --apply       # typed yes on a tty
+thegn env reap --provider vercel --apply --yes # skip the prompt
 ```
 
-Only sandboxes tagged for this controller, with no ledger record and passing
-the tag proof, are deleted. A partial or unknown listing refuses `--apply`. It
-never runs on its own.
+This manual command handles orphaned sandboxes that Vercel lists with this
+controller's tag but the local ledger does not record. Each delete rechecks the
+tag; any ledger record keeps that sandbox off the orphan list. A partial or
+unknown listing refuses `--apply`, and a non-terminal run needs `--yes`. This
+orphan cleanup never runs automatically. The separate background lifetime
+reaper handles recorded sandboxes at their configured age. Sprites use a
+different ledger and reaping policy; see [[sprites]]. Applying the dry run
+deletes tag-proven orphans and their snapshots directly, without pulling Git
+commits or checking for dirty worktrees. Inspect the dry run and recover needed
+work before `--apply`.
 
 ## Unpulled results
 
@@ -321,7 +351,13 @@ toolchain and reports as indeterminate rather than exit 127.
 Rust links through a C compiler, and the default image ships none. When `cc` is
 missing the launcher installs one before the recipe starts, with the image's
 package manager (`apt-get`: `gcc libc6-dev`; `dnf`/`microdnf`: `gcc`; `apk`:
-`gcc musl-dev`), using `sudo -n` when it is not root. If that fails the attempt
+`gcc musl-dev`), using `sudo -n` when it is not root. Sandbox network policy may allow only
+HTTPS, so for `apt-get` the launcher first rewrites `http://` to `https://` in
+`/etc/apt/sources.list` and `/etc/apt/sources.list.d/*.sources|*.list`. If the
+install still fails on x86_64 and `Cargo.lock` lists no `cc`, `cmake`,
+`pkg-config` or `bindgen` crate, the launcher falls back to a self-contained
+link: it adds the `x86_64-unknown-linux-musl` target with rustup and builds with
+`rust-lld` (`-C link-self-contained=yes`). Otherwise the attempt
 stops with `thegn-job-launch-failed: no C linker (...)`. Both installs run in
 every attempt's fresh sandbox, so each attempt pays the download and install
 time (typically under a minute) before the recipe's own clock matters.
@@ -382,15 +418,15 @@ and the usage report for job sandboxes are not done yet.
 
 ## Unverified
 
-The client was checked against Vercel's published API document on 2026-11-19
-and corrected where it differed. It has still not been run against a live
-account. Not yet checked on a live account; each is shown as unverified:
+The alpha.144 live release proof covers sandbox creation, the first command,
+stop and resume on Linux and macOS. Remaining live questions:
 
 - Whether the interactive PTY WebSocket works as implemented (hence the stream
   fallback), and the real WebSocket host (the default suffix list may narrow).
+- Whether filesystem contents persist across a resume.
 - Sandbox-name and tag charsets, upload and output size limits, and the token
   scopes required.
-- Whether resume behaves as described, and whether Nix works in the image.
+- Whether Nix works in the image.
 - 429 behaviour in practice, and whether deleting a sandbox also removes its
   snapshots.
 - Upload: that claude needs nothing beyond `.credentials.json` and
@@ -419,7 +455,9 @@ The security suite (`just security-e2e`) needs bwrap user namespaces, which a
 Vercel sandbox does not provide. That is expected, not a thegn bug: run it on a
 host with user namespaces.
 
-The kind is experimental (`thegn doctor` says so).
+The kind is stable. `thegn doctor` may still report that Vercel's lifecycle has
+not been verified on a live account; that verification note does not make the
+provider dev-only.
 
 ## Unverified
 

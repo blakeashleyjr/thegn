@@ -12,21 +12,33 @@ contexts: [panel:environments]
 
 Part of [[sandboxing]]. Named environments, worktree toolchains, lifecycle hooks and remote worktrees.
 
-Sprites and Vercel panes push a static `thegn-musl` bridge into the sandbox. Release
-archives and Homebrew ship it next to `thegn` and the host finds it automatically;
-set `THEGN_BRIDGE_BINARY` to override, and run `thegn doctor` if it reports
-`artifact none`.
+Sprites use a static `thegn-musl` resident bridge. Release archives and
+Homebrew ship it next to `thegn`, and the host finds it automatically; set
+`THEGN_BRIDGE_BINARY` to override. The bridge is uploaded on demand into a
+digest-addressed path and checked before it runs, so a fresh sprite needs no
+manual preinstall. See [[sprites]] for setup, token handling, sync, recovery,
+reaping and resource limits. Vercel does not install a resident binary:
+`vercel-exec`
+runs its bridge through Vercel's exec API, so a fresh sandbox also needs no
+manual preinstall.
 
 Sprites and [[vercel-sandbox]] environments are supported on the stable
 channel, including `thegn fleet list`, `cost` and `inspect` for them and the
 **New environment…** wizard. SSH and mosh remotes are stable too (see
-Remote worktrees below). Kubernetes, every other cloud provider and
-`[host.*]` are dev channel only (see [[release-channels]]); on the stable
-channel `thegn fleet` shows Sprites and Vercel environments only (an ssh env
+Remote worktrees below), as are Kubernetes placement, `[host.*]` and
+`[placement]` (see [[release-channels]]); the other cloud providers are not
+live-verified and are offered by the wizard and `thegn fleet` on the dev
+channel only. On the stable channel `thegn fleet` shows Sprites and Vercel environments only (an ssh env
 is not a provider env and is not listed), and the wizard offers only `local`,
 `ssh`, `sprites` and `vercel`. Where this page
 says "on the dev channel" about provider behaviour, the same behaviour applies
 to Sprites and Vercel environments on the stable channel.
+For a concise setup, readiness, cost, and failure guide, see
+[[remote-offload]].
+
+For a Vercel sandbox health probe, name its provider environment explicitly:
+`thegn fleet inspect <sandbox> --env <name> --probe`. Plain `fleet inspect`
+requires a Sprites environment; `--probe` enables the provider-neutral path.
 
 ## Environments
 
@@ -36,7 +48,13 @@ provider) appear in the panel's **system → environments** section — `↵`
 token (the outcome pops as a toast and is logged), `n` opens the add
 wizard (on the stable channel it offers `local`, `ssh`, `sprites` and `vercel`;
 the other kinds appear on the dev channel), and `x`
-removes it after a confirm (removal also forgets the stored token). On a
+removes it after a confirm (removal also forgets the stored token). The
+selected env expands into labelled rows: placement and provider, health and
+last check, what it is used for (this worktree and its jobs), target, data
+mode, sandbox overlay, failover, and the token state in words (`present` or
+`missing`, with the variable it resolves from). Sprites and Vercel envs also
+show how model credentials are handled. The footer names each action
+(`use for this worktree`, `test token`, `remove env`, `new env…`). On a
 [[vercel-sandbox]] env, `p` runs `thegn env pull` for the worktree (it may resume
 the sandbox) and the row shows `results not pulled` until a pull succeeds. An
 environment can keep a **warm spare pool** so new worktrees start
@@ -46,18 +64,32 @@ target update runs in the background: `warm pool: updating target…` appears
 while it is queued, followed by the result, and raising the target stops at
 eight spares for the workspace's environment.
 To fill the pool by hand, run `thegn env pool-fill` (see
-[the CLI reference](../cli.md)). A short-lived process (a CLI command or the
+[[cli|the CLI reference]]). A short-lived process (a CLI command or the
 daemon) never refills the pool after a claim: it prints `warm pool for <worktree>
 is one spare short; the thegn TUI refills it, or run: thegn env pool-fill
 --worktree <worktree>`. Only the TUI refills in the background. `thegn doctor`
 shows a `warm pool: N ready, M provisioning` line per provider env (Vercel
 shows `not used for vercel`).
 
+Headless agent launches stop when their selected remote env cannot start by
+default. To opt `agent run` into a sandboxed local retry for one remote env,
+set `agent_failover = "local"` in that env's `[env.<name>]` table. Thegn picks
+a configured local placement (or the default local sandbox), reports the
+remote failure and chosen local env on stderr, in `agent run --json`, and in
+the notification inbox. It also adds the reason to a tracked dispatch record
+when `--track` is used. The fallback still uses the resolved local sandbox
+profile; it never runs directly in a host shell. This setting currently applies
+to `agent run`; pipeline stages and Lead dispatches keep their existing failure
+behavior.
+
 If the spare ledger cannot be read, reconciliation warns and makes no pool
 changes rather than treating the pool as empty.
 When a worktree opens and its spare ledger cannot be read, a warning appears on
 the status line and in a toast, and the worktree is provisioned fresh instead
 of claiming a spare.
+Warm-pool claims are published only after the requested branch checks out and
+local parity succeeds. If either step fails, the spare is quarantined and the
+worktree is provisioned fresh; the failed spare remains visible in `thegn doctor`.
 On the dev channel, and for Sprites and Vercel environments on stable, before a spare is handed to a worktree, the worktree's
 network allow/block policy is verified on that spare and re-applied if it
 drifted. An unverifiable spare is quarantined (listed in `thegn doctor`) and
@@ -76,8 +108,11 @@ its ledger row remains until the provider confirms destruction, so a failed
 destroy leaves it listed for a later retry.
 A stale or released spare is recycled from its base checkpoint only when the
 provider's checkpoint list confirms that checkpoint exists; if the list cannot
-be read, the spare is destroyed instead. On the dev channel, and for Sprites and
-Vercel environments on stable, after a checkpoint restore, `thegn env restore` and warm-pool recycle verify an
+be read, the spare is destroyed instead. Checkpoint restore and warm-pool
+recycling apply only to providers with checkpoint operations (Sprites and
+machine0); Vercel supports network policy but does not support checkpoints.
+On the dev channel, and for Sprites and Vercel environments on stable, after a
+checkpoint restore, `thegn env restore` and warm-pool recycle verify an
 environment's non-empty network allow/block policy when the provider supports
 egress control. If needed, the policy is re-applied and read back. If
 verification fails, `thegn env restore` fails and reports that the sandbox is
@@ -160,6 +195,15 @@ not destroy them on its own. `thegn doctor --json` includes the same report in
 A repo's `env =` setting is only a hint; if that environment would weaken
 user policy, it is ignored with a warning.
 
+Environment selections resolve in this order: worktree, workspace, repo
+`.thegn.toml`, then the configured default. When `sandbox.main_env` names a
+local environment, `thegn env set <remote> --workspace` records that environment
+for the main checkout if it has no worktree selection, while linked worktrees
+inherit the workspace's remote environment. The command reports how many
+registered existing worktrees will inherit the workspace selection and asks
+for confirmation; use `--yes` to confirm in scripts. Worktrees with their own
+selection are not counted or changed.
+
 ### Worktree toolchains
 
 When a worktree declares a mise or asdf toolchain, thegn adds its safe shims to
@@ -217,9 +261,11 @@ teardown, or session edges.
 
 ## Sprites
 
-A sprites env (`provider = "sprites"`, `placement = "provider"`) is paid, so
-thegn is strict about what it creates and deletes. Nothing in this section has
-been verified live against the real Sprites API yet.
+A Sprites env (`provider = "sprites"`, `placement = "provider"`) is stable since
+alpha.132 and opt-in; it requires Sprites credentials. The alpha.144 release
+proofs pass live on Linux and macOS. On a fresh account, first-time setup takes
+about one to two minutes, with a usable shell after about 20 seconds. Because
+Sprites is paid, thegn is strict about what it creates and deletes.
 
 - **First `env up` timing.** A first create on a fresh account takes about
   one to two minutes before everything is done, and your shell is usable after
@@ -237,25 +283,23 @@ been verified live against the real Sprites API yet.
   to return as soon as a shell opens and let the installs finish in the
   background.
 - **Ledger before create.** thegn writes a `creating` record to its local
-  ledger before it asks Sprites to create a sprite, and `ready` after. thegn
-  deletes a sprite only when this host recorded it. Sprites that existed
-  before this release, or that were made outside thegn, are never deleted by
-  thegn; remove those with the Sprites CLI or dashboard.
+  ledger before it asks Sprites to create a sprite, and `ready` after. It
+  deletes only sprites recorded by this controller, including sprites you
+  explicitly adopt. Sprites made outside thegn are not deleted unless adopted.
 - **Reuse needs proof.** When a sprite with the wanted name already exists,
-  thegn reuses it only if this instance's ledger holds a record of creating it
-  under its own scope. Without that proof it refuses: `sprites: a sprite named
-X exists in this Sprites account but this thegn instance has no record of
-creating it; refusing to use it (it may belong to another thegn instance or
-another person). If it is yours: thegn env adopt X --env <env>`. Run that
-  `env adopt` line if the sprite is yours. This also applies when a record was
-  lost, and to the dev instance for a sprite the stable instance created for the
-  same worktree path: the two instances do not share records.
+  thegn reuses it with a matching local ledger record or recovers ownership
+  from a valid creation marker. Without either proof it refuses and offers
+  `thegn env adopt X --env <env>`. Stable and dev instances have separate
+  ledgers, but either can recover the other's sprite when the marker names the
+  same sprite and account and the current controller owns its lease or the
+  foreign lease has lapsed. A live foreign lease or missing marker requires
+  explicit adoption.
 - **Automatic recovery across instances.** thegn stamps a creation marker
   (`/workspace/.thegn/sprite-owner`: sprite name, account fingerprint,
   controller id, 30 minute lease) on a sprite it creates or reattaches. When a
   listed sprite has no record here, reattach, `env snapshot` and `env restore`
-  read that marker and record the sprite for you if it names this sprite and
-  account and its lease is ours or has lapsed, so stable can pick up a sprite
+  read that marker and record the sprite for you if its name and account match
+  and its lease is ours or has lapsed, so stable can pick up a sprite
   dev made (and the reverse) without `env adopt`. A live lease held by another
   instance, or a missing marker (sprites made before this release), still
   refuses with the `env adopt` line. The check reads the sprite and, on
@@ -272,9 +316,10 @@ another person). If it is yours: thegn env adopt X --env <env>`. Run that
   `thegn env reap --provider sprites --unrecorded`; a 409 names that verb and
   `env adopt`.
 - **Unrecorded sprites.** `thegn env reap --provider sprites [--apply] [--yes] [--json]`
-  (or `--unrecorded`, below) lists orphans, sprites past `max_lifetime_secs` (age from the API
-  `created_at`) and sprites "not recorded by this host". It is a dry run by
-  default. `--apply` destroys only recorded sprites past their lifetime, and
+  (or `--unrecorded`, below) lists orphans, sprites past `max_lifetime_secs`
+  (age from the later of the provider and ledger creation timestamps) and
+  sprites "not recorded by this host". It is a dry run by default. `--apply`
+  destroys only recorded sprites past their lifetime, and
   removes ledger records whose sprite is gone. It spares records younger than
   60 seconds, skips unrecorded sprites, and refuses on a partial listing. There is
   no background reaper unless you opt in with `lifetime_reap` (below).
@@ -342,7 +387,9 @@ N`, or `not found`; exit 75 when the session is gone). A detached command has
   does not list; a repeated exit with the same code and a control message of an
   unknown type are accepted.
 - **Instance cap.** `max_instances` applies through the ledger; `0` (the
-  default for sprites) means no cap.
+  default for sprites) means no cap. Creation and adoption both reserve against
+  the cap, and adopted sprites count toward it. The cap covers sprites recorded
+  by this controller/account; it is not a provider-wide spend limit.
 - **Cost.** `thegn fleet cost` also prices Sprites from the account usage
   API (today, month to date, and an `est.` burn from recent usage at the
   published rates, including sprites this host did not record). It shows a Sprites block with CPU hours and
@@ -386,11 +433,13 @@ the exit status is non-zero if anything failed. It proves pull with a real commi
 made inside the sprite (not a stub), and prints the `fleet cost` JSON. A pass shows
 those steps worked on that run; it does not verify the paths it does not touch.
 It also checks the fleet `down` and `unrecorded` states and the read-only
-`env reap --unrecorded` listing, so it needs a build with those changes. A paged
+`thegn env reap --provider sprites --unrecorded` listing, so it needs a build
+with those changes. This is the read-only command to inspect unrecorded
+Sprites; `--provider` is required. A paged
 listing test (`SpritesProvider::with_list_page_size`, `max_results=n` on every
 list page, `#[ignore]`d and read-only) compares paged and unpaged results.
 
-Newer steps (dev channel, unverified live until a paid run passes them):
+Additional live-script checks (a pass covers only the paths it exercises):
 
 - `4b` checks that `sprite-exec` returns the command's exit status (3) and its
   stderr to the caller, accepting the remote command's error text on either
@@ -447,8 +496,9 @@ stay plan-only without the spend flags.
 
 ### Retry, inspect, drain and provision
 
-Unverified live. All of this works on both channels for Sprites and Vercel
-environments.
+These behaviors are available on the stable channel for Sprites and Vercel
+environments. Live proofs cover the release paths; individual provider edge
+cases remain called out below where they have not been exercised.
 
 - **Retry failed pull-backs.** The palette action "Retry failed pull-backs"
   (`retry-pullbacks`, no default chord) runs the same code as
@@ -470,8 +520,8 @@ environments.
   example `sprite out of memory: kernel killed rustc 3.7 GB`, and a lifetime
   under an hour. With `--json` the same report is the `health` object.
 - **Background health sampler.** While thegn runs, it probes each running
-  provider sandbox that belongs to a worktree about once a minute (every
-  5 minutes after a failed or timed-out probe). A sandbox the provider reports
+  provider sandbox that belongs to a worktree about once every 5 minutes
+  (including after a failed or timed-out probe). A sandbox the provider reports
   cold, warm or stopped is never probed, since that would wake and bill it. A
   changed boot id raises one notification naming the cause (`sprite restarted:
 likely out of memory (3.7 GB of 4.0 GB used before the restart)`, `it slept
@@ -485,12 +535,9 @@ while idle`, or `it reached its maximum lifetime`), a new kernel OOM kill
   health dot (green `ok`, amber `warn`, faint `unknown`) and, when there is
   one, the warning text. The fleet popup adds `mem`, `up` and `life` columns
   (memory percent, uptime, lifetime left) and lists each warning below the
-  table; they appear once any listed sandbox has been sampled. The panel's
-  telemetry section (the Observe view) shows a `REMOTE` block for the focused
-  worktree: CPU, memory and disk with a sparkline of the recent samples, plus
-  uptime and lifetime left. Nothing is shown for a sandbox that has not been
-  sampled, and a failed probe shows `unknown` with its reason, never a
-  made-up reading.
+  table; they appear once any listed sandbox has been sampled. A sandbox that
+  has not been sampled has no health reading, and a failed probe shows `unknown`
+  with its reason, never a made-up reading.
   `--probe` also works for a Vercel, VPS, Fly or machine0 env: pass the
   sandbox id from `fleet list` as the name and the provider's own listing is
   used instead of the Sprites API.
@@ -502,8 +549,10 @@ while idle`, or `it reached its maximum lifetime`), a new kernel OOM kill
   not probed (a probe would wake and bill it); its health shows `unknown` with
   that reason. `--watch` refreshes every 5 s (`--interval`, at least 1) and
   prints a line when a restart or an out-of-memory kill is detected between
-  two probes. The same report is served read-only as `GET /v1/env/status` and
-  the MCP tool `env_status` (read scope; both take an optional `worktree`).
+  two probes. Within a running host process, SSH and mosh status reuses the
+  host/tool observation for up to five minutes across watch, control API and
+  fleet reports. The same report is served read-only as `GET /v1/env/status`
+  and the MCP tool `env_status` (read scope; both take an optional `worktree`).
 - **Provision field.** `thegn agent run --json` and a headless `session open`
   carry `provision`: `none` (not a provider env, or already provisioned),
   `claimed_spare` or `provisioned`.
@@ -515,9 +564,10 @@ while idle`, or `it reached its maximum lifetime`), a new kernel OOM kill
 
 ### Adopt, the daily loop and release
 
-Everything below is unverified live. It works on both channels for Sprites and
-Vercel environments; the Fly and machine0 parts need the dev channel
-(`THEGN_CHANNEL=dev`).
+These features are available on the stable channel for Sprites and Vercel
+environments; Fly and machine0 parts need the dev channel
+(`THEGN_CHANNEL=dev`). Live proofs cover the release paths, while individual
+provider edge cases remain called out below where they have not been exercised.
 
 - **Adopt.** `thegn env adopt <sprite> --env <S> [--yes] [--json]` records a
   sprite you made elsewhere so thegn may manage it. It reads the sprite (a 404
@@ -530,8 +580,9 @@ Vercel environments; the Fly and machine0 parts need the dev channel
   record owned by another controller, account or provider, refuses when
   `max_instances` is reached, and says "already recorded" if the sprite is
   already yours. It never touches the sprite itself. Stable and dev instances
-  keep separate ledgers, so a sprite one made is refused by the other; the
-  refusal names this command, so run it from the instance that needs the sprite.
+  keep separate ledgers. A matching marker with an eligible lease can recover
+  the other instance's sprite automatically; if marker recovery is unavailable
+  or refused, explicitly adopt from the instance that needs it.
 - **Daily loop.** `thegn agent run --wait --pull` runs the agent, pulls the
   commits back and, on a Fly or machine0 env that bills while started,
   stops the machine and prints `stopped <name> (it bills while started)`.
@@ -829,7 +880,7 @@ the title, cwd, exit status, echo latency and a leak check after close. It takes
 the env as an argument:
 
 ```
-THEGN_CHANNEL=dev test/remote-parity.sh --env <name> --i-accept-spend [--keep-going] [--samples N] [--idle-probe] [--startup-only [--fill-spare]] [--tui-probe]
+THEGN_CHANNEL=stable test/remote-parity.sh --env <name> --i-accept-spend [--keep-going] [--samples N] [--idle-probe] [--startup-only [--fill-spare]] [--tui-probe]
 ```
 
 Without flags it only prints its plan and creates nothing. `--self-test` runs
@@ -837,39 +888,49 @@ the same cases with a local pane on both sides, using no provider and no
 network. `just remote-parity` runs it. Each case prints PASS, WARN or FAIL;
 THE-2450 is reported as a WARN.
 
+Use `THEGN_CHANNEL=stable` for an SSH or mosh environment. Provider parity
+still follows the channel's provider support, so the dev channel remains the
+default for experimental providers.
+
 - `--startup-only` measures only the cold and warm time to a first prompt.
 - `--fill-spare` (needs `--startup-only`) also measures a warm-spare claim and
   spends one more sandbox; without it that row is skipped.
 - `--tui-probe` turns on the full-screen-program probe
   (`test/remote_parity_tui.py`) for the run. The probe gives the TUI a
-  throwaway home and config, copies only your `[env.<name>]` table into it
-  (read-only, so the pane is remote), keeps the run's own state dir so the TUI
-  still finds its daemon, and types the ready marker only once the pane shows
-  a shell prompt. It fails when the pane reports this machine's hostname (a
-  silent local fallback) and refuses to drive a TUI whose config resolves to
-  yours.
+  throwaway home, config and state, copies only your `[env.<name>]` table into
+  the config (read-only, so the pane is remote), and types the ready marker
+  only after the pane shows the probe's known shell prompt. It fails when the
+  pane reports this machine's hostname (a silent local fallback) and refuses
+  to drive a TUI if any config or state path escapes the throwaway directory.
+  A probe `SKIP` exits successfully by default; `--require-prompt` makes every
+  `SKIP` exit nonzero, including when the ready command does not run after a
+  prompt appears. The JSON status remains `SKIP` in either mode.
 
 Latency and throughput are measured and printed, not held to fixed budgets.
 
 ## Sandbox safety on delete, down, deprovision, rm, set, restore, land and reap
 
-Every command that would destroy, recycle or release a provider sandbox first
-pulls its commits home, and refuses when the pull fails or the sandbox holds
-uncommitted or untracked paths (any `git status --porcelain` line). Force skips
-only the refusal and says what is lost.
+Many lifecycle commands pull commits home and refuse when the pull fails or the
+sandbox holds uncommitted or untracked paths (any `git status --porcelain`
+line). Manual reapers are a data-loss boundary: Sprites can destroy an
+unbound, over-lifetime sprite even while running, and Vercel orphan reap deletes
+tag-proven sandboxes and their snapshots. Neither path pulls Git commits or
+checks for dirty worktrees. Inspect the dry run and recover needed work before
+applying either reaper.
 
-| command                         | behaviour                                                                                                                                                                                              | instead                                                                      |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------- |
-| `wt rm`, TUI delete             | pulls first; refuses on a failed pull or a dirty sandbox. `--force` (and the TUI force delete) destroys anyway. With `--delete-branch`, a branch that received sandbox commits is kept, with a warning | commit inside the sandbox and retry, or `--force`                            |
-| `env down`                      | refuses a dirty sandbox or a failed pull: `could not pull back from sandbox <id>: ...; nothing was destroyed. Re-run with --force to destroy anyway`. `--stop` never refuses                           | `env down --force`, or `env down --stop` to park it                          |
-| `env deprovision <id>`          | never destroys a sandbox bound to a registered worktree; `--all` skips those and refuses when a binding cannot be resolved                                                                             | `env down --worktree <wt>` or `wt rm <wt>` first                             |
-| `env rm`                        | refuses while a registered worktree resolves to that env with a provider sandbox                                                                                                                       | `env down --worktree <wt>`, `wt rm <wt>`, or `env set <env> --worktree <wt>` |
-| `env set`                       | away from a provider env, pulls best-effort and names the sandbox it leaves, for headless worktrees too                                                                                                |                                                                              |
-| `env restore`                   | pulls the sandbox's commits first and says what uncommitted work it discards                                                                                                                           |                                                                              |
-| `land --release-sandbox`        | re-checks right before releasing; a dirty sandbox is kept (exit 0, `!` line)                                                                                                                           |                                                                              |
-| `merge land`, TUI land          | pull first, as `thegn land` does. A pull that fast-forwards the branch makes the queued candidate stale: refused                                                                                       | re-queue with `thegn merge add`, or `thegn land`                             |
-| `wt prune`                      | never removes a worktree bound to a provider sandbox (keep reason `provider-sandbox`)                                                                                                                  |                                                                              |
-| closing (forgetting) a worktree | names the sandbox it leaves, for headless worktrees too                                                                                                                                                |                                                                              |
+| command                         | behaviour                                                                                                                                                                                                                                                                                                                                    | instead                                                                      |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `wt rm`, TUI delete             | pulls first; refuses on a failed pull or a dirty sandbox. `wt rm --yes` skips only the prompt; `--discard-sandbox` allows loss after an explicit confirmation, and deprecated `--force` aliases both. TUI force delete retains its existing behavior. With `--delete-branch`, a branch that received sandbox commits is kept, with a warning | commit inside the sandbox and retry, or `wt rm --yes --discard-sandbox`      |
+| `env down`                      | refuses a dirty sandbox or a failed pull: `could not pull back from sandbox <id>: ...; nothing was destroyed. Re-run with --force to destroy anyway`. `--stop` never refuses                                                                                                                                                                 | `env down --force`, or `env down --stop` to park it                          |
+| `env deprovision <id>`          | never destroys a sandbox bound to a registered worktree; `--all` skips those and refuses when a binding cannot be resolved                                                                                                                                                                                                                   | `env down --worktree <wt>` or `wt rm <wt>` first                             |
+| `env rm`                        | refuses while a registered worktree resolves to that env with a provider sandbox                                                                                                                                                                                                                                                             | `env down --worktree <wt>`, `wt rm <wt>`, or `env set <env> --worktree <wt>` |
+| `env set`                       | away from a provider env, pulls best-effort and names the sandbox it leaves, for headless worktrees too                                                                                                                                                                                                                                      |                                                                              |
+| `env restore`                   | pulls the sandbox's commits first and says what uncommitted work it discards                                                                                                                                                                                                                                                                 |                                                                              |
+| `env reap`                      | manual Sprites and Vercel reap can delete directly without pulling commits or checking dirty paths; inspect the dry run before `--apply`                                                                                                                                                                                                     | `thegn env reap --provider sprites` or `thegn env reap --provider vercel`    |
+| `land --release-sandbox`        | re-checks right before releasing; a dirty sandbox is kept (exit 0, `!` line)                                                                                                                                                                                                                                                                 |                                                                              |
+| `merge land`, TUI land          | pull first, as `thegn land` does. A pull that fast-forwards the branch makes the queued candidate stale: refused                                                                                                                                                                                                                             | re-queue with `thegn merge add`, or `thegn land`                             |
+| `wt prune`                      | never removes a worktree bound to a provider sandbox (keep reason `provider-sandbox`)                                                                                                                                                                                                                                                        |                                                                              |
+| closing (forgetting) a worktree | names the sandbox it leaves, for headless worktrees too                                                                                                                                                                                                                                                                                      |                                                                              |
 
 Lifetime reapers (Sprites) keep a sandbox bound to a registered worktree and
 warn once; when any worktree's binding cannot be resolved they keep every
@@ -921,23 +982,55 @@ work (git reads, container lifecycle) always uses ssh; the interactive
 pane uses mosh by default, so it survives network changes. `[remote]`
 tunes keepalives, timeouts, and retry backoff for flaky links.
 
+**SSH panes require a persistence transport before launch.** Plain SSH panes
+start only when usable `dtach` is available. Mosh panes start with
+`mosh-server`; if mosh cannot start and the pane falls back to SSH, that
+fallback also requires usable `dtach`. A working mosh path also needs the
+local `mosh` client to start the remote server. If a required tool is absent or
+unusable, the pane prints a warning and exits before running the command. In
+that case, the shell will not survive detach and relaunching opens a fresh
+shell. `thegn doctor` reports the persistence status (below). Fix plain SSH or
+SSH fallback with `brew install dtach` (macOS) or `apt install dtach`
+(Debian/Ubuntu), or install `mosh-server`, install the local `mosh` client,
+and set `transport = "mosh"` for the env.
+
+`thegn doctor` preflights each `[env.<name>] placement = "ssh"` with its own
+ssh target over a short, bounded ssh probe: whether the host is reachable, and
+whether `mosh-server`, `dtach`, `podman` and `docker` are present. When the
+configured pane transport has no usable persistence tool, doctor warns that
+the pane will be refused and names the install commands above. Named-host SSH
+envs use the same host connection settings as launch. If no container runtime is found, the launch
+halts and names the fix: install podman or docker there, or set
+`[env.<name>.sandbox] backend = "none"`
+to run bare on that host with no sandbox. The halt also offers
+`[h] run on host`, which runs that worktree bare on the ssh host (never on your
+machine) for this session only; nothing is remembered.
+
+If the remote host has no `mosh-server`, the pane prints mosh's error and a
+one-line notice saying how to install mosh (or set `transport = "ssh"`), then
+tries plain SSH. That fallback starts only when usable `dtach` is available;
+otherwise it prints the SSH persistence warning and refuses to start the pane.
+The same happens when mosh cannot start a server for another reason. A pane
+that keeps crashing reports its last real error line, not the ssh login banner.
+
 > Remote worktrees over SSH/mosh are supported on the stable channel. Kubernetes
-> and cloud providers other than Sprites and Vercel are **dev-channel only** —
-> see [[release-channels]].
+> and cloud providers other than Sprites and Vercel are not live-verified and
+> are offered by the wizard and `thegn fleet` on the dev channel only — see
+> [[release-channels]].
 
 Daytona is in maintenance: thegn drives its REST API; interactive panes need
 the ssh gateway (planned). `thegn doctor` marks a Daytona env experimental and
 `live_verified: false`, like Hetzner.
 
-The bridge helper is uploaded to a staged file and checked by SHA-256 before
-it is moved into place. If the install cannot be verified, the bridge
-connection is skipped.
-The helper lives at `/var/tmp/thegn-bridge/<sha256>/thegn`, outside the
-worktree. Its digest is re-checked before thegn starts it through a provider's
-native exec API or for a reverse tunnel.
-A provider launch through its control command, such as a vendor CLI or SSH,
-checks the digest again before running the helper; changed bytes are refused
-with `thegn: resident bridge digest mismatch`.
+For Sprites, the static bridge is uploaded to a staged file and checked by
+SHA-256 before it is moved into place. If the install cannot be verified, the
+bridge connection is skipped. It lives at
+`/var/tmp/thegn-bridge/<sha256>/thegn`, outside the worktree. Its digest is
+re-checked before thegn starts it through the provider's native exec API or
+for a reverse tunnel. A provider launch through its control command, such as a
+vendor CLI, checks the digest again before running the helper; changed bytes
+are refused with `thegn: resident bridge digest mismatch`. Vercel uses its
+host-side `vercel-exec` bridge and does not upload or retain this helper.
 When a provider's `exec_command` uses `ssh` with a host, its checked bridge
 launch is passed to the remote shell as one quoted word.
 The resident bridge scrubs secret-shaped text, including tokens, credentials in
@@ -958,6 +1051,12 @@ VPS and Fly ledger records carry a credential-free fingerprint of the provider
 kind, API authority, and configured (or default) token variable name, never the
 token itself. A name recorded under another account is refused; the VPS reaper
 quarantines that record and does not delete it.
+VPS resources with only the legacy `tg-host` label are quarantined for manual
+reconciliation, even if a local ledger row exists; that label does not identify
+a controller generation.
+VPS resources with a controller label but no readable ledger row are also
+quarantined regardless of age; labels locate resources but do not authorize
+deletion.
 The Fly reaper also quarantines records for another account without revoking or
 destroying them. If it cannot determine the current account, it quarantines
 every record before making provider calls.
@@ -967,10 +1066,14 @@ the first and counting the rest. An unchanged set does not repeat it.
 A VPS or Fly `max_instances` cap
 counts sandboxes for the same provider account; records without an account or
 that cannot be read count against every account.
+VPS and Fly creates also refuse a name that already has a ledger record. If a
+create response was lost, retry only after the reaper reconciles the record or
+you destroy the sandbox; the existing intent prevents a duplicate billable VM.
 On the dev channel, `max_lifetime_secs` is enforced by the Fly and VPS reapers
-(Hetzner and DigitalOcean). Providers without a lifetime reaper, such as
-machine0 and Sprites, do not enforce it; `thegn config validate` warns when it
-is set. Destroy those instances yourself or set the value to `0`.
+(Hetzner and DigitalOcean); Vercel has a background lifetime reaper, and
+Sprites has an opt-in reaper. Providers without a lifetime reaper, such as
+machine0, do not enforce it; `thegn config validate` warns when it is set.
+Destroy those instances yourself or set the value to `0`.
 
 A provider env with no remote transport fails closed: it halts before
 provisioning instead of running the session on the host. Fly sessions run on
@@ -989,6 +1092,9 @@ store broken.
 
 The Hetzner provider is experimental: its lifecycle has not been verified on a
 live account, and `thegn doctor` says so.
+For Hetzner and DigitalOcean, `thegn env image-bake` requires a shutdown poll
+that explicitly reports the instance stopped; malformed or transitional
+status keeps waiting and the bake fails closed at its deadline.
 
 On the dev channel, an unreadable or malformed VPS or Fly ledger record is
 refused rather than treated as absent. Destroy, retarget, address lookup,
@@ -1023,6 +1129,12 @@ continuation, rather than treating a partial list as complete. Configured
 provider ids at `env.<name>.provider.id` must be lowercase for Sprites,
 Hetzner, DigitalOcean, Fly and machine0; validation refuses uppercase ids.
 
+Machine0 `provision_flake` accepts an absolute local flake path or a pinned
+`github:`, `gitlab:`, or `sourcehut:` ref with a 40- or 64-digit hexadecimal
+revision. Relative paths, mutable branches and tags, and other remote ref forms
+are refused before upload or activation. Local paths are canonicalized before
+the flake tree is collected.
+
 VPS and machine0 sandboxes pin their SSH host key on first contact with
 `accept-new` in a per-instance file under `$XDG_STATE_HOME/thegn/vps/known_hosts.d/`, moved once
 from `~/.thegn/vps` (the VPS and Fly machine ledger lives beside it).
@@ -1035,11 +1147,13 @@ VM also clears a stale pin left by an earlier VM with the same name.
 
 If local parity fails during provider provisioning, autonomous launches on
 that worktree are refused until a later provision applies parity cleanly;
-interactive panes can still open. Host-parity closure pushes use a
-per-installation signing key and are skipped with a warning rather than sent
-unsigned when signing is unavailable. The iroh call-home reach is available
-only in builds with the `iroh` feature; `thegn doctor` reports whether it is
-built in.
+interactive panes can still open. Parity capture checks HEAD, tracked diff
+bytes, untracked paths, bytes and archive-relevant file modes, and Git status
+before publishing; a changing worktree is retried once, then reported as a
+failure. Host-parity closure pushes use a per-installation signing key and are
+skipped with a warning rather than sent unsigned when signing is unavailable.
+The iroh call-home reach is available only in builds with the `iroh` feature;
+`thegn doctor` reports whether it is built in.
 
 For remote and provider worktrees, thegn reads `.gitmodules` from the remote
 commit and rechecks approved submodules before initializing them. It validates
@@ -1066,3 +1180,14 @@ copy and close again. Files and directories excluded by `.gitignore`, `.ignore`,
 `.git/info/exclude` or your global git excludes file are not compared or copied
 back (the upload skips them too), so build output never blocks the sync. Files
 deleted in the sandbox are not deleted locally.
+
+SSHFS mount and unmount, and the rsync transfers used by `data = "sync"`, have
+deadlines and bounded error output. A transport is refused on platforms where
+thegn cannot terminate its whole process tree safely.
+
+SSHFS and sync projections use separate local working copies for differently
+named environments, even when those environments target the same SSH host and
+remote directory. The projection key does not yet include the local worktree,
+so two worktrees using the same environment and SSH target can still share a
+projection; avoid running those launches concurrently until worktree-scoped
+projection ownership is added.

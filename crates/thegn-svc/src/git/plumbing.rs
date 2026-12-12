@@ -155,7 +155,7 @@ fn parse_commit_metas_with_limits(
 
     let mut commits = Vec::with_capacity(fields.len() / 6);
     let mut seen = std::collections::HashSet::with_capacity(fields.len() / 6);
-    for record in fields.chunks_exact(6) {
+    for record in fields.as_chunks::<6>().0 {
         let oid = record[0];
         if !is_object_id(oid) {
             anyhow::bail!("git log returned invalid commit object id: {oid:?}");
@@ -851,7 +851,20 @@ mod tests {
                 ),
             ],
         );
-        git_in(&repo.dir, &["status", "--short"]);
+        // `git_in` goes through `util::git_cmd`, which fences fsmonitor off
+        // (THE-225), so the positive control must be a plain Git invocation.
+        let plain = Command::new("git") // plain-git-control: THE-225 positive control
+            .arg("-C")
+            .arg(&repo.dir)
+            .args(["status", "--short"])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(plain.success(), "plain git status failed: {plain}");
         assert!(
             fsmonitor_marker.exists(),
             "plain status is the fsmonitor positive control"

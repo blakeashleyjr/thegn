@@ -672,7 +672,7 @@ impl ShareSupervisor {
         }
         let provider = thegn_svc::share::for_provider(&spec).kind();
         let sequence = NEXT_SHARE_GENERATION
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map_err(|_| "share generation counter exhausted".to_string())?;

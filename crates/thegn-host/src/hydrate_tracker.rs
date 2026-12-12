@@ -249,7 +249,10 @@ pub(crate) fn request_issue_refresh(
     waker: Option<TerminalWaker>,
     report: Option<RefreshReportTarget>,
 ) -> RefreshStart {
-    let key = cwd.to_string_lossy().into_owned();
+    // Cache and coalescing scope are repository-wide: one active repo refresh
+    // serves every linked worktree, while `cwd` remains the selected checkout
+    // used to resolve provider context and worktree-local issue links.
+    let key = issue_refresh_key(&cwd);
     let request = RefreshRequest {
         cwd,
         app_cfg,
@@ -283,6 +286,13 @@ pub(crate) fn request_issue_refresh(
             RefreshStart::Busy
         }
     }
+}
+
+fn issue_refresh_key(cwd: &std::path::Path) -> String {
+    thegn_core::repo::main_worktree(cwd)
+        .unwrap_or_else(|| cwd.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn run_once(request: RefreshRequest) {
@@ -505,72 +515,11 @@ pub(crate) fn should_fetch(site: RefreshSite, daemon_covers: bool) -> bool {
     }
 }
 
-/// One autopilot pickup handed over by a refresh pass.
-pub(crate) struct PickupArgs<'a> {
-    pub(crate) cfg: &'a thegn_core::config::Config,
-    pub(crate) repo_root: &'a std::path::Path,
-    pub(crate) cwd: &'a std::path::Path,
-    pub(crate) account: &'a str,
-    pub(crate) provider: &'a str,
-    pub(crate) issues: &'a [thegn_core::issue::Issue],
-    pub(crate) from_assignee_me: bool,
-}
-
-fn ui_pickup(args: &PickupArgs<'_>) {
-    crate::autopilot_driver::pickup(
-        args.cfg,
-        args.repo_root,
-        args.cwd,
-        args.account,
-        args.provider,
-        args.issues,
-        args.from_assignee_me,
-    );
-}
-
-fn daemon_pickup(args: &PickupArgs<'_>) {
-    crate::daemon::producers::queues::daemon_pickup(
-        args.cfg,
-        &crate::daemon::producers::queues::PickupRequest {
-            repo_root: args.repo_root,
-            cwd: args.cwd,
-            account: args.account,
-            provider: args.provider,
-            issues: args.issues,
-            from_assignee_me: args.from_assignee_me,
-        },
-    );
-}
-
-/// Route one pickup by site. The UI keeps its own driver (which checks the
-/// repo's autopilot policy itself); the daemon hands over to the queues
-/// producer, and only for a repo whose `[autopilot]` is enabled, so a daemon
-/// tick can never start work for a repo with autopilot off.
-fn route_pickup(
-    site: RefreshSite,
-    args: &PickupArgs<'_>,
-    ui: &dyn Fn(&PickupArgs<'_>),
-    daemon: &dyn Fn(&PickupArgs<'_>),
-    autopilot_enabled: &dyn Fn(&PickupArgs<'_>) -> bool,
-) {
-    match site {
-        RefreshSite::Ui => ui(args),
-        RefreshSite::Daemon => {
-            if autopilot_enabled(args) {
-                daemon(args);
-            }
-        }
-    }
-}
-
-fn repo_autopilot_enabled(args: &PickupArgs<'_>) -> bool {
-    args.cfg.repo_autopilot(args.repo_root).enabled
-}
-
 /// Refresh one worktree's issue cache: fetch every enabled account of the
 /// repo's tracker config (`IssuesConfig::active_accounts`), diff and emit per
-/// `(cache key, provider, account)`, rewrite the cache, and run autopilot
-/// pickup for the site. Blocking (network + DB); callers are off-loop.
+/// `(cache key, provider, account)`, rewrite the cache, and submit normalized
+/// issue events to the automation runtime. Blocking (network + DB); callers
+/// are off-loop.
 ///
 /// A `Ui` pass yields while the daemon holds the tracker lease and refreshes
 /// this cache key (the repo's main checkout): it fetches nothing, wakes the
@@ -668,6 +617,13 @@ fn refresh_repo_inner(
         }
         return summary;
     }
+    if report.is_none()
+        && !accounts.is_empty()
+        && plugin_accounts.is_empty()
+        && issue_caches_are_fresh(&repo_root, &accounts, cfg.ttl_secs, thegn_core::util::now())
+    {
+        return summary;
+    }
     // Repo scope for GitHub (other providers scope by team/project and
     // ignore `repo`). Mirrors `spawn_my_work_refresh`.
     let loc = thegn_core::remote::GitLoc::for_worktree(&cwd);
@@ -742,6 +698,7 @@ fn refresh_repo_inner(
         return summary;
     };
     let repo_key = cwd.to_string_lossy();
+    let cache_key = repo_root.to_string_lossy();
     let linked: std::collections::HashSet<String> = db
         .linked_issues(&repo_key)
         .unwrap_or_default()
@@ -769,7 +726,7 @@ fn refresh_repo_inner(
                 summary.accounts_failed += 1;
                 failures.push((format!("{provider}/{account}"), reason.to_owned()));
                 let last_good = db
-                    .get_issue_cache(&repo_key, provider, &account)
+                    .get_issue_cache(&cache_key, provider, &account)
                     .ok()
                     .flatten()
                     .and_then(|(json, _)| IssueCacheEntry::parse(&json))
@@ -791,7 +748,7 @@ fn refresh_repo_inner(
                     thegn_core::util::now_ms(),
                 );
                 if let Ok(json) = entry.to_json()
-                    && let Err(error) = db.put_issue_cache(&repo_key, provider, &account, &json)
+                    && let Err(error) = db.put_issue_cache(&cache_key, provider, &account, &json)
                 {
                     tracing::debug!(account = %account, provider, %error, "could not store partial issue cache entry");
                 }
@@ -818,7 +775,7 @@ fn refresh_repo_inner(
         };
         // Diff old vs new for this account to emit notifications first.
         let cached = db
-            .get_issue_cache(&repo_key, provider, &account)
+            .get_issue_cache(&cache_key, provider, &account)
             .ok()
             .flatten();
         let parsed = cached.and_then(|(j, _)| IssueCacheEntry::parse(&j));
@@ -836,21 +793,19 @@ fn refresh_repo_inner(
                 summary.events += 1;
             }
         }
-        if !daemon_produces {
-            crate::automation_issue::emit_matched(
-                &db,
-                &crate::automation_issue::IssueRefresh {
-                    cfg: app_cfg,
-                    repo_key: &repo_key,
-                    provider,
-                    account: &account,
-                    assignee_me: cfg.filter_assignee_me,
-                    had_cache,
-                },
-                &old_issues,
-                &issues,
-            );
-        }
+        crate::automation_issue::emit_matched(
+            &db,
+            &crate::automation_issue::IssueRefresh {
+                cfg: app_cfg,
+                repo_key: &repo_key,
+                provider,
+                account: &account,
+                assignee_me: cfg.filter_assignee_me,
+                had_cache,
+            },
+            &old_issues,
+            &issues,
+        );
         // Overdue is re-derived (not diffed) each refresh; the store-side
         // emit-once (`put_notification_once`) keeps it to one row per
         // (issue, due date).
@@ -864,29 +819,10 @@ fn refresh_repo_inner(
                 summary.events += 1;
             }
         }
-        let _ = db.put_issue_cache(&repo_key, provider, &account, &json); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-        changed = true;
-        // The UI refresh already runs on `sched::spawn_bg` (the daemon tick
-        // on `spawn_blocking`); autopilot claims here but schedules each slow
-        // agent on its own bounded background worker. It receives filter
-        // provenance rather than guessing consent from issue display fields.
-        if !daemon_produces {
-            route_pickup(
-                site,
-                &PickupArgs {
-                    cfg: app_cfg,
-                    repo_root: &repo_root,
-                    cwd: &cwd,
-                    account: &account,
-                    provider,
-                    issues: &issues,
-                    from_assignee_me: cfg.filter_assignee_me,
-                },
-                &ui_pickup,
-                &daemon_pickup,
-                &repo_autopilot_enabled,
-            );
+        if let Err(error) = db.put_issue_cache(&cache_key, provider, &account, &json) {
+            tracing::debug!(account = %account, provider, %error, "could not update issue cache");
         }
+        changed = true;
     }
     let failure_only = !any_success && !failures.is_empty();
     if failure_only {
@@ -914,6 +850,27 @@ fn refresh_repo_inner(
         send_refresh_report(report, &failures, None, any_success);
     }
     summary
+}
+
+fn issue_caches_are_fresh(
+    repo_root: &std::path::Path,
+    accounts: &[thegn_core::config::IssueAccount],
+    ttl_secs: u64,
+    now: i64,
+) -> bool {
+    let Ok(db) = thegn_core::db::Db::open() else {
+        return false;
+    };
+    let repo_key = repo_root.to_string_lossy();
+    accounts.iter().all(|account| {
+        db.get_issue_cache(&repo_key, account.provider.as_str(), &account.name)
+            .ok()
+            .flatten()
+            .is_some_and(|(_, fetched_at)| {
+                now.saturating_sub(fetched_at)
+                    < thegn_core::time_policy::saturating_i64(u128::from(ttl_secs))
+            })
+    })
 }
 
 const MAX_REPORT_ENTRIES: usize = 3;
@@ -1170,6 +1127,10 @@ pub(crate) fn populate_tracker(
     if let Ok(links) = db.linked_issues(&cwd.to_string_lossy()) {
         panel.tracker_links = links;
     }
+    panel.tracker_link_worktree = cwd.to_string_lossy().into_owned();
+    if let Ok(links) = db.issue_links_for_repo(repo_key, &cwd.to_string_lossy()) {
+        panel.tracker_link_metadata = links;
+    }
     // Pure config check (no secrets, no network): is any issue account active
     // (explicit `[[issue_accounts]]` or a synthesized legacy provider)? Lets the
     // panel say "off" (unconfigured) vs "clear" (empty) honestly.
@@ -1180,11 +1141,74 @@ pub(crate) fn populate_tracker(
 mod tests {
     use super::{
         BusyRetry, MAX_REPORT_ENTRY_CHARS, RefreshCoalescer, RefreshGuard, account_qualified,
-        format_refresh_report, move_on_merge_failure_message, overdue_notifications,
-        partial_cache_entry, populate_tracker, prepare_tracker_toast_message,
-        record_tracker_failure, safe_report_text, shared_issue_ids, tracker_failures, tracker_load,
+        format_refresh_report, issue_refresh_key, move_on_merge_failure_message,
+        overdue_notifications, partial_cache_entry, populate_tracker,
+        prepare_tracker_toast_message, record_tracker_failure, safe_report_text, shared_issue_ids,
+        tracker_failures, tracker_load,
     };
-    use super::{PickupArgs, RefreshSite, RefreshSummary, route_pickup, should_fetch};
+    use super::{RefreshSite, RefreshSummary, should_fetch};
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "initialize isolated git worktrees for the cache-scope test"
+    )]
+    fn issue_refresh_coalesces_worktrees_of_the_same_repo() {
+        let repo = tempfile::tempdir().unwrap();
+        let mut init = thegn_core::util::git_cmd(repo.path());
+        init.args(["init", "-q", "-b", "main"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        assert!(init.status().unwrap().success());
+        std::fs::write(repo.path().join("tracked"), "fixture").unwrap();
+        let mut commit = thegn_core::util::git_cmd(repo.path());
+        commit
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(["add", "tracked"]);
+        assert!(commit.status().unwrap().success());
+        let mut commit = thegn_core::util::git_cmd(repo.path());
+        commit
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(["commit", "-q", "-m", "fixture"]);
+        assert!(commit.status().unwrap().success());
+
+        let worktree_root = tempfile::tempdir().unwrap();
+        let worktrees =
+            ["worktree-a", "worktree-b", "worktree-c"].map(|name| worktree_root.path().join(name));
+        for (index, worktree) in worktrees.iter().enumerate() {
+            let branch = format!("fixture-{index}");
+            let mut add = thegn_core::util::git_cmd(repo.path());
+            add.args(["worktree", "add", "-q"])
+                .arg(worktree)
+                .args(["-b", &branch]);
+            assert!(add.status().unwrap().success());
+        }
+
+        let polls = RefreshCoalescer::new();
+        let root_key = issue_refresh_key(repo.path());
+        assert!(polls.begin(&root_key, worktrees[0].clone()).is_some());
+        for worktree in &worktrees[1..] {
+            assert!(
+                polls
+                    .begin(&issue_refresh_key(worktree), worktree.clone())
+                    .is_none()
+            );
+        }
+        assert_eq!(polls.next(&root_key), Some(worktrees[2].clone()));
+        assert_eq!(issue_refresh_key(&worktrees[0]), root_key);
+        assert_eq!(issue_refresh_key(&worktrees[1]), root_key);
+        assert_eq!(issue_refresh_key(&worktrees[2]), root_key);
+    }
 
     #[test]
     fn shared_issue_ids_covers_ok_and_partial_accounts() {
@@ -1662,6 +1686,39 @@ mod tests {
     }
 
     #[test]
+    fn shared_issue_cache_populates_every_worktree_in_the_repo() {
+        use std::path::Path;
+        use thegn_core::store::CacheStore;
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let issue = thegn_core::issue::Issue {
+            id: "linear:ABC-2".into(),
+            number: "ABC-2".into(),
+            provider: "linear".into(),
+            ..Default::default()
+        };
+        db.put_issue_cache(
+            "/repo/root",
+            "linear",
+            "work",
+            &serde_json::to_string(std::slice::from_ref(&issue)).unwrap(),
+        )
+        .unwrap();
+
+        for worktree in ["/repo/root", "/repo/worktree-a", "/repo/worktree-b"] {
+            let mut panel = crate::panel::PanelData::default();
+            populate_tracker(
+                &db,
+                "/repo/root",
+                Path::new(worktree),
+                &thegn_core::config::Config::default(),
+                &mut panel,
+            );
+            assert_eq!(panel.tracker_issues, vec![issue.clone()]);
+        }
+    }
+
+    #[test]
     fn tracker_load_decides_pending_ready_failed() {
         use crate::panel::gitui::DocLoad;
 
@@ -1844,44 +1901,6 @@ mod tests {
         assert_eq!(coalescer.begin("repo", 'C'), None);
     }
 
-    fn counting_pickup(site: RefreshSite, autopilot_on: bool) -> (usize /*ui*/, usize /*daemon*/) {
-        use std::cell::Cell;
-        let cfg = thegn_core::config::Config::default();
-        let root = std::path::Path::new("/repo");
-        let args = PickupArgs {
-            cfg: &cfg,
-            repo_root: root,
-            cwd: root,
-            account: "default",
-            provider: "linear",
-            issues: &[],
-            from_assignee_me: true,
-        };
-        let ui = Cell::new(0);
-        let daemon = Cell::new(0);
-        route_pickup(
-            site,
-            &args,
-            &|_| ui.set(ui.get() + 1),
-            &|_| daemon.set(daemon.get() + 1),
-            &|_| autopilot_on,
-        );
-        (ui.get(), daemon.get())
-    }
-
-    #[test]
-    fn daemon_site_never_calls_the_ui_autopilot_driver() {
-        assert_eq!(counting_pickup(RefreshSite::Daemon, true), (0, 1));
-        assert_eq!(counting_pickup(RefreshSite::Ui, true), (1, 0));
-    }
-
-    #[test]
-    fn daemon_site_starts_no_pickup_for_a_repo_with_autopilot_off() {
-        assert_eq!(counting_pickup(RefreshSite::Daemon, false), (0, 0));
-        // The UI driver checks the repo policy itself, as before.
-        assert_eq!(counting_pickup(RefreshSite::Ui, false), (1, 0));
-    }
-
     #[test]
     fn a_yielding_ui_pass_does_not_fetch_and_the_daemon_always_does() {
         assert!(!should_fetch(RefreshSite::Ui, true));
@@ -1911,7 +1930,7 @@ mod tests {
             concat!("block_on_", "tracker("),
             concat!("list_per_", "provider("),
             concat!("Db::", "open()"),
-            concat!("route_", "pickup("),
+            concat!("emit_", "matched("),
         ] {
             let at = body.find(call).unwrap_or_else(|| panic!("{call} missing"));
             assert!(yield_at < at && ret_at < at, "{call} runs before the yield");

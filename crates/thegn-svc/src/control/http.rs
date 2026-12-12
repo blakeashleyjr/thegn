@@ -12,10 +12,11 @@
 use axum::{
     Router,
     extract::{
-        ConnectInfo, FromRequestParts, Path, Query, State, WebSocketUpgrade,
+        ConnectInfo, FromRequestParts, Path, Query, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap as HttpHeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    middleware::Next,
     response::{IntoResponse, Response, sse},
 };
 use base64::Engine as _;
@@ -38,7 +39,8 @@ use super::stream_guard::{PairingWatch, ReauthCache, revokes, still_authorised};
 use super::ws_policy::{HostPolicy, origin_allowed};
 use super::{
     AttachKind, ControlApi, ControlError, ControlErrorCode, EditorOpenRequest, ForkSpec,
-    LaunchOpenReq, OpenSpec, PreviewFetchRequest, RecordSpec, SplitDir, WaitCondition,
+    LaunchOpenReq, LayoutUpdate, OpenSpec, PreviewFetchRequest, RecordSpec, SplitDir,
+    WaitCondition,
 };
 use crate::ipc::{IpcConnectInfo, PeerIdentity};
 
@@ -229,6 +231,7 @@ pub fn router(state: ControlState) -> Router {
         .fold(Router::new(), |r, route| {
             r.route(route.path, (route.build)())
         });
+    let router = router.layer(axum::middleware::from_fn(normalize_http_rejection));
     let router = match cors {
         Some(layer) => router.layer(layer),
         None => router,
@@ -292,6 +295,70 @@ pub fn apply_host_policy(router: Router, policy: HostPolicy) -> Router {
             }
         },
     ))
+}
+
+/// Add HTTP rejection normalization around a fully assembled daemon router.
+///
+/// The host adds Tonic routes and may add a browser bundle after `router`,
+/// which replaces the control router's fallback. Wrapping the assembled
+/// router keeps unknown HTTP paths in the control error envelope while
+/// leaving successful Tonic fallback responses and browser assets intact.
+pub fn normalize_assembled_router(router: Router) -> Router {
+    router.layer(axum::middleware::from_fn(normalize_http_rejection))
+}
+
+/// Give framework-generated client errors the same stable JSON envelope as
+/// handler errors. Axum's extractors and router fallback otherwise return
+/// plain text, which leaves HTTP clients without a machine-readable code.
+async fn normalize_http_rejection(request: Request, next: Next) -> Response {
+    let request_is_grpc = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/grpc"));
+    let response = next.run(request).await;
+    let response_is_grpc = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/grpc"));
+    if response_is_grpc && !request_is_grpc {
+        return error_json(
+            StatusCode::NOT_FOUND,
+            ControlErrorCode::NotFound,
+            "unknown route",
+        );
+    }
+    if response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"))
+    {
+        return response;
+    }
+
+    let (code, fallback_message) = match response.status() {
+        StatusCode::BAD_REQUEST
+        | StatusCode::UNSUPPORTED_MEDIA_TYPE
+        | StatusCode::UNPROCESSABLE_ENTITY => (ControlErrorCode::BadRequest, "malformed request"),
+        StatusCode::NOT_FOUND => (ControlErrorCode::NotFound, "unknown route"),
+        StatusCode::PAYLOAD_TOO_LARGE => (
+            ControlErrorCode::ResourceExhausted,
+            "request body is too large",
+        ),
+        _ => return response,
+    };
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let message = std::str::from_utf8(&body)
+        .ok()
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .unwrap_or(fallback_message);
+    error_json(status, code, message)
 }
 
 /// Build the CORS layer for a `cors_origins` allowlist, or `None` when it is
@@ -1469,6 +1536,65 @@ pub(super) async fn list_sessions(
     }
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionSearchQuery {
+    pub query: String,
+    #[serde(default = "default_search_scope")]
+    pub scope: String,
+    #[serde(default)]
+    pub regex: bool,
+    pub worktree: Option<String>,
+}
+
+fn default_search_scope() -> String {
+    "workspace".to_string()
+}
+
+pub(super) async fn search_sessions(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(query): Query<SessionSearchQuery>,
+) -> Response {
+    if let Err(response) = authed(&state, &headers, Verb::SearchSessions) {
+        return response;
+    }
+    let worktree = match query.scope.as_str() {
+        "workspace" if query.worktree.is_none() => None,
+        "worktree"
+            if query
+                .worktree
+                .as_deref()
+                .is_some_and(|path| !path.is_empty()) =>
+        {
+            query.worktree.as_deref()
+        }
+        "workspace" => {
+            return ControlError::InvalidArgument("workspace scope does not take worktree".into())
+                .into_response();
+        }
+        "worktree" => {
+            return ControlError::InvalidArgument("worktree scope requires worktree".into())
+                .into_response();
+        }
+        _ => {
+            return ControlError::InvalidArgument("scope must be worktree or workspace".into())
+                .into_response();
+        }
+    };
+    if query.query.trim().is_empty() {
+        return ControlError::InvalidArgument("query must not be empty".into()).into_response();
+    }
+    match state
+        .api
+        .search_sessions(&query.query, worktree, query.regex)
+        .await
+    {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
 pub(super) async fn list_worktrees(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -1666,6 +1792,43 @@ pub(super) async fn snapshot(
         Ok(_) => ControlError::Internal(anyhow::anyhow!("snapshot returned a non-snapshot frame"))
             .into_response(),
         Err(e) => e.into_response(),
+    }
+}
+
+pub(super) async fn shared_layout(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Path(session): Path<String>,
+) -> Response {
+    let ctx = match authed_target(&state, &headers, Verb::LayoutRead, &session) {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    match state.api.shared_layout(&ctx, &session).await {
+        Ok(layout) => axum::Json(layout).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+pub(super) async fn apply_shared_layout(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Path(session): Path<String>,
+    body: axum::Json<LayoutUpdate>,
+) -> Response {
+    let ctx = match authed_target(&state, &headers, Verb::LayoutWrite, &session) {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    if body.session_id != session {
+        return ControlError::InvalidArgument(
+            "layout session_id must match the session path".into(),
+        )
+        .into_response();
+    }
+    match state.api.apply_shared_layout(&ctx, body.0).await {
+        Ok(layout) => axum::Json(layout).into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -2356,14 +2519,50 @@ pub(super) async fn notify_mark_all_read(
     }
 }
 
+/// `zones.list` (read scope): available zones and the selected repo assignment.
+pub(super) async fn zone_list(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(query): Query<super::ZoneListReq>,
+) -> Response {
+    if let Err(response) = authed(&state, &headers, Verb::ZonesList) {
+        return response;
+    }
+    match state.api.zone_list(query).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `zones.assign` (git scope): assign or clear a repository zone. Widening
+/// confirmation is checked again by the daemon in the assignment transaction.
+pub(super) async fn zone_assign(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::ZoneAssignReq>,
+) -> Response {
+    if let Err(response) = authed(&state, &headers, Verb::ZoneAssign) {
+        return response;
+    }
+    if let Err(error) = body.0.action() {
+        return error.into_response();
+    }
+    match state.api.zone_assign(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
 // ── agent orchestration: issues (THE-57) ─────────────────────────────────────
 
 /// Query params for `issues.list` — a subset of `IssueFilter` a supervisor
 /// filters a batch by, plus optional repo context. Statuses is a
-/// comma-separated list of the snake_case status ids (`todo,in_progress`);
-/// unknown names are dropped. `repo`, when present, applies that repository's
-/// `[issues]` overlay (a filesystem path on the daemon host).
+/// comma-separated list of the snake_case status ids (`todo,in_progress`), or
+/// `open` for backlog, todo, and in-progress issues. Unknown query parameters
+/// and status names are rejected. `repo`, when present, applies that
+/// repository's `[issues]` overlay (a filesystem path on the daemon host).
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct IssuesQuery {
     #[serde(default)]
     status: Option<String>,
@@ -2392,19 +2591,31 @@ pub struct IssueRepoQuery {
     repo: Option<String>,
 }
 
-/// Parse a comma-separated status list into `IssueStatus`es (unknowns dropped).
-pub(crate) fn parse_issue_statuses(s: &str) -> Vec<thegn_core::issue::IssueStatus> {
+/// Parse a comma-separated status list into `IssueStatus`es. `open` is the
+/// convenient active-work alias; unknown and empty components are rejected.
+pub(crate) fn parse_issue_statuses(s: &str) -> Result<Vec<thegn_core::issue::IssueStatus>, String> {
     use thegn_core::issue::IssueStatus::{Backlog, Cancelled, Done, InProgress, Todo};
-    s.split(',')
-        .filter_map(|part| match part.trim() {
-            "backlog" => Some(Backlog),
-            "todo" => Some(Todo),
-            "in_progress" => Some(InProgress),
-            "done" => Some(Done),
-            "cancelled" => Some(Cancelled),
-            _ => None,
-        })
-        .collect()
+    let mut statuses = Vec::new();
+    for part in s.split(',').map(str::trim) {
+        match part {
+            "open" => statuses.extend([Backlog, Todo, InProgress]),
+            "backlog" => statuses.push(Backlog),
+            "todo" => statuses.push(Todo),
+            "in_progress" => statuses.push(InProgress),
+            "done" => statuses.push(Done),
+            "cancelled" => statuses.push(Cancelled),
+            other => return Err(format!("unknown issue status `{other}`")),
+        }
+    }
+    statuses.sort_by_key(|status| match status {
+        Backlog => 0,
+        Todo => 1,
+        InProgress => 2,
+        Done => 3,
+        Cancelled => 4,
+    });
+    statuses.dedup();
+    Ok(statuses)
 }
 
 pub(super) async fn issues_list(
@@ -2415,12 +2626,12 @@ pub(super) async fn issues_list(
     if let Err(r) = authed(&state, &headers, Verb::IssuesList) {
         return r;
     }
+    let statuses = match q.status.as_deref().map(parse_issue_statuses).transpose() {
+        Ok(statuses) => statuses.unwrap_or_default(),
+        Err(error) => return ControlError::InvalidArgument(error).into_response(),
+    };
     let filter = thegn_core::issue::IssueFilter {
-        statuses: q
-            .status
-            .as_deref()
-            .map(parse_issue_statuses)
-            .unwrap_or_default(),
+        statuses,
         project_id: q.project,
         query: q.query,
         limit: q.limit.unwrap_or(0),
@@ -2429,6 +2640,39 @@ pub(super) async fn issues_list(
     match state.api.issues_list(&filter, q.repo.as_deref()).await {
         Ok(listing) => axum::Json(listing).into_response(),
         Err(e) => e.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod issue_status_filter_tests {
+    use super::parse_issue_statuses;
+    use thegn_core::issue::IssueStatus::{Backlog, InProgress, Todo};
+
+    #[test]
+    fn open_status_means_only_active_work() {
+        assert_eq!(
+            parse_issue_statuses("open").unwrap(),
+            [Backlog, Todo, InProgress]
+        );
+    }
+
+    #[test]
+    fn unknown_status_is_an_error() {
+        assert_eq!(
+            parse_issue_statuses("backlog,unknown"),
+            Err("unknown issue status `unknown`".into())
+        );
+        assert!(parse_issue_statuses("").is_err());
+    }
+
+    #[test]
+    fn unsupported_issue_list_parameters_are_rejected() {
+        assert!(
+            serde_json::from_value::<super::IssuesQuery>(serde_json::json!({
+                "team": "THE"
+            }))
+            .is_err()
+        );
     }
 }
 
@@ -3708,6 +3952,12 @@ mod error_tests {
                 "not found: session s1",
             ),
             (
+                ControlError::InvalidArgument("bad shape".into()),
+                StatusCode::BAD_REQUEST,
+                ControlErrorCode::BadRequest,
+                "invalid argument: bad shape",
+            ),
+            (
                 ControlError::NoScope {
                     need: thegn_core::control::Scope::Read,
                 },
@@ -3728,6 +3978,24 @@ mod error_tests {
                 "resource exhausted: request exceeds limit",
             ),
             (
+                ControlError::FailedPrecondition("daemon is stopping".into()),
+                StatusCode::PRECONDITION_FAILED,
+                ControlErrorCode::FailedPrecondition,
+                "failed precondition: daemon is stopping",
+            ),
+            (
+                ControlError::ResourceExhausted("queue is full".into()),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ControlErrorCode::ResourceExhausted,
+                "resource exhausted: queue is full",
+            ),
+            (
+                ControlError::Unavailable("provider is offline".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                ControlErrorCode::Unavailable,
+                "unavailable: provider is offline",
+            ),
+            (
                 ControlError::Unimplemented("wait"),
                 StatusCode::NOT_IMPLEMENTED,
                 ControlErrorCode::Unimplemented,
@@ -3737,7 +4005,7 @@ mod error_tests {
                 ControlError::Internal(anyhow::anyhow!("database failed")),
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ControlErrorCode::Internal,
-                "database failed",
+                "the daemon could not complete the request; check daemon health with `thegn doctor` and retry",
             ),
             (
                 ControlError::Internal(anyhow::anyhow!(
@@ -3800,6 +4068,34 @@ mod error_tests {
     }
 
     #[tokio::test]
+    async fn http_internal_reply_hides_sensitive_error_chain() {
+        let error = ControlError::Internal(anyhow::anyhow!(
+            "SQL failure for /home/foreign-user/state.db: rusqlite::Error {{ token: SENTINEL_TOKEN }}"
+        ));
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: super::super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.code, ControlErrorCode::Internal);
+        assert_eq!(
+            body.error,
+            "the daemon could not complete the request; check daemon health with `thegn doctor` and retry"
+        );
+        let emitted = serde_json::to_string(&body).unwrap();
+        for forbidden in [
+            "Error {",
+            "rusqlite",
+            "SQL failure",
+            "foreign-user",
+            "SENTINEL_TOKEN",
+        ] {
+            assert!(!emitted.contains(forbidden));
+        }
+    }
+
+    #[tokio::test]
     async fn adapter_error_codes_are_structured() {
         for (status, code, message) in [
             (
@@ -3822,6 +4118,24 @@ mod error_tests {
             assert_eq!(body.error, message);
             assert_eq!(body.code, code);
         }
+    }
+
+    #[test]
+    fn internal_error_reply_hides_chain_details() {
+        let error = ControlError::Internal(anyhow::anyhow!(
+            "SQL failure for /home/foreign-user/state.db: rusqlite::Error {{ token: SENTINEL_TOKEN }}"
+        ));
+
+        let message = error.to_string();
+
+        assert_eq!(
+            message,
+            "the daemon could not complete the request; check daemon health with `thegn doctor` and retry"
+        );
+        assert!(!message.contains("Error {"));
+        assert!(!message.contains("rusqlite"));
+        assert!(!message.contains("SENTINEL_TOKEN"));
+        assert!(!message.contains("/home/foreign-user"));
     }
 }
 
@@ -4163,8 +4477,8 @@ async fn apply_attach_upstream(
                 {
                     queue_input_ack(gate, last_applied, tokio::time::Instant::now());
                 }
-            } else {
-                let _ = state.api.send_input(session, bytes).await; // best-effort: session may be gone; loop exits on next frame
+            } else if let Err(error) = state.api.send_typed_input(session, bytes).await {
+                tracing::debug!(%error, session, "attach keystroke send failed");
             }
         }
         AttachUpstream::Resize { rows, cols } => {
@@ -4242,6 +4556,14 @@ async fn pump_attach(
         return;
     }
     let principal = ctx.principal();
+    if let Err(error) = state.api.admit_layout(&ctx, &q.client_id, &session).await {
+        let _ = socket
+            .send(Message::Text(
+                json!({ "error": error.to_string() }).to_string().into(),
+            ))
+            .await;
+        return;
+    }
     let reply = match state
         .api
         .attach_as(
@@ -4257,6 +4579,7 @@ async fn pump_attach(
     {
         Ok(r) => r,
         Err(e) => {
+            let _ = state.api.release_layout(&ctx, &q.client_id, &session).await;
             refuse_attach(&mut socket, &e).await;
             return;
         }
@@ -4291,6 +4614,7 @@ async fn pump_attach(
             .api
             .detach_subscription_as(&principal, &q.client_id, &session, subscription)
             .await;
+        let _ = state.api.release_layout(&ctx, &q.client_id, &session).await;
         return;
     }
     let mut liveness = (!ctx.is_local()).then(super::http_liveness::LivenessClock::new);
@@ -4389,6 +4713,7 @@ async fn pump_attach(
         .api
         .detach_subscription_as(&principal, &q.client_id, &session, subscription)
         .await;
+    let _ = state.api.release_layout(&ctx, &q.client_id, &session).await;
 }
 
 #[cfg(test)]

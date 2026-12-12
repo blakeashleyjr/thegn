@@ -1,0 +1,216 @@
+//! Pure environment contract for selecting one of the local thegn instances.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+const INSTALL_LAYOUT: &str = include_str!("../../../instance-layout.txt");
+
+/// Relative installation path shared with the update and dev launch scripts.
+pub fn layout_path(name: &str) -> Option<&'static Path> {
+    INSTALL_LAYOUT.lines().find_map(|line| {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return None;
+        }
+        let (key, value) = line.split_once('=')?;
+        (key == name).then(|| Path::new(value))
+    })
+}
+
+/// Environment names that route a process to one thegn installation.
+pub const INSTANCE_VARS: &[&str] = &[
+    "THEGN_CHANNEL",
+    "THEGN_CONFIG_DIR",
+    "THEGN_DIR",
+    "THEGN_CONTROL_SOCKET",
+    "THEGN_CONTROL_ADDR",
+    "THEGN_CONTROL_TOKEN",
+    "THEGN_WORKTREE",
+    "THEGN_BRANCH",
+    "THEGN_WORKSPACE",
+    "THEGN_REPO_ROOT",
+    "THEGN_SANDBOX",
+    "THEGN_SANDBOX_NETWORK",
+    "THEGN_SANDBOX_ENABLED",
+    "THEGN_FORKED_FROM",
+    "THEGN_FORK_SCROLLBACK",
+    "THEGN_ROUTE_TOKEN",
+    "THEGN_ROUTE_ORIGIN",
+    "THEGN_PROMPT",
+    "THEGN_EVENT",
+    "THEGN_NO_MIGRATE",
+    "THEGN_BIN",
+    "THEGN_DEVEL_BIN",
+    "THEGN_SESSION_ID",
+    "THEGN_PROFILE",
+    "THEGN_DEFAULT_STATE_HOME",
+    "THEGN_INSTANCE_SELECTED",
+    "XDG_STATE_HOME",
+    "XDG_CONFIG_HOME",
+];
+
+/// Concrete installation paths discovered by the host.
+#[derive(Debug, Clone)]
+pub struct InstalledInstances {
+    pub home: PathBuf,
+    pub stable_binary: PathBuf,
+    pub dev_binary: PathBuf,
+    pub path: Option<OsString>,
+}
+
+/// Environment to apply when entering one installation.
+#[derive(Debug, Clone)]
+pub struct InstanceEnv {
+    pub binary: PathBuf,
+    pub set: Vec<(&'static str, OsString)>,
+    pub unset: Vec<&'static str>,
+}
+
+/// Resolve exported paths without consulting process-global environment.
+pub fn resolve_instance(name: &str, installed: &InstalledInstances) -> Result<InstanceEnv, String> {
+    let binary = match name {
+        "stable" => installed.stable_binary.clone(),
+        "dev" => installed.dev_binary.clone(),
+        _ => {
+            return Err(format!(
+                "unknown instance {name:?}; known instances: stable, dev"
+            ));
+        }
+    };
+    let bin_dir = binary.parent().unwrap_or(&binary).to_path_buf();
+    let path = std::env::join_paths(
+        std::iter::once(bin_dir.clone()).chain(
+            installed
+                .path
+                .iter()
+                .flat_map(|path| std::env::split_paths(path.as_os_str()))
+                .filter(move |dir| dir != &bin_dir),
+        ),
+    )
+    .map_err(|error| format!("cannot prepend instance binary directory to PATH: {error}"))?;
+    let mut set = vec![
+        ("HOME", installed.home.as_os_str().to_owned()),
+        ("THEGN_BIN", binary.as_os_str().to_owned()),
+        ("PATH", path),
+    ];
+    if name == "stable" {
+        set.extend([
+            (
+                "THEGN_CONFIG_DIR",
+                installed
+                    .home
+                    .join(
+                        layout_path("stable_config").ok_or_else(|| {
+                            "missing stable_config in instance-layout.txt".to_owned()
+                        })?,
+                    )
+                    .into_os_string(),
+            ),
+            (
+                "XDG_STATE_HOME",
+                installed
+                    .home
+                    .join(
+                        layout_path("stable_state").ok_or_else(|| {
+                            "missing stable_state in instance-layout.txt".to_owned()
+                        })?,
+                    )
+                    .into_os_string(),
+            ),
+        ]);
+    } else {
+        set.extend([
+            (
+                "XDG_STATE_HOME",
+                installed
+                    .home
+                    .join(
+                        layout_path("dev_state")
+                            .ok_or_else(|| "missing dev_state in instance-layout.txt".to_owned())?,
+                    )
+                    .into_os_string(),
+            ),
+            (
+                "THEGN_DIR",
+                installed
+                    .home
+                    .join(
+                        layout_path("dev_home")
+                            .ok_or_else(|| "missing dev_home in instance-layout.txt".to_owned())?,
+                    )
+                    .into_os_string(),
+            ),
+            (
+                "THEGN_CONFIG_DIR",
+                installed
+                    .home
+                    .join(
+                        layout_path("dev_config").ok_or_else(|| {
+                            "missing dev_config in instance-layout.txt".to_owned()
+                        })?,
+                    )
+                    .into_os_string(),
+            ),
+            ("THEGN_NO_MIGRATE", OsString::from("1")),
+            ("THEGN_CHANNEL", OsString::from("dev")),
+        ]);
+    }
+    Ok(InstanceEnv {
+        binary,
+        set,
+        unset: INSTANCE_VARS.to_vec(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn installed() -> InstalledInstances {
+        InstalledInstances {
+            home: PathBuf::from("/home/example"),
+            stable_binary: PathBuf::from("/nix/profile/bin/thegn"),
+            dev_binary: PathBuf::from("/home/example/.thegn-devel/bin/thegn"),
+            path: Some(
+                std::env::join_paths([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]).unwrap(),
+            ),
+        }
+    }
+
+    #[test]
+    fn stable_resolution_binds_roots_and_uses_host_discovered_binary() {
+        let resolved = resolve_instance("stable", &installed()).unwrap();
+        let values: std::collections::BTreeMap<_, _> = resolved
+            .set
+            .iter()
+            .map(|(key, value)| (*key, value.as_os_str()))
+            .collect();
+        assert_eq!(resolved.binary, PathBuf::from("/nix/profile/bin/thegn"));
+        assert_eq!(
+            PathBuf::from(values["THEGN_CONFIG_DIR"]),
+            PathBuf::from("/home/example/.config/thegn")
+        );
+        assert_eq!(
+            PathBuf::from(values["XDG_STATE_HOME"]),
+            PathBuf::from("/home/example/.local/state")
+        );
+        assert!(!resolved.unset.contains(&"XDG_RUNTIME_DIR"));
+    }
+
+    #[test]
+    fn dev_resolution_uses_isolated_roots_and_unknown_names_are_refused() {
+        let resolved = resolve_instance("dev", &installed()).unwrap();
+        assert_eq!(
+            resolved.binary,
+            PathBuf::from("/home/example/.thegn-devel/bin/thegn")
+        );
+        let dev = OsString::from("dev");
+        assert!(
+            resolved
+                .set
+                .iter()
+                .any(|(key, value)| { *key == "THEGN_CHANNEL" && value == &dev })
+        );
+        assert!(resolve_instance("other", &installed()).is_err());
+    }
+}

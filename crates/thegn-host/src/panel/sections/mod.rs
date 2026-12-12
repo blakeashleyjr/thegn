@@ -317,25 +317,39 @@ pub(super) fn list_len(section: Section, ctx: &SectionCtx) -> Option<usize> {
     }
 }
 
-/// Wrap plain text into `w`-col chunks by display width — the detail-column
-/// body wrapper shared by the Full list+detail views. Capped at 12 chunks so
-/// a runaway line never eats the whole column.
+/// Wrap plain text at words and middle-dot separators by display width — the
+/// detail-column body wrapper shared by the Full list+detail views. A single
+/// word may exceed the width, but is never split. Capped at 12 chunks so a
+/// runaway line never eats the whole column.
 pub(super) fn wrap_text(s: &str, w: usize) -> Vec<String> {
     let w = w.max(4);
     let mut out = Vec::new();
     let mut rest = s;
     while !rest.is_empty() {
         let chunk = seg::take_cols(rest, w);
-        // Guarantee progress on a glyph wider than the band.
-        let chunk = if chunk.is_empty() {
-            let mut it = rest.char_indices();
-            it.next();
-            &rest[..it.next().map(|(i, _)| i).unwrap_or(rest.len())]
-        } else {
-            chunk
+        if chunk.len() == rest.len() {
+            out.push(rest.to_string());
+            break;
+        }
+        let dot_end = chunk.rfind('·').map(|at| at + '·'.len_utf8());
+        let space_end = chunk
+            .char_indices()
+            .rfind(|(_, ch)| ch.is_whitespace())
+            .map(|(at, ch)| at + ch.len_utf8());
+        let boundary = dot_end.or(space_end);
+        let end = match boundary {
+            Some(end) => end,
+            None => {
+                let next_boundary = rest
+                    .char_indices()
+                    .find(|(_, ch)| ch.is_whitespace() || *ch == '·')
+                    .map(|(at, _)| at);
+                next_boundary.unwrap_or(rest.len())
+            }
         };
-        out.push(chunk.to_string());
-        rest = &rest[chunk.len()..];
+        let end = if end == 0 { chunk.len() } else { end };
+        out.push(rest[..end].trim_end().to_string());
+        rest = rest[end..].trim_start();
         if out.len() >= 12 {
             break;
         }
@@ -499,7 +513,7 @@ pub fn summary(section: Section, model: &crate::chrome::FrameModel) -> Vec<Seg> 
             // `stash_count` is fetched unconditionally in the git fan-out, so the
             // summary populates even while the (lazily-loaded) Stash list is empty.
             if data.stash_unknown {
-                vec![seg(hue(Hue::Amber), "?")]
+                vec![seg(g2(), "unavailable")]
             } else if data.stash_count == 0 {
                 vec![seg(g2(), "—")]
             } else {
@@ -1532,6 +1546,7 @@ mod spec {
                 error_detail: None,
                 location: String::new(),
                 agent_attempts: 0,
+                isolated: false,
             },
             thegn_core::db::MergeQueueRow {
                 worktree: "/repo/fix-panel".into(),
@@ -1545,6 +1560,7 @@ mod spec {
                 error_detail: Some("test flaky::case failed\nassertion left == right".into()),
                 location: String::new(),
                 agent_attempts: 1,
+                isolated: false,
             },
         ];
         m.panel.across = thegn_core::aggregate::Aggregation::from_excerpts(vec![
@@ -1630,6 +1646,7 @@ mod spec {
                 reg: Some(std::sync::Arc::new(crate::help::pages::registry_logged(
                     &thegn_core::config::Config::default(),
                 ))),
+                ..Default::default()
             },
             ..Default::default()
         }
@@ -1775,6 +1792,7 @@ mod spec {
             error_detail: None,
             location: String::new(),
             agent_attempts: 0,
+            isolated: false,
         };
 
         model.panel.merge_queue = vec![row("needs_human")];
@@ -2140,12 +2158,12 @@ mod spec {
         // …and the action hints mirror the statusbar strip (`section_keys::HOSTS`)
         // — the two surfaces used to advertise different key sets.
         for hint in [
-            "n new",
+            "n add host",
             "p provision",
-            "r probe",
-            "m menu",
-            "c grant",
-            "x forget cache",
+            "r re-probe",
+            "m more",
+            "c allow install",
+            "x forget state",
         ] {
             assert!(rendered.contains(hint), "{hint}: {rendered}");
         }
@@ -2203,9 +2221,14 @@ mod spec {
             cols: 39,
             rows: 28,
         };
-        // The empty state names the key that adds one (the old text pointed
-        // only at config.toml while `n` sat undiscoverable two rows below).
-        assert!(text(&content(Section::Hosts, &ctx)).contains("no hosts — n adds one"));
+        // The empty state still exposes placement inspection: plans can help
+        // explain why a worktree has no eligible host, even with no [host.*]
+        // entries configured yet.
+        let rendered = text(&content(Section::Hosts, &ctx));
+        assert!(rendered.contains("no hosts — n adds one"), "{rendered}");
+        for hint in ["n new host", "P worktree plan", "D last decision"] {
+            assert!(rendered.contains(hint), "{hint}: {rendered}");
+        }
     }
 
     #[test]
@@ -2824,10 +2847,7 @@ mod spec {
         let rendered = text(&rows);
         assert!(rendered.contains("host connect: timeout"), "{rendered}");
         assert!(rendered.contains("ghcr.io/x/base:v1"), "{rendered}");
-        assert!(
-            rendered.contains("reach target  flaky.example"),
-            "{rendered}"
-        );
+        assert!(rendered.contains("address  flaky.example"), "{rendered}");
         assert_eq!(
             rows.iter()
                 .filter(|row| matches!(row.hit, Some(PanelHit::Row(Section::Hosts, _))))

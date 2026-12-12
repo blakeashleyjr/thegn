@@ -441,7 +441,7 @@ pub fn document_hash(skill: &SkillDocument) -> String {
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
+    format!("sha256:{}", crate::util::hex_lower(Sha256::digest(bytes)))
 }
 
 /// Render an installable skill with the marker in the same frontmatter block

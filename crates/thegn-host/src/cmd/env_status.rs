@@ -40,7 +40,8 @@ pub struct StatusArgs {
     pub target: super::target::WorktreeTarget,
 }
 
-/// One sandbox's cost at "now" from the bundled price table and `[placement.price]`.
+/// One sandbox's cost at "now" from the bundled price table, `[placement.price]`,
+/// or Sprites' per-sprite usage API.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct CostView {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -73,6 +74,9 @@ pub struct EnvStatusReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inventory_note: Option<String>,
     pub health: HealthReport,
+    /// SSH placement facts; provider sandbox fields are empty for this report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<crate::ssh_probe::SshStatus>,
 }
 
 /// Provider states that mean "not running": probing would wake (and bill) it.
@@ -105,6 +109,37 @@ fn row_cost(cfg: &Config, row: FleetRow, now_ms: i64) -> Option<CostView> {
         })
 }
 
+fn sprites_usage_cost(
+    reading: &thegn_svc::sprites::usage::UsageReading,
+    created_ms: Option<i64>,
+    now_ms: i64,
+) -> Option<CostView> {
+    if !reading.reported {
+        return None;
+    }
+    let created_ms = created_ms?;
+    let elapsed_hours = now_ms.saturating_sub(created_ms).max(1) as f64 / 3_600_000.0;
+    let accrued_usd = fleet_cost::sprites_usd(
+        reading.usage.cpu_seconds / 3600.0,
+        reading.usage.reserved_gb_hours,
+    );
+    Some(CostView {
+        burn_usd_per_hour: Some(accrued_usd / elapsed_hours),
+        accrued_usd: Some(accrued_usd),
+    })
+}
+
+fn sprites_usage_cost_or_listed(
+    reading: Option<&thegn_svc::sprites::usage::UsageReading>,
+    listed: Option<CostView>,
+    created_ms: Option<i64>,
+    now_ms: i64,
+) -> Option<CostView> {
+    reading
+        .and_then(|reading| sprites_usage_cost(reading, created_ms, now_ms))
+        .or(listed)
+}
+
 /// Build the report for `worktree` (or the resolved current one). Reads the
 /// provider inventory and runs one probe unless the sandbox is asleep.
 pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<EnvStatusReport> {
@@ -112,9 +147,25 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
     let wt = super::resolve_worktree(worktree)
         .to_string_lossy()
         .into_owned();
+    if let thegn_core::placement::Placement::Ssh(ssh) = &env.placement {
+        let location =
+            thegn_core::remote::GitLoc::for_worktree_op(std::path::Path::new(&wt), "env status")
+                .map_err(anyhow::Error::msg)?;
+        let remote_path = match location {
+            thegn_core::remote::GitLoc::Remote { path, .. } => Some(path),
+            thegn_core::remote::GitLoc::Local(_) | thegn_core::remote::GitLoc::Provider { .. } => {
+                None
+            }
+        };
+        let ssh_status = crate::ssh_probe::probe(ssh, remote_path.as_deref());
+        return Ok(ssh_report(env.name, wt, ssh_status));
+    }
     let id = match &env.placement {
         thegn_core::placement::Placement::Provider(p) => p.id.trim().to_string(),
-        _ => String::new(),
+        thegn_core::placement::Placement::Local
+        | thegn_core::placement::Placement::Ssh(_)
+        | thegn_core::placement::Placement::K8s(_)
+        | thegn_core::placement::Placement::AgentOnly { .. } => String::new(),
     };
     if id.is_empty() {
         bail!(
@@ -165,7 +216,7 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
         _ => super::fleet_inspect::probe_provider(&provider, &id, lifetime_left, "sandbox"),
     };
     let cost = info.as_ref().and_then(|i| {
-        row_cost(
+        let listed = row_cost(
             cfg,
             FleetRow {
                 provider: provider_name.clone(),
@@ -180,7 +231,30 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
                 unrecorded: false,
             },
             now_ms,
-        )
+        );
+        if listed
+            .as_ref()
+            .is_some_and(|cost| cost.burn_usd_per_hour.is_some())
+        {
+            return listed;
+        }
+        let thegn_svc::provider::Provider::Sprites(sprites) = &provider else {
+            return listed;
+        };
+        let Some(created_ms) = i.created_at_ms else {
+            return listed;
+        };
+        let start = thegn_svc::sprites::usage::usage_window_start(created_ms / 1000);
+        let since = chrono::DateTime::<chrono::Utc>::from_timestamp(start, 0)
+            .unwrap_or_default()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reading = crate::agent::block_on_provider(|| async {
+            sprites
+                .usage_reading_since(i.name.as_deref().unwrap_or(&id), &since)
+                .await
+        });
+        let reading = reading.unwrap_or_default();
+        sprites_usage_cost_or_listed(reading.as_ref(), listed, i.created_at_ms, now_ms)
     });
     Ok(EnvStatusReport {
         generated_ms: now_ms,
@@ -195,7 +269,33 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
         cost,
         inventory_note,
         health,
+        ssh: None,
     })
+}
+
+fn ssh_report(env: String, worktree: String, ssh: crate::ssh_probe::SshStatus) -> EnvStatusReport {
+    EnvStatusReport {
+        generated_ms: thegn_core::util::now_ms(),
+        worktree,
+        env,
+        provider: "ssh".into(),
+        sandbox_id: String::new(),
+        state: Some(if ssh.reachable {
+            "reachable".into()
+        } else {
+            "unreachable".into()
+        }),
+        created_at_ms: None,
+        size: None,
+        region: None,
+        cost: None,
+        inventory_note: None,
+        health: super::fleet_inspect::unprobed_report(
+            "SSH worktree; provider health sampling does not apply".into(),
+            None,
+        ),
+        ssh: Some(ssh),
+    }
 }
 
 fn find_row(rows: Vec<SandboxInfo>, id: &str) -> Option<SandboxInfo> {
@@ -231,6 +331,26 @@ pub(crate) fn report_lines(report: &EnvStatusReport) -> Vec<String> {
         head.push_str(&format!("  region {}", clean(region)));
     }
     let mut lines = vec![head];
+    if let Some(ssh) = &report.ssh {
+        lines.push(format!(
+            "ssh host {}  {}  worktree {}",
+            super::fleet::sanitize_text(&ssh.host, 128),
+            if ssh.reachable {
+                "reachable"
+            } else {
+                "unreachable"
+            },
+            ssh.worktree_path
+                .as_deref()
+                .map(|path| super::fleet::sanitize_text(path, 256))
+                .unwrap_or_else(|| "unknown".into()),
+        ));
+        lines.push(format!(
+            "dtach {}  mosh-server {}",
+            probe_word(ssh.dtach),
+            probe_word(ssh.mosh_server),
+        ));
+    }
     if let Some(cost) = &report.cost {
         let burn = cost
             .burn_usd_per_hour
@@ -250,6 +370,14 @@ pub(crate) fn report_lines(report: &EnvStatusReport) -> Vec<String> {
     }
     lines.extend(health_lines(&report.health));
     lines
+}
+
+fn probe_word(present: Option<bool>) -> &'static str {
+    match present {
+        Some(true) => "present",
+        Some(false) => "absent",
+        None => "unknown",
+    }
 }
 
 /// New restart / OOM events between the previous sample and this report's,
@@ -323,6 +451,7 @@ mod tests {
             }),
             inventory_note: None,
             health,
+            ssh: None,
         }
     }
 
@@ -346,6 +475,80 @@ mod tests {
         );
         assert_eq!(lines[1], "cost $0.1280/h  accrued $1.50");
         assert_eq!(lines[2], "health ok  uptime 2m  boot b1");
+    }
+
+    #[test]
+    fn sprites_usage_prices_a_warm_sprite_from_published_rates() {
+        let reading = thegn_svc::sprites::usage::UsageReading {
+            usage: thegn_svc::sprites::usage::SpriteUsage {
+                cpu_seconds: 3600.0,
+                reserved_gb_hours: 2.0,
+                partial: false,
+            },
+            reported: true,
+            ..thegn_svc::sprites::usage::UsageReading::default()
+        };
+        let cost = sprites_usage_cost(&reading, Some(0), 3_600_000).unwrap();
+        let expected = fleet_cost::sprites_usd(1.0, 2.0);
+        assert!((cost.burn_usd_per_hour.unwrap() - expected).abs() < 1e-9);
+        assert!((cost.accrued_usd.unwrap() - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn missing_sprites_usage_keeps_the_listed_cost() {
+        let listed = CostView {
+            burn_usd_per_hour: None,
+            accrued_usd: None,
+        };
+        assert_eq!(
+            sprites_usage_cost_or_listed(None, Some(listed.clone()), Some(0), 3_600_000),
+            Some(listed)
+        );
+    }
+
+    #[test]
+    fn report_lines_show_ssh_host_path_and_tool_availability() {
+        let mut r = report("");
+        r.ssh = Some(crate::ssh_probe::SshStatus {
+            host: "test-host".into(),
+            reachable: true,
+            worktree_path: Some("/srv/worktree".into()),
+            dtach: Some(true),
+            mosh_server: Some(false),
+            probe_result: crate::ssh_probe::SshProbeResult::Reachable,
+        });
+        let text = report_lines(&r).join("\n");
+        assert!(
+            text.contains("ssh host test-host  reachable  worktree /srv/worktree"),
+            "{text}"
+        );
+        assert!(text.contains("dtach present  mosh-server absent"), "{text}");
+    }
+
+    #[test]
+    fn fake_ssh_probe_facts_reach_env_status_report() {
+        let ssh = thegn_core::placement::SshPlacement::plain(
+            "test-host".into(),
+            22,
+            false,
+            thegn_core::placement::TransportKind::Ssh,
+        );
+        let status = crate::ssh_probe::probe_with(&ssh, Some("/srv/worktree"), |_, timeout| {
+            assert_eq!(timeout, std::time::Duration::from_secs(6));
+            Some((
+                crate::ssh_probe::SshProbeResult::Reachable,
+                "THEGN_SSH_PROBE DTACH=1 MOSH=0".into(),
+            ))
+        });
+        let report = ssh_report("dev".into(), "/host/worktree".into(), status);
+        assert_eq!(report.state.as_deref(), Some("reachable"));
+        assert_eq!(report.ssh.as_ref().and_then(|s| s.dtach), Some(true));
+        let text = report_lines(&report).join("\n");
+        assert!(
+            text.contains("ssh host test-host  reachable  worktree /srv/worktree"),
+            "{text}"
+        );
+        assert!(text.contains("dtach present  mosh-server absent"), "{text}");
     }
 
     #[test]

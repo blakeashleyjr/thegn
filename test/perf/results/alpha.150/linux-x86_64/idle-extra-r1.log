@@ -1,0 +1,2 @@
+seed-registry: registered 1 worktrees in /tmp/tg-perf.9kHIf8/state/thegn/thegn.db
+FAIL: idle cores_total=0.8450 exceeds ceiling=0.12 cores

@@ -591,7 +591,13 @@ fn share_state_identity_preserves_non_utf8_path_bytes() {
     let base = temp.path().join("state");
     let non_utf8 = temp.path().join(std::ffi::OsStr::from_bytes(b"wt-\xff"));
     let replacement = temp.path().join("wt--");
-    std::fs::create_dir(&non_utf8).expect("non-UTF-8 worktree");
+    match std::fs::create_dir(&non_utf8) {
+        Ok(()) => {}
+        // APFS (macOS) only stores valid UTF-8 names and rejects these bytes with
+        // EILSEQ; there is no such path to preserve there, so the case cannot arise.
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => return,
+        Err(error) => panic!("non-UTF-8 worktree: {error}"),
+    }
     std::fs::create_dir(&replacement).expect("replacement worktree");
     let actual =
         share_state_dir_at(&base, &non_utf8, "bore", 3000, 1).expect("non-UTF-8 share identity");
@@ -1123,6 +1129,16 @@ fn serve_plan(ts: thegn_core::config::TailscaleShareConfig, port: u16) -> ServeP
     }
 }
 
+fn recorded_sidecar(runtime: OciRuntime, id: &str) -> crate::vpn::RecordedSidecar {
+    crate::vpn::RecordedSidecar {
+        runtime,
+        id: id.to_owned(),
+        worktree: Some("/worktree".into()),
+        placement: Some("local".into()),
+        generation: Some(1),
+    }
+}
+
 #[test]
 fn tailscale_serve_default_443() {
     use thegn_core::config::TailscaleShareConfig;
@@ -1247,10 +1263,7 @@ fn serve_down_ok_when_down_fails_but_status_lacks_the_port() {
 #[test]
 fn serve_up_uses_only_the_recorded_runtime_and_id() {
     let plan = serve_plan(thegn_core::config::TailscaleShareConfig::default(), 3000);
-    let recorded = crate::vpn::RecordedSidecar {
-        runtime: OciRuntime::docker(),
-        id: "a".repeat(64),
-    };
+    let recorded = recorded_sidecar(OciRuntime::docker(), &"a".repeat(64));
     let mut calls = Vec::new();
     let endpoint = serve_up_with(&recorded, &plan, |runtime, target, argv| {
         calls.push((runtime.clone(), target.to_string(), argv.to_vec()));
@@ -1285,6 +1298,101 @@ fn serve_up_uses_only_the_recorded_runtime_and_id() {
     assert!(calls.iter().all(|(runtime, target, _)| {
         runtime == &OciRuntime::docker() && target == &recorded.id && target != "c-tgvpn"
     }));
+}
+
+#[test]
+fn serve_up_reconciles_a_lost_response_on_the_recorded_sidecar() {
+    let plan = serve_plan(thegn_core::config::TailscaleShareConfig::default(), 3000);
+    let recorded = recorded_sidecar(OciRuntime::docker(), &"d".repeat(64));
+    let mut calls = Vec::new();
+    let mut torn_down = false;
+    let result = serve_up_with(&recorded, &plan, |runtime, target, argv| {
+        calls.push((runtime.clone(), target.to_string(), argv.to_vec()));
+        if argv == plan.up_argv.as_slice() {
+            Err(anyhow::anyhow!("connection reset after request"))
+        } else if argv
+            .iter()
+            .map(String::as_str)
+            .eq(["tailscale", "serve", "status", "--json"])
+        {
+            // Ingress is present until the rollback turns it off.
+            if torn_down {
+                Ok((true, r#"{"TCP":{},"Web":{},"AllowFunnel":{}}"#.into()))
+            } else {
+                Ok((true, r#"{"TCP":{"443":{"HTTPS":true}}}"#.into()))
+            }
+        } else if argv == plan.down_argv.as_slice() {
+            torn_down = true;
+            Ok((true, String::new()))
+        } else {
+            Ok((true, r#"{"TCP":{},"Web":{},"AllowFunnel":{}}"#.into()))
+        }
+    });
+
+    let error = result.expect_err("lost response is reported after rollback");
+    assert!(format!("{error:#}").contains("turned off"), "{error:#}");
+    assert!(
+        calls
+            .iter()
+            .any(|(_, target, argv)| { target == &recorded.id && argv == &plan.down_argv })
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|(runtime, target, _)| { runtime == &recorded.runtime && target == &recorded.id })
+    );
+}
+
+#[test]
+fn serve_up_rolls_back_a_partial_nonzero_start() {
+    let plan = serve_plan(thegn_core::config::TailscaleShareConfig::default(), 3000);
+    let recorded = recorded_sidecar(OciRuntime::podman(), &"f".repeat(64));
+    let mut down_called = false;
+    let result = serve_up_with(&recorded, &plan, |_, _, argv| {
+        if argv == plan.up_argv.as_slice() {
+            Ok((
+                false,
+                "tailscale exited after applying part of the config".into(),
+            ))
+        } else if argv
+            .iter()
+            .map(String::as_str)
+            .eq(["tailscale", "serve", "status", "--json"])
+        {
+            // Ingress is present until the rollback turns it off.
+            if down_called {
+                Ok((true, r#"{"TCP":{},"Web":{},"AllowFunnel":{}}"#.into()))
+            } else {
+                Ok((true, r#"{"TCP":{"443":{"HTTPS":true}}}"#.into()))
+            }
+        } else if argv == plan.down_argv.as_slice() {
+            down_called = true;
+            Ok((true, String::new()))
+        } else {
+            Ok((true, r#"{"TCP":{},"Web":{},"AllowFunnel":{}}"#.into()))
+        }
+    });
+
+    let error = result.expect_err("a partial start is rolled back then reported");
+    assert!(down_called);
+    assert!(format!("{error:#}").contains("turned off"), "{error:#}");
+}
+
+#[test]
+fn serve_up_retains_unverified_state_after_lost_response() {
+    let plan = serve_plan(thegn_core::config::TailscaleShareConfig::default(), 3000);
+    let recorded = recorded_sidecar(OciRuntime::podman(), &"e".repeat(64));
+    let result = serve_up_with(&recorded, &plan, |_, _, argv| {
+        if argv == plan.up_argv.as_slice() {
+            Err(anyhow::anyhow!("connection reset after request"))
+        } else {
+            Err(anyhow::anyhow!("sidecar became unreachable"))
+        }
+    });
+
+    let error = result.expect_err("unknown exposure must remain retryable");
+    assert!(is_teardown_unverified(&error), "{error:#}");
+    assert!(format!("{error:#}").contains("ingress state is unverified"));
 }
 
 #[test]
@@ -1330,10 +1438,7 @@ fn serve_status_parser_cases() {
 #[test]
 fn serve_up_refuses_and_turns_off_a_serve_missing_from_status() {
     let plan = serve_plan(thegn_core::config::TailscaleShareConfig::default(), 3000);
-    let recorded = crate::vpn::RecordedSidecar {
-        runtime: OciRuntime::docker(),
-        id: "a".repeat(64),
-    };
+    let recorded = recorded_sidecar(OciRuntime::docker(), &"a".repeat(64));
     let mut calls = Vec::new();
     let mut serve_status_reads = 0;
     let result = serve_up_with(&recorded, &plan, |_, target, argv| {
@@ -1382,10 +1487,7 @@ fn serve_up_refuses_and_turns_off_a_serve_missing_from_status() {
 #[test]
 fn serve_up_reports_an_unverified_teardown() {
     let plan = serve_plan(thegn_core::config::TailscaleShareConfig::default(), 3000);
-    let recorded = crate::vpn::RecordedSidecar {
-        runtime: OciRuntime::docker(),
-        id: "b".repeat(64),
-    };
+    let recorded = recorded_sidecar(OciRuntime::docker(), &"b".repeat(64));
     let mut calls = Vec::new();
     let result = serve_up_with(&recorded, &plan, |_, target, argv| {
         calls.push((target.to_string(), argv.to_vec()));
@@ -1428,10 +1530,7 @@ fn serve_up_reports_an_unverified_teardown() {
 #[test]
 fn serve_up_turns_off_the_serve_when_the_dns_lookup_fails() {
     let plan = serve_plan(thegn_core::config::TailscaleShareConfig::default(), 3000);
-    let recorded = crate::vpn::RecordedSidecar {
-        runtime: OciRuntime::docker(),
-        id: "c".repeat(64),
-    };
+    let recorded = recorded_sidecar(OciRuntime::docker(), &"c".repeat(64));
     let mut calls = Vec::new();
     let result = serve_up_with(&recorded, &plan, |_, target, argv| {
         calls.push((target.to_string(), argv.to_vec()));
@@ -1701,7 +1800,7 @@ fn spawned_client_sees_only_allowlisted_env() {
     assert!(!dumped_env.contains("GITHUB_TOKEN="));
     let allowed_keys = DIRECT_CLIENT_ENV_KEYS
         .iter()
-        .copied()
+        .map(|key| key.name())
         .chain(["RUST_LOG", "BORE_SECRET", "PWD", "SHLVL", "_", "OLDPWD"])
         .collect::<Vec<_>>();
     for line in dumped_env.lines() {
@@ -3203,10 +3302,7 @@ fn teardown_outcome_decides_the_pending_record() {
 #[test]
 fn serve_up_rollback_failure_is_a_typed_unverified_teardown() {
     let plan = serve_plan(thegn_core::config::TailscaleShareConfig::default(), 3000);
-    let recorded = crate::vpn::RecordedSidecar {
-        runtime: OciRuntime::podman(),
-        id: "a".repeat(64),
-    };
+    let recorded = recorded_sidecar(OciRuntime::podman(), &"a".repeat(64));
     let result = serve_up_with(&recorded, &plan, |_, _, argv| {
         if argv == plan.up_argv.as_slice() || argv == plan.down_argv.as_slice() {
             Ok((true, String::new()))
@@ -3234,8 +3330,14 @@ fn unverified_teardown_is_recorded_pending_then_cleared_when_verified() {
     )
     .unwrap();
 
-    let error = apply_teardown_outcome(still_served(&plan), "c-tgvpn", worktree.path(), plan.port)
-        .expect_err("unverified stays an error");
+    let error = apply_teardown_outcome(
+        still_served(&plan),
+        "c-tgvpn",
+        worktree.path(),
+        plan.port,
+        None,
+    )
+    .expect_err("unverified stays an error");
     let message = format!("{error:#}");
     assert!(message.contains("teardown unverified"), "{message}");
     assert!(
@@ -3250,7 +3352,7 @@ fn unverified_teardown_is_recorded_pending_then_cleared_when_verified() {
         vec![plan.port]
     );
 
-    apply_teardown_outcome(Ok(()), "c-tgvpn", worktree.path(), plan.port).unwrap();
+    apply_teardown_outcome(Ok(()), "c-tgvpn", worktree.path(), plan.port, None).unwrap();
     assert_eq!(
         crate::vpn::pending_teardowns("c-tgvpn").unwrap(),
         Vec::<u16>::new()
@@ -3263,9 +3365,14 @@ fn unverified_teardown_reports_a_failed_pending_record() {
     let worktree = tempfile::tempdir().unwrap();
     let plan = serve_plan(thegn_core::config::TailscaleShareConfig::default(), 3000);
 
-    let error =
-        apply_teardown_outcome(still_served(&plan), "c-missing", worktree.path(), plan.port)
-            .expect_err("unverified stays an error");
+    let error = apply_teardown_outcome(
+        still_served(&plan),
+        "c-missing",
+        worktree.path(),
+        plan.port,
+        None,
+    )
+    .expect_err("unverified stays an error");
     let message = format!("{error:#}");
     assert!(message.contains("teardown unverified"), "{message}");
     assert!(
@@ -3281,5 +3388,5 @@ fn verified_teardown_survives_a_failed_clear() {
     let worktree = tempfile::tempdir().unwrap();
 
     // No record: the clear fails, the verified teardown still succeeds.
-    assert!(apply_teardown_outcome(Ok(()), "c-missing", worktree.path(), 443).is_ok());
+    assert!(apply_teardown_outcome(Ok(()), "c-missing", worktree.path(), 443, None).is_ok());
 }

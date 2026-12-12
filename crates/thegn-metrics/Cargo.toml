@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 sysinfo.workspace = true
 thegn-proc.workspace = true
+tracing.workspace = true
 
 # statvfs for the unix disk-free fast path.
 [target.'cfg(unix)'.dependencies]
@@ -34,7 +35,7 @@ starship-battery.workspace = true
 # symbols are resolved at runtime so their removal degrades to "no thermals"
 # instead of a binary that will not launch.
 [target.'cfg(target_os = "macos")'.dependencies]
-core-foundation = "0.9"
+core-foundation = "0.10"
 libc.workspace = true
 
 [dev-dependencies]

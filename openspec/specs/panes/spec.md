@@ -6,6 +6,16 @@ TBD - created by archiving change add-multiplexer-parity. Update Purpose after a
 
 ## Requirements
 
+### Requirement: Materialized panes preserve reserved leaf identity
+
+When a pane leaf id is reserved by the layout, PTY materialization SHALL use
+that same id so subsequent layout snapshots continue to refer to the pane.
+
+#### Scenario: Materializing a reserved leaf
+
+- **WHEN** the layout contains a reserved leaf that has no live PTY
+- **THEN** materialization creates the PTY under that same pane id
+
 ### Requirement: History search results identify their source
 
 History search result rows SHALL identify the source pane using the current
@@ -180,6 +190,18 @@ tab's level. A full-window tab whose focus moves to the sidebar or panel SHALL
 show that chrome until focus returns to the center. The level is not
 persisted: a restart comes back tiled.
 
+Normal split operations SHALL resolve their anchor against the tab's current
+focus when applied, so earlier split and focus inputs in the same input drain
+are observed. Pointer focus changes SHALL pass through the same typed session
+operation as keyboard focus changes.
+
+#### Scenario: Rapid split and focus inputs retain their order
+
+- **WHEN** the user splits a pane, focuses another pane, then splits again
+  before the compositor renders
+- **THEN** the second split is anchored beside the pane focused by the preceding
+  focus input
+
 #### Scenario: Returning to a zoomed worktree
 
 - **WHEN** the user zooms the second pane of a split in worktree A, switches
@@ -287,6 +309,65 @@ gestures MUST use the same rects the renderer drew.
 - **WHEN** the user drag-selects inside a zoomed pane
 - **THEN** the selection starts at the cell under the pointer in that pane
 
+### Requirement: Host-side drag selection freezes the visible pane grid
+
+A pane press SHALL NOT move its viewport. A press and release within one cell
+per axis and 300 milliseconds SHALL focus the pane without selecting or
+copying. When a host-side press becomes a drag, thegn SHALL snapshot the
+visible styled cells and use that snapshot for rendering, selection, and
+release-to-copy until the drag ends. PTY output SHALL continue into the live
+emulator while the snapshot is displayed. This SHALL work for normal-screen,
+already-scrolled, and alternate-screen panes. Dragging beyond the snapshot's
+top or bottom edge SHALL end the freeze and continue with live autoscroll.
+After release, the pane SHALL show live content again, and CopyPane SHALL
+retain the copied drag text as the last selection.
+
+On release, the pane SHALL immediately return to live rendering. The released
+selection remains available to CopyPane until the user clears or replaces it.
+`PageDown` and `Shift-PageDown` scroll toward the live tail.
+
+For an alternate-screen pane, a host-side drag SHALL use the same visible-grid
+snapshot through release while PTY output continues to be recorded.
+
+#### Scenario: Streaming output arrives during a selection drag
+
+- **WHEN** the user starts a host-side drag selection in a normal-screen pane
+  and the pane continues to print
+- **THEN** rendering and release-to-copy use the same frozen text even when the
+  live emulator scrolls or redraws in place
+
+### Requirement: Native touch snapshots reduce to stable terminal gestures
+
+The frontend-neutral input boundary SHALL reduce timestamped contact snapshots
+to taps, long presses, two-finger scrollback, and pinches without platform
+types or a platform clock. A tap SHALL require release before the long-press
+threshold and movement within the tap slop. A long press SHALL fire once after
+the threshold while the contact remains held. Two-finger vertical movement
+SHALL emit positive deltas toward older output; separation changes SHALL emit
+frame-to-frame pinch scale, with values above one meaning the contacts moved
+apart. A multi-touch gesture SHALL never also produce a tap or long press.
+
+#### Scenario: A short stationary contact taps once
+
+- **WHEN** one contact begins, remains within tap slop, and releases before
+  the long-press threshold
+- **THEN** the reducer emits one tap at the initial contact position
+
+#### Scenario: A held contact long-presses once
+
+- **WHEN** one contact remains within tap slop through the long-press threshold
+- **THEN** the reducer emits one long press and does not emit a tap on release
+
+#### Scenario: Two fingers scroll terminal history
+
+- **WHEN** two contacts move vertically together without changing separation
+- **THEN** the reducer emits scrollback deltas, positive toward older output
+
+#### Scenario: Two fingers pinch
+
+- **WHEN** two contacts change separation
+- **THEN** the reducer emits the frame-to-frame separation ratio and center
+
 ### Requirement: A starting pane shows what it is waiting on
 
 A pane that exists but has produced no output yet SHALL show its startup
@@ -343,7 +424,14 @@ it is drawn.
 thegn SHALL provide `move-tab-left` / `move-tab-right` (default
 `Shift+Alt+←/→`) that swap the active tab one slot within its worktree strip
 (no wrap; a move past either end is a no-op), and a drag on the tab strip that
-moves the pressed tab to the chip it is released over. thegn SHALL provide
+shows the lifted tab and an insertion marker, then moves the pressed tab to the
+insertion slot under the pointer. The insertion slot includes the positions
+before the first and after the last tab. A click switches tabs only on release
+without pointer movement, and Esc cancels an armed drag. Releasing outside the
+tab strip cancels. A tab drag SHALL cancel if the group's tab order or
+membership changes before release, if the release is not part of the held left
+button gesture, or if left-button motion has been idle for three seconds.
+thegn SHALL provide
 `break-pane-to-tab` (default `Ctrl+Alt+Shift+b`) that moves the focused pane
 into a new tab right after the active one, and `move-pane-to-prev-tab` /
 `move-pane-to-next-tab` (default `Ctrl+Alt+Shift+←/→`) that move the focused
@@ -351,7 +439,33 @@ pane beside the focused pane of the neighbouring tab. A tab's last pane MUST
 NOT be moved out. A moved pane keeps its pane id, so its PTY and session stay
 alive, and the resulting tab order and membership persist with the layout.
 
-#### Scenario: Reordering a tab
+#### Scenario: Dragging a tab to the end of the strip
+
+- **WHEN** the first of three tabs is dragged past the last chip and released
+- **THEN** it becomes the last tab and remains active
+
+#### Scenario: Clicking a tab
+
+- **WHEN** a tab chip is pressed and released without pointer movement
+- **THEN** that tab becomes active without changing the order
+
+#### Scenario: Cancelling a tab drag
+
+- **WHEN** a tab chip is dragged and Esc is pressed before release
+- **THEN** the tab order remains unchanged and mouse capture ends
+
+#### Scenario: Cancelling a tab drag after the tab layout changes
+
+- **WHEN** a tab is lifted and another tab is added, removed, or reordered
+- **THEN** releasing the pointer leaves the current tab order unchanged
+
+#### Scenario: Cancelling an interrupted or idle tab drag
+
+- **WHEN** a tab lift receives a release without its original left-button press
+  or has had no left-button motion for three seconds
+- **THEN** the tab order remains unchanged
+
+#### Scenario: Reordering a tab with the keyboard
 
 - **WHEN** the second of three tabs is active and the user invokes
   `move-tab-right`
@@ -389,3 +503,114 @@ panel content, and MUST NOT take rows from the Lead footer.
 
 - **WHEN** `[panel] layout_hints = false`
 - **THEN** no Layout keys block is drawn
+
+### Requirement: Tab chips can use an agent's terminal title
+
+When a tab has its default ordinal title, the tab strip SHALL display the
+focused pane's cleaned terminal title prefixed by its tab ordinal when
+`[ui] tab_title_from_terminal` is true (default). Custom tab titles SHALL take
+precedence. The cleanup SHALL remove spinner prefixes and ignore titles that
+are only folder paths.
+
+#### Scenario: A terminal title names a default tab
+
+- **WHEN** a focused pane sets a terminal title for a tab with its default
+  ordinal title
+- **THEN** the tab chip shows its ordinal followed by the cleaned terminal
+  title on the next redraw
+
+#### Scenario: Custom and path-only titles are ignored
+
+- **WHEN** a tab has a custom title, or its terminal title is only a folder path
+- **THEN** the chip keeps the custom or default tab title, respectively
+
+#### Scenario: Terminal title labels are disabled
+
+- **WHEN** `[ui] tab_title_from_terminal` is false
+- **THEN** the tab strip keeps the stored tab title
+
+### Requirement: The tab strip lays out long titles within its available cells
+
+The center tab strip SHALL use terminal display-cell widths for tab titles.
+When all titles fit, it SHALL preserve them unchanged. When they do not,
+it SHALL abbreviate longer titles with a middle ellipsis while keeping titles
+distinguishable, and SHALL keep the active tab visible. If even minimum-width
+titles do not fit, it SHALL show a contiguous window containing the active tab
+and report the hidden tab counts on either side.
+It SHALL show separate directional counts when both controls fit and a combined
+hidden count when the strip is too narrow for both controls. The layout SHALL
+reserve enough cells for the active chip and a hidden-count control whenever
+both can physically fit, even if that requires shortening the active title
+below the normal minimum. When the strip cannot physically fit both, it SHALL
+show the active chip alone. A worktree label SHALL yield space to the active
+chip when the masthead is narrow.
+Overflow chips SHALL be clickable to select a hidden adjacent tab, and the
+strip SHALL route vertical wheel input to adjacent tabs while keeping the
+selected tab visible. Hovering an abbreviated chip SHALL show its full title in
+the status line and restore the prior status when the pointer leaves.
+
+#### Scenario: Long titles share the strip fairly
+
+- **WHEN** full tab titles do not fit in the strip
+- **THEN** longer titles are shortened first and retain distinguishing starts
+  and endings
+
+#### Scenario: The active tab is beyond the visible window
+
+- **WHEN** the active tab is past the titles that fit in the strip
+- **THEN** the visible window moves to include the active tab and shows the
+  hidden count before it
+
+#### Scenario: Wide characters are measured in cells
+
+- **WHEN** tab titles contain CJK characters or emoji
+- **THEN** their chip widths and truncation use terminal display cells
+
+#### Scenario: Overflow chips select hidden tabs
+
+- **WHEN** a tab window hides tabs and the user clicks an overflow chip
+- **THEN** the adjacent hidden tab is selected and becomes visible
+- **AND** the control does not overlap the pin or environment chips
+
+#### Scenario: Wheel input scrolls the visible tab window
+
+- **WHEN** the user wheels over the tab-chip area
+- **THEN** the active tab moves in that direction and remains visible
+
+#### Scenario: An abbreviated tab reveals its full title
+
+- **WHEN** the pointer enters or moves over an abbreviated tab chip
+- **THEN** the status line shows that tab's full title
+- **AND** leaving the tab strip restores the status that preceded the hover
+
+### Requirement: The tab strip reflects newly focused tabs before redraw
+
+When a saved preset opens a new tab in the active worktree, the masthead tab
+strip SHALL immediately list that tab and mark it as active. The strip SHALL
+derive its labels and active index from the live session after tab creation.
+
+#### Scenario: Opening a saved preset focuses a visible tab
+
+- **WHEN** a saved preset creates and focuses a new tab
+- **THEN** the next frame lists the new tab in the active worktree's strip
+- **AND** highlights the newly focused tab
+
+### Requirement: A focused pane's split can be rotated
+
+Thegn SHALL provide clockwise and counterclockwise split-rotation actions that
+change the orientation and order of the innermost split directly containing the
+focused pane's leaf slot. Clockwise rotation SHALL cycle Row[A,B] → Col[A,B] →
+Row[B,A] → Col[B,A] → Row[A,B]; counterclockwise SHALL be its exact inverse.
+Branch weights SHALL remain attached to their child panes as children reorder.
+A lone leaf or pane whose parent is a Stack SHALL be unchanged.
+
+#### Scenario: Rotate a side-by-side pair clockwise
+
+- **WHEN** the focused pane is B in Row[A,B] and the user invokes
+  `rotate-split-cw`
+- **THEN** the split becomes Col[A,B], placing B below A, and focus remains on B
+
+#### Scenario: A pane in a stack cannot rotate its parent split
+
+- **WHEN** the focused pane is a member of a Stack child
+- **THEN** the tree is unchanged

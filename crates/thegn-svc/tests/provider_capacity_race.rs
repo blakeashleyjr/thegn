@@ -71,6 +71,7 @@ fn capacity_race_child_fixture() {
             created_at: 1,
             owner: String::new(),
             account,
+            worktree: String::new(),
         };
         match registry::reserve_at(Path::new(&directory), &record, cap, scope) {
             Ok(()) => "ok".to_owned(),
@@ -349,6 +350,7 @@ fn record(name: &str, provider: &str, account: &str) -> VpsRecord {
         created_at: 1,
         owner: String::new(),
         account: account.to_owned(),
+        worktree: String::new(),
     }
 }
 
@@ -381,6 +383,7 @@ fn sprites_record(name: &str, owner: &str, account: &str) -> VpsRecord {
         created_at: 1,
         owner: owner.to_owned(),
         account: account.to_owned(),
+        worktree: String::new(),
     }
 }
 

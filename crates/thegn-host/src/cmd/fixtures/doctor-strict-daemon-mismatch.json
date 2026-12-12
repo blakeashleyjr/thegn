@@ -1,0 +1,10 @@
+{
+  "ok": false,
+  "violations": [
+    {
+      "check": "daemon_version",
+      "detail": "running daemon is 0.0.0, client is __CLIENT_VERSION__",
+      "next_step": "restart the daemon with `thegn daemon stop`, then launch the current client"
+    }
+  ]
+}

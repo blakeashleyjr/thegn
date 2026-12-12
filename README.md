@@ -2,16 +2,22 @@
 
 **A terminal-native Git worktree IDE that is its own multiplexer.**
 
-> **Status: public alpha** (`0.1.0-alpha.138`). **x86_64 Linux and macOS on
+> **Status: public alpha** (`0.1.0-alpha.160`). **x86_64 Linux and macOS on
 > Apple silicon are supported;** on macOS install with `brew install blakeashleyjr/thegn/thegn`,
 > the release tarball (see [Install](#install)), the flake, or a source build. Pull requests run lean CI checks
 > (format, lint, test, smoke); the full gate runs nightly and on demand, and
-> the interactive on-device checklist is unfinished. Windows is deferred and
-> has no release binary.
+> the interactive on-device checklist is unfinished. Native Windows remains
+> under development, with no published release binary.
 > Expect rough edges; see [`CHANGELOG.md`](CHANGELOG.md) and
 > [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md), and please file issues.
 
-<!-- DEMO: place the 45-60 second demo GIF here (for example docs/assets/demo.gif) once it is recorded. No asset exists yet; do not add an image link that would 404. -->
+![thegn workspace overview](docs/assets/demo/01-overview.png)
+
+Open a repository with `thegn open <repo>`.
+
+More launch stills and the GitHub social preview are in
+[`docs/assets/demo/`](docs/assets/demo/). The set uses synthetic fixture data;
+no live paths or personal data are captured.
 
 A terminal-native git-worktree IDE that is **its own terminal multiplexer**.
 One session: each git repo is a **project**, and each git **worktree** gets
@@ -22,27 +28,57 @@ strip — is rendered in-process by a native compositor, and a **local merge
 queue** is built in and on by default (`[merge_queue] enabled = true`; it is
 only useful once you set a `gate_command` — see the
 [merge queue help page](docs/help/merge-queue.md)). It has no external
-multiplexer; `[[plugins]]` extensions run as native, unsandboxed processes
-(see the [plugins help page](docs/help/plugins.md)). (thegn was originally
+multiplexer; `[[plugins]]` extensions run as native processes inside an OS
+sandbox unless marked `trusted_native` (see the [plugins help page](docs/help/plugins.md)). (thegn was originally
 built on zellij; that architecture was fully stripped and it is now a
 from-scratch native compositor.)
 
-Worktree panes run **sandboxed by default**: an **accident guard**, not a
-boundary against a hostile agent. It hides well-known credential files and
-sibling repositories, but the rest of home stays readable and the network is
-direct. The opt-in `sealed` profile is the hardened tier that hides `$HOME`
-and disables network access. What is protected, what is not, and which
-launches still run on the host is in the
+Worktree panes run **sandboxed by default** with the `standard` profile. It is
+an accident guard: it hides well-known credential files and sibling
+repositories, blocks accidental writes outside the worktree except for
+approved state paths, and leaves the rest of `$HOME` readable with network
+access available. The opt-in `sealed` profile
+hides `$HOME`, denies network access and drops capabilities. On macOS, use
+podman or docker for `sealed`; Apple's `container` backend cannot enforce its
+offline requirement. What is protected, what is not, and which launches still
+run on the host is in the
 [sandbox security model](docs/help/sandbox-security-model.md); see also the
 sandbox-and-credentials note under [First run](#3-first-run).
 
 ## Quickstart (Linux x86_64)
 
-Linux x86_64 and macOS on Apple silicon are supported; Windows is deferred. On Windows, run the Linux build inside WSL2: see `docs/help/wsl2.md` for the Ubuntu 24.04 steps. See [Install](#install) for platform details.
+Linux x86_64 and macOS on Apple silicon are supported. Native Windows remains
+under development and is not a supported install path; use the Linux build
+inside WSL2 on Windows. See [`docs/help/wsl2.md`](docs/help/wsl2.md) for the
+Ubuntu 24.04 steps and [Install](#install) for platform details.
 
 ### 1. Install
 
-To try it without installing anything, run it straight from the flake:
+For a no-build Linux x86_64 install, use the published release tarball (the same commands as
+[Prebuilt binary](#prebuilt-binary-no-nix) below). Use the musl archive on older
+distributions, and put `$HOME/.local/bin` on `PATH`:
+
+```sh
+TAG=vREPLACE_WITH_RELEASE_TAG
+TARGET=x86_64-unknown-linux-gnu
+ARCHIVE="thegn-${TAG}-${TARGET}.tar.gz"
+CHECKSUM="thegn-${TAG}-${TARGET}.sha256"
+curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${ARCHIVE}"
+curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${CHECKSUM}"
+sha256sum -c "$CHECKSUM"
+tar -xzf "$ARCHIVE" thegn thegn-musl
+mkdir -p "$HOME/.local/bin"
+install -m 755 thegn "$HOME/.local/bin/thegn"
+install -m 755 thegn-musl "$HOME/.local/bin/thegn-musl"
+```
+
+Replace `vREPLACE_WITH_RELEASE_TAG` with the tag shown on the [releases
+page][releases]. The optional `gh attestation verify "$ARCHIVE" --repo
+blakeashleyjr/thegn` command checks build provenance and requires GitHub CLI
+authentication.
+
+With Nix, you can also run it straight from the flake. There is no public binary
+cache yet, so this compiles the workspace from source (expect a long first run):
 
 ```sh
 nix run github:blakeashleyjr/thegn
@@ -57,27 +93,6 @@ variants. Otherwise install it with Nix:
 ```sh
 nix profile install github:blakeashleyjr/thegn
 ```
-
-Or install a published Linux x86_64 release tarball with the same commands as
-[Prebuilt binary](#prebuilt-binary-no-nix) below. Use the musl archive on older
-distributions, and put `$HOME/.local/bin` on `PATH`:
-
-```sh
-TAG="$(gh release list --repo blakeashleyjr/thegn --exclude-drafts --limit 100 --json tagName --jq '.[0].tagName')"
-TARGET=x86_64-unknown-linux-gnu
-ARCHIVE="thegn-${TAG}-${TARGET}.tar.gz"
-CHECKSUM="thegn-${TAG}-${TARGET}.sha256"
-gh release download "$TAG" --repo blakeashleyjr/thegn --pattern "$ARCHIVE" --pattern "$CHECKSUM"
-sha256sum -c "$CHECKSUM"
-gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn
-tar -xzf "$ARCHIVE" thegn
-mkdir -p "$HOME/.local/bin"
-install -m 755 thegn "$HOME/.local/bin/thegn"
-```
-
-The tarball commands need the GitHub CLI (`gh auth login`); alternatively
-download the archive and `.sha256` in a browser (see
-[Prebuilt binary](#prebuilt-binary-no-nix)).
 
 ### 2. Prerequisites
 
@@ -114,16 +129,18 @@ is kept.
 
 More: press `F1`, or see [getting started](docs/help/getting-started.md).
 
-> **Sandbox and credentials.** Worktree panes run in a sandbox by default. The
-> default `standard` profile keeps files outside the worktree read-only, apart
-> from carved-back state directories. It hides well-known credential files
-> (`~/.ssh` private keys, `~/.aws`, `~/.config/gh` and similar) and the
-> repositories beside the worktree, but the rest of `$HOME` stays readable. The opt-in `sealed`
-> profile hides `$HOME` and disables network access, but still shares the host's
-> read-write toolchain caches. `standard` is an accident
-> guard, not a boundary against a hostile agent: the rest of home is readable,
-> network is direct by default, and the kernel is shared. `sealed` is the hardened tier.
-> `[[plugins]]` extensions are native, unsandboxed processes. See the
+> **Sandbox and credentials.** Worktree panes use `standard` by default. It is
+> an accident guard that hides well-known credential files and sibling
+> repositories and blocks accidental writes outside the worktree except for
+> approved state paths, while the rest of `$HOME` stays readable and network
+> access remains available. The opt-in `sealed` profile hides `$HOME`, denies network
+> access and drops capabilities. On macOS, `sealed` requires podman or docker;
+> Apple's `container` backend cannot enforce offline networking. Headless agents
+> and other automation still have separate
+> admission paths; see the [sandbox security model](docs/help/sandbox-security-model.md).
+> `[[plugins]]` extensions are sandboxed (bwrap on Linux, `sandbox-exec` on
+> macOS) unless marked `trusted_native`. The merge gate runs sealed when Podman
+> or Docker is available. See the
 > [sandboxing help page](docs/help/sandboxing.md) and the
 > [security model](docs/help/sandbox-security-model.md).
 
@@ -135,7 +152,7 @@ never a session change.
 | Concept       | Maps to                       | Created / toggled by                                                    |
 | ------------- | ----------------------------- | ----------------------------------------------------------------------- |
 | **Project**   | a repo                        | `Alt-W` — pick/clone a repo                                             |
-| **Worktree**  | git worktree (own tabs)       | `Alt-w` — new worktree off the base branch, then a "what to run" picker |
+| **Worktree**  | git worktree (its own tabs)   | `Alt-w` — new worktree off the base branch, then a "what to run" picker |
 | **Pane**      | a terminal split within a tab | `Alt-p` smart split (`Alt-n` down, `Alt-N` right)                       |
 | **Sidebar**   | native left tree              | repo → worktree; tabs in tabbar; `Alt-s` focus, `Ctrl-Alt-s` hide       |
 | **Diff / PR** | native right panel            | tracks the focused worktree; `Alt-.` focus, `Ctrl-Alt-p` hide           |
@@ -163,10 +180,14 @@ never a session change.
 ## Keys
 
 Context-relevant keys are shown in the bottom **status bar**, and
-**Ctrl-Space** opens a fuzzy **command palette** of every action — the palette
-is the complete, always-current reference. A leading `~` switches it to the
-**frecency opener**: projects + worktrees ranked by how often _and_ how
-recently you use them — type a fragment, Enter lands in that worktree's tab.
+**Ctrl-Space** opens the universal **command palette** for actions and
+available results from worktrees, files, issues, and help. Its All mode groups
+matching results; action rows show their effective chords. Terminal output,
+pull requests / CI, and settings are empty source slots in the current palette
+snapshot. Type a prefix to search one mode, or press Tab to cycle modes. A
+leading `~` opens the **frecency opener**: projects and worktrees ranked by how
+often and how recently you use them — type a fragment, Enter lands in that
+worktree's tab.
 The palette also carries **Connect to root** (jump from a shell nested deep in
 a subdir straight to the owning worktree's tab) and **Clone and open** (paste
 a git URL; it clones off-loop and opens as a project). Existing
@@ -175,7 +196,7 @@ Defaults (override via `[keybinds]`):
 
 | Key                     | Action                                                                                  |
 | ----------------------- | --------------------------------------------------------------------------------------- |
-| Ctrl-Space              | command palette (fuzzy menu of all actions)                                             |
+| Ctrl-Space              | universal palette (actions and searchable modes)                                        |
 | Alt-←/→                 | focus the neighbouring pane (then sidebar / panel); at the edge, previous / next tab    |
 | Alt-↑/↓                 | focus the neighbouring pane; at the edge, previous / next worktree (within the project) |
 | Shift-Alt-↑/↓           | previous / next project                                                                 |
@@ -212,6 +233,22 @@ layer) and `Emacs` presets ship too; switch with `Ctrl-Alt-v` / `Ctrl-Alt-e`
 familiar IDE chords._
 
 ## Install
+
+### Windows (native, experimental)
+
+Native Windows builds are under development and are not a supported install
+path. There is no Windows binary in public releases. Contributors and early
+testers can build from source with rustup's `x86_64-pc-windows-msvc` toolchain
+and Visual Studio Build Tools ("Desktop development with C++"), then run
+`cargo install --locked --path crates/thegn-host` inside Windows Terminal.
+Windows child processes are scoped by kill-on-close Job Objects, so closing
+the app cleans up its process tree. The
+`windows` CI job is opt-in and retains a candidate artifact named
+`thegn-x86_64-pc-windows-msvc`; it is not a download or install channel, and
+the job is not routine until a complete build, kernel-test, and downloaded
+artifact smoke run passes. See
+[CONTRIBUTING.md](CONTRIBUTING.md#windows-native-notes) for the current
+validation status and development notes.
 
 ### One-command try (Nix)
 
@@ -327,8 +364,8 @@ supported until its clean-host rehearsal is recorded.
 | Linux, Nix batteries        | bundled Alacritty                                                                             | bundled FiraCode Nerd Font                                                | generated user-local copy                                                       | flake-built Thegn                     | shipped x86_64 Linux path; run `nix run github:blakeashleyjr/thegn#batteries`                      |
 | Linux, standalone installer | host terminal; host Alacritty reused or pinned user-local Alacritty 0.17.0 with `--batteries` | host, or verified FiraCode Nerd Font v3.5.0 user-local with `--batteries` | generated Thegn config; writable user-local Alacritty config with `--batteries` | installed source build                | partial; no clean-host rehearsal; use the ordinary current-terminal path or the Nix batteries path |
 | macOS, Nix batteries        | bundled Alacritty                                                                             | bundled FiraCode Nerd Font                                                | generated user-local copy                                                       | flake-built Thegn                     | composition exists; the macOS clean-host checklist is still open                                   |
-| macOS app launcher          | selected host terminal                                                                        | host                                                                      | generated Thegn config and local `.app` launcher                                | installed source build or PATH binary | partial; use Nix or the source install while signing and full bundle rehearsal remain open         |
-| Windows native              | host Windows Terminal                                                                         | host                                                                      | host                                                                            | source build only                     | deferred; use a supported x86_64 Linux host when verified behavior is required                     |
+| macOS app launcher          | selected host terminal                                                                        | host                                                                      | generated Thegn config and local `.app` launcher                                | installed source build or PATH binary | partial; see the [Finder rehearsal record](docs/release/macos-finder-rehearsal.md); clean-host evidence remains pending |
+| Windows native              | host Windows Terminal                                                                         | host                                                                      | host                                                                            | source build only                     | deferred; under development and unsupported; no release binary; use WSL2 (Linux binary; maintainer validation pending) or a supported x86_64 Linux host |
 
 ### nix-darwin (macOS)
 
@@ -363,31 +400,34 @@ the pinned nixpkgs has dropped `x86_64-darwin`, so the flake declares
 Release archives are attached to [each published release][releases], starting
 for every alpha: Linux x86_64 (GNU and musl) and macOS aarch64 (Apple
 silicon). Intel macOS has no release binary. On Linux x86_64, install the GNU
-or musl archive for your system. For example, with GitHub CLI installed and authenticated
-(`gh auth login`), this downloads the GNU archive and its checksum for the
-newest published release:
+or musl archive for your system. Set `TAG` to the tag shown on the [releases
+page][releases]; the following downloads the GNU archive and its checksum
+without GitHub CLI:
 
 ```sh
-TAG="$(gh release list --repo blakeashleyjr/thegn --exclude-drafts --limit 100 --json tagName --jq '.[0].tagName')"
+TAG=vREPLACE_WITH_RELEASE_TAG
 TARGET=x86_64-unknown-linux-gnu
 ARCHIVE="thegn-${TAG}-${TARGET}.tar.gz"
 CHECKSUM="thegn-${TAG}-${TARGET}.sha256"
-gh release download "$TAG" --repo blakeashleyjr/thegn --pattern "$ARCHIVE" --pattern "$CHECKSUM"
+curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${ARCHIVE}"
+curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${CHECKSUM}"
 sha256sum -c "$CHECKSUM"
-gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn
-tar -xzf "$ARCHIVE" thegn
+tar -xzf "$ARCHIVE" thegn thegn-musl
 mkdir -p "$HOME/.local/bin"
 install -m 755 thegn "$HOME/.local/bin/thegn"
+install -m 755 thegn-musl "$HOME/.local/bin/thegn-musl"
 ```
 
 The musl build is statically linked and works on any Linux distribution. The
 GNU build needs glibc 2.28 or newer (Debian 10+, Ubuntu 18.10+, RHEL 8+); on
-anything older, use the musl archive. The archive contains only `thegn` at its root, so
-run `thegn` (the flake package and `./install.sh` also provide the `tg` alias).
-Put `$HOME/.local/bin` on `PATH` if it is not already there. The `.sha256`
-sidecar checks the archive digest, and
-`gh attestation verify` checks its build provenance. You can also download the
-archive and sidecar in a browser and run the verification commands locally.
+anything older, use the musl archive. The archive contains `thegn`,
+`thegn-musl`, `README.md` and licence files at its root. Keep `thegn-musl`
+beside `thegn`: the host looks for that sibling executable when starting the
+remote bridge used by Sprites and Vercel environments. The `.sha256` sidecar
+checks the archive digest. Optionally, run
+`gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn` to check its
+build provenance; this extra check requires GitHub CLI authentication. Put
+`$HOME/.local/bin` on `PATH` if it is not already there.
 `git` is required at runtime. `fzf` or `gum`, `yazi`, `gdu`, `lazygit` and
 `gh` are optional for their related pickers, files drawer, worktree-size
 inspector, Git UI and GitHub PR/CI fallback; `delta` is not needed because diff
@@ -396,9 +436,13 @@ highlighting is built in. The flake wraps these optional tools onto `PATH`.
 **macOS (Apple silicon):** `brew install blakeashleyjr/thegn/thegn`. Homebrew
 does not quarantine its downloads, so this needs no extra step. The
 `aarch64-apple-darwin` release tarball works too, but it is not yet signed or
-notarized, so a copy downloaded through a browser is quarantined by
-Gatekeeper; run `xattr -d com.apple.quarantine ./thegn` once before it will
-launch. The formula lives in the
+notarized, so downloads are quarantined by Gatekeeper. To install it manually,
+use `TARGET=aarch64-apple-darwin` in the download commands above and verify
+with `shasum -a 256 -c "$CHECKSUM"`; extract both `thegn` and `thegn-musl`,
+then install both in the same directory (for example,
+`$HOME/.local/bin`). If downloaded through a browser, clear quarantine on both
+with `xattr -d com.apple.quarantine ./thegn ./thegn-musl` before launching.
+The formula lives in the
 [`homebrew-thegn`](https://github.com/blakeashleyjr/homebrew-thegn) tap and is
 updated each release. AUR publication is pending owner setup. Nix store paths and the locally generated `thegn.app` are
 not quarantined, so neither hits that. The reasoning is in
@@ -468,18 +512,21 @@ prebuilt `.app` would need Developer ID signing and notarization first. Re-run
 after moving or reinstalling the binary (the launcher falls back to searching
 the usual prefixes, but the baked path is what it prefers).
 
-**macOS (Apple silicon) is supported; Windows is deferred.** Use the release
-tarball, the flake or the source setup; pull requests run lean CI checks, the full gate runs nightly and on demand,
-and the interactive on-device checklist is unfinished (see
-[`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)). Windows has no release binary; source
-build notes below are for contributors, not a supported install path:
+**macOS (Apple silicon) is supported; native Windows remains under
+development.** Use the release tarball, the flake or the source setup; pull
+requests run lean CI checks, the full gate runs nightly and on demand, and the
+interactive on-device checklist is unfinished (see
+[`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)). Windows has no published release
+binary; its source build path is for contributors and early testers, not a
+supported install path:
 
 - **macOS:** `./setup-macos.sh` checks every prerequisite (Xcode CLT, Nix or
   rustup + Homebrew deps) and offers to install what's missing, then builds.
   Nothing is installed without asking.
-- **Windows (native, no WSL):** contributor build notes are in CONTRIBUTING
-  "Windows (native) notes". Windows is deferred and no release binary is
-  published.
+- **Windows (native, no WSL):** use the experimental source path above and
+  contributor build notes in CONTRIBUTING "Windows (native) notes". For the
+  suggested Windows-host path, use the supported Linux binary inside WSL2;
+  maintainers have not yet verified WSL2.
 
 Reports from either platform are welcome.
 
@@ -491,11 +538,14 @@ and diff-flushes to your terminal. Panes are owned by a background **pane
 daemon**, so quitting the UI detaches your sessions and the next launch
 reattaches them, scrollback intact (tmux semantics — disable with `[daemon]
 enabled = false`). A bundled SQLite store keeps repo history, worktree state,
-session layout, and a PR cache. These are design targets, not measured
-results; no benchmark is published yet — measured numbers, with the machines
-and commands that produced them, live in
-[performance results](docs/performance-results.md). Contributors can measure
-with `just bench` and `just bench-idle`.
+session layout, and a PR cache. On the Mac arm64 builder, the release-profile
+binary reached first frame submission in 116.8 ± 23.0 ms cold (n=22) and
+85.5 ± 22.5 ms warm (n=38); the default 14-worktree fixture measured 0.0210
+whole-process CPU cores while idle over an 8-second settled window. These are
+Hyperfine means ± standard deviation for launch-to-submission through the
+`script(1)` PTY wrapper, not physical-paint latency or a cross-machine
+comparison. See the [published measurements](docs/performance-metrics.md) for
+the commit, sample ranges and reproduction details.
 
 - **A small Rust workspace.** `thegn-core` (substrate-agnostic domain logic:
   layered config, SQLite, keymap registry, theme, sandbox backends),
@@ -506,9 +556,9 @@ with `just bench` and `just bench-idle`.
 - **Fully event-driven.** The loop blocks on terminal input with no tick or
   timeout; PTY readers, hydration, and fs-watchers wake it over channels. A
   damage-region render planner repaints only what changed — pane output costs
-  a bounded diff, not a chrome recompose. Idle cost is therefore near zero
-  (a design goal checked with `just bench-idle`; no published measurement
-  yet — see [performance results](docs/performance-results.md)).
+  a bounded diff, not a chrome recompose. In the published Mac arm64 run,
+  `just bench-idle` measured 0.0210 CPU cores on the 14-worktree fixture;
+  other machines and workloads may differ.
 - **State.** SQLite at `$XDG_STATE_HOME/thegn/thegn.db` (WAL): repos,
   workspaces, worktrees, PR cache, layouts, session state. **git is the source
   of truth** for worktrees; the DB is a cache + resurrection layer. Restarting
@@ -590,17 +640,24 @@ environment and exactly which features are enabled vs degraded.
 ## Sandboxing worktrees
 
 By default each worktree's interactive process (agent / shell / tools) runs
-inside a container or sandbox using the `standard` profile. Only
+inside a container or sandbox using the `standard` profile, an accident guard
+that hides well-known credential files and sibling repositories while leaving
+the rest of `$HOME` readable and network access available. The opt-in `sealed`
+profile hides `$HOME`, denies network access and drops capabilities. On macOS,
+`sealed` requires podman or docker because Apple's `container` backend cannot
+enforce offline networking. A launch refuses if no backend can meet the
+configured isolation floor. Only
 **interactive panes** are sandboxed: headless `thegn agent run`, the agent
 queue and Autopilot, the merge gate, tests, lifecycle scripts and language
-servers run on the host in this alpha — the ⚠ table in the
+servers run on the host in this alpha, and the merge gate runs sealed by default
+(`gate_sandbox`); the ⚠ table in the
 [sandbox security model](docs/help/sandbox-security-model.md) lists each
 launch. Files outside the worktree are read-only apart from a few carved-back
-state directories, and `$HOME` remains readable, credentials included. The
-opt-in `sealed` profile hides `$HOME` and disables network access (see the
-[sandboxing help page](docs/help/sandboxing.md)). The worktree stays on the
-host and is **bind-mounted at its real path**, so host-side git reads (sidebar,
-panel, PR) keep working.
+state directories. `standard` leaves most of `$HOME` readable and network
+access available; `sealed` hides `$HOME` and denies network access (see the
+[sandboxing help page](docs/help/sandboxing.md)). The worktree stays on the host
+and is **bind-mounted at its real path**, so
+host-side git reads (sidebar, panel, PR) keep working.
 
 - **Backends** (`[sandbox] backend`): `auto` walks `backend_chain` —
   `podman-rootless` → `podman-rootful` → `docker` → `apple` (macOS `container`)
@@ -608,17 +665,17 @@ panel, PR) keep working.
   absent off their respective OSes. There is no host fallback; a launch with
   no usable backend refuses. `systemd` is also selectable
   explicitly; `wsl`, `smol` and `appcontainer` are reserved and never
-  selected. Hardening presets: `open`, `standard` (the default: read-only
-  root, credentials readable), and `sealed` (opt-in: no network, read-only
-  root, all caps dropped). Set `[sandbox] profile = "sealed"`,
-  `[env.<name>.sandbox] profile = "sealed"`, or
-  `THEGN_SANDBOX_PROFILE=sealed` to opt in.
+  selected. Hardening presets: `open`, `standard` (the default: read-only root,
+  accident guard, most of host home readable and network available), and
+  `sealed` (opt-in: private home, no network, read-only root, all caps dropped).
+  Set `[sandbox] profile = "sealed"`, `[env.<name>.sandbox] profile = "sealed"`,
+  or `THEGN_SANDBOX_PROFILE=sealed` to opt in.
 - **Named environments** (`[env.<name>]`) place a worktree locally, over
   `ssh`, on Kubernetes, or on a managed provider; `thegn env` inspects and
   selects them. Sprites and Vercel Sandbox environments (and `thegn job run` on
-  them) and SSH/mosh remote environments are supported on the stable channel.
-  _(Kubernetes and the other managed providers are **dev channel only** — see
-  Channels.)_
+  them) and SSH/mosh remote environments are supported on the stable channel,
+  as is host placement. _(Other managed providers and Kubernetes are not
+  live-verified; see Known limitations.)_
 - **Remote** (`[sandbox.remote]`) runs worktrees on another machine — the
   interactive pane over **mosh** by default, git reads and lifecycle over
   **ssh**; composes with the container backends. Supported on the stable
@@ -632,18 +689,16 @@ panel, PR) keep working.
 The **stable** build — what you get from a release tarball or the supported
 Linux x86_64 Nix flake — ships the shell described above. A source checkout can
 also build and install it with `./install.sh`. A set of experimental
-subsystems is compiled in but **clamped off** outside the dev channel:
+subsystems is compiled in but **clamped off** outside the dev channel; at
+the moment that is the Lead meta agent and the sandbox/remote programme
+features that are not yet implemented (`thegn doctor` lists them). Remote
+offload (Sprites and Vercel environments, SSH/mosh remotes, host placement) is
+stable and works by default.
 
-- Kubernetes placement, the direct-iroh control listener and named
-  environments on managed providers other than Sprites and Vercel,
-- the other cloud execution providers (Fly, DigitalOcean, Hetzner, Machine0,
-  Daytona) and the managed pool (`thegn fleet` covers Sprites and Vercel
-  only),
-- the placement engine,
-- voice mode.
-
-Observe dashboards (off until you set `[observe] enabled = true`) and plugin
-app tabs are part of the stable channel.
+Plugin app tabs are stable. Voice dictation is also stable, but it is off until
+you run `thegn voice setup` or set `[voice] enabled = true`. Native dictation is
+available in the Nix package and macOS Apple silicon release, but not in the
+Linux/musl tarballs.
 
 Enable them with `THEGN_CHANNEL=dev`, or install the dev build
 (`nix run github:blakeashleyjr/thegn#dev` / `nix profile install
@@ -704,6 +759,15 @@ Please report vulnerabilities **privately** — see
 [`SECURITY.md`](SECURITY.md) for the process. Reports about sandbox escape,
 credential leakage between worktrees, or command injection through untrusted
 repo content are especially valued.
+
+## Acknowledgments
+
+thegn stands on a lot of other people's work: termwiz and wezterm,
+alacritty_terminal, tokio, gix, SQLite, tree-sitter, whisper.cpp and many more,
+with ideas borrowed from zellij, tmux, Zed, Jujutsu and others. The
+[acknowledgments help page](docs/help/acknowledgments.md) (press `F1`) says
+who and why; [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) lists every
+dependency and its licence.
 
 ## License
 

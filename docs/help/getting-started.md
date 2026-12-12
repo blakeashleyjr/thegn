@@ -13,7 +13,8 @@ project, worktree, and pane position.
 ## First-run checklist
 
 1. Install git, then start `thegn`. The flake and `./install.sh` also install
-   `tg`; the release tarball contains only `thegn`. To try it without
+   `tg`; release tarballs contain `thegn` and the adjacent `thegn-musl`
+   remote bridge. To try it without
    installing, run the flake's default app with
    `nix run github:blakeashleyjr/thegn`.
 2. The first launch opens the [[onboarding]] tour: the workspace model, a
@@ -92,11 +93,20 @@ outside the worktree read-only, while your home directory and its credentials
 remain readable, as do `~/.ssh`, cloud credentials and the network, so
 `standard` is an accident guard, not a security boundary. `sealed` hides `$HOME`
 and the network but shares toolchain caches read-only. Only interactive panes
-are sandboxed: headless agent runs, the queue, the merge gate, tests and
-language servers run on the host. Native plugins run unsandboxed. If no
-sandbox backend is usable, the launch is refused; set `[sandbox] enabled = false`
-to opt out. See [[sandboxing]], and [[sandbox-profiles]] to choose a profile
-per worktree.
+are sandboxed, and so is the merge gate when local bwrap is configured.
+Headless agent runs, the queue, tests and language servers run on the host.
+Plugins run in the plugin sandbox on Linux and macOS and need
+`trusted_native = true` where it cannot be enforced (see [[plugins]]). The
+default sandbox floor refuses launches until a usable backend is installed and
+started. On macOS, use Apple `container` on Apple silicon with macOS 26 or
+later (`brew install container && container system start`), podman with a
+running VM (`brew install podman && podman machine init && podman machine
+start`), or Docker Desktop, which you need to open after installing. `thegn
+doctor` reports the available fixes.
+To deliberately run without a sandbox, set `[sandbox] enabled = false` or
+choose `[h] run on host` in the refusal prompt; the latter applies only to that
+worktree for this session. See [[sandboxing]] and [[sandbox-profiles]] to choose
+a profile per worktree.
 
 ## When you're stuck
 

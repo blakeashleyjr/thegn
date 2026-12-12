@@ -1,0 +1,5 @@
+- [x] Add typed `zones.list` and `zones.assign` HTTP control routes and scope catalog entries.
+- [x] Resolve workspace membership and recheck widening/zone existence inside the DB transaction.
+- [x] Cover route authorization and connect the API result to the same state read by the TUI.
+- [ ] Run Mac-hosted check, clippy, route tests, and focused TUI zone tests.
+- [ ] Verify native GUI zone picker assignment and resulting TUI state on macOS.

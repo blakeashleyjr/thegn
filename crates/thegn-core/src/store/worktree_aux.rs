@@ -7,6 +7,10 @@ use crate::models::ContainerEvent;
 use crate::models::ShareOwner;
 use anyhow::Result;
 
+/// A stored issue-link row: worktree path, issue id, scoped identity, and
+/// Unix-second creation time.
+pub type RepoIssueLink = (String, String, Option<crate::issue::IssueRef>, i64);
+
 pub const MERGE_CLAIM_MAX_LEASE_MS: i64 = 5 * 60 * 1000;
 pub const MERGE_CLAIM_OWNER_HINT_MAX: usize = 64;
 pub const MERGE_CLAIM_LOST: &str = "merge claim lost";
@@ -152,6 +156,8 @@ pub struct MergeStatusFields {
     pub result_oid: Option<String>,
     pub conflict_paths: Option<String>,
     pub error_detail: Option<String>,
+    /// Whether the gate result was produced by the sealed runner.
+    pub isolated: bool,
 }
 
 /// Settled fold outcomes only. This vocabulary is not evidence that Git advanced;
@@ -223,6 +229,8 @@ pub struct MergeFinalOutcome<'a> {
     pub result_oid: Option<&'a str>,
     pub conflict_paths: Option<&'a str>,
     pub error_detail: Option<&'a str>,
+    /// Whether the gate that produced this outcome ran in the sealed sandbox.
+    pub isolated: bool,
     pub provenance: Option<LandedProvenance<'a>>,
 }
 
@@ -276,6 +284,13 @@ pub struct MergeOutcomeObservation {
     // MergeQueueRow presents SQL NULL as empty. Retain the raw value too so a
     // writer changing that representation is still visible to the comparison.
     pub(crate) queue_location: Option<String>,
+}
+
+impl MergeOutcomeObservation {
+    /// Whether the observed merge-queue row recorded an isolated (sandboxed) gate.
+    pub fn queue_isolated(&self) -> bool {
+        self.queue.as_ref().is_some_and(|row| row.isolated)
+    }
 }
 
 impl MergeOutcomeObservation {
@@ -396,6 +411,20 @@ pub trait WorktreeAuxStore {
         identity: &MergeEnqueueIdentity,
     ) -> Result<()>;
 
+    /// Enqueue a local candidate while validating its issue's Lead proof in
+    /// the same database transaction as the queue write.
+    #[allow(clippy::too_many_arguments)] // mirrors enqueue_merge_candidate_with_identity plus the Lead proof pair; a struct would only wrap one call site
+    fn enqueue_merge_candidate_with_identity_and_lead(
+        &self,
+        worktree: &str,
+        branch: &str,
+        target_branch: &str,
+        candidate: &MergeCandidate,
+        identity: &MergeEnqueueIdentity,
+        issue_id: &str,
+        proof: crate::db::LeadProof<'_>,
+    ) -> Result<()>;
+
     /// Read the recorded identity. `None` means either identity column is NULL.
     fn merge_enqueue_identity(&self, worktree: &str) -> Result<Option<MergeEnqueueIdentity>>;
 
@@ -468,12 +497,6 @@ pub trait WorktreeAuxStore {
     /// `agent_max_attempts` budget belongs to the branch rather than to one
     /// invocation of the drain.
     fn set_merge_agent_attempts(&self, worktree: &str, attempts: u32) -> Result<()>;
-
-    /// Re-arm a blocked row for another drain: back to `queued`, attempts reset,
-    /// prior failure detail cleared. The "I fixed it, try again" gesture.
-    /// Returns whether a row was actually reset. Production retry uses
-    /// [`Self::retry_held_merge_entry`] to refuse non-held states.
-    fn retry_merge_entry(&self, worktree: &str) -> Result<bool>;
 
     /// Re-arm only a held merge row: deferred, gate_failed, gate_error,
     /// agent_blocked, or needs_human. Other row states and active claims are
@@ -575,8 +598,8 @@ pub trait WorktreeAuxStore {
 
     /// Queue (or re-queue) a pull request. Re-queueing resets it to `watching`
     /// and clears the prior blocker/detail/attempts, so "I fixed it, watch again"
-    /// starts clean — the same gesture as `retry_merge_entry`. This legacy
-    /// number-only path has no executable identity and is held for verification.
+    /// starts clean — the same operator gesture as held-only merge retry. This
+    /// legacy number-only path has no executable identity and is held for verification.
     fn enqueue_pr(
         &self,
         repo_root: &str,
@@ -729,6 +752,9 @@ pub trait WorktreeAuxStore {
     /// Associate `issue_id` (in `"<provider>:<key>"` form) with a worktree path.
     fn link_issue(&self, worktree_path: &str, issue_id: &str) -> Result<()>;
 
+    /// Insert a legacy unscoped link only when no row exists.
+    fn link_issue_if_absent(&self, worktree_path: &str, issue_id: &str) -> Result<bool>;
+
     /// Remove a worktree↔issue association.
     fn unlink_issue(&self, worktree_path: &str, issue_id: &str) -> Result<()>;
 
@@ -742,11 +768,53 @@ pub trait WorktreeAuxStore {
     fn link_issue_ref(&self, worktree_path: &str, issue_ref: &crate::issue::IssueRef)
     -> Result<()>;
 
+    /// Insert a scoped link only when no row exists for this worktree and issue.
+    fn link_issue_ref_if_absent(
+        &self,
+        worktree_path: &str,
+        issue_ref: &crate::issue::IssueRef,
+    ) -> Result<bool>;
+
+    /// Replace a stored row only when its current scoped identity (or legacy
+    /// unscoped state) still matches the confirmation snapshot.
+    fn replace_issue_link_ref_if_matches(
+        &self,
+        worktree_path: &str,
+        issue_id: &str,
+        issue_ref: &crate::issue::IssueRef,
+        expected: Option<&crate::issue::IssueRef>,
+    ) -> Result<bool>;
+
+    /// Replace a row with an unscoped link only while its stored identity matches.
+    fn replace_issue_link_legacy_if_matches(
+        &self,
+        worktree_path: &str,
+        issue_id: &str,
+        expected: Option<&crate::issue::IssueRef>,
+    ) -> Result<bool>;
+
+    /// Delete a stored row only while its current identity still matches.
+    fn unlink_issue_ref_if_matches(
+        &self,
+        worktree_path: &str,
+        issue_id: &str,
+        expected: Option<&crate::issue::IssueRef>,
+    ) -> Result<bool>;
+
     /// All issue ids and any valid stored account references, newest first.
     fn linked_issue_refs(
         &self,
         worktree_path: &str,
     ) -> Result<Vec<(String, Option<crate::issue::IssueRef>)>>;
+
+    /// Issue links for worktrees recorded under `repo_root`, plus the repo-root
+    /// checkout and supplied active worktree. Includes identity and Unix-second
+    /// creation time for the Issues panel's confirmation and detail views.
+    fn issue_links_for_repo(
+        &self,
+        repo_root: &str,
+        active_worktree: &str,
+    ) -> Result<Vec<RepoIssueLink>>;
 
     /// Record a reset target we are about to create, pruning each worktree's
     /// mark set to the freshest 100 (the undo planner only reads ~100 reflog

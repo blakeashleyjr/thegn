@@ -36,6 +36,8 @@ const OWNER_MANIFEST_TEMP_PREFIX: &str = ".secret.tmp-";
 /// A managed credential home could not be safely established or verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountHomeError {
+    /// The exact account name is empty or consists only of whitespace.
+    InvalidName,
     /// A managed path component or manifest could not be safely opened or written.
     UnsafePath { path: PathBuf, error: String },
     /// The existing manifest belongs to another exact provider/account pair.
@@ -56,6 +58,12 @@ pub enum AccountHomeError {
 impl std::fmt::Display for AccountHomeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidName => {
+                write!(
+                    f,
+                    "coding-agent account name must not be empty or whitespace-only"
+                )
+            }
             Self::UnsafePath { path, error } => {
                 write!(f, "unsafe managed account path {}: {error}", path.display())
             }
@@ -106,6 +114,14 @@ fn owner_manifest(provider_id: &str, name: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+fn validate_account_name(name: &str) -> Result<(), AccountHomeError> {
+    if name.trim().is_empty() {
+        Err(AccountHomeError::InvalidName)
+    } else {
+        Ok(())
+    }
+}
+
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(bytes.len() * 2);
@@ -122,7 +138,9 @@ fn decode_hex(value: &str) -> Option<Vec<u8>> {
     }
     value
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let digit = |byte| match byte {
                 b'0'..=b'9' => Some(byte - b'0'),
@@ -155,6 +173,7 @@ fn parse_owner_manifest(bytes: &[u8]) -> Option<(&str, String)> {
 /// Establish or verify the private, owner-bound credential home for an account.
 /// Legacy managed homes without a manifest are claimed on first use.
 pub fn ensure_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, AccountHomeError> {
+    validate_account_name(name)?;
     ensure_managed_home_claiming(provider_id, name, &[])
 }
 
@@ -164,6 +183,7 @@ pub fn ensure_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, Acc
 /// exclusive mkdir, so exactly one of any number of concurrent creators of a
 /// name succeeds; the rest get [`AccountHomeError::HomeExists`].
 pub fn create_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, AccountHomeError> {
+    validate_account_name(name)?;
     if provider(provider_id).is_none() {
         return Err(AccountHomeError::UnknownProvider {
             provider: provider_id.to_owned(),
@@ -479,7 +499,7 @@ pub fn home_component(name: &str) -> String {
     let prefix = if slug.is_empty() { "acct" } else { &slug };
     let prefix = &prefix[..prefix.len().min(40)];
     let digest = Sha256::digest(name.as_bytes());
-    let hex = format!("{digest:x}");
+    let hex = crate::util::hex_lower(digest);
     format!("{prefix}_{}", &hex[..16])
 }
 
@@ -511,6 +531,9 @@ fn marked_authed(provider_id: &str, dir: &std::path::Path) -> bool {
 /// The credential-home dir for a named account: config entries first
 /// (adopted `dir`, or its managed dir), then the DB-managed table.
 pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Option<PathBuf> {
+    if validate_account_name(name).is_err() {
+        return None;
+    }
     let entries = resolved_entries(cfg, db, provider_id);
     let aliases = legacy_aliases(&entries, name);
     let shared = shared_dirs(
@@ -679,7 +702,7 @@ pub fn list(cfg: &Config, db: &Db, provider_id: &str) -> Vec<AccountInfo> {
     }
     entries
         .into_iter()
-        .filter(|(name, _, _)| !shared.contains(name))
+        .filter(|(name, _, _)| !shared.contains(name) && validate_account_name(name).is_ok())
         .map(|(name, dir, managed)| AccountInfo {
             authed: marked_authed(provider_id, &dir),
             managed,
@@ -778,6 +801,7 @@ pub fn set_active(
     provider_id: &str,
     name: &str,
 ) -> anyhow::Result<()> {
+    validate_account_name(name)?;
     let scope = match bind {
         Bind::Global => scope_global(provider_id),
         Bind::Workspace => scope_ws(provider_id, slug.unwrap_or_default()),
@@ -832,7 +856,10 @@ pub fn launch_env_checked(
         return Ok(None);
     };
     let Some(dir) = account_dir(cfg, db, p.id, &name) else {
-        return Ok(None);
+        anyhow::bail!(
+            "selected {} account {name:?} has no safe, uniquely owned credential home",
+            p.id
+        );
     };
     let _ = db.touch_account(p.id, &name, util::now()); // best-effort: cache write: last-used touch; git/forge stays the source of truth
     Ok(Some((p.home_env.to_string(), dir)))
@@ -858,6 +885,7 @@ mod tests {
 
     fn agent(name: &str, command: &str, provider: Option<&str>) -> NamedCommand {
         NamedCommand {
+            backends: Vec::new(),
             name: name.into(),
             command: command.into(),
             hints: vec![],
@@ -1070,6 +1098,38 @@ mod tests {
     }
 
     #[test]
+    fn empty_account_names_are_rejected_before_managed_home_creation() {
+        let _state = crate::testenv::IsolatedState::new();
+
+        for name in ["", " \t\n"] {
+            assert!(matches!(
+                ensure_managed_home("codex", name),
+                Err(AccountHomeError::InvalidName)
+            ));
+            assert!(matches!(
+                create_managed_home("codex", name),
+                Err(AccountHomeError::InvalidName)
+            ));
+            assert!(!managed_dir("codex", name).exists());
+        }
+    }
+
+    #[test]
+    fn empty_configured_account_names_cannot_be_selected_or_listed() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.push(Account {
+            name: "".into(),
+            provider: "codex".into(),
+            dir: Some("/shared/creds".into()),
+        });
+
+        assert_eq!(account_dir(&cfg, &db, "codex", ""), None);
+        assert!(list(&cfg, &db, "codex").is_empty());
+    }
+
+    #[test]
     fn colliding_db_rows_are_refused() {
         let db = Db::open_memory().unwrap();
         let cfg = Config::default();
@@ -1240,7 +1300,7 @@ mod tests {
         assert_eq!(active_name(&cfg, &db, "/wt2", Some("foo-2"), "codex"), None);
         let refusal = cfg.workspace_overlay_for_tab_slug(&db, "foo-2");
         let text = refusal.refusal().expect("refused").to_string();
-        assert!(text.contains("Rename or delete"), "{text}");
+        assert!(text.contains("repo_path"), "{text}");
         // An explicit per-worktree pin is the user's own choice and stays.
         set_active(&db, Bind::Worktree, "/wt", Some("foo"), "codex", "pinned").unwrap();
         assert_eq!(
@@ -1271,7 +1331,8 @@ mod tests {
         std::fs::create_dir_all(&linked).unwrap();
         std::fs::write(linked.join(".git"), "gitdir: /x\n").unwrap();
         db.slug_for_repo(&linked.to_string_lossy(), "foo").unwrap();
-        let cfg = foo_config();
+        let mut cfg = foo_config();
+        cfg.workspace.get_mut("foo").unwrap().repo_path = Some(real);
         assert_eq!(
             active_name(&cfg, &db, "/wt", Some("foo-2"), "codex").as_deref(),
             Some("work")
@@ -1287,7 +1348,8 @@ mod tests {
         let alias = dir.path().join("foo");
         db.slug_for_repo(&alias.to_string_lossy(), "foo").unwrap();
         assert_eq!(db.slug_for_repo(&real, "foo").unwrap(), "foo-2");
-        let cfg = foo_config();
+        let mut cfg = foo_config();
+        cfg.workspace.get_mut("foo").unwrap().repo_path = Some(real);
         for slug in ["foo", "foo-2"] {
             assert_eq!(
                 active_name(&cfg, &db, "/wt", Some(slug), "codex").as_deref(),
@@ -1317,7 +1379,7 @@ mod tests {
         // be a registered repository (THE-515) — its directory name is the key.
         db.slug_for_repo("/src/repo", "repo").unwrap();
         let mut cfg = Config::default();
-        cfg.workspace.entry("repo".into()).or_default();
+        cfg.workspace.entry("repo".into()).or_default().repo_path = Some("/src/repo".into());
         // Nothing set anywhere.
         assert_eq!(active_name(&cfg, &db, "/wt", Some("repo"), "codex"), None);
 
@@ -1405,6 +1467,30 @@ mod tests {
                 PathBuf::from("/creds/claude-work")
             ))
         );
+    }
+
+    #[test]
+    fn launch_env_checked_refuses_a_selected_shared_credential_home() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.push(agent("claude", "claude", None));
+        cfg.accounts.extend([
+            Account {
+                name: "first".into(),
+                provider: "claude".into(),
+                dir: Some("/creds/shared".into()),
+            },
+            Account {
+                name: "second".into(),
+                provider: "claude".into(),
+                dir: Some("/creds/shared".into()),
+            },
+        ]);
+        set_active(&db, Bind::Global, "/wt", None, "claude", "first").unwrap();
+
+        let error = launch_env_checked(&cfg, &db, "/wt", None, "claude").unwrap_err();
+
+        assert!(error.to_string().contains("uniquely owned credential home"));
     }
 
     #[test]

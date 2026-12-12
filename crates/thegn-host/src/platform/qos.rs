@@ -2,11 +2,10 @@
 //! *for*.
 //!
 //! macOS and Linux act on this, with platform-specific scheduler hints. On
-//! Apple silicon QoS influences whether a thread is eligible for performance
-//! cores or is steered to efficiency cores. A process that says nothing runs
-//! everything at the default class, so background hydration, metrics polling,
-//! fs-watching and git fan-out all compete for P-cores with the render loop —
-//! burning battery and generating heat for work nobody is waiting on.
+//! macOS, QoS is an input to scheduling policy; it does not promise a core type
+//! or placement. A process that says nothing leaves its threads at their
+//! defaults, so background work and the render loop have no declared priority
+//! distinction.
 //!
 //! thegn is unusually exposed to this: it is a compositor whose whole
 //! performance story is "~0% idle", with ~100 `thread::spawn`/`spawn_blocking`
@@ -22,8 +21,8 @@
 //! Linux applies per-thread nice and best-effort I/O priority to dedicated
 //! threads. Those values are inherited by threads and child processes created
 //! afterwards, and an unprivileged thread cannot undo a nice increase. Runtime
-//! pool threads are therefore left alone. Windows and other platforms remain
-//! no-ops; macOS uses its reversible thread QoS API.
+//! pool threads are therefore left alone. macOS uses its reversible thread QoS
+//! API; Windows and other platforms remain no-ops.
 
 /// What a thread is for, in scheduler terms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,5 +381,34 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// Tokio reuses blocking-pool threads. A later task must set its own class
+    /// even when the same worker ran a task with a different class first.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_reused_blocking_thread_applies_each_task_class() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let first = tokio::task::spawn_blocking(|| {
+                set_self(Qos::Background);
+                assert_eq!(imp::current(), Some(Qos::Background));
+                std::thread::current().id()
+            })
+            .await
+            .unwrap();
+            let second = tokio::task::spawn_blocking(|| {
+                set_self(Qos::Utility);
+                assert_eq!(imp::current(), Some(Qos::Utility));
+                std::thread::current().id()
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(first, second, "blocking worker should be reused");
+        });
     }
 }

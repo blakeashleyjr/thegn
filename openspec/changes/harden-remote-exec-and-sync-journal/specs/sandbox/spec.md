@@ -2,6 +2,25 @@
 
 ## ADDED Requirements
 
+### Requirement: Provider pull-back rejects ambiguous names and incomplete reads
+
+Provider pull-back SHALL reject remote path components that are unsafe or
+ambiguous on supported host filesystems, including Windows-invalid names,
+case aliases, and canonically equivalent Unicode aliases. A file whose bytes
+read do not match its listed size SHALL fail the pull-back; it MUST NOT be
+silently skipped and reported as success.
+
+#### Scenario: Aliasing remote names
+
+- **WHEN** a provider listing contains duplicate names after case or Unicode
+  normalization
+- **THEN** pull-back fails before publishing any file from that listing
+
+#### Scenario: Listed size changed before read
+
+- **WHEN** a provider file's read size differs from its listed size
+- **THEN** pull-back fails and retains its retry record
+
 ### Requirement: Pull-back survives restarts
 
 thegn SHALL journal every successful `data = "sync"` upload, and close or

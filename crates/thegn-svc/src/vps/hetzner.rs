@@ -171,6 +171,16 @@ pub fn parse_get(v: &serde_json::Value) -> Option<VpsInstance> {
     parse_create(v)
 }
 
+/// Parse the power state from a server get. Unknown or transitional provider
+/// states cannot prove that a source is safe to snapshot.
+pub fn parse_power_state(v: &serde_json::Value) -> Option<bool> {
+    match v.pointer("/server/status")?.as_str()? {
+        "running" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
 /// Parse a list response (`{ "servers": [ … ] }`).
 pub fn parse_server_list(v: &serde_json::Value) -> Vec<VpsInstance> {
     v.get("servers")

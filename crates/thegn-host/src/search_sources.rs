@@ -1,10 +1,12 @@
 //! Search source construction and exact jumps into live terminal scrollback.
 
+use thegn_core::history::{HistoryBuffer, UNKNOWN_CAPTURE};
 use thegn_core::search::SearchScope;
 
 use crate::panes::Panes;
 
 const SEARCH_LABEL_MAX_CHARS: usize = 32;
+const SEARCH_HISTORY_MAX_LINES: usize = 10_000;
 const SEARCH_JUMP_MISSING: &str = "search: that line is no longer in this pane's scrollback (or came from a full-screen app); Alt r opens replay";
 
 /// Sanitize one user- or pane-provided label component without doing any I/O.
@@ -67,22 +69,48 @@ fn owner(
     })
 }
 
-/// Build the list of `(pane_id, label, &HistoryBuffer)` sources for the search
-/// engine. The scope determines which live panes from `session` contribute;
-/// every row is labelled with the worktree, tab and program it came from so a
+/// Build owned `(pane_id, label, HistoryBuffer)` sources from rendered
+/// emulator text. The scope determines which live panes from `session`
+/// contribute; every row is labelled with its worktree, tab and program so a
 /// result is never just a bare line (THE-2241).
-pub(crate) fn build_search_sources<'a>(
+pub(crate) fn build_search_sources(
     scope: thegn_core::search::SearchScope,
     session: &crate::session::Session,
-    panes: &'a Panes,
+    panes: &Panes,
     _focused: u32,
-) -> Vec<(u32, String, &'a thegn_core::history::HistoryBuffer)> {
+) -> Vec<(u32, String, HistoryBuffer)> {
     let mut out = Vec::new();
     let mut push = |pane_id: u32, worktree: Option<&str>, tab_title: &str| {
         if let Some(pane) = panes.table.get(&pane_id) {
             let pane_name = pane_display_name(pane.emulator().title(), pane.program());
             let label = source_label(worktree, tab_title, &pane_name);
-            out.push((pane_id, label, &pane.history));
+            let emulator = pane.emulator();
+            let lines = emulator
+                .scrollback_text(SEARCH_HISTORY_MAX_LINES, true)
+                .unwrap_or_else(|| {
+                    let Some(grid) = emulator.grid_snapshot() else {
+                        return Vec::new();
+                    };
+                    let mut lines = grid
+                        .into_iter()
+                        .map(|row| {
+                            let mut line = String::new();
+                            for cell in row {
+                                line.push_str(&cell.text);
+                            }
+                            line.trim_end().to_owned()
+                        })
+                        .collect::<Vec<_>>();
+                    while lines.last().is_some_and(String::is_empty) {
+                        lines.pop();
+                    }
+                    lines
+                });
+            let mut history = HistoryBuffer::new(lines.len().max(1));
+            for line in lines {
+                history.push_line_at(line, UNKNOWN_CAPTURE);
+            }
+            out.push((pane_id, label, history));
         }
     };
 
@@ -111,9 +139,9 @@ pub(crate) fn build_search_sources<'a>(
                 }
             }
         }
-        // A workspace/profile search spans groups, so the worktree name is the
+        // A workspace search spans groups, so the worktree name is the
         // part that cannot be guessed: two tabs can share a title.
-        SearchScope::Workspace | SearchScope::Profile => {
+        SearchScope::Workspace => {
             for group in &session.worktrees {
                 for tab in &group.tabs {
                     for pane_id in tab.center.pane_ids() {
@@ -124,6 +152,40 @@ pub(crate) fn build_search_sources<'a>(
         }
     }
     out
+}
+
+/// Pane ids classified as agent CLI panes for the search overlay. This uses
+/// the same configurable program predicate as agent activity detection.
+pub(crate) fn agent_pane_ids(
+    sources: &[(u32, String, HistoryBuffer)],
+    panes: &Panes,
+    config: &thegn_core::config::Config,
+) -> Vec<u32> {
+    sources
+        .iter()
+        .filter_map(|(id, _, _)| {
+            panes
+                .table
+                .get(id)
+                .filter(|pane| is_agent_cli(pane.program(), config))
+                .map(|_| *id)
+        })
+        .collect()
+}
+
+/// Keep search's definition of an agent CLI aligned with the daemon's pane
+/// classification, including configured agent commands and real agent CLIs.
+fn is_agent_cli(program: &str, config: &thegn_core::config::Config) -> bool {
+    if program.is_empty() || config.tool_command(program).is_some() {
+        return false;
+    }
+    config.activity.is_agent_program(program)
+        || config
+            .agents
+            .iter()
+            .any(|agent| crate::pane::agent_program_name(&agent.command, &agent.name) == program)
+        || (thegn_core::activity::is_real_agent(program)
+            && !crate::pane::is_interactive_shell(program))
 }
 
 /// What a search jump did: the line to select and whether it switched worktree group.
@@ -213,6 +275,18 @@ mod tests {
     use super::*;
     use crate::center::CenterTree;
     use crate::session::{GroupKind, Session, Tab, WorktreeGroup};
+
+    #[test]
+    fn agent_cli_classification_includes_configured_commands_and_excludes_shells() {
+        let config: thegn_core::config::Config =
+            toml::from_str("[[agents]]\nname = 'custom'\ncommand = 'my-agent --flag'\n")
+                .expect("minimal configured agent is valid");
+
+        assert!(is_agent_cli("my-agent", &config));
+        assert!(is_agent_cli("claude", &config));
+        assert!(!is_agent_cli("bash", &config));
+        assert!(!is_agent_cli("", &config));
+    }
 
     fn fixture() -> (Session, Panes) {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
@@ -306,6 +380,39 @@ mod tests {
         // A pane that is no longer live contributes no source at all, so the
         // overlay never shows a row it cannot jump to.
         assert_eq!(rows(SearchScope::Pane(99), &session, &panes), []);
+    }
+
+    #[test]
+    fn search_sources_follow_rendered_cursor_overwrites() {
+        let (session, mut panes) = fixture();
+        panes
+            .table
+            .get_mut(&1)
+            .expect("fixture pane")
+            .feed(b"ssh\x1b[3Dgit\r\n");
+
+        let sources = build_search_sources(SearchScope::Pane(1), &session, &panes, 1);
+        let history = &sources[0].2;
+        let lines: Vec<_> = history.iter().collect();
+        assert!(lines.iter().any(|line| line.contains("git")), "{lines:?}");
+        assert!(!lines.iter().any(|line| line.contains("ssh")), "{lines:?}");
+
+        let source_refs = [(sources[0].0, sources[0].1.as_str(), history)];
+        let mut engine = thegn_core::search::SearchEngine::new(SearchScope::Pane(1), 20);
+        engine.set_query("git", &source_refs);
+        assert!(
+            engine
+                .matches()
+                .iter()
+                .any(|item| item.line.contains("git"))
+        );
+        engine.set_query("ssh", &source_refs);
+        assert!(
+            !engine
+                .matches()
+                .iter()
+                .any(|item| item.line.contains("ssh"))
+        );
     }
 
     #[test]

@@ -153,8 +153,10 @@ changed, or is ambiguous, SHALL be retained and reported with the reason.
 Removal SHALL take only regenerable build output: a checkout lane's `target/`
 subtree, leaving its `.git`, `Cargo.toml` and sources. A lane directory SHALL never be
 removed whole, and a bare Cargo target dir SHALL be reported `unknown` until an
-ownership proof exists (follow-up). Cargo build locks SHALL be held across each
-removal, and a failed or partial removal SHALL make the command exit non-zero.
+ownership proof exists. Shared build targets created for a worktree SHALL carry
+an atomically written owner marker naming that worktree before Cargo receives
+the target path. Cargo build locks SHALL be held across each removal, and a
+failed or partial removal SHALL make the command exit non-zero.
 Rebuild-cost measurement is a manual operator step. The selected checkout, other lanes, ordinary `target/` output, and lane
 evidence outside the removed output MUST remain untouched. The apply report
 SHALL include removed lane IDs and paths, apparent bytes actually removed,
@@ -177,6 +179,12 @@ recovered bytes.
 - **WHEN** the lane's own checkout is replaced or switched to another branch
   after the dry run
 - **THEN** apply leaves the lane untouched and reports the changed ownership
+
+#### Scenario: A shared build target records its creating worktree
+
+- **WHEN** thegn prepares a per-worktree shared Cargo target directory
+- **THEN** the directory has a valid atomic owner marker naming the worktree,
+  and `thegn wt disk --lanes` verifies that owner before considering reclaim
 
 #### Scenario: Cleanup partially succeeds
 

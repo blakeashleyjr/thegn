@@ -6,6 +6,35 @@ The forge seam: pull requests, reviews, checks, issues and caller identity on a 
 
 ## Requirements
 
+### Requirement: Forge text is safe at terminal and JSON boundaries
+
+Untrusted PR titles, branch names, issue titles, issue URLs, issue authors,
+issue bodies, notification text, and other forge supplied fields SHALL pass
+through the shared terminal text policy at human output boundaries. Single-line
+fields SHALL not add rows; issue bodies MAY retain their ordinary line layout
+while controls and bidi/invisible formatting are neutralized. `--json` output
+SHALL retain the original parsed values and SHALL encode terminal-sensitive
+characters as JSON escapes before writing bytes to the terminal. Provider
+models SHALL preserve exact refs, OIDs, and URLs for identity and cache checks.
+Desktop notifications SHALL pass text as data to a fixed platform script.
+
+#### Scenario: A PR title or ref contains control and bidi characters
+
+- **WHEN** a forge returns a PR title or branch with control or bidi characters
+- **THEN** human output has safe single-line text and stable display width
+- **AND** JSON contains lossless escaped values that parse back to the original
+
+#### Scenario: An issue body contains hostile text
+
+- **WHEN** a forge issue body contains bidi controls or terminal controls
+- **THEN** human issue output preserves ordinary body line breaks and neutralizes
+  the hostile characters
+
+#### Scenario: A notification contains a quote delimiter
+
+- **WHEN** provider text includes an apostrophe or quote delimiter
+- **THEN** the platform notification script treats it only as notification data
+
 ### Requirement: One forge trait
 
 Every forge operation (pull-request status, list, search, create, merge, draft/auto-merge toggles, reviews, comments, review threads, conversation, diff, checks re-run, issue list/get/create/comment, mention notifications, browser open, caller identity) SHALL go through the object-safe `thegn_core::forge::Forge` trait. Optional operations MUST be declared by a `ForgeCaps` bit and MUST default to `Err(ForgeError::Unsupported)`. Host code MUST obtain a forge from the `ForgeSet` and MUST NOT call the GitHub CLI layer directly; `just lint`'s `forge-leak` ratchet enforces this with an allowlist containing only the forge implementation files.
@@ -128,6 +157,22 @@ sampled repositories without an origin.
 - **WHEN** a PR is absent from a bounded open list
 - **THEN** cleanup still requires a definitive targeted state lookup and
   matching target checkout scope before and after that lookup
+
+### Requirement: Repository-wide open-PR polling is shared across worktrees
+
+The UI SHALL refresh the root checkout's repository-wide open-PR list no more
+often than `[watch].pr_interval_secs` for one repository, regardless of how
+many of its worktrees are focused during that interval. The cache key and poll
+gate SHALL use the root checkout. A focused worktree MAY trigger the refresh;
+inactive worktrees and panel redraws SHALL NOT create additional polls.
+Branch-specific PR detail remains cached and refreshed per worktree.
+
+#### Scenario: Several worktrees share the open-PR poll window
+
+- **WHEN** several worktrees from one repository become focused within one
+  configured PR interval
+- **THEN** the repository-wide open-PR list is fetched once, and the next fetch
+  becomes eligible when the interval expires
 
 ### Requirement: Native open-PR pagination is bounded
 

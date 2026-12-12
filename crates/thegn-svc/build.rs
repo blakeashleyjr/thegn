@@ -16,7 +16,7 @@ fn main() {
     }
     let fds = protox::compile(["proto/thegn/control/v1/control.proto"], ["proto"])
         .expect("compile control.proto");
-    tonic_build::configure()
+    tonic_prost_build::configure()
         .build_client(true)
         .build_server(true)
         .compile_fds(fds)

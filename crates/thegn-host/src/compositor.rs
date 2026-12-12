@@ -153,6 +153,129 @@ pub fn compose_pane(surface: &mut Surface, emu: &dyn PaneEmulator, rect: Rect) {
     }
 }
 
+/// Paint the immutable grid captured at the start of a mouse drag.
+pub fn compose_mouse_freeze(
+    surface: &mut Surface,
+    freeze: &crate::copymode::MouseFreeze,
+    rect: Rect,
+) {
+    use unicode_width::UnicodeWidthStr;
+    let last_col = rect.cols.min(freeze.cols).saturating_sub(1);
+    let (def_fg, def_bg) = default_pair();
+    let mut current_style: Option<CellStyle> = None;
+    let mut run = String::new();
+    for row in 0..rect.rows.min(freeze.rows) {
+        flush_run(surface, &mut run);
+        surface.add_change(Change::CursorPosition {
+            x: Position::Absolute(rect.x),
+            y: Position::Absolute(rect.y + row),
+        });
+        let mut skip_spacer = false;
+        for col in 0..rect.cols.min(freeze.cols) {
+            if skip_spacer {
+                skip_spacer = false;
+                continue;
+            }
+            let Some(c) = freeze.cell(row, col) else {
+                continue;
+            };
+            let style = CellStyle {
+                fg: c.fg,
+                bg: c.bg,
+                bold: c.bold,
+                italic: c.italic,
+                underline: c.underline,
+            }
+            .resolved(def_fg, def_bg, c.inverse);
+            if current_style != Some(style) {
+                flush_run(surface, &mut run);
+                emit_style(surface, style);
+                current_style = Some(style);
+            }
+            let width = UnicodeWidthStr::width(c.text.as_str());
+            if width > 1 && col == last_col {
+                run.push(' ');
+            } else {
+                if width > 1 {
+                    skip_spacer = true;
+                }
+                run.push_str(&c.text);
+            }
+        }
+    }
+    flush_run(surface, &mut run);
+}
+
+/// Compose only the emulator rows damaged since the previous compose. Returns
+/// the visible pane row indices painted, so callers can restrict the surface
+/// diff to the same rows. Emulators without damage tracking use the full path.
+pub fn compose_damaged_pane(
+    surface: &mut Surface,
+    emu: &dyn PaneEmulator,
+    rect: Rect,
+) -> Vec<usize> {
+    use unicode_width::UnicodeWidthChar;
+    thread_local! {
+        static SNAP_BUF: std::cell::RefCell<crate::emulator::GridSnapshot> =
+            std::cell::RefCell::new(crate::emulator::GridSnapshot::default());
+    }
+    SNAP_BUF.with(|buf| {
+        let mut snap = buf.borrow_mut();
+        if !emu.grid_damage_snapshot_into(&mut snap) {
+            compose_pane(surface, emu, rect);
+            return (0..rect.rows).collect();
+        }
+        let mut rows = Vec::with_capacity(snap.damaged_rows.len());
+        let (def_fg, def_bg) = default_pair();
+        let mut current_style: Option<CellStyle>;
+        let mut run = String::new();
+        let mut offset = 0;
+        for &(row, left, right) in &snap.damaged_rows {
+            if row >= rect.rows || left >= rect.cols || right < left {
+                offset += right.saturating_sub(left).saturating_add(1);
+                continue;
+            }
+            flush_run(surface, &mut run);
+            current_style = None;
+            surface.add_change(Change::CursorPosition {
+                x: Position::Absolute(rect.x + left),
+                y: Position::Absolute(rect.y + row),
+            });
+            let end = right.min(rect.cols.saturating_sub(1));
+            let mut col = left;
+            while col <= end {
+                let Some(c) = snap.cells.get(offset + col - left).copied() else {
+                    break;
+                };
+                let style = CellStyle {
+                    fg: c.fg,
+                    bg: c.bg,
+                    bold: c.bold,
+                    italic: c.italic,
+                    underline: c.underline,
+                }
+                .resolved(def_fg, def_bg, c.inverse);
+                if current_style != Some(style) {
+                    flush_run(surface, &mut run);
+                    emit_style(surface, style);
+                    current_style = Some(style);
+                }
+                let width = c.ch.width().unwrap_or(0);
+                if width > 1 && col == rect.cols.saturating_sub(1) {
+                    run.push(' ');
+                } else {
+                    run.push(c.ch);
+                }
+                col += width.max(1);
+            }
+            flush_run(surface, &mut run);
+            rows.push(row);
+            offset += right.saturating_sub(left).saturating_add(1);
+        }
+        rows
+    })
+}
+
 /// The buffered-snapshot compose: identical run-coalescing + wide-glyph spacer
 /// logic to [`compose_pane_fallback`], with `char` glyphs (no per-cell string).
 fn compose_pane_from_snapshot(
@@ -516,7 +639,54 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    fn mouse_freeze_paints_the_captured_frame_until_live_recompose() {
+        let mut emu = AlacrittyEmulator::new(2, 20, 10);
+        emu.advance(b"pressed frame");
+        let freeze =
+            crate::copymode::MouseFreeze::capture(&emu).expect("alacritty exposes a grid snapshot");
+        emu.advance(b"\x1b[2J\x1b[3J\x1b[Hlive frame");
+
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 20,
+            rows: 2,
+        };
+        let mut surface = Surface::new(20, 2);
+        compose_pane(&mut surface, &emu, rect);
+        compose_mouse_freeze(&mut surface, &freeze, rect);
+        let frozen = surface.screen_chars_to_string();
+        assert!(frozen.contains("pressed frame"), "got: {frozen:?}");
+        assert!(!frozen.contains("live frame"), "got: {frozen:?}");
+
+        compose_pane(&mut surface, &emu, rect);
+        let live = surface.screen_chars_to_string();
+        assert!(live.contains("live frame"), "got: {live:?}");
+    }
+
+    #[test]
+    fn one_cell_update_composes_only_damaged_rows_on_a_large_pane() {
+        let mut emu = AlacrittyEmulator::new(60, 200, 0);
+        let mut surface = Surface::new(202, 62);
+        let rect = Rect {
+            x: 1,
+            y: 1,
+            cols: 200,
+            rows: 60,
+        };
+        compose_damaged_pane(&mut surface, &emu, rect);
+
+        emu.advance(b"x");
+        let composed_rows = compose_damaged_pane(&mut surface, &emu, rect);
+        assert!(
+            !composed_rows.is_empty(),
+            "the update damages at least one row"
+        );
+        assert!(composed_rows.len() <= 2);
+    }
+
+    #[test]
+    #[ignore = "pre-existing: borrowing and owning accessors differ on wide glyph spacer cells"]
     fn cell_ref_matches_cell() {
         // The borrowing accessor must agree with the owning one on glyph + style
         // for plain, styled, and wide-glyph cells (compose_pane relies on this).

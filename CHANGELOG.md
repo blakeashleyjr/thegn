@@ -7,6 +7,501 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.160] — 2026-12-12
+
+Copying from a busy pane works: a selection holds still while output streams, and a rebound copy key copies the
+selection instead of the whole pane. This release also hardens Windows control pipes and the MCP state tools.
+
+### Added
+
+- macOS: `packaging/macos/make-app.sh` can build an opt-in "batteries" app bundle that launches thegn from Finder
+  in Alacritty with Fira Code Nerd Font. It leaves your existing terminal and font configuration alone.
+- The pane daemon's control API can search recently closed panes and replay the tail of their history. There is no
+  screen for it yet.
+
+### Changed
+
+- Usage badges read Claude and Codex quota from their documented sources. When quota is unknown, automatic routing
+  stays available, and unsupported sources are named instead of guessed.
+- Observe is hidden on the stable channel until its screen is redesigned.
+- On macOS, when no sandbox backend meets the default floor, doctor and the install help recommend Apple
+  `container`, podman or Docker Desktop.
+
+### Fixed
+
+- Dragging to select in a pane latches the view at the press, so Claude Code or any other streaming output no
+  longer moves the text you are selecting. Live rendering resumes on release.
+- A rebound copy-pane key (for example Ctrl+Alt+C) copies the current selection, not the whole pane.
+- Windows control pipes are restricted to the owner and SYSTEM, refuse remote clients, and check the client's
+  identity before granting local admin.
+- MCP state tools only read the serving worktree's state, redact secrets, and return bounded, valid JSON.
+- `thegn repo forget` validates the selection before it writes a backup or copy.
+- The content-addressed store verifies pinned closures and syncs object publication, so a crash cannot leave a
+  half-written object behind.
+- Pipeline artifacts keep their identity on case-insensitive filesystems, retries keep the evidence of a parked
+  exit, and adjacent stage labels on the pipeline board no longer run together.
+- Pane connect failures are reported when the pane exits, without blocking the event loop.
+
+## [0.1.0-alpha.159] — 2026-12-10
+
+alpha.158 was tagged but never published: its macOS build failed. This release carries everything in
+alpha.158 plus the fix.
+
+### Fixed
+
+- macOS builds again after the dependency refresh: the system metrics code follows the new `sysinfo` CPU and
+  network-interface APIs, and a battery held at its charge limit now counts as on AC power.
+
+## [0.1.0-alpha.158] — 2026-12-10
+
+Panes start reliably again after a reboot, the Lead no longer needs `pasta` and runs on macOS, every dependency is on its newest release, and a large new test sweep.
+
+### Added
+
+- The Lead runs on macOS under Seatbelt (`sandbox-exec`), with no extra install. It can reach only thegn's egress proxy and control port, and it can use the login keychain for agent sign-in.
+- Help pages for stable remote offload and for Sprites environments.
+- Pipeline verdicts have a validated structured format (`thegn.verdict/v1`), bound to the reviewed commit.
+
+### Changed
+
+- The Lead's isolated network on Linux no longer needs `pasta` (passt). thegn runs its own egress proxy, which refuses loopback, private and link-local addresses, plus a small bridge inside the sandbox. `pasta` is no longer installed or suggested.
+- Selecting text with the mouse freezes the pane's view, so streaming output can't scroll the text out from under the selection.
+- Every dependency is on its newest release, including gix 0.91, schemars 1, sha2 0.11, toml 1, tonic 0.14, rusqlite 0.43 and tree-sitter 0.27. Builds use Rust 1.100. reqwest stays on 0.12 to keep TLS on ring.
+- The published API schemas (control v1, plugin API 0.6 and job spec v0) were regenerated for schemars 1. The contracts are unchanged, and they remain valid draft-07.
+- A broad new test sweep: golden-frame tests for the sidebar, panels, overlays, help pages, extreme terminal sizes and themes; hermetic Sprites, Vercel and SSH lifecycle and failure-injection tests; and new coverage for config resolution, placement, the merge queue, worktree lifecycle, the dispatch roster, the control API, plugin admission, and the proc, CAS, lease and jobs crates.
+
+### Fixed
+
+- On Linux, panes no longer stall on the loading screen after a reboot. The pane daemon now starts when its runtime directory doesn't exist yet.
+- The update notice now appears. It looked for the latest full release, but every thegn release so far is a prerelease.
+- `nix build`, `nix run` and `nix profile install` work again. alpha.157's source allowlist missed a file the build needs.
+- Closing a tab no longer moves another tab to the end of the strip.
+- A separate agent tab is no longer missing from the tab strip.
+- `issues.get` and `issues.list` return an issue's Linear blockers.
+- Terminal search matches the text as rendered, so overwritten output no longer produces false hits.
+- Every help page is reachable from the index, and links between help pages can be followed.
+- Plugin issue providers are routed correctly in the daemon, scoped to their repositories, with plugin account names kept intact.
+- Image previews only read files from the authorized worktree, never an enclosing repository.
+- The CLI reference matches the commands thegn actually has.
+
+## [0.1.0-alpha.157] — 2026-12-07
+
+Idle thegn is much quieter, remote offload is stable, tabs can be dragged and abbreviate to fit, worktree cleanup commands, and a large sweep of security, reliability and polish fixes from about 250 agent lanes.
+
+### Added
+
+- Drag tabs in the tab strip to reorder them, with live feedback and Esc to cancel.
+- `thegn wt prune` clears stale worktrees (`--contained`, `--missing`, `--wip`), and `thegn db tidy` clears dead worktree rows and old database backups.
+- The sidebar marks worktrees whose folder is gone and forgets them with one key.
+- The add-project picker offers to create a new repository when nothing matches.
+- `Alt+]` / `Alt+[` rotate the focused pane's split; app-tab cycling now uses `Alt+Shift+]` / `Alt+Shift+[`.
+
+### Changed
+
+- Remote offload (Sprites and Vercel envs, `[placement]`, remote hosts) is stable: it works on the stable channel by default.
+- Idle clients no longer wake ~100 times a second or rewrite the database every few seconds; periodic writers compare before writing, and the render, hydration, metrics, network-refresh and SQLite paths do far less work per tick.
+- The tab strip abbreviates tabs that don't fit, keeps the active tab visible and shows a "+N" chip for the rest.
+- Plain (non-git) terminals hide the Git tab and start with the right panel hidden.
+- The add-project picker keeps the typed text when switching between fuzzy and manual entry.
+- Issues sections scope "this repo" to the repository's Linear team.
+- Releases publish the Homebrew formula automatically.
+
+### Fixed
+
+- Drag-select and scroll no longer flip the app tab: torn mouse reports are no longer read as `Alt+[` / `Alt+]`.
+- The Changes view works in a repository with no commits yet.
+- `wt rm --force` no longer destroys a provider sandbox whose pull failed.
+- The merge-queue conflict fixer can commit to the queued branch again, and a sandbox bring-up failure is reported as an environment problem instead of spending a fixer attempt.
+- Background sandbox entries never request a TTY.
+- Agent runs keep the git author and committer identity in credential-free environments.
+- Warm attach no longer refuses live sessions that have no working directory.
+- Plugin requests accepted by the host now reach the plugin's responder.
+- The merge-gate admission probe no longer re-runs git clean filters.
+- Many fixes from lane work: devcontainer identity, command authority, lane handoffs outside the checkout, SSH remote shell reaping, issue paging, and others.
+
+### Security
+
+- Plugins run in an OS sandbox on Linux and macOS.
+- Sealed merge gates refuse Docker and Podman up front with guidance, instead of failing mid-gate.
+- Hooks can't write through the merge queue's git operations.
+- The Issues section no longer links an issue to the current worktree on a single unconfirmed key.
+
+## [0.1.0-alpha.155] — 2026-12-01
+
+A faster install path in the README, owner markers for build directories, and more interface text ready for translation.
+
+### Changed
+
+- The README Quickstart leads with the release tarball; `nix run` follows with a note that it compiles from source (no public binary cache yet).
+- More status-line, dialog and help-overlay text goes through the localization layer.
+
+### Fixed
+
+- Build lanes write an owner marker when they create a shared target directory, so `wt disk` can verify and reclaim it safely.
+- The daemon serves a quiet session's input and resync promptly while another session floods its terminal (covered by a new fairness test).
+
+### Added
+
+- `just bench-git-diff` compares gix and the Git CLI for working-tree status and numstat.
+
+## [0.1.0-alpha.154] — 2026-11-30
+
+Plugins are sandboxed on macOS too, SSH remote worktrees clean up after themselves, and more security follow-ups.
+
+### Added
+
+- The remote parity harness accepts SSH envs, and its TUI probe gets past the first-run screen.
+
+### Changed
+
+- Lane handoff files live in thegn's per-worktree state instead of the checkout; existing in-tree handoffs are still read.
+
+### Fixed
+
+- Removing an SSH-env worktree reaps its remote dtach or mosh shells and their sockets.
+- `wt disk` reclaims a bare build-lane target directory only when its owner marker names a registered worktree.
+
+### Security
+
+- Plugins on macOS run under a `sandbox-exec` profile generated per plugin and load without `trusted_native = true`: only read-only system paths, the plugin's own directory, its state directory and its declared `fs:` paths are readable, writes go only to its state directory, the network is off unless `network:any` (IP only), and host binaries outside the sandbox cannot be executed.
+- Devcontainer selection, references and IDs are bound to canonical repository identity; existing volume owners keep working.
+- MCP `run_command` and `start_service` route every remaining path through the command authority.
+
+## [0.1.0-alpha.153] — 2026-11-30
+
+Plugins run in a sandbox, merge gates run sealed, and a broad security and polish sweep.
+
+### Added
+
+- Agents can search terminal output (opt-in MCP capability `sessions.search`, plus a CLI subcommand and control verb).
+- `thegn agent run` and the `agents.run` MCP tool start a sandboxed subagent in one call for any configured harness.
+
+### Changed
+
+- Merge gates and candidate-derived setup and regeneration commands run in the sealed sandbox by default when Podman or Docker is available. Otherwise the gate is held with guidance; set `[merge_queue] gate_sandbox = "off"` to run on the host.
+
+### Fixed
+
+- Pipeline entries for removed worktrees are hidden once every dispatch row naming them has finished.
+- Landed and superseded lanes get terminal states, and cherry-aware pruning removes their worktrees.
+- Observe tab layout, focus and keyboard hints are consistent.
+- The perf harness checks daemon thread growth only and scales thresholds to the host's core count.
+- Idle git and plugin spawns are attributed to their call sites.
+
+### Security
+
+- Plugins without `trusted_native = true` run in a bwrap sandbox on Linux and load without that flag: the host is read-only, your home directory and thegn's own directories are hidden, the network is off unless `network:any` is declared, and child processes stay inside. On macOS, or when bwrap is missing, thegn refuses the plugin and names the missing piece and the `trusted_native = true` escape hatch.
+
+- Hooks cannot write through the merge queue's git operations; host-executed control metadata is fenced.
+- MCP `run_command` and `start_service` go through the same command authority.
+- Automatic branch deletion proves source and target ref identity first.
+- Devcontainer selection caps how much of each input it reads.
+- Agent settings, hooks and keychain scripts are covered by tests that prove they stay read-only in the sandbox.
+
+## [0.1.0-alpha.152] — 2026-11-30
+
+A quieter launch, a correct cursor, clearer install steps, and pipeline lanes that can run on a remote environment.
+
+### Added
+
+- Pipeline lanes can pick an execution environment: `[pipeline].exec_env` sets the default and a stage's `exec_env` overrides it, using the same placement path as `thegn wt new --env`.
+
+### Changed
+
+- The usage token rollup starts at least 60 seconds after launch instead of scanning agent transcripts during startup.
+- With a shared Cargo target root, each worktree builds into its own subdirectory, so artifacts from one checkout never satisfy a build of another; sccache still shares compiler results.
+
+### Fixed
+
+- The focused pane's cursor shows at its real position again, with its shape and blink, and is hidden while a frame is painted.
+- A first launch in a fresh repository no longer stops at a raw merge-guard hook prompt before the first frame.
+- Install docs cover the bundled `thegn-musl` bridge, checksum verification with curl and sha256sum (no `gh` required), and removing the bridge on uninstall.
+- The performance harness isolates agent homes and disables token rollups, and the Linux idle row in the results file is corrected.
+
+## [0.1.0-alpha.151] — 2026-11-30
+
+Sandbox and plugin hardening, more agent controls over MCP, and the first published performance numbers.
+
+### Added
+
+- Launch performance results for the published alpha.150 binaries on Linux x86_64 and macOS arm64 (`docs/performance-results.md`).
+- MCP exposes `git.stage`, `git.commit` and `calendar.ingest`, with the same scopes as the control socket.
+
+### Fixed
+
+- The performance harness reports which pane failed the flood check, collects enough switch samples, and stops every daemon it started.
+
+### Security
+
+- Compose-backed sandboxes refuse hardened launches when a requested resource limit cannot be applied.
+- Sandbox mount admission refuses a writable leaf symlink.
+- CI caches and async results are bound to the provider account and run identity, so results from another account never show as current.
+- Plugins can call only the control verbs they declare; undeclared calls are refused and recorded.
+
+## [0.1.0-alpha.150] — 2026-11-30
+
+Remote environments get a round of fixes: Vercel works with several envs, SSH envs show up everywhere, remote agents start logged in, and failed sandbox setups clean up after themselves.
+
+### Fixed
+
+- `vercel-exec` no longer refuses to run when more than one Vercel env is configured.
+- An SSH env that names a `[host.*]` entry now resolves to that host.
+- SSH worktrees pull their commits back like other remote worktrees.
+- SSH envs appear in `env status` and `fleet list`.
+- Remote sandboxes can seed from a shallow clone.
+- A failed provider `env up` destroys the sandbox it created, and a Nix install blocked by default-deny egress says which hosts to allow.
+- Headless agents on a remote env start with their model credentials, or say clearly why they cannot.
+- A dragged worktree keeps its sidebar position, and new worktrees no longer jump to the bottom.
+- Sprites cost shows for a warm sprite, and `fleet list` no longer prints never-provisioned rows.
+- Selecting a remote env for a workspace no longer rebinds existing worktrees or the main checkout.
+
+### Changed
+
+- Headless agents can opt in to falling back to a local env, inside its configured sandbox, with a notice when the remote env cannot start.
+- MCP can create a worktree on a named env and dispatch an agent onto an env.
+- Agents inside a sprite use host-side thegn controls; the remote MCP entry is removed.
+- The delete-worktree dialog says what happens to the remote sandbox.
+- `thegn doctor` flags a corrupt `worktrees_dir` and explains a held Vercel reaper; the Vercel docs drop the stale experimental label.
+- The README and help pages describe the default sandbox accurately.
+- The merge-queue help page matches its default (on), and the help pages match the current CLI.
+
+### Security
+
+- Config validation rejects paths and hosts containing newlines or shell text, and SSH usernames that start with `-`.
+- The pipeline terminal merge path carries the Lead lease proof.
+- Projection teardown reports unmount errors, and subprocess deadlines cover the remaining gaps.
+- Compose-backed sandboxes are matched by their exact container ID, and the sandbox mount check is bound to the inode the backend mounts.
+
+## [0.1.0-alpha.149] — 2026-11-29
+
+The pane cursor no longer flashes while an app redraws, daemon first launch can no longer hang, and polling and CI caches are shared per repo and bound to the signed-in account.
+
+### Fixed
+
+- The terminal pane cursor no longer jumps around while a full-screen app redraws. thegn hides it during each frame and shows it only at the app's final position.
+- Several thegn processes launching at once no longer leave one of them hanging on the daemon's first launch.
+- Builder status rows wrap at word boundaries, and jobs have their own row.
+- A GitLab detail page that drops malformed job rows no longer counts as a complete scan.
+
+### Changed
+
+- Issue and CI polling run once per repo and branch and are shared across that repo's worktrees.
+- CI caches are bound to the signed-in GitHub or GitLab account, so switching accounts never shows the other account's runs.
+- Builder status appears in the Hosts and Environments panels, the status bar and notifications.
+- The main loop counts its wakeups by source, and the 1,000-worktree idle bench gates the wake rate.
+- System monitor paints reuse their buffers, cutting allocations per frame.
+
+### Security
+
+- Merge-queue enrollment validates the Lead lease proof in the same transaction that enrolls, and rejects requests that lack the required authorization.
+
+## [0.1.0-alpha.148] — 2026-11-29
+
+Sandboxed agents can no longer create missing hook or settings files, injected messages wait while you type, and pruning no longer stops on a missing worktree.
+
+### Security
+
+- When an agent's hook, settings or MCP config file is missing, thegn creates it once on the host as an empty file and pins it read-only, so a sandboxed agent cannot add one. The launch notice and `thegn doctor` list the files created and any entry that cannot be pinned, such as a symlink.
+
+### Changed
+
+- Messages that the pipeline, the Lead or a queue sends into an agent pane wait while you are typing a draft. Delivery waits until `daemon.input_hold_quiet_secs` of quiet, but never longer than `daemon.input_hold_cap_secs`.
+- Builders report a status snapshot (load, memory, disk, jobs) with stale and down states.
+
+### Fixed
+
+- `thegn wt prune` reports a missing or unreadable worktree and carries on instead of aborting.
+- Agent runs in read-only sandboxes no longer print git maintenance and Docker socket warnings.
+
+## [0.1.0-alpha.147] — 2026-11-29
+
+Sandboxed agents can no longer change their own hooks or settings, provider downloads refuse more unsafe paths, and several smaller fixes.
+
+### Security
+
+- In `standard` and `open` sandboxes, an agent's hooks, settings, commands, plugins, skills and MCP config are read-only. Its config directory stays writable for session state.
+- Provider downloads refuse Windows device names and NTFS stream paths, and a download stops when a file's size changes between listing and reading.
+- The merge driver re-checks the branch identity at launch, so a branch switched after the check cannot start the fixer.
+
+### Fixed
+
+- A trusted overlay's `repo_path` matches when it reaches the checkout through a symlink, such as `/tmp` or `/var` on macOS.
+- `thegn doctor` warns about mosh persistence only when the SSH env uses `transport = "mosh"`.
+- Sidebar refresh scans at most two stale worktrees per pass, always including the active one, so a large registry no longer slows hydration.
+
+## [0.1.0-alpha.146] — 2026-11-29
+
+A hardening release: trusted workspace overlays, merges, installers, sandboxes and provider credentials are bound to the exact checkout, branch or file they were approved for. The usage overlay is reworked, and the help pages now say that Sprites and Vercel are stable.
+
+### Changed
+
+- A trusted `[project.<name>]` or `[workspace.<name>]` overlay now needs an explicit absolute `repo_path`. A block that has only a basename key is refused, with a message that says what to add, and agent launches that would use its accounts are refused until it is bound.
+- The usage overlay keeps live polling opt-in (`n` enables it after a confirmation), never refreshes another tool's sign-in, hides temporary and idle accounts (`t` shows them; `[usage] pin` and `hide` override), keeps the last good data when a poll fails, and shows readable plan names. The status bar badge shows the account closest to its limit.
+- The help pages describe Sprites, Vercel and SSH remotes as stable and opt-in.
+- `thegn wt prune --merged` treats a worktree whose only untracked files are under its own `.thegn/` directory as clean.
+
+### Security
+
+- Plugins can no longer call `merge.add`. It stays disabled until daemon authorization is bound to the target branch.
+- PR merges are fenced to the reviewed head commit, and the merge result is confirmed before it is reported.
+- Sandbox mounts are bound to the file the backend actually mounts, and a writable bind is refused when its identity cannot be checked.
+- Compose services get every hardened sandbox policy, or the launch is refused.
+- Devcontainer files may be symlinks inside the repository. A symlink that leaves the repository is refused.
+- Coding-agent accounts get collision-proof credential homes, and keyring operations are bounded and single-flight.
+- Source installs, the desktop entry, release publication, host provisioning secrets, managed npm and Cargo installers, document renderers, CI jobs, workspace clones, container names, projection mounts and sandbox image publication are each bound to their canonical identity and are transactional or no-follow where they write.
+- Pipeline stage launches are idempotent and recover from a lost response.
+
+### Fixed
+
+- The performance harness's flood correctness checks and soak thread-growth baseline.
+
+## [0.1.0-alpha.145] — 2026-11-28
+
+The Usage screen is reworked to explain each account's state, the Remotes and Hosts views show more, and several background jobs and redraws do less work.
+
+### Added
+
+- Remotes overview: one row per remote sandbox with load, memory, disk, health, spend and network rates.
+- Builder images: the Hosts panel shows which repository file each sandbox builder image is built from and whether the image is current.
+- `thegn session search` searches the terminal output the daemon keeps for each session, for the current worktree or the whole workspace. It supports regular expressions and JSON output.
+
+### Changed
+
+- Usage screen rework: providers appear in your configured order, each account has its own row, and every unavailable account says why (live fetch off, signed out, session expired, or rate-limited with a retry time).
+- Usage account labels and credential paths are hidden in the overlay and the statusbar badge. Press `t` to show them for a moment.
+- Live usage fetch asks for consent before it first sends a saved token. The answer is saved in the config.
+- `thegn wt prune` treats a branch whose changes already landed as an equivalent patch, or a branch with no commits beyond the target, as merged.
+- Calendar event status controls whether an event appears in the month markers and the agenda, whether it produces reminders, and whether it can be the next event.
+- The media widget reports only the player controls the player actually supports.
+- Theme names that differ only by case, separators or Unicode composition resolve to the same theme. An ambiguous user theme is reported instead of silently replacing another.
+- Coding-agent accounts with an empty or whitespace-only name are refused.
+- Sandbox backend detection proves that local bubblewrap can create its namespaces before it uses it. A failed proof expires after 30 seconds, and the message names the AppArmor fix when that is the cause.
+- A sandbox spec with a compose file is refused when the sandbox cannot enforce one of its settings, instead of running with that setting ignored.
+- The dev instance's state and home directories are hidden from agent sandboxes, while the repository and the Lead's home stay visible.
+- Pipeline roster issue IDs are normalized. An unprefixed ID resolves only when exactly one tracker is configured, and an ambiguous alias is reported.
+- A stage launch ID reused for a different request is refused.
+- A merge request accepted into the forge's merge queue shows as queued until the provider confirms the merge. A merged request whose head differs from the expected head is reported.
+- Folding a selected worktree waits up to 120 seconds for the repository mutation lock. It refuses to run if the checkout changed or cannot be verified.
+- Diff and submodule previews that hit the global job cap say so instead of failing silently.
+- Workflows are offered for manual dispatch only when the CI provider reports trigger support. Pipeline creation requires an explicit ref and structured inputs, and bad inputs are refused before the request is sent.
+- Background disk and line-count measurements run on a quiet backoff of at least ten minutes and on watcher events, not on a fixed timer.
+
+### Fixed
+
+- A failed model-proxy reload keeps the last good configuration running.
+- The git panel no longer shows stale upstream counts when the upstream tracking ref is missing.
+- Legacy undo marks that point at sandbox paths are dropped instead of being reassigned to the wrong worktree.
+- When a live usage refresh fails, the last successful windows stay on screen with their fetch time instead of blanking.
+- The nix-copy proxy wrapper is written to a new private directory, and a file planted at the old fixed path is ignored. On macOS the directory is owner-only.
+- Cached CI logs and attention status show only for the current provider context. When the context is unknown, the cached state is labeled as not current.
+- Graph drawing is clipped to the screen surface, so a graph partly outside the terminal no longer writes outside its bounds.
+- Line counting no longer starts when it is disabled.
+- The monitor's history graph caches its resolved colours per palette and reuses attribute sets, which cuts allocations on every redraw.
+- Redraws repaint only the terminal rows that changed, not the whole pane.
+- Expired daemon records are found through an index with a row limit, so cleanup stays cheap on large databases.
+- The projection transport refuses to start when it cannot bound its process tree.
+
+## [0.1.0-alpha.144] — 2026-11-27
+
+Idle hosts with many worktrees stay quiet, macOS log tailing works, and thegn tells you when a new release is out.
+
+### Added
+
+- Update notice: once a day thegn checks GitHub for a newer release, then shows a dismissible statusbar notice and a `thegn doctor` line with the right upgrade command for your install (Homebrew, Nix or `just update`). `[update] check` is on for stable builds and off for dev builds by default; set it to `true` or `false` to choose on any channel. The privacy help page describes the request.
+
+### Fixed
+
+- Idle CPU: the background git status pool now only scans worktrees that are visible, recently used or live. Previously every registered worktree was still queued, so a host with about 1,500 worktrees used 1 to 1.6 cores at idle.
+- macOS: the log view now follows appends. FSEvents does not report appends to a file the writer keeps open, so the tailer also checks the file once a second on macOS.
+- macOS: stopping a plugin that is already exiting no longer reports a termination failure. macOS answers "operation not permitted" for an exiting process, after the kill has already been delivered.
+- `thegn wt prune` skips a registered worktree whose directory no longer exists and reports it as `missing`, instead of aborting the whole run.
+- The open pull request feed is polled once per repository per refresh interval.
+
+## [0.1.0-alpha.143] — 2026-11-27
+
+Merge gate results show when they ran unsandboxed, and pull request polling is shared per repository.
+
+### Changed
+
+- Merge gate results that ran on the host are labeled `untrusted: ran on host, not isolated` in the merge queue panel, CLI output, land messages and notifications. `--json` output gains an `isolated` field. Results from a sealed gate are not labeled. The sandboxing help page explains how to opt in to `gate_sandbox = "sealed"`.
+- The open pull request feed is polled once per repository per refresh interval, not once per worktree.
+
+### Fixed
+
+- The sidebar status debug log uses the `worktrees=` field again, which the idle CPU harness relies on.
+- `test/perf/claim-run.sh` runs: it no longer passes flag-shaped patterns to `grep` unguarded, or requires a hyperfine flag that does not exist.
+
+## [0.1.0-alpha.142] — 2026-11-27
+
+Idle hosts use much less CPU across many worktrees.
+
+### Changed
+
+- Background sidebar status refreshes cover only worktrees that are visible, recently used, or have a live pane or agent. Other worktrees refresh on the quiet safety interval. The busy refresh interval default rises from 10 s to 30 s. On a host with 1,500 registered worktrees, the scan pool previously used most of a CPU core at idle.
+
+### Added
+
+- `test/perf/claim-run.sh` measures a published release binary (startup, idle CPU, flood latency and memory at 1, 8 and 32 worktrees) without rebuilding it, and `docs/performance-results.md` documents the protocol.
+
+## [0.1.0-alpha.141] — 2026-11-27
+
+Agent launches can fail over between accounts and harnesses, and Lead, the pane keys hint and idle CPU use are fixed.
+
+### Added
+
+- Agent launches can fail over to another configured account or harness (for example, a second Claude profile, Codex or pi) when one reaches its usage limit. The cooldown is remembered until the reported reset time.
+
+### Changed
+
+- The pane keys hint uses the theme, with the action on the left in bold and its key on the right.
+- The self-hosted CI runner archive and its bootstrap inputs are pinned by version, digest and size, and verified before install.
+
+### Fixed
+
+- Opening Lead starts its sandbox and enters Lead, instead of dropping into a worktree of the current project.
+- Idle hosts do less background polling across many worktrees.
+- Runtime socket reservations use randomized private names, closing a predictable-name race.
+- A sandbox network allowlist that cannot be enforced fails closed.
+- A sandbox policy that Compose cannot enforce still tries the remaining sandbox backends, and never falls back to running on the host.
+- Removed a stale DNS filter reference from configuration resolution.
+
+## [0.1.0-alpha.140] — 2026-11-26
+
+The macOS release build links again, and trackpad scrolling no longer switches views under load.
+
+### Fixed
+
+- `just update dev` refuses to downgrade a newer dev build, `thegn daemon stop` completes across a pending database schema upgrade, and upgrade errors name the process holding the old schema and the next command.
+- The aarch64 macOS release build links clang's compiler runtime for the voice engine's Metal backend (`___isPlatformVersionAtLeast` was undefined, which blocked the alpha.139 release assets).
+- A mouse-wheel report split across reads under load is no longer decoded as Alt+[ or Alt+], so a trackpad scroll in a pane cannot switch between the Work view and the Observe tab.
+- Configuration and process tests no longer read the caller's `THEGN_*` environment, and the pre-push test hook clears it, so the test gate passes inside a developer's thegn session.
+
+## [0.1.0-alpha.139] — 2026-11-26
+
+Voice dictation ships on the stable channel, and the side panel's Work, Issues, Hosts and Environments views have been reworked.
+
+### Added
+
+- Voice dictation is on the stable channel, with the native engine in default builds. It adds vocabulary prompts, replacement rules for the final text, and a readiness verdict in `voice status` and `voice doctor`.
+- A search field in the docked help view.
+- An Acknowledgments page and complete third-party licence notices.
+- A one-time warning when an ssh host has systemd lingering off.
+
+### Changed
+
+- Issues in the panel are scoped to one team. Enter opens an issue's details.
+- The Hosts and Environments sections show per-host and per-environment health, usage and labelled actions.
+- One Pipelines section in the sidebar, with one-row lanes. Finished lanes age out.
+- The CPU, memory and disk popovers in the masthead are reworked. The Keys view shows chords as keycaps.
+
+### Fixed
+
+- A worktree's programs are stopped before it is deleted, and locked or main worktrees are refused.
+- The notification cursor stays in place when a leaf is removed.
+- Sandbox installer prefixes match under a symlinked home.
+- A transient ENOENT from racing file creates is retried.
+- macOS file watching and process tests behave correctly.
+
 ## [0.1.0-alpha.138] — 2026-11-25
 
 Cloud spend in the top bar now includes Sprites, and Lead can be set up from inside thegn.
@@ -779,8 +1274,8 @@ PR-agent refusal reasons.
 ### Added
 
 - `thegn env adopt <sprite> --env <S>` records an existing sprite after you confirm it, so thegn can manage it. `[env.<n>.provider] lifetime_reap = true` lets a running client destroy recorded sprites past `max_lifetime_secs`. `thegn land` on a provider worktree now pulls and lands the local branch and keeps the sandbox; `--release-sandbox` destroys it. `agent run --wait` stops a Fly or machine0 machine afterwards unless `--keep-running`. `login_homes` selects a dedicated login for Sprites and Vercel `upload`. Not yet verified live.
-- The daemon has a native inbox: `[inbox]` and `[[inbox.accounts]]` poll Gmail or any IMAP server (app password), Todoist, or any command (himalaya, a Jira JQL script) and record new items as `inbox_item` notifications. Credentials are secret refs resolved only in the daemon, item text is sanitized and untrusted, and the first poll of an account is a baseline that fires nothing. `thegn inbox list|test|status`, `inbox_item` automation rules (capped at `review`, no `{message}` in spawn templates) and the `producers.status` verb are new; the Lead reads items through `notifications.list`. Requires `[daemon] headless_producers`. Schema v116: restart the daemon. Not yet verified live.
-- `[autopilot]` now runs as a synthesized `autopilot:<repo>` rule through the new config-only `autopilot.run` action, and automation budgets count autopilot runs and the Lead's manual spawns. Pausing automations also stops inbox polling. Not yet verified live.
+- The daemon has a native inbox: `[inbox]` and `[[inbox.accounts]]` poll Gmail or any IMAP server (app password), Todoist, or any command (himalaya, a Jira JQL script) and record new items as `inbox_item` notifications. Credentials are secret refs resolved only in the daemon; item text is sanitized and untrusted. The first successful poll (and first after a config change) is a baseline: it surfaces at most 20 rows but emits no automation facts. Later emits are deduplicated across a crash before seen-state persistence. `thegn inbox list|test|status`, `inbox_item` automation rules (capped at `review`, no `{message}` in spawn templates) and the `producers.status` verb are new; the Lead reads items through `notifications.list`. Requires `[daemon] headless_producers`. Schema v116: restart the daemon. Not yet verified live.
+- `[autopilot]` now runs as a synthesized `autopilot:<repo>` rule through the config-only `autopilot.run` action. It is capped at `review`; autopilot claims and Lead/manual spawns share automation lane and daily-spawn budgets. A budget refusal leaves the issue available for a later refresh; exhausted `max_attempts` stops automatic retries. Pausing automations also stops inbox polling. Not yet verified live.
 - The sidebar shows at most 7 entries per group (`[ui] sidebar_group_row_limit`, was 15). The active worktree, the cursor row, pinned rows and rows that need you are never folded. Worktrees sharing a batch token such as `b158` fold into one collapsed batch row (`[ui] sidebar_batch_group_min`, default 2, `0` = off) with a rollup of needs-you, active and done counts. A row drops a second line that repeats its title, worktree names are toned by state, and the tree guide is continuous through two-line rows and closes at the show-more row. Not yet verified live.
 
 ### Changed
@@ -799,7 +1294,7 @@ PR-agent refusal reasons.
 
 - The daemon can run the tracker, PR, mention and PR queue producers with no window open: `[daemon] headless_producers = true` (default off). Each armed kind holds a lease so the UI yields while the daemon polls; the PR poll covers at most 8 worktrees per tick, and `thegn lead pause` stops daemon PR queue work too. `thegn doctor` shows producer status. Not yet verified live.
 - `thegn lead login [--mcp <server>]` logs the Lead's agent, or one of its MCP servers, in from a fresh temporary directory and copies back only the credentials or token files. The Lead cannot influence it, and your `~/.mcp-auth` and `~/.npmrc` are masked inside the Lead.
-- `[merge_queue] gate_sandbox = "sealed"` runs the merge gate in a sealed sandbox (no network, only the gate checkout and its target dir writable), so a `merge` autonomy land can proceed unattended. It is off by default and unattended merge stays off unless you set it. A gate that needs the network or the Nix daemon cannot run sealed and still asks for approval. Not yet verified live.
+- `[merge_queue] gate_sandbox = "sealed"` runs the merge gate in a sealed sandbox (no network, only the gate checkout and its target dir writable). The key remains off by default, and unattended `merge` autonomy is **not yet enabled in this release** pending security review and live unattended-land proof. A gate that needs the network or the Nix daemon cannot run sealed and still asks for approval. Not yet verified live.
 
 ### Fixed
 

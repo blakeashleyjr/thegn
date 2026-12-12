@@ -430,7 +430,15 @@ fn first_error_stops_before_later_profile_clone_and_legacy_order_is_retained() {
     assert_eq!(first[0], all[0]);
     assert!(all[0].starts_with("profiles.alpha:"));
     assert!(all[1].starts_with("profiles.beta:"));
-    assert_eq!(config_validate::validate_str(raw), all);
+    let validated = config_validate::validate_str(raw);
+    assert_eq!(validated.len(), all.len());
+    for (located, legacy) in validated.iter().zip(&all) {
+        assert_eq!(
+            config_validate::diagnostic_identity(located),
+            config_validate::diagnostic_identity(legacy),
+            "validation must preserve semantic diagnostic order"
+        );
+    }
 
     let mut early = cfg;
     early.weather.hard_expiry_secs = early.weather.stale_after_secs;

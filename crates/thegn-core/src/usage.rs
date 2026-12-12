@@ -10,18 +10,17 @@
 //! parsing/formatting pure makes it unit-testable against fixtures (the 95%
 //! `thegn-core` coverage gate) and keeps clock/IO at the edges.
 //!
-//! Data sources differ per provider (only Codex persists its snapshot to disk):
-//!   * **Codex** — the newest `~/.codex/sessions/…/rollout-*.jsonl` carries
-//!     `event_msg`/`token_count` lines whose `rate_limits` is the same snapshot
-//!     `/status` shows ([`parse_codex_rollup`]). Field drift is real: reset is
-//!     either `resets_at` (absolute) or the older `resets_in_seconds`, and the
-//!     field is sometimes literally `null` — all handled here.
-//!   * **Claude** — no on-disk window state; the svc seam reads the OAuth token
-//!     from `~/.claude/.credentials.json` ([`parse_claude_credentials`]) and
-//!     GETs `/api/oauth/usage`, whose body this parses ([`parse_claude_usage`]).
-//!   * **Antigravity** — no on-disk window state either; the svc seam live-fetches
-//!     a quota summary this parses leniently ([`parse_antigravity_quota`]). The
-//!     exact schema is unverified/version-sensitive, so it degrades to `None`.
+//! Data sources differ per provider:
+//!   * **Codex** — the svc seam asks the local `codex app-server` for its
+//!     documented `account/rateLimits/read` snapshot. The rollout parser stays
+//!     here for its fixture and legacy format coverage, but is no longer the
+//!     tracker's quota source.
+//!   * **Claude** — the svc seam parses Claude Code's documented status-line
+//!     JSON (`rate_limits` windows), with an explicitly consented unsupported
+//!     OAuth fallback when no usable status-line window exists.
+//!   * **Antigravity** — the svc seam live-fetches a quota summary this parses
+//!     leniently ([`parse_antigravity_quota`]). The exact schema is
+//!     unverified/version-sensitive, so it degrades to `None`.
 
 use crate::resource_alert;
 use serde::{Deserialize, Serialize};
@@ -37,6 +36,21 @@ pub enum UsageState {
     Loading,
     /// No creds / disabled / unreadable / unparseable — show a dim note.
     Unavailable,
+}
+
+/// Why an account's live usage could not be read. This stays structured so
+/// surfaces can explain consent, credentials, HTTP status, and local state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsageReason {
+    ConsentOff,
+    SignedOut,
+    SessionExpired,
+    RateLimited { retry_after: Option<String> },
+    Unreachable,
+    Http(u16),
+    NotInstalled,
+    NoSessions,
+    Other(String),
 }
 
 /// One rate-limit window for an account (e.g. a 5-hour session or a weekly cap).
@@ -108,11 +122,20 @@ pub struct AccountUsage {
     pub account_label: String,
     /// Plan tier when known (`"max"`, `"pro"`, Codex `plan_type`…).
     pub plan: Option<String>,
-    /// Windows to render (empty when `state != Ok`).
+    /// Windows to render (may be retained from a prior success when stale).
     pub windows: Vec<UsageWindow>,
     pub state: UsageState,
+    /// Unix seconds when these windows were last fetched successfully.
+    pub fetched_at: Option<i64>,
+    /// Provider observation time when the source records one. Unlike
+    /// `fetched_at`, this is never inferred from the poll clock.
+    pub observed_at: Option<i64>,
+    /// The current poll failed after a successful snapshot; windows are retained.
+    pub stale: bool,
     /// A short reason shown when `Unavailable` (`"not logged in"`, `"no session"`…).
     pub note: Option<String>,
+    /// Structured counterpart to `note`, retained for older consumers.
+    pub reason: UsageReason,
     /// Stable identity of the account this row is about, used to dedupe rows
     /// that came from two paths to the same login and to key history samples.
     /// See [`AccountUsage::with_identity`].
@@ -133,6 +156,86 @@ pub struct AccountUsage {
     pub tokens: Option<TokenTotals>,
 }
 
+/// Result of matching one configured backend against discovered account usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendHeadroom {
+    /// A matching account has at least one known usage window below its limit.
+    Available,
+    /// A matching account is known, but all reported windows are exhausted.
+    Exhausted,
+    /// No matching account or no usable usage snapshot was found.
+    Unknown,
+}
+
+/// Classify an ordered agent backend from a usage snapshot. Account matching
+/// uses the configured stable account key or credential-home path. Every
+/// reported quota window must have room; unknown usage is not treated as
+/// headroom, so selection fails closed.
+pub fn backend_headroom(
+    backend: &crate::config::AgentBackend,
+    accounts: &[AccountUsage],
+) -> BackendHeadroom {
+    let harness = backend.harness.trim();
+    let account_identity = backend.account.as_deref().map(crate::util::expand_tilde);
+    let matched: Vec<_> = accounts
+        .iter()
+        .filter(|account| {
+            account.provider == harness
+                && account_identity.as_deref().is_none_or(|identity| {
+                    account.key.as_str() == identity
+                        || account
+                            .home
+                            .as_ref()
+                            .is_some_and(|home| home.to_string_lossy().as_ref() == identity)
+                })
+        })
+        .collect();
+    if matched.is_empty() {
+        return BackendHeadroom::Unknown;
+    }
+    let known: Vec<_> = matched
+        .iter()
+        .filter(|account| account.state == UsageState::Ok && !account.windows.is_empty())
+        .collect();
+    if known.is_empty() {
+        return BackendHeadroom::Unknown;
+    }
+    if known.iter().any(|account| {
+        account
+            .windows
+            .iter()
+            .all(|window| window.used_percent < 100.0)
+    }) {
+        BackendHeadroom::Available
+    } else {
+        BackendHeadroom::Exhausted
+    }
+}
+
+/// Choose the first configured backend with known headroom, preserving the
+/// user's order. Returns `None` when every backend is exhausted or unknown.
+pub fn select_backend<'a>(
+    backends: &'a [crate::config::AgentBackend],
+    accounts: &[AccountUsage],
+) -> Option<&'a crate::config::AgentBackend> {
+    backends
+        .iter()
+        .find(|backend| backend_headroom(backend, accounts) == BackendHeadroom::Available)
+}
+
+/// Select in configured order while skipping backends already attempted in
+/// the current run.
+pub fn select_backend_excluding<'a>(
+    backends: &'a [crate::config::AgentBackend],
+    accounts: &[AccountUsage],
+    excluded: &[String],
+) -> Option<&'a crate::config::AgentBackend> {
+    backends.iter().find(|backend| {
+        !excluded.iter().any(|name| name == &backend.name)
+            && backend_headroom(backend, accounts) == BackendHeadroom::Available
+    })
+}
+
 impl AccountUsage {
     /// The shared skeleton: provider + label, everything else empty. The three
     /// state constructors below differ only in `state`/`note`/`windows`, so they
@@ -144,7 +247,11 @@ impl AccountUsage {
             plan: None,
             windows: Vec::new(),
             state,
+            fetched_at: None,
+            observed_at: None,
+            stale: false,
             note: None,
+            reason: UsageReason::Other(String::new()),
             // Falls back to the provider id so a row always has *some* key; a
             // real identity replaces it via `with_identity`.
             key: provider.to_string(),
@@ -178,10 +285,20 @@ impl AccountUsage {
 
     /// A row that couldn't be read, carrying a short reason.
     pub fn unavailable(provider: &str, label: &str, note: impl Into<String>) -> Self {
+        let note = note.into();
         AccountUsage {
-            note: Some(note.into()),
+            note: Some(note.clone()),
+            reason: UsageReason::Other(note),
             ..AccountUsage::blank(provider, label, UsageState::Unavailable)
         }
+    }
+
+    /// Set the structured reason while preserving the compatibility note.
+    #[must_use]
+    pub fn with_reason(mut self, reason: UsageReason, note: impl Into<String>) -> Self {
+        self.reason = reason;
+        self.note = Some(note.into());
+        self
     }
 
     /// Attach the credential home this row was read from, and derive the row's
@@ -208,7 +325,12 @@ impl AccountUsage {
             self.key = format!("{}:{k}", self.provider);
         }
         if let Some(label) = id.display_label() {
-            self.account_label = label;
+            self.account_label = match (id.email.as_deref(), id.org_name.as_deref()) {
+                (Some(email), Some(org)) if org == format!("{email}'s Organization") => {
+                    format!("{email} (personal)")
+                }
+                _ => label,
+            };
         }
         self.email = id.email.clone();
         self.org = id.org_name.clone();
@@ -263,6 +385,48 @@ impl AccountUsage {
                 Some(best) if best.used_percent >= w.used_percent => Some(best),
                 _ => Some(w),
             })
+    }
+}
+
+/// Keep the last successful windows when the corresponding account fails to
+/// refresh. Rows are matched by provider and credential home, never by their
+/// display label. The returned list follows `new`: removed accounts disappear.
+pub fn merge_last_good(
+    prev: &[AccountUsage],
+    mut new: Vec<AccountUsage>,
+    now: i64,
+) -> Vec<AccountUsage> {
+    for account in &mut new {
+        if account.state == UsageState::Ok {
+            account.fetched_at.get_or_insert(now);
+            account.stale = false;
+            continue;
+        }
+        let previous = prev
+            .iter()
+            .find(|old| old.provider == account.provider && old.home == account.home);
+        if let Some(previous) = previous
+            .filter(|old| (old.state == UsageState::Ok || old.stale) && !old.windows.is_empty())
+        {
+            account.windows.clone_from(&previous.windows);
+            account.fetched_at = previous.fetched_at;
+            account.stale = true;
+        }
+    }
+    new
+}
+
+/// Format the age of a successful usage snapshot for a stale-row annotation.
+pub fn fmt_age_ago(fetched_at: i64, now: i64) -> String {
+    let seconds = now.saturating_sub(fetched_at).max(0);
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h", seconds / 3_600)
+    } else {
+        format!("{}d", seconds / 86_400)
     }
 }
 
@@ -829,6 +993,7 @@ impl CodexWindow {
 pub fn parse_codex_rollup(bytes: &[u8], now: i64) -> Option<AccountUsage> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut latest: Option<CodexRateLimits> = None;
+    let mut observed_at = None;
     let mut tokens: Option<TokenTotals> = None;
     for line in text.lines() {
         let line = line.trim();
@@ -861,6 +1026,7 @@ pub fn parse_codex_rollup(bytes: &[u8], now: i64) -> Option<AccountUsage> {
                     && (parsed.primary.is_some() || parsed.secondary.is_some())
                 {
                     latest = Some(parsed);
+                    observed_at = v.get("timestamp").and_then(json_epoch_secs);
                 }
             }
             _ => {}
@@ -889,7 +1055,20 @@ pub fn parse_codex_rollup(bytes: &[u8], now: i64) -> Option<AccountUsage> {
     }
     // `plan_type` is provider-authored (it rides the rollout JSONL) — same
     // hygiene as the HTTP-body parsers above.
-    Some(AccountUsage::ok("codex", "Codex", safe_field(rl.plan_type), windows).with_tokens(tokens))
+    let mut account =
+        AccountUsage::ok("codex", "Codex", safe_field(rl.plan_type), windows).with_tokens(tokens);
+    account.observed_at = observed_at;
+    Some(account)
+}
+
+fn json_epoch_secs(value: &serde_json::Value) -> Option<i64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_i64().map(epoch_secs),
+        serde_json::Value::String(value) => chrono::DateTime::parse_from_rfc3339(value)
+            .ok()
+            .map(|date| date.timestamp()),
+        _ => None,
+    }
 }
 
 // --- Claude: `/api/oauth/usage` body + `.credentials.json` token -----------
@@ -1068,7 +1247,7 @@ pub fn parse_claude_usage(bytes: &[u8], plan: Option<String>) -> Option<AccountU
 }
 
 /// The bits of `~/.claude/.credentials.json` the fetch seam needs.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ClaudeCreds {
     /// OAuth bearer for `/api/oauth/usage`.
     pub token: String,
@@ -1077,6 +1256,8 @@ pub struct ClaudeCreds {
     /// Rate-limit tier as the credentials file records it. A fallback for the
     /// same field in `.claude.json`, which some homes don't have.
     pub rate_limit_tier: Option<String>,
+    /// OAuth expiry as epoch seconds, when present and parseable.
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1093,19 +1274,40 @@ struct RawClaudeOauth {
     subscription_type: Option<String>,
     #[serde(rename = "rateLimitTier")]
     rate_limit_tier: Option<String>,
+    #[serde(rename = "expiresAt")]
+    expires_at: Option<serde_json::Value>,
 }
 
 /// Extract the OAuth token (+ plan) from a `.credentials.json` blob. Returns
-/// `None` when there's no `claudeAiOauth.accessToken` (not logged in on this box).
+/// `None` when the credentials blob is unreadable or has no `claudeAiOauth`;
+/// a missing or blank access token is retained as an empty token so the svc
+/// seam can report `SignedOut` distinctly.
 pub fn parse_claude_credentials(bytes: &[u8]) -> Option<ClaudeCreds> {
     let raw: RawClaudeCreds = serde_json::from_slice(bytes).ok()?;
     let oauth = raw.oauth?;
-    let token = oauth.access_token.filter(|t| !t.trim().is_empty())?;
+    let token = oauth.access_token.unwrap_or_default();
     Some(ClaudeCreds {
         token,
         plan: safe_field(oauth.subscription_type),
         rate_limit_tier: safe_field(oauth.rate_limit_tier),
+        expires_at: oauth.expires_at.and_then(parse_claude_expiry),
     })
+}
+
+fn parse_claude_expiry(value: serde_json::Value) -> Option<i64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_i64().map(|timestamp| {
+            if timestamp > 100_000_000_000 {
+                timestamp / 1_000
+            } else {
+                timestamp
+            }
+        }),
+        serde_json::Value::String(value) => chrono::DateTime::parse_from_rfc3339(&value)
+            .ok()
+            .map(|date| date.timestamp()),
+        _ => None,
+    }
 }
 
 // --- Claude: account identity from `.claude.json` --------------------------
@@ -1279,6 +1481,84 @@ pub fn parse_antigravity_quota(bytes: &[u8], now: i64) -> Option<AccountUsage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn last_good(label: &str, home: &str, pct: f32) -> AccountUsage {
+        let mut account = AccountUsage::ok(
+            "claude",
+            label,
+            Some("max".into()),
+            vec![UsageWindow::new("5h", pct, None)],
+        )
+        .with_home(home);
+        account.fetched_at = Some(100);
+        account
+    }
+
+    #[test]
+    fn merge_last_good_replaces_success_and_stamps_missing_timestamp() {
+        let prev = [last_good("work", "/profiles/work", 40.0)];
+        let new = AccountUsage::ok(
+            "claude",
+            "work",
+            None,
+            vec![UsageWindow::new("5h", 55.0, None)],
+        )
+        .with_home("/profiles/work");
+        let merged = merge_last_good(&prev, vec![new], 200);
+        assert_eq!(merged[0].windows[0].used_percent, 55.0);
+        assert_eq!(merged[0].fetched_at, Some(200));
+        assert!(!merged[0].stale);
+    }
+
+    #[test]
+    fn merge_last_good_keeps_windows_and_marks_failed_row_stale() {
+        let prev = [last_good("work", "/profiles/work", 40.0)];
+        let failed =
+            AccountUsage::unavailable("claude", "work", "fetch failed").with_home("/profiles/work");
+        let merged = merge_last_good(&prev, vec![failed], 200);
+        assert_eq!(merged[0].state, UsageState::Unavailable);
+        assert_eq!(merged[0].note.as_deref(), Some("fetch failed"));
+        assert_eq!(merged[0].windows[0].used_percent, 40.0);
+        assert_eq!(merged[0].fetched_at, Some(100));
+        assert!(merged[0].stale);
+        let retried = merge_last_good(
+            &merged,
+            vec![
+                AccountUsage::unavailable("claude", "work", "still offline")
+                    .with_home("/profiles/work"),
+            ],
+            300,
+        );
+        assert_eq!(retried[0].windows[0].used_percent, 40.0);
+        assert_eq!(retried[0].fetched_at, Some(100));
+        assert!(retried[0].stale);
+    }
+
+    #[test]
+    fn merge_last_good_keeps_new_accounts_and_drops_removed_accounts() {
+        let prev = [last_good("removed", "/profiles/removed", 40.0)];
+        let new = AccountUsage::ok(
+            "codex",
+            "new",
+            None,
+            vec![UsageWindow::new("weekly", 20.0, None)],
+        )
+        .with_home("/profiles/new");
+        let merged = merge_last_good(&prev, vec![new], 200);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].account_label, "new");
+    }
+
+    #[test]
+    fn merge_last_good_matches_provider_and_home_not_display_label() {
+        let prev = [last_good("old label", "/profiles/work", 40.0)];
+        let failed =
+            AccountUsage::unavailable("claude", "renamed", "offline").with_home("/profiles/work");
+        let merged = merge_last_good(&prev, vec![failed], 200);
+        assert_eq!(merged[0].account_label, "renamed");
+        assert_eq!(merged[0].windows[0].used_percent, 40.0);
+        assert!(merged[0].stale);
+    }
 
     fn cand(provider: &str, dir: &str, origin: HomeOrigin) -> HomeCandidate {
         HomeCandidate {
@@ -1744,7 +2024,7 @@ mod tests {
     #[test]
     fn codex_parses_new_resets_at_form() {
         let now = 1_000_000;
-        let blob = br#"{"timestamp":"x","type":"event_msg","payload":{"type":"token_count","info":{},"rate_limits":{"primary":{"used_percent":12.5,"window_minutes":299,"resets_at":1700000000},"secondary":{"used_percent":40.0,"resets_at":1700500000},"plan_type":"plus"}}}"#;
+        let blob = br#"{"timestamp":1700000000,"type":"event_msg","payload":{"type":"token_count","info":{},"rate_limits":{"primary":{"used_percent":12.5,"window_minutes":299,"resets_at":1700000000},"secondary":{"used_percent":40.0,"resets_at":1700500000},"plan_type":"plus"}}}"#;
         let u = parse_codex_rollup(blob, now).expect("parsed");
         assert_eq!(u.provider, "codex");
         assert_eq!(u.plan.as_deref(), Some("plus"));
@@ -1752,11 +2032,20 @@ mod tests {
         assert_eq!(u.windows[0].label, "session");
         assert_eq!(u.windows[0].used_percent, 12.5);
         assert_eq!(u.windows[0].resets_at, Some(1_700_000_000));
+        assert_eq!(u.observed_at, Some(1_700_000_000));
         assert_eq!(u.windows[0].len_label().as_deref(), Some("5h"));
         assert_eq!(u.windows[1].label, "weekly");
         assert_eq!(u.windows[1].used_percent, 40.0);
         // The secondary window stated no length here.
         assert_eq!(u.windows[1].window_minutes, None);
+    }
+
+    #[test]
+    fn codex_rollup_keeps_windows_without_a_usable_observation_timestamp() {
+        let blob = br#"{"timestamp":"not-a-timestamp","type":"event_msg","payload":{"type":"token_count","info":{},"rate_limits":{"primary":{"used_percent":12.5,"resets_at":1700000000},"plan_type":"plus"}}}"#;
+        let usage = parse_codex_rollup(blob, 1_800_000_000).expect("parsed windows");
+        assert_eq!(usage.windows.len(), 1);
+        assert_eq!(usage.observed_at, None);
     }
 
     #[test]
@@ -1931,14 +2220,35 @@ mod tests {
 
     #[test]
     fn claude_credentials_extracts_token_and_plan() {
-        let blob = br#"{"claudeAiOauth":{"accessToken":"sk-oauth-abc","refreshToken":"r","subscriptionType":"max"}}"#;
+        let blob =
+            br#"{"claudeAiOauth":{"accessToken":"x","refreshToken":"r","subscriptionType":"max"}}"#;
         let c = parse_claude_credentials(blob).expect("creds");
-        assert_eq!(c.token, "sk-oauth-abc");
+        assert_eq!(c.token, "x");
         assert_eq!(c.plan.as_deref(), Some("max"));
-        // Missing / blank token → None.
-        assert!(parse_claude_credentials(br#"{"claudeAiOauth":{"accessToken":""}}"#).is_none());
+        // A blank token is retained so the service can report SignedOut.
+        assert_eq!(
+            parse_claude_credentials(br#"{"claudeAiOauth":{"accessToken":""}}"#)
+                .expect("empty token is a signed-out credential result")
+                .token,
+            ""
+        );
         assert!(parse_claude_credentials(b"{}").is_none());
         assert!(parse_claude_credentials(b"nonsense").is_none());
+    }
+
+    #[test]
+    fn claude_credentials_parse_expiry() {
+        let creds = parse_claude_credentials(
+            br#"{"claudeAiOauth":{"accessToken":"x","expiresAt":"2000-01-01T00:00:00Z"}}"#,
+        )
+        .expect("credentials");
+        assert_eq!(creds.expires_at, Some(946_684_800));
+
+        let millis = parse_claude_credentials(
+            br#"{"claudeAiOauth":{"accessToken":"x","expiresAt":946684800000}}"#,
+        )
+        .expect("numeric credentials");
+        assert_eq!(millis.expires_at, Some(946_684_800));
     }
 
     #[test]
@@ -2029,5 +2339,88 @@ mod tests {
         let blob = br#"{"payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":12,"window_minutes":299},"plan_type":"plus\nZAP"}}}"#;
         let u = parse_codex_rollup(blob, now).expect("parsed");
         assert_eq!(u.plan.as_deref(), Some("plusZAP"));
+    }
+
+    #[test]
+    fn backend_selection_preserves_order_and_requires_known_headroom() {
+        let backend =
+            |name: &str, harness: &str, account: Option<&str>| crate::config::AgentBackend {
+                name: name.into(),
+                harness: harness.into(),
+                model: None,
+                env: Default::default(),
+                account: account.map(str::to_string),
+            };
+        let exhausted = AccountUsage::ok(
+            "claude",
+            "primary",
+            None,
+            vec![UsageWindow::new("weekly", 100.0, Some(5_000))],
+        )
+        .with_home("/accounts/claude-a");
+        let available = AccountUsage::ok(
+            "codex",
+            "Codex",
+            None,
+            vec![UsageWindow::new("weekly", 70.0, Some(6_000))],
+        );
+        let backends = vec![
+            backend("claude-a", "claude", Some("/accounts/claude-a")),
+            backend("codex", "codex", None),
+        ];
+        assert_eq!(
+            backend_headroom(&backends[0], std::slice::from_ref(&exhausted)),
+            BackendHeadroom::Exhausted
+        );
+        let account_rows = [exhausted, available];
+        assert_eq!(
+            select_backend(&backends, &account_rows).map(|b| b.name.as_str()),
+            Some("codex")
+        );
+        let ordered = vec![
+            backend("codex-first", "codex", None),
+            backend("codex-second", "codex", None),
+        ];
+        let one_account = [AccountUsage::ok(
+            "codex",
+            "Codex",
+            None,
+            vec![UsageWindow::new("weekly", 20.0, Some(6_000))],
+        )];
+        assert_eq!(
+            select_backend_excluding(&ordered, &one_account, &["codex-first".into()])
+                .map(|b| b.name.as_str()),
+            Some("codex-second")
+        );
+        assert_eq!(
+            backend_headroom(&backends[0], &[]),
+            BackendHeadroom::Unknown
+        );
+        assert_eq!(select_backend(&backends, &[]), None);
+    }
+
+    #[test]
+    fn backend_is_exhausted_when_any_quota_window_is_full() {
+        let backend = crate::config::AgentBackend {
+            name: "claude-a".into(),
+            harness: "claude".into(),
+            model: None,
+            env: Default::default(),
+            account: None,
+        };
+        let account = AccountUsage::ok(
+            "claude",
+            "primary",
+            None,
+            vec![
+                UsageWindow::new("weekly", 25.0, Some(5_000)),
+                UsageWindow::new("session", 100.0, Some(2_000)),
+            ],
+        );
+
+        assert_eq!(
+            backend_headroom(&backend, &[account]),
+            BackendHeadroom::Exhausted
+        );
     }
 }

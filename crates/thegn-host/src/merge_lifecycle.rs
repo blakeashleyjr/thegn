@@ -1386,8 +1386,13 @@ pub(crate) fn apply_vanished_tabs(
     // (`handlers::worktree_delete`).
     let prior = session.active_group().map(|g| g.name.clone());
     for gi in gone.into_iter().rev() {
+        if let Some(group) = session.worktrees.get(gi) {
+            crate::panel_header_cache::remove_worktree(&group.path);
+            crate::panel_git_cache::remove_worktree(std::path::Path::new(&group.path));
+        }
         for id in crate::run::prune_vanished_group(session, gi) {
             panes.table.remove(&id);
+            panes.forget_pane_metadata(id);
         }
     }
     match prior.and_then(|name| session.worktrees.iter().position(|g| g.name == name)) {
@@ -2291,7 +2296,11 @@ mod tests {
     /// both the workspace and the feat worktree in `db` so folder filing has a
     /// row to update. Returns (repo_root, feat_worktree_path).
     fn repo_with_feat(db: &Db, tag: &str) -> (PathBuf, PathBuf) {
-        let root = std::env::temp_dir().join(format!(
+        // Cleanup refuses noncanonical worktree paths by design; the macOS temp
+        // root (`/var/folders`, or `/tmp`, both under `/private`) is a symlink.
+        let temp = std::env::temp_dir();
+        let temp = std::fs::canonicalize(&temp).unwrap_or(temp);
+        let root = temp.join(format!(
             "tg-mlife-{tag}-{}-{}",
             std::process::id(),
             util::now()

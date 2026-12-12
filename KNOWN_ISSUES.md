@@ -24,11 +24,16 @@ reproducible problems that are not listed here.
   `network-unexpressible` because Apple's internal network still reaches
   services bound on the Mac; `network = "host"` is refused too (`nat` is the
   supported mode). Use podman or docker for offline or sealed worktrees.
-- **Windows is deferred.** No Windows binary is published. To run thegn on a
-  Windows host, use WSL2 with the supported Linux x86_64 archive; see the
+- **Native Windows is under development and is not supported.** No Windows
+  binary is published. Run 45091904082 passed the workspace check but failed
+  to compile the service test target before any IPC assertion ran; Unix-only
+  callers were gated in `7bfff6e660`. The later attempt recorded in
+  `677e917975` passed the named-pipe and Job-Object tests but timed out during
+  release linking with the old 40-minute producer budget. The current budget
+  is 90 minutes; a complete producer and downloaded-artifact smoke run remains
+  unproven. Use the supported Linux
+  x86_64 build inside WSL2 on a Windows host; see the
   [Windows and WSL test handoff](docs/superpowers/guides/windows-wsl-test-handoff.md).
-  The native port compiles for MSVC, but its first opt-in CI run failed in the
-  named-pipe IPC tests and no `thegn.exe` is published.
 - **Homebrew works** (`brew install blakeashleyjr/thegn/thegn`, from the
   `homebrew-thegn` tap, updated each release). AUR publication is pending
   owner setup and is not an install channel yet; see
@@ -60,7 +65,7 @@ reproducible problems that are not listed here.
   loopback bind and refuses non-loopback plaintext unless the explicit unsafe
   override is enabled. Use a same-host TLS terminator or an encrypted tunnel
   for remote access; bearer credentials do not provide confidentiality.
-- **`route_to_host` (dev channel) may hold off-host provider worktrees from
+- **`route_to_host` may hold off-host provider worktrees from
   automatic draining.** If the host cannot verify the provider source, it holds
   the row for review rather than folding it. See
   [`docs/help/merge-queue.md`](docs/help/merge-queue.md#across-hosts).
@@ -92,14 +97,12 @@ reproducible problems that are not listed here.
   accepted by config, not implemented, never selected.
 - Provider placements without an enforceable isolation request are reported as
   `provider-managed (unverified)`; their isolation is not verified by thegn.
-- Kubernetes placement, direct Iroh, the `providers`, `placement`, and `voice`
-  subsystems are dev-channel only (experimental); their hardening and behavior
-  are not public-alpha promises. Sprites and Vercel environments (and `thegn
-job run` on them), SSH/mosh remote workspaces and `thegn serve`/`attach`/
-  `pair` client/server mode are the exception and are supported on the stable
-  channel. Observe
-  dashboards and plugin app tabs are available on the stable channel; plugin
-  processes are native and unsandboxed.
+- Remote offload (Sprites and Vercel environments and `thegn job run` on
+  them, SSH/mosh remote workspaces, host placement, and `thegn serve`/`attach`/
+  `pair` client/server mode) is supported on the stable channel. Kubernetes
+  placement, direct Iroh and providers other than Sprites and Vercel have no
+  recorded live verification on this release. Plugin app tabs are available
+  on the stable channel; plugin processes are native and unsandboxed.
 
 ## Distribution
 

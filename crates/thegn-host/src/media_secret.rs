@@ -31,7 +31,10 @@ pub(crate) fn resolve_opts(
                 return Ok(opts);
             }
             Ok(None) => return Err(SecretResolveFailure::Missing),
-            Err(outcome) if opts.backend == thegn_media::BackendKind::Auto => {
+            Err(SecretResolveFailure::Missing)
+                if opts.backend == thegn_media::BackendKind::Auto =>
+            {
+                let outcome = SecretResolveFailure::Missing;
                 tracing::warn!(target: "thegn::media", component = CONSUMER, %outcome, "MPD source skipped after credential resolution refusal");
                 opts.mpd_socket.clear();
                 return Ok(opts);
@@ -156,6 +159,7 @@ mod tests {
             SecretResolveFailure::Missing,
             SecretResolveFailure::Unavailable,
             SecretResolveFailure::Denied,
+            SecretResolveFailure::OutcomeUnknown,
         ] {
             let rendered = format!("media:mpd: {failure}");
             assert!(!rendered.contains(sentinel));
@@ -185,7 +189,11 @@ mod tests {
         let mut cfg = MediaConfig::default();
         cfg.mpd.password = Some("env:TG_MPD_SECRET_DEFINITELY_UNSET".into());
         let opts = resolve_opts(&cfg).unwrap();
-        assert!(opts.mpd_socket.is_empty());
+        // Only Linux `auto` reaches MPD; elsewhere `auto` never resolves the
+        // MPD credential, so the socket setting passes through untouched.
+        if cfg!(target_os = "linux") {
+            assert!(opts.mpd_socket.is_empty());
+        }
         assert!(opts.mpd_password.is_none());
     }
 

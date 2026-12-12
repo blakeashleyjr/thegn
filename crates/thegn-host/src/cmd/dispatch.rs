@@ -84,7 +84,7 @@ pub enum Action {
         #[arg(long)]
         session: Option<String>,
         /// Path to the handoff artifact. A pipeline row's handoff is
-        /// `.thegn/pipeline/<ISSUE>/<stage>/<row>.md`; it is assigned
+        /// `.thegn/pipeline/<provider-and-issue>/<stage>/<row>.md`; it is assigned
         /// automatically; `--artifact` is refused together with `--stage`.
         #[arg(long)]
         artifact: Option<String>,
@@ -165,7 +165,7 @@ pub enum Action {
         #[arg(long)]
         stage: String,
         /// Path to the handoff artifact this row will produce. A pipeline
-        /// row's handoff is `.thegn/pipeline/<ISSUE>/<stage>/<row>.md`; it is
+        /// row's handoff is `.thegn/pipeline/<provider-and-issue>/<stage>/<row>.md`; it is
         /// assigned automatically; `--artifact` is always refused here (a
         /// claim is a pipeline row).
         #[arg(long, hide = true)]
@@ -221,13 +221,13 @@ pub enum Action {
     Lease {
         /// What to do: `acquire` | `renew` | `release` | `show`.
         action: String,
-        /// Who is asking (a stable id for this monitor process).
+        /// Who is asking (a stable non-whitespace printable ASCII token, at most 128 bytes).
         #[arg(long)]
         owner: Option<String>,
         /// Lease lifetime in seconds (5–86400); renew before it lapses. Out-of-range values are refused before any write.
         #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(i64).range(thegn_core::db::MIN_LEASE_TTL_SECS..=thegn_core::db::MAX_LEASE_TTL_SECS))]
         ttl: i64,
-        /// The lease name — one pipeline per name.
+        /// The lease name — one pipeline per name; non-whitespace printable ASCII, at most 128 bytes.
         #[arg(long, default_value = "lead")]
         name: String,
         #[arg(long)]
@@ -243,7 +243,8 @@ pub enum Action {
         /// The dispatch row id (see `dispatch list`).
         id: i64,
         /// A member of the closed set: queued | spawning | running |
-        /// waiting_human | pr_open | merged | abandoned | done | failed.
+        /// waiting_human | pr_open | merged | landed | superseded | abandoned |
+        /// keep | done | failed.
         status: String,
         /// Record `done` even when the artifact gate refuses it. Requires
         /// --why; the reason is stored on the row and shown by list/status.
@@ -292,8 +293,8 @@ pub enum Action {
     /// Run the repo's merge-queue gate on a pipeline row's committed HEAD in
     /// the isolated gate worktree and record a trusted, commit-bound
     /// attestation (Lead-only). This explicit verb runs even when
-    /// `[merge_queue].gate_on = false`; that switch controls automatic fold
-    /// gating only.
+    /// `[merge_queue].gate_on = false`; automatic folds then hold for a
+    /// matching trusted attestation instead of landing ungated.
     Gate {
         /// The dispatch row id (see `dispatch list`).
         id: i64,
@@ -1069,18 +1070,79 @@ fn lead_proof<'a>(
     }
 }
 
-/// A staged row's handoff is always `.thegn/pipeline/<issue>/<stage>/<row>.md`;
+/// A staged row's handoff is always
+/// `.thegn/pipeline/<provider-and-issue>/<stage>/<row>.md`;
 /// a caller-chosen `--artifact` there is refused up front.
 pub(crate) fn refuse_stage_artifact_override(
     stage: Option<&str>,
     artifact: Option<&str>,
 ) -> Result<()> {
     if let (Some(stage), Some(_)) = (stage, artifact) {
-        anyhow::bail!(
-            "--artifact is not accepted on a pipeline row (--stage {stage}): its handoff is assigned as .thegn/pipeline/<issue>/<stage>/<row>.md; drop --artifact"
-        );
+        let stage = thegn_core::pipeline_report::display_cell(stage);
+        return Err(crate::public_refusal(format!(
+            "--artifact is not accepted on a pipeline row (--stage {stage}): its handoff path is assigned; drop --artifact"
+        )));
     }
     Ok(())
+}
+
+pub(crate) fn scope_refusal_public_message(reason: &str) -> String {
+    let chunk = reason
+        .strip_prefix("chunk scope gate refused ")
+        .and_then(|tail| tail.split_once(':').map(|(path, _)| path.trim()))
+        .and_then(safe_repo_relative_name);
+    let mut rows = Vec::new();
+    for (index, token) in reason.split_whitespace().enumerate() {
+        if (token.trim_matches(|c: char| !c.is_ascii_alphanumeric()) == "row"
+            || token.trim_matches(|c: char| !c.is_ascii_alphanumeric()) == "rows")
+            && let Some(next) = reason.split_whitespace().nth(index + 1)
+        {
+            for id in next
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|part| !part.is_empty())
+            {
+                if !rows.iter().any(|seen| seen == id) {
+                    rows.push(id.to_string());
+                }
+            }
+        }
+    }
+    let row_summary = if rows.is_empty() {
+        "active dispatch ownership".to_string()
+    } else {
+        format!(
+            "active dispatch row{} {}",
+            if rows.len() == 1 { "" } else { "s" },
+            rows.join(", ")
+        )
+    };
+    match chunk {
+        Some(chunk) => format!(
+            "chunk scope admission was refused for {chunk}: overlap or prerequisite ownership could not be proven ({row_summary}); resolve the scope conflict or explicitly override it"
+        ),
+        None => format!(
+            "chunk scope admission was refused: overlap or prerequisite ownership could not be proven ({row_summary}); resolve the scope conflict or explicitly override it"
+        ),
+    }
+}
+
+fn safe_repo_relative_name(value: &str) -> Option<String> {
+    let path = std::path::Path::new(value);
+    if path.is_absolute()
+        || path.components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+        || value.is_empty()
+        || value.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(thegn_core::pipeline_report::display_cell(value))
 }
 
 pub(crate) fn dispatch_identity(issue_id: &str, worktree: &str) -> Result<(String, String)> {
@@ -1208,10 +1270,12 @@ fn claim_chunk_put(
         Ok(id) => db
             .get_dispatch(id)?
             .ok_or_else(|| anyhow::anyhow!("dispatch {id} vanished after insert")),
-        Err(thegn_core::db::DispatchAdmissionDecision::Claim(d)) => {
-            anyhow::bail!("dispatch refused: {}", d.reason())
+        Err(thegn_core::db::DispatchAdmissionDecision::Claim(d)) => Err(crate::public_refusal(
+            format!("dispatch refused: {}", d.reason()),
+        )),
+        Err(thegn_core::db::DispatchAdmissionDecision::ScopeRefused(s)) => {
+            Err(crate::public_refusal(scope_refusal_public_message(&s)))
         }
-        Err(thegn_core::db::DispatchAdmissionDecision::ScopeRefused(s)) => anyhow::bail!("{s}"),
         Err(thegn_core::db::DispatchAdmissionDecision::RetryScopeSnapshot { row, path }) => {
             Err(anyhow::Error::new(crate::cmd::Retryable(anyhow::anyhow!(
                 "scope snapshot changed at row {row} ({path}); retry admission"
@@ -1329,11 +1393,13 @@ fn claim(
         }
         Err(thegn_core::db::DispatchAdmissionDecision::ScopeRefused(reason)) => {
             if json {
-                super::emit_json(
-                    &serde_json::json!({"granted":false,"reason":reason,"retryable":false}),
-                )?;
+                super::emit_json(&serde_json::json!({
+                    "granted": false,
+                    "reason": scope_refusal_public_message(&reason),
+                    "retryable": false,
+                }))?;
             }
-            anyhow::bail!("{reason}");
+            Err(crate::public_refusal(scope_refusal_public_message(&reason)))
         }
         Err(thegn_core::db::DispatchAdmissionDecision::RetryScopeSnapshot { row, path }) => {
             if json {
@@ -1846,7 +1912,7 @@ fn set_status(
     if parsed == AgentDispatchStatus::Unknown {
         anyhow::bail!(
             "unknown dispatch status {status:?} (expected one of: queued, spawning, running, \
-             waiting_human, pr_open, merged, abandoned, done, failed)"
+             waiting_human, pr_open, merged, landed, superseded, abandoned, keep, done, failed)"
         );
     }
     let db = Db::open()?;
@@ -1859,13 +1925,55 @@ fn set_status(
         && let Err(error) = &result
         && let Some(kind) = set_status_error_kind(error)
     {
+        let message = error
+            .downcast_ref::<DoneGateRefused>()
+            .map(done_refusal_public_message)
+            .unwrap_or_else(|| error.to_string());
         super::emit_json(&serde_json::json!({
             "error": kind,
             "id": id,
-            "message": error.to_string(),
+            "message": message,
         }))?;
     }
-    result
+    result.map_err(|error| {
+        if let Some(refusal) = error.downcast_ref::<DoneGateRefused>() {
+            crate::public_refusal(done_refusal_public_message(refusal))
+        } else if error
+            .downcast_ref::<thegn_core::db::DispatchTransitionConflict>()
+            .is_some()
+            || error
+                .downcast_ref::<thegn_core::db::MissingDispatch>()
+                .is_some()
+        {
+            crate::public_refusal(error.to_string())
+        } else {
+            error
+        }
+    })
+}
+
+fn done_refusal_public_message(refusal: &DoneGateRefused) -> String {
+    use pipeline_run::VerifyRefusal as V;
+    let summary = if refusal.evidence.contains(&V::UnpublishedReservation) {
+        "the spawning reservation has not published its session and artifact path yet; wait for publication"
+    } else if refusal.evidence.contains(&V::TrustedGateUnproven) {
+        "a trusted dispatch gate attestation is required"
+    } else if refusal.evidence.contains(&V::Uncommitted) {
+        "the artifact is not committed and clean in HEAD; commit it"
+    } else if refusal.evidence.contains(&V::Absent) {
+        "the artifact does not exist under the worktree"
+    } else if refusal.evidence.contains(&V::ReportMissing)
+        || refusal.evidence.contains(&V::VerdictNotPass)
+        || refusal.evidence.contains(&V::ReportStale)
+    {
+        "the handoff report is missing, invalid, or stale"
+    } else {
+        "the required completion evidence is missing"
+    };
+    format!(
+        "dispatch {} is not verifiably finished: {summary}; run `thegn dispatch verify {}` for detail, or use `--force` with `--why` to record an override",
+        refusal.id, refusal.id
+    )
 }
 
 fn set_status_error_kind(err: &anyhow::Error) -> Option<&'static str> {
@@ -2071,6 +2179,7 @@ pub(crate) fn done_gate_bound(db: &Db, row: &AgentDispatch) -> Result<()> {
             reasons: vec![
                 "unpublished reservation: the row is still spawning and no session is published for it; wait for the session to publish (or open one), or record it with `--force --why '<reason>'`".into(),
             ],
+            evidence: vec![pipeline_run::VerifyRefusal::UnpublishedReservation],
         }
         .into());
     }
@@ -2083,6 +2192,7 @@ pub(crate) fn done_gate_bound(db: &Db, row: &AgentDispatch) -> Result<()> {
         return Err(DoneGateRefused {
             id: row.id,
             reasons: vec![reason],
+            evidence: vec![pipeline_run::VerifyRefusal::WrongIdentity],
         }
         .into());
     }
@@ -2100,6 +2210,7 @@ pub(crate) fn done_gate_bound(db: &Db, row: &AgentDispatch) -> Result<()> {
             return Err(DoneGateRefused {
                 id: row.id,
                 reasons: vec![trusted.detail(row.id)],
+                evidence: vec![pipeline_run::VerifyRefusal::TrustedGateUnproven],
             }
             .into());
         }
@@ -2111,6 +2222,7 @@ pub(crate) fn done_gate_bound(db: &Db, row: &AgentDispatch) -> Result<()> {
 pub(crate) struct DoneGateRefused {
     pub(crate) id: i64,
     pub(crate) reasons: Vec<String>,
+    pub(crate) evidence: Vec<pipeline_run::VerifyRefusal>,
 }
 
 impl std::fmt::Display for DoneGateRefused {
@@ -2134,6 +2246,7 @@ fn require_done_report(id: i64, report: pipeline_run::VerifyReport) -> Result<()
     Err(anyhow::Error::new(DoneGateRefused {
         id,
         reasons: report.reasons,
+        evidence: report.refusals,
     }))
 }
 
@@ -2234,7 +2347,7 @@ fn verify_facts_observed(
         None => pipeline_run::ArtifactIdentity::NotPipeline,
         Some(stage) => {
             let expected = pipeline_run::artifact_path(&row.issue_id, stage, row.id);
-            if artifact == expected {
+            if pipeline_run::artifact_path_matches(&row.issue_id, stage, row.id, &artifact) {
                 pipeline_run::ArtifactIdentity::Canonical
             } else {
                 pipeline_run::ArtifactIdentity::Mismatch { expected }
@@ -2526,7 +2639,7 @@ fn reap_plan_limited(
     HashMap<i64, thegn_core::issue::DispatchRunRef>,
     bool,
 )> {
-    let (rows, truncated) = db.list_dispatches_with_status(
+    let (rows, truncated) = db.reap_dispatches_with_status(
         &[AgentDispatchStatus::Spawning, AgentDispatchStatus::Running],
         limit,
     )?;
@@ -2812,9 +2925,10 @@ fn verify(id: i64, json: bool) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("no dispatch with id {id}"))?;
     let report_head = db.dispatch_report_head(id)?;
     let facts = verify_facts_with_report_head(&row, report_head.as_deref());
-    let report = pipeline_run::verify_report(&facts);
+    let mut report = pipeline_run::verify_report(&facts);
     let latest = db.latest_gate_attestation(id)?;
     let trusted = gate::trusted_gate_for(&row, latest.as_ref());
+    apply_trusted_gate_verdict(id, &mut report, &trusted);
     if json {
         // One flat document — the report plus the row id — so a supervisor can
         // grep `"ok":false` / `"id":12` from a single line.
@@ -2857,6 +2971,23 @@ fn verify(id: i64, json: bool) -> Result<()> {
         std::process::exit(crate::cmd::EXIT_RETRYABLE);
     }
     Ok(())
+}
+
+/// Make `dispatch verify`'s completion verdict include the trusted runner
+/// result. The core report parser intentionally treats worker gate text as a
+/// claim; this host-side check is the authority for artifact-bearing rows.
+fn apply_trusted_gate_verdict(
+    row: i64,
+    report: &mut pipeline_run::VerifyReport,
+    trusted: &thegn_core::pipeline_gate_attest::TrustedGate,
+) {
+    if report.artifact.is_some() && !trusted.is_satisfied() {
+        report.ok = false;
+        report.reasons.push(trusted.detail(row));
+        report
+            .refusals
+            .push(pipeline_run::VerifyRefusal::TrustedGateUnproven);
+    }
 }
 
 fn worktree_state_name(state: Option<&pipeline_run::WorktreeState>) -> &'static str {
@@ -3127,24 +3258,24 @@ fn read_status(
     }
     if json {
         if row_mode {
-            let digest = digests.into_iter().next().expect("one selected row");
+            let digest = digests.into_iter().next().ok_or_else(|| {
+                anyhow::anyhow!("selected dispatch row produced no status digest")
+            })?;
             let mut v = serde_json::to_value(&digest)?;
-            let notes = newest_status_notes(
-                notes_map
-                    .get(&row.expect("row mode"))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
-            )
-            .iter()
-            .map(|n| {
-                serde_json::json!({
-                    "id": n.id,
-                    "dispatch_id": n.dispatch_id,
-                    "created_at_ms": n.created_at_ms,
-                    "text": n.text,
-                })
-            })
-            .collect::<Vec<_>>();
+            let row_id =
+                row.ok_or_else(|| anyhow::anyhow!("row-mode status lost its selected row"))?;
+            let notes =
+                newest_status_notes(notes_map.get(&row_id).map(Vec::as_slice).unwrap_or(&[]))
+                    .iter()
+                    .map(|n| {
+                        serde_json::json!({
+                            "id": n.id,
+                            "dispatch_id": n.dispatch_id,
+                            "created_at_ms": n.created_at_ms,
+                            "text": n.text,
+                        })
+                    })
+                    .collect::<Vec<_>>();
             let notes_shown = notes.len();
             v["notes"] = serde_json::Value::Array(notes);
             attach_note_quota_status(&mut v, digest.note_count, notes_shown);
@@ -3190,7 +3321,9 @@ fn read_status(
                 outln!("{}", display_multiline(report));
             }
             outln!("notes:");
-            if let Some(all_notes) = notes_map.get(&row.expect("row mode")) {
+            if let Some(row_id) = row
+                && let Some(all_notes) = notes_map.get(&row_id)
+            {
                 for note in newest_status_notes(all_notes) {
                     for line in note.text.lines() {
                         outln!("- {}", pipeline_report::display_cell(line));
@@ -3231,7 +3364,8 @@ fn wait(cfg: &Config, row: Option<i64>, any: bool, timeout: Option<i64>, json: b
     validate_wait_timeout(row, any, timeout)?;
     let db = Db::open()?;
     let rows = wait_rows(&db, row)?;
-    let targets = pipeline_run::wait_candidates(&rows, row).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let targets = pipeline_run::wait_candidates(&rows, row)
+        .map_err(|error| crate::public_refusal(error.to_string()))?;
     let targets = fence_wait_targets(&db, targets)?;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(wait_wake(cfg, targets, timeout, json))
@@ -3283,14 +3417,18 @@ fn fence_wait_targets(db: &Db, targets: Vec<WaitTarget>) -> Result<Vec<FencedWai
 
 fn validate_wait_timeout(row: Option<i64>, any: bool, timeout: Option<i64>) -> Result<()> {
     if timeout.is_some_and(|ms| ms <= 0) {
-        anyhow::bail!("dispatch wait --timeout must be greater than zero milliseconds");
+        return Err(crate::public_refusal(
+            "dispatch wait --timeout must be greater than zero milliseconds",
+        ));
     }
     // A row-less wait is the --any form, including the documented default when
     // neither --row nor --any is supplied. It is used by background monitors,
     // so an omitted timeout must never create an unbounded supervisor wait.
     if row.is_none() && timeout.is_none() {
         let form = if any { "--any" } else { "without --row" };
-        anyhow::bail!("dispatch wait {form} requires --timeout");
+        return Err(crate::public_refusal(format!(
+            "dispatch wait {form} requires --timeout"
+        )));
     }
     Ok(())
 }
@@ -3668,6 +3806,7 @@ mod tests {
         let evidence = anyhow::Error::new(DoneGateRefused {
             id: 7,
             reasons: vec!["missing artifact".into()],
+            evidence: vec![pipeline_run::VerifyRefusal::Absent],
         });
         let missing = anyhow::Error::new(thegn_core::db::MissingDispatch { id: 7 });
         let plain = anyhow::anyhow!("unclassified");
@@ -3677,6 +3816,66 @@ mod tests {
         assert_eq!(set_status_error_kind(&evidence), Some("missing_evidence"));
         assert_eq!(set_status_error_kind(&missing), Some("missing_row"));
         assert_eq!(set_status_error_kind(&plain), None);
+    }
+
+    #[test]
+    fn done_refusal_public_message_omits_artifact_paths() {
+        let refusal = DoneGateRefused {
+            id: 42,
+            reasons: vec![
+                "artifact \"/home/foreign-user/private/secret.md\" exists but is not committed and clean in HEAD".into(),
+            ],
+            evidence: vec![pipeline_run::VerifyRefusal::Uncommitted],
+        };
+        let message = done_refusal_public_message(&refusal);
+        assert!(message.contains("not verifiably finished"));
+        assert!(message.contains("not committed"));
+        assert!(!message.contains("foreign-user"));
+        assert!(!message.contains("secret.md"));
+    }
+
+    #[test]
+    fn done_refusal_public_message_keeps_evidence_specific_remedies() {
+        let unpublished = DoneGateRefused {
+            id: 17,
+            reasons: vec!["arbitrary artifact path says not committed".into()],
+            evidence: vec![pipeline_run::VerifyRefusal::UnpublishedReservation],
+        };
+        let absent = DoneGateRefused {
+            id: 18,
+            reasons: vec!["/private/not committed/secret.md does not exist".into()],
+            evidence: vec![pipeline_run::VerifyRefusal::Absent],
+        };
+        let unpublished_message = done_refusal_public_message(&unpublished);
+        let absent_message = done_refusal_public_message(&absent);
+        assert!(unpublished_message.contains("wait for publication"));
+        assert!(!unpublished_message.contains("commit it"));
+        assert!(absent_message.contains("does not exist"));
+        assert!(!absent_message.contains("commit it"));
+        assert!(!absent_message.contains("secret.md"));
+        let public_absent = crate::public_refusal(absent_message);
+        assert!(!crate::user_error_message(&public_absent).contains("commit it"));
+        let public_unpublished = crate::public_refusal(unpublished_message);
+        assert!(crate::user_error_message(&public_unpublished).contains("wait for publication"));
+    }
+
+    #[test]
+    fn scope_refusal_public_message_keeps_safe_chunk_name_and_row_id() {
+        let safe = scope_refusal_public_message(
+            "chunk scope gate refused src/chunk.rs:\n  - a.rs vs b: a.rs collides with b.rs (active row 42)",
+        );
+        assert!(safe.contains("src/chunk.rs"));
+        assert!(safe.contains("row 42"));
+        let hostile = scope_refusal_public_message(
+            "chunk scope gate refused /home/foreign-user/private.rs:\n  - x vs y: /private/secret.rs collides (active row 43)",
+        );
+        assert!(!hostile.contains("foreign-user"));
+        assert!(!hostile.contains("secret.rs"));
+        assert!(hostile.contains("row 43"));
+        let rendered = crate::user_error_message(&crate::public_refusal(hostile));
+        assert!(!rendered.contains("foreign-user"));
+        assert!(!rendered.contains("secret.rs"));
+        assert!(rendered.contains("row 43"));
     }
 
     #[test]
@@ -4108,7 +4307,12 @@ mod tests {
             run_gen: run.run_gen,
         };
         let (outcome, _, artifact) = wake_handoff(Ok(db), &target);
-        assert_eq!(artifact, None);
+        // The reservation records the artifact path it expects (THE-241), but
+        // no artifact was ever written there, so it is still not a verified handoff.
+        assert_eq!(
+            artifact.as_deref(),
+            Some(pipeline_run::artifact_path("linear:THE-241", "code", id).as_str())
+        );
         assert_eq!(outcome, pipeline_run::HandoffOutcome::UnverifiedCandidate);
     }
 
@@ -5088,7 +5292,13 @@ mod tests {
             None,
             LeadProof::Unbound,
         );
-        assert!(result.unwrap_err().to_string().contains("collides"));
+        // The public refusal names the policy, not the colliding paths (SMOKE-TRIAL: no internal detail).
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("overlap or prerequisite ownership could not be proven")
+        );
         assert_eq!(db.list_dispatches().unwrap().len(), 1);
     }
 
@@ -7437,5 +7647,64 @@ mod tests {
         assert_eq!(Db::ROSTER_HISTORY_LIMIT, 2048);
         assert_eq!(Db::ROSTER_ACTIVE_LIMIT, 4096);
         assert_eq!(HistoryPage::default().limit, Db::ROSTER_HISTORY_LIMIT);
+    }
+
+    #[test]
+    fn verify_completion_requires_trusted_gate_for_pipeline_artifacts() {
+        use thegn_core::pipeline_gate_attest::TrustedGate;
+
+        // The worker report parser accepts this command/result-shaped claim.
+        // It is useful as a claim, but only the trusted runner can make the
+        // completion verdict pass.
+        let claim = "verdict: PASS\ngate: just quick -- exit 0";
+        assert_eq!(
+            pipeline_report::verdict_of(Some(claim)),
+            pipeline_report::Verdict::Pass
+        );
+        assert!(pipeline_report::gate_evidence(claim).is_some());
+        let report = || {
+            pipeline_run::verify_report(&pipeline_run::VerifyFacts {
+                stage: Some("code".into()),
+                artifact: Some("artifact.md".into()),
+                artifact_identity: pipeline_run::ArtifactIdentity::Canonical,
+                artifact_empty: false,
+                artifact_content: pipeline_run::ArtifactContent::Valid,
+                exists: true,
+                tracked: true,
+                dirty: false,
+                worktree_state: Some(pipeline_run::WorktreeState::Clean),
+                report_present: true,
+                report_verdict: pipeline_report::verdict_of(Some(claim)),
+                report_gate_valid: pipeline_report::gate_evidence(claim).is_some(),
+                report_commit_binding: pipeline_run::ReportCommitBinding::Bound,
+            })
+        };
+
+        let mut missing = report();
+        assert!(
+            missing.ok,
+            "the core layer should preserve the worker claim"
+        );
+        apply_trusted_gate_verdict(42, &mut missing, &TrustedGate::Missing);
+        assert!(!missing.ok);
+        assert!(missing.reasons[0].contains("no trusted gate attestation"));
+        assert_eq!(
+            missing.refusals,
+            [pipeline_run::VerifyRefusal::TrustedGateUnproven]
+        );
+
+        let mut satisfied = report();
+        apply_trusted_gate_verdict(
+            42,
+            &mut satisfied,
+            &TrustedGate::Satisfied { attestation_id: 7 },
+        );
+        assert!(satisfied.ok);
+        assert!(satisfied.reasons.is_empty());
+
+        let mut plain = report();
+        plain.artifact = None;
+        apply_trusted_gate_verdict(42, &mut plain, &TrustedGate::Missing);
+        assert!(plain.ok);
     }
 }

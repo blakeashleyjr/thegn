@@ -17,18 +17,61 @@ thegn SHALL expose a `wt` noun-verb namespace (`wt list|new|rm|diff|disk|clean`)
 whose `new` and `rm` verbs create and remove worktrees headlessly, reusing the
 same core pipeline as the TUI wizard (branch naming, base resolution, git
 worktree add/remove under the serial git-mutation lock, DB registration and
-cleanup). `wt new` MUST NOT provision sandboxes (the compositor prepares
+cleanup). New worktree registrations MUST record their creation time; `wt list`
+MUST display `?` for rows whose creation time is unknown (`created_at = 0`).
+`wt new` MUST NOT provision sandboxes (the compositor prepares
 lazily), MUST print the created worktree's absolute path as its only plain
 output, and MUST roll back the git worktree if registration fails. `wt rm`
-MUST refuse to remove a main worktree, MUST prompt unless `--force`, and MUST
+MUST refuse to remove a main worktree, MUST prompt unless `--yes`, and MUST
 clean the worktree's DB rows including its tab-group rows so a removed
-worktree is never resurrected at next launch.
+worktree is never resurrected at next launch. `--yes` MUST skip only the
+confirmation prompt. A provider sandbox whose pull fails or has uncommitted
+changes MUST remain with its row unless `--discard-sandbox` is supplied;
+without `--yes`, that flag MUST require an interactive confirmation naming the
+sandbox and possible loss. Deprecated `--force` MUST warn and behave as
+`--yes --discard-sandbox`. The combined flags MUST retain forced removal's
+hook-veto override and offline remote branch resolution for this compatibility
+period. A provider-confirmed not-found sandbox MAY be removed under `--yes` and
+MUST be reported as already gone.
 
 #### Scenario: Headless creation
 
 - **WHEN** `thegn wt new fix-parser --repo <root>` runs with no TUI
 - **THEN** a new branch + worktree exist under the configured worktrees dir,
-  the worktree is registered in the DB, and stdout is exactly the new path
+  the worktree is registered in the DB with a recent `created_at`, and stdout
+  is exactly the new path
+
+#### Scenario: Unknown creation time
+
+- **WHEN** `thegn wt list` displays a row with `created_at = 0`
+- **THEN** its AGE column is `?`
+
+#### Scenario: Yes refuses a failed sandbox pull
+
+- **WHEN** `thegn wt rm <path> --yes` cannot pull commits from its provider sandbox
+- **THEN** the sandbox and worktree row remain, and the error names `--discard-sandbox`
+
+#### Scenario: Explicitly discard a sandbox
+
+- **WHEN** `thegn wt rm <path> --yes --discard-sandbox` cannot pull commits or finds uncommitted changes
+- **THEN** the sandbox is destroyed and the warning says that unpulled work is lost
+
+#### Scenario: Already missing sandbox
+
+- **WHEN** `thegn wt rm <path> --yes` finds that the provider sandbox is not found
+- **THEN** the row is removed and the command says the sandbox was already gone
+
+#### Scenario: Legacy force alias
+
+- **WHEN** `thegn wt rm <path> --force` runs
+- **THEN** it warns on stderr and behaves as `--yes --discard-sandbox`
+
+#### Scenario: Missing local folders remain visible in reconciliation output
+
+- **WHEN** a registered local worktree's folder is absent and Git no longer
+  lists that worktree
+- **THEN** `thegn wt list` includes it with `folder_gone: true` in JSON and a
+  `folder gone` marker in human-readable output
 
 #### Scenario: Removal cleans resurrection state
 
@@ -40,6 +83,36 @@ worktree is never resurrected at next launch.
 
 - **WHEN** `wt rm` is given a target matching no known worktree or branch
 - **THEN** it lists candidates and exits with code 3
+
+### Requirement: Worktree creation filing retries locks against the registered identity
+
+When `wt new` files a newly registered worktree into an explicit or configured
+folder, it SHALL retry transient SQLite busy/locked failures only around the
+folder filing step. The retry SHALL use the exact registered worktree path and
+repo identity, and SHALL leave a worktree in any different folder assigned by
+another actor untouched. If filing still fails, the command SHALL report the
+created worktree path and provide a `wt folder <path> <name>` recovery command;
+it MUST NOT repeat checkout creation or setup.
+
+#### Scenario: Concurrent lane creates share a folder
+
+- **WHEN** multiple isolated `wt new` calls create worktrees into the same
+  repo-scoped folder concurrently
+- **THEN** each call registers and files its own exact worktree path into the
+  shared folder without duplicate setup
+
+#### Scenario: Filing recovers after a transient lock
+
+- **WHEN** the folder database write is briefly locked after checkout
+  registration
+- **THEN** filing retries for that registered path, preserving a folder
+  assignment made concurrently by a user
+
+#### Scenario: Filing remains recoverable after a persistent lock
+
+- **WHEN** folder filing remains locked past its retry budget
+- **THEN** creation reports the exact created path and `wt folder <path>
+<name>` can complete filing later
 
 ### Requirement: Legacy bare verbs remain functional but hidden
 
@@ -73,6 +146,20 @@ transient/retryable, 3 target not found.
 
 - **WHEN** `thegn open no-such-repo --no-launch` fails to resolve
 - **THEN** the process exits with code 3
+
+### Requirement: Top-level failures hide internal error details
+
+When a command fails, the CLI SHALL print a concise actionable message without
+rendering an error chain, debug dump, SQL, secret, or absolute filesystem path.
+The message SHALL give a safe cause when one is known and a recovery step that
+the caller can perform. It SHALL NOT direct users to diagnostics that the
+current command role cannot retrieve.
+
+#### Scenario: Internal command failure is concise
+
+- **WHEN** a command fails with an internal error containing a path or database
+  detail
+- **THEN** stderr gives the user a concise next step without exposing that detail
 
 ### Requirement: Top-level help renders commands in semantic groups
 
@@ -196,12 +283,63 @@ and `issue list` accepts status and limit filters. List-shaped reads MUST emit
 `--json` through the one-emitter convention under the documented exit-code
 contract, so a supervisor can drive the whole loop with no MCP transport.
 
+When more than one configured tracker account can serve an issue id,
+`wt new --from-issue <id> --account <name>` SHALL fetch through the named
+account. For recognized Linear issue keys, `wt new --from-issue <id>` SHALL
+infer an account only when exactly one eligible account contains the key's team
+prefix and every eligible account lookup succeeds. An unavailable lookup SHALL
+leave account selection unresolved. The selected account SHALL be persisted
+with the worktree's issue link.
+
+`session open --track <id> --account <name>` and `agent run --track <id>
+--account <name>` SHALL qualify the roster identity with the selected account;
+omitting `--account` SHALL preserve the legacy id-only identity.
+
+Generic `issues.comment` and `issues.update` API calls SHALL accept `account`
+and `repo` in `--params`; both values SHALL be routed as query parameters on
+the write request and applied by the issue handler.
+
+#### Scenario: Account-qualified worktree creation
+
+- **WHEN** `thegn wt new --from-issue linear:THE-1 --account a` runs
+- **THEN** it fetches through account `a`, derives the branch from that issue,
+  and persists an account-qualified issue link
+
+#### Scenario: Team-prefix resolution
+
+- **WHEN** an eligible Linear account lookup succeeds and exactly one account
+  contains team prefix `THE`
+- **THEN** `wt new --from-issue linear:THE-1` selects that account
+- **AND** a lookup failure or a second account containing `THE` leaves the
+  selection unresolved
+
+#### Scenario: Account-qualified tracking
+
+- **WHEN** `session open --track linear:THE-1 --account a` or
+  `agent run --track linear:THE-1 --account a` records a roster row
+- **THEN** its identity includes account `a`, allowing the same key on account
+  `b` while refusing another active row for account `a`
+
+#### Scenario: Account-qualified generic writes
+
+- **WHEN** `thegn api call issues.comment --params
+'{"id":"linear:THE-1","account":"a","repo":"/repo-a","body":"x"}'`
+  is dispatched
+- **THEN** the request applies both account `a` and repo `/repo-a` to the
+  write handler and posts comment `x`
+
 #### Scenario: Opening a worker headlessly
 
 - **WHEN** `thegn session open --agent claude --prompt <p> --worktree <w>
 --headless` runs against the daemon
 - **THEN** the agent launches through the same composition as a TUI launch and
   the session id is printed (JSON when requested)
+
+#### Scenario: Invalid open state returns an error
+
+- **WHEN** session open cannot resolve its required worktree, agent stage, or
+  prompt state
+- **THEN** the command returns a named error instead of panicking
 
 #### Scenario: The roster is scriptable
 
@@ -322,16 +460,24 @@ row it left `failed`.
 
 `thegn dispatch set-status <id> done` SHALL verify the row's artifact through
 the run-completion contract (exists under the worktree, tracked by git) before
-writing `done`, SHALL print the refusal reasons verbatim on failure, SHALL
-report an uncommitted-worktree state without blocking on it, and SHALL leave
+writing `done`, SHALL show a concise public summary selected from typed
+completion evidence on refusal, SHALL report an uncommitted-worktree state
+without blocking on it, and SHALL leave
 `failed`/`abandoned`/`merged` and artifact-less rows ungated. Every other
 status SHALL behave exactly as before.
+
+The public `set-status done` summary SHALL omit raw artifact paths and internal
+diagnostics. `dispatch verify` remains the detailed inspection command and
+continues to report its sanitized artifact path, evidence flags, and refusal
+reasons. An unpublished stage reservation SHALL direct the caller to wait for
+session publication; an uncommitted artifact SHALL direct the caller to commit
+it; a missing trusted attestation SHALL name that requirement.
 
 #### Scenario: An uncommitted artifact refuses done
 
 - **WHEN** a roster row's artifact is written but not committed
-- **THEN** `set-status done` exits non-zero and names the artifact with the
-  reason to commit it
+- **THEN** `set-status done` exits non-zero with a safe summary directing the
+  caller to commit the artifact, without exposing its path
 
 #### Scenario: A no-artifact row is set done as before
 
@@ -344,7 +490,9 @@ status SHALL behave exactly as before.
 `thegn dispatch verify <id>` SHALL report the run-completion verdict for one
 roster row — ok, the artifact path, exists / tracked / dirty flags and the
 refusal reasons — without mutating the row, and SHALL be drivable in JSON for a
-supervisor's consumption.
+supervisor's consumption. For artifact-bearing rows, the verdict SHALL also
+require a current trusted pipeline gate attestation; worker-authored PASS and
+`gate:` text are claims and SHALL NOT satisfy this requirement.
 
 #### Scenario: A supervisor checks a claim before recording it
 
@@ -352,6 +500,14 @@ supervisor's consumption.
   untracked
 - **THEN** the verdict is not-ok with the same reasons the gated
   `set-status done` would print, and the row is unchanged
+
+#### Scenario: A worker gate claim without an attestation does not verify
+
+- **WHEN** `dispatch verify` runs against an artifact-bearing row whose report
+  claims PASS and cites a successful-looking `gate:` command but has no current
+  trusted attestation
+- **THEN** the verdict is not-ok with a trusted-gate refusal, and the row is
+  unchanged
 
 ### Requirement: Dispatch wait blocks on live workers
 
@@ -600,3 +756,34 @@ sandboxes eagerly — panes resolve lazily exactly as interactive launches do.
   `nope`
 - **THEN** the command lists the configured preset names and exits with code
   3, and no intent is enqueued
+
+### Requirement: Select an installed instance
+
+The CLI SHALL accept `thegn --instance stable|dev <command>` with the
+selector first and route to the corresponding managed installation before
+configuration, migration or daemon resolution. It SHALL clear inherited
+instance-routing variables and credential-like environment variables, set
+the account home, and preserve command arguments without shell parsing.
+`thegn instance env stable|dev [--json] [--unset]` SHALL describe the same
+environment and redact credential-like values. `thegn instance exec
+stable|dev -- <command...>` SHALL run the command with that clean environment
+and preserve its exit status.
+
+#### Scenario: Stable command from a dev shell
+
+- **WHEN** a caller runs `thegn --instance stable api call issues.list` with
+  dev overrides in its environment
+- **THEN** the stable binary sees stable config and state paths, and none of
+  the inherited `THEGN_*` instance overrides
+
+#### Scenario: Hook executes a command without a shell
+
+- **WHEN** a hook runs `thegn instance exec stable -- git push`
+- **THEN** git and its hooks receive the stable environment and the command's
+  exit status is returned unchanged
+
+#### Scenario: Unknown or uninstalled instance
+
+- **WHEN** an unknown instance is selected or its binary is unavailable
+- **THEN** the CLI exits with status 3 and reports known instance names or an
+  installation hint

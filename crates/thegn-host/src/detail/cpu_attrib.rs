@@ -38,7 +38,7 @@ pub(crate) const TITLE: &str = "CPU";
 /// Title of the `mem` popup (unchanged from before the breakdown existed).
 pub(crate) const MEM_TITLE: &str = "Memory";
 /// Requested popup width; `sections` clamps it to the screen.
-pub(crate) const COLS: usize = 68;
+pub(crate) const COLS: usize = 60;
 /// Label of the heading the attribution sections start at. `refresh_open`
 /// replaces everything from here down and leaves the graphs above alone.
 const HEADING: &str = "by workspace";
@@ -140,7 +140,7 @@ fn tree(model: &FrameModel, sort: SortKey) -> cpu_attrib::AttribTree {
             .map(|(used, _)| (f64::from(used.max(0.0)) * GIB) as u64),
     );
     let scopes = summary.map(|s| scope_usage(&s.scopes)).unwrap_or_default();
-    cpu_attrib::build(
+    cpu_attrib::build_compact(
         &AttribInputs {
             owners: &model.pane_owners,
             panes: panes.as_deref(),
@@ -152,6 +152,7 @@ fn tree(model: &FrameModel, sort: SortKey) -> cpu_attrib::AttribTree {
         },
         sort,
         cpu_attrib::TOP_PER_PANE,
+        cpu_attrib::TOP_WORKTREES,
     )
 }
 
@@ -768,6 +769,40 @@ mod tests {
     }
 
     #[test]
+    fn monitor_popovers_anchor_to_their_chip_at_small_and_large_sizes() {
+        let hist = TelemetryHistory::default();
+        for screen in [(60usize, 20usize), (200, 60)] {
+            let ctx = StatusCtx::new_for_test_on(&hist, Rect::full(screen.0, screen.1));
+            let item = Rect {
+                x: 30,
+                y: 0,
+                cols: 8,
+                rows: 1,
+            };
+            let mut m = model();
+            m.stats.disks = vec![thegn_metrics::DiskInfo {
+                name: "sda".into(),
+                mount: "/".into(),
+                free_pct: 20,
+                read_bps: 0,
+                write_bps: 0,
+                kind: thegn_metrics::DiskKind::Ssd,
+                extra_mounts: 0,
+            }]
+            .into();
+            for widget in ["cpu", "mem", "disk"] {
+                let ov = open_detail_for(&BarItemId::Widget(widget.into()), item, &m, &ctx)
+                    .unwrap_or_else(|| panic!("{widget} opens a popup"));
+                assert!(
+                    matches!(ov.placement, Placement::NearBelow(_)),
+                    "{widget} at {screen:?}"
+                );
+                assert!(ov.rows <= screen.1, "{widget} fits {screen:?}: {}", ov.rows);
+            }
+        }
+    }
+
+    #[test]
     fn status_note_covers_unsampled_partial_and_warming() {
         let empty = texts(&build_sections(&FrameModel::default(), SortKey::Cpu).0);
         assert_eq!(
@@ -846,6 +881,44 @@ mod tests {
         assert!(!refresh_open(&mut other, &fresh, &ctx));
         let mut none = None;
         assert!(!refresh_open(&mut none, &fresh, &ctx));
+    }
+
+    #[test]
+    fn open_popup_refreshes_targeted_self_daemon_fallback_without_process_summary() {
+        let hist = TelemetryHistory::default();
+        let ctx = StatusCtx::new_for_test(&hist);
+        let item = Rect {
+            x: 80,
+            y: 0,
+            cols: 8,
+            rows: 1,
+        };
+        let mut initial = FrameModel::default();
+        initial.procs.summary = None;
+        initial.procs.enabled = false;
+        let mut slot = Some(
+            open_detail_for(&BarItemId::Widget("cpu".into()), item, &initial, &ctx)
+                .expect("CPU popup"),
+        );
+
+        initial.stats.self_cpu_pct = Some(7.0);
+        initial.stats.self_rss_bytes = Some(10 << 20);
+        initial.stats.daemon_cpu_pct = Some(2.0);
+        initial.stats.daemon_rss_bytes = Some(5 << 20);
+        assert!(refresh_open(&mut slot, &initial, &ctx));
+        let Some(ov) = &slot else { unreachable!() };
+        let DetailContent::Sections(detail) = &ov.content else {
+            panic!("CPU popup should be sectioned");
+        };
+        let lines = texts(&detail.sections);
+        assert!(
+            lines.iter().any(|line| line.starts_with("thegn|9%|")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("daemon|2%|")),
+            "{lines:?}"
+        );
     }
 
     fn one(id: &str, v: Option<f32>) -> Vec<(String, Option<f32>)> {

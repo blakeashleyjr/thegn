@@ -5,7 +5,6 @@
   makeWrapper,
   installShellFiles,
   makeDesktopItem,
-  zlib,
   git,
   fzf,
   gum,
@@ -16,14 +15,13 @@
   gdu,
   coreutils,
   bubblewrap,
-  passt,
   yaziDeps ? [],
   archive,
   src,
   version,
 }: let
   runtimeDeps = [git fzf gum lazygit yazi delta gh gdu coreutils] ++ yaziDeps;
-  sandboxDeps = lib.optionals stdenv.hostPlatform.isLinux [bubblewrap passt];
+  sandboxDeps = lib.optionals stdenv.hostPlatform.isLinux [bubblewrap];
   sandboxArgs =
     lib.optionalString (sandboxDeps != [])
     " --suffix PATH : ${lib.makeBinPath sandboxDeps}";
@@ -49,7 +47,7 @@ in
     dontAutoPatchelf = true;
 
     nativeBuildInputs = [autoPatchelfHook makeWrapper installShellFiles];
-    buildInputs = [stdenv.cc.cc.lib zlib];
+    buildInputs = [stdenv.cc.cc.lib];
 
     installPhase = ''
       if [ ! -f thegn ] || [ ! -x thegn ]; then

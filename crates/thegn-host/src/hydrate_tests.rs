@@ -4,6 +4,27 @@ use crate::session::{GroupKind, Session, WorktreeGroup};
 use std::fmt::Write as _;
 
 #[test]
+fn local_repo_presence_recognizes_nested_worktrees_and_plain_directories() {
+    let ancestor_repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir(ancestor_repo.path().join(".git")).unwrap();
+    let root = ancestor_repo.path().join("plain-root");
+    std::fs::create_dir(&root).unwrap();
+    let nested = root.join("pane");
+    std::fs::create_dir(&nested).unwrap();
+    assert!(!local_repo_presence_from(&nested, Some(&root)));
+
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+    let repo_nested = repo.path().join("pane");
+    std::fs::create_dir(&repo_nested).unwrap();
+    assert!(local_repo_presence_from(&repo_nested, Some(repo.path())));
+
+    let linked = tempfile::tempdir().unwrap();
+    std::fs::write(linked.path().join(".git"), "gitdir: /some/worktree").unwrap();
+    assert!(local_repo_presence_from(linked.path(), Some(linked.path())));
+}
+
+#[test]
 fn config_source_path_is_none_until_set() {
     assert!(super::config_source_path().is_none());
 }
@@ -219,6 +240,7 @@ fn glyph_partition_keeps_suspended_cache_skips_uncached_and_scans_active() {
         &may_scan,
         GlyphPartitionConfig {
             active_path: Some(&active),
+            busy_paths: &std::collections::HashSet::new(),
             active_print_unchanged: false,
             gate_remote_scans: true,
             now,
@@ -236,6 +258,43 @@ fn glyph_partition_keeps_suspended_cache_skips_uncached_and_scans_active() {
     assert_eq!(to_scan, vec![active.clone()], "active path live-scans");
     assert_eq!(reused, vec![(suspended, cached_row.clone())]);
     assert_eq!(prior.get(&active), Some(&cached_row));
+}
+
+#[test]
+fn glyph_scan_scope_limits_each_tick_to_in_scope_worktrees() {
+    use std::collections::{HashMap, HashSet};
+    use std::time::{Duration, Instant};
+
+    let candidates: Vec<String> = (0..12).map(|index| format!("/repo/wt-{index}")).collect();
+    let in_scope: HashSet<String> = candidates.iter().take(3).cloned().collect();
+    let paths = scoped_glyph_paths(&candidates, &in_scope);
+    let (to_scan, _, _) = partition_glyph_paths(
+        &paths,
+        &HashMap::new(),
+        &HashMap::new(),
+        GlyphPartitionConfig {
+            active_path: None,
+            busy_paths: &in_scope,
+            active_print_unchanged: false,
+            gate_remote_scans: false,
+            now: Instant::now(),
+            ttls: &crate::hydrate_tuning::glyph_ttls_from(
+                Some(60_000),
+                Some(120_000),
+                Duration::from_secs(1),
+                Duration::from_secs(5),
+            ),
+            since_active: &HashMap::new(),
+            fingerprint_changed: &HashSet::new(),
+            since_ref_move: None,
+        },
+    );
+
+    assert_eq!(paths.len(), 3);
+    assert_eq!(
+        to_scan, paths,
+        "only the K in-scope uncached worktrees scan"
+    );
 }
 
 #[test]
@@ -900,6 +959,43 @@ fn workspace_list_uses_home_prefix_when_db_slug_is_unavailable() {
     let rows = workspace_list(&session, None);
 
     assert!(rows.iter().any(|row| row.0 == "app-2"));
+    assert!(
+        rows.iter()
+            .find(|row| row.0 == "app-2")
+            .unwrap()
+            .3
+            .is_empty(),
+        "without an identity store, the known tab prefix is presentation only"
+    );
+}
+
+#[test]
+fn workspace_list_does_not_fabricate_slug_when_db_lookup_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slugs.sqlite");
+    let db = thegn_core::db::Db::open_at(&path).unwrap();
+    db.put_workspace("/r/app", "app", "repo").unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE repo_slugs")
+        .unwrap();
+    let session = Session {
+        id: "/r/app".into(),
+        worktrees: vec![WorktreeGroup::new("app-2/home", GroupKind::Home, "/r/app")],
+        active: 0,
+    };
+
+    let rows = workspace_list(&session, Some(&db));
+
+    assert_eq!(rows.len(), 1, "only the known live tab remains: {rows:?}");
+    assert_eq!(
+        rows[0].0, "app-2",
+        "do not invent the ambiguous basename slug"
+    );
+    assert!(
+        rows[0].3.is_empty(),
+        "an unresolved DB identity must not authorize operations on the repo path"
+    );
 }
 
 #[test]
@@ -1272,21 +1368,21 @@ fn cached_pr_applies_only_to_the_same_worktree_branch_and_repo() {
         origin: repo("user/fork"),
         base: repo("acme/sage"),
         head: repo("user/fork"),
-        branch: "feat".into(),
+        branch: "feat\u{202e}ure".into(),
     };
     let mut row = PrPanel::from_result(
         Ok(PrStatus {
             number: 12,
             url: "https://github.com/acme/sage/pull/12".into(),
-            head_ref_name: "feat".into(),
+            head_ref_name: "feat\u{202e}ure".into(),
             ..Default::default()
         }),
         "/wt/a".into(),
-        "feat".into(),
+        "feat\u{202e}ure".into(),
     );
     row.source_scope = Some(scope.clone());
     let applies = |row: &PrPanel, scope: Option<&ForgeCheckoutScope>| {
-        cached_pr_applies(row, "/wt/a", "/wt/a", "feat", scope)
+        cached_pr_applies(row, "/wt/a", "/wt/a", "feat\u{202e}ure", scope)
     };
     assert!(
         applies(&row, Some(&scope)),
@@ -1527,7 +1623,7 @@ fn remote_placement_worktrees_survive_missing_local_dir() {
 }
 
 #[test]
-fn db_worktree_list_keeps_missing_ssh_and_kubernetes_rows_but_reaps_exact_local_pin() {
+fn db_worktree_list_marks_missing_local_rows_but_never_marks_remote_rows() {
     use thegn_core::config::{Config, EnvConfig, PlacementMode};
     use thegn_core::store::WorkspaceStore;
 
@@ -1580,22 +1676,24 @@ fn db_worktree_list_keeps_missing_ssh_and_kubernetes_rows_but_reaps_exact_local_
         },
     );
 
-    // All three paths are absent and Git never listed them. The exact row
-    // placement keeps SSH/Kubernetes rows visible; the explicitly local pin
-    // remains eligible for dormant-local cleanup even beside remote envs.
+    // All three paths are absent and Git never listed them. Remote rows stay
+    // unmarked, while the local row remains visible with a gone marker.
     assert!(!std::path::Path::new(&ssh).exists());
     assert!(!std::path::Path::new(&kubernetes).exists());
     assert!(!std::path::Path::new(&dormant_local).exists());
     let listed = db_worktree_list(&db, &cfg);
     let mut listed_paths: Vec<_> = listed.iter().map(|row| row.path.as_str()).collect();
     listed_paths.sort_unstable();
-    let mut expected_paths = vec![ssh.as_str(), kubernetes.as_str()];
+    let mut expected_paths = vec![ssh.as_str(), kubernetes.as_str(), dormant_local.as_str()];
     expected_paths.sort_unstable();
     assert_eq!(listed_paths, expected_paths);
     let rows = db.worktrees().unwrap();
     assert!(rows.iter().any(|row| row.worktree == ssh));
     assert!(rows.iter().any(|row| row.worktree == kubernetes));
-    assert!(!rows.iter().any(|row| row.worktree == dormant_local));
+    assert!(rows.iter().any(|row| row.worktree == dormant_local));
+    assert!(listed.iter().find(|row| row.path == dormant_local).unwrap().folder_gone);
+    assert!(!listed.iter().find(|row| row.path == ssh).unwrap().folder_gone);
+    assert!(!listed.iter().find(|row| row.path == kubernetes).unwrap().folder_gone);
 }
 
 #[test]
@@ -1957,8 +2055,8 @@ fn prune_keeps_a_git_listed_group_whose_dir_is_gone() {
         "the git-listed registry row must NOT be deleted"
     );
     assert!(
-        !rows.iter().any(|w| w.worktree == ghost_s),
-        "the row git never listed is still reaped"
+        rows.iter().any(|w| w.worktree == ghost_s),
+        "session cleanup preserves the registry row for sidebar Forget"
     );
 
     drop(_env);
@@ -2053,7 +2151,7 @@ fn prune_reaps_a_branch_group_whose_dir_is_a_dot_git_less_remnant() {
         1
     );
     assert!(session.worktrees.is_empty());
-    assert!(db.worktrees().unwrap().is_empty());
+    assert_eq!(db.worktrees().unwrap().len(), 1, "the gone registry row remains available for explicit Forget");
 
     let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
 }
@@ -2092,7 +2190,7 @@ fn prune_keeps_the_home_group_of_a_plain_dir_workspace() {
 }
 
 #[test]
-fn db_worktree_list_reaps_a_remnant_registry_row_git_no_longer_lists() {
+fn db_worktree_list_marks_a_missing_local_registry_row_git_no_longer_lists() {
     let base =
         std::env::temp_dir().join(format!("tg-the73-db-remnant-gone-{}", std::process::id()));
     let state_home = base.join("state");
@@ -2108,17 +2206,16 @@ fn db_worktree_list_reaps_a_remnant_registry_row_git_no_longer_lists() {
         .unwrap()
         .success();
     assert!(ok, "git worktree remove");
-    std::fs::create_dir_all(&far).unwrap();
-    std::fs::write(far.join("leftover"), b"remnant").unwrap();
-
     let db = thegn_core::db::Db::open_memory().unwrap();
     db.put_worktree("repo/feat", &root_s, &far_s, "feat", None, None)
         .unwrap();
 
     let _env =
         crate::testenv::EnvVarGuard::set(&[("XDG_STATE_HOME", state_home.to_str().unwrap())]);
-    assert!(db_worktree_list(&db, &thegn_core::config::Config::default()).is_empty());
-    assert!(db.worktrees().unwrap().is_empty());
+    let listed = db_worktree_list(&db, &thegn_core::config::Config::default());
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].folder_gone);
+    assert_eq!(db.worktrees().unwrap().len(), 1);
 
     let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
 }
@@ -2141,6 +2238,7 @@ fn db_worktree_list_keeps_a_remnant_row_git_still_lists() {
     let listed = db_worktree_list(&db, &thegn_core::config::Config::default());
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].path, far_s);
+    assert!(listed[0].folder_gone, "a .git-less remnant is not a live checkout");
     assert_eq!(db.worktrees().unwrap().len(), 1);
 }
 
@@ -2403,6 +2501,7 @@ fn db_wt(slug: &str, repo_path: &str) -> crate::sidebar::DbWorktree {
         env_degraded: false,
         sandbox_profile: None,
         external: false,
+        folder_gone: false,
     }
 }
 
@@ -2868,7 +2967,7 @@ fn db_worktree_list_omits_only_contested_rows_and_stamps_them() {
     let shown: Vec<&str> = listed.iter().map(|w| w.path.as_str()).collect();
     assert_eq!(
         shown,
-        vec![paths[2].as_str(), paths[3].as_str()],
+        vec![paths[3].as_str(), paths[2].as_str()],
         "exactly the two contested rows are withheld from routing"
     );
     assert_eq!(
@@ -2979,11 +3078,11 @@ fn warm_hydration_of_local_rows_spawns_no_git_subprocess() {
     );
     assert_eq!(
         observed[&linked_s],
-        crate::worktree_snapshot::BranchObservation::Branch("moved".into()),
-        "the stale registry branch must be reconciled in-process"
+        crate::worktree_snapshot::BranchObservation::Unavailable,
+        "uncached rows are not read during sidebar hydration"
     );
     let shown = listed.iter().find(|w| w.path == linked_s).unwrap();
-    assert_eq!(shown.branch, "moved");
+    assert_eq!(shown.branch, "created", "registry label is the fallback");
     assert_eq!(
         observed[remote_path],
         crate::worktree_snapshot::BranchObservation::Unavailable,
@@ -3104,6 +3203,7 @@ fn an_idle_tick_with_no_event_rescans_nothing() {
             &no_locations,
             GlyphPartitionConfig {
                 active_path: None,
+                busy_paths: &std::collections::HashSet::new(),
                 active_print_unchanged: false,
                 gate_remote_scans: false,
                 now: started + elapsed,
@@ -3151,6 +3251,7 @@ fn partition_scans_only_rows_with_a_changed_fingerprint_before_safety() {
         &may_scan,
         GlyphPartitionConfig {
             active_path: None,
+            busy_paths: &no_changes,
             active_print_unchanged: false,
             gate_remote_scans: false,
             now,
@@ -3172,6 +3273,7 @@ fn partition_scans_only_rows_with_a_changed_fingerprint_before_safety() {
         &may_scan,
         GlyphPartitionConfig {
             active_path: None,
+            busy_paths: &no_changes,
             active_print_unchanged: false,
             gate_remote_scans: false,
             now,
@@ -3182,6 +3284,50 @@ fn partition_scans_only_rows_with_a_changed_fingerprint_before_safety() {
         },
     );
     assert_eq!(to_scan, vec![paths[7].clone()]);
+}
+
+#[test]
+fn offscreen_idle_waits_for_safety_while_visible_rows_keep_the_busy_cadence() {
+    use std::collections::{HashMap, HashSet};
+    use std::time::{Duration, Instant};
+
+    let now = Instant::now();
+    let quiet = "/worktrees/offscreen-idle".to_string();
+    let visible = "/worktrees/visible".to_string();
+    let paths = vec![quiet.clone(), visible.clone()];
+    let cached_at = now - Duration::from_secs(60);
+    let row = glyph_row(true, 0, 0, Some("main"), "/repo", 0, 0, None);
+    let cache = HashMap::from([
+        (quiet.clone(), (row.clone(), cached_at)),
+        (visible.clone(), (row, cached_at)),
+    ]);
+    let busy_paths = HashSet::from([visible.clone()]);
+    let ttls = crate::hydrate_tuning::glyph_ttls_from(
+        None,
+        None,
+        Duration::from_millis(300),
+        Duration::from_secs(5),
+    );
+    let (to_scan, reused, _) = partition_glyph_paths(
+        &paths,
+        &cache,
+        &HashMap::new(),
+        GlyphPartitionConfig {
+            active_path: None,
+            busy_paths: &busy_paths,
+            active_print_unchanged: false,
+            gate_remote_scans: false,
+            now,
+            ttls: &ttls,
+            since_active: &HashMap::new(),
+            fingerprint_changed: &HashSet::new(),
+            since_ref_move: None,
+        },
+    );
+
+    assert_eq!(to_scan, vec![visible]);
+    assert_eq!(reused.len(), 1);
+    assert_eq!(reused[0].0, quiet);
 }
 
 #[test]
@@ -3305,6 +3451,7 @@ fn idle_glyph_partition(
         &HashMap::new(),
         GlyphPartitionConfig {
             active_path: Some(&active),
+            busy_paths: &HashSet::new(),
             active_print_unchanged,
             gate_remote_scans: false,
             now,
@@ -3369,6 +3516,7 @@ fn idle_glyph_unchanged_flag_never_affects_background_rows() {
             &HashMap::new(),
             GlyphPartitionConfig {
                 active_path: Some(&active),
+                busy_paths: &HashSet::new(),
                 active_print_unchanged,
                 gate_remote_scans: false,
                 now,
@@ -3422,8 +3570,24 @@ fn across_skips_ci_cached_for_another_branch() {
 fn across_keeps_ci_cached_for_the_current_branch() {
     use thegn_core::store::{CacheStore, WorkspaceStore};
 
+    // A known provider context is required for a cached row to count as current.
+    let gh_bin = tempfile::tempdir().unwrap();
+    let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+    let repo = tempfile::tempdir().unwrap();
+    for args in [
+        &["init", "-q", "-b", "topic"][..],
+        &["remote", "add", "origin", "https://github.com/o/b.git"][..],
+    ] {
+        assert!(
+            ls_files_run_git(repo.path(), args)
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    let wt = repo.path().to_str().unwrap();
     let db = thegn_core::db::Db::open_memory().unwrap();
-    db.put_worktree("app/c", "/repo", "/wt/none", "topic", None, None)
+    db.put_worktree("app/c", "/repo", wt, "topic", None, None)
         .unwrap();
     let cache = serde_json::to_string(&thegn_core::ci::CiRunCache {
         runs: vec![thegn_core::ci::CiRun {
@@ -3431,14 +3595,14 @@ fn across_keeps_ci_cached_for_the_current_branch() {
             state: thegn_core::ci::CiState::Fail,
             ..Default::default()
         }],
-        context: String::new(),
+        context: "github:github.com/o/b#account:41".into(),
         ..Default::default()
     })
     .unwrap();
-    db.put_ci_cache("/wt/none", "topic", &cache).unwrap();
+    db.put_ci_cache(wt, "topic", &cache).unwrap();
     let rows = db.worktrees().unwrap();
     let observed = std::collections::HashMap::from([(
-        "/wt/none".to_string(),
+        wt.to_string(),
         crate::worktree_snapshot::BranchObservation::Branch("topic".into()),
     )]);
 
@@ -3456,15 +3620,54 @@ fn across_keeps_ci_cached_for_the_current_branch() {
 #[test]
 fn ls_files_nul_framed_keeps_a_newline_filename_once() {
     assert_eq!(
-        tracked_files_from_ls_files(b"a\nb\0c.rs\0", true),
+        tracked_files_from_ls_files(b"a\nb\0c.rs\0").unwrap(),
         vec!["a\nb", "c.rs"]
     );
 }
 
 #[test]
+fn ls_files_nul_parser_rejects_lossy_or_malformed_paths() {
+    for (output, expected) in [
+        (&b"path"[..], "truncated NUL-framed"),
+        (&b"a\0\0"[..], "empty path"),
+        (&b"a\0a\0"[..], "duplicate path"),
+        (&b"bad-\xff\0"[..], "non-UTF-8 path"),
+    ] {
+        let error = tracked_files_from_ls_files(output).unwrap_err().to_string();
+        assert!(error.contains(expected), "{output:?}: {error}");
+    }
+}
+
+#[test]
+fn ls_files_nul_parser_enforces_record_and_path_budgets() {
+    let long_path = vec![b'x'; MAX_TRACKED_FILE_PATH_BYTES + 1];
+    let mut long_record = long_path;
+    long_record.push(0);
+    assert!(
+        tracked_files_from_ls_files(&long_record)
+            .unwrap_err()
+            .to_string()
+            .contains("path exceeds")
+    );
+
+    // Distinct paths: a repeated one is refused as a duplicate first.
+    let mut too_many = Vec::new();
+    for index in 0..=MAX_TRACKED_FILE_RECORDS {
+        too_many.extend_from_slice(format!("p{index}").as_bytes());
+        too_many.push(0);
+    }
+    assert!(
+        tracked_files_from_ls_files(&too_many)
+            .unwrap_err()
+            .to_string()
+            .contains("too many paths")
+    );
+}
+
+#[test]
 fn ls_files_local_and_remote_argv_is_nul_framed() {
-    assert_eq!(ls_files_args(false), &["ls-files", "-z"]);
-    assert_eq!(ls_files_args(true), &["ls-files", "-z"]);
+    assert_eq!(ls_files_args(false), &["ls-files", "-z", "--deduplicate"]);
+    assert_eq!(ls_files_args(true), &["ls-files", "-z", "--deduplicate"]);
 }
 
 #[expect(
@@ -3509,7 +3712,7 @@ fn ls_files_real_git_lists_a_newline_filename_exactly() {
         "git ls-files failed: {:?}",
         listed.stderr
     );
-    let mut paths = tracked_files_from_ls_files(&listed.stdout, true);
+    let mut paths = tracked_files_from_ls_files(&listed.stdout).unwrap();
     paths.sort();
     assert_eq!(paths, vec!["a\nb", "é.txt"]);
 }
@@ -3676,4 +3879,10 @@ fn workspace_list_gives_the_sessions_own_fallback_its_root() {
     assert_eq!(app.3, "/r/app");
     let beta = list.iter().find(|w| w.0 == "beta").unwrap();
     assert_eq!(beta.3, "/r/beta");
+}
+#[test]
+fn my_work_branch_evidence_requires_a_matching_tracker_issue_key() {
+    assert!(super::branch_names_issue("the-3036-fix", "THE-3036"));
+    assert!(!super::branch_names_issue("release-2026.12", "RELEASE-2026"));
+    assert!(!super::branch_names_issue("the-3036-fix", "THE-3037"));
 }

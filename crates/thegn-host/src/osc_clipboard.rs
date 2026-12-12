@@ -1,5 +1,5 @@
-//! Bounded set-only OSC52 admission. Reads, empty/default selectors and clear
-//! forms are deliberately unsupported; see docs/help/daemon-and-sessions.md.
+//! Bounded OSC 52 scanner. Pane output is denied unless a caller has explicit
+//! clipboard-write consent; see docs/help/daemon-and-sessions.md.
 
 pub(crate) const MAX_DECODED: usize = 64 * 1024;
 pub(crate) const MAX_WIRE: usize = MAX_DECODED.div_ceil(3) * 4 + 9;
@@ -43,7 +43,13 @@ impl Clipboard {
         discarded
     }
 
-    pub fn feed(&mut self, input: &[u8]) {
+    /// Scan pane output, retaining a validated write only when the caller has
+    /// explicit consent to let that pane change the outer clipboard.
+    pub fn feed(&mut self, input: &[u8], allow_write: bool) {
+        if !allow_write {
+            self.reset();
+            return;
+        }
         for &byte in input {
             #[cfg(test)]
             {
@@ -242,12 +248,31 @@ mod tests {
                 wire.extend_from_slice(terminator);
                 for split in 0..=wire.len() {
                     let mut c = Clipboard::default();
-                    c.feed(&wire[..split]);
-                    c.feed(&wire[split..]);
+                    c.feed(&wire[..split], true);
+                    c.feed(&wire[split..], true);
                     assert_eq!(pending(&mut c), Some(wire.clone()));
                     assert_eq!(c.scanned, wire.len());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pane_clipboard_writes_require_explicit_consent() {
+        for wire in [
+            b"\x1b]52;c;U0VDUkVU\x07".as_slice(),
+            b"\x1b]52;p;U0VDUkVU\x1b\\".as_slice(),
+            b"\x1b]52;c;?\x07".as_slice(),
+        ] {
+            let mut clipboard = Clipboard::default();
+            clipboard.feed(wire, false);
+            assert!(!clipboard.has_pending());
+            let mut emitted = Vec::new();
+            assert!(!clipboard.submit(|bytes| {
+                emitted = bytes;
+                Ok(())
+            }));
+            assert!(emitted.is_empty());
         }
     }
     #[test]
@@ -267,9 +292,9 @@ mod tests {
             "52;c;YQ\x1bZ==",
         ] {
             let mut c = Clipboard::default();
-            c.feed(b"\x1b]52;c;eA==\x07");
+            c.feed(b"\x1b]52;c;eA==\x07", true);
             c.submit(Err);
-            c.feed(format!("\x1b]{body}\x07").as_bytes());
+            c.feed(format!("\x1b]{body}\x07").as_bytes(), true);
             assert_eq!(
                 pending(&mut c).as_deref(),
                 Some(b"\x1b]52;c;eA==\x07".as_slice()),
@@ -281,22 +306,22 @@ mod tests {
     #[test]
     fn refused_clipboard_set_reports_once_until_replaced_or_admitted() {
         let mut clipboard = Clipboard::default();
-        clipboard.feed(b"\x1b]52;c;eA==\x07");
+        clipboard.feed(b"\x1b]52;c;eA==\x07", true);
         assert!(clipboard.submit(Err));
         assert!(!clipboard.submit(Err));
         assert!(!clipboard.submit(|_| Ok(())));
 
-        clipboard.feed(b"\x1b]52;c;eQ==\x07");
+        clipboard.feed(b"\x1b]52;c;eQ==\x07", true);
         assert!(clipboard.submit(Err));
     }
     #[test]
     fn valid_replacement_is_latest_and_panes_are_isolated() {
         let mut a = Clipboard::default();
         let mut b = Clipboard::default();
-        a.feed(b"\x1b]52;c;eA==\x07");
+        a.feed(b"\x1b]52;c;eA==\x07", true);
         a.submit(Err);
-        a.feed(b"\x1b]52;c;eQ==\x07");
-        b.feed(b"\x1b]52;c;eg==\x07");
+        a.feed(b"\x1b]52;c;eQ==\x07", true);
+        b.feed(b"\x1b]52;c;eg==\x07", true);
         assert_eq!(
             pending(&mut a).as_deref(),
             Some(b"\x1b]52;c;eQ==\x07".as_slice())
@@ -313,30 +338,30 @@ mod tests {
         wire.extend_from_slice(b"AA==\x1b\\");
         let mut c = Clipboard::default();
         for byte in &wire {
-            c.feed(&[*byte]);
+            c.feed(&[*byte], true);
             assert!(c.partial.capacity() <= MAX_WIRE);
         }
         assert_eq!(pending(&mut c), Some(wire.clone()));
         assert_eq!(c.scanned, wire.len());
-        c.feed(b"\x1b]52;c;");
-        c.feed(&vec![b'A'; MAX_WIRE * 2]);
-        c.feed(b"\x1b");
-        c.feed(b"\\");
+        c.feed(b"\x1b]52;c;", true);
+        c.feed(&vec![b'A'; MAX_WIRE * 2], true);
+        c.feed(b"\x1b", true);
+        c.feed(b"\\", true);
         assert!(!c.has_pending());
         assert!(c.partial.is_empty());
-        c.feed(b"\x1b]52;c;eA==\x07");
+        c.feed(b"\x1b]52;c;eA==\x07", true);
         assert!(c.has_pending());
     }
     #[test]
     fn control_string_bodies_without_esc_are_inert_and_esc_aborts_them() {
         for kind in b"P_^X" {
             let mut c = Clipboard::default();
-            c.feed(&[0x1b, *kind]);
+            c.feed(&[0x1b, *kind], true);
             // OSC-looking text and BEL remain inert until ST; an ESC would
             // abort the control string and begin a new sequence.
-            c.feed(b"payload]52;c;eA==\x07more]52;c;eQ==\x07\x1b");
+            c.feed(b"payload]52;c;eA==\x07more]52;c;eQ==\x07\x1b", true);
             assert!(!c.has_pending());
-            c.feed(b"\\\x1b]52;c;eg==\x07");
+            c.feed(b"\\\x1b]52;c;eg==\x07", true);
             assert_eq!(
                 pending(&mut c).as_deref(),
                 Some(b"\x1b]52;c;eg==\x07".as_slice())
@@ -344,7 +369,7 @@ mod tests {
         }
 
         let mut c = Clipboard::default();
-        c.feed(b"\x1bPpayload\x1b]52;c;eA==\x07");
+        c.feed(b"\x1bPpayload\x1b]52;c;eA==\x07", true);
         assert_eq!(
             pending(&mut c).as_deref(),
             Some(b"\x1b]52;c;eA==\x07".as_slice())
@@ -355,12 +380,12 @@ mod tests {
     fn aborted_apc_does_not_hide_following_osc52() {
         for abort in [b"\x18".as_slice(), b"\x1b]".as_slice()] {
             let mut c = Clipboard::default();
-            c.feed(b"\x1b_payload");
-            c.feed(abort);
+            c.feed(b"\x1b_payload", true);
+            c.feed(abort, true);
             if abort == b"\x1b]" {
-                c.feed(b"52;c;eA==\x07");
+                c.feed(b"52;c;eA==\x07", true);
             } else {
-                c.feed(b"\x1b]52;c;eA==\x07");
+                c.feed(b"\x1b]52;c;eA==\x07", true);
             }
             assert_eq!(
                 pending(&mut c).as_deref(),
@@ -372,12 +397,12 @@ mod tests {
     #[test]
     fn barrier_discards_both_partial_and_refused_pending() {
         let mut c = Clipboard::default();
-        c.feed(b"\x1b]52;c;eA==\x07\x1b]52;c;");
+        c.feed(b"\x1b]52;c;eA==\x07\x1b]52;c;", true);
         c.submit(Err);
         c.reset();
-        c.feed(b"eQ==\x07");
+        c.feed(b"eQ==\x07", true);
         assert!(!c.has_pending());
-        c.feed(b"\x1b]52;c;eg==\x07");
+        c.feed(b"\x1b]52;c;eg==\x07", true);
         assert!(c.has_pending());
     }
 
@@ -386,15 +411,15 @@ mod tests {
         let mut c = Clipboard::default();
         assert!(!c.reset());
 
-        c.feed(b"\x1b]52;c;eA==\x07");
+        c.feed(b"\x1b]52;c;eA==\x07", true);
         c.submit(Err);
         assert!(c.reset());
 
-        c.feed(b"\x1b]52;c;eA==\x07");
+        c.feed(b"\x1b]52;c;eA==\x07", true);
         assert_eq!(pending(&mut c), Some(b"\x1b]52;c;eA==\x07".to_vec()));
         assert!(!c.reset());
 
-        c.feed(b"\x1b]52;c;");
+        c.feed(b"\x1b]52;c;", true);
         assert!(!c.reset());
     }
 }

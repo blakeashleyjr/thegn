@@ -4,21 +4,28 @@
 
 ### Requirement: macOS offers a rehearsed batteries-included artifact
 
-The macOS batteries artifact SHALL compose the Thegn binary, an explicitly
-selected terminal, Fira Code Nerd Font (or a documented equivalent), and a
-generated writable terminal configuration into one launcher/app flow. The
-launcher SHALL use THE-52's verified release binary, preserve existing terminal
-preferences, and pass a clean-host launch rehearsal before publication.
+The macOS app builder SHALL offer an explicit batteries mode that places the
+Thegn binary, explicitly supplied Alacritty executable, and Fira Code Nerd Font
+inside the app bundle. It SHALL generate Alacritty and Fontconfig configuration
+that references the bundled font, create the user's writable Alacritty config
+only when absent, and launch the bundled terminal without relying on PATH or a
+system font installation. Release packaging SHALL supply THE-52 verified
+inputs and pass a clean-host launch rehearsal before publication.
 
 #### Scenario: Finder launch uses bundled components
 
-- **WHEN** a user opens the batteries app on a clean supported macOS host
-- **THEN** its launcher starts the bundled/configured terminal with the
-  generated config and runs the verified Thegn binary without requiring prior
-  terminal or font installation
+- **WHEN** a user opens an app produced in batteries mode
+- **THEN** its launcher starts bundled Alacritty with a generated writable
+  config and exposes the bundled font and Thegn binary without requiring PATH
+  or a system font installation
 
 #### Scenario: Existing Alacritty config is preserved
 
 - **WHEN** the user already has an Alacritty configuration
 - **THEN** the artifact uses its own writable generated copy and does not
   overwrite the user's file
+
+#### Scenario: Existing per-app config is preserved
+
+- **WHEN** the user already has the generated per-app Alacritty config
+- **THEN** the launcher leaves that file unchanged

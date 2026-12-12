@@ -275,7 +275,6 @@ fn full_view(ctx: &SectionCtx, rows: &[thegn_core::db::MergeQueueRow]) -> Vec<Pa
             }
         }
     }
-
     out.extend(list_detail(
         Section::MergeQueue,
         &list_rows,
@@ -431,6 +430,7 @@ mod expiry_tests {
             error_detail: None,
             location: String::new(),
             agent_attempts: 0,
+            isolated: false,
         }
     }
 

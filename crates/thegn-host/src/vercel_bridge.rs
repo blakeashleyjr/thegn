@@ -144,7 +144,8 @@ fn only_vercel_env(cfg: &Config) -> Option<&EnvConfig> {
 fn refusal(id: &str, cfg: &Config) -> anyhow::Error {
     let names = vercel_env_names(cfg);
     anyhow!(
-        "vercel-exec: cannot tell which vercel env owns {id}; {} Vercel envs are configured ({})",
+        "vercel-exec: cannot tell which vercel env owns {id}; {} Vercel envs are configured ({}); \
+         bind the worktree with `thegn env set <name> --worktree <path>`",
         names.len(),
         names.join(", ")
     )
@@ -1152,6 +1153,29 @@ mod tests {
     }
 
     #[test]
+    fn env_pick_uses_owner_for_two_projects_sharing_a_token() {
+        let mut cfg = Config::default();
+        for (name, project) in [("vx-a", "project-a"), ("vx-b", "project-b")] {
+            let mut env = EnvConfig::default();
+            env.provider.provider = "vercel".into();
+            env.provider.api_key_env = "VERCEL_TOKEN".into();
+            env.provider.team_id = "team-shared".into();
+            env.provider.project_id = project.into();
+            cfg.env.insert(name.into(), env);
+        }
+
+        let names = vercel_env_names(&cfg);
+        let owner = pick_env(Some("vx-b"), &names).expect("ledger owner selects an env");
+        let selected = cfg.env.get(&owner).expect("selected env exists");
+        let other = cfg.env.get("vx-a").expect("other env exists");
+
+        assert_eq!(selected.provider.api_key_env, other.provider.api_key_env);
+        assert_eq!(selected.provider.team_id, other.provider.team_id);
+        assert_eq!(selected.provider.project_id, "project-b");
+        assert_eq!(other.provider.project_id, "project-a");
+    }
+
+    #[test]
     fn capture_mode_with_two_envs_and_no_owner_refuses() {
         let mut cfg = Config::default();
         for name in ["vx-a", "vx-b"] {
@@ -1164,6 +1188,10 @@ mod tests {
         let error = refusal("sb-1", &cfg).to_string();
         assert!(error.contains("sb-1"), "{error}");
         assert!(error.contains("vx-a") && error.contains("vx-b"), "{error}");
+        assert!(
+            error.contains("thegn env set <name> --worktree <path>"),
+            "{error}"
+        );
         assert!(
             !error.contains("token") && !error.contains("secret"),
             "{error}"
@@ -1217,11 +1245,27 @@ mod tests {
         let cfg = Config::default();
         let mut envc = EnvConfig::default();
         envc.provider.provider = "vercel".into();
+        assert_eq!(envc.provider.model_credentials, ModelCredentials::None);
         assert_eq!(upload_plan(&cfg, &envc), None);
         envc.provider.model_credentials = ModelCredentials::Upload;
         envc.sandbox.network_allow = Some(names(&["example.com"]));
         let plan = upload_plan(&cfg, &envc).expect("upload plans");
         assert_eq!(plan.user_domains, names(&["example.com"]));
         assert!(!plan.install_agents);
+    }
+
+    #[test]
+    fn vercel_help_discloses_the_default_and_upload_boundary() {
+        let help = include_str!("../../../docs/help/vercel-sandbox.md");
+        assert!(help.contains("On Vercel it defaults to `none`"));
+        assert!(help.contains("your own config explicitly opts in"));
+        assert!(help.contains("Only in a terminal pane or a headless session"));
+        assert!(
+            help.contains("| `upload` | copies your login file(s) into sandbox memory (tmpfs)")
+        );
+        assert!(help.contains("`thegn env down` stops or deletes the sandbox"));
+        assert!(
+            help.contains("The bridge removes its login directory when the terminal session ends")
+        );
     }
 }

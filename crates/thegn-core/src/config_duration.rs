@@ -6,7 +6,7 @@
 //! duration error. Consumers therefore enforce safe arithmetic independently;
 //! this module never turns one duration into whole-file default fallback.
 
-use schemars::schema::{RootSchema, Schema, SchemaObject, SingleOrVec};
+use crate::schema_compat::{RootSchema, Schema, SchemaObject, SingleOrVec};
 
 /// Validate only supported numeric duration ranges, ignoring unrelated legacy
 /// enum/type diagnostics. Explicit overlays reject newly introduced errors.
@@ -14,7 +14,7 @@ pub fn errors_for_config(cfg: &crate::config::Config) -> Vec<String> {
     match serde_json::to_value(cfg) {
         Ok(value) => {
             static SCHEMA: std::sync::OnceLock<RootSchema> = std::sync::OnceLock::new();
-            let root = SCHEMA.get_or_init(|| schemars::schema_for!(crate::config::Config));
+            let root = SCHEMA.get_or_init(RootSchema::for_type::<crate::config::Config>);
             let mut errors = Vec::new();
             walk(&root.schema, root, &value, "", &mut errors);
             errors.sort();
@@ -172,7 +172,7 @@ pub fn errors_for_str(body: &str) -> Vec<String> {
 }
 
 pub(crate) fn errors_for_value<T: schemars::JsonSchema>(value: &serde_json::Value) -> Vec<String> {
-    let root = schemars::schema_for!(T);
+    let root = RootSchema::for_type::<T>();
     let mut errors = Vec::new();
     walk(&root.schema, &root, value, "", &mut errors);
     errors.sort();
@@ -208,10 +208,13 @@ pub(crate) fn check_number(
             errors.push(format!("{path}: duration must be in 0..={maximum} in the field's documented units (got {value})"));
         }
     } else if value.is_null()
-        && obj
-            .instance_type
-            .as_ref()
-            .is_some_and(|types| !types.contains(&schemars::schema::InstanceType::Null))
+        && obj.instance_type.as_ref().is_some_and(|types| match types {
+            SingleOrVec::Single(crate::schema_compat::InstanceType::Null) => false,
+            SingleOrVec::Vec(types) => !types
+                .iter()
+                .any(|kind| matches!(kind, crate::schema_compat::InstanceType::Null)),
+            _ => true,
+        })
     {
         // serde_json represents a parsed floating NaN/Infinity as null. A
         // genuine optional duration includes Null in its schema and is valid.

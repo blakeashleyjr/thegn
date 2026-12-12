@@ -21,20 +21,77 @@ use sha2::{Digest, Sha256};
 
 pub mod fleet_cost;
 
-/// Compute a host-side dtach session id from the SSH destination and exact
+/// Compute a host-side dtach session id from the SSH connection and exact
 /// backend command. It is never derived from a remote environment variable;
-/// distinct worktrees and commands get distinct masters, while identical
-/// commands in one worktree still share a master (a known limit of this slice).
-fn dtach_session_id(host: &str, raw_command: &str) -> String {
+/// distinct SSH targets, worktrees and commands get distinct masters, while
+/// identical commands through the same target still share a master.
+fn dtach_session_id(ssh: &SshPlacement, raw_command: &str) -> String {
+    fn field(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+
     let mut hasher = Sha256::new();
-    hasher.update(host.as_bytes());
-    hasher.update([0]);
-    hasher.update(raw_command.as_bytes());
+    // Preserve sockets made by earlier releases for the default SSH target.
+    // Only customized connection targets need the expanded identity.
+    let default_target = ssh.port == 22
+        && ssh.ssh_config.is_none()
+        && ssh.jump_host.is_none()
+        && ssh.identity.is_none()
+        && ssh.extra_args.is_empty();
+    if default_target {
+        hasher.update(ssh.host.as_bytes());
+        hasher.update([0]);
+        hasher.update(raw_command.as_bytes());
+    } else {
+        field(&mut hasher, ssh.host.as_bytes());
+        field(&mut hasher, &ssh.port.to_be_bytes());
+        field(&mut hasher, &[u8::from(ssh.forward_agent)]);
+        field(
+            &mut hasher,
+            ssh.ssh_config.as_deref().unwrap_or("").as_bytes(),
+        );
+        field(
+            &mut hasher,
+            ssh.jump_host.as_deref().unwrap_or("").as_bytes(),
+        );
+        field(
+            &mut hasher,
+            ssh.identity.as_deref().unwrap_or("").as_bytes(),
+        );
+        for arg in &ssh.extra_args {
+            field(&mut hasher, arg.as_bytes());
+        }
+        field(&mut hasher, raw_command.as_bytes());
+    }
     let digest = hasher.finalize();
     digest[..16]
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// Warning printed when an SSH pane cannot launch because the host has no
+/// usable dtach (missing, or its socket dir can't be made safe).
+pub fn dtach_missing_warning() -> &'static str {
+    concat!(
+        "thegn: refusing to start this ssh pane: no usable dtach on this host. ",
+        "Install dtach (brew install dtach / apt install dtach), or install mosh-server ",
+        "and use mosh transport to keep it alive."
+    )
+}
+
+/// Build the remote `sh -lc` script: dtach when present, else refuse a plain
+/// SSH launch. Mosh keeps its own session alive, so its successful path does
+/// not need dtach. A fallback from mosh to SSH uses this refusal path.
+fn remote_launch_script(kind: TransportKind, session_id: &str, raw: &str) -> String {
+    let fallback = match kind {
+        TransportKind::Ssh => format!("printf '%s\\n' '{}' >&2; exit 125", dtach_missing_warning()),
+        TransportKind::Mosh => format!("exec {raw}"),
+    };
+    format!(
+        "if command -v dtach >/dev/null 2>&1 && d=\"${{XDG_RUNTIME_DIR:-$HOME/.cache}}/thegn/dtach\" && (umask 077; mkdir -p \"$d\") && [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ -O \"$d\" ] && chmod 700 \"$d\"; then exec dtach -A \"$d/{session_id}\" -E -z -r winch {raw}; else {fallback}; fi"
+    )
 }
 
 /// Interactive-pane transport for an SSH placement. The control plane always
@@ -44,6 +101,109 @@ fn dtach_session_id(host: &str, raw_command: &str) -> String {
 pub enum TransportKind {
     Ssh,
     Mosh,
+}
+
+/// Prefix of every notice the mosh pane wrapper prints before falling back to
+/// ssh, so crash reporting can skip them and name the real error instead.
+pub const MOSH_NOTICE_PREFIX: &str = "thegn: mosh";
+
+/// Shown when the remote host has no `mosh-server`; names the fix.
+pub const MOSH_SERVER_MISSING_NOTICE: &str = "thegn: mosh-server is not installed on the remote \
+     host; install mosh there (Debian/Ubuntu: apt install mosh; Fedora: dnf install mosh; \
+     macOS: brew install mosh; Nix: nixpkgs#mosh) or set transport = \"ssh\". Continuing over ssh.";
+
+/// Shown when mosh's ssh bootstrap never got a server startup message.
+pub const MOSH_STARTUP_FAILED_NOTICE: &str =
+    "thegn: mosh could not start a server on the remote host; continuing over ssh.";
+
+/// Case-insensitive stderr markers of a missing remote `mosh-server` (bash,
+/// dash and zsh wordings).
+const MOSH_SERVER_MISSING_MARKERS: &[&str] = &[
+    "mosh-server: command not found",
+    "mosh-server: not found",
+    "command not found: mosh-server",
+];
+
+/// Case-insensitive stderr marker of any failed mosh bootstrap.
+const MOSH_STARTUP_FAILED_MARKERS: &[&str] = &["did not find mosh server startup message"];
+
+/// Why a mosh pane exited non-zero, from its captured stderr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoshFailure {
+    /// The remote host has no `mosh-server`.
+    ServerMissing,
+    /// The ssh bootstrap ran but mosh-server never reported a session.
+    StartupFailed,
+    /// Anything else (including a session that ended badly) — no fallback.
+    Other,
+}
+
+/// Classify mosh's stderr. The pane wrapper script (`mosh_fallback_script`)
+/// greps for the same markers; this is its pure, unit-tested mirror.
+pub fn classify_mosh_failure(stderr: &str) -> MoshFailure {
+    let lower = stderr.to_ascii_lowercase();
+    let hit = |markers: &[&str]| markers.iter().any(|m| lower.contains(m));
+    if hit(MOSH_SERVER_MISSING_MARKERS) {
+        MoshFailure::ServerMissing
+    } else if hit(MOSH_STARTUP_FAILED_MARKERS) {
+        MoshFailure::StartupFailed
+    } else {
+        MoshFailure::Other
+    }
+}
+
+/// The one-line notice printed before the ssh fallback, or `None` when the
+/// failure does not fall back (the pane exits with mosh's own status).
+pub fn mosh_fallback_notice(failure: MoshFailure) -> Option<&'static str> {
+    match failure {
+        MoshFailure::ServerMissing => Some(MOSH_SERVER_MISSING_NOTICE),
+        MoshFailure::StartupFailed => Some(MOSH_STARTUP_FAILED_NOTICE),
+        MoshFailure::Other => None,
+    }
+}
+
+/// Whether a mosh pane that exited (`exit_ok`) with `stderr` re-runs over ssh:
+/// only when mosh never started a session, so a real session that ended is not
+/// silently replaced by a fresh ssh shell.
+pub fn mosh_falls_back_to_ssh(exit_ok: bool, stderr: &str) -> bool {
+    !exit_ok && mosh_fallback_notice(classify_mosh_failure(stderr)).is_some()
+}
+
+/// Local `sh -c` body wrapping a mosh pane (the mosh argv is `"$@"`): capture
+/// mosh's stderr, and when mosh could not start on the remote host replay that
+/// diagnostic, print one notice line and `exec` the plain-ssh pane instead.
+/// Mirrors [`mosh_falls_back_to_ssh`].
+fn mosh_fallback_script(ssh_fallback: &[String]) -> String {
+    let greps = |markers: &[&str]| {
+        markers
+            .iter()
+            .map(|m| format!("-e {}", util::sh_quote(m)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    format!(
+        "f=$(mktemp \"${{TMPDIR:-/tmp}}/thegn-mosh.XXXXXX\" 2>/dev/null) || exec \"$@\"\n\
+         trap 'rm -f \"$f\"' EXIT\n\
+         trap 'exit 129' HUP\n\
+         trap 'exit 130' INT\n\
+         trap 'exit 143' TERM\n\
+         \"$@\" 2>\"$f\"\n\
+         rc=$?\n\
+         [ \"$rc\" -eq 0 ] && exit 0\n\
+         cat \"$f\" >&2\n\
+         if grep -qiF {missing} \"$f\"; then n={missing_notice}\n\
+         elif grep -qiF {startup} \"$f\"; then n={startup_notice}\n\
+         else exit \"$rc\"; fi\n\
+         rm -f \"$f\"\n\
+         trap - EXIT\n\
+         printf '%s\\n' \"$n\" >&2\n\
+         exec {fallback}\n",
+        missing = greps(MOSH_SERVER_MISSING_MARKERS),
+        startup = greps(MOSH_STARTUP_FAILED_MARKERS),
+        missing_notice = util::sh_quote(MOSH_SERVER_MISSING_NOTICE),
+        startup_notice = util::sh_quote(MOSH_STARTUP_FAILED_NOTICE),
+        fallback = util::sh_join(ssh_fallback),
+    )
 }
 
 /// Outcome of a runtime (container-backend) presence probe. `Present`/`Absent`
@@ -150,17 +310,23 @@ impl SshPlacement {
         // -A: attach or create. -E: disable the detach character. -z: disable
         // suspend. -r winch: redraw on window-size changes.
 
-        // Build the remote command: dtach (if present) else raw backend
+        // Build the remote command with this transport's persistence behavior.
         let raw = util::sh_join(backend_argv);
-        let session_id = dtach_session_id(&self.host, &raw);
-        let remote_cmd = format!(
-            "if command -v dtach >/dev/null 2>&1 && d=\"${{XDG_RUNTIME_DIR:-$HOME/.cache}}/thegn/dtach\" && (umask 077; mkdir -p \"$d\") && [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ -O \"$d\" ] && chmod 700 \"$d\"; then exec dtach -A \"$d/{session_id}\" -E -z -r winch {raw}; else exec {raw}; fi"
-        );
+        let session_id = dtach_session_id(self, &raw);
+        let remote_cmd = remote_launch_script(self.kind, &session_id, &raw);
 
         match self.kind {
             TransportKind::Mosh => {
                 let ssh = util::sh_join(&self.ssh_base(false));
+                let ssh_remote_cmd = remote_launch_script(TransportKind::Ssh, &session_id, &raw);
+                // The mosh argv rides as the wrapper's positional args ("$@"),
+                // so it stays a contiguous suffix ending in the remote command.
+                let fallback = self.ssh_tty_argv(&ssh_remote_cmd);
                 vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    mosh_fallback_script(&fallback),
+                    "thegn-mosh".into(),
                     "mosh".into(),
                     format!("--ssh={ssh}"),
                     self.host.clone(),
@@ -170,25 +336,29 @@ impl SshPlacement {
                     remote_cmd,
                 ]
             }
-            TransportKind::Ssh => {
-                let mut v = self.ssh_base(false);
-                v.push("-t".into());
-                v.push(self.host.clone());
-                v.push("--".into());
-                // ssh appends the remaining argv space-joined and hands the
-                // RESULT to the remote login shell — it does NOT re-quote. So a
-                // multi-word `if…then…fi` script must be ONE pre-quoted arg,
-                // else the remote shell re-parses it ("syntax error near
-                // `then`"). sh_join quotes `/bin/sh -lc <script>` as one word —
-                // matching how `control_wrap` passes control-plane commands.
-                v.push(util::sh_join(&[
-                    "/bin/sh".to_string(),
-                    "-lc".to_string(),
-                    remote_cmd,
-                ]));
-                v
-            }
+            TransportKind::Ssh => self.ssh_tty_argv(&remote_cmd),
         }
+    }
+
+    /// `ssh -t host -- /bin/sh -lc <remote_cmd>`: the plain-ssh interactive pane,
+    /// also the fallback when mosh cannot start on the remote host.
+    fn ssh_tty_argv(&self, remote_cmd: &str) -> Vec<String> {
+        let mut v = self.ssh_base(false);
+        v.push("-t".into());
+        v.push(self.host.clone());
+        v.push("--".into());
+        // ssh appends the remaining argv space-joined and hands the RESULT to
+        // the remote login shell — it does NOT re-quote. So a multi-word
+        // `if…then…fi` script must be ONE pre-quoted arg, else the remote shell
+        // re-parses it ("syntax error near `then`"). sh_join quotes
+        // `/bin/sh -lc <script>` as one word — matching how `control_wrap`
+        // passes control-plane commands.
+        v.push(util::sh_join(&[
+            "/bin/sh".to_string(),
+            "-lc".to_string(),
+            remote_cmd.to_string(),
+        ]));
+        v
     }
 
     /// Wrap an argv for a non-interactive control-plane call (always ssh batch).
@@ -378,6 +548,28 @@ pub struct ProviderPlacement {
     pub down_command: Vec<String>,
 }
 
+/// A typed reason a placement cannot provide the requested transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportRefusal {
+    AgentOnly { environment: String },
+    MissingProviderTransport { provider: String, id: String },
+}
+
+impl std::fmt::Display for TransportRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AgentOnly { environment } => write!(
+                f,
+                "{environment} runs cloud workers only; use `thegn worker spawn --env {environment}`"
+            ),
+            Self::MissingProviderTransport { provider, id } => write!(
+                f,
+                "provider env `{provider}:{id}` has no remote exec transport (no exec_command and no built-in bridge)"
+            ),
+        }
+    }
+}
+
 impl ProviderPlacement {
     /// Whether this placement can actually reach its sandbox: BOTH the
     /// interactive and control prefixes are non-empty. An empty prefix would
@@ -402,6 +594,10 @@ pub enum Placement {
     Ssh(SshPlacement),
     K8s(K8sPlacement),
     Provider(ProviderPlacement),
+    AgentOnly {
+        provider: String,
+        environment: String,
+    },
 }
 
 impl Placement {
@@ -415,7 +611,7 @@ impl Placement {
     /// means the placement degraded to the host (provider unavailable +
     /// failover). Unlike ssh/k8s, a provider never keeps content local.
     pub fn is_provider(&self) -> bool {
-        matches!(self, Placement::Provider(_))
+        matches!(self, Placement::Provider(_) | Placement::AgentOnly { .. })
     }
 
     /// Whether a non-interactive control call forwards its stdin to the
@@ -424,17 +620,19 @@ impl Placement {
         matches!(self, Placement::Ssh(_) | Placement::K8s(_))
     }
 
-    /// Why this placement must not launch anything, if it can't reach its
-    /// target: a provider placement with no remote exec transport (empty
-    /// interactive or control prefix — `daytona`/`custom` with no
-    /// `exec_command`). Wrapping argv for it would run `/bin/sh` on the HOST,
-    /// so callers fail closed on `Some`. `None` for every other placement.
-    pub fn transport_refusal(&self) -> Option<String> {
+    /// Why this placement cannot provide shell transport. Callers must refuse
+    /// before provisioning, process spawning, or network I/O.
+    pub fn transport_refusal(&self) -> Option<TransportRefusal> {
         match self {
-            Placement::Provider(p) if !p.has_transport() => Some(format!(
-                "provider env `{}:{}` has no remote exec transport (no exec_command and no built-in bridge)",
-                p.provider, p.id
-            )),
+            Placement::Provider(p) if !p.has_transport() => {
+                Some(TransportRefusal::MissingProviderTransport {
+                    provider: p.provider.clone(),
+                    id: p.id.clone(),
+                })
+            }
+            Placement::AgentOnly { environment, .. } => Some(TransportRefusal::AgentOnly {
+                environment: environment.clone(),
+            }),
             _ => None,
         }
     }
@@ -451,6 +649,7 @@ impl Placement {
             },
             Placement::K8s(_) => "k8s".into(),
             Placement::Provider(p) => p.provider.clone(),
+            Placement::AgentOnly { provider, .. } => provider.clone(),
         }
     }
 
@@ -467,6 +666,7 @@ impl Placement {
                 None => format!("k8s:{}", k.pod),
             },
             Placement::Provider(p) => format!("{}:{}", p.provider, p.id),
+            Placement::AgentOnly { environment, .. } => environment.clone(),
         }
     }
 
@@ -477,6 +677,7 @@ impl Placement {
             Placement::Ssh(s) => s.interactive_wrap(backend_argv),
             Placement::K8s(k) => k.exec_wrap(backend_argv, true),
             Placement::Provider(p) => ProviderPlacement::wrap(&p.interactive_prefix, backend_argv),
+            Placement::AgentOnly { .. } => Vec::new(),
         }
     }
 
@@ -488,6 +689,7 @@ impl Placement {
             Placement::Ssh(s) => s.control_wrap(argv),
             Placement::K8s(k) => k.exec_wrap(argv, false),
             Placement::Provider(p) => ProviderPlacement::wrap(&p.control_prefix, argv),
+            Placement::AgentOnly { .. } => Vec::new(),
         }
     }
 
@@ -524,6 +726,9 @@ impl Placement {
     /// Subprocess seam (cov_ignore); the decision logic lives in the pure,
     /// unit-tested `classify_probe`.
     pub fn probe_runtime(&self, bin: &str) -> RuntimeProbe {
+        if matches!(self, Placement::AgentOnly { .. }) {
+            return RuntimeProbe::Unreachable;
+        }
         match self {
             Placement::Local => {
                 if util::have(bin) {
@@ -572,6 +777,10 @@ impl Placement {
     /// errors are returned so the caller can surface them without blocking.
     pub fn ensure(&self) -> Result<(), String> {
         match self {
+            Placement::AgentOnly { .. } => Err(self.transport_refusal().map_or_else(
+                || "agent-only placement has no process transport".to_string(),
+                |refusal| refusal.to_string(),
+            )),
             Placement::K8s(k) => {
                 if let Some(argv) = k.ensure_argv() {
                     // `run` errors if the pod already exists — tolerate that, the
@@ -589,6 +798,10 @@ impl Placement {
     /// provider: run its `down_command`).
     pub fn teardown(&self) -> Result<(), String> {
         match self {
+            Placement::AgentOnly { .. } => Err(self.transport_refusal().map_or_else(
+                || "agent-only placement has no process transport".to_string(),
+                |refusal| refusal.to_string(),
+            )),
             Placement::K8s(k) => run_argv(&k.teardown_argv()),
             Placement::Provider(p) if !p.down_command.is_empty() => run_argv(&p.down_command),
             _ => Ok(()),
@@ -652,6 +865,7 @@ mod tests {
                 ..Default::default()
             };
             let p = crate::envbuild::build_env_placement(
+                "test",
                 &envc,
                 &sb,
                 &loc,
@@ -661,7 +875,7 @@ mod tests {
             assert!(p.is_provider(), "{kind}: provider placement expected");
             if let Some(reason) = p.transport_refusal() {
                 assert!(
-                    reason.contains("no remote exec transport"),
+                    reason.to_string().contains("no remote exec transport"),
                     "{kind}: {reason}"
                 );
                 continue;
@@ -699,7 +913,7 @@ mod tests {
         let r = provider(&[], &["x", "--"])
             .transport_refusal()
             .expect("empty interactive");
-        assert!(r.contains("`daytona:dev`"), "{r}");
+        assert!(r.to_string().contains("`daytona:dev`"), "{r}");
         assert!(provider(&["x", "--"], &[]).transport_refusal().is_some());
         assert!(provider(&[], &[]).transport_refusal().is_some());
         assert!(Placement::Local.transport_refusal().is_none());
@@ -713,6 +927,25 @@ mod tests {
             .transport_refusal()
             .is_none()
         );
+    }
+
+    #[test]
+    fn agent_only_transport_refusal_is_exact_and_starts_no_process() {
+        let placement = Placement::AgentOnly {
+            provider: "claude-cloud".into(),
+            environment: "cloud-dev".into(),
+        };
+        let refusal = placement.transport_refusal().expect("agent-only refusal");
+        assert_eq!(
+            refusal.to_string(),
+            "cloud-dev runs cloud workers only; use `thegn worker spawn --env cloud-dev`"
+        );
+        assert!(placement.interactive_argv(&["sh".into()]).is_empty());
+        assert!(placement.control_argv(&["true".into()]).is_empty());
+        assert_eq!(placement.probe_runtime("sh"), RuntimeProbe::Unreachable);
+        assert!(placement.ensure().is_err());
+        assert!(placement.teardown().is_err());
+        assert!(placement.port_forward_argv("8080").is_none());
     }
 
     #[test]
@@ -813,10 +1046,11 @@ mod tests {
         assert!(out.last().unwrap().starts_with("/bin/sh -lc "));
 
         let raw = util::sh_join(&argv);
-        let session_id = dtach_session_id("dev@box", &raw);
-        let remote_cmd = format!(
-            "if command -v dtach >/dev/null 2>&1 && d=\"${{XDG_RUNTIME_DIR:-$HOME/.cache}}/thegn/dtach\" && (umask 077; mkdir -p \"$d\") && [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ -O \"$d\" ] && chmod 700 \"$d\"; then exec dtach -A \"$d/{session_id}\" -E -z -r winch {raw}; else exec {raw}; fi"
+        let session_id = dtach_session_id(
+            &SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Ssh),
+            &raw,
         );
+        let remote_cmd = remote_launch_script(TransportKind::Ssh, &session_id, &raw);
         let expected = util::sh_join(&["/bin/sh".to_string(), "-lc".to_string(), remote_cmd]);
         assert_eq!(out[out.len() - 1], expected);
         // Plain target adds no -F/-J/-i.
@@ -825,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn interactive_wrap_includes_dtach_fallback() {
+    fn interactive_wrap_refuses_ssh_without_usable_dtach() {
         let p = Placement::Ssh(SshPlacement::plain(
             "dev@box".into(),
             22,
@@ -838,11 +1072,131 @@ mod tests {
 
         // Assert the dtach command is well-formed
         assert!(cmd.contains("if command -v dtach"));
-        assert!(cmd.contains("exec dtach -A \"$d/"));
         assert!(cmd.contains("-E -z -r winch"));
-        // Assert the raw command is in both the dtach execution and the fallback
-        assert!(cmd.contains("exec echo hello"));
-        assert!(cmd.contains("; else exec echo hello; fi"));
+        // The command only runs inside dtach. The no-dtach branch warns and
+        // exits, so detaching can never silently lose the remote shell.
+        assert!(cmd.contains("exec dtach -A"));
+        // The pane command is the script re-quoted as one `sh -lc` argument, so
+        // single quotes inside it appear escaped; assert the refusal branch on the
+        // unquoted script and that the pane command is exactly its quoting.
+        let raw = util::sh_join(&argv);
+        let ssh = SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Ssh);
+        let script = remote_launch_script(TransportKind::Ssh, &dtach_session_id(&ssh, &raw), &raw);
+        assert!(script.contains("; else printf '%s\\n' 'thegn: refusing to start this ssh pane"));
+        assert!(script.contains("; exit 125; fi"));
+        assert!(!script.contains("else exec echo hello"));
+        assert_eq!(
+            *cmd,
+            util::sh_join(&["/bin/sh".to_string(), "-lc".to_string(), script])
+        );
+    }
+
+    #[test]
+    fn ssh_without_dtach_warns_and_refuses_to_run_remote_command() {
+        let raw = "printf 'remote command ran\\n'";
+        let script = remote_launch_script(TransportKind::Ssh, "test-session", raw);
+        let Some(shell) = crate::util::which_path("sh") else {
+            return;
+        };
+        let output = std::process::Command::new(shell)
+            .arg("-c")
+            .arg(script)
+            .env("PATH", "")
+            .output()
+            .expect("run fake remote launch script");
+        assert_eq!(output.status.code(), Some(125));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("no usable dtach"), "{stderr}");
+        assert!(stderr.contains("install mosh-server"), "{stderr}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("remote command ran"));
+    }
+
+    #[test]
+    fn mosh_ssh_fallback_warns_and_refuses_without_dtach() {
+        let Some(shell) = crate::util::which_path("sh") else {
+            return;
+        };
+        let Some(chmod) = crate::util::which_path("chmod") else {
+            return;
+        };
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let fake_bin = std::env::temp_dir().join(format!("thegn-mosh-fallback-{id}"));
+        if std::fs::create_dir(&fake_bin).is_err() {
+            return;
+        }
+        let mosh = fake_bin.join("mosh");
+        let ssh = fake_bin.join("ssh");
+        let write_fake = |path: &std::path::Path, body: &str| {
+            std::fs::write(path, body).and_then(|()| {
+                std::process::Command::new(&chmod)
+                    .arg("700")
+                    .arg(path)
+                    .status()
+                    .and_then(|status| {
+                        if status.success() {
+                            Ok(())
+                        } else {
+                            Err(std::io::Error::other("chmod failed"))
+                        }
+                    })
+            })
+        };
+        let mosh_script = concat!(
+            "#!/bin/sh\n",
+            "printf '%s\\n' 'mosh-server: command not found' >&2\n",
+            "exit 1\n",
+        );
+        let ssh_script = concat!(
+            "#!/bin/sh\n",
+            "while [ \"$1\" != -- ] && [ $# -gt 0 ]; do shift; done\n",
+            "[ $# -gt 0 ] && shift\n",
+            "PATH=''\n",
+            "export PATH\n",
+            "# Decode ssh's single remote command argument, then run the remote\n",
+            "# script without a login shell that could source host startup files.\n",
+            "remote_command=$1\n",
+            "exec /bin/sh -c \"$remote_command\"\n",
+        );
+        if write_fake(&mosh, mosh_script).is_err() || write_fake(&ssh, ssh_script).is_err() {
+            std::fs::remove_dir_all(&fake_bin).expect("remove fake SSH tools");
+            return;
+        }
+
+        let placement = SshPlacement::plain("example-host".into(), 22, false, TransportKind::Mosh);
+        let argv = Placement::Ssh(placement)
+            .interactive_argv(&["printf".into(), "remote backend ran".into()]);
+        let output = std::process::Command::new(shell)
+            .arg("-c")
+            .arg(&argv[2])
+            .args(&argv[3..])
+            .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+            .output();
+        std::fs::remove_dir_all(&fake_bin).expect("remove fake SSH tools");
+        let output = output.expect("run fake mosh and SSH launch");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(125), "{stderr}");
+        assert!(stderr.contains(MOSH_SERVER_MISSING_NOTICE), "{stderr}");
+        assert!(stderr.contains("no usable dtach"), "{stderr}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("remote backend ran"));
+    }
+
+    #[test]
+    fn warning_text_names_the_fix() {
+        let w = dtach_missing_warning();
+        assert!(w.contains("brew install dtach"));
+        assert!(w.contains("apt install dtach"));
+        assert!(w.contains("install mosh-server and use mosh transport"));
+        assert!(!w.contains('\''), "must stay safe inside single quotes");
+    }
+
+    #[test]
+    fn mosh_fallback_has_no_warning() {
+        let s = remote_launch_script(TransportKind::Mosh, "id", "echo hi");
+        assert!(s.contains("; else exec echo hi; fi"));
+        assert!(!s.contains("no usable dtach"));
     }
 
     #[test]
@@ -863,7 +1217,10 @@ mod tests {
         let command = placement.interactive_argv(&argv);
         let remote = command.last().unwrap();
 
-        assert!(remote.contains("$d/c7502a83e59a8b5c8c0554f0972505b4"));
+        let ssh = SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Mosh);
+        let session_id = dtach_session_id(&ssh, &util::sh_join(&argv));
+        assert_eq!(session_id, "c7502a83e59a8b5c8c0554f0972505b4");
+        assert!(remote.contains(&format!("$d/{session_id}")));
         assert!(remote.contains("XDG_RUNTIME_DIR"));
         assert!(remote.contains("[ ! -L \"$d\" ]") && remote.contains("[ -O \"$d\" ]"));
         assert!(remote.contains("chmod 700 \"$d\""));
@@ -888,11 +1245,27 @@ mod tests {
             "thegn-b".into(),
             "sh".into(),
         ]);
-        let id = dtach_session_id("dev@box", &command_a);
+        let ssh = SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Ssh);
+        let id = dtach_session_id(&ssh, &command_a);
 
-        assert_ne!(id, dtach_session_id("dev@box", &command_b));
-        assert_ne!(id, dtach_session_id("other@box", &command_a));
-        assert_eq!(id, dtach_session_id("dev@box", &command_a));
+        assert_ne!(id, dtach_session_id(&ssh, &command_b));
+        let other_host = SshPlacement::plain("other@box".into(), 22, true, TransportKind::Ssh);
+        assert_ne!(id, dtach_session_id(&other_host, &command_a));
+        let other_port = SshPlacement::plain("dev@box".into(), 2222, true, TransportKind::Ssh);
+        assert_ne!(id, dtach_session_id(&other_port, &command_a));
+        let mut other_config = ssh.clone();
+        other_config.ssh_config = Some("/tmp/thegn-ssh.conf".into());
+        assert_ne!(id, dtach_session_id(&other_config, &command_a));
+        let mut other_jump = ssh.clone();
+        other_jump.jump_host = Some("bastion".into());
+        assert_ne!(id, dtach_session_id(&other_jump, &command_a));
+        let mut other_identity = ssh.clone();
+        other_identity.identity = Some("/tmp/key".into());
+        assert_ne!(id, dtach_session_id(&other_identity, &command_a));
+        let mut other_args = ssh.clone();
+        other_args.extra_args.push("-oProxyCommand=proxy".into());
+        assert_ne!(id, dtach_session_id(&other_args, &command_a));
+        assert_eq!(id, dtach_session_id(&ssh, &command_a));
     }
 
     #[test]
@@ -912,7 +1285,8 @@ mod tests {
         ));
         let command = placement.interactive_argv(&argv);
         let remote = command.last().unwrap();
-        let session_id = dtach_session_id("dev@box", &raw);
+        let ssh = SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Mosh);
+        let session_id = dtach_session_id(&ssh, &raw);
 
         assert!(remote.contains(&format!("$d/{session_id}")));
         assert!(
@@ -957,12 +1331,106 @@ mod tests {
             TransportKind::Mosh,
         ));
         let out = p.interactive_argv(&["echo".into(), "hi".into()]);
-        assert_eq!(out[0], "mosh");
-        assert!(out[1].starts_with("--ssh="));
+        // A local `sh -c` fallback wrapper carries the mosh argv as "$@".
+        assert_eq!(out[0], "/bin/sh");
+        assert_eq!(out[1], "-c");
+        assert_eq!(out[3], "thegn-mosh");
+        let mosh = &out[4..];
+        assert_eq!(mosh[0], "mosh");
+        assert!(mosh[1].starts_with("--ssh="));
         // Non-default port is carried into the inner ssh.
-        assert!(out[1].contains("-p"));
-        assert!(out[1].contains("2222"));
-        assert_eq!(out[2], "h");
+        assert!(mosh[1].contains("-p"));
+        assert!(mosh[1].contains("2222"));
+        assert_eq!(mosh[2], "h");
+    }
+
+    #[test]
+    fn mosh_wrapper_falls_back_to_the_ssh_pane_with_a_notice() {
+        let s = SshPlacement::plain("h".into(), 22, false, TransportKind::Mosh);
+        let out = Placement::Ssh(s.clone()).interactive_argv(&["echo".into(), "hi".into()]);
+        let script = &out[2];
+        let raw = util::sh_join(&["echo".into(), "hi".into()]);
+        let ssh_remote =
+            remote_launch_script(TransportKind::Ssh, &dtach_session_id(&s, &raw), &raw);
+        // The fallback is the plain-ssh pane with SSH persistence refusal.
+        let ssh = util::sh_join(&s.ssh_tty_argv(&ssh_remote));
+        assert!(script.contains(&format!("exec {ssh}\n")), "{script}");
+        assert!(ssh_remote.contains("exit 125"));
+        assert!(!ssh_remote.contains("else exec echo hi"));
+        assert!(ssh.contains(" -t h -- "), "{ssh}");
+        // stderr is captured, replayed, and the notices are the shared constants.
+        assert!(script.contains("\"$@\" 2>\"$f\""), "{script}");
+        assert!(script.contains("cat \"$f\" >&2"), "{script}");
+        assert!(script.contains(&util::sh_quote(MOSH_SERVER_MISSING_NOTICE)));
+        assert!(script.contains(&util::sh_quote(MOSH_STARTUP_FAILED_NOTICE)));
+        for m in MOSH_SERVER_MISSING_MARKERS
+            .iter()
+            .chain(MOSH_STARTUP_FAILED_MARKERS)
+        {
+            assert!(script.contains(&util::sh_quote(m)), "marker {m}: {script}");
+        }
+        // Any other failure keeps mosh's own exit status (no fallback).
+        assert!(script.contains("else exit \"$rc\"; fi"), "{script}");
+    }
+
+    #[test]
+    fn mosh_failure_classification_covers_shell_wordings() {
+        for stderr in [
+            "bash: mosh-server: command not found\n\
+             /usr/bin/mosh: Did not find mosh server startup message.",
+            "sh: 1: mosh-server: not found",
+            "zsh:1: command not found: mosh-server",
+            "BASH: MOSH-SERVER: COMMAND NOT FOUND",
+        ] {
+            assert_eq!(
+                classify_mosh_failure(stderr),
+                MoshFailure::ServerMissing,
+                "{stderr}"
+            );
+        }
+        assert_eq!(
+            classify_mosh_failure(
+                "ssh: connect to host h port 22: Connection refused\n\
+                 /usr/bin/mosh: Did not find mosh server startup message."
+            ),
+            MoshFailure::StartupFailed
+        );
+        assert_eq!(
+            classify_mosh_failure("mosh: Nothing received from server on UDP port 60001."),
+            MoshFailure::Other
+        );
+        assert_eq!(classify_mosh_failure(""), MoshFailure::Other);
+    }
+
+    #[test]
+    fn mosh_falls_back_only_when_no_session_started() {
+        let missing = "bash: mosh-server: command not found";
+        assert!(mosh_falls_back_to_ssh(false, missing));
+        assert!(mosh_falls_back_to_ssh(
+            false,
+            "Did not find mosh server startup message"
+        ));
+        // A clean exit never falls back, even with a stale marker in stderr.
+        assert!(!mosh_falls_back_to_ssh(true, missing));
+        // A session that ended badly exits with mosh's status instead.
+        assert!(!mosh_falls_back_to_ssh(
+            false,
+            "mosh-client: connection lost"
+        ));
+    }
+
+    #[test]
+    fn mosh_fallback_notice_names_the_fix() {
+        let missing = mosh_fallback_notice(MoshFailure::ServerMissing).unwrap();
+        assert!(missing.starts_with(MOSH_NOTICE_PREFIX));
+        assert!(missing.contains("install mosh"), "{missing}");
+        assert!(missing.contains("transport = \"ssh\""), "{missing}");
+        assert!(missing.ends_with("Continuing over ssh."), "{missing}");
+        assert!(!missing.contains('\n'), "one line: {missing}");
+        let startup = mosh_fallback_notice(MoshFailure::StartupFailed).unwrap();
+        assert!(startup.starts_with(MOSH_NOTICE_PREFIX));
+        assert!(startup.contains("continuing over ssh"), "{startup}");
+        assert_eq!(mosh_fallback_notice(MoshFailure::Other), None);
     }
 
     #[test]

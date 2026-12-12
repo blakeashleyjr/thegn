@@ -438,6 +438,7 @@ mod tests {
 
     fn ws(slug: &str) -> SidebarRow {
         SidebarRow {
+            folder_gone: false,
             pin_key: slug.into(),
             ..SidebarRow::base(RowKind::Workspace, 0, slug, slug)
         }
@@ -445,6 +446,7 @@ mod tests {
 
     fn wt(slug: &str, label: &str, depth: u8) -> SidebarRow {
         SidebarRow {
+            folder_gone: false,
             worktree_path: Some(format!("/w/{label}")),
             pin_key: format!("{slug}/{label}"),
             ..SidebarRow::base(RowKind::Worktree, depth, label, slug)
@@ -453,6 +455,7 @@ mod tests {
 
     fn folder(slug: &str, fid: i64, name: &str, collapsed: bool) -> SidebarRow {
         SidebarRow {
+            folder_gone: false,
             folder_id: Some(fid),
             collapsed,
             pin_key: format!("{slug}/folder:{fid}"),

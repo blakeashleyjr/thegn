@@ -12,11 +12,11 @@
 //! and as the fallback when no worker thread can be spawned.
 //!
 //! A row says where the line came from. Every result carries the worktree ·
-//! tab · program label of the pane whose scrollback holds that line
-//! (`search_sources::build_search_sources`), the capture age the history ring
-//! stamped on it (`now`, `5m`, `3h`), and — for the selected row — the lines
-//! around it in the preview strip. History search is retrospective ("where did
-//! I see that?"), so a bare line is not an answer.
+//! tab · program label of the pane whose rendered history holds that line
+//! (`search_sources::build_search_sources`), its capture age when available
+//! (`now`, `5m`, `3h`), and — for the selected row — the lines around it in the
+//! preview strip. History search is retrospective ("where did I see that?"),
+//! so a bare line is not an answer.
 //!
 //! Layout (approximate, actual size adapts to the screen):
 //!
@@ -40,7 +40,7 @@ use termwiz::surface::Surface;
 use termwiz::terminal::TerminalWaker;
 
 use thegn_core::search::{
-    MatchMode, MatchOptions, SearchEngine, SearchMatch, SearchScope, SearchSource,
+    MatchMode, MatchOptions, SearchEngine, SearchFilter, SearchMatch, SearchScope, SearchSource,
 };
 
 use crate::terminal_search_worker::{
@@ -124,6 +124,7 @@ pub struct SearchOverlay {
     pending_jump: bool,
     /// An outcome produced while draining (a deferred Enter), for the loop to act on.
     ready: Option<SearchOutcome>,
+    agent_panes: Vec<u32>,
 }
 
 /// Where an edit is scored.
@@ -160,6 +161,7 @@ impl SearchOverlay {
             worker_stopped: false,
             pending_jump: false,
             ready: None,
+            agent_panes: Vec::new(),
         }
     }
 
@@ -170,6 +172,18 @@ impl SearchOverlay {
     /// True while the worker still owes results for the current query.
     pub fn searching(&self) -> bool {
         self.searching
+    }
+
+    /// Refresh the pane classification used by the Agents filter.
+    pub fn set_agent_panes(&mut self, panes: &[u32]) {
+        if self.agent_panes != panes {
+            self.agent_panes.clear();
+            self.agent_panes.extend_from_slice(panes);
+            if self.engine.filter() == SearchFilter::Agents {
+                self.engine.queue_filter(SearchFilter::Agents, panes);
+                self.expect_scan();
+            }
+        }
     }
 
     /// Populate the result list before the user types. An empty query ranks
@@ -291,6 +305,24 @@ impl SearchOverlay {
                 self.change_options(scoring, options, sources);
             }
 
+            KeyCode::Char('e') | KeyCode::Char('E') if mods == Modifiers::ALT => {
+                let next = if self.engine.filter() == SearchFilter::Errors {
+                    SearchFilter::All
+                } else {
+                    SearchFilter::Errors
+                };
+                self.change_filter(scoring, next, sources);
+            }
+
+            KeyCode::Char('a') | KeyCode::Char('A') if mods == Modifiers::ALT => {
+                let next = if self.engine.filter() == SearchFilter::Agents {
+                    SearchFilter::All
+                } else {
+                    SearchFilter::Agents
+                };
+                self.change_filter(scoring, next, sources);
+            }
+
             KeyCode::Char('r') | KeyCode::Char('R') if mods == Modifiers::ALT => {
                 let next = match self.engine.mode() {
                     MatchMode::Literal | MatchMode::Fuzzy => MatchMode::Regex,
@@ -374,6 +406,8 @@ impl SearchOverlay {
             query: self.engine.query().to_string(),
             mode: self.engine.mode(),
             options: self.engine.options(),
+            filter: self.engine.filter(),
+            agent_panes: self.agent_panes.clone(),
             sources: self.snapshot.clone(),
         };
         if let Some(worker) = self.worker.as_mut() {
@@ -543,6 +577,23 @@ impl SearchOverlay {
         }
     }
 
+    fn change_filter(
+        &mut self,
+        scoring: Scoring,
+        filter: SearchFilter,
+        sources: &[SearchSource<'_>],
+    ) {
+        self.pending_jump = false;
+        match scoring {
+            Scoring::Now => self.engine.set_filter(filter, &self.agent_panes, sources),
+            Scoring::Deferred => self.engine.queue_filter(filter, &self.agent_panes),
+        }
+        self.expect_scan();
+        if scoring == Scoring::Now {
+            self.refresh_preview(sources);
+        }
+    }
+
     /// Refresh the preview from the snapshot the matches came from when there is
     /// one (worker path), else from `sources`.
     fn refresh_preview_for(&mut self, sources: &[SearchSource<'_>]) {
@@ -603,6 +654,11 @@ impl SearchOverlay {
         if options.whole_word {
             scope_pill.push_str(" ab");
         }
+        scope_pill.push_str(match engine.filter() {
+            SearchFilter::All => "  [all]  errors  agents  commands unavailable: OSC 133",
+            SearchFilter::Errors => "  all  [errors]  agents  commands unavailable: OSC 133",
+            SearchFilter::Agents => "  all  errors  [agents]  commands unavailable: OSC 133",
+        });
         match engine.mode() {
             MatchMode::Regex => scope_pill.push_str(" .*"),
             MatchMode::Fuzzy => scope_pill.push_str(" ~"),
@@ -744,7 +800,7 @@ impl SearchOverlay {
             } else if self.searching() {
                 "searching…".to_string()
             } else if engine.query().trim().is_empty() {
-                "no history yet".to_string()
+                "no output yet".to_string()
             } else if matches!(engine.scope(), SearchScope::Pane(_)) {
                 "no matches in this pane: Tab to widen".to_string()
             } else if engine.mode() == MatchMode::Literal {
@@ -814,7 +870,7 @@ impl SearchOverlay {
             } else {
                 count_str
             };
-            let mode_hint = "Alt+c Aa  Alt+w ab  Alt+r .*  Alt+f fuzzy  Ctrl+r recent";
+            let mode_hint = "Alt+c Aa  Alt+w ab  Alt+r .*  Alt+f fuzzy  Alt+e errors  Alt+a agents";
             // The navigation legend keeps its full width; the right cluster
             // (count, then the toggle hint) truncates from its tail instead.
             let footer = Line::SplitMinLeft {
@@ -1556,7 +1612,7 @@ mod tests {
         ));
         ov.apply_scope(SearchScope::Workspace, &srcs);
         assert_eq!(ov.scope(), SearchScope::Workspace);
-        // Profile is skipped: wrap back to Pane.
+        // Workspace wraps back to Pane; there is no separate profile scope.
         assert!(matches!(
             ov.handle_key(&KeyCode::Tab, Modifiers::NONE, &srcs),
             SearchOutcome::Rescope(SearchScope::Pane(5))
@@ -1704,6 +1760,14 @@ mod tests {
         let mut ov = overlay(1);
         typed(&mut ov, "NEEDLE", &srcs);
         assert!(draw(&ov, 80, 24).contains("NEEDLE"));
+    }
+
+    #[test]
+    fn command_filter_shows_why_it_is_unavailable_without_prompt_marks() {
+        let ov = overlay(1);
+        let rendered = draw(&ov, 120, 30);
+        assert!(rendered.contains("commands unavailable: OSC 133"));
+        assert!(rendered.contains("[all]"));
     }
 
     #[test]

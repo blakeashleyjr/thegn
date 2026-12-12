@@ -187,16 +187,25 @@ mode and per-language package sets.
 ### Requirement: The personal layer applies to host-backed sandboxes
 
 thegn SHALL apply the user's `[sandbox.home]` personal layer (dotfiles,
-setup commands, agent CLIs + their logins, atuin) to host-backed sandboxes by
+setup commands, and Atuin key/session state) to host-backed sandboxes by
 default, over the host's generic exec channel, honoring the existing shell
 strategy knobs; personal-layer failures MUST be best-effort (warned, never
 blocking the pane).
 
-#### Scenario: Agent logins ride into a host sandbox
+Host-backed provisioning MUST fail a selected-file staging step if a source
+disappears or cannot be read. Optional Atuin config and session files may be
+absent; the Atuin encryption key is required. Atuin source symlinks MUST
+resolve beneath host `$HOME`; configured dotfiles MUST resolve beneath host
+`$HOME` or `/nix/store`. Agent configuration staging remains disabled until
+its credential-sharing policy is explicitly approved.
 
-- **WHEN** a worktree provisions on a host with agents configured
-- **THEN** the agents' host config/credential files are present in the
-  container home and the shell uses the user's dotfiles per strategy
+#### Scenario: Atuin credentials are staged with explicit source policy
+
+- **WHEN** a worktree provisions on an unsealed host-backed sandbox
+- **THEN** the Atuin key is required, its config and session are optional, and
+  configured dotfiles can only resolve beneath host `$HOME` or `/nix/store`
+- **AND** agent configuration files remain unstaged pending the credential
+  sharing policy decision
 
 ### Requirement: Sprite checkpoints are captured and spares recycle in place
 

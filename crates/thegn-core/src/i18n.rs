@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use fluent_templates::fluent_bundle::FluentValue;
+#[doc(hidden)]
+pub use fluent_templates::fluent_bundle::FluentValue;
 use fluent_templates::{Loader, static_loader};
 use once_cell::sync::OnceCell;
 use unic_langid::LanguageIdentifier;
@@ -142,7 +143,7 @@ macro_rules! t {
         $(
             args.insert(
                 std::borrow::Cow::Borrowed(stringify!($arg)),
-                fluent_templates::fluent_bundle::FluentValue::from($val)
+                $crate::i18n::FluentValue::from($val)
             );
         )*
         $crate::i18n::lookup_with_args($key, &args)

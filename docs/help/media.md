@@ -75,6 +75,10 @@ local player, without leaving the compositor. Hidden unless
   volume only when reported by the player, and seek only with a reported track
   length; an unsupported control reports “This player does not support that
   control”.
+- MPRIS advertises controls from the selected player's reported properties.
+  Missing or unreadable state is never guessed for a relative-volume or
+  fullscreen toggle. A missing TrackList is unsupported; an empty TrackList is
+  shown as an empty queue, and a failed queue read is reported as unavailable.
 - When reading the player fails, the last track stays visible with a dim
   `stale` marker for up to three poll periods or ten seconds, whichever is
   longer; the status-bar badge turns amber and says `stale` for the same period.

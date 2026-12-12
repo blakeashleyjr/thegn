@@ -324,7 +324,7 @@ fn build_graph_with_file_persist_hook(
                 if l.scope == thegn_svc::lsp::LocationScope::Outside {
                     continue;
                 }
-                let cfile = l.path.clone();
+                let cfile = l.path.to_string_lossy().into_owned();
                 let cline = l.line_1based();
                 // Skip self-references within the callee's own body.
                 if cfile == abs_s && ent.contains(cline) {

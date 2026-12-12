@@ -26,6 +26,22 @@ and final_message MUST be null. The MCP audit event for the call MUST NOT carry
 the task text: it MUST use the same length-and-digest marker as the other
 free-text arguments, while the identifying fields survive unchanged.
 
+After dispatch admission, the canonical issue and worktree identity MUST be
+carried through environment pinning, launch preparation, and roster tracking;
+the launch path MUST NOT resolve an admitted alias independently. When a
+pipeline stage overrides an agent's harness, the effective harness MUST also
+select native session id handling, resume and fork commands, harness-specific
+arguments, and the retained daemon fork recipe.
+
+The same launch capability SHALL also be exposed as `agents.run`, with the
+same write scope, arguments, admission checks, durable row, and response shape.
+This spelling gives orchestrators an explicit run tool alongside the existing
+`agent.dispatch` name.
+
+`agents.run` SHALL apply the same environment selection as `thegn agent run`:
+an explicit `exec_env` must be configured and owner-allowlisted; otherwise an
+unbound worktree is pinned to `pipeline` when that environment exists.
+
 #### Scenario: A write-scoped MCP caller dispatches a configured worker
 
 - **WHEN** a caller with write scope supplies a configured agent, an existing
@@ -40,10 +56,48 @@ free-text arguments, while the identifying fields survive unchanged.
 - **THEN** scope admission rejects the call before any session or roster row is
   created
 
+#### Scenario: Native launch names stay inside the agent namespace
+
+- **WHEN** native open or fork receives a configured `[[tools]]` name, an
+  unknown name, a name present in both agent and tool registries, or a
+  registered harness without a headless form
+- **THEN** admission refuses before spawning; a configured `[[agents]]` name or
+  a registered headless harness may proceed through effective command
+  selection
+
+#### Scenario: A confined native launch has a daemon-owned roster binding
+
+- **WHEN** a Lead-confined native agent launch is resolved
+- **THEN** its dispatch-row identity names a durable row that owns the
+  requested agent and worktree; a stored automation rule must match the Lead
+  origin, while an initial queued stage row may carry its triggering event as
+  the origin before the rule is recorded; otherwise the launch is refused
+  before resolution or spawn
+
+#### Scenario: A Lead-confined dispatch cannot set the worktree agent binding
+
+- **WHEN** a Lead-confined `sessions.open` request asks to bind its agent name
+  to a worktree
+- **THEN** the daemon refuses before launch resolution and preserves any
+  existing daemon-owned worktree agent binding
+
 #### Scenario: Malformed dispatch identity is refused before launch
 
 - **WHEN** a caller supplies a malformed issue identity
 - **THEN** local dispatch identity admission refuses before the daemon launch
+
+#### Scenario: Dispatch aliases retain their admitted canonical identity
+
+- **WHEN** a write-scoped caller dispatches through a symlink worktree alias
+  and a normalized issue spelling
+- **THEN** environment selection, launch, and the durable row use the
+  canonical worktree and issue identity admitted before daemon contact
+
+#### Scenario: A stage harness override controls native launch identity
+
+- **WHEN** a stage overrides its configured agent's harness
+- **THEN** command rendering, native session id handling, resume/fork
+  selection, and the retained fork recipe use that effective stage harness
 
 #### Scenario: A tracked launch whose roster write fails is cleaned up
 
@@ -58,6 +112,25 @@ free-text arguments, while the identifying fields survive unchanged.
 - **THEN** the MCP audit event records the task as a length-and-digest marker,
   never its text, while `agent`, `worktree`, `issue_id` and `stage` are logged
   unchanged
+
+### Requirement: MCP env selection is owner-allowlisted
+
+When `agent.dispatch` receives `exec_env`, the MCP server SHALL require that
+the name identify a configured `[env.<name>]` and appear in the owner's
+`[mcp.serve] allowed_envs` list, then pin that env to the worktree before
+launch. An empty `allowed_envs` list SHALL allow no explicit env selection.
+
+#### Scenario: Allowed env is selected for dispatch
+
+- **WHEN** a write-scoped caller supplies an `exec_env` present in both
+  `[env.<name>]` and `[mcp.serve] allowed_envs`
+- **THEN** the worktree is pinned to that env before the daemon launches the
+  session
+
+#### Scenario: Disallowed env is refused
+
+- **WHEN** a caller supplies an env absent from the owner allow list
+- **THEN** MCP returns a clear refusal before daemon contact or launch
 
 ### Requirement: A roster row distinguishes a live worker from an exited one
 
@@ -201,13 +274,74 @@ output MUST NOT be replayed into the finisher prompt.
 - **THEN** claims against that stage are refused while the rows remain open,
   and the refusal reports how many of the occupants have already exited
 
+### Requirement: Worker chunk metadata cannot waive scope collisions
+
+During chunk admission, a worker-supplied `overlaps:` entry MUST NOT suppress
+file collision checks against an active sibling. A collision can only be
+waived through the separate authorized scope-override path; the frontmatter
+value itself is descriptive metadata and grants no authority.
+
+#### Scenario: A worker names an active sibling in `overlaps:`
+
+- **WHEN** a chunk declares an active sibling in `overlaps:` and their file
+  scopes collide
+- **THEN** admission reports the collision unless a separate authorized scope
+  override is supplied
+
+### Requirement: Pipeline issue aliases have one safe artifact identity
+
+Pipeline admission SHALL compare prefixed and unprefixed aliases as the same
+issue while keeping different provider identities distinct. A pipeline artifact
+directory SHALL include the canonical provider identity so accepted issues
+from different providers cannot share a directory. Existing roster issue ids
+SHALL be normalized during migration; an unprefixed alias MAY be assigned to a
+provider only when that provider is unambiguous. Ambiguous aliases MUST remain
+unchanged and MUST be reported, never merged silently. Stage exit attribution
+MUST continue to select the exact roster row even when its issue id is an
+alias of another stage's issue id. Existing artifact paths MUST remain valid
+through migration; new rows use the provider-qualified directory.
+
+#### Scenario: Distinct providers receive separate artifact directories
+
+- **WHEN** pipeline rows are admitted for the same key from two providers
+- **THEN** each row's artifact directory includes its provider and the paths do
+  not collide
+
+#### Scenario: An unambiguous legacy alias is migrated
+
+- **WHEN** a roster contains an unprefixed issue key and rows from exactly one
+  provider for that key
+- **THEN** migration assigns the unprefixed rows to that provider identity
+
+#### Scenario: An ambiguous legacy alias is reported and retained
+
+- **WHEN** a roster contains an unprefixed key and rows from multiple
+  providers for that key
+- **THEN** migration reports the collision and leaves the unprefixed identity
+  unchanged
+
+#### Scenario: A stage exit resolves through an issue alias
+
+- **WHEN** stages for one issue use prefixed and unprefixed issue ids and one
+  stage session exits
+- **THEN** attribution selects the row bound to that session
+
 ### Requirement: One monitor owns a pipeline at a time
 
 thegn SHALL provide a durable, expiring lease that a supervising process takes
 before driving a pipeline. A second process MUST be refused while the lease is
 live and MUST be told who holds it. The holder MUST be able to renew its own
 lease, and a lease whose holder has crashed MUST become available again without
-human intervention once it expires. Releasing MUST be owner-scoped.
+human intervention once it expires. Releasing MUST be owner-scoped. Lease names
+and owners MUST be 1..128 bytes of printable non-whitespace ASCII, and the
+database API MUST reject invalid values before writing.
+
+#### Scenario: Noncanonical lease tokens are rejected
+
+- **WHEN** a caller supplies an empty, oversized, whitespace-bearing, control
+  character, or non-ASCII lease name or owner
+- **THEN** acquisition and renewal fail validation without changing the lease
+  table
 
 #### Scenario: A second Lead is refused
 
@@ -229,12 +363,24 @@ most needs it is the one whose pipeline is already running against prompts that
 cannot close a row. Detection of the row placeholder MUST use the same template
 parser the renderer uses, so an escaped brace pair does not count.
 
+Every rendered stage prompt SHALL append a Thegn-owned, versioned handoff
+envelope with issue, stage, row, verdict, summary, changed-scope, validation,
+and provenance fields. User-configured prose MAY add detail but MUST NOT replace
+these generated fields. The prompt renderer shared by fresh dispatch, resume,
+and transport retry SHALL emit the same envelope.
+
 #### Scenario: A prompt that cannot close its row is rejected
 
 - **WHEN** a stage prompt never references the row placeholder, or never names
   the report command, while the completion gate requires a report
 - **THEN** validation reports each missing half separately, naming the remedy,
   even though the org chart is otherwise well formed
+
+#### Scenario: Every stage launch receives the generated handoff envelope
+
+- **WHEN** a stage prompt is rendered for a fresh launch, resume, or retry
+- **THEN** it includes the versioned `thegn.pipeline-handoff/v1` envelope and
+  the dispatch row id, regardless of the configured task prose
 
 ### Requirement: Reclaiming build output never fights a running build
 
@@ -437,6 +583,21 @@ to `done` or `abandoned`, and `unknown` to `failed` or `abandoned`. With
 `--json`, classified failures MUST print an object with `error`, `id` and
 `message`, where `error` is `illegal_transition`, `stale`, `missing_evidence`
 or `missing_row`.
+
+Run-fenced status CAS and transport-retry park, publish, and settle writes MUST
+apply the same source-to-destination transition table before writing. A refused
+edge returns the typed `DispatchTransitionConflict::Illegal` and MUST leave the
+status, run identity, retry ledger, and notes unchanged. A permitted run-fenced
+write still compares the expected status and the observed session/run generation
+atomically; retry publication advances the generation only when its reservation
+is still current.
+
+| Operation             | Legal status edge                         | Generation change      | Required evidence                                     |
+| --------------------- | ----------------------------------------- | ---------------------- | ----------------------------------------------------- |
+| Run-fenced status CAS | Any edge allowed by the table above       | No                     | Observed row, session and run generation              |
+| Retry park            | `running` or `spawning` → `waiting_human` | No                     | Expected status; exact run when run-fenced            |
+| Retry publish         | `spawning` → `running`                    | Yes, on successful CAS | Current spawning reservation and new session/artifact |
+| Retry settle          | `running` or `spawning` → `waiting_human` | No                     | Expected status and exact run                         |
 
 #### Scenario: Running cannot move directly to merged
 

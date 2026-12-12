@@ -489,7 +489,7 @@ pub(crate) fn open_pty(
     // The emulator parses 24-bit SGR; advertise it so apps (btop, modern
     // CLIs) pick truecolor instead of degraded 256-color ramps.
     launch_env.push(("COLORTERM".to_owned(), "truecolor".to_owned()));
-    launch_env.extend(env.iter().cloned());
+    launch_env.extend(pane_env_overlay(env));
     let (argv, launch_env) =
         pin_outer_launcher(argv, launch_env, std::env::var_os("PATH").as_deref())
             .map_err(anyhow::Error::new)?;
@@ -628,9 +628,40 @@ pub(crate) fn open_pty(
     })
 }
 
+/// Sandbox configuration belongs to the launching thegn process, never to a
+/// child pane that may start a nested thegn and otherwise reinterpret inherited
+/// control variables as a fresh owner decision.
+fn is_sandbox_control_env(key: &str) -> bool {
+    key.starts_with("THEGN_SANDBOX_")
+}
+
+fn pane_env_overlay(env: &[(String, String)]) -> Vec<(String, String)> {
+    env.iter()
+        .filter(|(key, _)| !is_sandbox_control_env(key))
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_control_environment_is_removed_from_pane_overlays() {
+        let overlay = [
+            ("THEGN_SANDBOX_ENABLED".into(), "false".into()),
+            ("THEGN_SANDBOX_BACKEND".into(), "none".into()),
+            ("THEGN_SANDBOX_ISOLATION_FLOOR".into(), "off".into()),
+            ("THEGN_SANDBOX_PROFILE".into(), "open".into()),
+            ("THEGN_SANDBOX_MOUNTS".into(), "/:/host".into()),
+            ("THEGN_SANDBOX_ENV_PASSTHROUGH".into(), "TOKEN".into()),
+            ("THEGN_WORKTREE".into(), "/wt/example".into()),
+        ];
+        assert_eq!(
+            pane_env_overlay(&overlay),
+            vec![("THEGN_WORKTREE".into(), "/wt/example".into())]
+        );
+    }
 
     struct LauncherFixture {
         _root: tempfile::TempDir,

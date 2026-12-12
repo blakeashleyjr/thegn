@@ -520,6 +520,7 @@ pub const CATALOG: &[Slot] = &[
         SourceKind::Reserved(Reserved::Freeform),
     ),
     slot("wt new", "isolation", SourceKind::Structural),
+    slot("wt new", "account", SourceKind::Structural),
     slot("wt new", "batch", SourceKind::Structural),
     slot("sandbox profile show", "worktree", SourceKind::Worktree),
     slot("sandbox profile set", "worktree", SourceKind::Worktree),
@@ -534,6 +535,7 @@ pub const CATALOG: &[Slot] = &[
     ),
     slot("session open", "worktree", SourceKind::Worktree),
     slot("session open", "track", SourceKind::Structural),
+    slot("session open", "account", SourceKind::Structural),
     slot("session open", "brief_file", SourceKind::Structural),
     slot(
         "session open",
@@ -541,13 +543,33 @@ pub const CATALOG: &[Slot] = &[
         SourceKind::Reserved(Reserved::Freeform),
     ),
     slot("session open", "vars", SourceKind::Structural),
-    // `agent run` (THE-2005): the brief is a path (clap's path completer),
-    // the bindings and the tracked issue id are free-form, the timeout a
-    // number; the task text itself has no source.
+    slot("agent backends", "agent", SourceKind::Structural),
+    // `agent run` (THE-2005): backend, brief, bindings, tracked issue id and
+    // timeout are structural; task text itself has no value source.
+    slot("agent run", "backend", SourceKind::Structural),
     slot("agent run", "brief_file", SourceKind::Structural),
     slot("agent run", "var", SourceKind::Structural),
     slot("agent run", "track", SourceKind::Structural),
+    slot("agent run", "account", SourceKind::Structural),
     slot("agent run", "timeout", SourceKind::Structural),
+    slot("fleet lanes add", "brief_file", SourceKind::Structural),
+    slot("fleet lanes add", "issue", SourceKind::Structural),
+    slot("fleet lanes show", "id", SourceKind::Structural),
+    slot(
+        "fleet lanes add",
+        "priority",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "fleet lanes add",
+        "queue",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "fleet lanes list",
+        "queue",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
     slot(
         "agent run",
         "prompt",
@@ -556,6 +578,9 @@ pub const CATALOG: &[Slot] = &[
     // `agent result`: a dispatch row number and a session id, both free-form.
     slot("agent result", "row", SourceKind::Structural),
     slot("agent result", "session", SourceKind::Structural),
+    // `session search`: a free-form query and a clap `value_parser` scope.
+    slot("session search", "query", SourceKind::Structural),
+    slot("session search", "scope", SourceKind::Structural),
     slot("session fork", "worktree", SourceKind::Worktree),
     slot("session move", "worktree", SourceKind::Worktree),
     slot("share start", "worktree", SourceKind::Worktree),
@@ -685,6 +710,21 @@ pub const CATALOG: &[Slot] = &[
     slot("env test", "name", SourceKind::Env),
     slot("fleet list", "env", SourceKind::Env),
     slot("fleet inspect", "env", SourceKind::Env),
+    slot(
+        "fleet remotes",
+        "filter",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "fleet remotes",
+        "sort",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "fleet remotes",
+        "width",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
     slot("job run", "runner", SourceKind::Env),
     slot("wt new", "env", SourceKind::Env),
     // --- profile (`[profiles.<name>]`) -------------------------------------
@@ -956,9 +996,13 @@ pub const CATALOG: &[Slot] = &[
     // `--config <PATH>`: a path, which the engine completes from the filesystem.
     // A `global = true` arg, so it is classified once at the root.
     slot("", "config", SourceKind::Structural),
+    slot("", "instance", SourceKind::Structural),
     // `config validate --repo <PATH>`: clap owns filesystem path completion.
     slot("config validate", "repo", SourceKind::Structural),
     slot("completions", "shell", SourceKind::Structural),
+    slot("instance env", "instance", SourceKind::Structural),
+    slot("instance exec", "instance", SourceKind::Structural),
+    slot("instance exec", "command", SourceKind::Structural),
     slot("automations test", "fixture", SourceKind::Structural),
     slot("automations add", "file", SourceKind::Structural),
     slot("events tail", "kinds", SourceKind::Structural),
@@ -971,6 +1015,10 @@ pub const CATALOG: &[Slot] = &[
     slot("theme import", "file", SourceKind::Structural),
     slot("theme rename", "new", SourceKind::Structural),
     slot("voice setup", "model_path", SourceKind::Structural),
+    // The closed adapter IDs are a clap `ValueEnum`, including reserved DAP.
+    slot("debug path", "adapter", SourceKind::Structural),
+    slot("debug run", "adapter", SourceKind::Structural),
+    slot("debug attach", "adapter", SourceKind::Structural),
     slot("pr merge", "method", SourceKind::Structural),
     slot("pr review", "state", SourceKind::Structural),
     slot("pr queue rebind", "pr", SourceKind::Reserved(Reserved::Pr)),
@@ -982,6 +1030,11 @@ pub const CATALOG: &[Slot] = &[
     slot("wt diff", "base", SourceKind::Reserved(Reserved::Branch)),
     slot("wt new", "base", SourceKind::Reserved(Reserved::Branch)),
     slot("wt prune", "target", SourceKind::Reserved(Reserved::Branch)),
+    slot(
+        "wt prune",
+        "stale_days",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
     slot("wt folder", "name", SourceKind::Reserved(Reserved::Folder)),
     slot("wt new", "folder", SourceKind::Reserved(Reserved::Folder)),
     slot(

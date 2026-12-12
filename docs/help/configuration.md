@@ -18,6 +18,17 @@ path but not its parser. A repo-root `.thegn.toml`, `.thegn.yaml`,
 and JSON; if multiple readable candidates exist, thegn warns which path won
 and which paths were ignored.
 
+Stable includes placement, SSH/mosh remote worktrees, Sprites, Vercel Sandbox,
+Observe, plugin app tabs, issue trackers, and opt-in voice. Admission preserves
+Kubernetes and provider environments plus the configured host pool. When Iroh
+is compiled in, direct-Iroh commands share the stable `Remote` channel gate.
+Individual surfaces may still restrict access; for example, `thegn fleet`
+filters stable inventory to Sprites and Vercel. The Lead agent remains
+experimental except when in-app setup writes `[lead] preview = true`, which
+config resolution preserves. The new sandbox backends and related confinement,
+egress, plugin, preset, and escalation features are experimental.
+`thegn doctor` reports feature channel status.
+
 The repo `[issues]` overlay is restrict-only. A repo may narrow an unpinned
 global scope, including choosing the default destination for user-initiated
 creates, but never widen it: `providers` is intersected with the globally
@@ -29,6 +40,8 @@ only affects issue URLs.
 CI autofix is only permitted in trusted user configuration:
 `[project.<slug>.ci] mode = "suggest"` or `"auto"`; a repo-authored file
 cannot enable it.
+
+See [[notifications]] for the inbox, notification routes, and sound settings.
 
 `[project.<slug>]` in your own config refines settings for one repo —
 including `[project.<slug>.merge_queue]` and
@@ -48,9 +61,18 @@ When two checkouts share a directory name, give each its own block with
 `repo_path = "<absolute path>"` (`~` is allowed). A bound block is chosen by
 path and never applies to another checkout; that checkout's trusted settings
 are refused with the bound path named. Two blocks may not bind the same path.
-Use the same path spelling that thegn shows for the repo.
+Use the same path spelling that thegn shows for the repo. A basename-only
+legacy block is preserved but refused for root-scoped policy until it has an
+explicit path binding; keybind and editor presentation settings may still use
+the legacy key.
 Workspace keybinds and the workspace editor setting are not applied from a
 bound block.
+Repositories with a non-UTF-8 directory name do not select a legacy slug
+overlay; lossy path conversion could alias an unrelated trusted block. Canonical
+repository identity binding is still pending, so `repo_path` cannot represent
+every non-UTF-8 path. A registered repository path containing the Unicode
+replacement character is also refused because it may be a lossy rendering of
+different filesystem bytes.
 
 `[env.<n>.provider] model_credentials` applies to Vercel and Sprites
 (`none` or `upload`; `proxy` and `inject` are refused). On Vercel it defaults
@@ -102,6 +124,10 @@ thegn cannot tell whether a running instance re-reads a key, it says restart.
 
 ## Highlights
 
+Keyring operations have a bounded wait. If a read times out after starting,
+the broker reports an unknown outcome rather than treating the credential as
+missing or unavailable; presence checks do not cache that result as absent.
+
 - `[theme]` — `accent` recolors every surface; presets cycle with
   `Ctrl-Alt-t`; color/glyph fidelity degrade automatically per terminal.
 - `[keybinds]` (+ `[keybinds.vim_normal]`, `[keybinds.emacs]`) — rebind
@@ -116,10 +142,12 @@ thegn cannot tell whether a running instance re-reads a key, it says restart.
   the cast a pipeline names. Each entry carries its `command`, and optionally
   its `harness`, `model`, `env` overlay and headless `permissions` — see
   **Agents, models and accounts** below.
+- `[pipeline].exec_env` — the default named `[env.<name>]` for pipeline lane
+  worktrees; a stage can override it with `[[pipeline.stages]].exec_env`.
 - `[[pipeline.stages]]` — the org chart a `/pipeline` Lead reads (stage,
-  agent, prompt, concurrency, `next`), with per-stage `model` / `env` /
-  `permissions` overrides. Structure only: thegn validates and displays it,
-  the Lead executes it. See [[system-monitor]] for the board.
+  agent, prompt, concurrency, execution environment, `next`), with per-stage
+  `model` / `env` / `permissions` overrides. Structure only: thegn validates
+  and displays it, the Lead executes it. See [[system-monitor]] for the board.
 - `[skills]` — embedded and user-authored prose recipes seeded into each
   configured harness's native project directory. See [[skills]].
 - `[hooks]` — host-side commands at worktree and session boundaries. Entries
@@ -145,6 +173,10 @@ thegn cannot tell whether a running instance re-reads a key, it says restart.
   A config reload restarts only servers whose registry entry changed; turning
   LSP off retires every server, while unchanged servers stay running. A changed
   server is not held back by an earlier unavailable or backoff result.
+  Local servers start with a filtered environment that omits credentials and
+  Git or loader injection settings. thegn resolves and rechecks each executable's
+  canonical path, ownership, mode, size, modification time, and SHA-256 digest
+  immediately before launch.
   If `[sandbox.limits]` sets a CPU or memory cap (`cpu_total` / `memory_total`)
   but the systemd scope is unavailable, language servers still start outside
   the thegn slice. thegn logs one warning per run that the cap could not be
@@ -160,14 +192,16 @@ thegn cannot tell whether a running instance re-reads a key, it says restart.
 - `[ci]` — cached, bounded CI run/log reads. `log_cache_runs = 0` disables
   persistence; `[ci.autofix] mode = "off"|"suggest"|"auto"` defaults to off
   and reuses the existing trusted PR-queue agent policy.
-- `[merge_queue]`, `[pr_queue]`, `[autopilot]`, `[sandbox]`, `[limits]`,
+- `[merge]` path conflict strategies, `[merge_queue]`, `[pr_queue]`,
+  `[autopilot]`, `[sandbox]`, `[limits]`,
   `[share]`, `[forward]`, `[media]`, `[network]`, `[replay]`, `[lifecycle]` —
   optional feature groups.
 - `[lifecycle.snapshot]` stores hibernation artifacts locally by default or in
   an S3-compatible bucket. S3 uploads use server-side AES256 encryption and
   conditional creation by default; set `server_side_encryption = false` or
   `conditional_create = false` only for a compatible store that rejects that
-  request header.
+  request header. Each hibernation capture uses its own immutable id with a
+  128-bit random generation suffix, even when captures share a HEAD and second.
 - `[placement.fleet_budget.<provider>]` — hourly burn budgets per provider
   (`fly`, `sprites`, `daytona`, `hetzner`, `digitalocean`, `machine0`),
   checked against the `thegn fleet cost` estimate. `warn_hourly` turns the
@@ -283,25 +317,28 @@ the next time you press `Ctrl-q` (no restart needed).
 
 ## Background measurement: `[loc]` and `[disk]`
 
-Both scanners fill a cache in the state database and go idle between sweeps.
-`scan_interval_secs` is the per-row TTL and still sets the pump cadence;
-`max_scan_per_round` still means walks per round (defaults 2 and 4). Neither
-default changed.
+Both scanners fill a cache in the state database. LOC recounts on first sight,
+after active worktree change signals, and on periodic backstop rounds when a
+due background worktree's Git state changed. The LOC backstop runs at one
+quarter of `[loc] scan_interval_secs`, with a 60-second minimum. Disk walks on
+first sight, a filesystem-change signal, or a fixed ten-minute backstop; its
+`scan_interval_secs` remains the per-row planner TTL and affects which rows are
+due, not the backstop cadence. `max_scan_per_round` still means walks per round
+(defaults 2 and 4). Neither default changed.
 
-| key                                | applies to  | meaning                                                                                                                             |
-| ---------------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `[loc] scan_interval_secs` (900)   | active only | The worktree you are in is recounted when its count is older than this, and at once when you switch to it.                          |
-| `[loc] max_scan_per_round` (2)     | background  | tokei walks per round. A background worktree is recounted only when its git state moved (root mtime, `HEAD`, `index`).              |
-| `[loc] watch_invalidate_secs` (60) | active only | Shortest gap between edit-triggered recounts.                                                                                       |
-| `[disk] scan_interval_secs` (45)   | all         | Per-worktree size TTL. The active worktree's `du` runs at most once per 120 s; inside that window the row is re-stamped from cache. |
-| `[disk] max_scan_per_round` (4)    | all         | `du` walks per round.                                                                                                               |
+| key                                | applies to  | meaning                                                                                                                     |
+| ---------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `[loc] scan_interval_secs` (900)   | all         | Per-row planner TTL; LOC backstop uses one quarter of the TTL, at least 60 s. Due background rows walk only when Git state changed. |
+| `[loc] max_scan_per_round` (2)     | background  | tokei walks per round. A background worktree is recounted only when its git state moved (root mtime, `HEAD`, `index`).      |
+| `[loc] watch_invalidate_secs` (60) | active only | Shortest gap between edit-triggered recounts.                                                                               |
+| `[disk] scan_interval_secs` (45)   | all         | Per-row planner TTL; disk's backstop stays at ten minutes. Disk walks use change signals; active `du` runs at most once per 120 s. |
+| `[disk] max_scan_per_round` (4)    | all         | `du` walks per round.                                                                                                       |
 
 How many rows a round may _examine_ (a few `stat`s each, no walk) adapts to the
-registry size, so the lanes always reach an idle state, and a round that finds
-nothing due returns before it opens the database. A file-watch event counts
-only the active worktree; a switch or create counts that worktree plus
+registry size, so the lanes reach an idle state. A file-watch event refreshes
+the active worktree; a switch or create kick includes that worktree plus
 never-counted ones. The tokei pool is at most 2 threads. See the cost table on
-[the bars page](bars.md).
+[[bars|the bars page]].
 
 ### State database maintenance
 
@@ -309,8 +346,21 @@ The database maintains itself; there is nothing to configure. Only a UI
 process runs maintenance (never the daemon), on the disk worker thread, behind
 the `locks/db-maintain.lock` file in the state directory, so two UIs never
 maintain at once. A pass runs at most every 10 minutes, the first one at least
-120 seconds after the first frame. Each pass does bounded retention, a sweep of
-stale state files (such as old `pty-shutdown/` entries), then one of:
+120 seconds after the first frame. Each admitted pass sweeps state files, then
+applies bounded database row retention, before considering one database
+reclamation action.
+
+The state-file sweep removes `pty-shutdown/*.json` notes older than 14 days and
+targets at most 500 notes when it has a complete directory listing. A shared
+budget limits the sweep to 256 deletions per pass, so 1,024 fresh notes can
+leave 768 after one pass and 512 after two. On a truncated listing the age rule
+still applies to the scanned subset, while the count target is skipped. The
+sweep considers up to 4,096 directory entries per store and may read one more
+entry to detect truncation. It also removes `thegn.db.bak-*` copies older than
+30 days while keeping the newest listed copy, and leaves other state files
+alone.
+
+The database reclamation action is one of:
 
 - A legacy (non-incremental) database up to 256 MiB live is converted with a
   full `VACUUM`, at most 3 attempts per process. It needs `2 * live + 64 MiB`
@@ -342,8 +392,7 @@ for that event:
 [hooks]
 pre_create = ["./.thegn/pre-create.sh"]
 post_create = [
-  { command = "pnpm install --frozen-lockfile", wait = false,
-    timeout_secs = 120, on_failure = "warn" },
+  { command = "pnpm install --frozen-lockfile", wait = false, timeout_secs = 120, on_failure = "warn" },
 ]
 pre_destroy = ["docker compose down"]
 post_destroy = []
@@ -360,8 +409,9 @@ post-create completion gate. It never blocks the compositor event loop.
 Failure defaults are `block` for `pre_create` and `pre_destroy`, and `warn`
 for the other four events. A blocking `pre_create` prevents the git checkout
 and registration. A failed `pre_destroy` leaves a user-requested worktree in
-place; `wt rm --force` reuses the existing force confirmation to skip that
-veto. Unattended merge cleanup and rollback use warn-and-continue semantics.
+place; legacy `wt rm --force` retains its hook-veto override. `wt rm --yes`
+skips only the confirmation prompt. Unattended merge cleanup and rollback use
+warn-and-continue semantics.
 Repo hooks remain warn-only even after trust approval, so a cloned repository
 cannot veto a local operation.
 
@@ -402,7 +452,7 @@ and current harness capabilities; it has no additional TOML setting.
 
 ## Agents, models and accounts
 
-An `[[agents]]` entry is _what runs_; four optional keys say _how_:
+An `[[agents]]` entry is _what runs_; optional keys say _how_:
 
 ```toml
 [[agents]]
@@ -412,7 +462,33 @@ harness = "claude"            # the launch shape: claude | codex | pi | aider
 model = "claude-opus-5"       # → `claude --model claude-opus-5` on every launch
 env = { CLAUDE_CONFIG_DIR = "file:~/.thegn/accounts/review" }   # pin an account
 permissions = ["Read", "Edit", "Bash", "Grep", "Glob"]        # headless allow-list
+
+# Optional ordered alternatives for this role. Existing entries with no
+# `backends` continue to use the single harness/account above.
+[[agents.backends]]
+name = "pi-local"
+harness = "pi"
+model = "opencode-go/sonnet"
+env = { PI_CODING_AGENT_DIR = "~/.pi" }
+account = "~/.pi"             # usage key or credential-home path, when known
+
+[[agents.backends]]
+name = "codex-pro"
+harness = "codex"
+model = "gpt-6-luna"
+env = { CODEX_HOME = "~/.codex-pro" }
+account = "~/.codex-pro"
 ```
+
+`[[agents.backends]]` entries are kept in order. A backend names its harness,
+optional model, optional environment overlay and optional usage-account key or
+credential-home path. `thegn agent list` shows backend names, harnesses,
+models and environment variable names; it does not print environment values.
+`thegn agent backends` reports the current headroom and reset time using the
+per-account usage tracker. Unknown or unavailable usage is not considered
+headroom. `thegn agent run --agent reviewer` selects the first backend with
+known headroom; `--backend codex-pro` pins a named backend. Pipeline launches
+continue to use the stage's configured single-backend fields.
 
 - **`harness`** decides the headless form (`claude -p …`, `codex exec …`,
   `pi -p …`, `aider --message …`) and the model flag. Unset, it is inferred
@@ -550,14 +626,21 @@ without printing its value, and what each mode does for a local worktree and
 for an SSH or provider worktree:
 
 - CLI-managed (no token, or the default `env:GITLAB_TOKEN` is unset): a local
-  worktree uses the local `glab auth login`; an SSH or provider worktree
-  uses the remote host's own glab login.
+  worktree uses the local `glab auth login` with inherited `GITLAB_TOKEN`
+  cleared; an SSH or provider worktree uses remote glab auth whose account is
+  not verified by the local probe.
 - `env:GITLAB_TOKEN` (the shipped default, set): the token is passed to the
   local glab; an SSH or provider worktree
-  uses the remote host's own glab login.
+  uses remote glab auth whose account is not verified by the local probe.
 - A configured token that resolved: passed to the local glab; for an SSH or
   provider worktree it is refused, never forwarded.
 - A configured token that cannot be resolved: every GitLab call is refused.
+
+The shipped `env:GITLAB_TOKEN` default is the compatibility path for an
+intentionally supplied environment token. Setting `[ci.gitlab].token = ""`
+explicitly selects CLI-managed mode. A resolved token rotation changes the
+GitLab cache identity without storing the token there. CLI-managed account
+rotation has no broker-visible generation and cannot be distinguished.
 
 On an SSH or provider worktree thegn pins glab to the origin's host with
 `--hostname`, and only `glab api` calls run there. A token is never placed in
@@ -593,7 +676,13 @@ creates one), but if it exists it must be admissible. Values the runtime has
 always clamped or dropped (`metrics`, `preview`, `clipboard`, `bars` display
 settings) still clamp — each named in a warning. `thegn config validate` and
 `thegn doctor` run exactly this admission, so they report what a launch
-would refuse.
+would refuse. Syntax errors, duplicate keys, wrong types, unknown security
+keys and invalid sandbox policy report a source line when TOML can locate the
+problem. An invalid hot reload keeps the last good generation visible, marks
+the configuration degraded, and refuses new launches until a valid reload.
+Config files are read within byte and structure budgets before parsing. A final
+symlink is refused even when it points to an ordinary file, and diagnostics
+show safe error categories and source locations without echoing config values.
 
 Diagnostic and recovery verbs deliberately stay usable when the
 configuration or the state database is what is broken: `config
@@ -622,6 +711,10 @@ warning; thegn does not use the agent's default account instead. A split
 preset adds its tab only after at least one pane starts; failed panes appear on
 the status line, in a toast and in the notification inbox, as above.
 
+Configured bundle dotfiles are prepared before a pane starts. If their staging,
+publication, or materialization-signature write fails, the configured launch is
+refused so no pane can use a HOME whose prepared state was not recorded.
+
 Env overrides exist for the knobs a CI job or launcher would flip —
 `THEGN_BASE_BRANCH`, `THEGN_SANDBOX_BACKEND`, `THEGN_THEME_COLOR`,
 `THEGN_LOG_LEVEL`, … (`thegn config explain <key>` shows whether an env var
@@ -631,20 +724,20 @@ not having one.
 
 Unknown keys depend on where they are. In a **security-relevant** table they
 refuse the launch, because "ignored" there can mean a policy you wrote is
-silently not applied: `[sandbox]` (and everything nested under it),
-`[database]`, `[remote]`, `[network]`, `[merge_queue]`, `[pr_queue]`,
-`[[agents]]`, `[[tools]]`, `[actions]`, `[git_commands]`, `[accounts]`,
-`[identities]`, `[hooks]`, `[lifecycle]`, `[env.*]`, `[host.*]`,
-`[host_discovery]`, `[placement]`, `[plugins]`, `[automations]`,
-`[pipeline]`, `[autopilot]`, `[daemon]`, `[serve]`, `[share]`, `[forward]`,
-`[forges]`, `[git]`, `[editor]`, `[lsp]`, `[metrics]`, `[notifications]`,
-`[clipboard]`, `[apps]`, `[skills]`, `[tasks]`, `[toolchain]`, `[limits]`,
-`[presets]`, `[profiles]`, `[worktree_templates]`, `[watch]`, `[ci]`,
-`[pr]`, `[issues]`, `[jobs]`, `[model_proxy]`, `[mcp]`, `[mcp_proxy]`,
-`[mcp_servers.*]`, `[managed_tools.*]`, `[calendar]`, `[voice]`, `[lead]`, `[pins]`,
-`[secrets]`, `[credentials]`, `[bundle]`, `[zone.*]`, `[observe]`,
-`[weather]`, `[usage]`, `[disk]`, `[drawer]`, `[media]`, `[stats]`, and the
-per-project overlay
+silently not applied: `[accounts]`, `[actions]`, `[[agents]]`, `[apps]`,
+`[automations]`, `[autopilot]`, `[bundle]`, `[calendar]`, `[ci]`,
+`[clipboard]`, `[credentials]`, `[daemon]`, `[database]`, `[disk]`, `[drawer]`,
+`[editor]`, `[env.*]`, `[forges]`, `[forward]`, `[git]`, `[git_commands]`,
+`[hooks]`, `[host.*]`, `[host_discovery]`, `[identities]`, `[inbox]`, `[issues]`,
+`[jobs]`, `[lead]`, `[lifecycle]`, `[limits]`, `[lsp]`, `[managed_tools.*]`,
+`[media]`, `[merge]`, `[merge_queue]`, `[metrics]`, `[mcp]`, `[mcp_proxy]`,
+`[mcp_servers.*]`, `[model_proxy]`, `[network]`, `[notifications]`,
+`[observe]`, `[pins]`, `[pipeline]`, `[placement]`, `[plugins]`, `[pr]`,
+`[pr_queue]`, `[presets]`, `[profiles]`, `[project.<slug>]`, `[remote]`,
+`[sandbox]` (including nested tables), `[secrets]`, `[serve]`, `[share]`, `[skills]`,
+`[stats]`, `[tasks]`, `[[tools]]`, `[toolchain]`, `[usage]`, `[voice]`, `[watch]`,
+`[weather]`, `[workers]`, `[workspace.<slug>]` (the legacy spelling),
+`[worktree_templates]`, and `[zone.*]`. The per-project overlay
 `[project.<slug>]` (also written `[workspace.<slug>]`, which is normalized to
 `[project.<slug>]`) — that subtree holds accounts, hooks, sandbox mounts, the
 queues, ci, autopilot, the MCP scope ceiling, env bundles, git and editor.
@@ -684,7 +777,8 @@ rejects. It also exposes `confirmDelete` and the scalar theme options
 It also exposes `sessionScrollbackLines`, `sessionRestoreGraceSecs`,
 `sessionFocusOnCreate` and `sessionResidentPoolLimit` for `[session]`, and
 `clipboardImagePaste`, `clipboardMaxImageBytes`, `clipboardRemoteDir` and
-`clipboardKeepHours` and `clipboardPersistRegisters` for `[clipboard]`.
+`clipboardKeepHours`, `clipboardPersistRegisters` and
+`clipboardAllowPaneWrites` for `[clipboard]`.
 It also exposes `locEnabled`, `locScanIntervalSecs`, `locMaxScanPerRound` and
 `locWatchInvalidateSecs` for `[loc]`, and `replayEnabled`,
 `replayMaxBytesPerPane`, `replayMaxDurationSecs`, `replayKeyframeIntervalMs`,
@@ -806,13 +900,23 @@ The `[usage]` scalar keys are exposed as `usageEnabled`, `usageStatusbar`,
 discovery exposes `hostDiscoveryTailnetEnabled` and
 `hostDiscoveryTailnetOnlineOnly`; `host_discovery.kind`,
 `host_discovery.tailnet.tag_filter` and `host_discovery.tailnet.tailscale_bin`
-are omitted.
+are omitted. The `[workers]` keys are also intentionally omitted from dedicated
+Home Manager options; configure them in the generated TOML file.
 
 `keys list` covers the keymap registry **and** the zone-local tables — the
 sidebar's row keys and each panel section's row-mode keys. Those are handled
 by the focused zone rather than the registry, so they are not rebindable, but
 they are listed so nothing is hidden. See [[keybindings]] for the rebindable
 set.
+
+`[workers]` configures agent-only cloud-worker routing. `route` is `auto`,
+`included`, or `metered`; metered providers also require `allow_metered = true`
+and are bounded by `metered_daily_usd`; zero daily spend disables metered
+dispatch. `min_headroom_pct` must be 0–100. `max_active = 0` disables all
+dispatch, while `default_model`, `default_effort`, and `default_budget_usd`
+provide request defaults (`default_budget_usd = 0` means no global budget
+override). Worker settings do not add
+provider support or enable a provider by themselves.
 
 The complete key-by-key documentation is the generated
 [[config-reference]] — schema/example coverage and generated-key coverage keep

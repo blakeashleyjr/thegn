@@ -80,6 +80,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     (
         "Meta",
         &[
+            "instance",
             "voice",
             "config",
             "secret",
@@ -215,6 +216,8 @@ mod doc_drift {
 
     /// docs/cli.md is the public CLI contract (also compiled into the MCP resource).
     const CLI_DOC: &str = include_str!("../../../docs/cli.md");
+    /// The in-app CLI help page is a second public command inventory.
+    const HELP_DOC: &str = include_str!("../../../docs/help/cli.md");
 
     /// True when `doc` names `verb` as a command token: the verb is immediately
     /// preceded by a backtick or by `thegn ` and is not followed by an
@@ -243,6 +246,16 @@ mod doc_drift {
             .collect()
     }
 
+    fn visible_children(cmd: &clap::Command, parent: &str) -> std::collections::BTreeSet<String> {
+        cmd.get_subcommands()
+            .find(|subcommand| subcommand.get_name() == parent)
+            .unwrap_or_else(|| panic!("missing top-level command `{parent}`"))
+            .get_subcommands()
+            .filter(|subcommand| !subcommand.is_hide_set() && subcommand.get_name() != "help")
+            .map(|subcommand| subcommand.get_name().to_string())
+            .collect()
+    }
+
     #[test]
     fn documented_matches_backticked_and_thegn_prefixed_tokens() {
         assert!(documented("| `wt list` |", "wt"));
@@ -253,14 +266,164 @@ mod doc_drift {
     }
 
     #[test]
-    fn every_visible_top_level_verb_is_documented_in_cli_md() {
-        let missing: Vec<String> = visible_top_level_verbs()
-            .into_iter()
-            .filter(|verb| !documented(CLI_DOC, verb))
-            .collect();
+    fn every_visible_top_level_verb_is_documented_in_both_cli_pages() {
+        for (path, doc) in [("docs/cli.md", CLI_DOC), ("docs/help/cli.md", HELP_DOC)] {
+            let missing: Vec<String> = visible_top_level_verbs()
+                .into_iter()
+                .filter(|verb| !documented(doc, verb))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "{path} does not mention these top-level verbs: {missing:?}; add them to the Grammar table"
+            );
+        }
+    }
+
+    #[test]
+    fn audited_subcommand_inventories_match_clap_and_both_grammar_tables() {
+        let cmd = {
+            let mut cmd = crate::Cli::command();
+            cmd.build();
+            cmd
+        };
+        let expected: [(&str, &[&str]); 5] = [
+            (
+                "wt",
+                &[
+                    "clean", "diff", "disk", "folder", "list", "new", "prune", "reopen", "rm",
+                ],
+            ),
+            (
+                "env",
+                &[
+                    "adopt",
+                    "clear",
+                    "create",
+                    "deprovision",
+                    "down",
+                    "forward",
+                    "image-bake",
+                    "list",
+                    "pool-fill",
+                    "provision",
+                    "pull",
+                    "reap",
+                    "restore",
+                    "rm",
+                    "set",
+                    "show",
+                    "snapshot",
+                    "snapshots",
+                    "status",
+                    "sync-retry",
+                    "test",
+                    "up",
+                ],
+            ),
+            (
+                "session",
+                &[
+                    "attach", "close", "fork", "leases", "list", "move", "open", "record",
+                    "search", "send", "snapshot", "split", "wait",
+                ],
+            ),
+            ("api", &["call", "coverage", "list", "schema"]),
+            ("agent", &["backends", "list", "result", "run", "sessions"]),
+        ];
+        for (parent, children) in expected {
+            let expected_children: std::collections::BTreeSet<String> =
+                children.iter().map(|child| (*child).to_string()).collect();
+            assert_eq!(
+                visible_children(&cmd, parent),
+                expected_children,
+                "visible `{parent}` subcommands changed; update both CLI grammar tables"
+            );
+        }
+
+        let grammar_forms = [
+            "wt list\\|new\\|rm\\|folder\\|reopen\\|prune\\|diff\\|disk\\|clean",
+            "env list\\|show\\|status\\|set\\|clear\\|up\\|down\\|forward\\|provision\\|deprovision\\|snapshot\\|snapshots\\|restore\\|image-bake\\|create\\|rm\\|test\\|pull\\|reap\\|adopt\\|sync-retry\\|pool-fill",
+            "session move\\|list\\|search\\|open\\|fork\\|close\\|send\\|snapshot\\|attach\\|wait\\|split\\|record\\|leases",
+            "api list\\|coverage\\|schema\\|call",
+            "agent list\\|backends\\|sessions\\|run\\|result",
+        ];
+        for (path, doc) in [("docs/cli.md", CLI_DOC), ("docs/help/cli.md", HELP_DOC)] {
+            for form in grammar_forms {
+                assert!(
+                    doc.contains(form),
+                    "{path} grammar table is missing or changed `{form}`"
+                );
+            }
+            for form in [
+                "wt folder <worktree> (<name>",
+                "autopilot status [--repo PATH] [--json]",
+                "usage [--json] [--tokens]",
+                "api call <cap>",
+                "JSON object",
+                "provide exactly\none target: positional `SESSION` or `--session SESSION`",
+                "`session list --live`",
+                "`session record <session>` starts recording",
+                "requires `--wait`",
+                "worktree's environment pin",
+            ] {
+                assert!(
+                    doc.contains(form),
+                    "{path} is missing audited form `{form}`"
+                );
+            }
+        }
+
         assert!(
-            missing.is_empty(),
-            "docs/cli.md does not mention these top-level verbs: {missing:?}; add them to the Grammar table"
+            crate::Cli::command()
+                .try_get_matches_from(["thegn", "session", "snapshot"])
+                .is_err(),
+            "session snapshot requires one selector"
+        );
+        assert!(
+            crate::Cli::command()
+                .try_get_matches_from(["thegn", "session", "snapshot", "SESSION"])
+                .is_ok()
+        );
+        assert!(
+            crate::Cli::command()
+                .try_get_matches_from(["thegn", "session", "snapshot", "--session", "SESSION",])
+                .is_ok()
+        );
+        assert!(
+            crate::Cli::command()
+                .try_get_matches_from([
+                    "thegn",
+                    "agent",
+                    "run",
+                    "--agent",
+                    "codex",
+                    "--worktree",
+                    "/tmp/worktree",
+                    "--prompt",
+                    "task",
+                    "--timeout",
+                    "10",
+                ])
+                .is_err(),
+            "an explicit agent-run timeout requires --wait"
+        );
+        assert!(
+            crate::Cli::command()
+                .try_get_matches_from([
+                    "thegn",
+                    "agent",
+                    "run",
+                    "--agent",
+                    "codex",
+                    "--worktree",
+                    "/tmp/worktree",
+                    "--prompt",
+                    "task",
+                    "--wait",
+                    "--timeout",
+                    "10",
+                ])
+                .is_ok()
         );
     }
 
@@ -281,7 +444,8 @@ mod doc_drift {
     }
 
     #[test]
-    fn dev_channel_verbs_are_tagged_in_cli_md() {
+    fn remote_offload_verbs_are_listed_in_cli_md() {
+        // Remote offload is stable (THE-2633): the rows exist and carry no dev tag.
         for verb in ["host", "placement", "fleet"] {
             let token = format!("`{verb}`");
             let row = CLI_DOC
@@ -289,8 +453,8 @@ mod doc_drift {
                 .find(|line| line.contains(token.as_str()))
                 .unwrap_or_else(|| panic!("Grammar table has no row for `{verb}`"));
             assert!(
-                row.contains("dev"),
-                "Grammar table row for `{verb}` must identify its dev channel: {row}"
+                !row.contains("(dev)"),
+                "Grammar table row for `{verb}` must not tag it dev-only: {row}"
             );
         }
     }

@@ -1,6 +1,7 @@
 //! Provider conformance suite (WS08-P1-08): one `suite` entry point run over
 //! today's `RemoteProvider` and its optional traits, against the sprites fake
-//! server, the Vercel `FakeApi`, and Fly and VPS fakes. The cases are
+//! server, the Vercel `FakeApi`, Fly and VPS fakes, and the machine0 fake. The
+//! cases are
 //! `create_records_before_request`, `destroy_missing_is_ok`,
 //! `destroy_unrecorded_refused`, `inventory_contains_created`,
 //! `run_captures_exit_and_output`, `exec_without_exit_fails`,

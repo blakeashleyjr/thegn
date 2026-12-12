@@ -63,8 +63,11 @@ share thegn could not restart is recorded as `unknown`, which `thegn share list`
 shows as `(needs reconcile)`.
 `thegn share start` refuses a port that already has a saved share; stop it
 first, or use `--forget` for a stale record. It records the share as `starting`
-before the tunnel comes up. `thegn share stop <port>` also tears down a
-Tailscale share left in `starting` or `failed` state.
+before the tunnel comes up. If saving the live provider state fails and child
+teardown cannot be verified, `share start` exits with an error and keeps a
+`failed` row for recovery instead of dropping the pending record.
+`thegn share stop <port>` also tears down a Tailscale share left in `starting`
+or `failed` state.
 A Tailscale share runs `tailscale serve` in the worktree's VPN sidecar through
 the container runtime and container id recorded when that sidecar starts. If a
 running sidecar has no runtime record, share start refuses and stop cannot
@@ -101,9 +104,16 @@ secret passed through `extra_args` to `[share.bore] secret` instead.
 ## Auto port forwards (`[forward]`)
 
 For sandboxed worktrees ([[sandboxing]]), dev-server ports detected inside
-the local container sandbox (podman or docker) are forwarded to the host for
-local browser preview. `bind` defaults to loopback; a non-loopback bind is
-refused unless `[forward] allow_external_bind = true`. The **system → forward** section lists the
+the local container sandbox (podman or docker) are forwarded to the Thegn
+process host for local browser preview. `bind` defaults to loopback; a
+non-loopback bind is refused unless `[forward] allow_external_bind = true`.
+This route is supported for local container sandboxes only. SSH/Mosh,
+Kubernetes, and managed-provider worktrees do not currently get a private
+browser-client forward from their placement to the reviewer’s machine. A
+`localhost` URL always names the machine where the browser runs; a service’s
+remote loopback URL is not a client-reachable preview. Use the provider’s own
+authorized forwarding workflow or open the app from a browser on that host.
+The **system → forward** section lists the
 active forwards: `↵` copies the preview URL, `o` opens it, `n` starts
 watching a port, `a` adds a container port (the host port is auto-picked within
 `[forward]`'s range and the bind host follows `[forward]`), and `x` removes a

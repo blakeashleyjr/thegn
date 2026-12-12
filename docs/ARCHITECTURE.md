@@ -93,7 +93,7 @@ each one under its original path (`thegn_core::control_wire`,
 crate may depend on; the design record is the openspec change
 `add-native-client`.
 
-Native dictation is an optional host edge (`voice-native`, `voice-metal`), never
+Native dictation is a default-on host edge (`voice-native`; `voice-metal` is implied on macOS), never
 a core dependency. The same binary's private worker owns microphone/Whisper;
 the host supervises cancellation/deadlines off-loop and wakes the UI for scoped
 partial/final events. HTTP and pinned atomic model acquisition live in services.
@@ -499,7 +499,7 @@ Unknown keys follow a per-call-site policy (`config_validate::UnknownKeys`):
 the two admitted configuration layers (main file, selected profile overlay)
 refuse an unknown key only under a security-relevant table — one that can
 execute, reach a remote, hold or select credentials, gate migrations or set
-sandbox/placement/queue policy (`SECURITY_RELEVANT_ROOTS`, mirrored in
+sandbox/placement/merge policy (`SECURITY_RELEVANT_ROOTS`, mirrored in
 `docs/help/configuration.md`, and kept honest by a schema-derived rot guard
 that fails when a new root carries a command/argv, a credential or a
 URL/host field) — and warn elsewhere, because one

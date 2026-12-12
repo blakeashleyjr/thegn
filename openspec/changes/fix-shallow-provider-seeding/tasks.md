@@ -1,0 +1,5 @@
+- [x] Detect shallow source repositories and stage a boundary-aware pack.
+- [x] Add a remote seed script that imports the pack and preserves its shallow boundary.
+- [x] Destroy a newly created provider sandbox when required provisioning fails.
+- [x] Add depth-one seed and forced-seed-failure cleanup tests.
+- [ ] Run the targeted crate lint and tests.

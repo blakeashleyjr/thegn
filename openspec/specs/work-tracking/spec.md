@@ -6,6 +6,90 @@ TBD - created by archiving change add-tracker-provider-suite. Update Purpose aft
 
 ## Requirements
 
+### Requirement: Issue links require explicit confirmation
+
+Creating an issue-to-worktree link from the Issues panel SHALL require an
+explicit confirmation before writing the link. The prompt SHALL identify the
+issue, target worktree, and tracker account on separate visible rows. It SHALL
+warn when the selected account or team has no link history among this
+repository's worktrees. Team history SHALL be compared within the same tracker
+account. A link to the main worktree SHALL be identified as such. Canceling the
+prompt SHALL leave the link unchanged.
+
+#### Scenario: Accidental link keypress
+
+- **WHEN** the user presses `l` for an unlinked issue
+- **THEN** a confirmation names the issue and active worktree before writing
+  the association
+
+#### Scenario: Main worktree target
+
+- **WHEN** the active worktree is the repository's main worktree
+- **THEN** the confirmation explicitly names the main worktree
+
+#### Scenario: Unfamiliar account or team
+
+- **WHEN** the selected issue's account or team has no link history in this repo
+- **THEN** the confirmation names the unfamiliar account or team and warns that
+  it may belong to another workspace
+
+#### Scenario: Link identity is inspectable
+
+- **WHEN** an issue is linked to a worktree
+- **THEN** its detail view shows the stored account and link time, including for
+  legacy unscoped links
+- **AND** selecting the same issue ID from a different account asks before
+  replacing the existing scoped link
+
+### Requirement: Repo-scoped My Work limits tracker issues when repository history identifies a scope
+
+The repo-scoped My Work feed SHALL apply an effective repo `[issues]` overlay
+before inferred scope, honoring only pins accepted by the restrict-only config
+resolution. Without an explicit scope, it SHALL infer exact tracker issue
+references from linked issues, actual local Git branch refs validated against
+listed tracker issues, and Linear attachments whose repository identity matches
+the configured origin. It SHALL show only matching tracker issues. A branch key
+alone SHALL NOT scope unrelated tracker rows with the same prefix. When no scope
+can be inferred, it SHALL show all tracker issues and note
+`issues from all accounts · set [issues] accounts in .thegn.toml`. The all-repos
+feed SHALL retain all tracker issues.
+
+#### Scenario: Two tracker accounts have distinct issue prefixes
+
+- **WHEN** repo branches and linked issues identify the `THE` prefix while
+  assigned issue rows include `THE` and `AGE` accounts
+- **THEN** this repo's feed shows `THE` rows and excludes `AGE` rows
+
+#### Scenario: Linear integration evidence belongs to this origin
+
+- **WHEN** a Linear issue attachment points to a PR in this repo's configured
+  origin
+- **THEN** the linked Linear issue is included and attachments for a different
+  host or repository do not establish repo scope
+
+#### Scenario: An unchecked-out issue branch identifies a listed issue
+
+- **WHEN** a local Git branch ref names a listed tracker issue even though no
+  worktree is registered for that branch
+- **THEN** that exact tracker issue is included
+
+#### Scenario: A version branch does not match tracker evidence
+
+- **WHEN** a branch such as `release-2026.12` has no matching issue row
+- **THEN** it does not infer an issue-key prefix or scope the feed
+
+#### Scenario: An explicit repo overlay exists
+
+- **WHEN** the repo config sets issue accounts, a Linear team, or a tracker
+  project
+- **THEN** the explicit overlay determines the repo's tracker scope
+
+#### Scenario: No repo history identifies a tracker scope
+
+- **WHEN** there are no issue-key prefixes in repo branches or linked issues
+- **THEN** all tracker issues remain visible and the section note explains how
+  to scope them
+
 ### Requirement: Optional issue operations use shared typed seam errors
 
 `IssueError` SHALL implement `thegn_core::seam::SeamError`. The optional issue
@@ -42,3 +126,32 @@ network round trip. Standalone doctor need not start live resident plugins.
 
 - **WHEN** doctor builds a probe report for a configured issue account
 - **THEN** the report includes its declared capabilities without reading credentials or making a network request
+
+### Requirement: Kaneo tasks are managed from the selected Issues board
+
+The Issues view SHALL show project identifiers on Kaneo rows and let the user
+cycle the visible project board, scoped by the exact Kaneo account and project
+identity. Create SHALL use the selected board, including when no task rows are
+visible, or the selected row's account and project when no board is selected.
+Comment, label, and move SHALL use the selected row's account and task identity.
+Provider work SHALL run off the UI event loop, report failures or unavailable
+operations, and preserve the current selection.
+
+#### Scenario: A selected board task is mutated
+
+- **WHEN** the user creates, comments, labels, or moves from the Issues view
+- **THEN** the request reaches only the selected Kaneo account and selected
+  project/task, and the view reports completion or failure without changing
+  the selection
+
+#### Scenario: The selected board scope is stale or unavailable
+
+- **WHEN** the selected row has no account/project or the provider refuses an
+  operation
+- **THEN** the view shows the refusal and retains the current project and row
+
+#### Scenario: Two accounts contain the same project identifier
+
+- **WHEN** the user cycles project boards from Issues
+- **THEN** each account/project pair remains a distinct board, and creating
+  from the selected board targets that account even if it has no visible tasks

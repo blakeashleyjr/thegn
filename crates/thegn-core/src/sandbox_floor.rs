@@ -95,21 +95,31 @@ impl FloorMiss {
     /// A one-line, actionable message: the floor, what was actually available,
     /// and how to satisfy it.
     pub fn message(&self) -> String {
+        self.message_for(cfg!(target_os = "macos"))
+    }
+
+    /// `message` with explicit platform selection for deterministic advice tests.
+    pub fn message_for(&self, macos: bool) -> String {
         format!(
             "isolation floor `{}` not met — this launch is `{}` (best available here: `{}`); {}",
             self.floor.as_str(),
             self.actual.as_str(),
             self.best_available.as_str(),
-            self.floor.remedy(),
+            self.floor.remedy_for(macos),
         )
     }
 
     /// An actionable refusal that names the supported floor opt-outs.
     /// `message()` remains the concise warning used by degrade paths.
     pub fn refusal(&self) -> String {
+        self.refusal_for(cfg!(target_os = "macos"))
+    }
+
+    /// `refusal` with explicit platform selection for deterministic advice tests.
+    pub fn refusal_for(&self, macos: bool) -> String {
         format!(
             "{}; to launch on the host set [sandbox] isolation_floor = \"off\"; with no explicit floor, enabled = false, backend = \"none\", or \"run on host\" also opts out; for an explicit floor, on_floor_miss = \"degrade\" permits a warned launch",
-            self.message()
+            self.message_for(macos)
         )
     }
 }
@@ -149,6 +159,34 @@ impl Containment {
             Self::ProviderManaged => "provider-managed".to_string(),
         }
     }
+}
+
+/// Leading phrase of [`no_backend_fix`]. The launch path appends that fix to a
+/// local no-backend halt reason, and the halt modal keys its one-key "run on
+/// host" offer on this phrase, so both must use the constant.
+pub const NO_BACKEND_MARKER: &str = "no sandbox backend is ready";
+
+/// The fix to show when no sandbox backend is usable on this host: names the
+/// backends thegn can use and the install/start command per backend. Pure so
+/// the doctor row, the launch refusal text and the tests share one wording.
+pub fn no_backend_fix(macos: bool) -> String {
+    if macos {
+        format!(
+            "{NO_BACKEND_MARKER} (Apple `container`, podman or docker): install or start one, \
+             e.g. `brew install podman && podman machine init && podman machine start`, or \
+             Apple `container` (`brew install container && container system start`)"
+        )
+    } else {
+        format!(
+            "{NO_BACKEND_MARKER} (podman, docker or bwrap): install or start one, e.g. \
+             bubblewrap (`bwrap`) or podman from your distribution's packages"
+        )
+    }
+}
+
+/// [`no_backend_fix`] for the OS this binary runs on.
+pub fn no_backend_fix_here() -> String {
+    no_backend_fix(cfg!(target_os = "macos"))
 }
 
 /// Summarize whether the selected class is a genuine boundary.
@@ -316,6 +354,7 @@ pub fn isolation_report(
 pub enum ExplicitIsolation {
     SealedProfile(SandboxProfile),
     NetworkNone,
+    HostnameRules,
     FailClosedFloor(IsolationFloor),
 }
 
@@ -325,6 +364,7 @@ impl ExplicitIsolation {
         match self {
             Self::SealedProfile(profile) => format!("profile `{}`", profile.as_str()),
             Self::NetworkNone => "`network = \"none\"`".to_string(),
+            Self::HostnameRules => "`network_allow`/`network_block` hostname rules".to_string(),
             Self::FailClosedFloor(floor) => format!(
                 "`isolation_floor = \"{}\"` with `on_floor_miss = \"fail\"`",
                 floor.as_str()
@@ -342,6 +382,12 @@ pub fn provider_explicit_request(sb: &SandboxConfig) -> Option<ExplicitIsolation
     if crate::sandbox::lower_universal_deny(sb.network, &sb.network_block) == Network::None {
         return Some(ExplicitIsolation::NetworkNone);
     }
+    // Native exec has no launch-time policy attestation. Even providers with an
+    // egress API may have a stale or absent policy on the selected sandbox, so
+    // do not delegate a hostname-constrained request on this route.
+    if crate::sandbox::hostname_rules_active(sb.network, &sb.network_allow, &sb.network_block) {
+        return Some(ExplicitIsolation::HostnameRules);
+    }
     if let Some(floor) = sb.isolation_floor
         && floor.required_rank().is_some()
         && sb.on_floor_miss == OnFloorMiss::Fail
@@ -354,7 +400,7 @@ pub fn provider_explicit_request(sb: &SandboxConfig) -> Option<ExplicitIsolation
 /// Stable label for provider placement whose isolation is outside thegn's control.
 pub const PROVIDER_UNVERIFIED: &str = "provider-managed (unverified)";
 
-/// A user-facing route back to the default `standard` sandbox profile.
+/// A user-facing route to the `standard` compatibility sandbox profile.
 pub fn standard_switch_hint(worktree: Option<&str>) -> String {
     let target = match worktree {
         Some(path) => {
@@ -364,7 +410,7 @@ pub fn standard_switch_hint(worktree: Option<&str>) -> String {
         None => String::new(),
     };
     format!(
-        "To run this worktree with the `standard` profile instead (network and your credentials available): `thegn sandbox profile set standard{target}`, or the palette action Isolation profile; for every worktree set `profile = \"standard\"` under [sandbox] in your own config."
+        "To run this worktree with the `standard` compatibility profile (network and explicitly configured credentials may be available): `thegn sandbox profile set standard{target}`, or the palette action Isolation profile; for every worktree set `profile = \"standard\"` under [sandbox] in your own config."
     )
 }
 
@@ -444,6 +490,10 @@ pub fn home_gate(spec: &crate::sandbox::SandboxSpec) -> Option<String> {
     use crate::sandbox::BackendFamily;
     use crate::sandbox_mounts::{HomeView, home_view};
     let home = spec.seal_home.as_deref()?;
+    // THE-2148: the object-store verdict recorded at spec-build time.
+    if let Some(miss) = &spec.git_integrity_refusal {
+        return Some(miss.clone());
+    }
     // An unset/empty/relative/unresolvable `$HOME` cannot be hidden or checked:
     // refuse rather than silently disable sealing.
     let home_path = std::path::Path::new(home);
@@ -499,21 +549,91 @@ pub fn home_gate(spec: &crate::sandbox::SandboxSpec) -> Option<String> {
     })
 }
 
+/// Sealed refusal when the object store borrows objects through alternates.
+pub const GIT_ALTERNATES_REFUSAL: &str = "sealed refused: this repository's object store borrows \
+     objects from elsewhere (objects/info/alternates); use a private copy";
+/// Sealed refusal when `objects/` holds a symlink.
+pub const GIT_OBJECTS_SYMLINK_REFUSAL: &str = "sealed refused: this repository's object store \
+     contains a symlink under objects/ (objects can be redirected); use a private copy";
+/// Sealed refusal when the worktree's `commondir` leaves the common dir.
+pub const GIT_COMMONDIR_REFUSAL: &str = "sealed refused: this worktree's commondir points \
+     outside its git common dir (the object store is not this repository's own); use a private copy";
+/// Warning when `objects/` holds a symlink (non-sealed profiles).
+pub const GIT_OBJECTS_SYMLINK_WARNING: &str =
+    "objects symlink present: an entry under objects/ is a symlink, so objects can be redirected";
+/// Warning when `commondir` leaves the common dir (non-sealed profiles).
+pub const GIT_COMMONDIR_WARNING: &str =
+    "commondir outside: this worktree's commondir points outside its git common dir";
+
+/// The git object-store integrity gate (THE-2148). `None` when the probe finds
+/// no alternates, no symlink in `objects/` and a contained `commondir`;
+/// otherwise the message for the first failing check. Sealed specs
+/// (`seal_home` set: `sealed` and `sealed-tunnel`) get the refusal wording
+/// (the caller refuses the launch); every other profile gets the warning
+/// wording (the caller posts it and launches).
+pub(crate) fn git_integrity_gate(
+    spec: &crate::sandbox::SandboxSpec,
+    probe: &crate::sandbox::GitProbe,
+) -> Option<String> {
+    let sealed = spec.seal_home.is_some();
+    if probe.alternates_nonempty {
+        return Some(if sealed {
+            GIT_ALTERNATES_REFUSAL.to_string()
+        } else {
+            format!(
+                "alternates present: objects from {} are shared with this sandbox",
+                probe.alternates.join(", ")
+            )
+        });
+    }
+    if probe.objects_symlinks {
+        return Some(
+            if sealed {
+                GIT_OBJECTS_SYMLINK_REFUSAL
+            } else {
+                GIT_OBJECTS_SYMLINK_WARNING
+            }
+            .to_string(),
+        );
+    }
+    if probe.commondir_outside {
+        return Some(
+            if sealed {
+                GIT_COMMONDIR_REFUSAL
+            } else {
+                GIT_COMMONDIR_WARNING
+            }
+            .to_string(),
+        );
+    }
+    None
+}
+
 fn home_path_under(dest: &str, home: &std::path::Path) -> bool {
     std::path::Path::new(dest).starts_with(home)
 }
 
 /// Refuse a sealed spec when its backend cannot apply a requested hardening
-/// control or enforce its file scope. Hostname rules need no check here because
-/// sealed forces `network = none`; tunnel-only requests are refused by
-/// `tunnel_admission`, and provider-native requests are refused before
-/// provisioning by the separate THE-801a admission gate.
+/// control or enforce its file scope. Explicit hostname rules are also refused:
+/// sealed forces `network = none`, but that does not make DNS-only rules an
+/// egress control. Tunnel-only requests are refused by `tunnel_admission`, and
+/// provider-native requests are refused before provisioning by the separate
+/// THE-801a admission gate.
 pub fn strict_gate(spec: &crate::sandbox::SandboxSpec) -> Option<String> {
     spec.seal_home.as_ref()?;
     let mut unsupported = crate::sandbox::unsupported_hardening(spec)
         .into_iter()
         .map(str::to_owned)
         .collect::<Vec<_>>();
+    // A sealed profile is the fail-closed security profile. Its forced
+    // `network = none` must not make an explicitly configured hostname policy
+    // disappear from admission: hostname rules are DNS-only and cannot enforce
+    // egress, even when the backend can enforce offline networking.
+    let has_hostname_rules =
+        !spec.network_allow.is_empty() || spec.network_block.iter().any(|rule| rule.trim() != "*");
+    if has_hostname_rules {
+        unsupported.push("hostname rules (DNS-only; not egress enforcement)".to_string());
+    }
     if !file_access_enforced(spec.backend, spec.file_access) {
         let scope = match spec.file_access {
             FileAccess::Worktree => "worktree",
@@ -526,8 +646,13 @@ pub fn strict_gate(spec: &crate::sandbox::SandboxSpec) -> Option<String> {
         unsupported.push(format!("file_access `{scope}`"));
     }
     (!unsupported.is_empty()).then(|| {
+        let remedy = if has_hostname_rules {
+            "remove the hostname rules: they are DNS-only and no backend can enforce them"
+        } else {
+            "use a backend that can (bwrap or an OCI runtime)"
+        };
         format!(
-            "sealed profiles are strict: the `{}` backend cannot enforce {} — use a backend that can (bwrap or an OCI runtime), or a non-sealed profile. {}",
+            "sealed profiles are strict: the `{}` backend cannot enforce {} — {remedy}, or use a non-sealed profile. {}",
             spec.backend.label(),
             unsupported.join(", "),
             standard_switch_hint(None)
@@ -635,6 +760,22 @@ pub fn queue_agent_gate(
 mod tests {
     use super::*;
 
+    #[test]
+    fn no_backend_fix_names_backends_and_install_commands_per_os() {
+        let mac = no_backend_fix(true);
+        assert!(mac.starts_with(NO_BACKEND_MARKER), "{mac}");
+        assert!(mac.contains("Apple `container`") && mac.contains("brew install podman"));
+        assert!(mac.contains("podman machine init") && mac.contains("podman machine start"));
+        assert!(mac.contains("container system start"), "{mac}");
+        let linux = no_backend_fix(false);
+        assert!(linux.starts_with(NO_BACKEND_MARKER), "{linux}");
+        assert!(
+            linux.contains("bwrap") && linux.contains("podman"),
+            "{linux}"
+        );
+        assert!(!linux.contains("brew"), "{linux}");
+    }
+
     fn strict_spec(backend: Backend, file_access: FileAccess) -> crate::sandbox::SandboxSpec {
         use crate::config::Network;
         use crate::sandbox::{Mount, SandboxSpec};
@@ -680,6 +821,106 @@ mod tests {
         assert!(strict_gate(&strict_spec(Backend::Apple, FileAccess::Worktree)).is_some());
         assert!(strict_gate(&strict_spec(Backend::Systemd, FileAccess::Worktree)).is_some());
         assert!(strict_gate(&strict_spec(Backend::Bwrap, FileAccess::Worktree)).is_none());
+    }
+
+    #[test]
+    fn sealed_profile_refuses_hostname_rules_for_every_backend() {
+        for backend in Backend::ALL {
+            for (allow, block) in [
+                (vec!["allowed.example".to_string()], Vec::new()),
+                (Vec::new(), vec!["blocked.example".to_string()]),
+            ] {
+                let mut spec = strict_spec(backend, FileAccess::All);
+                spec.network_allow = allow;
+                spec.network_block = block;
+                let refusal = strict_gate(&spec).expect("hostname rules must not be admitted");
+                assert!(refusal.contains("DNS-only"), "{backend:?}: {refusal}");
+                assert!(
+                    refusal.contains("not egress enforcement"),
+                    "{backend:?}: {refusal}"
+                );
+                assert!(
+                    refusal.contains("no backend can enforce"),
+                    "{backend:?}: {refusal}"
+                );
+                assert!(
+                    !refusal.contains("backend that can"),
+                    "{backend:?}: {refusal}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sealed_profile_keeps_universal_deny_as_an_enforced_network_floor() {
+        let mut spec = strict_spec(Backend::Bwrap, FileAccess::All);
+        spec.network_block = vec!["*".into()];
+        assert!(strict_gate(&spec).is_none());
+    }
+
+    fn integrity_probe(alt: bool, sym: bool, outside: bool) -> crate::sandbox::GitProbe {
+        crate::sandbox::GitProbe {
+            alternates_nonempty: alt,
+            alternates: if alt {
+                vec!["/shared/objects".into()]
+            } else {
+                vec![]
+            },
+            objects_symlinks: sym,
+            commondir_outside: outside,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sealed_refuses_external_alternates() {
+        let mut spec = crate::sandbox::SandboxSpec {
+            seal_home: Some("/home/x".into()),
+            ..Default::default()
+        };
+        let miss = git_integrity_gate(&spec, &integrity_probe(true, false, false));
+        assert_eq!(miss.as_deref(), Some(GIT_ALTERNATES_REFUSAL));
+        assert!(GIT_ALTERNATES_REFUSAL.contains("use a private copy"));
+        spec.git_integrity_refusal = miss;
+        assert_eq!(home_gate(&spec).as_deref(), Some(GIT_ALTERNATES_REFUSAL));
+    }
+
+    #[test]
+    fn standard_warns_on_alternates() {
+        let spec = crate::sandbox::SandboxSpec::default();
+        let miss = git_integrity_gate(&spec, &integrity_probe(true, false, false)).unwrap();
+        assert_eq!(
+            miss,
+            "alternates present: objects from /shared/objects are shared with this sandbox"
+        );
+        assert_eq!(home_gate(&spec), None, "a warning never refuses");
+    }
+
+    #[test]
+    fn commondir_outside_refused_sealed() {
+        let mut spec = crate::sandbox::SandboxSpec {
+            seal_home: Some("/home/x".into()),
+            ..Default::default()
+        };
+        let probe = integrity_probe(false, false, true);
+        assert_eq!(
+            git_integrity_gate(&spec, &probe).as_deref(),
+            Some(GIT_COMMONDIR_REFUSAL)
+        );
+        let probe = integrity_probe(false, true, false);
+        assert_eq!(
+            git_integrity_gate(&spec, &probe).as_deref(),
+            Some(GIT_OBJECTS_SYMLINK_REFUSAL)
+        );
+        spec.seal_home = None;
+        assert_eq!(
+            git_integrity_gate(&spec, &probe).as_deref(),
+            Some(GIT_OBJECTS_SYMLINK_WARNING)
+        );
+        assert_eq!(
+            git_integrity_gate(&spec, &integrity_probe(false, false, false)),
+            None
+        );
     }
 
     #[test]
@@ -1328,12 +1569,33 @@ mod tests {
         let sb = SandboxConfig {
             network: Network::Nat,
             network_block: vec!["*".into()],
+            profile: SandboxProfile::Hardened,
             ..SandboxConfig::default()
         };
         assert_eq!(
             provider_explicit_request(&sb),
             Some(ExplicitIsolation::NetworkNone)
         );
+    }
+
+    #[test]
+    fn provider_hostname_rules_refuse_native_execution() {
+        for (network_allow, network_block) in [
+            (vec!["github.com".into()], vec![]),
+            (vec![], vec!["example.com".into()]),
+        ] {
+            let sb = SandboxConfig {
+                network: Network::Nat,
+                network_allow,
+                network_block,
+                profile: SandboxProfile::Hardened,
+                ..SandboxConfig::default()
+            };
+            assert_eq!(
+                provider_explicit_request(&sb),
+                Some(ExplicitIsolation::HostnameRules)
+            );
+        }
     }
 
     #[test]
@@ -1476,6 +1738,7 @@ mod tests {
     fn sealed_hint_provider_refusal_other_requests_unchanged() {
         let network_none = SandboxConfig {
             network: Network::None,
+            profile: SandboxProfile::Hardened,
             ..SandboxConfig::default()
         };
         let network_message = provider_refusal(true, &network_none, "e")
@@ -1493,6 +1756,8 @@ mod tests {
         let floor = SandboxConfig {
             isolation_floor: Some(IsolationFloor::SharedKernel),
             on_floor_miss: OnFloorMiss::Fail,
+            profile: SandboxProfile::Hardened,
+            network: Network::Nat,
             ..SandboxConfig::default()
         };
         let floor_message = provider_refusal(true, &floor, "e")

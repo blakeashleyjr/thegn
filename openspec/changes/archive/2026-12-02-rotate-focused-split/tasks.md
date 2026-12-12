@@ -1,0 +1,4 @@
+- [x] Implement and test `CenterTree::rotate`.
+- [x] Add keymap actions, dispatch, persistence, and wheel-residue handling.
+- [x] Move app-tab cycling to shifted braces and update tests.
+- [x] Update pane/navigation specs and terminal help.

@@ -25,14 +25,18 @@ a POSIX shell script with `printf` is enough.
    notifications on stdin; reply to `id`-bearing requests with
    `{"id":n,"result":…}` or `{"id":n,"error":{"code":…,"message":…}}`; send
    `update` / `notify` / `state.set` / `host.call` as you need.
-4. **Host calls** are checked against your `scopes` exactly like a control
-   token — `sessions.list` needs `read`, `worktrees.open` needs `write`, and
-   exposed predeclared tools need `exec`. `merge_add` is the narrow,
-   worktree-bound remote-enqueue grant. `write`, `git`, `merge_add`, and `exec` are
-   independent; `admin` implies every scope. Contribution capabilities do not
-   grant a host-call scope. `tools.run` is callable today; `launch.preset`
-   remains CLI-first and is not advertised to plugins until it has a generic
-   control route.
+4. **Host calls** require both an exact `control:<verb>` capability declaration
+   and a matching `scopes` grant using the control scope lattice —
+   `control:sessions.list` plus `read` for `sessions.list`, or
+   `control:worktrees.open` plus `write` for `worktrees.open` — and
+   exposed predeclared tools need `exec`. Plugin `merge.add` is currently
+   refused for every scope because the daemon cannot bind the plugin session
+   to a canonical worktree and branch at the queue mutation. `write`, `git`,
+   `merge_add`, and `exec` are independent in the control scope lattice;
+   `admin` implies every scope there, but does not override the plugin
+   `merge.add` refusal. Contribution capabilities do not grant a host-call
+   scope. `tools.run` is callable today; `launch.preset` remains CLI-first and
+   is not advertised to plugins until it has a generic control route.
 5. **Provider plugins**: declare an `IssueProvider` contribution (with
    `capabilities = ["surface:provider"]`), an optional `caps` object, and
    answer `provider.call` requests —
@@ -43,6 +47,32 @@ a POSIX shell script with `printf` is enough.
    operation is refused locally and does not round-trip. The contribution's
    `label` becomes the account name in the panel. See the complete
    [tracker-provider recipe](tracker-provider.md).
+
+## Plugin-visible text and localization (API 0.6)
+
+API 0.6 treats plugin-provided labels and content as plain text. This includes
+manifest contribution labels, statusbar and palette views, app and row fields,
+notification messages, and provider error messages. Plugins are responsible
+for choosing and localizing that text before sending it. The host displays the
+provided text as text; it does not look plugin strings up in the host's Fluent
+catalog or change them when the host UI locale changes. Stable error codes,
+IDs, and protocol fields remain machine vocabulary and are not translated.
+
+API 0.6 does not negotiate a locale with a plugin and has no locale-keyed
+bundle, key namespace, or host-side translation fallback. A plugin should send
+useful default-language text when it has no translation for its own active
+locale. Missing optional content remains absent; required labels should always
+have a readable default. This behavior preserves the existing string fields
+and wire schema. A future locale-bundle contract must use a new negotiated API
+version, namespaced keys, an explicit default-text fallback, bounded bundles,
+and compatibility behavior for hosts that do not support it; API 0.6 plugins
+continue sending plain text unchanged.
+
+The host still applies each surface's existing limits and safety rules. For
+example, worktree row fields are sanitized to one line and at most 48 display
+columns, while notification text is capped at 1 KiB at the host boundary.
+Plugins should keep strings concise because the host lays them out in terminal
+cells and may clip them to fit.
 
 ## Current host support (API 0.6)
 
@@ -69,6 +99,25 @@ the plugin.
 | `ForgeProvider`      | reserved         | `surface:provider`     | —                  | —                   | no dynamic selector              |
 | `DebugAdapter`       | reserved         | `surface:debug`        | —                  | —                   | THE-102                          |
 
+The five non-UI adapter contributions have explicit deferred dispositions for
+API 0.6. Their wire names remain accepted for forward compatibility, but the
+general plugin host rejects those contributions before activation and `thegn plugin check`
+reports them as unsupported:
+
+| Extension point  | Decision | Owner issue | Declared capability  | Host-call scopes | Reason for deferral                                                                                     | Lifecycle and resources                                                                                       | Trust boundary                                                                                         |
+| ---------------- | -------- | ----------- | -------------------- | ---------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `Automation`     | defer    | THE-200     | `surface:automation` | none             | The native automation engine owns rule evaluation; a plugin trigger and authority model is not defined. | No adapter callback or adapter-specific resources; other accepted contributions may share the plugin process. | No plugin grants or execution authority are inferred from the contribution.                            |
+| `HarnessAdapter` | defer    | THE-200     | `surface:harness`    | none             | THE-117 established the harness seam, but the runtime registry remains closed to plugins.               | No adapter callback or harness/session resources; other accepted contributions may share the plugin process.  | Plugin scope checks do not contain native subprocesses; future adapters need an explicit trust policy. |
+| `ProgramAdapter` | defer    | THE-200     | `surface:program`    | none             | No plugin-facing program selection or lifecycle contract is defined.                                    | No adapter callback or program process resources; other accepted contributions may share the plugin process.  | `surface:program` grants no process-launch authority.                                                  |
+| `CiProvider`     | defer    | THE-200     | `surface:provider`   | none             | The current CI selector is closed and cannot select dynamic plugin providers.                           | No provider callback or CI resources; other accepted contributions may share the plugin process.              | `surface:provider` grants no network access and does not contain plugin code.                          |
+| `ForgeProvider`  | defer    | THE-200     | `surface:provider`   | none             | The current forge selector is closed and cannot select dynamic plugin providers.                        | No provider callback or forge resources; other accepted contributions may share the plugin process.           | `surface:provider` grants no network access and does not contain plugin code.                          |
+
+These are compatibility dispositions, not runtime promises. The capability
+names are vocabulary only for these rows; they authorize no scopes, callbacks,
+cadence, or resource use. Adoption requires a separately owned implementation
+issue, a lifecycle and resource contract, a trust review, and conformance
+fixtures before changing a row to wired.
+
 AppTab requires API 0.4.0 and a `surface`. An app-tab plugin is resident
 third-party code; granting `background:sync` requires `trusted_native = true`.
 
@@ -80,34 +129,61 @@ Each update replaces the complete field value set; an empty `rows` list clears
 it. The host sanitises text to one line and at most 48 display columns.
 
 The host verb matrix is also embedded as `x-thegn-host-verb-support`, and the
-exact currently dispatchable catalog ids are in
-`x-thegn-host-call-capabilities`. The runtime implements `register`, `update`,
-`invalidate`, `notify`, `emit`, and `state.set` for both modes. `io` is
-reserved: it is in the wire vocabulary but this host does not implement it, so
-an `io` request gets an `unsupported` error naming it as reserved. `subscribe`,
-`state.get`, `host.value`, and
+currently dispatchable catalog ids are in
+`x-thegn-host-call-capabilities` (`merge.add` is deliberately absent). The
+runtime implements `register`, `update`,
+`invalidate`, `notify`, and `state.set` for both modes. `io`, `emit`, and
+`host.value` are reserved and receive an `unsupported` error naming the
+reserved verb. The host does not seed host values. `subscribe`, `state.get`, and
 `host.call` require a resident reply/event channel. `host.call` can reach only
 non-streaming, non-admin capabilities explicitly listed for the plugin surface
 and backed by the generic control route spine; event streams use the resident
 `on_event` bridge. In particular, `tools.run` is the current `exec`-scoped
 call, while the CLI-first `launch.preset` is excluded.
 
-Plugin scopes constrain calls made through the host. They do not sandbox the
-plugin subprocess itself; installing a plugin grants that executable the same
-ambient OS access it would have when launched directly.
-Capability-gated plugins require `trusted_native = true` in the user's
-`[[plugins]]` entry.
+The `subscribe` verb currently accepts only the host-to-plugin custom event
+`thegn.worktree_scanned`, and only for a plugin with an accepted `WorktreeField`
+contribution. Its payload contains the changed worktree path and branch.
+Subscriptions do not create a plugin-to-host event channel: `emit` is reserved
+until a host consumer exists, which prevents event feedback loops. Delivery is
+coalesced per plugin and worktree in a bounded queue; if the queue is full or
+closed the event is dropped, and a later changed scan can deliver fresh state.
+Other event names fail with `unsupported`; an ineligible subscription fails
+with `denied`.
+
+Plugin scopes and `control:<verb>` capabilities constrain calls made through
+the host. The process itself is contained by the plugin sandbox
+(`thegn_svc::plugin::sandbox`): on Linux every plugin without
+`trusted_native = true` is launched through bwrap using the Lead's mount plan
+(`thegn_core::lead_sandbox`); on macOS it runs under `sandbox-exec -p` with a
+Seatbelt profile generated per plugin (`sandbox::sandbox_exec_profile`) from
+the same mount plan. Both hide `$HOME`, thegn's own dirs, the harness homes and
+the runtime/control dirs; the plugin's own directory and program come back
+read-only and its state directory read-write. On Linux the rest of the host is
+read-only and the plugin gets a private network namespace, PID namespace and
+session. On macOS the profile denies by default and grants only those paths
+plus read-only system paths (`sandbox::SANDBOX_EXEC_SYSTEM_PATHS`), keeps
+signals inside the sandbox, and denies sockets. `fs:/abs/path` and
+`fs:rw:/abs/path` capabilities grant more paths, and `network:any` enables
+networking (IP only on macOS). Admission (`loader::native_trust_refusal`) and
+launch (`sandbox::resolve_launch`) both refuse, naming the missing piece and
+the `trusted_native = true` escape hatch, when the platform backend is
+unavailable (bwrap missing or without namespaces, or a platform other than
+Linux and macOS), or for a
+capability the sandbox cannot enforce (`network:<host>`, `process:*`, or any
+kind other than `surface`, `control`, `host`, `background`, `fs` and
+`network`). A launch never falls back to an unsandboxed process.
+`trusted_native = true` keeps the unsandboxed launch with the user's full OS
+authority.
 Each plugin also receives `THEGN_PLUGIN_STATE_DIR`, a private (owner-only)
 directory under thegn's state directory (`plugins/<id>`), created before
 launch; a plugin whose directory cannot be created safely is refused. Use this
 directory for persistent state instead of XDG paths, which untrusted plugins do
-not receive; it is not containment, and every plugin runs as the same user.
+not receive; it is the only writable path a sandboxed plugin has by default.
 
 `state.set` keys are limited to 256 bytes, values to 64 KiB and depth 32;
-each plugin can keep 256 keys and 1 MiB total state. `emit` payloads have the
-same 64 KiB and depth limits, and at most 256 events are retained; when full,
-the oldest quarter is evicted. A rejected call keeps the previous value, and
-the request receives an `invalid` error such as
+each plugin can keep 256 keys and 1 MiB total state. A rejected state update
+keeps the previous value and receives an `invalid` error such as
 `plugin quota exceeded: <what> (<size> > <limit>)`.
 
 **Gates:** `docs/api/plugin-api-<version>.json` (a wire change without an

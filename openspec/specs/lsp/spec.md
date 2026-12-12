@@ -75,7 +75,14 @@ is dropped. The bridged stdio transport (in-sandbox / remote servers) MUST
 apply to registry entries the same as to built-ins. Requests SHALL be
 admitted FIFO per worktree root,
 with at most four in flight and sixteen queued. A request beyond those limits
-SHALL fail with `Overloaded`.
+SHALL fail with `Overloaded`. The supervisor SHALL cap live and starting
+server processes at 64 host-wide, 32 per worktree root, and 16 per registry
+key across roots. A start refused by any instance cap SHALL fail promptly
+with a bounded error and SHALL NOT invoke the process starter. Closing or
+evicting a slot SHALL release its instance capacity.
+Callers coalesced behind a start SHALL be released with not-available when
+that slot is closed, its root is retired, or its registry entry is reconfigured,
+even if the initializer has not returned yet.
 
 #### Scenario: First use spawns off the loop
 
@@ -88,6 +95,13 @@ SHALL fail with `Overloaded`.
 - **WHEN** a registry entry's command is not found at spawn
 - **THEN** the failure is cached for that `(root, key)` and later requests
   fail fast to their fallbacks without a new spawn attempt
+
+#### Scenario: Retiring a start releases coalesced callers
+
+- **WHEN** callers are waiting for one server start and its worktree closes
+  before initialization finishes
+- **THEN** the waiting callers fail with not-available immediately, and a
+  late initializer result cannot restore the retired slot
 
 #### Scenario: An idle server for another worktree is evicted
 
@@ -102,6 +116,14 @@ SHALL fail with `Overloaded`.
   root, then another request for that root arrives
 - **THEN** the admitted requests run in FIFO order and the additional request
   fails with `Overloaded`
+
+#### Scenario: Host-wide server cap refuses excess starts
+
+- **WHEN** 64 live or starting language servers already exist across roots
+- **THEN** another start is refused without invoking its process starter, and
+  closing one existing server allows a later start; while the host has at
+  least 48 live or starting servers, the active worktree's LSP health row
+  reports the host-wide server and worktree-root counts
 
 #### Scenario: An overloaded lookup is reported, and superseded lookups are cancelled
 
@@ -195,6 +217,29 @@ wrapped by the host.
 - **WHEN** the slice policy is unpublished or `systemd-run` is unusable
 - **THEN** the server is spawned unwrapped, exactly as today
 
+### Requirement: Local server launches isolate credentials and attest executables
+
+thegn SHALL start local language servers from an empty inherited environment,
+passing only the typed process and toolchain allowlist. Credential, Git-targeting,
+loader-injection, runtime-injection, and thegn-control variables MUST be absent
+unless a future explicit broker grant authorizes a narrowly scoped value. Before
+spawn, the host SHALL resolve the configured command from absolute paths and
+record its canonical path, owner/mode, size, modification time, and SHA-256
+digest together with the supervisor generation. Immediately before spawn, the
+host SHALL refuse to launch if the executable identity changed. Secrets MUST
+NOT appear in argv, diagnostics, process metadata, or initialization options.
+
+#### Scenario: Credentials are removed from a local server environment
+
+- **WHEN** a local language server starts while credential, Git-targeting, or
+  loader-injection variables are present in the host environment
+- **THEN** the server receives only allowlisted process and toolchain variables
+
+#### Scenario: Replaced executable is refused
+
+- **WHEN** the executable bytes change after resolution but before spawn
+- **THEN** the server does not start and the launch reports an attestation failure
+
 ### Requirement: Registry commands resolve only from trusted config layers
 
 Because a registry entry is subprocess argv that runs on first use, thegn
@@ -233,3 +278,40 @@ LSP and bridge readers SHALL use bounded header, body, buffer and dispatch work 
 
 - **WHEN** the decoder rejects malformed framing
 - **THEN** LSP and bridge clients SHALL close their reader and release existing pending request waiters, and the bridge agent SHALL stop accepting following requests
+
+### Requirement: File URI conversion preserves platform path identity
+
+LSP OS-path identities SHALL use typed file-URL conversion. Conversion SHALL
+preserve non-UTF-8 Unix path bytes and use native Windows drive and UNC forms.
+Inbound identities SHALL be bounded absolute `file:` URIs; unsupported schemes,
+remote Unix authorities, credentials, ports, query/fragment components,
+invalid escapes, encoded separators, and control bytes SHALL be rejected.
+Returned locations SHALL retain their lexical worktree scope classification.
+Decoded locations and diagnostic document identities SHALL retain OS paths
+losslessly in service projections and publications; conversion to display
+text SHALL occur only when projecting into string-based UI models.
+
+#### Scenario: Non-UTF-8 Unix path round trip
+
+- **WHEN** an absolute Unix path contains a non-UTF-8 filename byte
+- **THEN** its file URI percent-encodes that byte and typed decoding restores
+  the original OS path bytes
+
+#### Scenario: Server results retain non-UTF-8 paths
+
+- **WHEN** a server returns a location or diagnostics publication for an
+  absolute Unix file URI containing a percent-encoded non-UTF-8 filename byte
+- **THEN** the service location and diagnostic publication retain the decoded
+  OS path bytes, even when a later UI projection needs display text
+
+#### Scenario: Platform file URI handling
+
+- **WHEN** a local LSP server reports a drive or UNC file URI on Windows
+- **THEN** typed decoding maps it to the corresponding Windows path; a remote
+  authority on Unix is rejected
+
+#### Scenario: Ambiguous file URI
+
+- **WHEN** a server returns a URI with an unsupported scheme, ambiguous
+  authority, query, fragment, invalid escape, or encoded path separator
+- **THEN** the location is rejected instead of being treated as a path

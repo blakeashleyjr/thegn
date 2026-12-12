@@ -10,6 +10,9 @@
 # crates/thegn-host/src/platform_ratchet_tests.rs; regenerate with
 # `just ratchet-update` (THEGN_RATCHET_UPDATE=1).
 
+# agent.rs: one TEST-ONLY `#[cfg(unix)]` test (proxy wrapper permissions via
+# PermissionsExt); the production wrapper uses thegn_core::fsperm::make_owner_executable.
+agent.rs
 agent_configs.rs
 agent_run.rs
 # TEST-ONLY cfg, not per-OS production code (THE-418): three launch-safety
@@ -24,6 +27,9 @@ cmd/debug.rs
 # (a read-only parent) to make `remove_dir_all` fail midway; reclaim itself is
 # platform-free.
 cmd/disk.rs
+# TEST-ONLY cfg: `ssh_down_tests` drive `env down` through a fake `ssh` shell script
+# on PATH (POSIX sh + Unix mode bits). Production env-down is platform-free.
+cmd/env.rs
 # LINT-ONLY cfg, not per-OS behaviour (THE-505): the only platform predicates
 # here are `cfg_attr(…, allow(dead_code))` on `ConfigFileReadError` variants and
 # `FinalLinkResolvingReader`, which exist identically on every platform — only
@@ -43,6 +49,10 @@ config_capture_tests.rs
 # non-regular source is refused. Creating those needs Unix APIs; the production
 # refusal is platform-free (it reads file metadata).
 config_startup_tests.rs
+# TEST-ONLY cfg (THE-DB-TIDY): the backup cleanup regressions use Unix-only
+# non-UTF-8 OsString construction and filesystem hard links; production
+# metadata identity and alias checks live behind src/platform/.
+cmd/db.rs
 daemon/mod.rs
 # TEST-ONLY cfg, not per-OS production code: the daemon fork integration test
 # uses a real Unix PTY and Unix owner-permission bits to verify the handoff
@@ -94,12 +104,20 @@ merge_driver.rs
 # NotifyState behavior under test.
 notify.rs
 panes.rs
+# TEST-ONLY cfg, not per-OS production code (THE-446): the untracked-file mode
+# regression chmods a file to prove a mode-only change moves the fingerprint.
+# The production hashing reads mode bits and path bytes through `platform::`
+# (`archived_mode_bits`, `path_from_git_bytes`, `os_str_hash_bytes`).
+parity.rs
 # profile.rs: the profiling feature's SIGUSR2/pprof path and its no-op stubs
 # intentionally remain co-located in this small profiling seam; the unix
 # predicate gates a feature implementation, not a platform abstraction, so it
 # does not belong behind src/platform/. This is explicit shrink-only debt.
 profile.rs
 probe.rs
+# TEST-ONLY cfg: the ssh pull-back / worktree-removal regressions run a fake `ssh`
+# POSIX shell script on PATH. The provider-git production code is platform-free.
+provider_git.rs
 # TEST-ONLY cfg: the remote enqueue credential installer regression executes a
 # real POSIX shell and inspects Unix permission bits to prove the streamed
 # secret never lands in argv and is published owner-only. Production credential
@@ -128,3 +146,24 @@ build_cache.rs
 # diagnostics are platform-free; the cfg gates only these fixtures, which need
 # the module's private helpers to exercise the real launch seam.
 handlers/worktree_launch.rs
+# TEST-ONLY cfg, not per-OS production code (THE-366): the symlinked-clone-
+# destination regression creates a Unix symlink to prove an existing destination
+# symlink is never reused. Destination admission itself is platform-free.
+workspace_create.rs
+# TEST-ONLY cfg, not per-OS production code: these fixtures write executable fake
+# ssh/shell scripts (Unix mode bits) to prove remote-session reaping; the reaper
+# and lifecycle code under test are platform-free.
+remote_session_reaper.rs
+worktree_lifecycle.rs
+# TEST-ONLY cfg (cmd/mcp.rs): the agent-dispatch admission test builds a Unix
+# symlink alias to prove the worktree is resolved before admission.
+cmd/mcp.rs
+# TEST-ONLY cfg (handlers/startup.rs): the scoped-control-origin tests use a
+# Unix-domain daemon socket path under an isolated state root.
+handlers/startup.rs
+# TEST-ONLY cfg (perf_workloads_pty.rs): the PTY workload harness needs a real
+# Unix PTY and Unix process/mode facilities to drive its workloads.
+perf_workloads_pty.rs
+# provider_identity_marker.rs: the marker write uses Unix mode bits (owner-only)
+# with a Windows ACL arm; explicit shrink-only debt to move behind `platform::`.
+provider_identity_marker.rs

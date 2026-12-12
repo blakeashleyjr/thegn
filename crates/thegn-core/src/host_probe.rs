@@ -25,6 +25,10 @@ pub struct Headroom {
     pub mem_available_kb: u64,
     /// 1-minute load average in milli (2.5 ⇒ 2500).
     pub load1_milli: u32,
+    /// Whether `LOAD1_MILLI` was present in the probe output.
+    /// A zero load is valid, so callers must distinguish it from an unavailable measurement.
+    #[serde(default)]
+    pub load1_available: bool,
     pub disk_free_bytes: u64,
     /// Running containers, when a runtime answered (`0` otherwise).
     pub containers_running: u32,
@@ -38,6 +42,41 @@ impl Headroom {
             mem_mb: self.mem_total_kb / 1024,
         }
     }
+}
+
+/// Shell probe for systemd user lingering. Prints `LINGER=yes|no` when
+/// `loginctl` can answer, and nothing at all on a non-systemd host.
+pub const LINGER_PROBE_SCRIPT: &str = r#"command -v loginctl >/dev/null 2>&1 || exit 0
+v=$(loginctl show-user "$(id -un)" -p Linger 2>/dev/null) || exit 0
+echo "LINGER=${v#Linger=}""#;
+
+/// Whether systemd keeps this user's processes alive after the last session ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Linger {
+    On,
+    Off,
+    /// Non-systemd host, probe failure, or unparsable output.
+    Unknown,
+}
+
+/// The one-time notice (with the exact fix command) for a host with linger off.
+pub fn linger_notice(host: &str) -> String {
+    format!(
+        "{host}: systemd may kill agents there when the ssh session ends (user lingering is \
+         off). Fix on the host: sudo loginctl enable-linger $USER"
+    )
+}
+
+/// Parse [`LINGER_PROBE_SCRIPT`] output; anything unexpected is `Unknown`.
+pub fn parse_linger(out: &str) -> Linger {
+    for line in out.lines() {
+        match line.trim() {
+            "LINGER=yes" => return Linger::On,
+            "LINGER=no" => return Linger::Off,
+            _ => {}
+        }
+    }
+    Linger::Unknown
 }
 
 /// Parse the headroom script's output. Same discipline as
@@ -70,8 +109,62 @@ pub fn parse_headroom(out: &str) -> Result<Headroom, String> {
         mem_total_kb,
         mem_available_kb,
         load1_milli: num("LOAD1_MILLI").unwrap_or(0) as u32,
+        load1_available: num("LOAD1_MILLI").is_some(),
         disk_free_bytes: num("DISK_FREE").unwrap_or(0),
         containers_running: num("CONTAINERS").unwrap_or(0) as u32,
+    })
+}
+
+/// Job-queue counts on a builder, read from its `~/.thegn/jobs` queue files
+/// (one per queued or running job).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobCounts {
+    /// Jobs holding a run slot (their run directory has a `running` marker).
+    pub running: u32,
+    /// Jobs waiting in the FIFO for a free slot.
+    pub queued: u32,
+}
+
+/// One builder status poll: host capacity and SSH runner queue counts from
+/// the same headroom script invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuilderSample {
+    pub headroom: Headroom,
+    pub jobs: JobCounts,
+}
+
+/// Parse one complete builder poll. Both halves must be present so a partial
+/// script result cannot refresh the heartbeat with incomplete telemetry.
+pub fn parse_builder_sample(out: &str) -> Result<BuilderSample, String> {
+    Ok(BuilderSample {
+        headroom: parse_headroom(out)?,
+        jobs: parse_job_counts(out)?,
+    })
+}
+
+/// Parse the `RUNNING=` and `QUEUED=` keys the headroom script appends. Both
+/// are required: a silently missing key would read as an empty queue on a
+/// busy builder, the same hazard as a missing `LOAD1_MILLI`.
+pub fn parse_job_counts(out: &str) -> Result<JobCounts, String> {
+    let mut running = None;
+    let mut queued = None;
+    for line in out.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("RUNNING=") {
+            running = Some(
+                v.parse::<u32>()
+                    .map_err(|_| format!("jobs: bad RUNNING={v}"))?,
+            );
+        } else if let Some(v) = line.strip_prefix("QUEUED=") {
+            queued = Some(
+                v.parse::<u32>()
+                    .map_err(|_| format!("jobs: bad QUEUED={v}"))?,
+            );
+        }
+    }
+    Ok(JobCounts {
+        running: running.ok_or("jobs: missing RUNNING")?,
+        queued: queued.ok_or("jobs: missing QUEUED")?,
     })
 }
 
@@ -147,9 +240,19 @@ mod tests {
             parse_headroom("# v1\nNPROC=4\nMEM_TOTAL_KB=8000000\nMEM_AVAIL_KB=4000000\nFUTURE=1\n")
                 .unwrap();
         assert_eq!(
-            (h.load1_milli, h.disk_free_bytes, h.containers_running),
-            (0, 0, 0)
+            (
+                h.load1_milli,
+                h.load1_available,
+                h.disk_free_bytes,
+                h.containers_running
+            ),
+            (0, false, 0, 0)
         );
+        let measured_zero =
+            parse_headroom("NPROC=4\nMEM_TOTAL_KB=8000000\nMEM_AVAIL_KB=4000000\nLOAD1_MILLI=0\n")
+                .unwrap();
+        assert_eq!(measured_zero.load1_milli, 0);
+        assert!(measured_zero.load1_available);
     }
 
     #[test]
@@ -229,9 +332,58 @@ mod tests {
     }
 
     #[test]
+    fn job_counts_parse_beside_headroom_keys() {
+        let out = format!("{FULL}RUNNING=1\nQUEUED=2\n");
+        assert_eq!(
+            parse_job_counts(&out).unwrap(),
+            JobCounts {
+                running: 1,
+                queued: 2
+            }
+        );
+        // Unknown keys around them are ignored by both parsers.
+        assert!(parse_headroom(&out).is_ok());
+    }
+
+    #[test]
+    fn job_counts_require_both_keys() {
+        for junk in ["", "RUNNING=1\n", "QUEUED=1\n", "RUNNING=x\nQUEUED=1\n"] {
+            assert!(parse_job_counts(junk).is_err(), "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn builder_sample_requires_headroom_and_job_counts() {
+        let out = format!("{FULL}RUNNING=3\nQUEUED=4\n");
+        let sample = parse_builder_sample(&out).unwrap();
+        assert_eq!(sample.headroom.cpus, 8);
+        assert_eq!(sample.headroom.load1_milli, 2500);
+        assert!(sample.headroom.load1_available);
+        assert_eq!(sample.headroom.disk_free_bytes, 100_000_000_000);
+        assert_eq!(
+            sample.jobs,
+            JobCounts {
+                running: 3,
+                queued: 4
+            }
+        );
+        assert!(parse_builder_sample(FULL).is_err());
+        assert!(parse_builder_sample("RUNNING=3\nQUEUED=4\n").is_err());
+    }
+
+    #[test]
     fn headroom_serde_round_trip() {
         let h = parse_headroom(FULL).unwrap();
         let j = serde_json::to_string(&h).unwrap();
         assert_eq!(serde_json::from_str::<Headroom>(&j).unwrap(), h);
+    }
+
+    #[test]
+    fn linger_parser() {
+        assert_eq!(parse_linger("LINGER=no\n"), Linger::Off);
+        assert_eq!(parse_linger("motd\nLINGER=yes\n"), Linger::On);
+        assert_eq!(parse_linger(""), Linger::Unknown);
+        assert_eq!(parse_linger("LINGER=\n"), Linger::Unknown);
+        assert!(linger_notice("h").contains("sudo loginctl enable-linger $USER"));
     }
 }

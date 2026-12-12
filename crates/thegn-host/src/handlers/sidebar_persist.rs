@@ -25,6 +25,7 @@
 //! | `other_open:<slug>`  | `"1"` open / `"0"` collapsed (absent=`[ui] sidebar_other_group_collapsed`) | toggle_collapse on the "Other" group |
 //! | `batch_open:<key>`   | `"1"` (absent=collapsed) | toggle_collapse on a batch row (`batch:{slug}/{token}`) |
 //! | `more_open:<key>`    | `"1"` (absent=truncated to the row limit) | toggle_show_more ("show more"/"show fewer") |
+//! | `finished_cleared:<slug>` | epoch ms cut-off | "Clear finished" on a `Finished` pipelines row |
 //!
 //! `<key>` is the row's stable identity: a workspace slug, `{slug}/{branch}`
 //! for worktrees, `{slug}/folder:{id}` for folders, `terminals/host:{key}` for
@@ -132,6 +133,11 @@ pub(crate) struct SidebarState {
     pub(crate) recently_deleted: std::collections::HashMap<String, Option<u64>>,
     /// THE-2463 Q1: the preview project row a pending create added: (seq, repo path).
     pub(crate) create_preview: Option<(u64, String)>,
+    /// THE-2737: the focused tab the user just marked unread. The loop's
+    /// focus-ack skips it so the filled dot is not re-read on the very next
+    /// frame; cleared once focus leaves the tab or its dot leaves `Waiting`,
+    /// so focusing it again reads it as normal. Loop-side only, never persisted.
+    pub(crate) unread_hold: Option<String>,
 }
 
 impl SidebarState {
@@ -206,6 +212,13 @@ impl SidebarState {
                 .iter()
                 .map(|(slug, open)| (slug.clone(), *open)),
         );
+        );
+        self.view.finished_cleared.extend(
+            prefs
+                .finished_cleared
+                .iter()
+                .map(|(slug, cut)| (slug.clone(), *cut)),
+        );
     }
 
     /// Record (and persist) whether a project's derived "Other" group is
@@ -215,6 +228,14 @@ impl SidebarState {
     pub(crate) fn set_other_open(&mut self, slug: &str, open: bool) {
         self.view.other_open.insert(slug.to_string(), open);
         self.persist(&format!("other_open:{slug}"), if open { "1" } else { "0" });
+    }
+
+    /// "Clear finished": hide every pipeline lane of workspace `slug` that has
+    /// finished by `now_ms` (persisted as `finished_cleared:<slug>`). Lanes
+    /// that finish later still show; worktrees are never touched.
+    pub(crate) fn clear_finished(&mut self, slug: &str, now_ms: i64) {
+        self.view.finished_cleared.insert(slug.to_string(), now_ms);
+        self.persist(&format!("finished_cleared:{slug}"), &now_ms.to_string());
     }
 
     /// Record (and persist) whether a batch row is open. Collapsed is the
@@ -307,6 +328,7 @@ mod tests {
             sandbox_profile: None,
             env_degraded: false,
             external: false,
+            folder_gone: false,
         }
     }
 
@@ -435,6 +457,24 @@ mod tests {
         loaded.load(&stored);
         assert!(loaded.view.more_open.contains("app/folder:3"));
         assert!(!loaded.view.more_open.contains("stale"));
+    }
+
+    /// "Clear finished" persists its per-workspace cut-off and `load` restores
+    /// it; an unparseable value is dropped from the preferences.
+    #[test]
+    fn finished_cleared_round_trips_through_client_prefs() {
+        crate::client_prefs::reset_for_test();
+        let mut sidebar = SidebarState::default();
+        sidebar.clear_finished("app", 1_234);
+        assert_eq!(sidebar.view.finished_cleared.get("app"), Some(&1_234));
+        let mut stored = crate::client_prefs::snapshot().sidebar;
+        assert_eq!(stored.finished_cleared.get("app"), Some(&1_234));
+
+        stored.set_key("finished_cleared:junk", "soon");
+        let mut loaded = SidebarState::default();
+        loaded.load(&stored);
+        assert_eq!(loaded.view.finished_cleared.get("app"), Some(&1_234));
+        assert_eq!(loaded.view.finished_cleared.get("junk"), None);
     }
 
     #[test]

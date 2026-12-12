@@ -1,0 +1,11 @@
+{
+  "update": {
+    "available": "thegn 9.9.9 is available",
+    "version": "9.9.9",
+    "upgrade": "thegn update"
+  },
+  "strict": {
+    "ok": true,
+    "violations": []
+  }
+}

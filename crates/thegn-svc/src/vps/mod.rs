@@ -377,6 +377,9 @@ pub(crate) trait VpsShaper: Sync {
     /// The endpoint + body for a graceful power-off (pre-snapshot quiesce).
     fn shutdown_url(&self, base: &str, id: &str) -> String;
     fn shutdown_body(&self) -> serde_json::Value;
+    /// `Some(false)` means the provider explicitly reports stopped; malformed,
+    /// missing, and transitional states remain unknown.
+    fn parse_power_state(&self, v: &serde_json::Value) -> Option<bool>;
 
     #[allow(clippy::too_many_arguments)]
     fn create_body(
@@ -439,6 +442,9 @@ impl VpsShaper for HetznerShaper {
     }
     fn shutdown_body(&self) -> serde_json::Value {
         serde_json::json!({})
+    }
+    fn parse_power_state(&self, v: &serde_json::Value) -> Option<bool> {
+        hetzner::parse_power_state(v)
     }
     fn create_body(
         &self,
@@ -513,6 +519,9 @@ impl VpsShaper for DigitalOceanShaper {
     }
     fn shutdown_body(&self) -> serde_json::Value {
         digitalocean::shutdown_body()
+    }
+    fn parse_power_state(&self, v: &serde_json::Value) -> Option<bool> {
+        digitalocean::parse_power_state(v)
     }
     fn create_body(
         &self,
@@ -1087,6 +1096,7 @@ impl VpsProvider {
                 created_at: inst.created.unwrap_or_else(thegn_core::util::now),
                 owner: String::new(),
                 account: account.clone(),
+                worktree: String::new(),
             })
         {
             tracing::debug!(
@@ -1224,7 +1234,7 @@ impl VpsProvider {
                     remaining.min(crate::provider::CONTROL_TIMEOUT),
                 )
                 .await?;
-            let running = shaper.parse_get(&body).map(|s| s.running);
+            let running = shaper.parse_power_state(&body);
             if poll_stopped(running) {
                 return Ok(());
             }
@@ -1466,11 +1476,12 @@ impl RemoteProvider for VpsProvider {
                 created_at: thegn_core::util::now(),
                 owner: self.owner.clone().unwrap_or_default(),
                 account: account.clone(),
+                worktree: String::new(),
             };
             let cap = self.spec.max_instances();
             let reservation_name = name.clone();
             let reserve_result = tokio::task::spawn_blocking(move || {
-                registry::reserve(&intent, cap, registry::ReserveScope::All)
+                registry::reserve_new(&intent, cap, registry::ReserveScope::All)
                     .map(|()| registry::IntentGuard::new(&reservation_name))
             })
             .await
@@ -1552,6 +1563,7 @@ impl RemoteProvider for VpsProvider {
                 created_at,
                 owner: self.owner.clone().unwrap_or_default(),
                 account,
+                worktree: String::new(),
             })?;
             if !ip.is_empty() {
                 *self.ip.lock().unwrap() = Some(ip.clone());
@@ -1728,6 +1740,7 @@ mod tests {
             created_at: 1,
             owner: String::new(),
             account: "acct1-other".into(),
+            worktree: String::new(),
         };
 
         assert!(!may_write_resolve_cache(Some(&existing), "acct1-current"));
@@ -2390,9 +2403,31 @@ mod tests {
     }
 
     #[test]
-    fn malformed_shutdown_poll_is_not_treated_as_stopped() {
-        let parsed_running = hetzner::parse_get(&serde_json::json!({}));
-        assert!(!poll_stopped(parsed_running.map(|server| server.running)));
+    fn shutdown_poll_requires_an_explicit_stopped_state() {
+        assert!(!poll_stopped(hetzner::parse_power_state(
+            &serde_json::json!({})
+        )));
+        assert!(!poll_stopped(hetzner::parse_power_state(
+            &serde_json::json!({"server": {"status": "running"}})
+        )));
+        assert!(!poll_stopped(hetzner::parse_power_state(
+            &serde_json::json!({"server": {"status": "stopping"}})
+        )));
+        assert!(poll_stopped(hetzner::parse_power_state(
+            &serde_json::json!({"server": {"status": "off"}})
+        )));
+        assert!(!poll_stopped(digitalocean::parse_power_state(
+            &serde_json::json!({"droplet": {"status": "active"}})
+        )));
+        assert!(!poll_stopped(digitalocean::parse_power_state(
+            &serde_json::json!({"droplet": {"status": "new"}})
+        )));
+        assert!(poll_stopped(digitalocean::parse_power_state(
+            &serde_json::json!({"droplet": {"status": "off"}})
+        )));
+        assert!(!poll_stopped(digitalocean::parse_power_state(
+            &serde_json::json!({})
+        )));
     }
 
     #[tokio::test]
@@ -2524,6 +2559,7 @@ mod tests {
             created_at: 1,
             owner: String::new(),
             account: String::new(),
+            worktree: String::new(),
         })
         .unwrap();
         let spec_key_path = std::path::Path::new("/tmp/nonexistent-managed-key");
@@ -2575,6 +2611,7 @@ mod tests {
             created_at: 1,
             owner: registry::worktree_owner(b"/worktree/owner-a"),
             account: String::new(),
+            worktree: String::new(),
         })
         .unwrap();
         let provider = VpsProvider::new(VpsSpec {
@@ -2691,6 +2728,7 @@ mod tests {
             created_at: 1,
             owner: String::new(),
             account: String::new(),
+            worktree: String::new(),
         })
         .unwrap();
     }

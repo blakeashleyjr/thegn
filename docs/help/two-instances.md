@@ -177,7 +177,13 @@ keyring service), a "runtime exposure" row, a "share teardowns pending" row
 `XDG_RUNTIME_DIR`, which breaks `wl-copy` and `wl-paste`; start the instance
 with `just devel`.
 
-## CLI calls against the dev instance
+## CLI calls across instances
+
+From a dev pane, run `thegn --instance stable api call issues.list` to use the
+stable config and daemon. Put `--instance` before other arguments.
+`thegn instance env stable --unset` prints the environment cleanup and exports
+for scripts. For hooks, `thegn instance exec stable -- git push` runs the
+command directly and keeps the clean environment scoped to it.
 
 `just devel-env` prints `export` lines for the dev instance and changes nothing:
 

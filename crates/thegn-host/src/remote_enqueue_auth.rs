@@ -51,7 +51,7 @@ fn ssh_owner_label(target: &SshTarget, worktree: &str) -> String {
     // this tuple. The worktree is included here as well as in the authorization
     // binding so two worktrees sharing one SSH account cannot rotate each other.
     let connection = serde_json::to_vec(target).expect("ssh route owner serializes");
-    let digest = format!("{:x}", Sha256::digest(connection));
+    let digest = thegn_core::util::hex_lower(Sha256::digest(connection));
     serde_json::to_string(&(
         "ssh",
         target.host.trim(),
@@ -66,7 +66,7 @@ pub(crate) fn credential_path(worktree: &str) -> String {
     // An unmanaged SSH account can host many thegn worktrees in one $HOME.
     // One global file would make the last launch steal every other worktree's
     // credential, so use a stable opaque per-worktree name.
-    let digest = format!("{:x}", Sha256::digest(worktree.as_bytes()));
+    let digest = thegn_core::util::hex_lower(Sha256::digest(worktree.as_bytes()));
     format!("{CREDENTIAL_DIR}/{digest}.env")
 }
 
@@ -89,7 +89,7 @@ fn credential_locks(owner: Option<&str>, worktree: Option<&str>) -> Result<Vec<s
     credential_lock_keys(owner, worktree)
         .into_iter()
         .map(|stable_key| {
-            let digest = format!("{:x}", Sha256::digest(stable_key.as_bytes()));
+            let digest = thegn_core::util::hex_lower(Sha256::digest(stable_key.as_bytes()));
             let file = std::fs::OpenOptions::new()
                 .create(true)
                 .read(true)
@@ -317,6 +317,7 @@ fn select_control_origin(
     for row in rows {
         if scopes.contains(&row.scope)
             && row.hostname == local_hostname
+            && row.heartbeat_at <= at_ms
             && at_ms.saturating_sub(row.heartbeat_at)
                 <= thegn_svc::control::client::DAEMON_HEARTBEAT_TTL_MS
             && pid_alive(row.pid)
@@ -916,10 +917,14 @@ pub(crate) fn revoke_for_ssh(target: &SshTarget, worktree: &str) -> Result<usize
     let at_ms = now_ms();
     let mut revoked = revoke_worktree_grants(&db, worktree, None, at_ms)?;
     revoked += revoke_owner_label(&db, &owner, None, None, at_ms)?;
-    // Removal is independently idempotent. Always retry it: a prior teardown
-    // may have committed revocation and then lost the SSH connection, leaving
-    // zero live grants but a bearer string on disk.
-    remove_ssh_credential(target, worktree)?;
+    // Local grant revocation is authoritative. Remote file removal is
+    // independently idempotent, but an unreachable host must not block
+    // worktree removal after the grants have already been revoked.
+    if let Err(error) = remove_ssh_credential(target, worktree) {
+        thegn_core::msg::warn(&format!(
+            "could not remove the revoked SSH route credential from the remote host: {error:#}"
+        ));
+    }
     Ok(revoked)
 }
 
@@ -1041,6 +1046,15 @@ mod tests {
                 pid == live
             })
             .unwrap(),
+            Err(OriginMiss::NoLiveEndpoint)
+        );
+    }
+
+    #[test]
+    fn future_heartbeat_is_not_treated_as_a_live_endpoint() {
+        let rows = [daemon_row("/state", 41, "https://future.example", 10_001)];
+        assert_eq!(
+            select_control_origin(&rows, &scopes(), "https", 10_000, |_| true).unwrap(),
             Err(OriginMiss::NoLiveEndpoint)
         );
     }

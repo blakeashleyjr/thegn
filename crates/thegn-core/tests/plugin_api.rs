@@ -152,7 +152,7 @@ label = "Future"
 }
 
 #[test]
-fn every_side_effect_is_capability_checked_and_audited() {
+fn side_effects_are_capability_checked_and_unimplemented_io_is_unsupported() {
     let mut manifest = sample_manifest();
     manifest.capabilities.push(cap("notify:telegram"));
     let host = HostContract::new(ApiVersion::new(0, 1, 0))
@@ -174,13 +174,13 @@ fn every_side_effect_is_capability_checked_and_audited() {
         .expect_err("grants authorize access but no bounded I/O implementation exists");
     assert_eq!(unsupported, PluginApiError::UnsupportedIo("network".into()));
 
-    let denied = runtime
+    let unsupported = runtime
         .io(
             PluginId::new("todoist"),
             IoRequest::run("notmuch", ["search", "tag:inbox"]),
         )
-        .expect_err("undeclared run is denied");
-    assert!(matches!(denied, PluginApiError::CapabilityDenied { .. }));
+        .expect_err("run has no bounded implementation");
+    assert_eq!(unsupported, PluginApiError::UnsupportedIo("run".into()));
 
     runtime
         .notify(
@@ -199,10 +199,10 @@ fn every_side_effect_is_capability_checked_and_audited() {
     );
 
     let audit = runtime.audit_log();
-    assert_eq!(audit.len(), 5, "audit entries: {audit:?}");
+    assert_eq!(audit.len(), 3, "audit entries: {audit:?}");
     assert!(audit.iter().any(|e| e.decision == AuditDecision::Granted));
-    assert!(audit.iter().any(|e| e.decision == AuditDecision::Denied));
-    assert!(audit.iter().any(|e| e.operation == "io.run"));
+    assert!(audit.iter().all(|e| e.decision == AuditDecision::Granted));
+    assert!(audit.iter().all(|e| !e.operation.starts_with("io.")));
 }
 
 #[test]

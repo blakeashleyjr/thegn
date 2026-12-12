@@ -287,7 +287,7 @@ pub(crate) fn graft(
     // The fallback spec the relay's reconnect ladder uses if this session turns
     // out to be dead — the same "degrade to a fresh daemon shell" contract the
     // warm-reattach branch of `materialize_with_specs` relies on.
-    let (cmd, args) = crate::panes::pane_shell_argv(cfg, "");
+    let (cmd, args) = crate::panes::cached_pane_shell_argv_or_default(cfg);
     let mut argv = vec![cmd];
     argv.extend(args);
     let id = match panes.spawn_daemon_backed(

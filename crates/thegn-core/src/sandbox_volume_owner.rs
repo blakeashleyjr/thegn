@@ -108,7 +108,7 @@ fn record_path(spec: &SandboxSpec, name: &str) -> String {
     hash.update(spec.oci_host.as_deref().unwrap_or("").as_bytes());
     hash.update(b"\0");
     hash.update(name.as_bytes());
-    let hex = format!("{:x}", hash.finalize());
+    let hex = crate::util::hex_lower(hash.finalize());
     hex[..32].to_string()
 }
 

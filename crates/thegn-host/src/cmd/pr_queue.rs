@@ -83,7 +83,9 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
         ) {
             thegn_core::msg::warn(&format!("{}: {refusal}", root.display()));
             if !cfg.pr_queue.enabled {
-                anyhow::bail!("PR queue disabled — set [pr_queue] enabled = true");
+                return Err(crate::public_refusal(
+                    "PR queue disabled — set [pr_queue] enabled = true",
+                ));
             }
         } else {
             anyhow::bail!("{}: {refusal}", root.display());
@@ -93,10 +95,10 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
         .map(|root| cfg.repo_pr_queue(root).enabled)
         .unwrap_or(cfg.pr_queue.enabled)
     {
-        anyhow::bail!(
+        return Err(crate::public_refusal(
             "PR queue is disabled — set [pr_queue] enabled = true (or \
-             [workspace.<slug>.pr_queue] enabled = true for just this repo)"
-        );
+             [workspace.<slug>.pr_queue] enabled = true for just this repo)",
+        ));
     }
     match action {
         Action::List { json } => list(json),
@@ -153,15 +155,15 @@ fn list(json: bool) -> Result<()> {
             _ => " (no worktree)".to_string(),
         };
         outln!(
-            "#{:<6} {:<18} {}{}{}{}",
+            "#{:<6} {} {}{}{}{}",
             r.number,
             r.status,
-            r.branch,
+            thegn_core::pipeline_report::display_fit(&r.branch, 18),
             wt,
             if detail.is_empty() {
                 String::new()
             } else {
-                format!(" — {detail}")
+                format!(" — {}", thegn_core::terminal_text::display_text(&detail))
             },
             outcome_suffix(entry.agent_outcome.as_ref())
         );
@@ -544,10 +546,12 @@ fn drain(cfg: &Config, json: bool) -> Result<()> {
         outln!("Warning: {w}");
     }
     outln!(
-        "Done: {} merged, {} merge requested, {} auto-merge armed, {} ready, {} still blocked, {} need a human, {} left the queue.",
+        "Done: {} merged (confirmed), {} merge requested, {} auto-merge armed, {} queued, {} unknown, {} ready, {} still blocked, {} need a human, {} left the queue.",
         out.merged.len(),
         out.merge_requested.len(),
         out.auto_merge_armed.len(),
+        out.queued.len(),
+        out.merge_unknown.len(),
         out.ready.len(),
         out.blocked.len(),
         out.needs_human.len(),
@@ -560,9 +564,12 @@ fn drain(cfg: &Config, json: bool) -> Result<()> {
 /// empty queue — scripts must not have to special-case the common no-op.
 fn drain_json(out: &pr_driver::PrOutcome) -> serde_json::Value {
     serde_json::json!({
+        "confirmed": out.merged,
         "merged": out.merged,
         "merge_requested": out.merge_requested,
         "auto_merge_armed": out.auto_merge_armed,
+        "queued": out.queued,
+        "merge_unknown": out.merge_unknown,
         "ready": out.ready,
         "blocked": out.blocked,
         "needs_human": out.needs_human,
@@ -842,6 +849,21 @@ mod drain_json_tests {
         };
         let json = drain_json(&out);
         assert_eq!(json["merge_requested"], serde_json::json!([42]));
+        assert_eq!(json["merged"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn queued_and_unknown_are_distinct_from_requested_and_confirmed() {
+        let out = PrOutcome {
+            queued: vec![42],
+            merge_unknown: vec![43],
+            ..Default::default()
+        };
+        let json = drain_json(&out);
+        assert_eq!(json["queued"], serde_json::json!([42]));
+        assert_eq!(json["merge_unknown"], serde_json::json!([43]));
+        assert_eq!(json["merge_requested"], serde_json::json!([]));
+        assert_eq!(json["confirmed"], serde_json::json!([]));
         assert_eq!(json["merged"], serde_json::json!([]));
     }
 }

@@ -13,6 +13,31 @@ future AI layer must be strictly additive.
 
 ## Requirements
 
+### Requirement: Managed coding-agent accounts have a non-empty exact name
+
+The account resolver SHALL reject an empty or whitespace-only account name
+before creating or selecting a credential home. Account picker results and
+active-account bindings SHALL not make such a name launchable.
+
+#### Scenario: An empty configured name is not selectable
+
+- **WHEN** a coding-agent account has an empty or whitespace-only name
+- **THEN** the account is omitted from selection and no managed credential home
+  is created or used
+
+### Requirement: Refused account selections do not fall back to default credentials
+
+When an active coding-agent account is selected but its credential home cannot
+be resolved safely, launch resolution SHALL fail visibly instead of using the
+agent's inherited default credential home.
+
+#### Scenario: A refused selected home cannot fall back to the default login
+
+- **WHEN** an active account selection resolves to a shared, invalid, or unsafe
+  credential home
+- **THEN** launch resolution fails with a visible error instead of omitting the
+  account assignment and using the agent's inherited default credential home
+
 ### Requirement: Agents and tools are config-driven argv launchers
 
 thegn SHALL let users declare coding agents (`[[agents]]`) and per-worktree
@@ -238,10 +263,41 @@ remains configurable regardless of what thegn knows about it.
 - **WHEN** both a command template and a named agent are configured
 - **THEN** the command template is used verbatim and the named agent is ignored
 
+#### Scenario: A shell brace group remains literal in a command template
+
+- **WHEN** a command template contains a POSIX shell brace group such as
+  `{ printf '%s' {branch}; }`
+- **THEN** the outer braces remain shell syntax, the bare `{branch}` is
+  validated and substituted, and an unknown placeholder inside the group is
+  still reported
+
 #### Scenario: Neither configured means no agent
 
 - **WHEN** neither a command template nor a named agent is configured
 - **THEN** no agent is dispatched and the task falls back to notifying
+
+### Requirement: Prompt files keep prompt contents out of process metadata
+
+When a headless command template uses `{prompt_file}`, the runner SHALL write
+the prompt to an owner-only file and SHALL NOT add its contents to the rendered
+command or task-prompt environment variables. The path remains part of the
+rendered command. The runner SHALL remove the file when the run ends and sweep
+stale prompt files when preparing the directory for a later run.
+
+#### Scenario: A sibling pane reads a prompt-file launch through procfs
+
+- **WHEN** a headless agent runs with a `{prompt_file}` template
+- **THEN** the prompt contents are absent from the readable command line and
+  environment, although the prompt-file path may be visible
+
+Headless agent launches do not protect argv or environment values from other
+processes. A `{prompt}` template places prompt contents in the shell command
+line, and credentials supplied through environment variables remain there.
+Credential homes are selected per account, but process metadata may reveal
+their paths. Users who need prompt contents kept out of argv and environment
+must configure `{prompt_file}`; no procfs privacy guarantee is made. Owner-only
+file permissions do not prevent other processes running as the same user from
+reading a prompt file whose path they can access.
 
 ### Requirement: A configured agent launches by name through the control plane
 
@@ -391,6 +447,8 @@ Board overlay. The board SHALL group records by configured pipeline stage and
 SHALL retain unconfigured and unstaged records. At wide widths it SHALL present
 stage columns; at narrow widths it SHALL present an equivalent stacked layout.
 Configured stages with no current record SHALL remain visible.
+Adjacent stage labels SHALL be separated by at least one cell or a separator
+glyph; labels that do not fit SHALL be truncated with an ellipsis.
 
 Rows SHALL expose the dispatch identity and bounded operational facts available
 from the roster and configuration, including status, stalled state, agent,
@@ -416,6 +474,13 @@ MUST NOT advance a stage or enforce a concurrency policy.
 
 - **WHEN** a configured stage has no current dispatch
 - **THEN** the stage remains represented with an empty-state treatment
+
+#### Scenario: Stage labels remain distinct at every column width
+
+- **WHEN** stage columns are rendered with labels longer than their available
+  width
+- **THEN** each label is separated from its neighbor and truncates with an
+  ellipsis instead of colliding
 
 ### Requirement: Board activation uses the shared worktree path
 
@@ -611,8 +676,9 @@ the reason(s) printed verbatim otherwise — an untracked artifact is not a
 handoff (git is the source of truth). A row with no artifact MUST NOT be gated
 (plain dispatches predate stages; gating them breaks every non-pipeline user
 while catching nothing). Uncommitted changes in the worktree MUST be reported
-but MUST never block. Every non-`done` outcome (`failed`, `abandoned`,
-`merged`) MUST remain ungated so a supervisor can always record a bad outcome.
+but MUST never block. Every non-`done` outcome (`failed`, `merged`, `landed`,
+`superseded`, `abandoned`, `keep`) MUST remain ungated so a
+supervisor can always record a lane disposition or bad outcome.
 
 #### Scenario: A written-but-uncommitted artifact is refused and named
 
@@ -742,3 +808,112 @@ only when the reload fails.
 
 - WHEN an operator adds `[[agents]] name = "pipeline-pi"` while the daemon runs
 - THEN the next `session open --agent pipeline-pi` resolves it
+
+### Requirement: Agent roles may declare ordered alternate backends
+
+An `[[agents]]` entry MAY declare ordered `[[agents.backends]]` records with a
+stable name, harness, optional model, optional env overlay and optional account
+usage key or credential-home path. Existing entries without backends SHALL
+retain their single-backend configuration. `thegn agent list` SHALL expose
+backend names and non-secret launch metadata without printing environment
+values or account paths. Initial automatic routing SHALL prefer the first
+backend whose matching account has a known window below 100 percent. If no
+backend has known headroom, it SHALL use the first eligible backend with
+unknown usage in configured order and report its headroom as `unknown`. Known
+exhausted backends, active cooldowns, and backends already attempted in this run
+SHALL be skipped. After a quota response on a waited CLI run, automatic retry
+SHALL require known headroom and SHALL never select an unknown backend. A quota
+response SHALL persist a cooldown for the selected backend until the usage
+tracker reports the matching account's reset time; later automatic selections
+SHALL skip that backend while the cooldown is active. A tracked run SHALL record the backend
+that ultimately ran in its dispatch history, and the pipeline board SHALL show
+that recorded backend for the dispatch row.
+
+#### Scenario: Existing single-backend entry remains valid
+
+- WHEN an agent entry omits `backends`
+- THEN the entry resolves through its existing harness, model and env fields
+
+#### Scenario: A known exhausted account is skipped
+
+- WHEN ordered backends match an exhausted Claude account followed by a Codex
+  account with a window below its limit
+- THEN the usage selector returns the Codex backend
+
+#### Scenario: Unknown usage is eligible only for initial routing
+
+- WHEN no matching account has a usable usage snapshot
+- THEN the core selector reports unknown
+- AND initial automatic routing can choose an eligible backend with unknown
+  headroom
+- AND a quota retry does not choose that unknown backend
+
+#### Scenario: Unknown usage does not stop automatic routing
+
+- WHEN every eligible backend has unknown usage and no backend has known
+  headroom
+- THEN an automatic run selects the first eligible backend in configured order
+- AND backend status continues to report its headroom as `unknown`
+
+#### Scenario: A known exhausted backend is skipped for an unknown backend
+
+- WHEN one backend is known exhausted and the next eligible backend has unknown
+  usage
+- THEN automatic routing selects the unknown backend
+
+#### Scenario: A quota response cools a backend until its reported reset
+
+- WHEN a waited run receives a recognized quota response and the usage tracker
+  reports a future reset for that backend's account
+- THEN later automatic runs skip that backend until the reset time, while a
+  named `--backend` pin can still select it
+
+#### Scenario: A tracked run records its selected backend
+
+- WHEN `agent run --wait --track` completes after automatic selection or
+  failover
+- THEN the dispatch history records the backend that ultimately ran
+
+### Requirement: Headless agent env fallback is explicit and sandboxed
+
+An `[env.<name>] agent_failover = "local"` setting MAY authorize a headless
+`agent run` to retry in a configured local placement when its selected remote
+environment cannot be brought up. The retry MUST use the resolved local
+sandbox and MUST preserve the configured sandbox profile and security defaults.
+Without this key, the launch MUST retain its existing failure behavior. A
+successful retry MUST expose the fallback reason in CLI output and JSON, in the
+notification inbox, and in tracked dispatch history when tracking is enabled.
+
+#### Scenario: Opted-in remote agent launch falls back locally
+
+- GIVEN a remote env has `agent_failover = "local"` and a configured local env
+- WHEN a headless `agent run --env <remote>` cannot bring up the remote env
+- THEN the agent runs in the local sandbox and the fallback reason is visible
+
+#### Scenario: No implicit local fallback
+
+- GIVEN a remote env has no `agent_failover` setting
+- WHEN a headless agent launch cannot bring up that env
+- THEN the launch fails without selecting a local env
+
+### Requirement: Agent result tolerates transient native roster gaps
+
+`agent result` SHALL retry a missing session against the same configured
+daemon for a bounded interval before reporting `unknown`. A session absent
+after that interval remains `unknown`; absence alone SHALL NOT be reported as
+a process exit.
+
+#### Scenario: Concurrent native launch becomes visible after a roster gap
+
+- GIVEN `agent run` has returned a session id and its dispatch row is visible
+- WHEN `agent result --session <id>` sees the session absent from the daemon's
+  roster, then sees it in a later roster read before the bounded deadline
+- THEN the result reports that session as `running` or `exited` according to
+  the daemon's live or terminal record
+
+#### Scenario: Session remains absent after bounded retries
+
+- WHEN every roster read within the bounded interval omits the requested
+  session
+- THEN the result reports `unknown` with a retryable exit code and does not
+  claim that the process exited

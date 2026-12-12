@@ -5,7 +5,7 @@
 //! discovery, bounded version probing, `up`, and `exec` argv construction.
 //! Callers receive an opaque session and never need to know CLI-specific flags.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -16,6 +16,9 @@ use sha2::{Digest as Sha2Digest, Sha256};
 const CLI_NAME: &str = "devcontainer";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const START_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const MAX_DEVCONTAINER_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_DEVCONTAINER_REFERENCE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_DEVCONTAINER_CLOSURE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[path = "devcontainer_startup.rs"]
 pub(crate) mod startup;
@@ -119,7 +122,7 @@ pub(crate) fn can_honor_sandbox(sb: &thegn_core::config::SandboxConfig) -> bool 
     sb.enabled
         && sb.backend == SandboxBackend::Auto
         && sb.profile == SandboxProfile::Open
-        && sb.network == Network::Nat
+        && sb.network.resolved() == Network::Nat
         && sb.network_allow.is_empty()
         && sb.network_block.is_empty()
         && !sb.network_audit
@@ -149,6 +152,7 @@ pub(crate) struct DevcontainerHandle {
     executable: PathBuf,
     workspace_folder: PathBuf,
     config_path: PathBuf,
+    config_identity: thegn_core::devcontainer_select::SelectedIdentity,
     config_digest: [u8; 32],
     /// Keeps the immutable provider config alive for the lifetime of the
     /// session. It is created beside the original config so relative paths in
@@ -177,6 +181,7 @@ pub(crate) trait DevcontainerProvider: Send + Sync {
         &self,
         workspace_folder: &Path,
         config_path: &Path,
+        config_identity: &thegn_core::devcontainer_select::SelectedIdentity,
         config_digest: &[u8; 32],
         config_content: &[u8],
         env: &[(String, String)],
@@ -212,7 +217,11 @@ impl DevcontainerSession {
     }
 
     fn verify_config(&self) -> anyhow::Result<()> {
-        ensure_config_contained(&self.handle.workspace_folder, &self.handle.config_path)?;
+        ensure_config_identity(
+            &self.handle.workspace_folder,
+            &self.handle.config_path,
+            &self.handle.config_identity,
+        )?;
         ensure_config_contained(
             &self.handle.workspace_folder,
             self.handle.config_snapshot.path(),
@@ -288,6 +297,7 @@ pub(crate) fn install_failing_test_session(
             &self,
             _workspace_folder: &Path,
             _config_path: &Path,
+            _config_identity: &thegn_core::devcontainer_select::SelectedIdentity,
             _config_digest: &[u8; 32],
             _config_content: &[u8],
             _env: &[(String, String)],
@@ -311,6 +321,10 @@ pub(crate) fn install_failing_test_session(
         executable: "fake-devcontainer".into(),
         workspace_folder: worktree.into(),
         config_path: config_path.to_path_buf(),
+        config_identity: thegn_core::devcontainer_select::capture_selected_identity(
+            Path::new(worktree),
+            config_path,
+        )?,
         config_digest: digest,
         config_snapshot: snapshot,
         env: Vec::new(),
@@ -552,12 +566,13 @@ impl DevcontainerProvider for CliProvider {
         &self,
         workspace_folder: &Path,
         config_path: &Path,
+        config_identity: &thegn_core::devcontainer_select::SelectedIdentity,
         config_digest: &[u8; 32],
         config_content: &[u8],
         env: &[(String, String)],
     ) -> anyhow::Result<PreparedStartup> {
         let executable = self.executable()?.to_path_buf();
-        ensure_config_contained(workspace_folder, config_path)?;
+        ensure_config_identity(workspace_folder, config_path, config_identity)?;
         let snapshot = snapshot_config(config_path, config_digest, config_content)?;
         let provider_config_path = snapshot.path().to_path_buf();
         let mut command = Command::new(&executable);
@@ -586,7 +601,7 @@ impl DevcontainerProvider for CliProvider {
         // The child receives the immutable snapshot, so a repository edit
         // after this check cannot change what the provider parses. Keep the
         // check for the expected stale-session behavior.
-        ensure_config_contained(workspace_folder, config_path)?;
+        ensure_config_identity(workspace_folder, config_path, config_identity)?;
         verify_config_digest(config_path, config_digest)?;
         Ok(PreparedStartup {
             command,
@@ -594,6 +609,7 @@ impl DevcontainerProvider for CliProvider {
                 executable,
                 workspace_folder: workspace_folder.to_path_buf(),
                 config_path: config_path.to_path_buf(),
+                config_identity: config_identity.clone(),
                 config_digest: *config_digest,
                 config_snapshot: snapshot,
                 env: allowlisted_env,
@@ -602,7 +618,11 @@ impl DevcontainerProvider for CliProvider {
     }
 
     fn exec_argv(&self, handle: &DevcontainerHandle, command: &str) -> anyhow::Result<Vec<String>> {
-        ensure_config_contained(&handle.workspace_folder, &handle.config_path)?;
+        ensure_config_identity(
+            &handle.workspace_folder,
+            &handle.config_path,
+            &handle.config_identity,
+        )?;
         ensure_config_contained(&handle.workspace_folder, handle.config_snapshot.path())?;
         verify_config_digest(&handle.config_path, &handle.config_digest)?;
         // The CLI accepts the command after the workspace/config options. Keep
@@ -634,12 +654,30 @@ fn ensure_config_contained(workspace_folder: &Path, config_path: &Path) -> anyho
     )
 }
 
+fn ensure_config_identity(
+    workspace_folder: &Path,
+    config_path: &Path,
+    identity: &thegn_core::devcontainer_select::SelectedIdentity,
+) -> anyhow::Result<()> {
+    thegn_core::devcontainer_select::revalidate_selected_identity(
+        workspace_folder,
+        config_path,
+        identity,
+    )
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "devcontainer config identity changed ({:?}): {error}",
+            error.kind()
+        )
+    })
+}
+
 /// Hash the selected config and its referenced files for the provider trust
 /// boundary. The provider snapshot is kept beside the original so the
 /// devcontainer CLI resolves Dockerfile, Compose, and mount paths relative to
 /// the same directory.
 pub(crate) fn config_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
-    let bytes = std::fs::read(path)
+    let bytes = read_bounded(path, MAX_DEVCONTAINER_CONFIG_BYTES)
         .map_err(|error| anyhow::anyhow!("cannot read {}: {error}", path.display()))?;
     let parent = path.parent().ok_or_else(|| {
         anyhow::anyhow!(
@@ -653,6 +691,12 @@ pub(crate) fn config_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
 fn closure_digest(config_dir: &Path, config_bytes: &[u8]) -> anyhow::Result<[u8; 32]> {
     const MAX_COMPOSE_REFERENCE_DEPTH: usize = 4;
     const MAX_COMPOSE_REFERENCES: usize = 256;
+
+    anyhow::ensure!(
+        config_bytes.len() as u64 <= MAX_DEVCONTAINER_CONFIG_BYTES,
+        "devcontainer config exceeds the 1 MiB limit"
+    );
+    let mut closure_bytes = config_bytes.len() as u64;
 
     let text = std::str::from_utf8(config_bytes)
         .map_err(|error| anyhow::anyhow!("devcontainer config is not UTF-8: {error}"))?;
@@ -680,7 +724,7 @@ fn closure_digest(config_dir: &Path, config_bytes: &[u8]) -> anyhow::Result<[u8;
                 reference.display()
             )
         })?;
-        let bytes = std::fs::read(&reference).map_err(|error| {
+        let bytes = read_closure_reference(&reference, &mut closure_bytes).map_err(|error| {
             anyhow::anyhow!("cannot read devcontainer reference `{relative}`: {error}")
         })?;
         hasher.update(relative.as_bytes());
@@ -725,7 +769,7 @@ fn closure_digest(config_dir: &Path, config_bytes: &[u8]) -> anyhow::Result<[u8;
             let compose_bytes = if let Some(bytes) = original_bytes.get(&compose_path) {
                 bytes.clone()
             } else {
-                std::fs::read(&compose_path).map_err(|error| {
+                read_closure_reference(&compose_path, &mut closure_bytes).map_err(|error| {
                     anyhow::anyhow!(
                         "cannot read devcontainer reference `{}`: {error}",
                         compose_path.display()
@@ -780,11 +824,12 @@ fn closure_digest(config_dir: &Path, config_bytes: &[u8]) -> anyhow::Result<[u8;
                 hasher.update([0]);
                 let exists = match std::fs::symlink_metadata(&reference.path) {
                     Ok(_) => {
-                        let bytes = std::fs::read(&reference.path).map_err(|error| {
-                            anyhow::anyhow!(
-                                "cannot read devcontainer reference `{relative}`: {error}"
-                            )
-                        })?;
+                        let bytes = read_closure_reference(&reference.path, &mut closure_bytes)
+                            .map_err(|error| {
+                                anyhow::anyhow!(
+                                    "cannot read devcontainer reference `{relative}`: {error}"
+                                )
+                            })?;
                         hasher.update((bytes.len() as u64).to_le_bytes());
                         hasher.update(&bytes);
                         original_bytes.insert(reference.path.clone(), bytes);
@@ -819,6 +864,34 @@ fn closure_digest(config_dir: &Path, config_bytes: &[u8]) -> anyhow::Result<[u8;
         }
     }
     Ok(hasher.finalize().into())
+}
+
+fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds size limit or is not a regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_closure_reference(path: &Path, total: &mut u64) -> anyhow::Result<Vec<u8>> {
+    let remaining = MAX_DEVCONTAINER_CLOSURE_BYTES.saturating_sub(*total);
+    let bytes = read_bounded(path, MAX_DEVCONTAINER_REFERENCE_BYTES.min(remaining))?;
+    let next = (*total).saturating_add(bytes.len() as u64);
+    *total = next;
+    Ok(bytes)
 }
 
 fn snapshot_config(
@@ -914,6 +987,13 @@ mod tests {
     use super::*;
     use std::fmt::Write as _;
 
+    fn identity(
+        workspace: &Path,
+        config: &Path,
+    ) -> thegn_core::devcontainer_select::SelectedIdentity {
+        thegn_core::devcontainer_select::capture_selected_identity(workspace, config).unwrap()
+    }
+
     #[test]
     fn cli_exec_argv_keeps_provider_flags_inside_the_seam_for_verified_config() {
         let dir = tempfile::tempdir().unwrap();
@@ -927,6 +1007,7 @@ mod tests {
             executable: "/bin/devcontainer".into(),
             workspace_folder: dir.path().into(),
             config_path: config_path.clone(),
+            config_identity: identity(dir.path(), &config_path),
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
@@ -954,13 +1035,49 @@ mod tests {
         let content = b"{\"image\":\"approved\"}";
         std::fs::write(&config_path, content).unwrap();
         let digest = config_digest(&config_path).unwrap();
+        let config_identity = identity(dir.path(), &config_path);
         std::fs::write(&config_path, "{\"image\":\"changed\"}").unwrap();
 
         let provider = CliProvider::with_executable("/bin/devcontainer");
         let error = provider
-            .prepare_start(dir.path(), &config_path, &digest, content, &[])
+            .prepare_start(
+                dir.path(),
+                &config_path,
+                &config_identity,
+                &digest,
+                content,
+                &[],
+            )
             .expect_err("changed config must not reach the provider");
         assert!(error.to_string().contains("changed after trust approval"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_refuses_same_content_config_replacement_after_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(".devcontainer.json");
+        let content = b"{\"image\":\"approved\"}";
+        std::fs::write(&config_path, content).unwrap();
+        let digest = config_digest(&config_path).unwrap();
+        let selection = thegn_core::devcontainer_select::select_and_parse(dir.path(), None);
+        let identity = selection.identity.unwrap();
+        let retired = dir.path().join(".devcontainer.retired");
+        std::fs::rename(&config_path, &retired).unwrap();
+        std::fs::write(&config_path, content).unwrap();
+
+        let error = CliProvider::with_executable("/bin/devcontainer")
+            .prepare_start(dir.path(), &config_path, &identity, &digest, content, &[])
+            .expect_err("same-content replacement must not reach provider preparation");
+        assert!(error.to_string().contains("identity changed"));
+        assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".thegn-devcontainer-")
+        }));
+        std::fs::remove_file(retired).unwrap();
     }
 
     #[cfg(unix)]
@@ -975,12 +1092,13 @@ mod tests {
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, content).unwrap();
         let digest = config_digest(&config_path).unwrap();
+        let config_identity = identity(&ws, &config_path);
         let outside = dir.path().join("outside");
         std::fs::rename(ws.join(".devcontainer"), &outside).unwrap();
         symlink(&outside, ws.join(".devcontainer")).unwrap();
 
         let error = CliProvider::with_executable("/bin/devcontainer")
-            .prepare_start(&ws, &config_path, &digest, content, &[])
+            .prepare_start(&ws, &config_path, &config_identity, &digest, content, &[])
             .expect_err("a replaced config directory must refuse provider use");
         assert!(error.to_string().contains("InvalidInput"));
         assert!(!std::fs::read_dir(&outside).unwrap().any(|entry| {
@@ -1002,10 +1120,12 @@ mod tests {
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, content).unwrap();
         let digest = config_digest(&config_path).unwrap();
+        let config_identity = identity(&ws, &config_path);
 
         let prepared = CliProvider::with_executable("/bin/devcontainer").prepare_start(
             &ws,
             &config_path,
+            &config_identity,
             &digest,
             content,
             &[],
@@ -1026,6 +1146,7 @@ mod tests {
             executable: "/bin/devcontainer".into(),
             workspace_folder: dir.path().into(),
             config_path: config_path.clone(),
+            config_identity: identity(dir.path(), &config_path),
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
@@ -1055,6 +1176,7 @@ mod tests {
             executable: "/bin/devcontainer".into(),
             workspace_folder: ws.clone(),
             config_path: config_path.clone(),
+            config_identity: identity(&ws, &config_path),
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
@@ -1084,8 +1206,9 @@ mod tests {
         let snapshot = snapshot_config(&config_path, &digest, content).unwrap();
         let handle = DevcontainerHandle {
             executable: "/bin/devcontainer".into(),
-            workspace_folder: ws,
+            workspace_folder: ws.clone(),
             config_path: config_path.clone(),
+            config_identity: identity(&ws, &config_path),
             config_digest: digest,
             config_snapshot: snapshot,
             env: Vec::new(),
@@ -1169,6 +1292,8 @@ mod tests {
         assert!(!can_honor_sandbox(&sb));
 
         sb.profile = thegn_core::config::SandboxProfile::Open;
+        // The CLI can only honour NAT networking, so name it explicitly.
+        sb.network = thegn_core::config::Network::Nat;
         assert!(can_honor_sandbox(&sb));
         sb.isolation_floor = Some(thegn_core::config::IsolationFloor::GuestKernel);
         assert!(!can_honor_sandbox(&sb));
@@ -1310,6 +1435,61 @@ mod tests {
     }
 
     #[test]
+    fn closure_digest_bounds_referenced_file_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".devcontainer");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config = br#"{"build":{"dockerfile":"Dockerfile"}}"#;
+        let dockerfile = config_dir.join("Dockerfile");
+
+        std::fs::write(
+            &dockerfile,
+            vec![b'F'; MAX_DEVCONTAINER_REFERENCE_BYTES as usize],
+        )
+        .unwrap();
+        assert!(closure_digest(&config_dir, config).is_ok());
+
+        std::fs::write(
+            &dockerfile,
+            vec![b'F'; MAX_DEVCONTAINER_REFERENCE_BYTES as usize + 1],
+        )
+        .unwrap();
+        let error = closure_digest(&config_dir, config).unwrap_err();
+        assert!(error.to_string().contains("size limit"), "{error}");
+    }
+
+    #[test]
+    fn closure_digest_bounds_config_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("devcontainer.json");
+        let mut config = br#"{"image":"repo"}"#.to_vec();
+        config.resize(MAX_DEVCONTAINER_CONFIG_BYTES as usize, b' ');
+        std::fs::write(&config_path, &config).unwrap();
+        assert!(config_digest(&config_path).is_ok());
+
+        config.push(b' ');
+        std::fs::write(&config_path, config).unwrap();
+        let error = config_digest(&config_path).unwrap_err();
+        assert!(error.to_string().contains("size limit"), "{error}");
+    }
+
+    #[test]
+    fn closure_digest_bounds_aggregate_reference_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("reference");
+        std::fs::write(&reference, b"x").unwrap();
+        let mut total = MAX_DEVCONTAINER_CLOSURE_BYTES - 1;
+        assert_eq!(
+            read_closure_reference(&reference, &mut total).unwrap(),
+            b"x"
+        );
+        assert_eq!(total, MAX_DEVCONTAINER_CLOSURE_BYTES);
+
+        let error = read_closure_reference(&reference, &mut total).unwrap_err();
+        assert!(error.to_string().contains("size limit"), "{error}");
+    }
+
+    #[test]
     fn closure_digest_changes_when_a_compose_file_changes() {
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().join(".devcontainer");
@@ -1350,7 +1530,9 @@ mod tests {
         .unwrap();
         let error = config_digest(&config_path).unwrap_err();
         assert!(error.to_string().contains("../../outside/Dockerfile"));
-        assert!(error.to_string().contains("escapes the repository"));
+        // Parent traversal is refused outright (THE-520), even before asking
+        // whether the target would leave the repository.
+        assert!(error.to_string().contains("parent traversal"));
     }
 
     #[test]
@@ -1410,16 +1592,22 @@ mod tests {
         let config_path = config_dir.join("devcontainer.json");
         std::fs::write(
             &config_path,
-            r#"{ "dockerComposeFile": ["../docker-compose.yml", "docker-compose.yml"], "service": "app" }"#,
+            r#"{ "dockerComposeFile": ["app/docker-compose.yml", "docker-compose.yml"], "service": "app" }"#,
         )
         .unwrap();
-        std::fs::write(dir.path().join("docker-compose.yml"), "services: {}\n").unwrap();
+        // The first file's directory (not the config directory) is the project
+        // directory a later file's relative references resolve against. No
+        // reference may use parent traversal (THE-520), so the first file sits in
+        // a subdirectory instead of above the config directory.
+        let project_dir = config_dir.join("app");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(project_dir.join("docker-compose.yml"), "services: {}\n").unwrap();
         std::fs::write(
             config_dir.join("docker-compose.yml"),
             "services:\n  app:\n    env_file: .env\n",
         )
         .unwrap();
-        let root_env = dir.path().join(".env");
+        let root_env = project_dir.join(".env");
         std::fs::write(&root_env, "TOKEN=first\n").unwrap();
         assert!(!config_dir.join(".env").exists());
 
@@ -1524,13 +1712,15 @@ mod tests {
             r#"{ "dockerComposeFile": ["compose.yml"], "service": "app" }"#,
         )
         .unwrap();
-        std::fs::create_dir_all(dir.path().join("docker")).unwrap();
+        // The build context stays inside the config directory: a `..` context is
+        // refused as parent traversal (THE-520).
+        std::fs::create_dir_all(config_dir.join("docker")).unwrap();
         std::fs::write(
             config_dir.join("compose.yml"),
-            "services:\n  app:\n    build:\n      context: ..\n      dockerfile: docker/Dockerfile\n",
+            "services:\n  app:\n    build:\n      context: .\n      dockerfile: docker/Dockerfile\n",
         )
         .unwrap();
-        let dockerfile = dir.path().join("docker/Dockerfile");
+        let dockerfile = config_dir.join("docker/Dockerfile");
         std::fs::write(&dockerfile, "FROM scratch\n").unwrap();
         let digest = config_digest(&config_path).unwrap();
         std::fs::write(&dockerfile, "FROM alpine:3\n").unwrap();
@@ -1831,6 +2021,8 @@ mod tests {
                 } else {
                     String::new()
                 },
+                // The CLI can only honour NAT, so the `Ready` row names it.
+                network: thegn_core::config::Network::Nat,
                 ..Default::default()
             };
             let calls = Cell::new(0);

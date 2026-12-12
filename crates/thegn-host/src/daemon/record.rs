@@ -75,7 +75,7 @@ struct WorkerSlot {
 
 impl WorkerSlot {
     fn try_acquire(active: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
-        match active.fetch_update(Ordering::AcqRel, Ordering::Acquire, |workers| {
+        match active.try_update(Ordering::AcqRel, Ordering::Acquire, |workers| {
             workers.checked_add(1).filter(|next| *next <= limit)
         }) {
             Ok(_) => Some(Self {
@@ -136,7 +136,7 @@ struct BytePermit {
 
 impl BytePermit {
     fn reserve(budget: &Arc<AtomicUsize>, bytes: usize, limit: usize) -> Option<Self> {
-        match budget.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+        match budget.try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
             used.checked_add(bytes).filter(|next| *next <= limit)
         }) {
             Ok(_) => Some(Self {

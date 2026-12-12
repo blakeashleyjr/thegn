@@ -59,3 +59,22 @@ A terminal's `kind` SHALL determine the spawned process: `local` drops into `$HO
 
 - **WHEN** the connection binary for a terminal is not installed
 - **THEN** an error is shown rather than crashing the session
+
+### Requirement: Tailnet host promotion pins the node identity
+
+An explicit tailnet host promotion SHALL persist the stable node ID together
+with the MagicDNS SSH target. Promotion MUST fail when the candidate has no
+stable node ID or when the same MagicDNS target is already pinned to another
+node ID.
+
+#### Scenario: Promote a tailnet candidate
+
+- **WHEN** the user promotes a candidate with a stable node ID
+- **THEN** the saved host definition includes that node ID and its MagicDNS
+  target
+
+#### Scenario: MagicDNS target changes node identity
+
+- **WHEN** discovery reports a previously promoted MagicDNS target with a
+  different node ID
+- **THEN** promotion fails without changing the saved host definition
