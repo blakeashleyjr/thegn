@@ -177,4 +177,43 @@ scratch_path="$(cat "$TMP/never-ready.scratch")"
 daemon_pid="$(cat "$TMP/never-ready.daemon-pid")"
 ! kill -0 "$daemon_pid" 2>/dev/null
 
+# THE-3115: a THEGN_BIN that does not exist fails at once and names the path,
+# instead of retrying FileNotFoundError until the startup deadline.
+missing_bin="$TMP/no-such-dir/thegn"
+run_missing_bin_self_test() {
+  label="$1" bin="$2"
+  startup_start="$(python3 -I -c 'import time; print(time.monotonic())')"
+  set +e
+  env THEGN_BIN="$bin" RP_SELF_TEST_STARTUP_TIMEOUT_SECONDS=20 \
+    RP_SELF_TEST_RETRY_INTERVAL_SECONDS=0.05 bash "$SCRIPT" --self-test \
+    >"$TMP/$label.out" 2>&1
+  STARTUP_SELF_TEST_RC=$?
+  set -e
+  STARTUP_SELF_TEST_ELAPSED="$(STARTUP_START="$startup_start" python3 -I -c 'import os, time; print(time.monotonic() - float(os.environ["STARTUP_START"]))')"
+  [ "$STARTUP_SELF_TEST_RC" -ne 0 ]
+  grep -Fq "$bin" "$TMP/$label.out"
+  # `! grep` would not trip `set -e`; fail explicitly.
+  if grep -Fq 'daemon did not answer session list' "$TMP/$label.out"; then
+    echo "$label: self-test waited for the daemon instead of naming the binary" >&2
+    exit 1
+  fi
+  python3 -I - "$STARTUP_SELF_TEST_ELAPSED" <<'PY'
+import sys
+
+if float(sys.argv[1]) >= 5:
+    raise SystemExit("a missing thegn binary waited for the startup deadline")
+PY
+}
+run_missing_bin_self_test missing-bin "$missing_bin"
+grep -Fq "self-test: thegn binary not found or not executable: $missing_bin" "$TMP/missing-bin.out"
+
+# A file that passes the executable check but cannot be exec'd (its
+# interpreter is missing) is caught by the startup probe, not the deadline.
+broken_bin="$TMP/broken-bin/thegn"
+mkdir -p "${broken_bin%/*}"
+printf '#!%s\n' "$TMP/no-such-interpreter" >"$broken_bin"
+chmod +x "$broken_bin"
+run_missing_bin_self_test broken-bin "$broken_bin"
+grep -Fq "self-test: cannot run $broken_bin" "$TMP/broken-bin.out"
+
 echo "remote-parity-startup-test: PASS"
