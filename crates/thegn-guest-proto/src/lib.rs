@@ -136,8 +136,15 @@ pub fn sign_assignment(assignment: &mut Assignment, key: &[u8]) -> io::Result<()
     Ok(())
 }
 
-/// Reject identity/lease errors and forged or malformed authenticators.
-pub fn verify_assignment(assignment: &Assignment, key: &[u8]) -> io::Result<()> {
+/// Reject identity/lease errors, forged or malformed authenticators, and
+/// assignments whose lease has expired.
+///
+/// `now_ms` is the caller's clock in the same epoch as `lease_deadline_ms`
+/// (Unix milliseconds). An assignment is accepted only while
+/// `now_ms < lease_deadline_ms`, so a captured assignment cannot be replayed
+/// after its lease ends. Replay before the deadline is still possible; the
+/// authority's worker/epoch fencing rejects stale work in that window.
+pub fn verify_assignment(assignment: &Assignment, key: &[u8], now_ms: u64) -> io::Result<()> {
     validate_assignment(assignment)?;
     validate_key(key)?;
     if assignment.authenticator.len() != ASSIGNMENT_AUTH_BYTES {
@@ -149,7 +156,11 @@ pub fn verify_assignment(assignment: &Assignment, key: &[u8]) -> io::Result<()> 
         Hmac::<Sha256>::new_from_slice(key).map_err(|_| invalid("invalid assignment key"))?;
     mac.update(&unsigned.encode_to_vec());
     mac.verify_slice(&assignment.authenticator)
-        .map_err(|_| invalid("assignment.authenticator: verification failed"))
+        .map_err(|_| invalid("assignment.authenticator: verification failed"))?;
+    if now_ms >= assignment.lease_deadline_ms {
+        return Err(invalid("assignment.lease_deadline_ms: lease expired"));
+    }
+    Ok(())
 }
 
 fn validate_assignment(assignment: &Assignment) -> io::Result<()> {
@@ -185,11 +196,19 @@ fn check_frame(size: usize, limit: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Write one length-prefixed frame with a single `write_all`, so a failed or
+/// interrupted write never leaves a header without its payload in a buffered
+/// writer and concurrent callers on a shared writer cannot interleave a header
+/// with another frame's payload.
 pub fn write_frame(writer: &mut impl Write, message: &Envelope, limit: u32) -> io::Result<()> {
     let size = message.encoded_len();
     check_frame(size, limit)?;
-    writer.write_all(&(size as u32).to_be_bytes())?;
-    writer.write_all(&message.encode_to_vec())
+    let mut frame = Vec::with_capacity(4 + size);
+    frame.extend_from_slice(&(size as u32).to_be_bytes());
+    message
+        .encode(&mut frame)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    writer.write_all(&frame)
 }
 
 pub fn read_frame(reader: &mut impl Read, limit: u32) -> io::Result<Envelope> {
