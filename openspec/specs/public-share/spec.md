@@ -6,6 +6,20 @@ TBD - created by archiving change bound-public-share-output. Update Purpose afte
 
 ## Requirements
 
+### Requirement: Claim a share port before starting its provider
+
+The CLI SHALL atomically claim a `(worktree, local_port)` share key before
+starting a provider. A concurrent start that loses the claim SHALL fail without
+replacing the winning generation or launching another provider.
+
+#### Scenario: Two starts target the same worktree port
+
+- **WHEN** two `share start` commands concurrently claim the same worktree and
+  local port
+- **THEN** exactly one pending row is inserted
+- **AND** the other command fails before launching its provider
+- **AND** the winning row's generation and provider remain unchanged
+
 ### Requirement: Reconcile uncertain sidecar serve startup
 
 When the command that starts tailscale serve/funnel returns a transport error

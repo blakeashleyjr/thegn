@@ -323,6 +323,18 @@ pub trait WorktreeAuxStore {
     /// Delete every persisted register (yank retention is opt-in).
     fn clear_registers(&self) -> Result<()>;
 
+    /// Insert a pending share only when `(worktree, local_port)` has no row.
+    /// Returns `false` when another start already owns that key.
+    fn insert_share_if_absent(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+        provider: &str,
+        public_url: Option<&str>,
+        state: &str,
+    ) -> Result<bool>;
+
     /// Insert or update the share record for `(worktree, local_port)`.
     fn upsert_share(
         &self,

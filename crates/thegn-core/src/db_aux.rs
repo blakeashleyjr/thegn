@@ -723,6 +723,32 @@ impl WorktreeAuxStore for Db {
         Ok(out)
     }
 
+    fn insert_share_if_absent(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+        provider: &str,
+        public_url: Option<&str>,
+        state: &str,
+    ) -> Result<bool> {
+        let changed = self.conn().execute(
+            "INSERT INTO shares(worktree,local_port,provider,public_url,state,created_at,generation)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(worktree,local_port) DO NOTHING",
+            params![
+                worktree,
+                local_port as i64,
+                provider,
+                public_url,
+                state,
+                util::now(),
+                encode_share_generation(generation)
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
     // --- ingress shares (`[share]`; resurrection layer for tunnels) --------
     /// Insert or update the share record for `(worktree, local_port)`. Known lifecycle states
     /// may only follow `ShareState::may_become` within the same generation; restarts and

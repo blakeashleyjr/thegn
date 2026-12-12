@@ -66,9 +66,11 @@ exited is recorded as `failed` (stop it to retry the teardown), and an `up`
 share thegn could not restart is recorded as `unknown`, which `thegn share list`
 shows as `(needs reconcile)`.
 `thegn share start` refuses a port that already has a saved share; stop it
-first, or use `--forget` for a stale record. It records the share as `starting`
-before the tunnel comes up. If saving the live provider state fails and child
-teardown cannot be verified, `share start` exits with an error and keeps a
+first, or use `--forget` for a stale record. Simultaneous starts for the same
+worktree and port are serialized by the saved record, so only one can launch.
+It records the share as `starting` before the tunnel comes up. If saving the
+live provider state fails and child teardown cannot be verified, `share start`
+exits with an error and keeps a
 `failed` row for recovery instead of dropping the pending record.
 `thegn share stop <port>` also tears down a Tailscale share left in `starting`
 or `failed` state.

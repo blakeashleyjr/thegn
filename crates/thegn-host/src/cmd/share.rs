@@ -313,9 +313,16 @@ fn begin_share(
             row.state
         );
     }
-    store
-        .upsert_share(wt, port, generation, kind, None, "starting")
-        .context("share: could not record the pending share; nothing was started")
+    if store
+        .insert_share_if_absent(wt, port, generation, kind, None, "starting")
+        .context("share: could not record the pending share; nothing was started")?
+    {
+        Ok(())
+    } else {
+        bail!(
+            "share: port {port} already has a recorded share; stop it with `thegn share stop {port}` (or use `--forget` for a stale record) before starting another"
+        )
+    }
 }
 
 fn current_owner() -> Option<ShareOwner> {
