@@ -151,6 +151,14 @@ pub(crate) fn add_host_from_input(
     let mut parts = text.split_whitespace();
     let target = parts.next().ok_or("empty input")?;
     let iroh_user = parts.next();
+    // Only a dumbpipe ticket takes a second word (its user). Anything else
+    // left over — `user@box 2222`, `user@box -p 2222` — would otherwise be
+    // dropped and the host saved with settings the user did not type.
+    if parts.next().is_some() || (iroh_user.is_some() && !target.starts_with("dumbpipe:")) {
+        return Err(
+            "unexpected extra input (want user@host[:port], or dumbpipe:<ticket> <user>)".into(),
+        );
+    }
     let (name, hc) = thegn_core::host_config::parse_host_target(target, iroh_user)?;
     let cfg_has_name = cfg.host.contains_key(&name);
     let now = std::time::SystemTime::now()
@@ -201,6 +209,38 @@ pub(crate) fn store_host_def(
 mod tests {
     use super::known_workspace_slug;
     use std::path::Path;
+
+    /// HUNT-host-80: trailing words after an ssh target were silently dropped,
+    /// so `user@build-host-1 2222` queued a host on port 22.
+    #[test]
+    fn add_host_input_rejects_trailing_words() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cfg = thegn_core::config::Config::default();
+        for text in [
+            "user@build-host-1 2222",
+            "user@build-host-1 -p 2222",
+            "dumbpipe:ticket user extra",
+        ] {
+            let result = super::add_host_from_input(
+                text,
+                &cfg,
+                crate::run::run_pending_db::HostAddThen::Panel,
+                &tx,
+                &waker,
+            );
+            assert!(
+                result
+                    .as_ref()
+                    .is_err_and(|error| error.contains("unexpected extra input")),
+                "{text:?} must be refused, got {result:?}"
+            );
+        }
+        assert!(rx.try_recv().is_err(), "nothing may be queued");
+    }
 
     #[test]
     fn known_workspace_slug_matches_nonempty_repo_path() {

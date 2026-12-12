@@ -36,6 +36,13 @@ async fn self_assign_issue(
     router: &thegn_svc::issue::IssueRouter,
     issue: &thegn_core::issue::Issue,
 ) -> Result<thegn_core::issue::Issue, thegn_svc::issue::IssueError> {
+    // The caller already showed "Assigning…": an unconfigured tracker must
+    // come back as an error toast, never as a silent no-op.
+    if !router.is_configured() {
+        return Err(thegn_svc::issue::IssueError::Policy(
+            "no issue tracker is configured",
+        ));
+    }
     let patch = thegn_core::issue::IssuePatch {
         assignee_me: Some(true),
         ..Default::default()
@@ -845,12 +852,11 @@ pub(crate) fn branch_from_issue(ctx: &mut TrackerCtx) {
         match root_result {
             Ok(root) => {
                 let tail = issue_branch_tail(&number, &title, hint.as_deref());
-                crate::run::begin_worktree_preset(
+                start_issue_branch(
                     root,
-                    crate::keymap::NameSpec::Fixed(tail),
-                    None,
-                    None,
-                    None,
+                    tail,
+                    issue_id,
+                    &number,
                     ctx.cfg,
                     ctx.create_gen,
                     ctx.create_tx,
@@ -858,14 +864,54 @@ pub(crate) fn branch_from_issue(ctx: &mut TrackerCtx) {
                     ctx.inflight,
                     ctx.wizard_ui,
                     ctx.model,
+                    ctx.pending_issue_link,
                 );
-                *ctx.pending_issue_link = Some((*ctx.create_gen, issue_id));
-                ctx.model.status = format!("Branching worktree for {number}…");
             }
             Err(error) => ctx.model.status = error,
         }
     } else if mine {
         ctx.model.status = "b branches from an issue row".into();
+    }
+}
+
+/// Start the headless preset for branch-from-issue and record the pending
+/// link only when the preset actually started a new generation. A refused
+/// preset (an open wizard form) leaves `create_gen` unchanged; recording the
+/// link then would attach the issue to whatever creation owns that older
+/// generation, and the "Branching…" status would hide the refusal.
+#[allow(clippy::too_many_arguments)]
+fn start_issue_branch(
+    root: PathBuf,
+    tail: String,
+    issue_id: String,
+    number: &str,
+    cfg: &thegn_core::config::Config,
+    create_gen: &mut u64,
+    create_tx: &tokio_mpsc::UnboundedSender<crate::wizard::CreateEvent>,
+    waker: &TerminalWaker,
+    inflight: &mut crate::handlers::creating::InFlight,
+    wizard_ui: &mut Option<crate::wizard::NewWorktreeWizard>,
+    model: &mut FrameModel,
+    pending_issue_link: &mut Option<(u64, String)>,
+) {
+    let gen_before = *create_gen;
+    crate::run::begin_worktree_preset(
+        root,
+        crate::keymap::NameSpec::Fixed(tail),
+        None,
+        None,
+        None,
+        cfg,
+        create_gen,
+        create_tx,
+        waker,
+        inflight,
+        wizard_ui,
+        model,
+    );
+    if *create_gen != gen_before {
+        *pending_issue_link = Some((*create_gen, issue_id));
+        model.status = format!("Branching worktree for {number}…");
     }
 }
 
@@ -974,9 +1020,6 @@ pub(crate) fn issues_key(key: char, ctx: &mut TrackerCtx) -> bool {
                     let repo_root =
                         thegn_core::repo::main_worktree(&cwd2).unwrap_or_else(|| cwd2.clone());
                     let router = panel_issue_router(&full_cfg, &repo_root, &cwd2);
-                    if !router.is_configured() {
-                        return;
-                    }
                     // Don't swallow a provider failure on this user action: the
                     // optimistic "Assigning…" status was already set on the loop,
                     // so surface the error (matches dispatch_agent's off-thread

@@ -589,3 +589,64 @@ fn move_on_merge_legacy_link_uses_the_sole_backend() {
         &["work"]
     );
 }
+
+/// HUNT-host-80: `a` on an issue with no tracker configured used to return
+/// before the assignment, leaving "Assigning … to you…" with no outcome. The
+/// refusal is now an error the worker toasts.
+#[test]
+fn self_assign_without_a_configured_tracker_is_an_error_not_a_noop() {
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let router = recording_router(&[], &calls);
+    assert!(!router.is_configured());
+    let issue = thegn_core::issue::Issue {
+        id: "plugin:demo:1".into(),
+        provider: "plugin:demo".into(),
+        number: "1".into(),
+        ..Default::default()
+    };
+    let error = run_self_assign(&router, &issue).expect_err("unconfigured tracker must fail");
+    assert_eq!(error.to_string(), "no issue tracker is configured");
+}
+
+/// HUNT-host-80: branch-from-issue while a wizard form is open. The preset is
+/// refused without a new generation, so no pending link may be recorded: the
+/// old code paired the issue with the wizard's generation and linked the
+/// wizard-created worktree to it, and overwrote the refusal status.
+#[test]
+fn refused_issue_branch_records_no_pending_link() {
+    if !crate::platform::sound_process::test_support::UNIX {
+        return;
+    }
+    let _state = crate::testenv::IsolatedState::new();
+    let root = tempfile::tempdir().unwrap();
+    let cfg = Config::default();
+    let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+    let (create_tx, _create_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut create_gen = 7;
+    let mut inflight = crate::handlers::creating::InFlight::default();
+    let mut wizard_ui = Some(crate::wizard::NewWorktreeWizard::new(
+        root.path().to_path_buf(),
+        &cfg,
+    ));
+    let mut model = FrameModel::default();
+    let mut pending = None;
+
+    start_issue_branch(
+        root.path().to_path_buf(),
+        "age-1-fix".into(),
+        "linear:AGE-1".into(),
+        "AGE-1",
+        &cfg,
+        &mut create_gen,
+        &create_tx,
+        &waker,
+        &mut inflight,
+        &mut wizard_ui,
+        &mut model,
+        &mut pending,
+    );
+
+    assert_eq!(create_gen, 7, "refused preset starts no generation");
+    assert_eq!(pending, None, "no link may ride an unrelated generation");
+    assert_eq!(model.status, "worktree creation already in progress");
+}
