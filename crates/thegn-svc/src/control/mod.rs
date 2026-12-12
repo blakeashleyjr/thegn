@@ -199,6 +199,48 @@ pub struct SessionSearchReply {
     pub truncated: bool,
 }
 
+/// A stable pointer to one line in a retained closed-session history tail.
+/// The daemon identity and close timestamp fence an id that has since been
+/// reused by another daemon instance or a new pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TombstoneMatchLocator {
+    pub daemon_id: String,
+    pub session_id: String,
+    pub closed_at_ms: u64,
+    /// Index into the retained tail, with zero denoting its oldest line.
+    pub line_index: usize,
+}
+
+/// One bounded match from closed-session history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TombstoneSearchHit {
+    pub session_id: String,
+    pub worktree: Option<String>,
+    pub pane: String,
+    /// The closed pane's program name, suitable for a result label.
+    pub label: String,
+    pub line: String,
+    pub closed_at_ms: u64,
+    pub locator: TombstoneMatchLocator,
+}
+
+/// Bounded tombstone-only search output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TombstoneSearchReply {
+    pub hits: Vec<TombstoneSearchHit>,
+    pub truncated: bool,
+}
+
+/// The retained history needed to open replay at a tombstone search match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TombstoneReplayTail {
+    pub session_id: String,
+    pub closed_at_ms: u64,
+    pub lines: Vec<String>,
+    /// Index within `lines` of the matched line.
+    pub match_line_index: usize,
+}
+
 /// What to run when opening a fresh session.
 ///
 /// `Default` exists so callers can spread `..Default::default()` and pick up
@@ -1266,6 +1308,34 @@ pub trait ControlApi: Send + Sync + 'static {
         Box::pin(async {
             Err(ControlError::Unimplemented(
                 "session search is not available",
+            ))
+        })
+    }
+
+    /// Search only recent closed-session tails held by the active daemon
+    /// profile. A worktree filter is confined to that profile's registry.
+    fn search_tombstones<'a>(
+        &'a self,
+        _query: &'a str,
+        _worktree: Option<&'a str>,
+        _regex: bool,
+    ) -> BoxFuture<'a, ControlResult<TombstoneSearchReply>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "closed-session search is not available",
+            ))
+        })
+    }
+
+    /// Resolve a match only while its exact tombstone remains retained in the
+    /// active daemon profile.
+    fn tombstone_replay_tail(
+        &self,
+        _locator: TombstoneMatchLocator,
+    ) -> BoxFuture<'_, ControlResult<TombstoneReplayTail>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "closed-session replay is not available",
             ))
         })
     }
