@@ -579,6 +579,14 @@ fn macos_process_status_is_live(status: u32) -> bool {
     status != libc::SZOMB
 }
 
+/// `from + span`, saturating at a far-future instant instead of panicking when
+/// a caller passes an effectively unbounded span such as `Duration::MAX`.
+fn deadline_after(from: Instant, span: Duration) -> Instant {
+    from.checked_add(span)
+        .or_else(|| from.checked_add(Duration::from_secs(100 * 365 * 24 * 3600)))
+        .unwrap_or(from)
+}
+
 fn wait_leader(child: &mut Child) -> Leader {
     match child.wait() {
         Ok(status) => Leader::Reaped(status),
@@ -821,7 +829,7 @@ fn reap_after(
             Err(error) => Leader::ReapFailed(error),
         };
     }
-    let deadline = Instant::now() + kill_settle;
+    let deadline = deadline_after(Instant::now(), kill_settle);
     loop {
         match leader_exited(pid) {
             Ok(true) => return wait_leader(child),
@@ -1024,7 +1032,7 @@ fn run_inner(
         );
     }
     let start = Instant::now();
-    let deadline = start + limits.timeout;
+    let deadline = deadline_after(start, limits.timeout);
     let mut out = Accumulator {
         capture: Capture::default(),
         stream: limits.stdout,
@@ -1061,9 +1069,9 @@ fn run_inner(
                         Ok(None) | Err(_) => End::LeaderExited,
                     };
                 }
-                let quiesce = limits
-                    .quiesce_after_leader
-                    .map_or(deadline, |span| deadline.min(Instant::now() + span));
+                let quiesce = limits.quiesce_after_leader.map_or(deadline, |span| {
+                    deadline.min(deadline_after(Instant::now(), span))
+                });
                 let quiesce_end = loop {
                     if cancel.load(Ordering::Acquire) {
                         break End::Cancelled;
@@ -1129,7 +1137,7 @@ fn run_inner(
             match wait_empty(
                 &mut guard,
                 &mut child,
-                Instant::now() + limits.term_grace,
+                deadline_after(Instant::now(), limits.term_grace),
                 &mut pipes,
                 &mut out,
                 &mut err,
@@ -1146,7 +1154,7 @@ fn run_inner(
             group = match wait_empty(
                 &mut guard,
                 &mut child,
-                Instant::now() + limits.kill_settle,
+                deadline_after(Instant::now(), limits.kill_settle),
                 &mut pipes,
                 &mut out,
                 &mut err,
@@ -1173,7 +1181,7 @@ fn run_inner(
                 match wait_empty(
                     &mut guard,
                     &mut child,
-                    Instant::now() + limits.term_grace,
+                    deadline_after(Instant::now(), limits.term_grace),
                     &mut pipes,
                     &mut out,
                     &mut err,
@@ -1188,7 +1196,7 @@ fn run_inner(
             match wait_empty(
                 &mut guard,
                 &mut child,
-                Instant::now() + limits.kill_settle,
+                deadline_after(Instant::now(), limits.kill_settle),
                 &mut pipes,
                 &mut out,
                 &mut err,
@@ -1212,7 +1220,7 @@ fn run_inner(
     // or be recycled. Disarm before the reader-grace drain, so a consumer panic
     // there cannot SIGKILL a detached group or waitpid a reused pid.
     guard.disarm();
-    let grace_end = Instant::now() + limits.reader_grace;
+    let grace_end = deadline_after(Instant::now(), limits.reader_grace);
     while (pipes.out_open || pipes.err_open) && Instant::now() < grace_end {
         match drain(&mut pipes, &mut out, &mut err) {
             Ok(Some(which)) => end = End::OutputLimit(which),
@@ -1416,6 +1424,27 @@ mod tests {
             reader_grace: Duration::from_millis(100),
             ..Limits::silent(timeout)
         }
+    }
+
+    #[test]
+    fn unbounded_durations_do_not_overflow_instant_arithmetic() {
+        // `Instant + Duration::MAX` panics; every span in Limits must saturate.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo hi; sleep 0.2 & exit 0"]);
+        let result = run(
+            &mut cmd,
+            &Limits {
+                stdout: Stream::Tail { cap: 64 },
+                quiesce_after_leader: Some(Duration::MAX),
+                term_grace: Duration::from_millis(20),
+                kill_settle: Duration::MAX,
+                reader_grace: Duration::MAX,
+                ..Limits::silent(Duration::MAX)
+            },
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(&result.end, End::LeaderExited), "{:?}", result.end);
+        assert_eq!(result.stdout.bytes, b"hi\n");
     }
 
     #[test]
