@@ -4081,6 +4081,10 @@ pub(crate) enum HostInputKind {
         repo_root: String,
         old_path: String,
         old_branch: String,
+        /// The group's `{slug}/{branch}` name when the prompt opened, so a
+        /// completion can still re-key the registry if the group left the
+        /// session meanwhile.
+        old_tab: String,
     },
     /// Save the active tab's layout under the typed name (item 115).
     SaveLayout,
@@ -9754,6 +9758,7 @@ async fn event_loop<T: Terminal>(
                                 repo_root,
                                 old_path: g.path.clone(),
                                 old_branch: branch,
+                                old_tab: g.name.clone(),
                             },
                         ));
                         model.status = "Rename worktree: edit the branch name (Esc cancels)".into();
@@ -22177,6 +22182,7 @@ async fn event_loop<T: Terminal>(
                                         repo_root,
                                         old_path,
                                         old_branch,
+                                        old_tab,
                                     } => {
                                         // Run the git branch-rename + worktree-move
                                         // off the loop (audit run.rs:12131): several
@@ -22186,9 +22192,12 @@ async fn event_loop<T: Terminal>(
                                         // by the now-possibly-stale captured index
                                         // (audit run.rs:12147).
                                         crate::handlers::worktree_rename::request(
-                                            repo_root,
-                                            old_path,
-                                            old_branch,
+                                            crate::handlers::worktree_rename::RenameTarget {
+                                                repo_root,
+                                                old_path,
+                                                old_branch,
+                                                old_tab,
+                                            },
                                             text.to_string(),
                                             current_config.clone(),
                                             &rename_tx,

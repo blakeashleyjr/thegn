@@ -105,12 +105,21 @@ pub fn build_registry(cfg: &thegn_core::config::Config) -> (HelpRegistry, Vec<Va
 fn stable_config_example() -> String {
     let mut out = String::new();
     let mut skipping_observe_section = false;
+    // While skipping, the contiguous comment block seen since the last blank
+    // or key line: it may be the preamble of the table that ends the skip.
+    let mut pending_comments: Vec<&str> = Vec::new();
     for line in EXAMPLE_CONFIG.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
             let is_observe_table = trimmed == "[observe]" || trimmed.starts_with("[observe.");
             if skipping_observe_section && !is_observe_table {
                 skipping_observe_section = false;
+                // The comments directly above this header are its prose, not
+                // Observe's: give them back to the section they document.
+                for comment in pending_comments.drain(..) {
+                    out.push_str(comment);
+                    out.push('\n');
+                }
             }
         }
         // The config-reference generator treats the comments directly above a
@@ -120,6 +129,11 @@ fn stable_config_example() -> String {
             skipping_observe_section = true;
         }
         if skipping_observe_section {
+            if trimmed.starts_with('#') {
+                pending_comments.push(line);
+            } else {
+                pending_comments.clear();
+            }
             continue;
         }
         if trimmed.starts_with("default_tab = \"work\"") {
@@ -376,6 +390,51 @@ mod tests {
         let dev_page = thegn_core::help::config_ref::page(EXAMPLE_CONFIG);
         assert!(dev_page.contains("[observe]"));
         assert!(dev_page.contains("Alt+2"));
+    }
+
+    /// Skipping `[observe.*]` must stop at the comment block that documents
+    /// the next table, not at that table's header: the comments directly above
+    /// a header are its prose, so swallowing them strips the following
+    /// section's description from the stable config reference.
+    #[test]
+    fn stable_config_reference_keeps_the_prose_of_the_table_after_observe() {
+        // Whatever table follows `[observe.*]` in the example, its preamble
+        // must survive in the stable copy exactly as it does in the dev copy.
+        let mut in_observe = false;
+        let mut preamble: Vec<&str> = Vec::new();
+        let mut next_header = None;
+        for line in EXAMPLE_CONFIG.lines() {
+            let t = line.trim();
+            if t.starts_with('[') {
+                let observe = t == "[observe]" || t.starts_with("[observe.");
+                if in_observe && !observe {
+                    next_header = Some(t);
+                    break;
+                }
+                in_observe |= observe;
+                preamble.clear();
+            } else if t.starts_with('#') {
+                preamble.push(line);
+            } else {
+                preamble.clear();
+            }
+        }
+        let next_header = next_header.expect("a table follows [observe.*] in the example");
+        assert!(!preamble.is_empty(), "{next_header} has a comment preamble");
+        let stable = stable_config_example();
+        let mut expected = preamble.join("\n");
+        expected.push('\n');
+        expected.push_str(next_header);
+        assert!(
+            stable.contains(&expected),
+            "stable example lost the prose above {next_header}"
+        );
+        assert!(!stable.to_lowercase().contains("observe"));
+        let stable_page = thegn_core::help::config_ref::page(&stable);
+        let dev_page = thegn_core::help::config_ref::page(EXAMPLE_CONFIG);
+        let prose = preamble[0].trim_start_matches('#').trim();
+        assert!(dev_page.contains(prose), "dev page carries {prose:?}");
+        assert!(stable_page.contains(prose), "stable page lost {prose:?}");
     }
 
     #[test]
