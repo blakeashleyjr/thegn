@@ -407,6 +407,9 @@ current context matches no cached log, not even one whose context is also
 unknown. If the cached log a suggested fix names was dropped or replaced (by
 retention, a re-run attempt or a context purge), authorizing it starts nothing
 and records a `needs_human` notification asking you to refresh CI.
+That stale suggestion is retired in place so it no longer offers the `f`
+action. The status line also reports the hold, including when the state
+database cannot save its notification.
 CI autofix also keys its once-only claim by the provider's run attempt when one
 is reported (GitHub). A re-run attempt of the same job at the same commit is a
 new candidate, while an attempt is never claimed twice. An unknown attempt is

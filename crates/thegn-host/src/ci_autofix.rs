@@ -1,7 +1,7 @@
 //! Guarded CI-failure handoff to the existing PR-queue agent seam.
 //!
 //! This coordinator is deliberately small: CI owns evidence collection, the
-//! PR queue owns agent policy, and [`crate::agent_run`] owns process mechanics.
+//! PR queue owns agent policy, and `crate::agent_run` owns process mechanics.
 //! Every entry point here is called from a blocking refresh worker.
 
 use std::path::Path;
@@ -19,6 +19,13 @@ pub(crate) fn consider(full: &Config, db: &thegn_core::db::Db, entry: &CiLogEntr
     consider_candidate(full, db, entry, false);
 }
 
+/// Convert an authorization failure into status-line feedback for the action worker.
+pub(crate) fn authorization_status(result: Result<(), String>) -> Option<String> {
+    result
+        .err()
+        .map(|error| format!("CI autofix authorization failed: {error}"))
+}
+
 /// Authorize a human-requested handoff from a cached CI-log candidate.  The
 /// cache entry is re-read in the blocking action worker, then all of the same
 /// PR/head/agent gates used by automatic mode are applied before the atomic
@@ -27,11 +34,11 @@ pub(crate) fn authorize(
     full: &Config,
     db: &thegn_core::db::Db,
     candidate: &thegn_core::ci_log::CiLogCandidate,
-) {
+) -> Result<(), String> {
     let root = thegn_core::repo::main_worktree(Path::new(&candidate.worktree))
         .unwrap_or_else(|| Path::new(&candidate.worktree).to_path_buf());
     if full.repo_ci(&root).autofix.mode == CiAutofixMode::Off {
-        return;
+        return Ok(());
     }
     let entry = match db.get_ci_log(&candidate.worktree, &candidate.run_id, &candidate.job_id) {
         Ok(Some(entry)) if entry.candidate() == *candidate && !entry.text.trim().is_empty() => {
@@ -40,13 +47,32 @@ pub(crate) fn authorize(
         // The keypress must not end in silence: retention, a re-run attempt or
         // a provider-context purge replaced the evidence this action names.
         Ok(_) => {
-            notify_candidate_unavailable(db, candidate, "its cached log is no longer current");
-            return;
+            return match notify_candidate_unavailable(
+                db,
+                candidate,
+                "its cached log is no longer current",
+            ) {
+                Ok(()) => Err(
+                    "The cached CI log is no longer current; refresh CI and authorize the new candidate"
+                        .into(),
+                ),
+                Err(error) => Err(format!(
+                    "The cached CI log is no longer current and its hold notification could not be saved ({error})"
+                )),
+            };
         }
         Err(error) => {
             tracing::debug!(target: "thegn::ci_autofix", %error, "could not read the cached CI log for an authorized handoff");
-            notify_candidate_unavailable(db, candidate, "its cached log could not be read");
-            return;
+            return match notify_candidate_unavailable(
+                db,
+                candidate,
+                "its cached log could not be read",
+            ) {
+                Ok(()) => Err(format!("Could not read the cached CI log: {error}")),
+                Err(write_error) => Err(format!(
+                    "Could not read the cached CI log ({error}) and could not save its hold notification ({write_error})"
+                )),
+            };
         }
     };
     let location = db.location_for(&entry.worktree).ok().flatten();
@@ -55,6 +81,7 @@ pub(crate) fn authorize(
     // through a remote control path, so known-context cached logs fail closed until refreshed.
     let current = crate::ci_refresh::reader_cache_context(&loc, &full.repo_ci(&root));
     authorize_entry(full, db, &entry, current.as_deref(), None);
+    Ok(())
 }
 
 /// Report that a human-authorized candidate could not be handed off because
@@ -63,23 +90,38 @@ fn notify_candidate_unavailable(
     db: &thegn_core::db::Db,
     candidate: &thegn_core::ci_log::CiLogCandidate,
     reason: &str,
-) {
+) -> Result<(), String> {
     let message = format!(
         "CI autofix for run {} job {} held: {reason}; refresh CI and authorize the new candidate",
         candidate.run_id, candidate.job_id
     );
-    if let Err(error) = db.put_notification_once(
+    let source_ref = candidate_ref_id(candidate);
+    match db.update_notification_message_by_source(
         "pr_queue_needs_human",
-        &candidate_ref_id(candidate),
+        &source_ref,
         &message,
         &candidate.worktree,
     ) {
-        tracing::debug!(target: "thegn::ci_autofix", %error, "could not save CI autofix unavailable notification");
+        Ok(updated) if updated > 0 => Ok(()),
+        Ok(_) => match db.has_notification("pr_queue_needs_human", &source_ref) {
+            Ok(true) => Ok(()),
+            Ok(false) => db
+                .put_notification_once(
+                    "pr_queue_needs_human",
+                    &source_ref,
+                    &message,
+                    &candidate.worktree,
+                )
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        },
+        Err(error) => Err(error.to_string()),
     }
 }
 
 /// The notification source reference for one cached-log candidate. The format is parsed back by
-/// [`candidate_from_notification`].
+/// `candidate_from_notification`.
 fn candidate_ref_id(candidate: &thegn_core::ci_log::CiLogCandidate) -> String {
     let mut ref_id = format!(
         "ci-autofix:{}:{}:{}:{}",
@@ -135,7 +177,12 @@ fn notify_ci_run_failed(db: &thegn_core::db::Db, entry: &CiLogEntry) {
                 .split_once("failed jobs: ")
                 .map(|(_, jobs)| jobs.to_string())
         })
-        .map(|jobs| split_job_names(&jobs))
+        .map(|jobs| {
+            jobs.split(", ")
+                .filter(|job| !job.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
         .unwrap_or_default();
     if !job_names.iter().any(|job| job == &entry.job_name) {
         job_names.push(entry.job_name.clone());
@@ -182,39 +229,6 @@ fn notify_ci_run_failed(db: &thegn_core::db::Db, entry: &CiLogEntry) {
             tracing::debug!(target: "thegn::ci_autofix", %error, "could not update CI run failure notification");
         }
     }
-}
-
-/// Split the `failed jobs: ` list of a `ci_run_failed` message back into job
-/// names. Names are joined with `, `, and provider job names contain that
-/// separator too (GitHub matrix jobs read `test (ubuntu, stable)`), so a
-/// piece that leaves a bracket open is joined with the pieces that close it.
-fn split_job_names(jobs: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut current = String::new();
-    let mut depth: i64 = 0;
-    for piece in jobs.split(", ") {
-        if depth > 0 {
-            current.push_str(", ");
-        }
-        current.push_str(piece);
-        for ch in piece.chars() {
-            match ch {
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => depth -= 1,
-                _ => {}
-            }
-        }
-        if depth <= 0 {
-            depth = 0;
-            if !current.is_empty() {
-                names.push(std::mem::take(&mut current));
-            }
-        }
-    }
-    if !current.is_empty() {
-        names.push(current);
-    }
-    names
 }
 
 /// The human-authorized gate once the entry is read and the worktree's CURRENT provider context is known:
@@ -1589,26 +1603,25 @@ mod tests {
     }
 
     #[test]
-    fn no_pr_context_keeps_matrix_job_names_whole_and_stable() {
+    fn no_pr_context_keeps_unmatched_bracket_job_names_and_read_state_stable() {
         let db = thegn_core::db::Db::open_memory().unwrap();
         let mut entry = CiLogEntry {
             worktree: "/wt/ci".into(),
             run_id: "200".into(),
-            job_name: "test (ubuntu, stable)".into(),
+            job_name: "build (".into(),
             ..Default::default()
         };
         notify_ci_run_failed(&db, &entry);
-        entry.job_name = "test (macos, stable)".into();
+        entry.job_name = "lint".into();
         notify_ci_run_failed(&db, &entry);
 
-        let expected =
-            "CI run 200 failed; failed jobs: test (macos, stable), test (ubuntu, stable)";
+        let expected = "CI run 200 failed; failed jobs: build (, lint";
         let notifications = db.get_all_notifications(usize::MAX).unwrap();
         assert_eq!(notifications.len(), 1);
         assert_eq!(notifications[0].message, expected);
 
-        // Re-seeing a job already listed changes nothing and does not
-        // re-raise a notification the user has dismissed.
+        // Re-seeing `lint` must not let the unmatched `(` in the other job's
+        // name absorb it and re-raise a notification the user dismissed.
         db.mark_notification_read(notifications[0].id).unwrap();
         notify_ci_run_failed(&db, &entry);
         let notifications = db.get_all_notifications(usize::MAX).unwrap();
@@ -1618,13 +1631,21 @@ mod tests {
     }
 
     #[test]
-    fn job_name_split_keeps_bracketed_separators_and_drops_empty_names() {
+    fn no_pr_context_keeps_comma_in_a_matrix_job_name_when_it_is_the_only_job() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let entry = CiLogEntry {
+            worktree: "/wt/ci".into(),
+            run_id: "200".into(),
+            job_name: "test (ubuntu, stable)".into(),
+            ..Default::default()
+        };
+        notify_ci_run_failed(&db, &entry);
+        let notifications = db.get_all_notifications(usize::MAX).unwrap();
+        assert_eq!(notifications.len(), 1);
         assert_eq!(
-            split_job_names("a, build (x, y), lint [p, q], c"),
-            ["a", "build (x, y)", "lint [p, q]", "c"]
+            notifications[0].message,
+            "CI run 200 failed; failed jobs: test (ubuntu, stable)"
         );
-        assert_eq!(split_job_names(", linux"), ["linux"]);
-        assert!(split_job_names("").is_empty());
     }
 
     #[test]
@@ -1696,20 +1717,68 @@ mod tests {
         let fixture = Fixture::new();
         let mut handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
         let candidate = handoff.entry.candidate();
+        let source_ref = candidate_ref_id(&candidate);
+        handoff
+            .db
+            .put_notification_once(
+                "pr_queue_needs_human",
+                &source_ref,
+                "CI job failed; CI log evidence is ready for a PR-agent handoff",
+                &candidate.worktree,
+            )
+            .unwrap();
 
         // Nothing cached for the candidate (retention or a context purge).
-        authorize(&handoff.config, &handoff.db, &candidate);
+        let status = authorization_status(authorize(&handoff.config, &handoff.db, &candidate))
+            .unwrap();
+        assert!(status.contains("no longer current"));
         let notifications = handoff.db.get_unread_notifications().unwrap();
         assert_eq!(notifications.len(), 1);
         assert!(notifications[0].message.contains("no longer current"));
-        assert_eq!(notifications[0].source_ref, candidate_ref_id(&candidate));
+        assert_eq!(notifications[0].source_ref, source_ref);
+        assert!(!notifications[0].message.contains("CI log evidence is ready"));
 
-        // The cache row now holds a re-run attempt of the same job.
+        // Reauthorizing the same missing candidate updates the same hold row.
+        let status = authorization_status(authorize(&handoff.config, &handoff.db, &candidate))
+            .unwrap();
+        assert!(status.contains("no longer current"));
+        assert_eq!(handoff.db.get_all_notifications(usize::MAX).unwrap().len(), 1);
+        let notification = handoff.db.get_all_notifications(usize::MAX).unwrap().remove(0);
+        handoff.db.mark_notification_read(notification.id).unwrap();
+        let status = authorization_status(authorize(&handoff.config, &handoff.db, &candidate))
+            .unwrap();
+        assert!(status.contains("no longer current"));
+        let notifications = handoff.db.get_all_notifications(usize::MAX).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert!(notifications[0].read);
+
+        assert!(!handoff.sentinel.exists());
+        assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
+        assert!(handoff.db.claim_ci_autofix(&candidate).unwrap());
+
+        // A replacement attempt is an independent case and also retires the
+        // evidence-ready action instead of leaving a stale `f` suggestion.
+        let fixture = Fixture::new();
+        let mut handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        let candidate = handoff.entry.candidate();
+        handoff
+            .db
+            .put_notification_once(
+                "pr_queue_needs_human",
+                &candidate_ref_id(&candidate),
+                "CI job failed; CI log evidence is ready for a PR-agent handoff",
+                &candidate.worktree,
+            )
+            .unwrap();
         handoff.entry.attempt = Some(2);
         handoff.db.put_ci_log(&handoff.entry).unwrap();
-        authorize(&handoff.config, &handoff.db, &candidate);
-        assert_eq!(handoff.db.get_unread_notifications().unwrap().len(), 1);
-
+        let status = authorization_status(authorize(&handoff.config, &handoff.db, &candidate))
+            .unwrap();
+        assert!(status.contains("no longer current"));
+        let notifications = handoff.db.get_unread_notifications().unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert!(notifications[0].message.contains("no longer current"));
+        assert!(!notifications[0].message.contains("CI log evidence is ready"));
         assert!(!handoff.sentinel.exists());
         assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
         assert!(handoff.db.claim_ci_autofix(&candidate).unwrap());
@@ -1720,8 +1789,43 @@ mod tests {
             run_id: "other-run".into(),
             ..candidate
         };
-        authorize(&handoff.config, &handoff.db, &missing);
+        assert!(authorization_status(authorize(&handoff.config, &handoff.db, &missing)).is_none());
         assert_eq!(handoff.db.get_unread_notifications().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn authorize_surfaces_cache_read_and_hold_write_failures_without_dispatch() {
+        let fixture = Fixture::new();
+        let handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        let candidate = handoff.entry.candidate();
+        handoff
+            .db
+            .put_notification_once(
+                "pr_queue_needs_human",
+                &candidate_ref_id(&candidate),
+                "CI job failed; CI log evidence is ready for a PR-agent handoff",
+                &candidate.worktree,
+            )
+            .unwrap();
+        handoff
+            .db
+            .conn()
+            .execute_batch(
+                "DROP TABLE ci_log_cache;
+                 CREATE TRIGGER reject_ci_autofix_notification_update
+                 BEFORE UPDATE OF message ON notifications
+                 BEGIN SELECT RAISE(ABORT, 'notification write denied'); END;",
+            )
+            .unwrap();
+
+        let result = authorize(&handoff.config, &handoff.db, &candidate);
+        let status = authorization_status(result).unwrap();
+        assert!(status.contains("authorization failed"));
+        assert!(status.contains("Could not read the cached CI log"));
+        assert!(status.contains("could not save its hold notification"));
+        assert!(!handoff.sentinel.exists());
+        assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
+        assert!(handoff.db.claim_ci_autofix(&candidate).unwrap());
     }
 
     #[test]
@@ -1759,7 +1863,7 @@ mod tests {
             .set_worktree_location(&handoff.entry.worktree, &provider_location)
             .unwrap();
 
-        authorize(&handoff.config, &handoff.db, &handoff.entry.candidate());
+        assert!(authorize(&handoff.config, &handoff.db, &handoff.entry.candidate()).is_ok());
 
         assert!(!handoff.sentinel.exists());
         assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
