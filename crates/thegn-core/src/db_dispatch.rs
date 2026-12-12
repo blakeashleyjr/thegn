@@ -652,6 +652,36 @@ fn map_admission_dispatch(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::issu
     })
 }
 
+fn after_evidence_issue_alias_is_unambiguous(
+    issue_id: &str,
+    candidate: &str,
+    roster: &[String],
+) -> bool {
+    if !crate::pipeline_identity::same_issue(issue_id, candidate) {
+        return false;
+    }
+    let (wanted_provider, key) = crate::pipeline_identity::split_issue_id(issue_id.trim());
+    let providers = roster
+        .iter()
+        .filter(|known| crate::pipeline_identity::same_issue(key, known))
+        .filter_map(|known| {
+            crate::pipeline_identity::split_issue_id(known.trim())
+                .0
+                .map(str::to_ascii_lowercase)
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    match crate::pipeline_identity::split_issue_id(candidate.trim()).0 {
+        Some(candidate_provider) => wanted_provider
+            .is_some_and(|provider| provider.eq_ignore_ascii_case(candidate_provider)),
+        None => match wanted_provider {
+            Some(provider) => {
+                providers.len() == 1 && providers.contains(&provider.to_ascii_lowercase())
+            }
+            None => providers.is_empty(),
+        },
+    }
+}
+
 impl Db {
     /// Read only active rows plus terminal rows for this issue/worktree pair.
     /// Wide human and worker text is deliberately excluded from admission.
@@ -660,27 +690,41 @@ impl Db {
         issue_id: &str,
         worktree_path: &str,
     ) -> Result<Vec<crate::issue::AgentDispatch>> {
-        // Terminal rows are selected by worktree and narrowed by issue
-        // identity in Rust: ids are one issue case-insensitively and across a
-        // missing provider prefix, which an exact SQL `issue_id=?` misses.
+        // Keep active rows on the status index, and load terminal payloads
+        // only for stored issue spellings that conservatively alias this id.
+        let mut stored_spellings = self
+            .dispatch_issue_ids()?
+            .into_iter()
+            .filter(|stored| crate::pipeline_identity::same_issue(stored, issue_id))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if stored_spellings.is_empty() {
+            stored_spellings.push(issue_id.to_string());
+        }
+        let issue_placeholders = (7..7 + stored_spellings.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let sql = format!(
             "SELECT {ADMISSION_DISPATCH_COLS} FROM agent_dispatches \
-             WHERE status IN (?1, ?2, ?3, ?4, ?5) OR worktree_path=?6 \
+             WHERE status IN (?1, ?2, ?3, ?4, ?5) \
+             OR (worktree_path=?6 AND issue_id IN ({issue_placeholders})) \
              ORDER BY dispatched_at_ms DESC, id DESC"
         );
         let statuses = ADMISSION_ACTIVE_STATUSES.map(AgentDispatchStatus::as_str);
+        let mut values = statuses
+            .iter()
+            .map(|status| rusqlite::types::Value::Text((*status).to_string()))
+            .collect::<Vec<_>>();
+        values.push(rusqlite::types::Value::Text(worktree_path.to_string()));
+        values.extend(
+            stored_spellings
+                .into_iter()
+                .map(rusqlite::types::Value::Text),
+        );
         let mut stmt = self.conn().prepare(&sql)?;
-        let rows = stmt.query_map(
-            rusqlite::params![
-                statuses[0],
-                statuses[1],
-                statuses[2],
-                statuses[3],
-                statuses[4],
-                worktree_path
-            ],
-            map_admission_dispatch,
-        )?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), map_admission_dispatch)?;
         let mut out = Vec::new();
         for row in rows {
             let row = row?;
@@ -2041,7 +2085,13 @@ impl Db {
                         else {
                             continue;
                         };
-                        if row.stage.as_deref() == new.stage {
+                        if row.stage.as_deref() == new.stage
+                            && after_evidence_issue_alias_is_unambiguous(
+                                new.issue_id,
+                                &row.issue_id,
+                                &existing_issue_ids,
+                            )
+                        {
                             after_candidates.push(crate::pipeline_chunk::AfterCandidate {
                                 row: row.id,
                                 path: path.to_string(),
@@ -6261,6 +6311,34 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_terminal_with_malformed_projection_does_not_block_claim() {
+        let db = Db::open_memory().unwrap();
+        let unrelated = put_row(&db, "linear:OTHER-MALFORMED", "/wt/admission-malformed");
+        db.update_dispatch_status(unrelated, AgentDispatchStatus::Done)
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET exit_code='not-an-integer' WHERE id=?1",
+                [unrelated],
+            )
+            .unwrap();
+
+        let result = db.claim_dispatch(
+            crate::issue::NewDispatch::new(
+                "linear:THE-259-MALFORMED",
+                "/wt/admission-malformed",
+                "claude",
+            ),
+            2,
+            None,
+        );
+        assert!(
+            result.as_ref().is_ok_and(|admission| admission.is_ok()),
+            "unrelated terminal payload should not block admission: {result:?}"
+        );
+    }
+
+    #[test]
     fn duplicate_issue_dispatch_refused() {
         let db = Db::open_memory().unwrap();
         let request =
@@ -6803,6 +6881,34 @@ mod tests {
         assert!(
             result.is_ok(),
             "an aliased done prerequisite should satisfy after: {result:?}"
+        );
+    }
+
+    #[test]
+    fn after_gate_does_not_use_ambiguous_legacy_provider_evidence() {
+        let db = Db::open_memory().unwrap();
+        for issue in ["linear:THE-1094", "jira:THE-1094"] {
+            let id = put_row(&db, issue, "/wt/after-gate");
+            db.update_dispatch_status(id, AgentDispatchStatus::Done)
+                .unwrap();
+        }
+        let legacy = db
+            .put_agent_dispatch(crate::issue::NewDispatch {
+                stage: Some("code"),
+                chunk_path: Some("code/chunk-1.md"),
+                ..crate::issue::NewDispatch::new("THE-1094", "/wt/after-gate", "claude")
+            })
+            .unwrap();
+        db.update_dispatch_status(legacy, AgentDispatchStatus::Done)
+            .unwrap();
+
+        let result = after_gate_claim(&db, "code", "code/chunk-3.md", &["chunk-1"]);
+        let Err(DispatchAdmissionDecision::ScopeRefused(reason)) = result else {
+            panic!("expected provider-ambiguous prerequisite refusal, got {result:?}");
+        };
+        assert!(
+            reason.contains("after chunk-1 is not done (no code dispatch row for it)"),
+            "{reason}"
         );
     }
 
