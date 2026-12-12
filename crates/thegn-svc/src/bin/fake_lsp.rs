@@ -31,6 +31,17 @@ fn reply(out: &mut impl Write, id: &Value, result: Value) {
     );
 }
 
+fn reply_to_unhandled(out: &mut impl Write, msg: &Value) {
+    // JSON-RPC responses also carry an id, but omit method. They are not
+    // requests and must not receive a response of their own.
+    if msg.get("method").and_then(Value::as_str).is_none() {
+        return;
+    }
+    if let Some(id) = msg.get("id") {
+        reply(out, id, Value::Null);
+    }
+}
+
 fn deep_symbol_result() -> Value {
     let mut symbol = json!({
         "name": "leaf",
@@ -238,12 +249,39 @@ fn main() {
                 }
                 "shutdown" => reply(&mut out, &id.unwrap_or(Value::Null), Value::Null),
                 "exit" => break,
-                _ => {
-                    if let Some(id) = id {
-                        reply(&mut out, &id, Value::Null);
-                    }
-                }
+                _ => reply_to_unhandled(&mut out, &msg),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_without_method_is_not_replied_to() {
+        let response = json!({ "jsonrpc": "2.0", "id": 7, "result": Value::Null });
+        let mut output = Vec::new();
+
+        reply_to_unhandled(&mut output, &response);
+
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn unhandled_request_with_method_gets_null_response() {
+        let request = json!({ "jsonrpc": "2.0", "id": 7, "method": "unknown" });
+        let mut output = Vec::new();
+
+        reply_to_unhandled(&mut output, &request);
+
+        let frame = String::from_utf8(output).expect("response frame is UTF-8");
+        let (_, body) = frame
+            .split_once("\r\n\r\n")
+            .expect("response has a content-length header");
+        let response: Value = serde_json::from_str(body).expect("response body is JSON");
+        assert_eq!(response["id"], 7);
+        assert_eq!(response["result"], Value::Null);
     }
 }

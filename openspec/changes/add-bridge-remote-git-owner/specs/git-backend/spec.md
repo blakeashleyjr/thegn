@@ -12,6 +12,10 @@ Verification SHALL reject missing or released capabilities, sibling paths,
 stale/replaced generations, and an unavailable lock before Git mutation is
 dispatched. Release and bridge disconnect SHALL drop the lock.
 
+The serialized capability SHALL be a 64-character hexadecimal token.
+Deserialization SHALL apply the same validation as token construction and
+normalize accepted tokens to lowercase before they are used as owner keys.
+
 #### Scenario: Registered bridge owner
 
 - **WHEN** an authenticated bridge names its exact registered worktree
@@ -29,6 +33,12 @@ dispatched. Release and bridge disconnect SHALL drop the lock.
 - **WHEN** the bridge connection ends while holding an owner
 - **THEN** its owner record and advisory lock are released for a later bridge
   connection
+
+#### Scenario: Capability tokens are validated when received
+
+- **WHEN** a bridge request deserializes a capability token
+- **THEN** only 64-character hexadecimal tokens are accepted, and accepted
+  tokens are normalized to lowercase before lookup
 
 ### Requirement: No generic remote mutation widening
 
