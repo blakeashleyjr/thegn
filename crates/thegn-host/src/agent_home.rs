@@ -4,6 +4,7 @@
 //! `crate::agent` so call sites are unchanged.
 
 use std::path::Path;
+use std::{io, path::PathBuf};
 
 use crate::agent::default_dotfiles;
 
@@ -57,18 +58,6 @@ pub(crate) fn resolve_personal_dotfiles(
     };
     let mut dotfiles = Vec::new();
     let mut roots: Vec<String> = Vec::new();
-    let canonical_home = match home_dir.canonicalize() {
-        Ok(home) => Some(home),
-        Err(error) => {
-            tracing::debug!(
-                target: "thegn::host",
-                home = %home_dir.display(),
-                %error,
-                "cannot canonicalize host home while resolving dotfiles"
-            );
-            None
-        }
-    };
     for name in candidates {
         if !is_safe_dotfile_name(&name) {
             thegn_core::msg::warn(&format!(
@@ -76,26 +65,32 @@ pub(crate) fn resolve_personal_dotfiles(
             ));
             continue;
         }
-        let source = home_dir.join(&name);
-        // Dotfiles may intentionally link into a package store (for example
-        // home-manager); follow the link explicitly and select only files.
-        let source_allowed = match std::fs::canonicalize(&source) {
-            Ok(resolved) if std::fs::metadata(&resolved).is_ok_and(|md| md.is_file()) => {
-                dotfile_source_allowed(&resolved, canonical_home.as_deref())
+        let source = match resolve_dotfile_source(home_dir, &name) {
+            Ok(Some(source)) => source,
+            Ok(None) => continue,
+            Err(error) => {
+                warn_dotfile_source(&name, &error);
+                continue;
             }
-            Ok(_) => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => false, // Keep selected; staging reports the read failure.
         };
-        // Do not read through a symlink outside HOME or the Nix store while
-        // scanning for portability pitfalls. Staging reports the unsafe source.
-        let contents = source_allowed
-            .then(|| std::fs::read_to_string(&source).ok())
-            .flatten();
+        // Read through a handle opened beneath the canonical allowed root. The
+        // same bytes drive portability scanning; path replacement cannot
+        // redirect either operation after resolution.
+        let contents = match read_dotfile_source(&source) {
+            Ok(contents) => contents,
+            Err(error) => {
+                warn_dotfile_source(&name, &error);
+                continue;
+            }
+        };
+        let text = match std::str::from_utf8(&contents) {
+            Ok(text) => Some(text),
+            Err(_) => None,
+        };
         match home.strategy {
             ShellStrategy::Clean => {} // nothing personal under clean
             ShellStrategy::HostParity => {
-                if let Some(c) = &contents {
+                if let Some(c) = text {
                     for r in store_roots_in(c) {
                         if !roots.contains(&r) {
                             roots.push(r);
@@ -106,7 +101,7 @@ pub(crate) fn resolve_personal_dotfiles(
             }
             ShellStrategy::Portable | ShellStrategy::ToolParity => {
                 if home.portable_dotfiles_only
-                    && let Some(c) = &contents
+                    && let Some(c) = text
                 {
                     let absent: Vec<String> = scan_dotfile(&name, c, &home.tools)
                         .into_iter()
@@ -137,27 +132,74 @@ fn dotfile_source_allowed(resolved: &Path, canonical_home: Option<&Path>) -> boo
         || resolved.starts_with("/nix/store")
 }
 
-/// The host path to upload for dotfile `name`, or `None` when it must not be
-/// read: an unsafe name, an absent entry, or a symlink that resolves outside
-/// the host home and the Nix store (so a planted `~/.gitconfig -> /etc/...`
-/// link cannot ship an arbitrary host file into a sandbox).
-pub(crate) fn dotfile_upload_source(home_dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+/// A validated, canonical target path relative to its allowed root.
+struct DotfileSource {
+    root: PathBuf,
+    relative: PathBuf,
+}
+
+/// Resolve a dotfile name to an allowed root and relative path. Missing entries
+/// are ordinary; other resolution errors are returned for best-effort warnings.
+fn resolve_dotfile_source(home_dir: &Path, name: &str) -> io::Result<Option<DotfileSource>> {
     if !is_safe_dotfile_name(name) {
-        thegn_core::msg::warn(&format!(
-            "[sandbox.home] skipping unsafe dotfile path {name:?}"
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsafe dotfile name",
         ));
-        return None;
     }
     let src = home_dir.join(name);
-    let resolved = std::fs::canonicalize(&src).ok()?;
-    if !dotfile_source_allowed(&resolved, home_dir.canonicalize().ok().as_deref()) {
-        thegn_core::msg::warn(&format!(
-            "[sandbox.home] not uploading {name:?}: it resolves outside the home directory \
-             and the Nix store"
+    let resolved = match std::fs::canonicalize(&src) {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let canonical_home = home_dir.canonicalize()?;
+    if !dotfile_source_allowed(&resolved, Some(&canonical_home)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "dotfile resolves outside the home directory and Nix store",
         ));
-        return None;
     }
-    Some(src)
+    let (root, relative) = if let Ok(relative) = resolved.strip_prefix(&canonical_home) {
+        (canonical_home, relative.to_path_buf())
+    } else {
+        let nix_store = Path::new("/nix/store").canonicalize()?;
+        let Some(relative) = resolved.strip_prefix(&nix_store).ok() else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "dotfile resolves outside the home directory and Nix store",
+            ));
+        };
+        (nix_store, relative.to_path_buf())
+    };
+    Ok(Some(DotfileSource { root, relative }))
+}
+
+/// Read a validated dotfile through a regular-file handle anchored beneath the
+/// allowed root, so a replaced path cannot redirect the read after validation.
+fn read_dotfile_source(source: &DotfileSource) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let mut file = crate::platform::open_beneath::open_regular_beneath(
+        &source.root,
+        &source.relative,
+    )?;
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    Ok(contents)
+}
+
+pub(crate) fn load_dotfile(home_dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+    let Some(source) = resolve_dotfile_source(home_dir, name)? else {
+        return Ok(None);
+    };
+    read_dotfile_source(&source).map(Some)
+}
+
+pub(crate) fn warn_dotfile_source(name: &str, error: &io::Error) {
+    thegn_core::msg::warn(&format!(
+        "[sandbox.home] skipping dotfile {name:?}: source could not be read ({error})"
+    ));
 }
 
 /// Dotfile configuration names represent one item directly under HOME, never
@@ -247,13 +289,48 @@ mod tests {
         crate::platform::test_symlink(&secret, &home_dir.path().join(".gitconfig")).unwrap();
         std::fs::write(home_dir.path().join(".vimrc"), "set nu\n").unwrap();
 
-        assert_eq!(dotfile_upload_source(home_dir.path(), ".gitconfig"), None);
+        assert!(resolve_dotfile_source(home_dir.path(), ".gitconfig").is_err());
         assert_eq!(
-            dotfile_upload_source(home_dir.path(), ".vimrc"),
-            Some(home_dir.path().join(".vimrc"))
+            load_dotfile(home_dir.path(), ".vimrc").unwrap(),
+            Some(b"set nu\n".to_vec())
         );
-        assert_eq!(dotfile_upload_source(home_dir.path(), "../x"), None);
-        assert_eq!(dotfile_upload_source(home_dir.path(), ".absent"), None);
+        assert!(resolve_dotfile_source(home_dir.path(), "../x").is_err());
+        assert_eq!(load_dotfile(home_dir.path(), ".absent").unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dotfile_read_does_not_follow_entry_replaced_after_resolution() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let entry = home.path().join(".gitconfig");
+        let original = home.path().join("original");
+        let secret = outside.path().join("secret");
+        std::fs::write(&original, "safe bytes").unwrap();
+        std::fs::write(&secret, "outside secret").unwrap();
+        std::fs::rename(&original, &entry).unwrap();
+
+        let source = resolve_dotfile_source(home.path(), ".gitconfig")
+            .unwrap()
+            .unwrap();
+        std::fs::remove_file(&entry).unwrap();
+        symlink(&secret, &entry).unwrap();
+
+        assert!(read_dotfile_source(&source).is_err());
+        assert!(load_dotfile(home.path(), ".gitconfig").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dotfile_resolution_distinguishes_absence_from_symlink_loop() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(load_dotfile(home.path(), ".absent").unwrap(), None);
+        symlink(".loop", home.path().join(".loop")).unwrap();
+        assert!(load_dotfile(home.path(), ".loop").is_err());
     }
 
     #[test]

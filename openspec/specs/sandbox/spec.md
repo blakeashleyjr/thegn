@@ -1162,6 +1162,13 @@ default, over the host's generic exec channel, honoring the existing shell
 strategy knobs; personal-layer failures MUST be best-effort (warned, never
 blocking the pane).
 
+Dotfile uploads SHALL read only regular files whose resolved targets are
+confined beneath the canonical host home or `/nix/store`. Missing entries are
+skipped; resolution, confinement, and read failures SHALL be warned without
+including file contents and remain best-effort. Reads SHALL use a verified
+regular-file handle anchored beneath the allowed root so replacing a dotfile
+entry after validation cannot redirect bytes into the provider upload.
+
 #### Scenario: Agent logins ride into a host sandbox
 
 - **WHEN** a worktree provisions on a host with agents configured
