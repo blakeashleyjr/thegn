@@ -1004,13 +1004,16 @@ pub fn disk(cfg: &Config, worktree_arg: Option<String>, all: bool, json: bool) -
             .map(|w| (w.worktree, w.branch))
             .collect()
     } else {
-        let p = resolve_worktree(worktree_arg)
-            .to_string_lossy()
-            .into_owned();
-        let branch = db
-            .worktrees()
-            .ok()
-            .and_then(|ws| ws.into_iter().find(|w| w.worktree == p).map(|w| w.branch))
+        // best-effort: an unreadable store only loses the branch label.
+        let known = db.worktrees().unwrap_or_default();
+        let p = known_worktree_key(
+            &resolve_worktree(worktree_arg),
+            known.iter().map(|w| w.worktree.as_str()),
+        );
+        let branch = known
+            .into_iter()
+            .find(|w| w.worktree == p)
+            .map(|w| w.branch)
             .unwrap_or_default();
         vec![(p, branch)]
     };
@@ -1087,7 +1090,7 @@ pub fn disk(cfg: &Config, worktree_arg: Option<String>, all: bool, json: bool) -
     );
 
     let threshold = cfg.disk.warn_threshold_gb;
-    if threshold > 0 && grand > threshold * 1024 * 1024 * 1024 {
+    if exceeds_warn_threshold(grand, threshold) {
         outln!(
             "⚠ Total {} exceeds the {}G warning threshold ([disk].warn_threshold_gb).",
             disk::human(grand),
@@ -1108,11 +1111,12 @@ pub fn clean(cfg: &Config, worktree_arg: Option<String>, all: bool, force: bool)
     let targets: Vec<String> = if all {
         db.worktrees()?.into_iter().map(|w| w.worktree).collect()
     } else {
-        vec![
-            resolve_worktree(worktree_arg)
-                .to_string_lossy()
-                .into_owned(),
-        ]
+        // best-effort: an unknown store row still cleans the canonical path.
+        let known = db.worktrees().unwrap_or_default();
+        vec![known_worktree_key(
+            &resolve_worktree(worktree_arg),
+            known.iter().map(|w| w.worktree.as_str()),
+        )]
     };
 
     let mut total_reclaimed = 0u64;
@@ -1123,7 +1127,7 @@ pub fn clean(cfg: &Config, worktree_arg: Option<String>, all: bool, force: bool)
         if !p.is_dir() {
             continue;
         }
-        if !active.is_empty() && path == active {
+        if is_active_worktree(p, &active) {
             outln!("skip (active worktree): {path}");
             continue;
         }
@@ -1168,6 +1172,86 @@ pub fn clean(cfg: &Config, worktree_arg: Option<String>, all: bool, force: bool)
         anyhow::bail!("{failed} worktree(s) failed to clean");
     }
     Ok(())
+}
+
+/// Whether `[disk].warn_threshold_gb` (`0` = off) is exceeded by `total` bytes.
+/// Saturates so an absurdly large threshold never overflows.
+fn exceeds_warn_threshold(total: u64, threshold_gb: u64) -> bool {
+    threshold_gb > 0 && total > threshold_gb.saturating_mul(1024 * 1024 * 1024)
+}
+
+/// A path compared by identity: canonical when it resolves, as given otherwise.
+fn canonical_path(path: &std::path::Path) -> std::path::PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The key an explicit `--worktree` path is stored under. `--worktree .`,
+/// a trailing slash or a symlinked spelling all name the store's own row, so the
+/// cache row written (or cleared) is the one the UI reads. An unknown worktree
+/// keys by its canonical path rather than by whatever the user typed.
+fn known_worktree_key<'a>(
+    path: &std::path::Path,
+    known: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let canonical = canonical_path(path);
+    known
+        .into_iter()
+        .find(|row| canonical_path(std::path::Path::new(row)) == canonical)
+        .map_or_else(|| canonical.to_string_lossy().into_owned(), str::to_string)
+}
+
+/// Whether `path` is the active worktree named by `$THEGN_WORKTREE`, by
+/// filesystem identity rather than string spelling.
+fn is_active_worktree(path: &std::path::Path, active: &str) -> bool {
+    !active.is_empty() && canonical_path(path) == canonical_path(std::path::Path::new(active))
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn warn_threshold_does_not_overflow_on_a_huge_setting() {
+        // 20 billion GiB overflows `u64` when multiplied out unchecked.
+        assert!(!exceeds_warn_threshold(u64::MAX - 1, 20_000_000_000));
+        assert!(exceeds_warn_threshold(2 * 1024 * 1024 * 1024 + 1, 2));
+        assert!(
+            !exceeds_warn_threshold(u64::MAX, 0),
+            "0 disables the warning"
+        );
+    }
+
+    #[test]
+    fn active_worktree_matches_any_spelling_of_the_same_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let wt = temp.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let active = wt.to_string_lossy().into_owned();
+        assert!(is_active_worktree(&wt, &active));
+        assert!(is_active_worktree(&wt.join("."), &active), "dot suffix");
+        assert!(is_active_worktree(&temp.path().join("wt/../wt"), &active));
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link");
+            std::os::unix::fs::symlink(&wt, &link).unwrap();
+            assert!(is_active_worktree(&link, &active), "symlinked spelling");
+        }
+        assert!(!is_active_worktree(temp.path(), &active));
+        assert!(!is_active_worktree(&wt, ""), "no active worktree");
+    }
+
+    #[test]
+    fn explicit_worktree_keys_by_the_store_row_not_the_typed_spelling() {
+        let temp = tempfile::tempdir().unwrap();
+        let wt = temp.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let row = wt.to_string_lossy().into_owned();
+        let typed = temp.path().join("wt/../wt/.");
+        assert_eq!(known_worktree_key(&typed, [row.as_str()]), row);
+        // Unknown to the store: the canonical path, never the raw spelling.
+        let canonical = wt.canonicalize().unwrap().to_string_lossy().into_owned();
+        assert_eq!(known_worktree_key(&typed, std::iter::empty()), canonical);
+    }
 }
 
 #[cfg(test)]

@@ -84,19 +84,17 @@ pub fn run(
         Ok(())
     };
 
-    if let Some(fp) = file_path {
-        return emit_highlighted(&["diff", "--no-color", &target, "--", &fp], Some(&fp));
-    }
-
+    let git_args = diff_git_args(&target, stat, file_path.as_deref());
+    let git_args: Vec<&str> = git_args.iter().map(String::as_str).collect();
     if !stat {
-        return emit_highlighted(&["diff", "--no-color", &target], None);
+        return emit_highlighted(&git_args, file_path.as_deref());
     }
 
     // --stat: stream straight through (colors / large diffs).
     // CLI path: `thegn diff` runs synchronously, no event loop.
     #[expect(clippy::disallowed_methods)]
     let status = loc
-        .git_command(&["-c", "color.ui=always", "diff", "--stat", &target])
+        .git_command(&git_args)
         .status()
         .context("failed to run git diff --stat")?;
     // Propagate git's failure: exit non-zero so scripts/CI notice.
@@ -104,6 +102,23 @@ pub fn run(
         bail!("git diff --stat failed");
     }
     Ok(())
+}
+
+/// The `git` argv for the diff: a colored `--stat` summary or the plain diff the
+/// highlighter reads, limited to `file` when one is given. `--stat` stays a
+/// summary even with `--file`, so the pair asks for that file's stat line.
+fn diff_git_args(target: &str, stat: bool, file: Option<&str>) -> Vec<String> {
+    let head: &[&str] = if stat {
+        &["-c", "color.ui=always", "diff", "--stat"]
+    } else {
+        &["diff", "--no-color"]
+    };
+    let mut args: Vec<String> = head.iter().map(|arg| (*arg).to_string()).collect();
+    args.push(target.to_string());
+    if let Some(file) = file {
+        args.extend(["--".to_string(), file.to_string()]);
+    }
+    args
 }
 
 pub(crate) fn resolve_target(loc: &GitLoc, base: &str) -> Result<String> {
@@ -177,7 +192,7 @@ pub(crate) fn default_branch_checked(loc: &GitLoc) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_branch_checked, git_exit_is_one, resolve_target};
+    use super::{default_branch_checked, diff_git_args, git_exit_is_one, resolve_target};
     use std::path::Path;
     use thegn_core::git_run::{GitOutcome, GitTextError};
     use thegn_core::remote::GitLoc;
@@ -312,6 +327,34 @@ mod tests {
         assert!(matches!(result, Err(error)
             if error.to_string().contains("merge-base")
                 && error.to_string().contains("Connection refused")));
+    }
+
+    #[test]
+    fn stat_with_a_file_stays_a_summary_of_that_file() {
+        assert_eq!(
+            diff_git_args("abc123", true, Some("src/lib.rs")),
+            [
+                "-c",
+                "color.ui=always",
+                "diff",
+                "--stat",
+                "abc123",
+                "--",
+                "src/lib.rs"
+            ]
+        );
+        assert_eq!(
+            diff_git_args("abc123", true, None),
+            ["-c", "color.ui=always", "diff", "--stat", "abc123"]
+        );
+        assert_eq!(
+            diff_git_args("abc123", false, Some("-odd name")),
+            ["diff", "--no-color", "abc123", "--", "-odd name"]
+        );
+        assert_eq!(
+            diff_git_args("HEAD", false, None),
+            ["diff", "--no-color", "HEAD"]
+        );
     }
 
     #[test]

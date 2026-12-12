@@ -168,11 +168,35 @@ fn ensure_bin(cfg: &Config) -> Result<String> {
 /// never runs on the compositor event loop, so exec-replacing is safe here.
 #[cfg(unix)]
 fn exec_replace(argv: Vec<String>) -> Result<()> {
+    use anyhow::Context;
     use std::os::unix::process::CommandExt;
-    let mut cmd = std::process::Command::new(&argv[0]);
-    cmd.args(&argv[1..]);
-    // `exec` only returns on failure.
-    Err(cmd.exec().into())
+    let Some((program, args)) = argv.split_first() else {
+        bail!("debugger launch plan is empty");
+    };
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    // `exec` only returns on failure. Name the binary: a stale override or a
+    // vanished PATH entry otherwise surfaces as a bare "No such file".
+    Err(cmd.exec()).with_context(|| format!("failed to start debugger {program}"))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::exec_replace;
+
+    #[test]
+    fn exec_failure_names_the_debugger_binary() {
+        let missing = "/nonexistent/build-host-1/bs";
+        let error = exec_replace(vec![missing.into(), "-p".into(), "1".into()])
+            .expect_err("a missing binary cannot exec");
+        let shown = format!("{error:#}");
+        assert!(shown.contains(missing), "{shown}");
+    }
+
+    #[test]
+    fn empty_launch_plan_is_an_error_not_a_panic() {
+        assert!(exec_replace(Vec::new()).is_err());
+    }
 }
 
 #[cfg(not(unix))]
