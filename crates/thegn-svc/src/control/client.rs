@@ -821,8 +821,8 @@ impl ControlClient {
     /// ([`ControlBoundError`]), an over-cap response, or a non-2xx status
     /// ([`ControlRequestError`]; redirects are refused).
     pub async fn call_raw(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-        // A `/wait` route is a long-poll; derive its budget from the body.
-        let deadline = if path.ends_with("/wait") {
+        // `sessions.wait` is a long-poll; derive its budget from the body.
+        let deadline = if is_session_wait_route(method, path) {
             wait_deadline(body.as_ref().and_then(|b| b.get("timeout_ms")?.as_i64()))
         } else {
             Deadline::Long
@@ -979,7 +979,7 @@ impl ControlClient {
     /// payload is not valid base64.
     pub async fn snapshot(&self, session: &str) -> Result<(u64, u16, u16, Vec<u8>)> {
         let v = self
-            .request_long("GET", &format!("/v1/sessions/{session}/snapshot"), None)
+            .request_long("GET", &session_path(session, "/snapshot")?, None)
             .await?;
         let returned_session = required_field(&v, "session")?
             .as_str()
@@ -1026,7 +1026,7 @@ impl ControlClient {
         // (up to the input-hold cap), so it gets the long deadline, not the default.
         self.request_long(
             "POST",
-            &format!("/v1/sessions/{session}/input"),
+            &session_path(session, "/input")?,
             Some(json!({ "b64": b64, "enter": enter })),
         )
         .await
@@ -1043,7 +1043,7 @@ impl ControlClient {
     pub async fn resize(&self, session: &str, rows: u16, cols: u16) -> Result<()> {
         self.request(
             "POST",
-            &format!("/v1/sessions/{session}/resize"),
+            &session_path(session, "/resize")?,
             Some(json!({ "rows": rows, "cols": cols })),
         )
         .await
@@ -1070,7 +1070,7 @@ impl ControlClient {
         // client allows the caller's timeout plus a grace period.
         self.request_with(
             "POST",
-            &format!("/v1/sessions/{session}/wait"),
+            &session_path(session, "/wait")?,
             Some(json!({ "condition": condition, "timeout_ms": timeout_ms })),
             wait_deadline(timeout_ms),
         )
@@ -1089,7 +1089,7 @@ impl ControlClient {
         let v = self
             .request_long(
                 "POST",
-                &format!("/v1/sessions/{session}/split"),
+                &session_path(session, "/split")?,
                 Some(json!({ "dir": dir, "argv": argv })),
             )
             .await?;
@@ -1109,7 +1109,7 @@ impl ControlClient {
         let v = self
             .request(
                 "POST",
-                &format!("/v1/sessions/{session}/record"),
+                &session_path(session, "/record")?,
                 Some(json!({ "op": op })),
             )
             .await?;
@@ -1126,7 +1126,7 @@ impl ControlClient {
     pub async fn detach(&self, session: &str, client_id: &str) -> Result<()> {
         self.request(
             "POST",
-            &format!("/v1/sessions/{session}/detach"),
+            &session_path(session, "/detach")?,
             Some(json!({ "client_id": client_id })),
         )
         .await
@@ -1141,7 +1141,7 @@ impl ControlClient {
     /// ([`ControlBoundError`]), an over-cap response, or a non-2xx status
     /// ([`ControlRequestError`]; redirects are refused).
     pub async fn kill(&self, session: &str) -> Result<()> {
-        self.request_long("DELETE", &format!("/v1/sessions/{session}"), None)
+        self.request_long("DELETE", &session_path(session, "")?, None)
             .await
             .map(|_| ())
     }
@@ -1884,7 +1884,9 @@ impl ControlClient {
         include_history: bool,
     ) -> Result<AttachStream> {
         let path = format!(
-            "/v1/sessions/{session}/attach?client_id={client_id}&rows={rows}&cols={cols}&observer={observer}&history={include_history}"
+            "{}?client_id={}&rows={rows}&cols={cols}&observer={observer}&history={include_history}",
+            session_path(session, "/attach")?,
+            percent_encode(client_id),
         );
         let (host, token, uri) = match &self.addr {
             ControlAddr::Unix(_) => (
@@ -2055,6 +2057,32 @@ fn percent_encode(value: &str) -> String {
         }
     }
     out
+}
+
+/// Whether `method path` is exactly the `sessions.wait` route
+/// (`POST /v1/sessions/{s}/wait`). Matching only a `/wait` suffix would also
+/// treat `DELETE /v1/sessions/wait` (killing a session named `wait`) as an
+/// unbounded long-poll.
+fn is_session_wait_route(method: &str, path: &str) -> bool {
+    method.eq_ignore_ascii_case("POST")
+        && path
+            .strip_prefix("/v1/sessions/")
+            .and_then(|rest| rest.strip_suffix("/wait"))
+            .is_some_and(|session| !session.is_empty() && !session.contains(['/', '?', '#']))
+}
+
+/// `/v1/sessions/{session}{suffix}` with `session` encoded as exactly one
+/// path segment, matching the catalog client's `routes::fill_path`. Empty and
+/// exact dot segments are refused: URL implementations normalize `..` even
+/// when the rest of the segment is encoded, so they could address a
+/// different route than the session one.
+fn session_path(session: &str, suffix: &str) -> Result<String> {
+    anyhow::ensure!(!session.is_empty(), "session id must not be empty");
+    anyhow::ensure!(
+        session != "." && session != "..",
+        "session id must not be a dot segment"
+    );
+    Ok(format!("/v1/sessions/{}{suffix}", percent_encode(session)))
 }
 
 fn with_repo_query(mut path: String, repo: Option<&str>) -> String {
@@ -4783,6 +4811,59 @@ mod tests {
         assert!(encoded_issue_path(&format!("plugin:demo:{}", "x".repeat(500)), "").is_err());
     }
 
+    /// Accept one connection, answer 200 `{}` and return its request line.
+    async fn capture_request_line() -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "client closed before request head");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await
+                .unwrap();
+            let head = String::from_utf8_lossy(&buf).into_owned();
+            head.lines().next().unwrap_or_default().to_owned()
+        });
+        (addr, task)
+    }
+
+    #[tokio::test]
+    async fn session_ids_are_one_encoded_path_segment_on_both_http_transports() {
+        for origin in [false, true] {
+            let (addr, task) = capture_request_line().await;
+            let [tcp, http] = clients(addr);
+            let client = if origin { http } else { tcp };
+            client.kill("a/../../worktrees?x=1#f").await.unwrap();
+            assert_eq!(
+                task.await.unwrap(),
+                "DELETE /v1/sessions/a%2F..%2F..%2Fworktrees%3Fx%3D1%23f HTTP/1.1",
+                "origin={origin}"
+            );
+        }
+        let client = ControlClient::new(ControlAddr::Tcp {
+            addr: "127.0.0.1:9".into(),
+            token: "t".into(),
+        });
+        for bad in ["", ".", ".."] {
+            let error = client.kill(bad).await.unwrap_err().to_string();
+            assert!(error.contains("session id"), "{bad:?}: {error}");
+        }
+        assert_eq!(
+            session_path("s 1", "/attach").unwrap(),
+            "/v1/sessions/s%201/attach"
+        );
+    }
+
     // ---- THE-273: deadlines and response-size bounds ----
 
     fn tiny_limits() -> ControlLimits {
@@ -4851,6 +4932,30 @@ mod tests {
             let err = client.health().await.unwrap_err();
             assert_eq!(bound_of(&err), Some(ControlBoundError::RequestTimeout));
         }
+    }
+
+    #[tokio::test]
+    async fn call_raw_bounds_routes_that_merely_end_in_wait() {
+        assert!(is_session_wait_route("POST", "/v1/sessions/s1/wait"));
+        assert!(!is_session_wait_route("DELETE", "/v1/sessions/wait"));
+        assert!(!is_session_wait_route("GET", "/v1/issues/wait"));
+        assert!(!is_session_wait_route("POST", "/v1/sessions/a/b/wait"));
+        // A session literally named `wait` is killed under the long deadline,
+        // not an unbounded long-poll.
+        let addr = raw_server(|stream| async move {
+            let _stream = stream;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        })
+        .await;
+        let client = clients(addr)[0].clone().with_limits(tiny_limits());
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.call_raw("DELETE", "/v1/sessions/wait", None),
+        )
+        .await
+        .expect("call_raw must not be unbounded")
+        .unwrap_err();
+        assert_eq!(bound_of(&err), Some(ControlBoundError::RequestTimeout));
     }
 
     #[tokio::test]
