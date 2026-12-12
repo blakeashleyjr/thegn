@@ -1237,17 +1237,29 @@ const MAX_DOTENV_BYTES: u64 = 1 << 20;
 
 /// Read a worktree `.env` only when it is a regular file within
 /// `MAX_DOTENV_BYTES`. The file comes from the repository, so a FIFO (whose
-/// open would block) or a symlink to a device (an endless read) is skipped. The
-/// open is non-blocking and the type is checked on the opened handle, so the
-/// path cannot be swapped between the check and the read.
+/// open would block) or any final symlink is skipped. The open is non-blocking
+/// and the type is checked on the opened handle, so the path cannot be swapped
+/// between the check and the read.
 fn read_dotenv(path: &std::path::Path) -> Option<String> {
     use std::io::Read as _;
+    let path_metadata = std::fs::symlink_metadata(path).ok()?;
+    if path_metadata.file_type().is_symlink() {
+        return None;
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+        options.custom_flags(
+            nix::fcntl::OFlag::O_NONBLOCK.bits() | nix::fcntl::OFlag::O_NOFOLLOW.bits(),
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path).ok()?;
     let metadata = file.metadata().ok()?;
@@ -2390,7 +2402,7 @@ mod tests {
     }
 
     /// Regression: `.env` was read with `read_to_string` before the allow-list
-    /// check, so a repo-committed FIFO (or a symlink to `/dev/zero`) hung or
+    /// check, so a locally created FIFO (or a symlink to `/dev/zero`) hung or
     /// exhausted memory on every launch in that worktree.
     #[cfg(unix)]
     #[test]
@@ -2431,6 +2443,33 @@ mod tests {
         allow_dotenv(&db, &env.to_string_lossy(), &content).unwrap();
         let r = compose(&cfg, &db, &wt, None, None);
         assert_eq!(get(&r.overrides, "BIG"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allowlisted_dotenv_symlink_to_regular_file_is_skipped() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let wt = root.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let target = root.path().join("ordinary.env");
+        let content = "EDITOR=vim\n";
+        std::fs::write(&target, content).unwrap();
+        let env = wt.join(".env");
+        symlink(&target, &env).unwrap();
+
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        let mut b = bundle_with_env(&[]);
+        b.dotenv = true;
+        cfg.bundle.insert("work".into(), b);
+        let wt = wt.to_string_lossy().into_owned();
+        set_active(&db, Bind::Global, &wt, None, "work").unwrap();
+        allow_dotenv(&db, &env.to_string_lossy(), content).unwrap();
+
+        let resolved = compose(&cfg, &db, &wt, None, None);
+        assert_eq!(get(&resolved.overrides, "EDITOR"), None);
     }
 
     #[test]

@@ -35,12 +35,12 @@ A worktree `.env` SHALL load only when explicitly opted in and allowlisted by co
 - **WHEN** an allowlisted `.env` defines `FOO` and `SECRET_KEY`
 - **THEN** `FOO` fills only an unset gap and `SECRET_KEY` is filtered out
 
-#### Scenario: A .env that is not a small regular file is skipped
+#### Scenario: A .env that is not a bounded regular file is skipped
 
-- **WHEN** the worktree `.env` is a FIFO, a device (directly or through a
-  symlink), or larger than 1 MiB
-- **THEN** it is not read past that check, contributes no keys, and the
-  launch does not block
+- **WHEN** the worktree `.env` is a FIFO, a device, a final symlink, or larger
+  than 1 MiB
+- **THEN** it is not read, contributes no keys, and opening a FIFO does not
+  block the launch
 
 ### Requirement: Secrets resolve at launch and are never persisted
 
