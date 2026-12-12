@@ -48,9 +48,10 @@ provider) appear in the panel's **system → environments** section — `↵`
 token (the outcome pops as a toast and is logged), `n` opens the add
 wizard (on the stable channel it offers `local`, `ssh`, `sprites` and `vercel`;
 the other kinds appear on the dev channel), and `x`
-removes it after a confirm (removal also forgets the stored token; if the
-keyring or secrets file refuses, the status line says the token may remain and
-names `thegn secret rm <name>`). The
+removes it after a confirm (removal also attempts to forget the stored token;
+if the keyring or secrets file refuses or times out, a toast says the token may
+remain and shows a quoted retry command such as
+`thegn secret rm -- 'team dev'`; backend details are in System ▸ Logs). The
 selected env expands into labelled rows: placement and provider, health and
 last check, what it is used for (this worktree and its jobs), target, data
 mode, sandbox overlay, failover, and the token state in words (`present` or

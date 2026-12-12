@@ -751,10 +751,20 @@ impl PaneEmulator for AlacrittyEmulator {
     }
 
     fn scroll_up(&mut self, n: usize) {
-        // Saturate in usize: `n as isize` wraps huge requests negative, which
-        // would scroll the wrong way (or overflow on negation).
-        let n_i32 = i32::try_from(n).unwrap_or(i32::MAX);
-        self.term.lock().scroll_display(Scroll::Delta(n_i32));
+        // Delta is added to `display_offset as i32` before Alacritty clamps it.
+        // A large request must therefore go directly to Top instead of adding
+        // a saturated i32 to a non-zero offset (which can overflow).
+        let mut term = self.term.lock();
+        let grid = term.grid();
+        let offset = grid.display_offset();
+        let remaining = grid.history_size().saturating_sub(offset);
+        if n >= remaining {
+            term.scroll_display(Scroll::Top);
+        } else {
+            let safe_delta = i32::MAX.saturating_sub(offset as i32);
+            let n_i32 = i32::try_from(n).unwrap_or(i32::MAX).min(safe_delta);
+            term.scroll_display(Scroll::Delta(n_i32));
+        }
     }
 
     fn scroll_down(&mut self, n: usize) {
@@ -1239,6 +1249,15 @@ mod tests {
             0,
             "scroll_down(MAX) returns to the live tail"
         );
+        e.scroll_up(1);
+        e.scroll_up(usize::MAX);
+        assert_eq!(e.scrollback(), e.term.lock().grid().history_size());
+        assert_eq!(
+            e.row_text(0).unwrap_or_default().trim_end(),
+            "line1",
+            "a huge request from partway into history reaches its oldest row"
+        );
+        e.scroll_reset();
         e.scroll_up(1);
         e.scroll_down(1 << (usize::BITS - 1));
         assert_eq!(e.scrollback(), 0, "no negation overflow on the sign bit");

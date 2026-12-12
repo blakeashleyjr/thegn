@@ -251,7 +251,7 @@ pub(crate) fn mosh_server_hint(reason: &str) -> Option<&'static str> {
     )
 }
 
-/// [`remedy_text`] plus a `mosh-server` install hint when the halt reason names it.
+/// remedy_text plus a `mosh-server` install hint when the halt reason names it.
 pub(crate) fn remedy_text_for(class: HaltClass, env_name: &str, reason: &str) -> String {
     let base = remedy_text(class, env_name);
     match mosh_server_hint(reason) {

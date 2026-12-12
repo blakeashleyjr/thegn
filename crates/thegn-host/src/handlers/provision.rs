@@ -519,6 +519,10 @@ fn ssh_no_runtime_halt_body(halt: &crate::agent::SandboxHalt) -> String {
 }
 
 pub(crate) fn sandbox_halt_overlay(halt: &crate::agent::SandboxHalt) -> MenuOverlay {
+    let halt_class = crate::env_halt::classify_halt(&halt.placement, &halt.reason);
+    let env_repair = (halt_class == crate::env_halt::HaltClass::UndefinedEnv).then(|| {
+        crate::env_halt::remedy_text_for(halt_class, &halt.env_name, &halt.reason)
+    });
     if halt.sealed_home {
         let title = format!("⚠ {} unavailable", halt.placement);
         return menu::sandbox_halt_menu(title, sealed_halt_body(halt));
@@ -552,20 +556,36 @@ pub(crate) fn sandbox_halt_overlay(halt: &crate::agent::SandboxHalt) -> MenuOver
     if halt.ask {
         // `failover = "ask"`: surface the real cause and offer an explicit host
         // escape hatch beside the retry — the pane is NOT silently degraded.
-        let body = format!(
-            "{} — [r] retry the bring-up, or [h] run this worktree on the host for \
-             now (you'll see it's degraded in the sidebar). Set `failover = \"auto\"` \
-             under [env.{}] / [sandbox] to skip this prompt.",
-            halt.reason, halt.env_name
-        );
+        let body = match env_repair {
+            Some(repair) => format!(
+                "{} — {}; [r] retry the bring-up, or [h] run this worktree on the host for \
+                 now (you'll see it's degraded in the sidebar). Set `failover = \"auto\"` \
+                 under [env.{}] / [sandbox] to skip this prompt.",
+                halt.reason, repair, halt.env_name
+            ),
+            None => format!(
+                "{} — [r] retry the bring-up, or [h] run this worktree on the host for \
+                 now (you'll see it's degraded in the sidebar). Set `failover = \"auto\"` \
+                 under [env.{}] / [sandbox] to skip this prompt.",
+                halt.reason, halt.env_name
+            ),
+        };
         return menu::sandbox_ask_menu(title, body);
     }
-    let body = format!(
-        "{} — failover is off, so thegn won't drop to the host. Fix the env \
-         (e.g. set its token) then retry, or set `failover = \"ask\"`/`\"auto\"` under \
-         [env.{}] / [sandbox] to allow a host fallback.",
-        halt.reason, halt.env_name
-    );
+    let body = match env_repair {
+        Some(repair) => format!(
+            "{} — failover is off, so thegn won't drop to the host. {} then retry, \
+             or set `failover = \"ask\"`/`\"auto\"` under \
+             [env.{}] / [sandbox] to allow a host fallback.",
+            halt.reason, repair, halt.env_name
+        ),
+        None => format!(
+            "{} — failover is off, so thegn won't drop to the host. Fix the env \
+             (e.g. set its token) then retry, or set `failover = \"ask\"`/`\"auto\"` under \
+             [env.{}] / [sandbox] to allow a host fallback.",
+            halt.reason, halt.env_name
+        ),
+    };
     menu::sandbox_halt_menu(title, body)
 }
 
@@ -3100,6 +3120,36 @@ mod tests {
                     && item.choice == menu::MenuChoice::SandboxRunOnHost),
             "the remote halt offers the same one-key run-without-sandbox as the local one"
         );
+    }
+
+    #[test]
+    fn undefined_env_halt_overlay_shows_env_repair_and_keeps_each_variant_choices() {
+        for ask in [false, true] {
+            let halt = crate::agent::SandboxHalt {
+                env_name: "box".into(),
+                placement: "env box".into(),
+                reason: crate::env_halt::unresolved_env_reason("box", false),
+                ask,
+                dormant: None,
+                sealed_home: false,
+            };
+            let overlay = sandbox_halt_overlay(&halt);
+            let body = overlay.body().unwrap_or_default();
+            assert!(body.contains("thegn env create box"), "{body}");
+            assert!(!body.contains("set its token"), "{body}");
+            let choices = overlay
+                .items()
+                .iter()
+                .map(|item| item.choice.clone())
+                .collect::<Vec<_>>();
+            assert!(choices.contains(&menu::MenuChoice::SandboxRetry), "{choices:?}");
+            assert!(choices.contains(&menu::MenuChoice::Dismiss), "{choices:?}");
+            assert_eq!(
+                choices.contains(&menu::MenuChoice::SandboxRunOnHost),
+                ask,
+                "ask mode retains its explicit host choice"
+            );
+        }
     }
 
     #[test]
