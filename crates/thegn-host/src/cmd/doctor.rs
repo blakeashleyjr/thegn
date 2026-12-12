@@ -1020,9 +1020,9 @@ struct LiveSliceCaps {
     memory_high: Option<String>,
 }
 
-/// Read the live slice properties. `None` when there is no systemd user manager,
-/// no `systemctl`, or the unit does not exist — best-effort, never a failure:
-/// doctor reports what it can observe and stays silent about what it cannot.
+/// Read the live slice properties. `None` when the probe fails, the output is
+/// incomplete, or no usable properties are returned — best-effort, never a
+/// failure: doctor reports what it can observe and stays silent about what it cannot.
 // off-loop: doctor is a synchronous CLI verb
 fn live_slice_caps() -> Option<LiveSliceCaps> {
     let mut command = std::process::Command::new("systemctl");
@@ -1045,7 +1045,11 @@ fn live_slice_caps() -> Option<LiveSliceCaps> {
 /// cost doctor a few seconds and an "unreadable" line, not hang it.
 fn live_slice_caps_from(command: std::process::Command) -> Option<LiveSliceCaps> {
     let run = doctor_probe(command);
-    if !(run.success() && run.group == thegn_proc::GroupState::Drained && run.stdout.eof) {
+    if !(run.success()
+        && run.group == thegn_proc::GroupState::Drained
+        && run.stdout.eof
+        && !run.stdout.truncated)
+    {
         return None;
     }
     let text = String::from_utf8_lossy(&run.stdout.bytes);
@@ -4062,14 +4066,10 @@ fn reaper_hold_lines(holds: &[ReaperHold]) -> Vec<String> {
     }
     for (kind, age, message) in holds {
         out.push(format!(
-            "  {kind:<10} {:>4} ago  {}",
+            "  {:<10} {:>4} ago  {}",
+            thegn_core::terminal_text::display_text(kind),
             thegn_core::util::age_secs(*age),
-            // Not just CR/LF: the message names provider resources, and an
-            // ESC or other control byte in one would reach the terminal.
-            message
-                .chars()
-                .map(|ch| if ch.is_control() { ' ' } else { ch })
-                .collect::<String>()
+            thegn_core::terminal_text::display_text(message),
         ));
     }
     out
@@ -4166,7 +4166,8 @@ pub fn run(
         report["worktree_sandbox_pins"] = pins::json(&pins::collect(cfg).0);
         report["stage_worker"] = stage_worker_json(cfg);
         report["reaper_holds"] = reaper_holds_json(&reaper_holds());
-        outln!("{}", serde_json::to_string_pretty(&report)?);
+        let json = serde_json::to_string_pretty(&report)?;
+        outln!("{}", thegn_core::pipeline_report::json_terminal_safe(&json));
         if strict_failed {
             strict_result(&report["strict"])?;
         }
@@ -5186,12 +5187,17 @@ fn runtime_probe_from_word(word: &str) -> RuntimeProbe {
     }
 }
 
-/// Whether `ssh -O check` (or a stand-in in tests) succeeds within the doctor
-/// probe bound. A wedged or stopped master still accepts the connection on its
-/// socket and never replies, so an unbounded wait hangs `thegn doctor`; a probe
-/// that times out counts as not alive.
-fn control_master_answers(command: std::process::Command) -> bool {
-    doctor_probe(command).success()
+/// Status for `ssh -O check` (or a stand-in in tests), preserving timeouts as
+/// unknown rather than claiming that the socket is stale and will be cleared.
+fn control_master_check_status(command: std::process::Command) -> &'static str {
+    let run = doctor_probe(command);
+    if run.success() {
+        "  (ControlMaster alive)"
+    } else if matches!(&run.end, thegn_proc::End::TimedOut) {
+        "  (ControlMaster check timed out — status unknown)"
+    } else {
+        "  (ControlMaster socket STALE — cleared on next connect)"
+    }
 }
 
 /// One-word ControlMaster status for an ssh host: is a multiplex socket on
@@ -5215,11 +5221,7 @@ fn master_status(placement: &thegn_core::placement::Placement) -> String {
         .arg("-o")
         .arg(format!("ControlPath={}", sock.display()))
         .args(["-O", "check", &p.host]);
-    if control_master_answers(command) {
-        "  (ControlMaster alive)".into()
-    } else {
-        "  (ControlMaster socket STALE — cleared on next connect)".into()
-    }
+    control_master_check_status(command).into()
 }
 
 fn remote_sandbox_json(cfg: &Config) -> serde_json::Value {
@@ -7798,7 +7800,7 @@ fn memory_cap_summary(
 fn slice_live_report(configured_cpu: Option<&str>, configured_mem: Option<&str>) {
     let unit = thegn_core::sandbox_cpucap::CPU_SLICE;
     let Some(live) = live_slice_caps() else {
-        outln!("  slice live    (not readable — no systemd user manager)");
+        outln!("  slice live    (not readable — user manager or slice properties unavailable)");
         return;
     };
     let shown = |v: Option<&str>| v.unwrap_or("unset").to_string();
@@ -8689,31 +8691,49 @@ mod tests {
     }
 
     #[test]
-    fn reaper_hold_lines_strip_terminal_control_characters() {
+    fn reaper_hold_text_and_json_are_terminal_safe_and_json_keeps_values() {
         let holds: Vec<ReaperHold> = vec![(
-            "fly".into(),
+            "fly\u{9b}\u{202e}".into(),
             60,
-            "kept \u{1b}]0;owned\u{7}box-1\u{1b}[2J\tand\nbox-2\u{9b}".into(),
+            "kept \u{1b}]0;owned\u{7}box-1\u{1b}[2J\tand\nbox-2\u{9b}\u{2066}".into(),
         )];
         let lines = reaper_hold_lines(&holds);
         assert!(
-            !lines[1].chars().any(char::is_control),
-            "control characters reached the terminal: {:?}",
+            lines[1]
+                .chars()
+                .all(|ch| !thegn_core::terminal_text::is_terminal_sensitive(ch)),
+            "terminal-sensitive characters reached text output: {:?}",
             lines[1]
         );
         assert!(lines[1].contains("box-1") && lines[1].contains("box-2"));
+
+        let rows = reaper_holds_json(&holds);
+        let raw_json = serde_json::to_string(&rows).expect("serialize JSON fixture");
+        let safe_json = thegn_core::pipeline_report::json_terminal_safe(&raw_json);
+        assert!(safe_json.chars().all(|ch| {
+            !thegn_core::terminal_text::is_terminal_sensitive(ch)
+        }));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&safe_json).expect("parse safe JSON"),
+            rows,
+            "JSON escaping must preserve decoded field values"
+        );
     }
 
     #[test]
-    fn control_master_probe_is_bounded_and_reports_a_hung_master_as_not_alive() {
-        let mut ok = std::process::Command::new("sh");
-        ok.args(["-c", "exit 0"]);
-        assert!(control_master_answers(ok));
+    fn control_master_probe_is_bounded_and_reports_a_hung_master_as_unknown() {
+        let Some(ok) = crate::platform::gate_test_shell("exit 0") else {
+            return;
+        };
+        assert_eq!(control_master_check_status(ok), "  (ControlMaster alive)");
 
-        let mut hung = std::process::Command::new("sh");
-        hung.args(["-c", "sleep 60"]);
+        let Some(hung) = crate::platform::gate_test_shell("sleep 60") else {
+            return;
+        };
         let started = std::time::Instant::now();
-        assert!(!control_master_answers(hung));
+        let status = control_master_check_status(hung);
+        assert!(status.contains("timed out") && status.contains("status unknown"));
+        assert!(!status.contains("cleared on next connect"));
         assert!(
             started.elapsed() < DOCTOR_PROBE_TIMEOUT + std::time::Duration::from_secs(5),
             "ssh -O check probe was not bounded: {:?}",
@@ -8722,23 +8742,32 @@ mod tests {
     }
 
     #[test]
-    fn live_slice_caps_parse_systemctl_output_and_bound_a_hung_manager() {
-        let mut ok = std::process::Command::new("sh");
-        ok.args([
-            "-c",
+    fn live_slice_caps_parse_systemctl_output_reject_incomplete_and_bound_hung_manager() {
+        let Some(ok) = crate::platform::gate_test_shell(
             "printf 'CPUQuotaPerSecUSec=6s\\nCPUWeight=[not set]\\nMemoryHigh=60129542144\\n'",
-        ]);
+        ) else {
+            return;
+        };
         let live = live_slice_caps_from(ok).expect("parsed");
         assert_eq!(live.cpu_quota.as_deref(), Some("600%"));
         assert_eq!(live.cpu_weight, None);
         assert_eq!(live.memory_high.as_deref(), Some("56G"));
 
-        let mut failed = std::process::Command::new("sh");
-        failed.args(["-c", "exit 1"]);
+        let Some(failed) = crate::platform::gate_test_shell("exit 1") else {
+            return;
+        };
         assert!(live_slice_caps_from(failed).is_none());
 
-        let mut hung = std::process::Command::new("sh");
-        hung.args(["-c", "sleep 60"]);
+        let Some(capped) = crate::platform::gate_test_shell(
+            "printf 'CPUQuotaPerSecUSec=6s\\n'; printf '%5000s' x",
+        ) else {
+            return;
+        };
+        assert!(live_slice_caps_from(capped).is_none());
+
+        let Some(hung) = crate::platform::gate_test_shell("sleep 60") else {
+            return;
+        };
         let started = std::time::Instant::now();
         assert!(live_slice_caps_from(hung).is_none());
         assert!(
