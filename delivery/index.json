@@ -302,15 +302,19 @@
     },
     {
       "change": "add-launch-admission",
-      "lifecycle": "proposed",
-      "disposition": "strategic-unstarted",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
       "owners": [
         {
           "issue": "THE-2080",
           "project": "Sandbox & Remote 00: Shared contracts"
+        },
+        {
+          "issue": "THE-3027",
+          "project": "Sandbox & Remote 05: macOS"
         }
       ],
-      "summary": "Launch admission contract for the sandbox + remote programme; authored in W0, implemented by WS02-P5 items."
+      "summary": "Launch admission contract, including Seatbelt host self-test, pane refusal, doctor evidence, verification and channel gating; runtime acceptance and owner-Mac verification remain open."
     },
     {
       "change": "add-lead-headless-producers",
