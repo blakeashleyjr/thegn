@@ -763,7 +763,8 @@ admission and MUST refuse unknown dirty state or changed local Git identity.
 #### Scenario: An operation is in progress in the worktree
 
 - **WHEN** a selected worktree has `MERGE_HEAD`, `CHERRY_PICK_HEAD` or
-  `REVERT_HEAD`, even with every conflict resolved and staged
+  `REVERT_HEAD`, including a clean worktree left by `merge --no-commit -s ours`
+  or an operation whose conflicts are resolved and staged
 - **THEN** the snapshot refuses and leaves HEAD, the index and the in-progress
   operation untouched rather than committing (and so concluding) it.
 
