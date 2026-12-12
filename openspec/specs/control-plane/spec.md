@@ -185,6 +185,15 @@ remain discoverable through the catalog or generated schemas.
 - **WHEN** a client attempts to pair with a revoked or expired pairing token
 - **THEN** the attach is refused and no session access is granted
 
+#### Scenario: A redeemer cannot claim a host-reserved label
+
+- **WHEN** a client redeems a pairing code with a device label the host
+  reserves for credentials it mints itself (`lead`, `lead:…`,
+  `route-to-host:…`), or with a label over 128 bytes or carrying a control
+  character
+- **THEN** the redeem is refused as a bad request before the code is
+  consumed, and no token with that label exists
+
 ### Requirement: Persistent relay keeps remote sessions alive across disconnect
 
 When the last client detaches, the daemon SHALL open a lease (recorded in `session_leases`) that keeps the PTY and emulator state warm instead of tearing it down; a client reconnecting within the lease MUST resume the same session state. The default lease policy SHALL be never-reap (`lease_grace_secs = 0` means an infinite lease), so a detached session lives until explicitly killed or the machine restarts; a non-zero `lease_grace_secs` restores the grace-period behavior where expiry reaps the PTY. All lease bookkeeping happens off-loop and MUST NOT add a polling timeout to the event loop.

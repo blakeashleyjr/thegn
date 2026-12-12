@@ -4482,3 +4482,154 @@ async fn the_default_confined_open_fails_closed() {
             .contains(thegn_core::lead_confine::REFUSAL_PREFIX)
     );
 }
+
+fn pair_request(code: &str, label: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/pair")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({ "code": code, "label": label }).to_string(),
+        ))
+        .unwrap()
+}
+
+/// HUNT-svc-10: a pairing redeemer chose its own token label, so a `read`
+/// code holder could call itself `lead` and be treated as the Lead (e.g. to
+/// read `[lead] mcp_profile` secrets via `mcp_proxy.profile_env`). Reserved
+/// labels are refused before the code is consumed, so the code still works.
+#[tokio::test]
+async fn pair_refuses_host_reserved_labels_without_burning_the_code() {
+    let r = rig(false);
+    let code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    {
+        use thegn_core::store::ControlStore;
+        r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+    }
+    let long = "x".repeat(129);
+    for label in [
+        "lead",
+        "lead:g/0",
+        "route-to-host:{\"worktree\":\"/w\"}",
+        "phone\nforged audit line",
+        long.as_str(),
+    ] {
+        let res = router(r.state.clone())
+            .oneshot(pair_request(&code.token, label))
+            .await
+            .unwrap();
+        assert_eq!(
+            error_code(res).await,
+            (StatusCode::BAD_REQUEST, super::ControlErrorCode::BadRequest),
+            "label {label:?} must be refused"
+        );
+    }
+    {
+        use thegn_core::store::ControlStore;
+        let rows = r.db.lock().unwrap().pairings().unwrap();
+        assert!(
+            rows.iter()
+                .all(|row| !thegn_core::lead_confine::is_lead_label(&row.label)),
+            "no Lead-labelled row was minted"
+        );
+    }
+    // The refused attempts burned nothing: an ordinary label still redeems.
+    let res = router(r.state.clone())
+        .oneshot(pair_request(&code.token, "phone"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// HUNT-svc-10: the auth scheme is case-insensitive (RFC 9110 §11.1); a
+/// client sending `bearer <token>` was refused as unauthenticated.
+#[tokio::test]
+async fn bearer_scheme_is_case_insensitive() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    for scheme in ["Bearer", "bearer", "BEARER"] {
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/sessions")
+            .header("authorization", format!("{scheme} {read}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = router(r.state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "scheme {scheme}");
+    }
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/sessions")
+        .header("authorization", format!("Basic {read}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = router(r.state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// HUNT-svc-10: the audit record of a mutating call names its target
+/// resource (control-plane spec, "Mutating control calls emit audit
+/// records"). `sessions.record` and the dispatch status/report/note verbs
+/// carry the target in the path but emitted an empty `resource`.
+#[tokio::test]
+async fn path_targeted_mutations_name_their_resource_in_the_audit_record() {
+    let captured = audit_capture::Captured::default();
+    let _guard = tracing::subscriber::set_default(audit_capture::AuditSubscriber(captured.clone()));
+    let r = rig(false);
+    let admin = token(&r, "admin");
+    let cases = [
+        (
+            "/v1/sessions/s7/record",
+            r#"{"op":"status"}"#,
+            "sessions.record",
+            "s7",
+        ),
+        (
+            "/v1/dispatches/42/status",
+            r#"{"status":"running"}"#,
+            "dispatches.set_status",
+            "42",
+        ),
+        (
+            "/v1/dispatches/43/report",
+            r#"{"text":"t","token":"k"}"#,
+            "dispatches.report",
+            "43",
+        ),
+        (
+            "/v1/dispatches/44/note",
+            r#"{"text":"t","token":"k"}"#,
+            "dispatches.note",
+            "44",
+        ),
+    ];
+    for (path, body, _, _) in cases {
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("authorization", format!("Bearer {admin}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        router(r.state.clone()).oneshot(req).await.unwrap();
+    }
+    let recs = captured.records();
+    for (_, _, capability, target) in cases {
+        let rec = recs
+            .iter()
+            .find(|m| m.get("capability").map(String::as_str) == Some(capability))
+            .unwrap_or_else(|| panic!("{capability} audit record: {recs:?}"));
+        assert_eq!(
+            rec.get("resource").map(String::as_str),
+            Some(target),
+            "{capability}"
+        );
+    }
+}

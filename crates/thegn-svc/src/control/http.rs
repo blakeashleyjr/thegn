@@ -377,13 +377,14 @@ impl IntoResponse for ControlError {
 }
 
 /// Extract the bearer token (`Authorization: Bearer` or `x-api-key` — the
-/// proxy's convention).
+/// proxy's convention). The auth scheme is case-insensitive (RFC 9110
+/// §11.1), so `bearer` and `BEARER` are accepted too.
 fn bearer(headers: &HeaderMap) -> Option<String> {
     if let Some(v) = headers
         .headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        && let Some(rest) = v.strip_prefix("Bearer ")
+        && let Some(rest) = strip_bearer_scheme(v)
     {
         return Some(rest.trim().to_string());
     }
@@ -392,6 +393,14 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
         .get("x-api-key")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
+}
+
+/// The credential after a case-insensitive `Bearer` scheme and its separator.
+fn strip_bearer_scheme(value: &str) -> Option<&str> {
+    const SCHEME: &str = "bearer ";
+    let head = value.get(..SCHEME.len())?;
+    head.eq_ignore_ascii_case(SCHEME)
+        .then(|| &value[SCHEME.len()..])
 }
 
 /// Authenticate the request and enforce the verb's required scope — the single
@@ -682,12 +691,39 @@ pub struct PairBody {
     label: String,
 }
 
+/// Longest device label a redeemer may choose, in bytes.
+const MAX_PAIR_LABEL_BYTES: usize = 128;
+
+/// Refuse a redeemer-chosen label the host reserves for credentials it mints
+/// itself. A pairing row's label is trusted authorization state: a Lead label
+/// (`lead`, `lead:…`) confines the token *and* unlocks the Lead's
+/// `[lead] mcp_profile` secrets through `mcp_proxy.profile_env`, and a
+/// `route-to-host:` label binds a provider credential to a worktree. Neither
+/// may be self-assigned by whoever holds a pairing code. The label also lands
+/// verbatim in audit lines, so control characters and unbounded length are
+/// refused too.
+fn validate_pair_label(label: &str) -> Result<(), &'static str> {
+    if thegn_core::lead_confine::is_lead_label(label)
+        || label.starts_with(thegn_core::control::ROUTE_TO_HOST_TOKEN_LABEL_PREFIX)
+    {
+        return Err("pairing label is reserved for host-minted credentials");
+    }
+    if label.len() > MAX_PAIR_LABEL_BYTES || label.chars().any(char::is_control) {
+        return Err("pairing label must be at most 128 bytes with no control characters");
+    }
+    Ok(())
+}
+
 /// Unauthenticated by design: possession of the single-use pairing code is the
 /// credential. A wrong code neither reveals nor consumes anything.
 pub(super) async fn pair(
     State(state): State<ControlState>,
     body: axum::Json<PairBody>,
 ) -> Response {
+    // Checked before the redeem so a refused label burns nothing.
+    if let Err(message) = validate_pair_label(&body.label) {
+        return bad_request(message);
+    }
     let minted = {
         let store = state.store.lock().expect("control store lock");
         auth::redeem(
@@ -1250,7 +1286,7 @@ pub(super) async fn record(
     Path(s): Path<String>,
     body: axum::Json<RecordSpec>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::RecordSession) {
+    if let Err(r) = authed_target(&state, &headers, Verb::RecordSession, &s) {
         return r;
     }
     match state.api.record_session(&s, body.0).await {
@@ -1894,7 +1930,7 @@ pub(super) async fn dispatch_set_status(
     Path(id): Path<i64>,
     body: axum::Json<DispatchStatusBody>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::DispatchesSetStatus) {
+    if let Err(r) = authed_target(&state, &headers, Verb::DispatchesSetStatus, &id.to_string()) {
         return r;
     }
     let status = thegn_core::issue::AgentDispatchStatus::parse(&body.0.status);
@@ -1914,7 +1950,7 @@ pub(super) async fn dispatch_report(
     Path(id): Path<i64>,
     body: axum::Json<super::DispatchWorkerWriteReq>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::DispatchesReport) {
+    if let Err(r) = authed_target(&state, &headers, Verb::DispatchesReport, &id.to_string()) {
         return r;
     }
     match state.api.dispatch_report(id, body.0).await {
@@ -1929,7 +1965,7 @@ pub(super) async fn dispatch_note(
     Path(id): Path<i64>,
     body: axum::Json<super::DispatchWorkerWriteReq>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::DispatchesNote) {
+    if let Err(r) = authed_target(&state, &headers, Verb::DispatchesNote, &id.to_string()) {
         return r;
     }
     match state.api.dispatch_note(id, body.0).await {
