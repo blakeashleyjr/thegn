@@ -744,7 +744,11 @@ fn execute_at_with_db(
             marked_base,
         } => stopped(g.rebase_onto(loc, &target, &marked_base, &opts)),
         GitOp::FastForward { branch, current } => {
-            done(g.fast_forward(loc, &branch, current, "origin"))
+            // Fetch from the branch's own configured remote, as PushBranch
+            // does; a hard-coded `origin` updates the branch from the wrong
+            // remote (or fails) when it tracks e.g. `upstream`.
+            let remote = branch_remote(loc, &branch);
+            done(g.fast_forward(loc, &branch, current, &remote))
         }
         GitOp::PushBranch { branch, force } => {
             let remote = branch_remote(loc, &branch);
@@ -1490,6 +1494,39 @@ mod tests {
         if let Err(error) = std::fs::remove_dir_all(&jj_file) {
             tracing::debug!(target: "thegn::gitmut::tests", %error, "failed to remove jj-file mutation test repo");
         }
+    }
+
+    #[test]
+    fn fast_forward_fetches_from_the_branch_remote_not_origin() {
+        let source = tmp_repo("ff-remote-src");
+        git_out(&source, &["branch", "feat"]);
+        let clone =
+            std::env::temp_dir().join(format!("tg-gitmut-ff-remote-clone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&clone); // best-effort: cleanup: the target may already be gone
+        let (src, dst) = (source.display().to_string(), clone.display().to_string());
+        git_out(&source, &["clone", "-q", "-o", "upstream", &src, &dst]);
+        git_out(&clone, &["branch", "feat", "upstream/feat"]);
+        assert_eq!(
+            git_out(&clone, &["config", "--get", "branch.feat.remote"]),
+            "upstream"
+        );
+        git_out(&source, &["checkout", "-q", "feat"]);
+        std::fs::write(source.join("f.txt"), "two\n").unwrap();
+        git_out(&source, &["commit", "-q", "-am", "c1"]);
+        let tip = git_out(&source, &["rev-parse", "HEAD"]);
+
+        let result = execute(
+            GitOp::FastForward {
+                branch: "feat".into(),
+                current: false,
+            },
+            &GitLoc::Local(clone.clone()),
+            false,
+        );
+        assert!(matches!(result, GitOpResult::Ok(_)), "{result:?}");
+        assert_eq!(git_out(&clone, &["rev-parse", "refs/heads/feat"]), tip);
+        let _ = std::fs::remove_dir_all(&source); // best-effort: cleanup: the target may already be gone
+        let _ = std::fs::remove_dir_all(&clone); // best-effort: cleanup: the target may already be gone
     }
 
     #[test]
