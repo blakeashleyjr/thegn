@@ -431,7 +431,7 @@ pub fn hints(tier: HintTier) -> Vec<(String, String)> {
 /// whose chord only a `modifyOtherKeys` level-2 terminal can send is dropped
 /// when the terminal answered and said it cannot. Suppression is
 /// one-directional, exactly like the row digits in
-/// [`crate::sidebar_view`] — `None` (unknown, and every non-compositor caller
+/// `crate::sidebar_view` — `None` (unknown, and every non-compositor caller
 /// such as `thegn keys hints`) keeps every row. Without this the footer went on
 /// printing `Ctrl-1-9  jump workspace` three lines under the digits the same
 /// sidebar had just stopped painting. See THE-70.

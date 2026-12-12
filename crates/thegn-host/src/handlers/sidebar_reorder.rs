@@ -14,7 +14,7 @@
 //!   row alone.
 //!
 //! Worktree motion is confined to the row's **sibling run** — the loose list or
-//! the folder it is filed into — as resolved by [`crate::sidebar_order`];
+//! the folder it is filed into — as resolved by `crate::sidebar_order`;
 //! pushing past a run's edge crosses into the adjacent run and re-files. `home`
 //! anchors the head of the loose run. A move under a computed sort first flips
 //! the workspace back to Manual so the move is visible and sticks.
@@ -202,12 +202,12 @@ impl SidebarState {
         self.apply_order_plan(model, session, &slug, plan)
     }
 
-    /// Apply a resolved [`crate::sidebar_order::Plan`]: optimistically regroup
+    /// Apply a resolved `crate::sidebar_order::Plan`: optimistically regroup
     /// and reorder the model so the tree shows the move on this frame, permute
     /// the live session groups to match, then persist off-loop.
     ///
     /// The optimistic-model + deferred-write shape mirrors
-    /// [`crate::handlers::sidebar_folder::file_worktree_path`]; unlike that path
+    /// `crate::handlers::sidebar_folder::file_worktree_path`; unlike that path
     /// it does **not** fire a `RefreshKind::Model` afterwards, because a reorder
     /// only ever targets folders that already exist (no synthetic id to
     /// reconcile) and a held-down arrow key must not queue a full hydration per

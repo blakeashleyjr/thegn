@@ -1089,7 +1089,7 @@ fn write_teardown_with(
 
 /// Fold one write's outcome into the shared status: success resets the
 /// consecutive-failure counter; a transient error becomes `Transient` until
-/// [`crate::frame_write::RETRY_MAX`] in a row escalate to `Fatal`; a
+/// `crate::frame_write::RETRY_MAX` in a row escalate to `Fatal`; a
 /// non-transient error is `Fatal` immediately. Fatal is sticky.
 fn apply_write_result(q: &mut Q, result: std::io::Result<()>, oob_kind: Option<OobKind>) {
     match result {

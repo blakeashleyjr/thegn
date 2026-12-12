@@ -2,7 +2,7 @@
 //! sandbox ensure inside `launch_spec` can block on podman for seconds to
 //! minutes) and spawn panes when they land. Extracted from the `run.rs` event
 //! loop (god-file ratchet); the spec/provision channel handling lives in
-//! [`super::provision`].
+//! `super::provision`.
 //!
 //! New here relative to the historical run.rs block: the worker thread
 //! installs a scoped [`thegn_core::progress`] sink around spec resolution, so

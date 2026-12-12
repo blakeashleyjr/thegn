@@ -2,7 +2,7 @@
 //!
 //! These are the CLI holdouts that sat *inside* an otherwise-native path:
 //! [`super::GixGit`] already served `is_dirty` / `current_branch` / `branches` /
-//! `ahead_behind` from gix, but [`super::local_glyph_reads`] still shelled out
+//! `ahead_behind` from gix, but `super::local_glyph_reads` still shelled out
 //! twice per sidebar glyph scan, and the diff panel shelled out again per
 //! rebuild. On a large repo `git diff --numstat <base>...HEAD` is a merge-base
 //! computation plus a whole-tree diff: it measured at ~88% of a core per

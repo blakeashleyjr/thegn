@@ -12,7 +12,7 @@
 //! header collapses to "—". So the pool is **bounded** by
 //! `[session].resident_pool_limit`, evicting the least-recently-used parked
 //! workspace once the cap is exceeded — the same bounded-pool shape as
-//! [`crate::drawer_state::DrawerPool`].
+//! `crate::drawer_state::DrawerPool`.
 //!
 //! Eviction (and the `limit = 0` reap-on-switch) drops each evicted pane
 //! through `Panes::detach_pane`, **not** a

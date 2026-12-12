@@ -1,7 +1,7 @@
 //! The PR queue's in-app surface: off-loop spawners, the channel drain that
 //! patches panel rows live, and the section's key table.
 //!
-//! Deliberately the same shape as [`crate::handlers::merge_queue`] — every
+//! Deliberately the same shape as `crate::handlers::merge_queue` — every
 //! mutation runs on `spawn_blocking` and reports back over a channel with a
 //! waker pulse, so the compositor loop never touches the network or the DB.
 

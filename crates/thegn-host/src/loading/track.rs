@@ -129,7 +129,7 @@ impl LoadingTracker {
     /// (`loading_state[(active group, active tab index)]`) hands the closed
     /// tab's steps to the tab that slid into its slot — a live tab wearing a
     /// shell-wait splash, which is what arms the startup-shell watchdog against
-    /// its healthy pane. See [`crate::handlers::tab_keys`].
+    /// its healthy pane. See `crate::handlers::tab_keys`.
     pub(crate) fn on_tab_closed(&mut self, group: &str, closed: usize) {
         fn rekey<V>(m: &mut HashMap<Key, V>, group: &str, closed: usize) {
             let taken = std::mem::take(m);

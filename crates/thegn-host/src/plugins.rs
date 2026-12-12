@@ -5,7 +5,7 @@
 //! of it may touch the event loop. Producers send [`PluginMsg`] on the loop's
 //! tokio channel **and pulse the [`TerminalWaker`]**, exactly like the metrics
 //! supervisor; the loop-side state machine lives in
-//! [`crate::handlers::plugins`] and applies the messages at drain time.
+//! `crate::handlers::plugins` and applies the messages at drain time.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;

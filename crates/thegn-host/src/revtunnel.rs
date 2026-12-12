@@ -268,7 +268,7 @@ impl ReverseTunnelSupervisor {
     /// Arm every `(sandbox_port, host_target)` reverse tunnel for a provider
     /// `worktree`, resolving the exec-API provider once.
     ///
-    /// Unlike [`crate::agent::native_bridge_provider`], this deliberately ignores
+    /// Unlike `crate::agent::native_bridge_provider`, this deliberately ignores
     /// the provider's *transient* native-exec health cooldown: that gate is right
     /// for a one-shot control-plane call, but a reverse tunnel is a persistent
     /// supervisor that already reconnects with bounded backoff. Gating it on the

@@ -226,7 +226,7 @@ pub enum DetailAction {
     /// section, keyed by the row's explicit worktree `path` (not the panel
     /// cursor). Intercepted by the loop's Act arm — the fold/drive locals live
     /// there, not in `CiActionCtx` — and dispatched to
-    /// [`crate::handlers::merge_queue::sidebar_action`].
+    /// `crate::handlers::merge_queue::sidebar_action`.
     MergeQueueAction {
         path: String,
         action: crate::handlers::merge_queue::SidebarMq,

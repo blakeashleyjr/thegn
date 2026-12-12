@@ -8,7 +8,7 @@
 //!
 //! Pure over its inputs, like [`crate::onboarding::OnboardingWizard`]:
 //! `handle_key` returns a [`TourOutcome`]; probes, config writes and the
-//! palette preview are loop-side glue in [`crate::handlers::onboarding`].
+//! palette preview are loop-side glue in `crate::handlers::onboarding`.
 //! Nothing animates — the tour is static by design (reduced motion, e2e
 //! determinism), and no state is carried by colour alone: every status has a
 //! word and a glyph that degrades through `caps::active_glyphs()`.

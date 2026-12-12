@@ -38,7 +38,7 @@ mod pty_drop_witness;
 /// How a pane talks to its process: a local PTY, or a provider exec session.
 enum PaneIo {
     /// A local child on a pseudo-terminal. `stdin` is the bounded queue to the
-    /// pane's dedicated writer thread (see [`crate::pane_writer`]): the raw
+    /// pane's dedicated writer thread (see `crate::pane_writer`): the raw
     /// PTY writer blocks once the child stops draining stdin, so it never
     /// lives on the event loop. `master` stays available for resize — an ioctl
     /// on a different channel, needing no ordering with stdin — until pane
@@ -130,7 +130,7 @@ pub struct PtyPane {
     history_stripper: AnsiStripper,
     /// The child process id, captured before the child handle moves into the
     /// reader thread. Used to read the live working directory (see
-    /// [`crate::platform::proc::cwd_of`]) at persist time so a resurrected pane
+    /// `crate::platform::proc::cwd_of`) at persist time so a resurrected pane
     /// can respawn where it was.
     pid: Option<u32>,
     /// The PTY child's shared process/group owner. `None` for Stream panes.
@@ -443,7 +443,7 @@ impl PtyPane {
 
     /// Spawn a `Stream` pane backed by an exec-session source — a managed
     /// sandbox's native exec API, or the pane daemon (see
-    /// [`crate::pane_source::ExecSource`]). Non-blocking: a relay task runs on
+    /// `crate::pane_source::ExecSource`). Non-blocking: a relay task runs on
     /// `rt` that opens the session (`open` ⇒ `source.open`, or a reattach), pumps
     /// its output into `tx` as [`PaneEvent`]s (pulsing `waker`), forwards
     /// stdin/resize from the pane's control channel, and publishes the provider
@@ -552,7 +552,7 @@ impl PtyPane {
     }
 
     /// The pane's current working directory, read live from the OS (see
-    /// [`crate::platform::proc`]). `None` when the pid is unknown, the process is
+    /// `crate::platform::proc`). `None` when the pid is unknown, the process is
     /// gone, or the cwd isn't resolvable — e.g. a sandbox runtime whose cwd isn't
     /// host-meaningful (the caller gates capture on the host backend regardless),
     /// or a platform with no implementation.
@@ -564,7 +564,7 @@ impl PtyPane {
     /// The pane's live foreground command (argv + cwd): the shell's foreground
     /// child job, when it is a real non-shell program. `None` for an idle shell
     /// prompt, a nested shell, a sandbox/remote runtime child, an unknown pid, or
-    /// a platform [`crate::platform::proc`] has no implementation for. Captured
+    /// a platform `crate::platform::proc` has no implementation for. Captured
     /// at persist time so a resurrected or crashed pane can offer to relaunch
     /// what was running.
     ///
@@ -846,7 +846,7 @@ impl PtyPane {
     }
 
     /// [`Self::write_input`] taking ownership of the buffer — the paste path
-    /// builds one large chunk ([`crate::pane_writer::build_paste_bytes`]) and
+    /// builds one large chunk (`crate::pane_writer::build_paste_bytes`) and
     /// must not copy it a second time on the way into the queue.
     pub fn write_input_owned(&mut self, bytes: Vec<u8>) -> Result<(), StdinSendError> {
         self.last_input_at = Some(std::time::Instant::now());
@@ -2422,7 +2422,7 @@ mod tests {
         );
     }
 
-    /// A hand-built [`crate::pane_source::ExecSource`] for relay tests:
+    /// A hand-built `crate::pane_source::ExecSource` for relay tests:
     /// `attach` always fails (a reaped/expired session), `open` hands out the
     /// stashed session once, and `kill_session` records what it was asked to
     /// kill.

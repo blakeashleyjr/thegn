@@ -4,13 +4,13 @@
 //! same `.git` object/ref store, so `git for-each-ref refs/heads` returns an
 //! identical list from any worktree. The only per-worktree difference is which
 //! branch is `HEAD` (`is_head`), and that is recomputed locally from the cheap
-//! per-worktree `current_branch` at the [`crate::hydrate::build_panel`] join.
+//! per-worktree `current_branch` at the `crate::hydrate::build_panel` join.
 //!
 //! So the (comparatively heavy) `branches_full` subprocess only needs to run
 //! **once per repo**, not once per tab per hydration. This cache holds the last
 //! fetched list keyed by repo root and shares it across every worktree tab.
-//! Mirrors the global-state shape of [`crate::hydrate::glyph_cache`] /
-//! [`crate::panel_header_cache`], so it needs no threading through
+//! Mirrors the global-state shape of `crate::hydrate::glyph_cache` /
+//! `crate::panel_header_cache`, so it needs no threading through
 //! `build_panel`'s call sites. In-memory only (session-scoped); the
 //! `refs/heads/*` fs-watcher ([`crate::hydrate::RefreshKind::MainRefMoved`])
 //! invalidates it on branch create/delete/commit/fetch, with the TTL as a
@@ -249,7 +249,7 @@ pub(crate) fn maybe_spawn_heal(
 /// Whether the branch list must be re-fetched now, or can be served from cache.
 /// Pure, so it is unit-tested. A missing entry always fetches; a present entry
 /// fetches only once it is at least `ttl` old. There is deliberately no
-/// `is_active` case (cf. [`crate::hydrate::should_rescan_glyphs`]) — the list is
+/// `is_active` case (cf. `crate::hydrate::should_rescan_glyphs`) — the list is
 /// repo-global, so sharing it across the active tab is the whole point;
 /// `is_head` is recomputed per-worktree regardless.
 pub(crate) fn should_refetch(cached_age: Option<Duration>, ttl: Duration) -> bool {

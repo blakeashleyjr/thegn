@@ -399,7 +399,7 @@ fn store_yank(
 /// Write `text` into a pane as input, wrapping it in the bracketed-paste
 /// markers when the app has requested them (so editors don't auto-indent),
 /// with embedded markers neutralized (bracketed-paste injection hardening —
-/// see [`crate::pane_writer::build_paste_bytes`]). The whole paste is ONE
+/// see `crate::pane_writer::build_paste_bytes`). The whole paste is ONE
 /// queued chunk, so a congestion drop ([`crate::pane_writer::StdinSendError::Full`]) can never
 /// leave the app inside an open paste bracket, and no keystroke can land
 /// between the markers.
@@ -2635,7 +2635,7 @@ pub(crate) fn prune_vanished_group(session: &mut crate::session::Session, gi: us
 }
 
 /// The resident-workspace pool, the parked-workspace type, and the cold-
-/// resurrect id remap live in the [`crate::workspace_pool`] sibling module
+/// resurrect id remap live in the `crate::workspace_pool` sibling module
 /// (bounded LRU eviction, pane reaping).
 pub(crate) use crate::workspace_pool::{
     ResidentWorkspace, WorkspacePool, remap_cold_workspace_ids,

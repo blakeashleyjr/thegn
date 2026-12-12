@@ -4,7 +4,7 @@
 //! opened in the inline preview, and drains two channels — text lines for the
 //! `FilePreview` pane (the plain-text route plus CSV tables, Jupyter cells,
 //! PDF-extracted text, and Mermaid source) and, on a graphics-capable terminal,
-//! a decoded raster ([`crate::rasterize::Raster`]) that [`crate::preview_gfx`]
+//! a decoded raster ([`crate::rasterize::Raster`]) that `crate::preview_gfx`
 //! draws over the panel via the kitty path. Every fetch runs on the bounded preview supervisor
 //! worker and pulses the waker; nothing here touches the loop or the AI layer.
 
@@ -46,7 +46,7 @@ const CONTAINMENT_UNAVAILABLE_NOTE: &str = "(containment unavailable)";
 /// is graphical — a decoded raster. `rel` tags both results so a fast
 /// esc/reopen drops strays. Pulses the waker on delivery.
 ///
-/// Jobs go through the process-wide [`crate::preview_jobs`] supervisor: one
+/// Jobs go through the process-wide `crate::preview_jobs` supervisor: one
 /// active job plus the latest pending one; a newer fetch cancels the active
 /// job's renderers and replaces the pending one, and a superseded job can never
 /// deliver.

@@ -1,5 +1,5 @@
 //! The budgeted PTY drain — receive, stash, and parse pane output on the event
-//! loop under the pure [`crate::loop_policy`] byte/deadline budget. Extracted
+//! loop under the pure `crate::loop_policy` byte/deadline budget. Extracted
 //! from the ratchet-pinned `run.rs` (the old inline drain was a chunk-count
 //! loop: up to 64 × 8KB of unbounded vt100 parsing per iteration, with input
 //! discovered mid-drain waiting out the entire backlog).
@@ -473,7 +473,7 @@ pub(crate) struct DrainCtx<'a> {
     /// Degrade moments (`Instant::now()` at the `SessionFallback`) per pane: a
     /// degraded pane's session is FRESH and may never print (cold rc eval / rc
     /// hang), so the degraded-session watchdog sweeps this map (see
-    /// [`crate::handlers::startup_watchdog::tick`]). Exited panes prune in the
+    /// `crate::handlers::startup_watchdog::tick`). Exited panes prune in the
     /// exits loop; panes that printed anything drop their entry lazily
     /// ([`prune_output_degraded`]). Pane ids are monotonic and never reused, so
     /// a missed prune is harmless memory, not a correctness bug.
@@ -820,7 +820,7 @@ pub(crate) fn drain<T: Terminal>(
 
 /// Drop degraded-session entries whose pane has printed anything: a pane that
 /// produced output is not blank, so the degraded-session watchdog's
-/// precondition already failed (see [`crate::handlers::startup_watchdog::tick`])
+/// precondition already failed (see `crate::handlers::startup_watchdog::tick`)
 /// and the entry can go. Cheap gate first — the map is almost always empty.
 /// Narrow params (not a `DrainCtx`) so the watchdog tests can drive it
 /// directly; `drain` calls it after the parse pass, when this drain's output

@@ -5,7 +5,7 @@
 //! refreshed on config reload / after the async terminal probe
 //! (`run::resolve_termcaps`). It follows the sanctioned pattern the codebase
 //! already uses for cross-cutting render state — the undercurl `AtomicBool` in
-//! [`crate::seg`] and the chrome `PALETTE` `RwLock`: written by the loop,
+//! `crate::seg` and the chrome `PALETTE` `RwLock`: written by the loop,
 //! read lock-free during render.
 //!
 //! Hot-path fields (color depth, glyph level) are plain atomics so the wire
@@ -165,7 +165,7 @@ pub fn num_marks() -> thegn_core::numfmt::Marks {
 /// on config reload — [`install`] handles the color/glyph atomics, the
 /// `[theme] agent_glyphs` preference is a cheap extra atomic store read back by
 /// [`agent_glyph_style`], and the splash-mascot settings ride along into
-/// [`crate::owl`]'s atomics.
+/// `crate::owl`'s atomics.
 pub fn install_themed(cfg: &thegn_core::config::Config, caps: TermCaps) {
     install(caps);
     AGENT_GLYPHS.store(

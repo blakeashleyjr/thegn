@@ -64,7 +64,7 @@ struct Row {
     source: &'static str,
 }
 
-/// Every binding, from the shared fold in [`crate::keymap_merge`] — the same
+/// Every binding, from the shared fold in `crate::keymap_merge` — the same
 /// set the generated Keybindings help page renders, so the CLI and the in-app
 /// page can never disagree.
 fn collect(cfg: &Config) -> Vec<Row> {

@@ -1,7 +1,7 @@
 //! Loop-side voice reducer/effect drain.
 //!
 //! This module is deliberately I/O-free. Process lifecycle belongs to
-//! [`crate::voice`]; here the core reducer is the only state authority and the
+//! `crate::voice`; here the core reducer is the only state authority and the
 //! existing pane paste path is the only injection path.
 
 use termwiz::terminal::TerminalWaker;

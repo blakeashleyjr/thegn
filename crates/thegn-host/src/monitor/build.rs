@@ -6,7 +6,7 @@
 //!
 //! Rows for metrics this machine doesn't expose are omitted rather than shown
 //! empty: the history records `f32::NAN` for an absent reading (see
-//! [`crate::telemetry`]), and a confident `0` would be a wrong number rather
+//! `crate::telemetry`), and a confident `0` would be a wrong number rather
 //! than a missing one.
 
 use super::procs_view::ProcRow;

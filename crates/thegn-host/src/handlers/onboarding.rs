@@ -1,7 +1,7 @@
 //! Onboarding-wizard glue extracted from `run.rs` (pinned by the file-size
 //! ratchet): startup arming (first-run detection + the legacy keymap picker),
 //! outcome application (config writes, probe spawns, login/agent panes), and
-//! probe delivery. The wizard state machine itself is [`crate::onboarding`]
+//! probe delivery. The wizard state machine itself is `crate::onboarding`
 //! and stays pure; everything with I/O lives here. Probes run on
 //! `spawn_blocking` and come back on the refresh channel
 //! (`RefreshKind::Onboarding`) + a waker pulse — never on the loop.

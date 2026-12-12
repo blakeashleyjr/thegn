@@ -1421,7 +1421,7 @@ type ListStep<'a> = &'a mut dyn FnMut() -> Result<thegn_svc::provider::Inventory
 /// The side effects of a provider `env down`, injected so tests drive the
 /// ordering with fakes.
 struct DownSteps<'a> {
-    /// Pull the sandbox's commits back ([`crate::provider_git::pull_back_counted`]).
+    /// Pull the sandbox's commits back (`crate::provider_git::pull_back_counted`).
     pull: PullStep<'a>,
     /// The placement's configured `down_command` (no-op without one).
     teardown: DownStep<'a>,
@@ -1991,7 +1991,7 @@ fn forward(cfg: &Config, worktree: Option<String>, spec: &str) -> Result<()> {
 }
 
 /// Fetch the commits made inside the worktree's provider sandbox back into its
-/// branch (fast-forward only; see [`crate::provider_git::pull_back`]).
+/// branch (fast-forward only; see `crate::provider_git::pull_back`).
 fn pull(cfg: &Config, worktree: Option<String>) -> Result<()> {
     let wt = super::resolve_worktree(worktree)
         .to_string_lossy()

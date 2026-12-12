@@ -56,7 +56,7 @@ static GLYPHS_SEEN: crate::diff_watch::Seen = crate::diff_watch::Seen::new();
 
 /// Drop the cached glyph rows for `paths`, so the next hydration rescans them
 /// instead of serving a row that is merely younger than its configured glyph
-/// window from [`crate::hydrate_tuning::glyph_ttls`].
+/// window from `crate::hydrate_tuning::glyph_ttls`.
 ///
 /// Background worktrees are TTL-cached (a rescan is a `git status` fan-out per
 /// row), which is right for ambient staleness but wrong right after an event
@@ -138,7 +138,7 @@ pub(crate) fn glyph_keep_set(
 /// staleness. It used to be (`if is_active { return true }`), justified by its
 /// diff fs-watcher already forcing immediate refreshes; that is circular, since
 /// the watcher is what fires, and each rescan is a git fan-out including a
-/// `<base>...HEAD` three-dot diff. See [`crate::hydrate_tuning::active_glyph_floor`].
+/// `<base>...HEAD` three-dot diff. See `crate::hydrate_tuning::active_glyph_floor`.
 /// A cached active row with an unchanged diff-watch print (`GLYPHS_SEEN`) is
 /// reused instead of rescanning at that floor (THE-999).
 ///
@@ -518,22 +518,22 @@ pub(crate) enum RefreshKind {
     LeadSetup(Box<crate::lead::setup::Async>),
     /// An onboarding-wizard probe answer (gh auth / sandbox backends / ssh
     /// host), delivered into the live wizard by
-    /// [`crate::handlers::onboarding::apply_probe`].
+    /// `crate::handlers::onboarding::apply_probe`.
     Onboarding(Box<crate::onboarding::ProbeResult>),
     /// The repo's branch ref (e.g. `refs/heads/main`) moved out from under a
     /// checkout — an external `git update-ref` or a fold-actor CAS land in
     /// another process. Drives an off-loop, guarded fast-forward of the canonical
-    /// main checkout's working tree ([`crate::git_watch::spawn_main_checkout_heal`])
+    /// main checkout's working tree (`crate::git_watch::spawn_main_checkout_heal`)
     /// so a running
     /// instance whose live checkout is on that branch syncs itself instead of
     /// showing the advance as pending "changes".
     MainRefMoved,
-    /// Background host-heal tick ([`crate::handlers::host_heal`]): the handler
+    /// Background host-heal tick (`crate::handlers::host_heal`): the handler
     /// no-ops from hydrated model state unless a Failed(retryable) host exists.
     HostHeal,
     /// Poll the remote for new upstream commits (`[git] auto_fetch`) so the
     /// sidebar's `↓behind` markers and the "updates available" notification are
-    /// honest without a manual fetch — see [`crate::remote_poll`]. `sweep` is set
+    /// honest without a manual fetch — see `crate::remote_poll`. `sweep` is set
     /// by the periodic ticker (which also rotates through the background
     /// worktrees) and clear for the event-driven triggers (startup, worktree
     /// switch), which poll only the active repo.
@@ -544,13 +544,13 @@ pub(crate) enum RefreshKind {
     /// `connectivity::should_probe`), so an online machine pays nothing. The
     /// handler spawns one bounded PR fetch whose success flips the holder online.
     ConnRecover,
-    /// A splash-scoped animation tick ([`crate::loading::ticker::SplashTicker`]):
+    /// A splash-scoped animation tick (`crate::loading::ticker::SplashTicker`):
     /// repaint the visible loading splash (spinner frame / elapsed / hints).
     /// The ticker thread exists ONLY while a splash is visible — the 0%-idle
     /// contract — and a straggler tick after the splash cleared leaves damage
     /// empty, so `render_plan` still Skips.
     SplashTick,
-    /// A spawn-progress tick ([`crate::spawn_progress::SpawnTicker`]): merge
+    /// A spawn-progress tick (`crate::spawn_progress::SpawnTicker`): merge
     /// the sampler's latest `/proc` payload into the per-pane trackers and
     /// repaint the cards while any pane waits for its first shell prompt
     /// (THE-213). The ticker thread exists ONLY while a pane is waiting —
@@ -1390,7 +1390,7 @@ pub(crate) fn row_is_remote(
 
 /// [`row_is_remote`], but a row with no persisted `env_name` is treated as
 /// inheriting the repo's ambient env (the same precedence
-/// [`crate::wizard::ambient_env_name`] / `effective_env` walk at launch). A
+/// `crate::wizard::ambient_env_name` / `effective_env` walk at launch). A
 /// clean-inherit worktree persists a NULL `env_name` (the wizard only pins a
 /// choice that DIFFERS from the ambient default), so when the ambient default
 /// is itself a remote (ssh/k8s/provider) env the raw column is empty and the
@@ -1750,7 +1750,7 @@ fn row_is_external(
 /// Spawn-free branch observation for the ambient (hydration / sweep) paths:
 /// the glyph cache's last real read first, an in-process gix read for a local
 /// row with no entry, a live-bridge read only for a remote one. See
-/// [`crate::worktree_snapshot::observe_rows_cheap`]. The cache lock is held
+/// `crate::worktree_snapshot::observe_rows_cheap`. The cache lock is held
 /// only to copy the (few) branch names out.
 fn observe_rows_warm(
     rows: &[thegn_core::models::WorktreeRow],
@@ -6650,7 +6650,7 @@ pub(crate) fn toggle_merge_scope(
 /// worktree, pushes `RefreshKind::Model` and pulses the waker so the loop
 /// rehydrates the diff panel promptly. The previous watcher (if any) is dropped,
 /// which unregisters its watch. Event classification + the ref-move self-heal it
-/// drives live in [`crate::git_watch`].
+/// drives live in `crate::git_watch`.
 pub(crate) fn retarget_diff_watcher(
     session: &crate::session::Session,
     watched: &mut Option<std::path::PathBuf>,

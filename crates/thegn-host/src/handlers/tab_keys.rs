@@ -11,7 +11,7 @@
 //!
 //! That is not a cosmetic drift. `model.load_steps` is derived every frame from
 //! `loading_state[(active group, active tab index)]`, and
-//! [`crate::handlers::startup_watchdog::tick`] arms whenever those steps are in
+//! `crate::handlers::startup_watchdog::tick` arms whenever those steps are in
 //! the shell-wait shape. Inheriting a closed tab's shell-wait splash therefore
 //! points the watchdog at the surviving neighbour's LIVE, long-lived pane —
 //! whose `pane_age` is trivially past the deadline — and the watchdog's remedy

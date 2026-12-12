@@ -2,7 +2,7 @@
 //!
 //! Pane output/exit and sandbox-provider events already arrive through the
 //! host's waker-backed channels, so they are consumed directly by
-//! [`crate::preview::PreviewSupervisor`]. The only filesystem work is this
+//! `crate::preview::PreviewSupervisor`. The only filesystem work is this
 //! one-shot scan, requested at startup and on worktree/config changes. There is
 //! deliberately no interval timer, reconnect probe, or idle poll here.
 

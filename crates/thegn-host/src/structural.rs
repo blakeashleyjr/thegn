@@ -5,7 +5,7 @@
 //! `ast-grep`/`sg` **argv-only** (never a shell), with `--json` output parsed
 //! by the defensive core parser, and — critically — **never** with a write flag
 //! (`--update-all`): ast-grep only *computes* matches and replacement text; the
-//! guarded apply path in [`crate::search_apply`] is the sole writer.
+//! guarded apply path in `crate::search_apply` is the sole writer.
 //!
 //! The subprocess is memory-capped via [`thegn_core::sandbox_cpucap::wrap_background_argv`]
 //! (the shared `thegn.slice` ceiling) and must run off the event loop — the

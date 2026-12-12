@@ -1,7 +1,7 @@
 //! The first-run onboarding wizard (`thegn setup`, roadmap AO 489).
 //!
-//! A multi-step modal — same interaction grammar as [`crate::env_wizard`] /
-//! [`crate::terminal_wizard`] — that walks a new user through the setup
+//! A multi-step modal — same interaction grammar as `crate::env_wizard` /
+//! `crate::terminal_wizard` — that walks a new user through the setup
 //! surface: paths, forge (GitHub) auth, issue trackers, remote hosts, sandbox
 //! backend, appearance, and a coding agent, ending on a getting-started tour.
 //! Every step is skippable; a step only writes config when the user changed a
@@ -12,7 +12,7 @@
 //! Pure over its inputs: renders + handles keys on the event loop (zero idle
 //! events). Everything with I/O — the gh/sandbox/ssh probes, config writes,
 //! the `gh auth login` pane — is loop-side glue in
-//! [`crate::handlers::onboarding`], fed back through the refresh channel
+//! `crate::handlers::onboarding`, fed back through the refresh channel
 //! (`RefreshKind::Onboarding`) like every other off-thread producer.
 
 use termwiz::input::{KeyCode, Modifiers};

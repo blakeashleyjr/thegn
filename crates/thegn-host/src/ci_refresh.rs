@@ -2,7 +2,7 @@
 //! active worktree, exponential backoff after fetch
 //! failures, and the per-worktree fetch-health note the panel surfaces
 //! ("CI provider API rate limited", …). The ticker cadence and the
-//! `RefreshKind` plumbing stay in [`crate::hydrate`]; everything here runs off
+//! `RefreshKind` plumbing stay in `crate::hydrate`; everything here runs off
 //! the event loop.
 
 use std::collections::HashMap;

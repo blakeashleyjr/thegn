@@ -274,7 +274,7 @@ impl Db {
     /// when that root is locally live (`.git` exists); remote or unavailable
     /// roots stay protected. When the worker reaches the terminal slice
     /// (`scanned == 0`), this also triggers the bounded orphan-worktree cache
-    /// sweep (up to [`crate::db_workspace::ORPHAN_CACHE_SWEEP_MAX_KEYS`] keys);
+    /// sweep (up to `crate::db_workspace::ORPHAN_CACHE_SWEEP_MAX_KEYS` keys);
     /// see `db.rs`'s worker loop.
     pub(crate) fn prune_missing_semantic_files(
         &self,

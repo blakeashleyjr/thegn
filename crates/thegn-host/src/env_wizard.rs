@@ -1,6 +1,6 @@
 //! The "Add environment" wizard (command palette → "New environment…").
 //!
-//! A single-plane modal — mirroring [`crate::terminal_wizard`] — that authors a
+//! A single-plane modal — mirroring `crate::terminal_wizard` — that authors a
 //! `[env.<name>]` for **any** placement: `local`, `ssh`, or a managed cloud
 //! provider (`fly` / `digitalocean` / `hetzner` / `daytona` / `sprites`). The
 //! **kind** is an inline cycle; the fields below it change with the kind:
@@ -10,7 +10,7 @@
 //! - local → sandbox backend
 //!
 //! Submit yields a [`cmd::env::CreateArgs`](crate::cmd::env::CreateArgs); the loop
-//! hands it to [`crate::cmd::env::create_env`], which stores any entered token via
+//! hands it to `crate::cmd::env::create_env`, which stores any entered token via
 //! the secret backend and writes the env with `config_write` — the same path as
 //! the `thegn env create` CLI. Pure over its inputs; renders + handles keys on
 //! the event loop (zero idle events).

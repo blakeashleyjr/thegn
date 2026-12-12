@@ -10,7 +10,7 @@
 //!
 //! Object-safe: every method takes `&self` and concrete arguments, so
 //! `&dyn SemanticStore` works. [`crate::db::Db`] is the embedded-SQLite impl
-//! ([`crate::db_semantic`]).
+//! (`crate::db_semantic`).
 
 use anyhow::Result;
 

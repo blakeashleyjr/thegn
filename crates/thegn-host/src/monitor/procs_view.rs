@@ -1,6 +1,6 @@
 //! Pure ordering/filter/tree logic for the monitor's Processes tab.
 //!
-//! Kept out of both the renderer ([`super::build`]) and the key handler
+//! Kept out of both the renderer (`super::build`) and the key handler
 //! ([`super::MonitorOverlay`]) so there is exactly ONE definition of "which rows,
 //! in what order" — the list the user sees and the list the signal action
 //! indexes into cannot drift. Everything here is pure over a [`ProcSnapshot`]

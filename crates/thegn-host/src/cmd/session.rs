@@ -389,7 +389,7 @@ pub enum SessionAction {
 /// has carried this data all along (`SessionInfo::exited_at_ms`); printing it is
 /// what makes the listing truthful about a worker that already finished.
 ///
-/// Exit code 75 ([`crate::sprite_bridge::EXIT_REMOTE_LOST`]) additionally gains a
+/// Exit code 75 (`crate::sprite_bridge::EXIT_REMOTE_LOST`) additionally gains a
 /// trailing `cause:remote-exec-lost` field (same grammar as `last:<state>`): the
 /// remote exec stream was lost and could not be reattached, so the remote
 /// process did not survive (e.g. the sprite suspended). It is keyed on the code
@@ -475,7 +475,7 @@ pub(crate) fn session_line_at(s: &thegn_svc::control::SessionInfo, now: i64) -> 
 }
 
 /// The `cause:` of an exited session, if its exit code carries one: code 75
-/// ([`crate::sprite_bridge::EXIT_REMOTE_LOST`]) ⇒ `remote-exec-lost`, regardless
+/// (`crate::sprite_bridge::EXIT_REMOTE_LOST`) ⇒ `remote-exec-lost`, regardless
 /// of placement. `None` while live or for any other code.
 pub(crate) fn exit_cause(s: &thegn_svc::control::SessionInfo) -> Option<&'static str> {
     (s.exited_at_ms.is_some() && s.exit_code == Some(crate::sprite_bridge::EXIT_REMOTE_LOST))
@@ -1206,7 +1206,7 @@ struct StageDispatch<'a> {
 }
 
 /// The tracker facts a stage prompt may reference live in
-/// [`crate::stage_prompt`] — moved verbatim (THE-86 chunk 2) so the daemon's
+/// `crate::stage_prompt` — moved verbatim (THE-86 chunk 2) so the daemon's
 /// transport-retry relaunch renders identically to this dispatch path.
 use crate::stage_prompt::{IssueFacts, stage_task_vars};
 
@@ -1458,7 +1458,7 @@ fn open_action_preflight(
 }
 
 // `stage_task_vars` (the nine `agent_task::STAGE_VARS` for one stage
-// dispatch) lives in [`crate::stage_prompt`] (moved verbatim, THE-86 chunk
+// dispatch) lives in `crate::stage_prompt` (moved verbatim, THE-86 chunk
 // 2) — re-imported above so every use site here is unchanged.
 
 /// The tracker facts a stage prompt may reference — the factored

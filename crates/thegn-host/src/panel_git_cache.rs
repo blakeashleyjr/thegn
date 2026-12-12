@@ -1,5 +1,5 @@
 //! Last-known `status` / `diff HEAD` / `stash list` reads for the watched
-//! worktree, reused while its change print (see [`crate::diff_watch`]) has not
+//! worktree, reused while its change print (see `crate::diff_watch`) has not
 //! moved (THE-718).
 //!
 //! Before this, every 5 s model tick re-ran those three reads per hydration

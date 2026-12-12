@@ -1,7 +1,7 @@
 //! The PR-queue driver: refresh each queued pull request, work out what is
 //! blocking it, and act — or explain why it didn't.
 //!
-//! The team-mode counterpart to [`crate::merge_driver`], and deliberately the
+//! The team-mode counterpart to `crate::merge_driver`, and deliberately the
 //! same shape: a synchronous loop that runs **off** the event loop (the CLI
 //! calls it directly; the host runs it from `spawn_blocking`), writing status
 //! transitions as it goes and reporting each through a `progress` callback the

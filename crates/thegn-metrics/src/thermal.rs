@@ -21,7 +21,7 @@
 //! would produce a binary that will not launch at all. A private symbol is worth
 //! using only if its absence is survivable.
 //!
-//! Structure mirrors [`crate::gpu_monitor::GpuMonitor`]'s ioreg discovery: probe once, verify the backend
+//! Structure mirrors `crate::gpu_monitor::GpuMonitor`'s ioreg discovery: probe once, verify the backend
 //! actually yields a value before selecting it, and charge sampling to the slow
 //! tier.
 

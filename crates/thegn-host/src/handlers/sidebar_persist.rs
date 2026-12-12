@@ -1,7 +1,7 @@
 //! The sidebar's interaction state ([`SidebarState`]) and its persisted view
 //! state. Extracted from ratchet-pinned `run.rs`; loop-coupled methods
 //! (`rebuild`/`sync`/`effective_cols`) stay in `run.rs` impl blocks, key
-//! handling lives in [`crate::handlers::sidebar_keys`].
+//! handling lives in `crate::handlers::sidebar_keys`.
 //!
 //! ## Persisted key inventory (`ui_state`, scope [`SIDEBAR_SCOPE`])
 //!

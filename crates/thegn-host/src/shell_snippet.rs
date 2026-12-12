@@ -2,7 +2,7 @@
 //! (god-file ratchet). Builds the POSIX `sh` program a container/native pane runs
 //! to land the user in their real login shell *with the project toolchain loaded*.
 
-/// The `in_oci` program string for [`crate::agent::shell_inner`]: a POSIX `sh`
+/// The `in_oci` program string for `crate::agent::shell_inner`: a POSIX `sh`
 /// snippet that (1) primes PATH with the nix profile dirs, (2) loads the project
 /// toolchain (direnv `.envrc`, else a pure `devenv.nix`, else the flake
 /// devShell), and — crucially — (3) selects and execs the login shell

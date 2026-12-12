@@ -84,7 +84,7 @@ impl Damage {
 /// in `run.rs` — and it drifted, silently: help, the PR and diff views, replay
 /// and the rollback modal were all missing, so PTY output underneath them
 /// punched holes straight through. `layers` replaces eleven of those bits with a
-/// fact recorded by `layer::open_layer` itself (via [`crate::caret`]), so a
+/// fact recorded by `layer::open_layer` itself (via `crate::caret`), so a
 /// popup added later is covered without anyone remembering this struct exists.
 /// Only the things that are *not* boxed layers are still named individually.
 ///

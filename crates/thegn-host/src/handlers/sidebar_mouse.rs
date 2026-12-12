@@ -4,14 +4,14 @@
 //! pinned) to thin dispatch arms.
 //!
 //! The gesture state machine is pure over the model + hit geometry
-//! ([`crate::sidebar_view::hit_rows`], the same `build_sidebar` pass the
+//! (`crate::sidebar_view::hit_rows`, the same `build_sidebar` pass the
 //! renderer painted), so transitions are unit-testable without a terminal.
 //! Drag feedback rides `FrameModel::sidebar_drag`; drops reuse the keyboard
 //! paths (`apply_order_plan` / `apply_folder_order` / `move_workspace_by_slug` —
 //! inheriting the computed-sort→Manual flip and home anchoring — and
 //! `file_worktree_path` / `unfile_worktree_path`).
 //!
-//! Worktree drops resolve through [`crate::sidebar_order`], so a release
+//! Worktree drops resolve through `crate::sidebar_order`, so a release
 //! *between two rows inside a folder* files the worktree into that folder and
 //! positions it there in one write. The drop is a single resolved plan, not the
 //! bounded step-swap loop this used to run — that loop stepped through a flat,
@@ -648,7 +648,7 @@ fn spot_at(model: &FrameModel, rect: crate::compositor::Rect, src: &DragSrc, my:
 /// cell tall, so there is no sub-row resolution to base a "top half / bottom
 /// half" on: the hovered row's SLOT is the destination, and the row it displaces
 /// shifts one step toward where the source came from (see
-/// [`crate::sidebar_order::place_at`]).
+/// `crate::sidebar_order::place_at`).
 ///
 /// The previous rule split each row at `hit.height.div_ceil(2)`, which for a
 /// 1-cell row is always the top half — so every drop meant "insert before the

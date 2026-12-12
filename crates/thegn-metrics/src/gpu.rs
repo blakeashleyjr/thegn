@@ -3,7 +3,7 @@
 //! fallback; macOS via
 //! IOKit accelerator statistics, read with `ioreg` (no root, unlike
 //! `powermetrics`). Where none of those answer, the monitor
-//! ([`crate::gpu_monitor`]) reports no reading and the widget hides — the same behaviour as a Linux box
+//! (`crate::gpu_monitor`) reports no reading and the widget hides — the same behaviour as a Linux box
 //! with no detectable GPU.
 //!
 //! Utilization is the only field every backend fills. Memory comes from sysfs
