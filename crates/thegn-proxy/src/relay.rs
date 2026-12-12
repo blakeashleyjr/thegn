@@ -432,9 +432,11 @@ where
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
 
     tokio::spawn(async move {
-        if !prefix_out.is_empty() && tx.send(Bytes::from(prefix_out)).await.is_err() {
-            return; // client gone
-        }
+        // A client that disconnects must not skip `on_finish`: the upstream has
+        // already spent tokens, so spend, metrics and the audit row still land
+        // (with whatever usage was observed). The tail sends below are best-effort.
+        let mut client_gone =
+            !prefix_out.is_empty() && tx.send(Bytes::from(prefix_out)).await.is_err();
         let mut line_buf: Vec<u8> = Vec::new();
         let mut last_data = Instant::now();
         let total_deadline = tokio::time::Instant::now() + total;
@@ -444,7 +446,7 @@ where
         hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         hb.tick().await; // consume the immediate first tick
 
-        loop {
+        while !client_gone {
             tokio::select! {
                 biased;
                 _ = &mut total_sleep => {
@@ -459,7 +461,8 @@ where
                             let line: Vec<u8> = line_buf.drain(..=pos).collect();
                             let out = sink.process(&line);
                             if !out.is_empty() && tx.send(Bytes::from(out)).await.is_err() {
-                                return;
+                                client_gone = true;
+                                break;
                             }
                         }
                     }
@@ -473,7 +476,7 @@ where
                     }
                     let frame = sink.heartbeat_frame();
                     if !frame.is_empty() && tx.send(Bytes::from(frame)).await.is_err() {
-                        return;
+                        client_gone = true;
                     }
                 }
             }
@@ -629,6 +632,42 @@ mod tests {
         .await
         .unwrap();
         assert!(result.windows(1).any(|window| window == b"x"));
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_still_finalizes_spend_and_audit() {
+        let url = stalled_upstream(true).await;
+        let response = reqwest::Client::new().get(url).send().await.unwrap();
+        let cfg = RelayConfig {
+            first_byte: Duration::from_millis(100),
+            idle: Duration::from_secs(30),
+            heartbeat: Duration::from_secs(10),
+        };
+        let Peek::Commit {
+            prefix_out,
+            rest,
+            sink,
+        } = peek(response, OpenAiSink::default(), cfg).await
+        else {
+            panic!("mock upstream should produce a first event");
+        };
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let body = spawn_relay(
+            prefix_out,
+            rest,
+            sink,
+            cfg,
+            Duration::from_secs(3600),
+            move |stats| {
+                let _ = done_tx.send(stats);
+            },
+        );
+        // The client goes away before reading anything.
+        drop(body);
+        tokio::time::timeout(Duration::from_millis(250), done_rx)
+            .await
+            .expect("on_finish must run even when the client disconnects")
+            .unwrap();
     }
 
     #[test]

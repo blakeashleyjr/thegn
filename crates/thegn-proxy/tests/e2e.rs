@@ -886,7 +886,10 @@ async fn e2e_logs_never_contain_prompts_responses_or_keys() {
             .env_remove("no_proxy")
             .status()
             .unwrap();
-        assert!(status.success(), "e2e child failed with ambient proxies set");
+        assert!(
+            status.success(),
+            "e2e child failed with ambient proxies set"
+        );
         return;
     }
 
@@ -1021,11 +1024,7 @@ async fn e2e_logs_never_contain_prompts_responses_or_keys() {
     let mut failed_cfg = base_config();
     failed_cfg.providers = vec![
         provider("a", &failed, key_file(dir.path(), "failed-a-key")),
-        provider(
-            "b",
-            &second_failed,
-            key_file(dir.path(), "failed-b-key"),
-        ),
+        provider("b", &second_failed, key_file(dir.path(), "failed-b-key")),
     ];
     failed_cfg.routes = vec![route(
         "standard",
