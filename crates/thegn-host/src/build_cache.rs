@@ -577,10 +577,7 @@ pub(crate) fn build_env_vars(cfg: &Config, repo_root: &Path) -> Vec<(String, Str
         out.push(("SCCACHE_DIR".to_string(), dir));
     }
     if !cfg.disk.shared_target_dir.is_empty() {
-        let shared_root = resolve_build_path(&cfg.disk.shared_target_dir, repo_root);
-        let worktree_key =
-            thegn_core::util::hex_lower(Sha256::digest(repo_root.as_os_str().as_encoded_bytes()));
-        let target = Path::new(&shared_root).join(format!("worktree-{}", &worktree_key[..16]));
+        let target = shared_target_lane(cfg, repo_root);
         if let Err(error) = prepare_shared_target_lane(&target, repo_root) {
             tracing::warn!(
                 target: "thegn::build_cache",
@@ -589,12 +586,23 @@ pub(crate) fn build_env_vars(cfg: &Config, repo_root: &Path) -> Vec<(String, Str
                 "could not write shared target owner marker; disk reclamation will retain this lane"
             );
         }
+        // Cargo follows symlinks and `..` using filesystem path semantics.
+        // Export the canonical path so the sandbox can bind this exact lane.
+        let target = target.canonicalize().unwrap_or(target);
         out.push((
             "CARGO_TARGET_DIR".to_string(),
             target.to_string_lossy().into_owned(),
         ));
     }
     out
+}
+
+/// The per-checkout lane below the configured target root.
+fn shared_target_lane(cfg: &Config, repo_root: &Path) -> std::path::PathBuf {
+    let shared_root = resolve_build_path(&cfg.disk.shared_target_dir, repo_root);
+    let worktree_key =
+        thegn_core::util::hex_lower(Sha256::digest(repo_root.as_os_str().as_encoded_bytes()));
+    Path::new(&shared_root).join(format!("worktree-{}", &worktree_key[..16]))
 }
 
 /// Create the per-worktree Cargo target lane and atomically claim it before
@@ -659,38 +667,14 @@ fn sandbox_cache_mounts(cfg: &Config, repo_root: &Path) -> Vec<Mount> {
     sandbox_cache_mounts_at_home(cfg, repo_root, inherited_home.as_deref())
 }
 
-/// Drop `.` components and fold `..` into its parent without touching the
-/// filesystem, so containment checks compare the directory a path names.
-fn lexical_normalize(path: &Path) -> std::path::PathBuf {
-    use std::path::Component;
-    let mut out = std::path::PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                // `/..` is `/`; leading `..`s on a relative path are kept.
-                match out.components().next_back() {
-                    Some(Component::Normal(_)) => {
-                        out.pop();
-                    }
-                    Some(Component::RootDir | Component::Prefix(_)) => {}
-                    _ => out.push(component),
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 /// Read-write cache directories the in-sandbox pre-commit toolchain needs under
 /// a read-only `$HOME`: the hook FRAMEWORK caches (`prek`, and legacy
 /// `pre-commit`) — without which `git commit` hooks can't write their hook
 /// environments — plus any out-of-worktree
-/// `CARGO_TARGET_DIR` that clippy/tests write. Each is a path-preserving,
-/// read-write [`Mount`]; the caller creates the source dir and filters with
-/// `keep_cfg_mount`. An in-tree `CARGO_TARGET_DIR` is already writable (it lives
-/// under the read-write worktree bind), so it's skipped.
+/// `CARGO_TARGET_DIR` that clippy/tests write. The target mount is limited to
+/// the prepared worktree lane, never the configured root, so it cannot cover
+/// the checkout or another existing mount. An in-tree target lane is already
+/// writable through the checkout bind, so it's skipped.
 fn sandbox_cache_mounts_at_home(
     cfg: &Config,
     repo_root: &Path,
@@ -702,14 +686,16 @@ fn sandbox_cache_mounts_at_home(
         dirs.push(format!("{home}/.cache/pre-commit"));
     }
     if !cfg.disk.shared_target_dir.is_empty() {
-        // Normalize lexically first: a sibling root such as `../shared-target`
-        // resolves to `<repo>/../shared-target`, which `Path::starts_with`
-        // would otherwise misread as in-tree and leave read-only.
-        let t = lexical_normalize(Path::new(&resolve_build_path(
-            &cfg.disk.shared_target_dir,
-            repo_root,
-        )));
-        if !t.starts_with(lexical_normalize(repo_root)) {
+        // `build_env_vars` prepares the lane before this is called in the
+        // launch path. Canonicalizing it resolves symlinks before any `..`,
+        // matching the path Cargo receives. Keep the lexical fallback for
+        // mount-plan callers where the lane does not exist yet.
+        let lane = shared_target_lane(cfg, repo_root);
+        let t = lane.canonicalize().unwrap_or(lane);
+        let repo = repo_root.canonicalize().unwrap_or_else(|_| repo_root.to_path_buf());
+        // A lane inside the checkout is already writable via the checkout
+        // bind. A lane that contains the checkout would hide it, so reject it.
+        if !t.starts_with(&repo) && !repo.starts_with(&t) {
             dirs.push(t.to_string_lossy().into_owned());
         }
     }
@@ -863,6 +849,101 @@ mod tests {
     }
 
     #[test]
+    fn target_lane_mount_does_not_cover_checkout_or_home_mount() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let repo = home.join("src/repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut cfg = Config::default();
+        cfg.disk.shared_target_dir = "..".into();
+
+        let env = build_env_vars(&cfg, &repo);
+        let target = env
+            .iter()
+            .find(|(key, _)| key == "CARGO_TARGET_DIR")
+            .map(|(_, value)| value.clone())
+            .unwrap();
+        let mut mounts = vec![
+            Mount {
+                host: home.to_string_lossy().into_owned(),
+                dest: home.to_string_lossy().into_owned(),
+                ro: true,
+                cache: false,
+            },
+            Mount {
+                host: repo.to_string_lossy().into_owned(),
+                dest: repo.to_string_lossy().into_owned(),
+                ro: false,
+                cache: false,
+            },
+        ];
+        overmount_caches_at_home(
+            &mut mounts,
+            &cfg,
+            &repo,
+            home.to_str().unwrap(),
+            "mount-plan-test",
+        );
+
+        let target_mount = mounts.iter().find(|mount| mount.dest == target).unwrap();
+        assert!(!target_mount.ro);
+        assert!(!Path::new(&target_mount.dest).starts_with(&repo));
+        assert!(!repo.starts_with(&target_mount.dest));
+        assert!(mounts
+            .iter()
+            .any(|mount| mount.host == repo.to_string_lossy().as_ref()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_parent_target_uses_same_path_for_env_and_mount() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let repo = home.join("src/repo");
+        let symlink_target = home.join("cache/a/b");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&symlink_target).unwrap();
+        symlink(&symlink_target, repo.join("link")).unwrap();
+        let mut cfg = Config::default();
+        cfg.disk.shared_target_dir = "link/../../shared-target".into();
+
+        let env = build_env_vars(&cfg, &repo);
+        let target = env
+            .iter()
+            .find(|(key, _)| key == "CARGO_TARGET_DIR")
+            .map(|(_, value)| value.clone())
+            .unwrap();
+        assert!(target.starts_with(home.join("cache/shared-target").to_str().unwrap()));
+
+        let mut mounts = vec![
+            Mount {
+                host: home.to_string_lossy().into_owned(),
+                dest: home.to_string_lossy().into_owned(),
+                ro: true,
+                cache: false,
+            },
+            Mount {
+                host: repo.to_string_lossy().into_owned(),
+                dest: repo.to_string_lossy().into_owned(),
+                ro: false,
+                cache: false,
+            },
+        ];
+        overmount_caches_at_home(
+            &mut mounts,
+            &cfg,
+            &repo,
+            home.to_str().unwrap(),
+            "mount-plan-test",
+        );
+
+        let target_mount = mounts.iter().find(|mount| mount.dest == target).unwrap();
+        assert!(!target_mount.ro);
+    }
+
+    #[test]
     fn shared_target_isolated_between_worktrees_but_shared_for_same_checkout() {
         let temp = tempfile::tempdir().unwrap();
         let repo_a = temp.path().join("repo/worktree-a");
@@ -952,7 +1033,10 @@ mod tests {
         cfg.disk.shared_target_dir = "/cache/target".into();
         let mounts = sandbox_cache_mounts(&cfg, Path::new("/repo"));
         assert!(!mounts.iter().any(|m| m.host == "/cache/sccache"));
-        assert!(mounts.iter().any(|m| m.host == "/cache/target" && !m.ro));
+        let lane = shared_target_lane(&cfg, Path::new("/repo"));
+        assert!(mounts
+            .iter()
+            .any(|m| m.host == lane.to_string_lossy().as_ref() && !m.ro));
 
         // An IN-tree target dir is already writable via the worktree bind → skip.
         cfg.disk.shared_target_dir = "target".into();
@@ -962,16 +1046,16 @@ mod tests {
 
     #[test]
     fn sibling_shared_target_is_out_of_tree_and_mounted_normalized() {
-        // `../shared-target` resolves to `/home/u/src/repo/../shared-target`,
-        // which lexically starts with the repo root but names a sibling under
-        // the read-only $HOME: it must get a writable cache mount.
+        // `../shared-target` places the worktree lane beside the checkout under
+        // the read-only $HOME: it must get a writable cache mount of the lane.
         let mut cfg = Config::default();
         cfg.disk.shared_target_dir = "../shared-target".into();
         let mounts = sandbox_cache_mounts_at_home(&cfg, Path::new("/home/u/src/repo"), None);
+        let lane = shared_target_lane(&cfg, Path::new("/home/u/src/repo"));
         assert!(
             mounts
                 .iter()
-                .any(|m| m.host == "/home/u/src/shared-target" && m.dest == m.host && !m.ro),
+                .any(|m| m.host == lane.to_string_lossy() && m.dest == m.host && !m.ro),
             "{mounts:?}"
         );
 
@@ -979,19 +1063,6 @@ mod tests {
         cfg.disk.shared_target_dir = "./sub/../target".into();
         let mounts = sandbox_cache_mounts_at_home(&cfg, Path::new("/home/u/src/repo"), None);
         assert!(mounts.is_empty(), "{mounts:?}");
-    }
-
-    #[test]
-    fn lexical_normalize_folds_dots() {
-        assert_eq!(
-            lexical_normalize(Path::new("/a/b/../c/./d")),
-            Path::new("/a/c/d")
-        );
-        assert_eq!(lexical_normalize(Path::new("/../x")), Path::new("/x"));
-        assert_eq!(
-            lexical_normalize(Path::new("../../x")),
-            Path::new("../../x")
-        );
     }
 
     #[test]

@@ -1783,6 +1783,29 @@ not proven, never as reachable based only on host state.
 - **WHEN** the resolved backend does not support the compiler-cache reachability probe
 - **THEN** doctor reports sandbox cache use as not proven and does not convert host availability into a pass
 
+### Requirement: Shared Cargo target paths match their sandbox lane mounts
+
+When `[disk].shared_target_dir` is configured, the worktree's
+`CARGO_TARGET_DIR` SHALL name its own `worktree-*` lane beneath the configured
+root. Relative paths SHALL resolve from the checkout using filesystem path
+semantics, including symlinks followed by `..`. Under a read-only `$HOME`, the
+sandbox SHALL mount that same resolved lane read-write, never the broader
+configured root; a lane inside the checkout is already writable through the
+checkout mount, and an overlapping lane SHALL not be mounted over the checkout.
+
+#### Scenario: Relative shared target follows a symlink before parent components
+
+- **WHEN** `shared_target_dir` is `link/../../shared-target` and `link` points
+  from the checkout to `$HOME/cache/a/b`
+- **THEN** `CARGO_TARGET_DIR` and the writable sandbox mount destination both
+  use the per-worktree lane under `$HOME/cache/shared-target`
+
+#### Scenario: Shared target lane does not cover the checkout
+
+- **WHEN** the checkout is `$HOME/src/repo` and `shared_target_dir` is `..`
+- **THEN** the sandbox mounts only the per-worktree lane under `$HOME/src`,
+  leaving the checkout mount visible
+
 ### Requirement: Named-volume sources are admitted before execution
 
 Thegn SHALL validate every nonempty `SandboxSpec.volumes` source as a named
