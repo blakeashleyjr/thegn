@@ -20,8 +20,9 @@
     {
       "issue": "THE-41",
       "project": "Client API & Remote Access",
-      "changes": [],
-      "no_spec_rationale": "Tracking epic only: its bounded delivery children THE-98 through THE-101 own the normative OpenSpec changes."
+      "changes": [
+        "restrict-zone-names"
+      ]
     },
     {
       "issue": "THE-51",

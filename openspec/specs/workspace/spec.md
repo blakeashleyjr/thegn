@@ -153,8 +153,8 @@ zones; assigning ensures the workspace is registered (keeping an existing
 workspace's name), and deleting a zone with members is refused unless forced
 (which unassigns its members first). Assigning a path outside any git repository
 MUST be refused without registering a workspace, and a zone MUST NOT be created
-or renamed to an empty name or to `none`/`-`, which `zone assign` reads as
-"unassign".
+or renamed to an empty name, a whitespace-only name, or to `none` in any casing
+or `-`, which `zone assign` reads as "unassign".
 
 #### Scenario: Assigning a repo records membership
 

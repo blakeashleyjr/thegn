@@ -332,15 +332,79 @@ fn facts_for_classified(
     })
 }
 
-/// Whether a worktree's branch is the prune target. `target_name` is the
-/// branch name as configured or passed (`main`, `refs/heads/main`); the
-/// resolved target OID can never equal a branch name.
-fn is_target_branch(branch: &str, target_name: &str) -> bool {
+/// Whether a worktree's local branch is the resolved local target branch.
+/// Remote-tracking refs and tags are not local branches to protect.
+fn is_target_branch(branch: &str, target_ref: Option<&str>) -> bool {
     !branch.is_empty()
-        && branch
-            == target_name
-                .strip_prefix("refs/heads/")
-                .unwrap_or(target_name)
+        && target_ref.is_some_and(|reference| reference == format!("refs/heads/{branch}"))
+}
+
+fn target_branch_ref(git: &GitLoc, target_name: &str) -> Option<String> {
+    git.git_text(&[
+        "rev-parse",
+        "--symbolic-full-name",
+        "--verify",
+        "--end-of-options",
+        target_name,
+    ])
+    .ok()
+    .filter(|reference| reference.starts_with("refs/heads/"))
+}
+
+fn set_target_branch_fact(facts: &mut PruneFacts, branch: &str, target_ref: Option<&str>) {
+    facts.is_target_branch = is_target_branch(branch, target_ref);
+}
+
+fn git_text_without_config_redirect(
+    git: &GitLoc,
+    args: &[&str],
+) -> std::result::Result<String, GitTextError> {
+    let mut command = git.git_command(args);
+    command.env_remove("GIT_CONFIG");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    thegn_core::git_run::run_command(
+        &mut command,
+        &thegn_core::git_run::GitPolicy::read(std::time::Duration::from_secs(60)),
+        &cancel,
+    )
+    .into_text()
+    .map(|text| text.trim().to_owned())
+}
+
+fn git_text_with_literal_pathspecs_disabled(
+    git: &GitLoc,
+    args: &[&str],
+) -> std::result::Result<String, GitTextError> {
+    let mut command = git.git_command(args);
+    command.env_remove("GIT_LITERAL_PATHSPECS");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    thegn_core::git_run::run_command(
+        &mut command,
+        &thegn_core::git_run::GitPolicy::read(std::time::Duration::from_secs(60)),
+        &cancel,
+    )
+    .into_text()
+    .map(|text| text.trim().to_owned())
+}
+
+fn require_verified_filter_absence(
+    probe: std::result::Result<String, GitTextError>,
+) -> std::result::Result<(), String> {
+    match probe {
+        Err(GitTextError::Failed(GitOutcome::Exit { code: Some(1), .. })) => Ok(()),
+        Ok(_) => Err("configured Git clean/process filters make WIP staging unsafe".into()),
+        Err(error) => Err(format!(
+            "could not verify Git filters before WIP staging: {error}"
+        )),
+    }
+}
+
+fn stage_after_verified_filter_absence<T>(
+    probe: std::result::Result<String, GitTextError>,
+    stage: impl FnOnce() -> T,
+) -> std::result::Result<T, String> {
+    require_verified_filter_absence(probe)?;
+    Ok(stage())
 }
 
 /// Gather one registered worktree without letting a damaged checkout abort the
@@ -383,6 +447,7 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
         Ok(oid) => oid,
         Err(error) => anyhow::bail!("could not resolve prune target {target_name}: {error}"),
     };
+    let target_ref = target_branch_ref(&GitLoc::Local(root.clone()), &target_name);
     let root_s = root.to_string_lossy().into_owned();
     let db = Db::open()?;
     let mut branches: Vec<(String, String, Option<String>)> = Vec::new();
@@ -455,7 +520,7 @@ pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
                 class,
             )?;
             facts.held_by_session = held_by_session;
-            facts.is_target_branch = is_target_branch(&worktree.branch, &target_name);
+            set_target_branch_fact(&mut facts, &worktree.branch, target_ref.as_deref());
             let old_dirty = args.wip
                 && args.stale_days.is_some_and(|days| {
                     worktree.created_at > 0
@@ -996,51 +1061,62 @@ fn apply_plan_with_options(
             // Refuse configured clean/process filters, which can execute programs
             // while staging. `.thegn/` untracked state is disposable; tracked
             // edits there are included by `add -u` above the explicit paths.
-            let filters =
-                git.git_text(&["config", "--get-regexp", r"^filter\..*\.(clean|process)$"]);
-            if filters.is_ok() {
-                out.skipped.push((
-                    path.clone(),
-                    "configured Git clean/process filters make WIP staging unsafe".into(),
-                ));
-                continue;
-            }
-            let staged = git
-                .git_text(&[
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "core.fsmonitor=false",
-                    "add",
-                    "-u",
-                ])
-                // One pathspec-driven add instead of re-feeding `ls-files`
-                // lines: those are C-quoted for unusual names and would not
-                // match. Ignored files stay out; `.thegn/` stays out.
-                .and_then(|_| {
-                    git.git_text(&[
+            let filter_probe = git_text_without_config_redirect(
+                &git,
+                &["config", "--get-regexp", r"^filter\..*\.(clean|process)$"],
+            );
+            let staged = match stage_after_verified_filter_absence(filter_probe, || {
+                git_text_with_literal_pathspecs_disabled(
+                    &git,
+                    &[
                         "-c",
                         "core.hooksPath=/dev/null",
                         "-c",
                         "core.fsmonitor=false",
                         "add",
-                        "-A",
-                        "--",
-                        ".",
-                        ":(exclude).thegn",
-                    ])
+                        "-u",
+                    ],
+                )
+                // One pathspec-driven add instead of re-feeding `ls-files`
+                // lines: those are C-quoted for unusual names and would not
+                // match. Ignored files stay out; `.thegn/` stays out.
+                .and_then(|_| {
+                    git_text_with_literal_pathspecs_disabled(
+                        &git,
+                        &[
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "-c",
+                            "core.fsmonitor=false",
+                            "add",
+                            "-A",
+                            "--",
+                            ".",
+                            ":(exclude).thegn",
+                        ],
+                    )
                 })
                 .and_then(|_| {
-                    git.git_text(&[
-                        "-c",
-                        "core.hooksPath=/dev/null",
-                        "-c",
-                        "core.fsmonitor=false",
-                        "commit",
-                        "-m",
-                        "wip: preserved before prune",
-                    ])
-                });
+                    git_text_with_literal_pathspecs_disabled(
+                        &git,
+                        &[
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "-c",
+                            "core.fsmonitor=false",
+                            "commit",
+                            "-m",
+                            "wip: preserved before prune",
+                        ],
+                    )
+                })
+            }) {
+                Ok(staged) => staged,
+                Err(reason) => {
+                    out.skipped.push((path.clone(), reason));
+                    continue;
+                }
+            };
             if let Err(error) = staged {
                 out.skipped.push((
                     path.clone(),
@@ -1665,6 +1741,7 @@ mod tests {
                 ("GIT_CONFIG_GLOBAL", "/dev/null"),
                 ("GIT_CONFIG_NOSYSTEM", "1"),
                 ("GIT_CONFIG_COUNT", "0"),
+                ("GIT_LITERAL_PATHSPECS", "1"),
             ],
             &["GIT_CONFIG_PARAMETERS"],
         );
@@ -1744,6 +1821,18 @@ mod tests {
     }
 
     #[test]
+    fn wip_filter_probe_timeout_refuses_staging() {
+        let mut staged = false;
+        let error = stage_after_verified_filter_absence(
+            Err(GitTextError::Failed(GitOutcome::Timeout)),
+            || staged = true,
+        )
+        .unwrap_err();
+        assert!(error.contains("could not verify Git filters"), "{error}");
+        assert!(!staged);
+    }
+
+    #[test]
     fn stale_wip_preserves_untracked_files_with_quoted_names() {
         // `git ls-files` C-quotes non-ASCII names by default
         // (`"caf\303\251"`), so feeding its lines back to `git add` used to
@@ -1753,6 +1842,7 @@ mod tests {
                 ("GIT_CONFIG_GLOBAL", "/dev/null"),
                 ("GIT_CONFIG_NOSYSTEM", "1"),
                 ("GIT_CONFIG_COUNT", "0"),
+                ("GIT_LITERAL_PATHSPECS", "1"),
             ],
             &["GIT_CONFIG_PARAMETERS"],
         );
@@ -1808,9 +1898,6 @@ mod tests {
 
     #[test]
     fn linked_worktree_on_the_target_branch_is_kept_even_with_cherry() {
-        // `run` resolves the target to an OID, so comparing the branch name
-        // against it never matched: a clean linked checkout of `main` read as
-        // `empty` and `--cherry --apply` removed it.
         let main = repo();
         git(main.path(), &["switch", "-q", "-c", "side"]);
         let wt = main.path().join("wt-main");
@@ -1831,14 +1918,48 @@ mod tests {
         )
         .unwrap();
         facts.live_cwd_pids.clear();
-        facts.is_target_branch = is_target_branch("main", "main");
+        let target_ref = target_branch_ref(&GitLoc::Local(main.path().to_path_buf()), "main");
+        set_target_branch_fact(&mut facts, "main", target_ref.as_deref());
         assert_eq!(
             wt_prune::decide(&facts),
             PruneDecision::Keep(wt_prune::KeepReason::TargetBranch)
         );
-        assert!(is_target_branch("main", "refs/heads/main"));
-        assert!(!is_target_branch("tg/main", "main"));
-        assert!(!is_target_branch("", ""));
+        for alias in ["main", "heads/main"] {
+            let target_ref = target_branch_ref(&GitLoc::Local(main.path().to_path_buf()), alias);
+            assert_eq!(target_ref.as_deref(), Some("refs/heads/main"));
+            assert!(is_target_branch("main", target_ref.as_deref()));
+        }
+
+        let same_tip = main.path().join("wt-same-tip");
+        git(
+            main.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "tg/same-tip",
+                same_tip.to_str().unwrap(),
+                "main",
+            ],
+        );
+        let mut lane_facts = facts_for(
+            same_tip.to_str().unwrap(),
+            "tg/same-tip",
+            &target,
+            main.path(),
+            false,
+            true,
+        )
+        .unwrap();
+        lane_facts.live_cwd_pids.clear();
+        set_target_branch_fact(&mut lane_facts, "tg/same-tip", target_ref.as_deref());
+        assert_eq!(
+            wt_prune::decide(&lane_facts),
+            PruneDecision::Remove {
+                delete_branch: true
+            }
+        );
     }
 
     #[test]
