@@ -1116,6 +1116,12 @@ pub fn splice_managed_region(existing: &str, generated: &str) -> String {
             .unwrap_or(&existing[end..]);
         return format!("{}{}\n{}", &existing[..b], generated.trim_end(), after);
     }
+    // A lone marker makes the file ambiguous: do not let the legacy substring
+    // search mistake the marker comment for a `keybinds` node. Preserve the
+    // existing document and prepend a fresh managed region instead.
+    if existing.contains(BEGIN) || existing.contains(END) {
+        return format!("{}\n\n{}", generated.trim_end(), existing);
+    }
     // Legacy: replace the first top-level `keybinds { … }` block (brace-matched).
     if let Some(start) = existing.find("keybinds")
         && let Some(open) = existing[start..].find('{')
@@ -1141,15 +1147,35 @@ fn match_brace(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut depth = 0i32;
     let mut in_str = false;
+    let mut raw_hashes = 0usize;
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'"' if !in_str => in_str = true,
+            b'"' if !in_str => {
+                let hashes = bytes[..i]
+                    .iter()
+                    .rev()
+                    .take_while(|&&byte| byte == b'#')
+                    .count();
+                in_str = true;
+                raw_hashes = hashes;
+            }
             // A backslash escapes the next byte inside a string (`"a \"}\" b"`),
             // so an escaped quote never ends it.
-            b'\\' if in_str => {
+            b'\\' if in_str && raw_hashes == 0 => {
                 i += 2;
                 continue;
+            }
+            b'"' if in_str && raw_hashes > 0 => {
+                let closing_hashes = bytes[i + 1..]
+                    .iter()
+                    .take_while(|&&byte| byte == b'#')
+                    .count();
+                if closing_hashes >= raw_hashes {
+                    in_str = false;
+                    raw_hashes = 0;
+                    i += closing_hashes;
+                }
             }
             b'"' if in_str => in_str = false,
             b'/' if !in_str && i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
@@ -1803,6 +1829,26 @@ mod tests {
         let out = splice_managed_region(&existing, &gen1);
         assert_eq!(out.matches(BEGIN).count(), 1, "{out}");
         assert_eq!(out, existing);
+    }
+
+    #[test]
+    fn splice_preserves_user_options_after_orphaned_end_marker() {
+        let gen1 = render_keybinds_kdl(&effective(&Config::default()));
+        let existing = format!("{END}\noptions {{ x true; }}\n{BEGIN}\nkeybinds {{}}\n");
+        let out = splice_managed_region(&existing, &gen1);
+        assert!(out.contains("options { x true; }"), "{out}");
+        assert!(out.ends_with(&existing), "{out}");
+    }
+
+    #[test]
+    fn splice_handles_legacy_raw_string_ending_in_backslash() {
+        let existing = r##"keybinds { bind "a" { Run "thegn" #"C:\tmp\"#; } }
+options { x true }
+"##;
+        let gen1 = render_keybinds_kdl(&effective(&Config::default()));
+        let out = splice_managed_region(existing, &gen1);
+        assert_eq!(out.matches("keybinds {").count(), 1, "{out}");
+        assert!(out.ends_with("options { x true }\n"), "{out}");
     }
 
     /// Regression: a `"` or `\` key was rendered unescaped into the KDL.
