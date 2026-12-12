@@ -21,16 +21,27 @@ struct Section {
 }
 
 /// Wrap `[[...]]` occurrences in backticks so prose that *mentions* an
-/// array-of-tables header doesn't parse as an internal help link.
+/// array-of-tables header doesn't parse as an internal help link. A mention
+/// already inside a code span is left alone (re-wrapping it would render
+/// stray backticks around the code).
 fn escape_wikilinks(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
+    let mut in_code = false;
     while let Some(start) = rest.find("[[") {
         if let Some(end) = rest[start..].find("]]") {
-            out.push_str(&rest[..start]);
-            out.push('`');
-            out.push_str(&rest[start..start + end + 2]);
-            out.push('`');
+            let before = &rest[..start];
+            in_code ^= before.matches('`').count() % 2 == 1;
+            let mention = &rest[start..start + end + 2];
+            out.push_str(before);
+            if in_code {
+                out.push_str(mention);
+                in_code ^= mention.matches('`').count() % 2 == 1;
+            } else {
+                out.push('`');
+                out.push_str(mention);
+                out.push('`');
+            }
             rest = &rest[start + end + 2..];
         } else {
             break;
@@ -271,6 +282,30 @@ name = \"x\"
         assert_eq!(escape_wikilinks("no links"), "no links");
         assert_eq!(escape_wikilinks("a [[b]] c [[d]]"), "a `[[b]]` c `[[d]]`");
         assert_eq!(escape_wikilinks("unclosed [[b"), "unclosed [[b");
+    }
+
+    /// Prose that already code-spans a header (`config.toml.example` does,
+    /// e.g. "NO `[[agents]]` are configured") must stay one clean code span.
+    /// Before the fix it became ``[[agents]]`` and rendered stray backticks.
+    #[test]
+    fn escape_wikilinks_leaves_code_spans_alone() {
+        assert_eq!(
+            escape_wikilinks("only when NO `[[agents]]` are configured"),
+            "only when NO `[[agents]]` are configured"
+        );
+        assert_eq!(
+            escape_wikilinks("`x` then [[a]] and `[[b]].forge` and [[c]]"),
+            "`x` then `[[a]]` and `[[b]].forge` and `[[c]]`"
+        );
+        let spans = markdown::inlines(&escape_wikilinks("NO `[[agents]]` set"));
+        assert_eq!(
+            spans,
+            vec![
+                crate::help::Inline::Text("NO ".into()),
+                crate::help::Inline::Code("[[agents]]".into()),
+                crate::help::Inline::Text(" set".into()),
+            ]
+        );
     }
 
     #[test]
