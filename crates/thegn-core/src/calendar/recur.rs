@@ -792,14 +792,20 @@ pub(crate) fn expand_local_with_gap(
             && dt.date() >= from
             && dt.date() <= to
         {
-            out.insert(dt);
+            if !out.contains(&dt) {
+                budget.expanded_local()?;
+                out.insert(dt);
+            }
         }
     }
     // Without a rule, DTSTART is itself an instance: a rule-less event is its
     // own single occurrence, and RDATEs add to it rather than replacing it
     // (RFC 5545 §3.8.5.2). With rules, DTSTART comes from the rule walk.
     if rec.rules.is_empty() && start.date() >= from && start.date() <= to {
-        out.insert(start);
+        if !out.contains(&start) {
+            budget.expanded_local()?;
+            out.insert(start);
+        }
     }
     // EXDATE matches the recurrence-id — the LOCAL value — not the instant.
     // A DATE exclusion removes every occurrence on that day; a date-time one
@@ -912,15 +918,41 @@ impl RuleCost {
             Freq::Secondly | Freq::Minutely | Freq::Hourly | Freq::Daily => 1,
             Freq::Weekly => by_day.max(1).checked_mul(7)?,
             Freq::Monthly => per_month,
-            // BYDAY or BYMONTHDAY with no BYMONTH walks all twelve months.
-            Freq::Yearly => (if r.by_month.is_empty() && (by_day > 0 || month_day > 0) {
-                12
-            } else {
-                r.by_month.len().max(1)
-            })
-            .checked_mul(per_month)?
-            .checked_add(r.by_year_day.len())?
-            .checked_add(r.by_week_no.len().checked_mul(by_day.max(1))?)?,
+            Freq::Yearly => {
+                let ordinal_form = !r.by_year_day.is_empty() || !r.by_week_no.is_empty();
+                // Only the plain BYDAY/BYMONTHDAY branch walks month lists.
+                let month_walk =
+                    !ordinal_form && r.by_month.is_empty() && (by_day > 0 || month_day > 0);
+                let month_count = if month_walk {
+                    12
+                } else {
+                    r.by_month.len().max(1)
+                };
+                let week_days = if by_day > 0 {
+                    by_day
+                } else if month_day > 0 {
+                    7
+                } else {
+                    1
+                };
+                let ordinal_candidates = r
+                    .by_year_day
+                    .len()
+                    .checked_add(r.by_week_no.len().checked_mul(week_days)?)?;
+                // year_dates applies these limits before period_candidates sees
+                // the resulting vector, so charge even candidates discarded there.
+                let ordinal_filter = if ordinal_form {
+                    ordinal_candidates.checked_mul(
+                        r.by_month.len().checked_add(month_day)?.checked_add(by_day)?,
+                    )?
+                } else {
+                    0
+                };
+                month_count
+                    .checked_mul(per_month)?
+                    .checked_add(ordinal_candidates)?
+                    .checked_add(ordinal_filter)?
+            }
         };
         // Plus sorting the time lists and selecting BYSETPOS once per period.
         let period = dates
@@ -1169,7 +1201,7 @@ fn advance(r: &RRule, period: NaiveDate) -> Option<NaiveDate> {
 
 /// Every occurrence the rule produces within the period beginning at `period`.
 ///
-/// The caller has already charged [`RuleCost::period`]; each candidate date's
+/// The caller has already charged `RuleCost::period`; each candidate date's
 /// filter pass and each expanded time is charged here, before it is built.
 fn period_candidates(
     r: &RRule,
@@ -1424,7 +1456,17 @@ fn year_dates(r: &RRule, start: NaiveDateTime, period: NaiveDate) -> Vec<NaiveDa
             if wk < 1 || wk > weeks {
                 continue;
             }
-            let days: Vec<Weekday> = if r.by_day.is_empty() {
+            let days: Vec<Weekday> = if r.by_day.is_empty() && !r.by_month_day.is_empty() {
+                vec![
+                    Weekday::Mon,
+                    Weekday::Tue,
+                    Weekday::Wed,
+                    Weekday::Thu,
+                    Weekday::Fri,
+                    Weekday::Sat,
+                    Weekday::Sun,
+                ]
+            } else if r.by_day.is_empty() {
                 vec![start.weekday()]
             } else {
                 r.by_day.iter().map(|b| b.weekday).collect()
@@ -1447,7 +1489,15 @@ fn year_dates(r: &RRule, start: NaiveDateTime, period: NaiveDate) -> Vec<NaiveDa
             out.retain(|d| month_day_matches(&r.by_month_day, *d));
         }
         if r.by_week_no.is_empty() && !r.by_day.is_empty() {
-            out.retain(|d| r.by_day.iter().any(|bd| bd.weekday == d.weekday()));
+            out.retain(|d| {
+                r.by_day.iter().any(|bd| {
+                    bd.weekday == d.weekday()
+                        && match bd.nth {
+                            None => true,
+                            Some(n) => nth_byday_matches(*d, n, !r.by_month.is_empty()),
+                        }
+                })
+            });
         }
     } else if r.by_month.is_empty() && !r.by_day.is_empty() {
         // BYDAY with no BYMONTH is scoped to the whole year: `20MO` is the
@@ -1516,6 +1566,39 @@ fn year_dates(r: &RRule, start: NaiveDateTime, period: NaiveDate) -> Vec<NaiveDa
     out.sort();
     out.dedup();
     out
+}
+
+fn nth_byday_matches(d: NaiveDate, nth: i8, month_scoped: bool) -> bool {
+    let base = if month_scoped {
+        NaiveDate::from_ymd_opt(d.year(), d.month(), 1)
+    } else {
+        NaiveDate::from_ymd_opt(d.year(), 1, 1)
+    };
+    let Some(base) = base else {
+        return false;
+    };
+    let days = if month_scoped {
+        days_in(d.year(), d.month()) as i64
+    } else if is_leap(d.year()) {
+        366
+    } else {
+        365
+    };
+    let offset = (d.weekday().num_days_from_monday() as i64
+        - base.weekday().num_days_from_monday() as i64)
+        .rem_euclid(7);
+    let elapsed = d.signed_duration_since(base).num_days();
+    let first_index = elapsed - offset;
+    if first_index < 0 {
+        return false;
+    }
+    let index = first_index / 7 + 1;
+    if nth > 0 {
+        index == i64::from(nth)
+    } else {
+        let count = (days - 1 - offset) / 7 + 1;
+        index - count - 1 == i64::from(nth)
+    }
 }
 
 fn all_weekdays_in_month(y: i32, m: u32, wd: Weekday) -> Vec<NaiveDate> {

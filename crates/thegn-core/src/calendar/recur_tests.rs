@@ -1976,3 +1976,107 @@ fn yearly_byyearday_is_limited_by_bymonth_and_byday() {
     );
     assert_eq!(got, vec![d(2026, 4, 10)]);
 }
+
+#[test]
+fn yearly_ordinal_cost_tracks_the_branch_and_filters_before_discarding() {
+    let week_rule = Recurrence {
+        rules: vec![RRule::parse("FREQ=YEARLY;BYWEEKNO=2;BYDAY=MO").unwrap()],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::limited(31, 10, 200, 10, 10, 10_000);
+    let got = expand_local_bounded(
+        &week_rule,
+        dt(2026, 1, 5, 9, 0),
+        d(2026, 1, 5),
+        d(2026, 1, 5),
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(got, vec![dt(2026, 1, 5, 9, 0)]);
+
+    let year_days = (1..=300)
+        .chain(std::iter::once(366))
+        .map(|day| day.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let scan_rule = Recurrence {
+        rules: vec![RRule::parse(&format!(
+            "FREQ=YEARLY;BYYEARDAY={year_days};BYMONTH=11,12"
+        ))
+        .unwrap()],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::limited(366, 10, 500, 10, 10, 10_000);
+    assert_eq!(
+        expand_local_bounded(
+            &scan_rule,
+            dt(2025, 1, 1, 9, 0),
+            d(2025, 1, 1),
+            d(2025, 12, 31),
+            &mut budget,
+        ),
+        Err(ExpansionError::Budget(ExpansionLimit::RecurrenceWork))
+    );
+}
+
+#[test]
+fn yearly_numeric_byday_limits_byyearday_candidates() {
+    let got = dates(
+        "FREQ=YEARLY;BYYEARDAY=5,12;BYDAY=1MO",
+        dt(2026, 1, 5, 9, 0),
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+    );
+    assert_eq!(got, vec![d(2026, 1, 5)]);
+
+    let month_scoped = dates(
+        "FREQ=YEARLY;BYYEARDAY=5,12;BYMONTH=1;BYDAY=2MO",
+        dt(2026, 1, 5, 9, 0),
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+    );
+    assert_eq!(month_scoped, vec![d(2026, 1, 12)]);
+}
+
+#[test]
+fn yearly_byweekno_with_monthday_expands_weekdays_before_filtering() {
+    let got = dates(
+        "FREQ=YEARLY;BYWEEKNO=1;BYMONTHDAY=1,2",
+        dt(2026, 1, 1, 9, 0),
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+    );
+    assert_eq!(got, vec![d(2026, 1, 1), d(2026, 1, 2)]);
+
+    let outside_month = dates(
+        "FREQ=YEARLY;BYWEEKNO=1;BYMONTH=2;BYMONTHDAY=1,2",
+        dt(2026, 1, 1, 9, 0),
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+    );
+    assert!(outside_month.is_empty());
+}
+
+#[test]
+fn rdate_only_dtstart_and_rdate_are_both_budgeted() {
+    let rec = Recurrence {
+        rdates: vec![EventTime::Zoned {
+            local: dt(2026, 8, 5, 9, 0),
+            zone: TzRef::new("UTC"),
+        }],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::limited(31, 10, 10, 1, 10, 10_000);
+    assert_eq!(
+        expand_local_bounded(
+            &rec,
+            dt(2026, 8, 3, 9, 0),
+            d(2026, 8, 1),
+            d(2026, 8, 10),
+            &mut budget,
+        ),
+        Err(ExpansionError::Budget(
+            ExpansionLimit::MaterializedOccurrences
+        ))
+    );
+}

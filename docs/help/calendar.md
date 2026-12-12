@@ -316,6 +316,11 @@ Recurring events are expanded from their `RRULE` in the event's own timezone,
 which is what keeps a weekly 09:00 meeting at 09:00 across a daylight-saving
 change instead of drifting an hour twice a year.
 
+An event's start remains an occurrence when it has no `RRULE`; `RDATE` adds
+dates and `EXDATE` removes matching occurrences. YEARLY rules support year-wide
+`BYDAY`, month-wide `BYMONTHDAY`, and `BYYEARDAY`/`BYWEEKNO` selectors combined
+with month and day limits.
+
 ## Writing a plugin
 
 A `command` account runs any program and reads newline-delimited JSON from its
