@@ -431,7 +431,14 @@ pub fn draw_splash(surface: &mut Surface, rect: Rect, model: &crate::chrome::Fra
         let w: usize = parts.iter().map(|(t, _)| UnicodeWidthStr::width(*t)).sum();
         let mut x = rect.x + rect.cols.saturating_sub(w) / 2;
         for (t, fg) in parts {
-            chrome::draw_text(surface, x, y, t, *fg, bg, rect.x + rect.cols - x);
+            // Parts wider than the rect run `x` past its right edge; clip the
+            // remainder to zero instead of underflowing (a debug panic, and a
+            // wrapped huge budget that drew past the pane in release).
+            let room = (rect.x + rect.cols).saturating_sub(x);
+            if room == 0 {
+                break;
+            }
+            chrome::draw_text(surface, x, y, t, *fg, bg, room);
             x += UnicodeWidthStr::width(*t);
         }
     };
@@ -599,7 +606,15 @@ fn draw_idle_body(
     chrome::draw_text(surface, hx, y0 + 1, &rule, col(S::Ghost), bg, block_w);
     for (i, h) in hints.iter().enumerate() {
         let y = y0 + 2 + i;
-        chrome::draw_text(surface, hx, y, &h.chord, col(S::Dim), bg, rect.cols);
+        chrome::draw_text(
+            surface,
+            hx,
+            y,
+            &h.chord,
+            col(S::Dim),
+            bg,
+            (rect.x + rect.cols).saturating_sub(hx),
+        );
         let lx = hx + key_w + 2;
         chrome::draw_text(
             surface,
@@ -891,6 +906,59 @@ mod tests {
         assert!(all.contains("thegn"));
         assert!(all.contains(env!("CARGO_PKG_VERSION")));
         assert!(!all.contains('▀'), "no pixel wordmark in text fallback");
+    }
+
+    /// A loading Text splash whose parts are wider than the pane: the
+    /// centering loop must clip, not underflow `rect.x + rect.cols - x`
+    /// (a panic in debug builds) or paint past the pane's right edge.
+    #[test]
+    fn text_splash_with_overwide_parts_clips_to_the_rect() {
+        use crate::chrome::LoadStep;
+        let mut s = Surface::new(60, 3);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 20,
+            rows: 3,
+        };
+        assert_eq!(splash_variant(rect.cols, rect.rows), SplashVariant::Text);
+        let mut step = LoadStep::active("a-very-long-step-label-that-overflows-the-pane");
+        step.progress = Some((37, Some(100)));
+        let model = crate::chrome::FrameModel {
+            load_steps: vec![step],
+            ..Default::default()
+        };
+        draw_splash(&mut s, rect, &model);
+        for line in lines(&mut s) {
+            let outside: String = line.chars().skip(rect.cols).collect();
+            assert_eq!(outside.trim(), "", "drew past the rect: {line:?}");
+        }
+    }
+
+    /// An idle-splash chord longer than the block is clipped at the rect's
+    /// right edge, not at `rect.cols` columns from the block's inset start.
+    #[test]
+    fn idle_hint_chord_is_clipped_to_the_rect() {
+        let mut s = Surface::new(80, 14);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 40,
+            rows: 14,
+        };
+        let model = crate::chrome::FrameModel {
+            splash_hints: vec![SplashHint {
+                chord: "K".repeat(70),
+                label: "command palette",
+                short: "palette",
+            }],
+            ..Default::default()
+        };
+        draw_splash(&mut s, rect, &model);
+        for line in lines(&mut s) {
+            let outside: String = line.chars().skip(rect.cols).collect();
+            assert_eq!(outside.trim(), "", "drew past the rect: {line:?}");
+        }
     }
 
     #[test]
