@@ -224,7 +224,7 @@ impl ControlStore for Db {
             "SELECT {DAEMON_COLS} FROM daemons \
              WHERE scope = ?1 AND heartbeat_at >= ?2 ORDER BY started_at"
         ))?;
-        let rows = stmt.query_map(params![scope, now_ms - ttl_ms], daemon_row)?;
+        let rows = stmt.query_map(params![scope, now_ms.saturating_sub(ttl_ms)], daemon_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -242,7 +242,7 @@ impl ControlStore for Db {
                      WHERE scope = ?1 AND heartbeat_at >= ?2 \
                      ORDER BY heartbeat_at DESC, started_at DESC, daemon_id DESC LIMIT 1"
                 ),
-                params![scope, now_ms - ttl_ms],
+                params![scope, now_ms.saturating_sub(ttl_ms)],
                 daemon_row,
             )
             .optional()?)
@@ -504,6 +504,22 @@ mod tests {
             db.live_daemons("/state/a", 20_000, 60_000)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn live_daemon_queries_saturate_heartbeat_cutoff_at_i64_min() {
+        let db = Db::open_memory().unwrap();
+        db.put_daemon(&daemon("old-clock", "/state", i64::MIN))
+            .unwrap();
+
+        let now_ms = i64::MIN + 1;
+        assert_eq!(db.live_daemons("/state", now_ms, 2).unwrap().len(), 1);
+        assert_eq!(
+            db.freshest_live_daemon("/state", now_ms, 2)
+                .unwrap()
+                .map(|row| row.daemon_id),
+            Some("old-clock".into())
         );
     }
 

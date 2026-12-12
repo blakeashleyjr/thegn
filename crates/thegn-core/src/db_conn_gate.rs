@@ -112,13 +112,20 @@ mod tests {
         static G: ConnGate = ConnGate::new(1);
         assert!(G.acquire(Duration::MAX).is_some(), "free slot, no wait");
         let held = G.acquire(Duration::from_millis(10)).expect("slot");
-        let waiter = std::thread::spawn(|| G.acquire(Duration::MAX).is_some());
+        let (sent, received) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let acquired = G.acquire(Duration::from_secs(1)).is_some();
+            sent.send(acquired).expect("completion receiver");
+        });
         std::thread::sleep(Duration::from_millis(20));
         drop(held);
         assert!(
-            waiter.join().expect("waiter"),
+            received
+                .recv_timeout(Duration::from_secs(2))
+                .expect("waiter completion timeout"),
             "slot handed over on release"
         );
+        waiter.join().expect("waiter");
     }
 
     #[test]
