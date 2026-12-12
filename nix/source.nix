@@ -39,6 +39,7 @@
     "docs/api"
     "README.md"
     "instance-layout.txt" # crates/thegn-core/src/instance.rs include_str!
+    "test/action-routes.tsv" # crates/thegn-proto action route table include_str!
   ];
   # Keep a path when it IS an allowed root, lives under one, or is a parent on
   # the way to one — nix has to descend `docs/` to reach `docs/help`.
