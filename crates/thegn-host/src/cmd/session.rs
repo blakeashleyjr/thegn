@@ -628,10 +628,23 @@ fn search_hit_line(hit: &thegn_svc::control::SessionSearchHit, now_ms: u64) -> S
 /// the caller is in, resolved like every other worktree-scoped verb
 /// (`resolve_worktree`) — so a search from a subdirectory still names the
 /// worktree root the daemon records sessions under, not the subdirectory.
-fn search_scope_worktree(env_wt: Option<String>, cwd: &Path) -> String {
-    super::resolve_worktree_from(None, env_wt, cwd)
+fn search_scope_worktree(
+    env_wt: Option<String>,
+    cwd: std::io::Result<std::path::PathBuf>,
+) -> Result<String> {
+    let resolved = match cwd {
+        Ok(cwd) => super::resolve_worktree_from(None, env_wt, &cwd),
+        Err(err) => match env_wt
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.exists())
+        {
+            Some(worktree) => worktree,
+            None => return Err(err.into()),
+        },
+    };
+    Ok(resolved
         .to_string_lossy()
-        .into_owned()
+        .into_owned())
 }
 
 async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
@@ -719,12 +732,13 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             regex,
             json,
         } => {
-            let worktree = (scope == "worktree").then(|| {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+            let worktree = if scope == "worktree" {
                 // best-effort: optional input: the variable may legitimately be unset
                 let env_wt = std::env::var("THEGN_WORKTREE").ok();
-                search_scope_worktree(env_wt, &cwd)
-            });
+                Some(search_scope_worktree(env_wt, std::env::current_dir())?)
+            } else {
+                None
+            };
             let reply = client
                 .search_sessions(&query, &scope, worktree.as_deref(), regex)
                 .await?;
@@ -1442,7 +1456,7 @@ pub(crate) fn open_preflight(
 /// `--parent`, `--parent-artifact` and `--chunk` are dispatch-only
 /// (`--stage --issue`): without `--issue` the open is a plain launch that
 /// writes no parented row and never runs the chunk scope gate, so the flag
-/// would be silently dropped. Refused offline, like `--lease` is.
+/// would be silently dropped. Refused before connecting to the daemon.
 fn dispatch_only_flags_preflight(
     issue: bool,
     parent: bool,
@@ -4834,15 +4848,49 @@ mod hunt_host_36_tests {
         assert!(out.status.success());
         let sub = repo.join("src").join("deep");
         std::fs::create_dir_all(&sub).unwrap();
-        let scope = search_scope_worktree(None, &sub);
-        // The daemon keeps a session when its worktree starts_with the scope;
-        // a subdirectory scope would match nothing under the root.
-        assert!(
-            std::path::Path::new(&repo.canonicalize().unwrap())
-                .starts_with(std::path::Path::new(&scope).canonicalize().unwrap()),
-            "scope {scope} must cover worktree {}",
-            repo.display()
+        let scope = search_scope_worktree(None, Ok(sub)).unwrap();
+        assert_eq!(
+            std::path::Path::new(&scope).canonicalize().unwrap(),
+            repo.canonicalize().unwrap()
         );
+    }
+
+    #[test]
+    fn worktree_search_scope_prefers_nested_checkout_over_env_worktree() {
+        let t = tempfile::tempdir().unwrap();
+        let outer = t.path().join("outer");
+        std::fs::create_dir_all(&outer).unwrap();
+        #[expect(clippy::disallowed_methods)]
+        let out = thegn_core::util::git_cmd(&outer)
+            .args(["-c", "commit.gpgsign=false", "init", "-q"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let inner = outer.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        #[expect(clippy::disallowed_methods)]
+        let out = thegn_core::util::git_cmd(&inner)
+            .args(["-c", "commit.gpgsign=false", "init", "-q"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let env_wt = outer.to_string_lossy().into_owned();
+        let inner_hit = inner.join("session");
+        let outer_hit = outer.join("session");
+        let scope = search_scope_worktree(Some(env_wt), Ok(inner.clone())).unwrap();
+        let resolved_root = std::path::Path::new(&scope).canonicalize().unwrap();
+        assert_eq!(resolved_root, inner.canonicalize().unwrap());
+        // Match the daemon's starts_with scope predicate: the inner checkout
+        // is included, while a session in the enclosing checkout is excluded.
+        assert!(inner_hit.starts_with(&resolved_root));
+        assert!(!outer_hit.starts_with(&resolved_root));
+    }
+
+    #[test]
+    fn worktree_search_scope_preserves_current_dir_error() {
+        let err = search_scope_worktree(None, Err(std::io::Error::other("cwd unavailable")))
+            .unwrap_err();
+        assert!(err.to_string().contains("cwd unavailable"), "{err}");
     }
 
     #[test]
