@@ -249,6 +249,7 @@ mod tests {
         for t in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
             let v = parse_line(&event_line(t, "o", "x"));
             assert!(v[0].is_number(), "time {t} -> {v}");
+            assert_eq!(v[0].as_f64(), Some(0.0));
         }
     }
 

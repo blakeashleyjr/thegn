@@ -371,6 +371,10 @@ pub fn tar_listing<R: Read>(
             listing.truncated = Some(Truncation::MaxEntries);
             return Ok(listing);
         }
+        if 512 > max_scan_bytes.saturating_sub(scanned) {
+            listing.truncated = Some(Truncation::ScanLimit);
+            return Ok(listing);
+        }
         let mut block = [0u8; 512];
         match read_full(r, &mut block) {
             Ok(512) => {}
@@ -400,6 +404,10 @@ pub fn tar_listing<R: Read>(
                     return Err("tar long name too large".into());
                 }
                 let padded = pad512(size);
+                if padded > max_scan_bytes.saturating_sub(scanned) {
+                    listing.truncated = Some(Truncation::ScanLimit);
+                    return Ok(listing);
+                }
                 let mut buf = vec![0u8; usize::try_from(padded).map_err(|_| "tar long name")?];
                 let got = read_full(r, &mut buf).map_err(|e| format!("tar read failed: {e}"))?;
                 if got != buf.len() {
@@ -479,8 +487,7 @@ pub fn tar_listing<R: Read>(
             Some(got) => {
                 scanned = scanned.saturating_add(got);
                 if got < to_skip {
-                    // Stream ended mid-data: a clean EOF after the last entry.
-                    return Ok(listing);
+                    return Err("tar data truncated".into());
                 }
             }
         }
@@ -764,7 +771,60 @@ mod tests {
         };
         let l = tar_listing(&mut r, 100, 64 * 1024, &AtomicBool::new(false)).unwrap();
         assert_eq!(l.truncated, Some(Truncation::ScanLimit));
-        assert!(read.get() < 1024 * 1024, "read {} bytes", read.get());
+        assert!(
+            read.get() <= 64 * 1024 - 512,
+            "read {} bytes after the 512-byte header",
+            read.get()
+        );
+    }
+
+    struct CountingReader<R> {
+        inner: R,
+        read: std::cell::Cell<u64>,
+    }
+
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let got = self.inner.read(buf)?;
+            self.read.set(self.read.get() + got as u64);
+            Ok(got)
+        }
+    }
+
+    #[test]
+    fn tar_header_read_respects_scan_limit() {
+        let h = tar_header("a", b"00000000000\0", b'0', "", "");
+        let mut r = CountingReader {
+            inner: Cursor::new(h),
+            read: std::cell::Cell::new(0),
+        };
+        let l = tar_listing(&mut r, 10, 511, &AtomicBool::new(false)).unwrap();
+        assert_eq!(l.truncated, Some(Truncation::ScanLimit));
+        assert_eq!(r.read.get(), 0);
+    }
+
+    #[test]
+    fn tar_gnu_long_name_body_respects_scan_limit() {
+        let h = tar_header("long", b"00000001001\0", b'L', "", "");
+        let mut archive = h.to_vec();
+        archive.extend_from_slice(&vec![b'n'; 513]);
+        let mut r = CountingReader {
+            inner: Cursor::new(archive),
+            read: std::cell::Cell::new(0),
+        };
+        let l = tar_listing(&mut r, 10, 1024, &AtomicBool::new(false)).unwrap();
+        assert_eq!(l.truncated, Some(Truncation::ScanLimit));
+        assert_eq!(r.read.get(), 512);
+    }
+
+    #[test]
+    fn tar_short_member_payload_is_truncated_data() {
+        let mut archive = tar_header("a", b"00000001130\0", b'0', "", "").to_vec();
+        archive.push(b'x');
+        assert!(tl(&archive, 10, 1 << 20)
+            .unwrap_err()
+            .contains("data truncated"));
+        assert!(tl(&tar_file("a", b"x"), 10, 1 << 20).is_ok());
     }
 
     #[test]
