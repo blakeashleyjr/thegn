@@ -431,7 +431,7 @@ impl<F: SupplyFs> SupplyReader<F> {
                 voltage_now: voltage,
                 energy_full: supply.static_values[0],
                 charge_full: supply.static_values[2],
-                voltage_min_design: supply.static_values[4],
+                voltage_min_design: supply.static_values[4].filter(|voltage| *voltage > 0),
             });
         }
         if !status_ac && !out.is_empty() {

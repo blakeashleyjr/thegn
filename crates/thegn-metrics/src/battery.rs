@@ -515,6 +515,37 @@ mod tests {
     }
 
     #[test]
+    fn zero_design_voltage_uses_capacity_fallback_for_combined_batteries() {
+        let dir = fixture("zero-design-voltage");
+        supply(
+            dir.path(),
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging\n"),
+                ("capacity", "100\n"),
+                ("energy_now", "50000000\n"),
+                ("energy_full", "50000000\n"),
+            ],
+        );
+        supply(
+            dir.path(),
+            "BAT1",
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging\n"),
+                ("capacity", "20\n"),
+                ("charge_now", "1000000\n"),
+                ("charge_full", "5000000\n"),
+                ("voltage_min_design", "0\n"),
+            ],
+        );
+        let mut reader = BatteryReader::new(dir.path().to_path_buf());
+
+        assert_eq!(reader.sample(Instant::now()).battery, Some((60, false)));
+    }
+
+    #[test]
     fn device_scope_battery_is_ignored() {
         let dir = fixture("device-scope");
         supply(

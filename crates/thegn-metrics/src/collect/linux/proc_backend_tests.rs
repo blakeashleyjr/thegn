@@ -133,6 +133,40 @@ fn sampler_backend_samples_and_reset_clear_native_baseline_and_kept_handles() {
 }
 
 #[test]
+fn overflowing_rss_is_zero_in_the_displayed_native_row() {
+    let mut fs = FakeProcFs::new();
+    fs.insert(
+        1,
+        summary_process(
+            SummaryRow {
+                pid: 1,
+                ppid: 0,
+                state: 'S',
+                threads: 1,
+                flags: 0,
+                rss_pages: 1 << 52,
+            },
+            10,
+            250,
+        ),
+    );
+    let mut native = NativeBackend::with(fs, 8, None, Some(100), Some(4096));
+    let mut primed = false;
+
+    let (snapshot, successful) = sample_with(
+        &mut native,
+        request(&[], 1),
+        Instant::now(),
+        20,
+        &mut primed,
+    );
+
+    assert!(successful);
+    assert_eq!(snapshot.procs.len(), 1);
+    assert_eq!(snapshot.procs[0].rss_bytes, 0);
+}
+
+#[test]
 fn native_projection_uses_pass_stat_and_keeps_the_722_pid_pass_bounded() {
     let mut fs = FakeProcFs::new();
     for pid in 1..=722_u32 {

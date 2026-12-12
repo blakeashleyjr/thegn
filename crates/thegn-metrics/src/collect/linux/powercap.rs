@@ -330,6 +330,9 @@ fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
 }
 
 fn wrapped_delta(previous: u64, current: u64, max_range: Option<u64>) -> Option<u64> {
+    if max_range.is_some_and(|range| previous > range || current > range) {
+        return None;
+    }
     if current >= previous {
         Some(current - previous)
     } else if let Some(max_range) = max_range {

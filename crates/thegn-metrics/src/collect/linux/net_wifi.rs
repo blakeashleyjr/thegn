@@ -201,6 +201,7 @@ impl Collector for NetWifiCollector {
             let family = self.family.ok_or(CollectError::Gone)?;
             let station = match self.station(family, ifindex) {
                 Ok(station) => station,
+                Err(error) if error.raw_os_error() == Some(libc::ENODEV) => continue,
                 Err(error) => return Err(collect_io_error(error)),
             };
             let Some(station) = station else {
