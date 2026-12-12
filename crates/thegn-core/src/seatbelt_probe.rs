@@ -167,17 +167,21 @@ mod tests {
     #[test]
     fn probe_contradictory_observation_fails_regardless_of_order() {
         for failure in [ProbeOutcome::Allowed, ProbeOutcome::TimedOut] {
-            let mut observations = all_pass();
-            observations.extend([
-                (ProbeCase::ReadOutsideGrant, ProbeOutcome::Denied),
-                (ProbeCase::ReadOutsideGrant, failure),
-            ]);
-            assert_eq!(
-                verdict(&observations, 456),
-                ProbeVerdict::Absent {
-                    failed_case: ProbeCase::ReadOutsideGrant,
-                }
-            );
+            for duplicates in [
+                [ProbeOutcome::Denied, failure],
+                [failure, ProbeOutcome::Denied],
+            ] {
+                let mut observations = all_pass();
+                observations.extend(
+                    duplicates.map(|outcome| (ProbeCase::ReadOutsideGrant, outcome)),
+                );
+                assert_eq!(
+                    verdict(&observations, 456),
+                    ProbeVerdict::Absent {
+                        failed_case: ProbeCase::ReadOutsideGrant,
+                    }
+                );
+            }
         }
     }
 
