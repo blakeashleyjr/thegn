@@ -517,16 +517,17 @@ pub fn parse_bisect(
 }
 
 /// Scan bisect command stdout for the culprit line, anchored to the start of a
-/// line with a 40-hex sha (so a commit subject quoting the phrase mid-line can't
-/// fool it). git prints `"<full-sha> is the first <term> commit"`, where older
+/// line with a full object id — 40 hex (SHA-1) or 64 hex (SHA-256) — so a
+/// commit subject quoting the phrase mid-line can't fool it. git prints `"<full-sha> is the first <term> commit"`, where older
 /// git used the bare term (`bad`) and git >= 2.55 quotes it (`'bad'`); custom
 /// bisect terms flow through the same way (`'broken'`). We accept a single
 /// space-free token between the fixed `is the first` / `commit` anchors, which
 /// matches every form without being fooled by a subject that keeps going.
 pub fn find_culprit(stdout: &str) -> Option<String> {
     stdout.lines().find_map(|line| {
-        let (sha, rest) = line.split_at_checked(40)?;
-        if !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let hex_len = line.bytes().take_while(u8::is_ascii_hexdigit).count();
+        let (sha, rest) = line.split_at_checked(hex_len)?;
+        if !valid_oid(sha) {
             return None;
         }
         let term = rest
@@ -538,14 +539,21 @@ pub fn find_culprit(stdout: &str) -> Option<String> {
 }
 
 /// Parse `git version` output ("git version 2.43.0"; vendor suffixes like
-/// "2.39.2.windows.1" only contribute their first three components) into
-/// (major, minor, patch). A missing/non-numeric patch is 0; anything without
+/// "2.39.2.windows.1" or "2.39.3 (Apple Git-146)" only contribute their
+/// first three components) into (major, minor, patch). The patch is its
+/// leading digits; a missing/non-numeric patch is 0; anything without
 /// numeric major.minor is `None`.
 pub fn parse_git_version(out: &str) -> Option<(u32, u32, u32)> {
     let mut it = out.trim().strip_prefix("git version ")?.split('.');
     let major = it.next()?.parse().ok()?;
     let minor = it.next()?.parse().ok()?;
-    let patch = it.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let patch = it
+        .next()
+        .and_then(|p| {
+            let digits = p.bytes().take_while(u8::is_ascii_digit).count();
+            p[..digits].parse().ok()
+        })
+        .unwrap_or(0);
     Some((major, minor, patch))
 }
 
@@ -1084,6 +1092,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn culprit_found_in_sha256_repositories() {
+        // `git init --object-format=sha256` prints a 64-hex culprit; the rest
+        // of this module accepts 64-hex ids, so bisect must too.
+        let sha = "ab12".repeat(16);
+        let out = format!("Bisecting...\n{sha} is the first bad commit\ncommit {sha}\n");
+        assert_eq!(find_culprit(&out).as_deref(), Some(sha.as_str()));
+        assert_eq!(
+            find_culprit(&format!("{sha} is the first 'broken' commit")).as_deref(),
+            Some(sha.as_str())
+        );
+        // Neither SHA-1 nor SHA-256 length: rejected.
+        assert_eq!(
+            find_culprit(&format!("{} is the first bad commit", "a".repeat(41))),
+            None
+        );
+        assert_eq!(
+            find_culprit(&format!("{} is the first bad commit", "a".repeat(65))),
+            None
+        );
+    }
+
     // --- version ---
 
     #[test]
@@ -1096,6 +1126,15 @@ mod tests {
         );
         // Two-component versions get patch 0.
         assert_eq!(parse_git_version("git version 2.30"), Some((2, 30, 0)));
+        // Apple's build appends a parenthesised vendor tag to the patch.
+        assert_eq!(
+            parse_git_version("git version 2.39.3 (Apple Git-146)\n"),
+            Some((2, 39, 3))
+        );
+        assert_eq!(
+            parse_git_version("git version 2.50.0-rc1"),
+            Some((2, 50, 0))
+        );
         assert_eq!(parse_git_version("garbage"), None);
         assert_eq!(parse_git_version(""), None);
         assert_eq!(parse_git_version("git version x.y.z"), None);

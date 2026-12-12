@@ -126,25 +126,34 @@ impl Grants {
 /// everything. Operates on bytes — patterns/resources here are ASCII
 /// (package names, hosts, commands), and `/` (0x2f) never appears inside a
 /// UTF-8 multibyte sequence, so segment detection is safe.
+///
+/// Values can come from the network (MCP tool names, tailnet tags), so this
+/// is a bottom-up table in O(pattern × value) time and O(value) memory — a
+/// backtracking matcher goes exponential on patterns with several wildcards.
 pub fn glob_match(pattern: &str, value: &str) -> bool {
-    m(pattern.as_bytes(), value.as_bytes())
-}
-
-fn m(p: &[u8], v: &[u8]) -> bool {
-    if p.is_empty() {
-        return v.is_empty();
+    let (p, v) = (pattern.as_bytes(), value.as_bytes());
+    // `row(i)[j]` = whether `p[i..]` matches `v[j..]`. Row `i` reads rows
+    // `i + 1` and `i + 2` (`**` consumes two pattern bytes) and itself.
+    let mut next2 = vec![false; v.len() + 1];
+    let mut next1 = vec![false; v.len() + 1];
+    next1[v.len()] = true; // empty pattern matches only the empty value
+    for i in (0..p.len()).rev() {
+        let mut cur = vec![false; v.len() + 1];
+        for j in (0..=v.len()).rev() {
+            let more = j < v.len();
+            cur[j] = if p[i..].starts_with(b"**") {
+                // Zero chars, or one more char (any, incl. `/`) then retry.
+                next2[j] || (more && cur[j + 1])
+            } else if p[i] == b'*' {
+                // Zero chars, or one more char that is not `/`, then retry.
+                next1[j] || (more && v[j] != b'/' && cur[j + 1])
+            } else {
+                more && v[j] == p[i] && next1[j + 1]
+            };
+        }
+        next2 = std::mem::replace(&mut next1, cur);
     }
-    if p.starts_with(b"**") {
-        let rest = &p[2..];
-        // `**` matches zero chars, or one more char (any, incl. `/`) then retry.
-        return m(rest, v) || (!v.is_empty() && m(p, &v[1..]));
-    }
-    if p[0] == b'*' {
-        let rest = &p[1..];
-        // `*` matches zero chars, or one more char that is not `/`, then retry.
-        return m(rest, v) || (!v.is_empty() && v[0] != b'/' && m(p, &v[1..]));
-    }
-    !v.is_empty() && v[0] == p[0] && m(&p[1..], &v[1..])
+    next1[0]
 }
 
 #[cfg(test)]
@@ -167,6 +176,71 @@ mod tests {
         assert!(glob_match("**/server-foo", "a/b/server-foo"));
         // mixed
         assert!(glob_match("@scope/**", "@scope/deep/pkg"));
+    }
+
+    #[test]
+    fn glob_many_wildcards_against_a_long_hostile_value_is_fast() {
+        // A server-advertised tool name is untrusted; a user pattern with a
+        // handful of `*`/`**` must not turn a long near-miss into
+        // exponential backtracking (the old recursive matcher never returned).
+        let value = "a".repeat(4096);
+        let start = std::time::Instant::now();
+        assert!(!glob_match("*a*a*a*a*a*a*a*a*a*a*a*a*b", &value));
+        assert!(!glob_match("**a**a**a**a**a**a**a**a**a**b", &value));
+        assert!(glob_match("*a*a*a*a*a*a*a*a*a*a*a*a*", &value));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "glob_match took {:?}",
+            start.elapsed()
+        );
+    }
+
+    /// The original recursive definition, kept as the semantic oracle.
+    fn reference(p: &[u8], v: &[u8]) -> bool {
+        if p.is_empty() {
+            return v.is_empty();
+        }
+        if p.starts_with(b"**") {
+            return reference(&p[2..], v) || (!v.is_empty() && reference(p, &v[1..]));
+        }
+        if p[0] == b'*' {
+            return reference(&p[1..], v)
+                || (!v.is_empty() && v[0] != b'/' && reference(p, &v[1..]));
+        }
+        !v.is_empty() && v[0] == p[0] && reference(&p[1..], &v[1..])
+    }
+
+    #[test]
+    fn glob_table_matches_the_recursive_definition() {
+        // Every pattern and value over a small alphabet up to length 4/5.
+        fn all(alphabet: &[u8], max: usize) -> Vec<Vec<u8>> {
+            let mut out = vec![Vec::new()];
+            let mut frontier = vec![Vec::new()];
+            for _ in 0..max {
+                let mut next = Vec::new();
+                for s in &frontier {
+                    for &c in alphabet {
+                        let mut t = s.clone();
+                        t.push(c);
+                        next.push(t);
+                    }
+                }
+                out.extend(next.iter().cloned());
+                frontier = next;
+            }
+            out
+        }
+        let patterns = all(b"*/a", 4);
+        let values = all(b"/ab", 5);
+        for p in &patterns {
+            for v in &values {
+                let (ps, vs) = (
+                    std::str::from_utf8(p).unwrap(),
+                    std::str::from_utf8(v).unwrap(),
+                );
+                assert_eq!(glob_match(ps, vs), reference(p, v), "{ps:?} vs {vs:?}");
+            }
+        }
     }
 
     fn g(kind: &str, scope: &str) -> Grant {
