@@ -2038,13 +2038,12 @@ impl Db {
             );
         }
 
-        // A current-schema file this process already verified (same path and
-        // inode) skips the full-file integrity scan below: `quick_check` reads
-        // every page, and `Db::open` runs on the host loop hundreds of times a
-        // session. The first open of each file per process still checks it.
+        // Schema verification can be memoized, but `quick_check` must run on
+        // every open: another process can corrupt a data page in place while
+        // leaving the schema stamp readable.
         let verification_key = shared_path
             .and_then(|path| db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION));
-        let verified = open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
+        let schema_verified = open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
             && ver == SCHEMA_VERSION
             && verification_key
                 .as_ref()
@@ -2057,7 +2056,7 @@ impl Db {
                     file.display()
                 )
             })?;
-            if metadata.len() > 0 && !verified {
+            if metadata.len() > 0 {
                 #[cfg(test)]
                 db_open_memo::count_integrity_check();
                 let verdict: String = conn
@@ -2124,7 +2123,7 @@ impl Db {
         if ver == 0 {
             conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         }
-        if !verified {
+        if !schema_verified {
             conn.pragma_update(None, "journal_mode", "WAL")?;
         }
         // WAL + synchronous=NORMAL: commits stop fsyncing the WAL (only
