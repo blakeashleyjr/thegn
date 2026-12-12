@@ -525,6 +525,14 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             None
         };
         let info = match kind {
+            // A rebase paused at a `break`/`exec` stop (or before its first
+            // pick) has its state dir but no `REBASE_HEAD`; `name-rev` then
+            // prints nothing. The rebase is still live, so keep the banner
+            // with an empty (unresolvable) `onto` rather than failing the probe.
+            Some((MergeKind::Rebase, head)) if !exists(head)? => Some(MergeInfo {
+                kind: MergeKind::Rebase,
+                onto: String::new(),
+            }),
             Some((kind, head)) => Some(MergeInfo {
                 kind,
                 onto: name_of(head)?,
@@ -545,7 +553,18 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     /// commit-calendar feed. Cheap: one line per commit.
     fn commit_times(&self, loc: &GitLoc, weeks: usize) -> Result<Vec<i64>> {
         let since = format!("{weeks}.weeks");
-        let out = run(loc, &["log", "--since", &since, "--format=%ct"])?;
+        // `log.showSignature` would interleave verifier output with the
+        // timestamps (and run the configured gpg program on a read).
+        let out = run(
+            loc,
+            &[
+                "log",
+                "--no-show-signature",
+                "--since",
+                &since,
+                "--format=%ct",
+            ],
+        )?;
         parse_commit_times(&out)
     }
 
@@ -558,6 +577,17 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
         path: &str,
         max_lines: usize,
     ) -> Result<Vec<Hunk>> {
+        // An unborn HEAD has nothing to diff against; use the empty tree, as
+        // `CliGit::diff_files` does, so the preview matches the Changes list.
+        let unborn_base;
+        let base = if base == "HEAD"
+            && let Some(empty) = unborn_head_empty_tree(loc)?
+        {
+            unborn_base = empty;
+            unborn_base.as_str()
+        } else {
+            base
+        };
         // External diff and textconv drivers are repo-configurable helpers that
         // emit output the parser cannot use and must not execute during reads.
         let out = run(
@@ -588,7 +618,8 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     }
 
     /// The last `n` commits as structured records (parents included — the
-    /// commit-graph / commits-view feed).
+    /// commit-graph / commits-view feed). Signature display is disabled, as
+    /// for [`Self::reflog`]: verifier output would corrupt the NUL framing.
     fn log_commits(&self, loc: &GitLoc, n: usize) -> Result<Vec<Commit>> {
         let n = n.to_string();
         let out = run(
@@ -596,6 +627,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             &[
                 "log",
                 "-z",
+                "--no-show-signature",
                 "--format=%H%x00%h%x00%an%x00%ae%x00%ct%x00%P%x00%D%x00%s",
                 "-n",
                 &n,
@@ -615,6 +647,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             &[
                 "log",
                 "-z",
+                "--no-show-signature",
                 "--format=%H%x00%h%x00%an%x00%ae%x00%ct%x00%P%x00%D%x00%s",
                 "-n",
                 &n,
@@ -727,6 +760,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             "-c",
             "diff.noprefix=false",
             "show",
+            "--no-show-signature",
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
@@ -2935,9 +2969,19 @@ impl GitBackend for CliGit {
     }
 
     fn current_branch(&self, loc: &GitLoc) -> Result<String> {
-        Ok(run(loc, &["rev-parse", "--abbrev-ref", "HEAD"])?
-            .trim()
-            .to_string())
+        // `symbolic-ref` names an unborn branch too (`rev-parse --abbrev-ref
+        // HEAD` exits 128 before the first commit) and, like gix, never
+        // disambiguates to `heads/<name>`. Exit 1 is a detached HEAD.
+        let (exit, out) = run_status(loc, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+        match exit {
+            0 => {
+                let name = out.trim();
+                anyhow::ensure!(!name.is_empty(), "git symbolic-ref HEAD returned no name");
+                Ok(name.to_string())
+            }
+            1 => Ok("HEAD".to_string()),
+            _ => anyhow::bail!("git symbolic-ref HEAD exited with status {exit}"),
+        }
     }
 
     fn ahead_behind(&self, loc: &GitLoc) -> Result<Option<(usize, usize)>> {
@@ -4523,6 +4567,151 @@ mod tests {
         assert_eq!(entries[0].path, "new.txt");
         assert_eq!(entries[0].added, 2);
         assert_eq!(entries[0].deleted, 0);
+    }
+
+    #[test]
+    fn diff_hunks_on_an_unborn_head_previews_staged_files() {
+        // Regression: the Changes list diffs an unborn HEAD against the empty
+        // tree, but the hunk preview passed the literal `HEAD`, so every
+        // preview in a fresh repository failed with "bad revision 'HEAD'".
+        let repo = testutil::TestRepo::new("hunks-unborn-head");
+        std::fs::write(repo.dir.join("new.txt"), "one\ntwo\n").unwrap();
+        testutil::git_in(&repo.dir, &["add", "new.txt"]);
+        let hunks = CliGit
+            .diff_hunks(&repo.loc(), "HEAD", "new.txt", 16)
+            .unwrap();
+        assert_eq!(hunks.len(), 1, "{hunks:?}");
+        assert_eq!(
+            hunks[0].lines,
+            vec![('+', "one".to_string()), ('+', "two".to_string())]
+        );
+    }
+
+    #[test]
+    fn cli_current_branch_names_an_unborn_branch_like_gix() {
+        // Regression: `rev-parse --abbrev-ref HEAD` exits 128 before the first
+        // commit, so the CLI backend failed the branch glyph where gix
+        // reported the branch name.
+        let repo = testutil::TestRepo::new("current-branch-unborn");
+        let loc = repo.loc();
+        assert_eq!(CliGit.current_branch(&loc).unwrap(), "main");
+        assert_eq!(GixGit::new().current_branch(&loc).unwrap(), "main");
+
+        repo.commit_file("a.txt", "a\n", "first");
+        assert_eq!(CliGit.current_branch(&loc).unwrap(), "main");
+        let head = repo.head();
+        testutil::git_in(&repo.dir, &["checkout", "-q", "--detach", &head]);
+        assert_eq!(CliGit.current_branch(&loc).unwrap(), "HEAD");
+        assert_eq!(GixGit::new().current_branch(&loc).unwrap(), "HEAD");
+    }
+
+    /// A repository whose HEAD commit carries a `gpgsig` header, with
+    /// `log.showSignature` on and a verifier that prints to stderr (which Git
+    /// relays onto stdout), so no real gpg is needed.
+    #[cfg(unix)]
+    fn signed_head_repo(tag: &str) -> testutil::TestRepo {
+        use std::os::unix::fs::PermissionsExt as _;
+        let repo = testutil::TestRepo::new(tag);
+        repo.commit_file("a.txt", "a\n", "base");
+        let tree = repo.out(&["rev-parse", "HEAD^{tree}"]);
+        let parent = repo.head();
+        let object = format!(
+            "tree {tree}\nparent {parent}\nauthor t <t@e> 1700000000 +0000\n\
+             committer t <t@e> 1700000000 +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n fake\n -----END PGP SIGNATURE-----\n\nsigned\n"
+        );
+        let object_path = repo.dir.join(".git").join("signed-commit");
+        std::fs::write(&object_path, object).unwrap();
+        let oid = repo.out(&[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            object_path.to_str().unwrap(),
+        ]);
+        testutil::git_in(&repo.dir, &["update-ref", "refs/heads/main", &oid]);
+        let verifier = repo.dir.join(".git").join("fake-gpg");
+        std::fs::write(
+            &verifier,
+            "#!/bin/sh\necho 'gpg: fake verifier output' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o755)).unwrap();
+        testutil::git_in(&repo.dir, &["config", "log.showSignature", "true"]);
+        testutil::git_in(
+            &repo.dir,
+            &["config", "gpg.program", verifier.to_str().unwrap()],
+        );
+        // Fixture self-check: a plain log really does carry verifier output.
+        assert!(
+            repo.out(&["log", "-1", "--format=%s"])
+                .contains("fake verifier output")
+        );
+        repo
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_reads_ignore_log_show_signature() {
+        // Regression: `log_commits`, `log_commits_ref` and `commit_times` did
+        // not pass `--no-show-signature` (unlike `reflog`/`log_graph`), so a
+        // user with `log.showSignature = true` got verifier text spliced into
+        // the records, and the configured gpg program ran on every read.
+        let repo = signed_head_repo("log-show-signature");
+        let loc = repo.loc();
+        let head = repo.head();
+
+        let commits = CliGit.log_commits(&loc, 5).unwrap();
+        assert_eq!(commits.len(), 2, "{commits:?}");
+        assert_eq!(commits[0].sha, head);
+        assert_eq!(commits[0].subject, "signed");
+
+        let commits = CliGit.log_commits_ref(&loc, "main", 5).unwrap();
+        assert_eq!(commits.len(), 2, "{commits:?}");
+        assert_eq!(commits[0].sha, head);
+
+        let times = CliGit.commit_times(&loc, 100_000).unwrap();
+        assert_eq!(times.len(), 2, "{times:?}");
+        assert!(times.contains(&1_700_000_000));
+
+        let patch = CliGit.commit_diff(&loc, &head, None).unwrap();
+        assert!(!patch.contains("fake verifier output"), "{patch}");
+    }
+
+    #[test]
+    fn merge_state_reports_a_rebase_paused_without_rebase_head() {
+        // Regression: a rebase stopped at a `break` (or a failed `exec`) has
+        // its state dir but no `REBASE_HEAD`. `name-rev` then prints nothing,
+        // so `merge_state` returned `Err` and the REBASING banner never showed.
+        let repo = testutil::TestRepo::new("rebase-break");
+        repo.commit_file("a.txt", "a\n", "first");
+        repo.commit_file("b.txt", "b\n", "second");
+        let editor = repo.dir.join(".git").join("seq-editor.sh");
+        std::fs::write(&editor, "#!/bin/sh\necho break > \"$1\"\n").unwrap();
+        let out = thegn_core::util::git_cmd(&repo.dir)
+            .args(GIT_FIXTURE_OVERRIDES)
+            .args(["rebase", "-i", "HEAD~1"])
+            .env("GIT_SEQUENCE_EDITOR", format!("sh {}", editor.display()))
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@e")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@e")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(repo.dir.join(".git/rebase-merge/onto").is_file());
+        assert!(!repo.dir.join(".git/REBASE_HEAD").exists());
+
+        let state = CliGit
+            .merge_state(&repo.loc())
+            .unwrap()
+            .expect("paused rebase detected");
+        assert_eq!(state.kind, MergeKind::Rebase);
+        assert_eq!(state.onto, "");
     }
 
     #[test]
