@@ -48,6 +48,29 @@ argument error on the HTTP and gRPC control surfaces.
   partial-list reason
 - **AND** the CLI retains those rows and reports the partial result on stderr
 
+### Requirement: Partial provider listings retain only valid rows
+
+When an issue provider returns a partial listing, `list_per_provider` SHALL
+retain rows that pass issue identity validation and discard malformed rows.
+The account SHALL remain marked as partial even when validation removes every
+row, so callers do not treat an incomplete provider response as complete.
+
+#### Scenario: A partial page contains valid and malformed rows
+
+- **WHEN** a provider returns a partial page containing both valid and
+  malformed issue rows
+- **THEN** `list_per_provider` retains the valid rows and drops the malformed
+  rows
+- **AND** callers report that account as partial
+
+#### Scenario: Validation removes every row from a partial page
+
+- **WHEN** every row in a provider's partial page fails issue identity
+  validation
+- **THEN** `list_per_provider` returns an empty partial result for that
+  account
+- **AND** callers still report that account as partial
+
 ### Requirement: Linear issue reads expose blockers
 
 Linear issue reads SHALL map blocking relations to the shared `blocked_by`

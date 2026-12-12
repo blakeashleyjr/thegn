@@ -2614,9 +2614,11 @@ mod tests {
         }
     }
 
-    /// `list_per_provider` feeds the cache hydrator and `thegn issue list`,
-    /// which keep partial rows as-is: an invalid partial row must be dropped
-    /// here, exactly as the best-effort `list_issues` path drops it.
+    /// `list_per_provider` feeds `thegn issue list`, which prints partial rows
+    /// directly. Router validation also keeps malformed rows out of the
+    /// hydrator's shared-ID calculation; the hydrator separately validates
+    /// rows before persistence. Drop malformed rows here but preserve the
+    /// partial result.
     #[test]
     fn per_provider_partial_rows_are_identity_validated() {
         let mut router = IssueRouter::from_config(&IssuesConfig::default());
