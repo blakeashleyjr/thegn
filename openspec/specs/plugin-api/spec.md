@@ -214,7 +214,9 @@ delivery SHALL be coalesced per plugin and worktree in the bounded resident
 writer queue, and queue-full or closed delivery SHALL drop the event. The host
 SHALL refuse plugin-to-host `emit` with a typed `unsupported` error until a
 host consumer exists. This direction boundary prevents a plugin event from
-being fed back as a host event.
+being fed back as a host event. A `thegn.worktree_scanned` subscription SHALL
+belong to the resident session that created it; replacing that session after a
+crash SHALL clear its subscriptions.
 
 #### Scenario: An eligible plugin subscribes to a scan event
 
@@ -229,3 +231,12 @@ being fed back as a host event.
   or sends `emit`
 - **THEN** the host returns `unsupported` or `denied` and creates no event
   effect
+
+#### Scenario: A respawned session must subscribe again
+
+- **WHEN** a resident session subscribed to `thegn.worktree_scanned` crashes
+  and the host replaces it
+- **AND** a scan changes a worktree before the replacement subscribes
+- **THEN** the replacement receives no event for that scan
+- **AND** after the replacement subscribes to `thegn.worktree_scanned`, changed
+  scans are delivered to it
