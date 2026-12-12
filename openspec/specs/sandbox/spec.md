@@ -323,12 +323,20 @@ the shared bounded subprocess runner, with a finite deadline, concurrently
 drained bounded diagnostics, and process-tree termination on timeout or
 cancellation. Projection transport commands SHALL refuse to start on platforms
 where the runner cannot terminate the whole process tree.
+If a piped reader fails with a non-interrupted read error, the runner SHALL
+finish draining that stream instead of waiting out the full reader grace.
 
 #### Scenario: A descendant holds a projection pipe open
 
 - **WHEN** an SSHFS or rsync command exits while a descendant retains a captured pipe
 - **THEN** the projection operation returns within its configured deadline and does not
   wait indefinitely for EOF
+
+#### Scenario: A projection pipe reader fails
+
+- **WHEN** a captured pipe reader encounters a non-interrupted read error
+- **THEN** the runner treats the stream as finished and does not wait out the
+  remaining reader grace
 
 #### Scenario: The platform cannot terminate a projection process tree
 

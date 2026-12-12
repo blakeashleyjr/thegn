@@ -229,7 +229,12 @@ fn reader<R: Read + Send + 'static>(mut pipe: R, which: Which, tx: SyncSender<Me
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => break,
+            Err(_) => {
+                if tx.send(Message::Eof(which)).is_err() {
+                    break;
+                }
+                break;
+            }
         }
     }
 }
@@ -863,6 +868,22 @@ mod tests {
     fn detached_group_reports_detached_only_while_a_pipe_is_held() {
         assert_eq!(detached_group(true), GroupState::Drained);
         assert_eq!(detached_group(false), GroupState::Detached);
+    }
+
+    #[test]
+    fn reader_reports_terminal_message_after_non_interrupted_read_error() {
+        struct FailingReader;
+
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("injected read failure"))
+            }
+        }
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        reader(FailingReader, Which::Stdout, tx);
+
+        assert!(matches!(rx.try_recv(), Ok(Message::Eof(Which::Stdout))));
     }
 
     #[test]

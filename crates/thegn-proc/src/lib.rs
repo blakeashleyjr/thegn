@@ -168,7 +168,8 @@ pub struct Capture {
     pub total: u64,
     /// Some bytes were dropped (Head, Tail trimming, aggregate fit) or the HeadOrFail cap was exceeded.
     pub truncated: bool,
-    /// The pipe reached EOF (false: closed by us after reader_grace, a holder escaped the group, or Null).
+    /// The pipe reached EOF or its reader failed (false: closed by us after reader_grace,
+    /// a holder escaped the group, or Null).
     pub eof: bool,
 }
 
