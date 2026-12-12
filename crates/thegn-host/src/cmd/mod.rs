@@ -17,6 +17,7 @@ pub mod automations;
 pub mod autopilot;
 pub mod batteries_doctor;
 pub mod bundle;
+pub mod builder;
 pub mod ci;
 pub mod config;
 pub mod config_health;

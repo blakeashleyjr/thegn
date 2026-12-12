@@ -30,7 +30,8 @@
 - [ ] 4.1 Schedule recurring polls for each ssh builder on a background task;
       keep one `BuilderTrack` per ssh env in the daemon and call
       `probe_builder_sample` through its ControlMaster.
-- [ ] 4.2 Expose the snapshot: `thegn` CLI verb and a doctor line per builder.
+- [x] 4.2 Expose one-shot status/list/admit through the `thegn builder` CLI.
+- [ ] 4.2a Add a doctor line per builder.
 - [ ] 4.3 Surface stale and down in the UI.
 - [ ] 4.4 Decide whether to add the builder's own timestamp as a cross-check
       on the heartbeat (the current design uses the observer's clock only).
