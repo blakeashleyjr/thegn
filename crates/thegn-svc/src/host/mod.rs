@@ -131,7 +131,6 @@ impl Drop for IrohTunnel {
 /// to a plain ssh placement at `127.0.0.1:<port>`. `HostKeyAlias` keeps
 /// known_hosts stable across ephemeral ports.
 fn lower_iroh(i: &IrohReach) -> Result<(IrohTunnel, thegn_core::placement::SshPlacement), String> {
-    use std::io::BufRead;
     use std::process::{Command, Stdio};
     let mut child = Command::new("dumbpipe")
         .args(["connect-tcp", "--addr", "127.0.0.1:0", i.ticket.trim()])
@@ -146,19 +145,7 @@ fn lower_iroh(i: &IrohReach) -> Result<(IrohTunnel, thegn_core::placement::SshPl
     let (tx, rx) = std::sync::mpsc::channel::<u16>();
     let scan = |r: Box<dyn std::io::Read + Send>, tx: std::sync::mpsc::Sender<u16>| {
         thegn_core::thread_name::spawn_named("thegn-pipe-scan", move || {
-            let reader = std::io::BufReader::new(r);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Some(idx) = line.find("127.0.0.1:") {
-                    let tail = &line[idx + "127.0.0.1:".len()..];
-                    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
-                    if let Ok(p) = digits.parse::<u16>()
-                        && p != 0
-                    {
-                        let _ = tx.send(p); // best-effort: waiter may have timed out
-                        return;
-                    }
-                }
-            }
+            scan_listen_port(r, &tx);
         });
     };
     if let Some(out) = child.stdout.take() {
@@ -196,6 +183,40 @@ fn lower_iroh(i: &IrohReach) -> Result<(IrohTunnel, thegn_core::placement::SshPl
         ),
     };
     Ok((IrohTunnel { child }, placement))
+}
+
+/// Scan dumbpipe output for its bound `127.0.0.1:<port>`, send the first
+/// nonzero port, then KEEP DRAINING to end-of-stream. The tunnel outlives this
+/// scan: dropping the read end after the port line would make dumbpipe's next
+/// write to that stream fail (EPIPE/SIGPIPE) and could take the live tunnel
+/// down mid-provision; reading on also keeps a chatty stream from filling the
+/// pipe and blocking it.
+fn scan_listen_port(r: impl std::io::Read, tx: &std::sync::mpsc::Sender<u16>) {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(r);
+    let mut found = false;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if found {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&line);
+        if let Some(idx) = text.find("127.0.0.1:") {
+            let tail = &text[idx + "127.0.0.1:".len()..];
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(p) = digits.parse::<u16>()
+                && p != 0
+            {
+                let _ = tx.send(p); // best-effort: waiter may have timed out
+                found = true;
+            }
+        }
+    }
 }
 
 /// Probe the LOCAL side's delivery abilities (cheap `command -v` checks).
@@ -434,9 +455,12 @@ fn exec_argv(argv: &[String], timeout: Duration) -> Result<ExecOut, ExecFail> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                // The pipes are closed now → the reader threads have hit EOF.
-                let out = out_h.join().unwrap_or_default();
-                let err = err_h.join().unwrap_or_default();
+                // The child's pipe ends are closed, but a descendant it left
+                // behind (`cmd &`, a daemonizing helper) may still hold them:
+                // never wait for its EOF past the deadline.
+                let until = deadline.max(Instant::now() + READER_GRACE);
+                let out = join_reader_until(out_h, until);
+                let err = join_reader_until(err_h, until);
                 return Ok(ExecOut {
                     ok: status.success(),
                     code: status.code(),
@@ -447,9 +471,12 @@ fn exec_argv(argv: &[String], timeout: Duration) -> Result<ExecOut, ExecFail> {
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill(); // best-effort: child may already have exited
                 let _ = child.wait(); // best-effort: reap-or-not is terminal here
-                // Killing the child closes the pipes, unblocking the readers.
-                let _ = out_h.join(); // best-effort: join failure (thread panic) must not mask the timeout
-                let _ = err_h.join(); // best-effort: join failure (thread panic) must not mask the timeout
+                // Killing the child closes ITS pipe ends; a surviving
+                // grandchild can still hold them, so the readers get a short
+                // grace and are then abandoned rather than joined unbounded.
+                let until = Instant::now() + READER_GRACE;
+                let _ = join_reader_until(out_h, until); // best-effort: output is discarded on timeout
+                let _ = join_reader_until(err_h, until); // best-effort: output is discarded on timeout
                 return Err(ExecFail::Timeout {
                     secs: timeout.as_secs(),
                 });
@@ -457,6 +484,23 @@ fn exec_argv(argv: &[String], timeout: Duration) -> Result<ExecOut, ExecFail> {
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(e) => return Err(ExecFail::Wait(e.to_string())),
         }
+    }
+}
+
+/// How long [`exec_argv`] waits for its pipe readers once the child is gone.
+const READER_GRACE: Duration = Duration::from_secs(2);
+
+/// Join a pipe-reader thread if it finishes by `until`; otherwise abandon it
+/// (it ends on its own once the last holder of the pipe exits) and return
+/// an empty string — the caller must not block on a leaked descendant.
+fn join_reader_until(reader: std::thread::JoinHandle<String>, until: Instant) -> String {
+    while !reader.is_finished() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if reader.is_finished() {
+        reader.join().unwrap_or_default()
+    } else {
+        String::new()
     }
 }
 
@@ -550,15 +594,7 @@ fn stop_group(child: &mut std::process::Child, side: &'static str) {
 /// The host command's captured stderr, waiting at most 2 s for the reader
 /// (a leftover descendant may hold the pipe open).
 fn join_stderr(err_reader: std::thread::JoinHandle<String>) -> String {
-    let until = Instant::now() + Duration::from_secs(2);
-    while !err_reader.is_finished() && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if err_reader.is_finished() {
-        err_reader.join().unwrap_or_default()
-    } else {
-        String::new()
-    }
+    join_reader_until(err_reader, Instant::now() + READER_GRACE)
 }
 
 /// Describe a producer that exited unsuccessfully, from the last 4 KiB of its
@@ -1191,6 +1227,20 @@ impl OciRunner {
     }
 }
 
+/// Read an existence test's exit status: 0 = present, 1 = absent (what
+/// `podman … exists`, `docker … inspect` and the `image_present` script all
+/// answer). Any other status — ssh's 255 transport drop, 127 for a missing
+/// runtime, podman's 125 — is a failed check, not an answer: reporting it as
+/// "absent" skipped the retry ladder and sent a flapping link straight into a
+/// full re-delivery (or a volume re-seed whose rollback removes the volume).
+fn exists_answer(out: &ExecOut, label: &str) -> Result<bool, ClassifiedErr> {
+    match out.code {
+        _ if out.ok => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(out.cerr(label)),
+    }
+}
+
 fn valid_container_ref(container: &str) -> bool {
     !container.is_empty() && !container.starts_with('-') && !container.chars().any(char::is_control)
 }
@@ -1389,7 +1439,7 @@ impl HostRunner for OciRunner {
             ),
             Duration::from_secs(30),
         ) {
-            Ok(o) => Ok(o.ok),
+            Ok(o) => exists_answer(&o, "image check"),
             Err(f) => Err(f.cerr("image check")),
         }
     }
@@ -1464,14 +1514,13 @@ impl HostRunner for OciRunner {
         let bin = self.runtime_bin()?;
         // Idempotent: an existing volume is a seeded volume (copy-up happened
         // on its first mount).
-        if self
+        let check = self
             .exec(
                 &self.exists_test("volume", &spec.name)?,
                 Duration::from_secs(30),
             )
-            .map(|o| o.ok)
-            .unwrap_or(false)
-        {
+            .map_err(|f| f.cerr("volume check"))?;
+        if exists_answer(&check, "volume check")? {
             return Ok(());
         }
         match &spec.seed {
@@ -1540,6 +1589,94 @@ mod tests {
         let out = exec_argv(&argv, Duration::from_secs(20)).expect("must complete, not time out");
         assert!(out.ok, "exit status: {:?}", out.code);
         assert_eq!(out.stdout.len(), n, "all output must be captured");
+    }
+
+    #[test]
+    fn exec_argv_deadline_holds_when_a_grandchild_keeps_the_pipes() {
+        // Regression: the timeout path killed only the direct child, then
+        // joined the pipe readers unbounded — a grandchild (`sleep` forked by
+        // `sh`) still held stdout, so the "30 s" deadline never returned.
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "sleep 30; true".to_string(),
+        ];
+        let started = Instant::now();
+        let r = exec_argv(&argv, Duration::from_secs(1));
+        assert!(matches!(r, Err(ExecFail::Timeout { secs: 1 })), "{r:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "deadline must bound the exec: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn exec_argv_exit_does_not_wait_on_a_backgrounded_pipe_holder() {
+        // Regression: after a clean exit the readers were joined unbounded, so
+        // a command that left a background process holding stdout hung the
+        // caller for as long as that process lived.
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "sleep 30 & exit 0".to_string(),
+        ];
+        let started = Instant::now();
+        let out = exec_argv(&argv, Duration::from_secs(1)).expect("the child exited");
+        assert!(out.ok, "{out:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "a leaked holder must not outlast the deadline: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn exists_answer_only_reads_exit_one_as_absent() {
+        // Regression: `image_present`/`seed_volume` mapped every non-zero exit
+        // to "absent", so an ssh transport drop (255) skipped the retry ladder
+        // and triggered a full re-delivery / re-seed.
+        let out = |ok: bool, code: i32| ExecOut {
+            ok,
+            code: Some(code),
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert!(exists_answer(&out(true, 0), "image check").unwrap());
+        assert!(!exists_answer(&out(false, 1), "image check").unwrap());
+        let drop = exists_answer(&out(false, 255), "image check").unwrap_err();
+        assert_eq!(drop.class, ErrorClass::Transient, "{}", drop.msg);
+        assert!(drop.msg.contains("image check"), "{}", drop.msg);
+        assert!(exists_answer(&out(false, 127), "volume check").is_err());
+        let killed = ExecOut {
+            ok: false,
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert!(exists_answer(&killed, "volume check").is_err());
+    }
+
+    #[test]
+    fn iroh_port_scan_keeps_draining_after_the_port_line() {
+        // Regression: the scanner returned (dropping the pipe's read end) as
+        // soon as it saw the port, so dumbpipe's next write to that stream hit
+        // EPIPE/SIGPIPE while the tunnel was supposed to stay up.
+        let mut text = b"Listening on 127.0.0.1:4242\n".to_vec();
+        text.extend_from_slice(b"\xff\xfe not utf-8 127.0.0.1:9\n");
+        for i in 0..20_000 {
+            text.extend_from_slice(format!("conn {i} from 127.0.0.1:{i}\n").as_bytes());
+        }
+        let mut input = std::io::Cursor::new(text);
+        let (tx, rx) = std::sync::mpsc::channel();
+        scan_listen_port(&mut input, &tx);
+        drop(tx);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![4242]);
+        assert_eq!(
+            input.position() as usize,
+            input.get_ref().len(),
+            "the whole stream must be drained"
+        );
     }
 
     #[test]
