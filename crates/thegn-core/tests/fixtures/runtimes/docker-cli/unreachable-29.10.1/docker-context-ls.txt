@@ -1,0 +1,6 @@
+$ docker context ls --format json
+WARNING: Error loading config file: open <HOME>/.docker/config.json: permission denied
+{"Current":true,"Description":"Current DOCKER_HOST based configuration","DockerEndpoint":"unix:///run/user/1000/podman/podman.sock","Error":"","Name":"default"}
+Warning: DOCKER_HOST environment variable overrides the active context. To use a context, either set the global --context flag, or unset DOCKER_HOST environment variable.
+
+[rc=0]
