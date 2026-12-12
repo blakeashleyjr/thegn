@@ -194,16 +194,16 @@ impl Entity {
 }
 
 /// The index of the innermost entity containing a 1-based `line`: the one with
-/// the narrowest span. Spans that start on the same line (a method opened on
-/// its class's first line) sort the *outer* entity last, so "last by start"
-/// alone would pick the enclosing class; ties on width keep the later entity.
+/// the latest start line, then the earliest end line. The start-line rule keeps
+/// adjacent entities sharing a boundary line attributed to the entity that
+/// starts there; the end-line rule picks the inner entity when spans share a
+/// start (such as a method opened on its class's first line).
 pub(crate) fn innermost_containing(entities: &[Entity], line: u32) -> Option<usize> {
     entities
         .iter()
         .enumerate()
-        .rev()
         .filter(|(_, e)| e.contains(line))
-        .min_by_key(|(_, e)| e.end_line - e.start_line)
+        .max_by_key(|(_, e)| (e.start_line, std::cmp::Reverse(e.end_line)))
         .map(|(i, _)| i)
 }
 
@@ -688,6 +688,33 @@ diff --git a/x.js b/x.js
         let changes = entities_for_diff(new_source, Lang::JavaScript, &files[0].hunks);
         assert_eq!(changes.len(), 1, "{changes:?}");
         assert_eq!(changes[0].name, "render");
+        assert_eq!((changes[0].added, changes[0].deleted), (1, 1));
+    }
+
+    #[test]
+    fn entities_for_diff_attributes_shared_boundary_to_entity_starting_there() {
+        // Line 2 closes `short` and starts `longer`; edits on that boundary
+        // belong to the latter even though its span is wider.
+        let new_source = "\\
+function short() {
+  return 2; } function longer() {
+  return 3;
+  return 4;
+}
+";
+        let diff = "\\
+diff --git a/x.js b/x.js
+--- a/x.js
++++ b/x.js
+@@ -1,2 +1,2 @@
+ function short() {
+-  return 1; } function longer() {
++  return 2; } function longer() {
+";
+        let files = parse_patch(diff);
+        let changes = entities_for_diff(new_source, Lang::JavaScript, &files[0].hunks);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].name, "longer");
         assert_eq!((changes[0].added, changes[0].deleted), (1, 1));
     }
 
