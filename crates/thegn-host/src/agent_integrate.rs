@@ -1,8 +1,8 @@
 //! Out-of-the-box agent integration inside a remote environment (THE-2714).
 //!
-//! After the provisioning steps that install the coding agents and carry their
-//! logins, this removes unusable host-generated MCP entries and seeds the
-//! everyday `thegn` skill into the agent's user-level skill folder:
+//! After the provisioning steps that install coding agents, this removes
+//! unusable host-generated MCP entries and seeds the everyday `thegn` skill
+//! into the agent's user-level skill folder, independently of login sync:
 //!
 //! * **MCP.** Remove stale marked entries from carried settings, except pi,
 //!   which receives the sandbox-resolved entries. A foreign entry of the same
@@ -91,8 +91,7 @@ fn without_thegn_settings(
 
 /// Merge the sandbox resolver entries into pi's MCP settings.
 fn with_sandbox_thegn_settings(body: &str) -> Result<String, String> {
-    wire::apply_all(
-        WireFormat::Json,
+    wire::apply_all_pi(
         body,
         &["mcpServers"],
         wire::SANDBOX_COMMAND,
@@ -100,6 +99,22 @@ fn with_sandbox_thegn_settings(body: &str) -> Result<String, String> {
         false,
     )
     .map(|(text, _)| text)
+}
+
+fn pi_settings_update(existing: Option<&[u8]>) -> anyhow::Result<Option<String>> {
+    let body = existing
+        .map(|bytes| {
+            String::from_utf8(bytes.to_vec())
+                .map_err(|_| anyhow::anyhow!("pi MCP settings are not UTF-8"))
+        })
+        .transpose()?
+        .unwrap_or_default();
+    anyhow::ensure!(
+        existing.is_none() || !body.trim().is_empty(),
+        "pi MCP settings exist but are empty or whitespace-only; refusing to rewrite them"
+    );
+    let text = with_sandbox_thegn_settings(&body).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok((existing != Some(text.as_bytes())).then_some(text))
 }
 
 /// The new text of a sandbox hooks file, or `None` when already installed
@@ -216,17 +231,18 @@ fn seed_skill(
     Ok(())
 }
 
-/// Remove stale thegn MCP wiring and seed the `thegn` skill for every known
-/// agent in `agents` inside the sandbox whose `$HOME` is `home`. Remote agents
-/// have no scoped control endpoint, so MCP wiring is intentionally omitted.
-/// `seed_skills` mirrors `[skills] enabled`. Best-effort: failures are warned,
-/// never returned.
+/// Integrate every known agent in `agents` inside the sandbox whose `$HOME` is
+/// `home`. Pi receives resolver-based MCP entries; other agents have stale
+/// marked entries removed. `seed_skills` mirrors `[skills] enabled`.
+/// Best-effort: failures are warned, never returned.
 pub(crate) fn integrate_sandbox_agents(
     provider: &Provider,
     id: &str,
     home: &str,
+    workdir: &str,
     agents: &[String],
     seed_skills: bool,
+    exec_env: &[(String, String)],
 ) {
     let home = home.trim_end_matches('/');
     let skill = if seed_skills {
@@ -238,26 +254,21 @@ pub(crate) fn integrate_sandbox_agents(
     };
     let mut done = std::collections::BTreeSet::new();
     for agent in agents {
-        let Some(lay) = layout(agent) else { continue };
+        let agent_kind = agent.trim();
+        let Some(lay) = layout(agent_kind) else { continue };
         if !done.insert(lay.skills) {
             continue;
         }
         if let Some((rel, format, container)) = lay.mcp {
-            let path = format!("{home}/{rel}");
-            let result = if agent == "pi" {
+            let path = if agent_kind == "pi" {
+                sandbox_pi_settings_path(home, workdir, exec_env)
+            } else {
+                format!("{home}/{rel}")
+            };
+            let result = if agent_kind == "pi" {
                 (|| -> anyhow::Result<()> {
                     let existing = read_if_exists(provider, id, &path)?;
-                    let body = existing
-                        .as_ref()
-                        .map(|b| {
-                            String::from_utf8(b.clone())
-                                .map_err(|_| anyhow::anyhow!("{path} is not UTF-8"))
-                        })
-                        .transpose()?
-                        .unwrap_or_default();
-                    let text = with_sandbox_thegn_settings(&body)
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    if existing.as_deref() != Some(text.as_bytes()) {
+                    if let Some(text) = pi_settings_update(existing.as_deref())? {
                         mkdir_parent(provider, id, &path)?;
                         block_on_provider(|| async {
                             provider.write_private(id, &path, text.as_bytes()).await
@@ -286,6 +297,30 @@ pub(crate) fn integrate_sandbox_agents(
             }
         }
     }
+}
+
+fn sandbox_pi_settings_path(home: &str, workdir: &str, exec_env: &[(String, String)]) -> String {
+    let override_dir = exec_env
+        .iter()
+        .find(|(key, _)| key == "PI_CODING_AGENT_DIR")
+        .map(|(_, value)| value.as_str())
+        .filter(|value| !value.is_empty());
+    let Some(dir) = override_dir else {
+        return format!("{}/.pi/agent/mcp.json", home.trim_end_matches('/'));
+    };
+    let expanded = if dir == "~" {
+        std::path::PathBuf::from(home)
+    } else if let Some(rest) = dir.strip_prefix("~/") {
+        std::path::Path::new(home).join(rest)
+    } else {
+        std::path::PathBuf::from(dir)
+    };
+    let directory = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::path::Path::new(workdir).join(expanded)
+    };
+    directory.join("mcp.json").to_string_lossy().into_owned()
 }
 
 #[cfg(test)]
@@ -378,10 +413,58 @@ mod tests {
         assert!(first.contains("git-mcp"));
         assert!(first.contains("thegn-serve"));
         assert!(first.contains("x-thegn-managed"));
+        let parsed: serde_json::Value = serde_json::from_str(&first).unwrap();
+        for (key, command_arg) in [("thegn", "proxy"), ("thegn-serve", "serve")] {
+            let server = &parsed["mcpServers"][key];
+            assert_eq!(server["command"], wire::SANDBOX_COMMAND);
+            assert_eq!(
+                server["args"],
+                serde_json::json!([
+                    wire::SANDBOX_PREFIX[0],
+                    wire::SANDBOX_PREFIX[1],
+                    wire::SANDBOX_PREFIX[2],
+                    "mcp",
+                    command_arg
+                ])
+            );
+        }
         assert_eq!(with_sandbox_thegn_settings(&first).unwrap(), first);
         let foreign = r#"{"mcpServers":{"thegn":{"command":"mine"}}}"#;
         assert!(with_sandbox_thegn_settings(foreign).is_err());
         assert!(with_sandbox_thegn_settings("{ nope").is_err());
+    }
+
+    #[test]
+    fn sandbox_pi_settings_distinguish_missing_invalid_and_already_wired_files() {
+        let first = pi_settings_update(None).unwrap().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert!(parsed["mcpServers"].get("thegn").is_some());
+        assert!(parsed["mcpServers"].get("thegn-serve").is_some());
+
+        let first_bytes = first.as_bytes();
+        assert_eq!(pi_settings_update(Some(first_bytes)).unwrap(), None);
+        for invalid in [&b""[..], &b" \n\t"[..], &b" { invalid bytes"[..], &[0xff][..]] {
+            assert!(pi_settings_update(Some(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn sandbox_pi_settings_path_resolves_override_like_pi() {
+        let env = vec![("PI_CODING_AGENT_DIR".to_string(), "~/pi-profile".to_string())];
+        assert_eq!(
+            sandbox_pi_settings_path("/home/sandbox", "/repo", &env),
+            "/home/sandbox/pi-profile/mcp.json"
+        );
+        let relative = vec![("PI_CODING_AGENT_DIR".to_string(), ".pi/custom".to_string())];
+        assert_eq!(
+            sandbox_pi_settings_path("/home/sandbox", "/repo", &relative),
+            "/repo/.pi/custom/mcp.json"
+        );
+        let default = Vec::new();
+        assert_eq!(
+            sandbox_pi_settings_path("/home/sandbox", "/repo", &default),
+            "/home/sandbox/.pi/agent/mcp.json"
+        );
     }
 
     #[test]

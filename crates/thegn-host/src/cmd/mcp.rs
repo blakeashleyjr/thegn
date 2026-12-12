@@ -85,9 +85,10 @@ pub enum Action {
     /// touching an entry thegn did not write. Codex's TOML config is edited in
     /// place, comments kept.
     Wire {
-        /// A specific agent kind (claude|codex|cursor|windsurf|vscode|zed|amp|
-        /// gemini). Omit to wire every configured `[[agents]]` with a known
-        /// adapter plus every such agent installed for you (or pass `--all`).
+        /// A specific agent kind (claude|codex|pi|cursor|windsurf|vscode|zed|amp|
+        /// gemini). Pi MCP support requires pi 1.8.0 or later. Omit to wire
+        /// every configured `[[agents]]` with a known adapter plus every such
+        /// agent installed for you (or pass `--all`).
         #[arg(long)]
         agent: Option<String>,
         /// Wire every supported agent adapter, not just configured ones.

@@ -408,6 +408,7 @@ pub(crate) fn provision_worktree_on_host(
                 },
                 // Provider-only machinery: no meaning on a plain OCI host.
                 StepKind::Checkpoint
+                | StepKind::AgentIntegrations(_)
                 | StepKind::HomeClosurePush(_)
                 | StepKind::LocalParity { .. }
                 | StepKind::SnapshotRestore { .. }

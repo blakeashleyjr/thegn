@@ -740,7 +740,8 @@ owning upstream, health-checked with a per-upstream circuit breaker.
 
 ```sh
 thegn mcp wire                 # write `thegn` (proxy) + `thegn-serve` + lifecycle hooks (Claude Stop/Notification, Codex notify) into configured or installed agents
-thegn mcp wire --agent codex   # a specific vendor (claude|codex|hermes|cursor|windsurf|vscode|zed|gemini|amp)
+thegn mcp wire --agent codex # a specific vendor (claude|codex|pi|hermes|cursor|windsurf|vscode|zed|gemini|amp)
+thegn mcp wire --agent pi    # pi MCP support requires pi 1.8.0 or later
 thegn mcp wire --remove        # take thegn's entries back out (only the ones thegn marked)
 thegn mcp status               # per-upstream: exposed/hidden tools, scope, breaker
 thegn mcp reload               # daemon: re-read config + reconcile upstreams

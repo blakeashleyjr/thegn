@@ -10,8 +10,9 @@ parent: workflows
 thegn hosts any terminal coding agent, but the agents it knows by name get
 more: a launch form for `thegn agent run` and pipelines, skills that teach the
 agent thegn's workflow, an MCP connection to thegn's own help and state, and
-their login carried into remote environments. This page lists what each agent
-gets and the one command that finishes the setup.
+login sync in remote environments when the provider's credential policy allows
+it. This page lists what each agent gets and the one command that finishes the
+setup.
 
 ## The one command
 
@@ -57,8 +58,9 @@ it and says so. The welcome tour offers all of this with one key (`w`) on its
 agents step and writes nothing until you press it. If you finished the tour before agents were
 wired, thegn asks once at a later start; either answer is remembered and the
 answer is never asked again.
-Remote Sprites and Vercel environments get the same MCP entries and hooks, run
-through a resolver that finds `thegn` inside the environment.
+Remote Sprites and Vercel integrations run independently of host login sync.
+Pi 1.8.0 and later gets both MCP entries through an in-sandbox resolver; other
+agents have stale thegn-managed MCP entries removed from carried settings.
 
 Hermes keeps its servers in `~/.hermes/config.yaml` (or `$HERMES_HOME`) under
 `mcp_servers:`. thegn edits that file as text, so your comments, key order and
@@ -101,14 +103,15 @@ helper agent (`thegn agent run`), and what the sandbox will refuse. See
 
 ## Remote environments
 
-A Sprites or Vercel environment installs Claude Code, Codex, pi and Hermes and
-carries their logins and settings from this machine, so an agent there starts
-signed in. Provisioning removes thegn-managed MCP entries from the synced agent
-settings and seeds the `thegn` skill into each agent's own skill folder
-(`[skills] enabled = true`). Pi 1.8.0 and later receives both MCP entries in
-`$PI_CODING_AGENT_DIR/mcp.json` (default `~/.pi/agent/mcp.json`) through the
-in-sandbox command resolver. The resident bridge is managed by the host and
-does not give an in-environment agent an authenticated control endpoint. The host remains
+A Sprites or Vercel environment installs Claude Code, Codex, pi and Hermes.
+Sprites syncs host login files only when its `model_credentials` policy grants
+them; Vercel strips host login-sync steps. Provisioning removes thegn-managed
+MCP entries from carried settings for agents other than pi and seeds the
+`thegn` skill when `[skills] enabled = true`. Pi 1.8.0 and later receives both
+MCP entries in `$PI_CODING_AGENT_DIR/mcp.json` (default
+`~/.pi/agent/mcp.json`) through the in-sandbox command resolver, even when
+login sync is disabled. The resident bridge is managed by the host and does
+not give an in-environment agent an authenticated control endpoint. The host remains
 the orchestrator; use host-side `thegn agent run`, pipeline dispatch, or the
 other host controls to start and track remote work. A user-owned MCP entry is
 left untouched. Re-provisioning or restoring a snapshot preserves user-owned

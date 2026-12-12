@@ -278,6 +278,11 @@ fn settings_path(
     home: &std::path::Path,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> PathBuf {
+    if a.kind == "pi" {
+        let directory = env("PI_CODING_AGENT_DIR");
+        let cwd = std::env::current_dir().unwrap_or_else(|_| home.to_path_buf());
+        return pi_settings_path(home, &cwd, directory.as_deref());
+    }
     if let Some(var) = a.home_env
         && let Some(dir) = env(var).filter(|d| std::path::Path::new(d).is_absolute())
         && let Some((_, rest)) = a.rel_path.split_once('/')
@@ -287,9 +292,38 @@ fn settings_path(
     home.join(a.rel_path)
 }
 
+fn pi_settings_path(
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    override_dir: Option<&str>,
+) -> PathBuf {
+    let Some(dir) = override_dir.filter(|dir| !dir.is_empty()) else {
+        return home.join(".pi/agent/mcp.json");
+    };
+    let expanded = if dir == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = dir.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(dir)
+    };
+    let directory = if expanded.is_absolute() {
+        expanded
+    } else {
+        cwd.join(expanded)
+    };
+    directory.join("mcp.json")
+}
+
 /// Whether the agent looks installed for this user: its home directory (or
 /// its relocated home) exists.
 fn detected(a: &Adapter, home: &std::path::Path, env: &dyn Fn(&str) -> Option<String>) -> bool {
+    if a.kind == "pi" {
+        let directory = env("PI_CODING_AGENT_DIR");
+        let cwd = std::env::current_dir().unwrap_or_else(|_| home.to_path_buf());
+        let path = pi_settings_path(home, &cwd, directory.as_deref());
+        return path.parent().is_some_and(std::path::Path::is_dir);
+    }
     if let Some(var) = a.home_env
         && let Some(dir) = env(var).filter(|d| std::path::Path::new(d).is_absolute())
     {
@@ -562,9 +596,23 @@ fn wire_file(
             .map(|(key, _)| (*key, WireOutcome::NothingToRemove))
             .collect());
     }
-    let body = body.unwrap_or_default();
+    let body = match body {
+        Some(body) if body.trim().is_empty() => {
+            bail!(
+                "{} exists but is empty or whitespace-only; refusing to rewrite it",
+                path.display()
+            )
+        }
+        Some(body) => body,
+        None => String::new(),
+    };
 
-    let (rendered, outcomes) = wire::apply_all(a.format, &body, a.container, command, &[], remove)
+    let merged = if a.kind == "pi" {
+        wire::apply_all_pi(&body, a.container, command, &[], remove)
+    } else {
+        wire::apply_all(a.format, &body, a.container, command, &[], remove)
+    };
+    let (rendered, outcomes) = merged
         .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
 
     let changed = outcomes
@@ -749,6 +797,18 @@ mod wire_tests {
             settings_path(pi, home, &relocated_pi),
             PathBuf::from("/srv/pi/mcp.json")
         );
+        assert_eq!(
+            pi_settings_path(home, std::path::Path::new("/repo"), Some("~/.config/pi")),
+            PathBuf::from("/home/u/.config/pi/mcp.json")
+        );
+        assert_eq!(
+            pi_settings_path(home, std::path::Path::new("/repo"), Some(".pi/agent")),
+            PathBuf::from("/repo/.pi/agent/mcp.json")
+        );
+        assert_eq!(
+            pi_settings_path(home, std::path::Path::new("/repo"), Some("/srv/pi")),
+            PathBuf::from("/srv/pi/mcp.json")
+        );
     }
 
     #[test]
@@ -768,6 +828,23 @@ mod wire_tests {
     }
 
     #[test]
+    fn pi_detection_uses_the_relocated_agent_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let relocated = tmp.path().join("pi-profile");
+        std::fs::create_dir_all(&relocated).unwrap();
+        let env = |key: &str| {
+            (key == "PI_CODING_AGENT_DIR").then(|| relocated.to_string_lossy().into_owned())
+        };
+
+        assert!(detected(adapter("pi").unwrap(), &home, &env));
+        assert_eq!(
+            settings_path(adapter("pi").unwrap(), &home, &env),
+            relocated.join("mcp.json")
+        );
+    }
+
+    #[test]
     fn pi_json_wire_is_idempotent_reversible_and_keeps_user_entries() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("mcp.json");
@@ -776,10 +853,23 @@ mod wire_tests {
         let pi = adapter("pi").unwrap();
 
         let first = wire_file(pi, &path, "/bin/thegn", false).unwrap();
-        assert_eq!(first, vec![("thegn", WireOutcome::Added), ("thegn-serve", WireOutcome::Added)]);
+        assert_eq!(
+            first,
+            vec![
+                ("thegn", WireOutcome::Added),
+                ("thegn-serve", WireOutcome::Added)
+            ]
+        );
         let wired = std::fs::read_to_string(&path).unwrap();
         assert!(wired.contains("git-mcp"));
-        assert_eq!(wire_file(pi, &path, "/bin/thegn", false).unwrap()[0].1, WireOutcome::Unchanged);
+        let wired_bytes = std::fs::read(&path).unwrap();
+        let second = wire_file(pi, &path, "/bin/thegn", false).unwrap();
+        assert_eq!(second[0].1, WireOutcome::Unchanged);
+        assert_eq!(second[1].1, WireOutcome::Unchanged);
+        assert_eq!(std::fs::read(&path).unwrap(), wired_bytes);
+        let parsed: Value = serde_json::from_slice(&wired_bytes).unwrap();
+        assert!(parsed["mcpServers"].get("thegn").is_some());
+        assert!(parsed["mcpServers"].get("thegn-serve").is_some());
         wire_file(pi, &path, "/bin/thegn", true).unwrap();
         let removed: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(removed["mcpServers"]["git"]["command"], "git-mcp");
@@ -795,6 +885,53 @@ mod wire_tests {
         std::fs::write(&path, user).unwrap();
         let pi = adapter("pi").unwrap();
         assert!(wire_file(pi, &path, "/bin/thegn", false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), user);
+    }
+
+    #[test]
+    fn pi_wire_creates_missing_file_and_refuses_existing_whitespace_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mcp.json");
+        let pi = adapter("pi").unwrap();
+        let created = wire_file(pi, &path, "/bin/thegn", false).unwrap();
+        assert_eq!(created[0].1, WireOutcome::Added);
+        assert_eq!(created[1].1, WireOutcome::Added);
+
+        for invalid in [&b""[..], &b" \n\t"[..]] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(wire_file(pi, &path, "/bin/thegn", false).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), invalid);
+        }
+    }
+
+    #[test]
+    fn pi_override_file_is_used_for_wire_and_remove() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let relocated = tmp.path().join("pi-profile");
+        let pi = adapter("pi").unwrap();
+        let env = |key: &str| {
+            (key == "PI_CODING_AGENT_DIR").then(|| relocated.to_string_lossy().into_owned())
+        };
+        let path = settings_path(pi, &home, &env);
+
+        wire_file(pi, &path, "/bin/thegn", false).unwrap();
+        assert!(path.is_file());
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("thegn-serve"));
+        wire_file(pi, &path, "/bin/thegn", true).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("thegn-serve"));
+        assert!(!home.join(".pi/agent/mcp.json").exists());
+    }
+
+    #[test]
+    fn pi_normalized_name_collision_preserves_user_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mcp.json");
+        let user = r#"{"mcpServers":{"thegn_serve":{"command":"mine"}}}"#;
+        std::fs::write(&path, user).unwrap();
+
+        assert!(wire_file(adapter("pi").unwrap(), &path, "/bin/thegn", false).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), user);
     }
 

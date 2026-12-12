@@ -627,6 +627,9 @@ fn phase2_allowed(agent: &str, rel: &str) -> bool {
         "pi" => match top {
             "settings.json" => !nested,
             "agent" => {
+                if rel == "agent/mcp.json" {
+                    return false;
+                }
                 let mut rest = rel.strip_prefix("agent/").unwrap_or("").split('/');
                 let Some(second) = rest.next() else {
                     return false;
@@ -1961,6 +1964,7 @@ mod tests {
             ("pi", "agent/sessions/x", false),
             ("pi", "agent/settings.json", true),
             ("pi", "agent/auth.json", true),
+            ("pi", "agent/mcp.json", false),
             ("pi", "agent/skills/a/SKILL.md", true),
             ("pi", "settings.json", true),
             ("pi", "settings.json/nested", false),
@@ -1980,6 +1984,24 @@ mod tests {
         for (agent, rel, expected) in cases {
             assert_eq!(phase2_allowed(agent, rel), expected, "{agent}/{rel}");
         }
+    }
+
+    #[test]
+    fn pi_login_sync_excludes_mcp_file_so_sandbox_servers_are_not_replaced() {
+        let host = tempfile::tempdir().unwrap();
+        let host_path = host.path().join("agent/mcp.json");
+        std::fs::create_dir_all(host_path.parent().unwrap()).unwrap();
+        std::fs::write(&host_path, br#"{"mcpServers":{"host-only":{}}}"#).unwrap();
+        let sandbox = tempfile::tempdir().unwrap();
+        let sandbox_path = sandbox.path().join("agent/mcp.json");
+        std::fs::create_dir_all(sandbox_path.parent().unwrap()).unwrap();
+        let sandbox_before = br#"{"mcpServers":{"remote-user":{}}}"#.to_vec();
+        std::fs::write(&sandbox_path, &sandbox_before).unwrap();
+
+        let (uploads, _) = collect_allowed_agent_files("pi", host.path());
+        assert!(!uploads.iter().any(|(_, rel, _)| rel == "agent/mcp.json"));
+        assert_ne!(std::fs::read(&host_path).unwrap(), sandbox_before);
+        assert_eq!(std::fs::read(&sandbox_path).unwrap(), sandbox_before);
     }
 
     #[test]
