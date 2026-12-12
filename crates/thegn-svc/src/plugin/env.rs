@@ -337,14 +337,18 @@ mod tests {
         assert!(!resolved.contains_key("THEGN_B53_PLUGIN_SECRET"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn non_utf8_allowlisted_values_pass_through_and_others_stay_out() {
-        use std::os::unix::ffi::OsStringExt;
-        let home = OsString::from_vec(b"/home/build-host-1/\xff".to_vec());
+        let Some(home) =
+            super::platform::non_utf8_path_for_test(std::path::Path::new("/home/example-host"))
+        else {
+            return;
+        };
+        let home = home.into_os_string();
         let passed = allowlisted_from(|name| match name {
             "HOME" => Some(home.clone()),
             "PATH" => Some(OsString::from("/usr/bin")),
+            "SSH_AUTH_SOCK" => Some(OsString::from("/tmp/agent.sock")),
             _ => None,
         });
         assert_eq!(
