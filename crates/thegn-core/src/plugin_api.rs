@@ -2687,10 +2687,24 @@ impl RpcError {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct RpcResponse {
     pub id: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // A present `"result": null` decodes as `Some(Value::Null)` (a successful
+    // reply whose value is null), distinct from an absent `result`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_value"
+    )]
     pub result: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
+}
+
+/// Serde's `Option` treats a present JSON `null` as `None`; a JSON-RPC result of
+/// `null` is still a result, so a present member always decodes to `Some`.
+fn deserialize_present_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 impl RpcResponse {
@@ -3001,6 +3015,23 @@ mod wire_tests {
         let j = serde_json::to_string(&msg).unwrap();
         assert!(j.contains(r#""method":"host.call""#));
         assert_eq!(Frame::parse_line(&j).unwrap(), Frame::Message(msg));
+    }
+
+    #[test]
+    fn null_result_response_round_trips_as_a_result() {
+        // `RpcResponse::ok(id, Null)` (e.g. a successful verb with no value)
+        // serializes as `"result":null`; decoding it must keep the result arm
+        // instead of producing a reply with neither result nor error.
+        let ok = RpcResponse::ok(4, serde_json::Value::Null);
+        let j = serde_json::to_string(&ok).unwrap();
+        assert_eq!(j, r#"{"id":4,"result":null}"#);
+        let back: RpcResponse = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, ok);
+        assert_eq!(Frame::parse_line(&j).unwrap(), Frame::Response(ok));
+        // An absent result stays absent.
+        let err: RpcResponse =
+            serde_json::from_str(r#"{"id":5,"error":{"code":"other","message":"x"}}"#).unwrap();
+        assert_eq!(err.result, None);
     }
 
     #[test]
