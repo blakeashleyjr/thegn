@@ -19,6 +19,10 @@ struct FakeState {
     start: u64,
     reads: usize,
     busy_ns: u64,
+    descriptor_count: usize,
+    drm_fd: u32,
+    replacement_client_id: Option<u64>,
+    omit_identity: bool,
 }
 
 #[derive(Clone, Default)]
@@ -44,20 +48,29 @@ impl FdFs for FakeFdFs {
         Ok(state.start)
     }
     fn list_fds(&mut self, _pid: u32, out: &mut Vec<u32>) -> io::Result<()> {
-        self.0
+        let mut state = self.0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reads += 1;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.reads += 1;
         out.clear();
-        out.push(3);
+        if state.descriptor_count == 0 {
+            out.push(3);
+        } else {
+            out.extend(0..state.descriptor_count as u32);
+        }
         Ok(())
     }
-    fn readlink(&mut self, _pid: u32, _fd: u32, out: &mut [u8]) -> io::Result<usize> {
-        self.0
+    fn readlink(&mut self, _pid: u32, fd: u32, out: &mut [u8]) -> io::Result<usize> {
+        let state = self.0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reads += 1;
-        let target = b"/dev/dri/renderD128";
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = state;
+        state.reads += 1;
+        let target = if fd == state.drm_fd || (state.descriptor_count == 0 && fd == 3) {
+            b"/dev/dri/renderD128".as_slice()
+        } else {
+            b"/tmp/file".as_slice()
+        };
         out[..target.len()].copy_from_slice(target);
         Ok(target.len())
     }
@@ -68,12 +81,112 @@ impl FdFs for FakeFdFs {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.reads += 1;
         let amount = state.busy_ns;
+        let client_id = state.replacement_client_id.unwrap_or(pid);
         out.clear();
-        out.extend_from_slice(
-            format!("drm-pdev:\t0000:03:00.0\ndrm-client-id:\t{}\ndrm-engine-gfx:\t{} ns\ndrm-resident-vram:\t4 KiB\n", pid, amount).as_bytes(),
-        );
+        if state.omit_identity {
+            out.extend_from_slice(format!("drm-engine-gfx:\t{} ns\n", amount).as_bytes());
+        } else {
+            let fixture = format!(
+                "drm-pdev:\t0000:03:00.0\ndrm-client-id:\t{}\ndrm-engine-gfx:\t{} ns\ndrm-resident-vram:\t4 KiB\n",
+                client_id, amount
+            );
+            out.extend_from_slice(fixture.as_bytes());
+        }
         Ok(out.len())
     }
+}
+
+#[test]
+fn unchanged_client_after_first_six_hundred_fds_is_published_during_partial_rescan() {
+    let root = tempfile::tempdir().unwrap();
+    let dri = root.path().join("dri");
+    std::fs::create_dir(&dri).unwrap();
+    let fs = FakeFdFs::default();
+    {
+        let mut state = fs
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pids = vec![41];
+        state.start = 900;
+        state.descriptor_count = 702;
+        state.drm_fd = 700;
+    }
+    let mut collector = GpuClientsCollector::at(fs, &dri);
+    collector.discover(&Env::default());
+    let mut frame = MonitorFrame::default();
+    for tick in 1..=2 {
+        collector
+            .sample(
+                &TickCtx {
+                    tick,
+                    now_ms: tick * 100,
+                },
+                &mut frame,
+            )
+            .unwrap();
+    }
+    assert_eq!(frame.parts.gpu_clients.clients.len(), 1);
+    collector
+        .sample(
+            &TickCtx {
+                tick: 3,
+                now_ms: 300,
+            },
+            &mut frame,
+        )
+        .unwrap();
+    assert_eq!(frame.parts.gpu_clients.clients.len(), 1);
+    assert_eq!(frame.parts.gpu_clients.clients[0].client_id, 41);
+}
+
+#[test]
+fn reused_fdinfo_identity_is_not_published_under_the_retained_client() {
+    let root = tempfile::tempdir().unwrap();
+    let dri = root.path().join("dri");
+    std::fs::create_dir(&dri).unwrap();
+    let fs = FakeFdFs::default();
+    {
+        let mut state = fs
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pids = vec![41];
+        state.start = 900;
+        state.descriptor_count = 1202;
+        state.drm_fd = 3;
+    }
+    let fs_state = fs.0.clone();
+    let mut collector = GpuClientsCollector::at(fs, &dri);
+    collector.discover(&Env::default());
+    let mut frame = MonitorFrame::default();
+    for tick in 1..=3 {
+        collector
+            .sample(
+                &TickCtx {
+                    tick,
+                    now_ms: tick * 100,
+                },
+                &mut frame,
+            )
+            .unwrap();
+    }
+    assert_eq!(frame.parts.gpu_clients.clients.len(), 1);
+    fs_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replacement_client_id = Some(99);
+    collector
+        .sample(
+            &TickCtx {
+                tick: 4,
+                now_ms: 400,
+            },
+            &mut frame,
+        )
+        .unwrap();
+    assert_eq!(frame.parts.gpu_clients.clients.len(), 1);
+    assert_eq!(frame.parts.gpu_clients.clients[0].client_id, 99);
 }
 
 #[test]
@@ -119,8 +232,8 @@ fn collector_publishes_two_clients_and_primes_then_reports_engine_deltas() {
     collector
         .sample(
             &TickCtx {
-                tick: 2,
-                now_ms: 200,
+                tick: 4,
+                now_ms: 400,
             },
             &mut frame,
         )

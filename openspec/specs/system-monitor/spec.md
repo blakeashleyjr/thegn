@@ -124,6 +124,19 @@ recovery.
 - **THEN** that value is absent in the next snapshot instead of retaining its
   previous sample
 
+#### Scenario: A local mount has a non-UTF-8 path
+
+- **WHEN** the mount table reports a local mount path containing non-UTF-8 bytes
+- **THEN** the collector samples that mount using the original path bytes and
+  publishes its available size values
+
+#### Scenario: GPU clients remain visible during a partial rescan
+
+- **WHEN** a process has more file descriptors than the per-tick scan budget
+  and a still-open DRM client has already been discovered
+- **THEN** the collector continues publishing that client's row while the
+  remaining descriptors are scanned
+
 ### Requirement: Doctor reports per-platform metric coverage
 
 `thegn doctor` SHALL report, for each metric family the sampler models (cpu,

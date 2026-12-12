@@ -287,7 +287,7 @@ impl<F: FilesystemIo> FilesystemsCollector<F> {
             .any(|option| option == b"ro");
         Some((
             FilesystemRow {
-                mount_point: mount_point.clone(),
+                mount_point,
                 fstype,
                 source,
                 superblock_dev,
