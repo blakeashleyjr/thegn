@@ -2,14 +2,18 @@
 //! today's `RemoteProvider` and its optional traits, against the sprites fake
 //! server, the Vercel `FakeApi`, Fly and VPS fakes, and the machine0 fake. The
 //! cases are
-//! `create_records_before_request`, `destroy_missing_is_ok`,
+//! `create_records_before_request`, `conformance_delete_missing_is_ok`,
 //! `destroy_unrecorded_refused`, `inventory_contains_created`,
 //! `run_captures_exit_and_output`, `exec_without_exit_fails`,
 //! `stopped_run_is_retried_once`, `reads_never_resume`,
 //! `inventory_partial_keeps_created`, `unfinished_listing_is_never_complete`,
 //! `create_respects_cap`, `egress_never_widens`, `stop_resume_round_trip`,
-//! `destroy_keeps_record_until_gone`, `destroy_is_idempotent`, and
-//! `probe_report_shape`. WS08-P1-08 extends this file rather than replacing it:
+//! `destroy_keeps_record_until_gone`, `destroy_is_idempotent`,
+//! `conformance_create_refusal_leaves_no_inventory`,
+//! `conformance_create_partial_leaves_no_inventory`,
+//! `conformance_list_paginates_all`,
+//! `conformance_auth_expired_surfaces_typed_error`, and `probe_report_shape`.
+//! WS08-P1-08 extends this file rather than replacing it:
 //! add cases to `suite`, keep the names stable.
 //!
 //! A case is *skipped* (never failed) only when the [`Fixture`] says the op is
@@ -33,6 +37,12 @@ pub type HoldSwitch = Box<dyn Fn(&str, bool) + Send + Sync>;
 
 /// Arms (`true`) or disarms (`false`) a fake-wide behaviour.
 pub type Switch = Box<dyn Fn(bool) + Send + Sync>;
+
+/// Arms a definite create refusal before the fake creates a resource.
+pub type CreateRefusal = Switch;
+
+/// Arms a create failure after the fake has materialized the resource.
+pub type PartialCreate = Switch;
 
 /// Makes the fake refuse the next `n` one-shot runs as "the session stopped"
 /// (refused in the response head: nothing started); `0` disarms.
@@ -87,6 +97,16 @@ pub struct Fixture {
     pub unfinished_listing: Option<Switch>,
     /// Backs `egress_never_widens`; `None` skips it.
     pub egress_allows_all: Option<EgressProbe>,
+    /// Arms a definite create refusal; `None` skips the case.
+    pub create_refusal: Option<CreateRefusal>,
+    /// Arms a partial create; `None` skips the case.
+    pub partial_create: Option<PartialCreate>,
+    /// Arms a paginated fake listing; `None` skips the case.
+    pub paginated_list: Option<Switch>,
+    /// IDs expected across all pages in the paginated listing.
+    pub page_ids: Vec<String>,
+    /// Arms an HTTP 401 from lifecycle calls; `None` skips the typed-error case.
+    pub expired_auth: Option<Switch>,
 }
 
 /// The outcome of one suite run, case by case.
@@ -113,6 +133,12 @@ impl Report {
 
 fn ensure(cond: bool, why: impl FnOnce() -> String) -> Result<(), String> {
     if cond { Ok(()) } else { Err(why()) }
+}
+
+fn inventory_rows(inventory: InventoryReport) -> Vec<crate::provider::SandboxInfo> {
+    match inventory {
+        InventoryReport::Complete(rows) | InventoryReport::Partial { rows, .. } => rows,
+    }
 }
 
 fn conformance_argv() -> [String; 3] {
@@ -153,7 +179,7 @@ pub async fn suite(p: &Provider, fx: &Fixture) -> Report {
 
     case(
         &mut report,
-        "destroy_missing_is_ok",
+        "conformance_delete_missing_is_ok",
         Some(async {
             // Whether a DELETE goes out is the provider's business: a sandbox
             // this host recorded is deleted 404-tolerantly, an unrecorded one
@@ -193,6 +219,97 @@ pub async fn suite(p: &Provider, fx: &Fixture) -> Report {
             ensure(ids.iter().any(|row| row.id == fx.created), || {
                 format!("inventory lacks {}: {ids:?}", fx.created)
             })
+        }),
+    )
+    .await;
+
+    case(
+        &mut report,
+        "conformance_create_refusal_leaves_no_inventory",
+        fx.create_refusal.as_ref().map(|arm| async move {
+            p.destroy(&fx.created)
+                .await
+                .map_err(|e| format!("prepare refused create: {e:#}"))?;
+            arm(true);
+            let result = p.create().await;
+            arm(false);
+            ensure(result.is_err(), || "a refused create succeeded".into())?;
+            let inventory = p
+                .inventory()
+                .await
+                .map_err(|e| format!("inventory after refused create failed: {e:#}"))?;
+            let rows = inventory_rows(inventory);
+            ensure(!rows.iter().any(|row| row.id == fx.created), || {
+                format!("refused create left {} in inventory: {rows:?}", fx.created)
+            })?;
+            p.create()
+                .await
+                .map_err(|e| format!("restore fixture after refused create: {e:#}"))?;
+            Ok(())
+        }),
+    )
+    .await;
+
+    case(
+        &mut report,
+        "conformance_create_partial_leaves_no_inventory",
+        fx.partial_create.as_ref().map(|arm| async move {
+            p.destroy(&fx.created)
+                .await
+                .map_err(|e| format!("prepare partial create: {e:#}"))?;
+            arm(true);
+            let result = p.create().await;
+            arm(false);
+            ensure(result.is_err(), || "a partial create succeeded".into())?;
+            let inventory = p
+                .inventory()
+                .await
+                .map_err(|e| format!("inventory after partial create failed: {e:#}"))?;
+            let rows = inventory_rows(inventory);
+            ensure(!rows.iter().any(|row| row.id == fx.created), || {
+                format!("partial create left {} in inventory: {rows:?}", fx.created)
+            })?;
+            p.create()
+                .await
+                .map_err(|e| format!("restore fixture after partial create: {e:#}"))?;
+            Ok(())
+        }),
+    )
+    .await;
+
+    case(
+        &mut report,
+        "conformance_list_paginates_all",
+        fx.paginated_list.as_ref().map(|arm| async move {
+            arm(true);
+            let result = p.list().await;
+            arm(false);
+            let ids = result.map_err(|e| format!("paginated list failed: {e:#}"))?;
+            ensure(fx.page_ids.iter().all(|id| ids.contains(id)), || {
+                format!("paginated list returned {ids:?}, expected {:?}", fx.page_ids)
+            })
+        }),
+    )
+    .await;
+
+    case(
+        &mut report,
+        "conformance_auth_expired_surfaces_typed_error",
+        fx.expired_auth.as_ref().map(|arm| async move {
+            arm(true);
+            let result = p.inventory().await;
+            arm(false);
+            match result {
+                Err(error)
+                    if error
+                        .downcast_ref::<crate::provider::ProviderAuthExpired>()
+                        .is_some() =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(format!("auth expiry was not typed: {error:#}")),
+                Ok(inventory) => Err(format!("expired auth returned {inventory:?}")),
+            }
         }),
     )
     .await;

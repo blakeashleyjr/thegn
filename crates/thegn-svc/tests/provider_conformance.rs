@@ -334,12 +334,21 @@ async fn sprites_passes_the_conformance_suite() {
                     && rule.get("action").and_then(serde_json::Value::as_str) == Some("deny")
             }))
         })),
+        create_refusal: None,
+        partial_create: None,
+        paginated_list: None,
+        page_ids: Vec::new(),
+        expired_auth: None,
     };
     let report = suite(&p, &fx).await;
     report.assert_green();
     assert_eq!(
         report.skipped,
         vec![
+            "conformance_create_refusal_leaves_no_inventory",
+            "conformance_create_partial_leaves_no_inventory",
+            "conformance_list_paginates_all",
+            "conformance_auth_expired_surfaces_typed_error",
             "stopped_run_is_retried_once",
             "create_respects_cap",
             "stop_resume_round_trip"
@@ -531,12 +540,21 @@ async fn fly_passes_the_conformance_suite() {
         runs: None,
         unfinished_listing: None,
         egress_allows_all: None,
+        create_refusal: None,
+        partial_create: None,
+        paginated_list: None,
+        page_ids: Vec::new(),
+        expired_auth: None,
     };
     let report = suite(&p, &fx).await;
     report.assert_green();
     assert_eq!(
         report.skipped,
         vec![
+            "conformance_create_refusal_leaves_no_inventory",
+            "conformance_create_partial_leaves_no_inventory",
+            "conformance_list_paginates_all",
+            "conformance_auth_expired_surfaces_typed_error",
             "create_records_before_request",
             "destroy_unrecorded_refused",
             "run_captures_exit_and_output",
@@ -663,12 +681,21 @@ async fn vps_passes_the_conformance_suite() {
         refuse_runs_stopped: None,
         runs: None,
         egress_allows_all: None,
+        create_refusal: None,
+        partial_create: None,
+        paginated_list: None,
+        page_ids: Vec::new(),
+        expired_auth: None,
     };
     let report = suite(&p, &fx).await;
     report.assert_green();
     assert_eq!(
         report.skipped,
         vec![
+            "conformance_create_refusal_leaves_no_inventory",
+            "conformance_create_partial_leaves_no_inventory",
+            "conformance_list_paginates_all",
+            "conformance_auth_expired_surfaces_typed_error",
             "create_records_before_request",
             "destroy_unrecorded_refused",
             "run_captures_exit_and_output",
@@ -907,6 +934,10 @@ async fn machine0_passes_the_conformance_suite() {
     assert_eq!(
         report.skipped,
         vec![
+            "conformance_create_refusal_leaves_no_inventory",
+            "conformance_create_partial_leaves_no_inventory",
+            "conformance_list_paginates_all",
+            "conformance_auth_expired_surfaces_typed_error",
             "create_records_before_request",
             "destroy_unrecorded_refused",
             "run_captures_exit_and_output",

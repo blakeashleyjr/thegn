@@ -91,12 +91,23 @@ async fn vercel_passes_the_conformance_suite() {
                 .is_some_and(|domains| domains.iter().any(|domain| domain.as_str() == Some("*")));
             Some(mode == Some("allow-all") || wildcard)
         })),
+        create_refusal: None,
+        partial_create: None,
+        paginated_list: None,
+        page_ids: Vec::new(),
+        expired_auth: None,
     };
     let report = suite(&p, &fx).await;
     report.assert_green();
     assert_eq!(
         report.skipped,
-        vec!["exec_without_exit_fails"],
+        vec![
+            "conformance_create_refusal_leaves_no_inventory",
+            "conformance_create_partial_leaves_no_inventory",
+            "conformance_list_paginates_all",
+            "conformance_auth_expired_surfaces_typed_error",
+            "exec_without_exit_fails",
+        ],
         "{report:?}"
     );
     assert!(
