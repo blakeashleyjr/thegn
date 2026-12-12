@@ -514,3 +514,38 @@ fn searchable_choice_caret_matches_search_text_and_recovery_hides_it() {
     ui.toggle_recovery();
     assert!(ui.cursor().is_none());
 }
+
+#[test]
+fn date_field_rejects_signed_components() {
+    for bad in ["2024-+1-05", "+024-01-05", "2024-01-+5"] {
+        let mut view = form("a", "1", bad);
+        if let Widget::Form { fields, .. } = &mut view.root {
+            fields[0].kind = FieldKind::Date;
+        }
+        let mut ui = ui(view);
+        let out = ui.input(ctrl(Key::Enter));
+        assert!(
+            !out.intents.iter().any(|e| matches!(e, AppEvent::Submit(_))),
+            "{bad} must not validate"
+        );
+    }
+    assert!(valid_date("2024-02-29"));
+}
+#[test]
+fn rechoosing_current_choice_emits_no_change_or_version_bump() {
+    let mut view = form("a", "1", "raw-a");
+    if let Widget::Form { fields, .. } = &mut view.root {
+        fields[0].kind = FieldKind::Choice;
+        fields[0].choices = vec![ChoiceOption {
+            id: "a".into(),
+            label: "Alpha".into(),
+            value: "raw-a".into(),
+            disabled: false,
+        }];
+    }
+    let mut ui = ui(view);
+    ui.input(InputEvent::key(Key::Enter));
+    let out = ui.input(InputEvent::key(Key::Enter));
+    assert!(!out.intents.iter().any(|e| matches!(e, AppEvent::Change(_))));
+    assert_eq!(ui.forms.values().next().unwrap().version, 0);
+}

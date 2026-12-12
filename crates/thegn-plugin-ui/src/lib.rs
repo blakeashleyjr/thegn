@@ -1231,13 +1231,19 @@ impl UiEngine {
                 {
                     let k = self.key(id, instance);
                     if let Some(previous) = self.forms.get(&k).cloned() {
-                        self.forms
+                        let changed = self
+                            .forms
                             .get_mut(&k)
                             .expect("current form")
                             .fields
                             .get_mut(&field.id)
                             .expect("current field")
                             .replace_all(&c.value);
+                        // Re-choosing the current value is not an edit: no new
+                        // draft version and no Change event.
+                        if !changed {
+                            return UiOutcome::consumed(vec![]);
+                        }
                         return self.finish_edit(k, previous, id, instance);
                     }
                 }
@@ -1322,7 +1328,13 @@ fn validate(fields: &[Field], values: &BTreeMap<String, String>) -> BTreeMap<Str
 }
 fn valid_date(s: &str) -> bool {
     let parts: Vec<_> = s.split('-').collect();
-    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
+    if parts.len() != 3
+        || parts[0].len() != 4
+        || parts[1].len() != 2
+        || parts[2].len() != 2
+        || !parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        // `u32::from_str` accepts a leading `+`, which is not an RFC 3339 date.
         return false;
     }
     let (y, m, d) = (
