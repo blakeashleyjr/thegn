@@ -51,9 +51,12 @@ fn validate_form(form: &Expr) -> Result<(), String> {
                     name == "network-outbound" || (head == "allow" && name == "network*");
             }
             Expr::List(filter) => {
-                validate_filter(filter)?;
-                // A `(with message ...)` tag restricts nothing.
-                found_filter |= atom(filter.first()) != Some("with");
+                if atom(filter.first()) == Some("with") {
+                    validate_message_tag(filter)?;
+                } else {
+                    validate_filter(filter)?;
+                    found_filter = true;
+                }
             }
             Expr::String(_) => return Err("bare string in rule".to_owned()),
         }
@@ -62,7 +65,7 @@ fn validate_form(form: &Expr) -> Result<(), String> {
         return Err("rule has no operations".to_owned());
     }
     if !found_filter && found_outbound {
-        return Err("bare network-outbound is forbidden".to_owned());
+        return Err("bare network-outbound or network* is forbidden".to_owned());
     }
     Ok(())
 }
@@ -89,7 +92,6 @@ fn validate_filter(items: &[Expr]) -> Result<(), String> {
         "target",
         "require-all",
         "extension",
-        "with",
     ];
     if !FILTERS.contains(&head) {
         return Err(format!("unknown filter {head:?}"));
@@ -151,21 +153,11 @@ fn validate_filter(items: &[Expr]) -> Result<(), String> {
         }
         return Ok(());
     }
-    if head == "with" {
-        return if items.len() == 3
-            && atom(items.get(1)) == Some("message")
-            && matches!(items.get(2), Some(Expr::String(_)))
-        {
-            Ok(())
-        } else {
-            Err("invalid with-message filter".to_owned())
-        };
-    }
     for value in &items[1..] {
         match value {
             Expr::List(child) => validate_filter(child)?,
             Expr::Atom(name)
-                if !matches!(head, "target" | "socket-domain" | "extension" | "with") =>
+                if !matches!(head, "target" | "socket-domain" | "extension") =>
             {
                 return Err(format!("unexpected atom {name:?} in filter"));
             }
@@ -193,6 +185,17 @@ fn validate_filter(items: &[Expr]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn validate_message_tag(items: &[Expr]) -> Result<(), String> {
+    if items.len() == 3
+        && atom(items.get(1)) == Some("message")
+        && matches!(items.get(2), Some(Expr::String(_)))
+    {
+        Ok(())
+    } else {
+        Err("invalid with-message metadata".to_owned())
+    }
 }
 
 fn valid_ip_host(value: &str) -> bool {
@@ -365,6 +368,8 @@ mod tests {
             "(allow network-outbound (remote ip \"localhost:999999\"))",
             // A message tag is not a destination filter.
             "(allow network-outbound (with message \"thegn:run-1\"))",
+            // A metadata tag nested as a predicate does not restrict egress.
+            "(allow network-outbound (require-all (with message \"thegn:run-1\")))",
             // `network*` includes outbound.
             "(allow network*)",
             "(allow network* (with message \"thegn:run-1\"))",
@@ -379,6 +384,10 @@ mod tests {
     fn lint_accepts_ip_filters_and_balanced_ordered_rules() {
         let input = "(version 1)\n(deny default)\n(allow file-read* (subpath \"/a\"))\n(allow network-outbound (remote ip \"localhost:443\"))\n";
         assert!(lint(input).is_ok());
+        assert!(lint(
+            "(version 1)\n(allow network-outbound (remote ip \"localhost:443\") (with message \"tag\"))\n"
+        )
+        .is_ok());
         // A blanket deny of the network wildcard is still fine.
         assert!(lint("(version 1)\n(deny network* (with message \"t\"))\n").is_ok());
         let read = input.find("(allow file-read*").unwrap();

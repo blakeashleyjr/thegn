@@ -271,13 +271,20 @@ pub fn split_lines(content: &str) -> impl Iterator<Item = &str> {
 ///
 /// A CRLF line's trailing `\r` is part of the line ending, not its text: the
 /// matcher sees the line without it, so a regex `$` anchors before the `\r`
-/// and a `\s+$` replacement cannot eat it. Spans stay valid offsets into the
-/// full segment (the stripped text is a prefix of it).
+/// and a `\s+$` replacement cannot eat it. A trailing `\r` in the final
+/// unterminated segment remains text. Spans stay valid offsets into the full
+/// segment (the stripped text is a prefix of it).
 pub fn scan_content(path: &str, content: &str, matcher: &Matcher, limit: usize) -> Vec<Match> {
     let mut out = Vec::new();
-    for (idx, seg) in split_lines(content).enumerate() {
+    let mut segments = split_lines(content).peekable();
+    let mut idx = 0;
+    while let Some(seg) = segments.next() {
         let hash = fnv1a_64(seg.as_bytes());
-        let text = seg.strip_suffix('\r').unwrap_or(seg);
+        let text = if segments.peek().is_some() {
+            seg.strip_suffix('\r').unwrap_or(seg)
+        } else {
+            seg
+        };
         for lm in matcher.scan_line(text) {
             out.push(Match {
                 path: path.to_string(),
@@ -292,6 +299,7 @@ pub fn scan_content(path: &str, content: &str, matcher: &Matcher, limit: usize) 
                 return out;
             }
         }
+        idx += 1;
     }
     out
 }
@@ -1175,6 +1183,26 @@ mod tests {
         // An end-anchored pattern matches a CRLF line like an LF line.
         let m = Matcher::build(&rx("bar$")).unwrap();
         assert_eq!(scan_content("f", content, &m, 0).len(), 1);
+    }
+
+    #[test]
+    fn scan_content_keeps_bare_carriage_return_at_eof_in_the_text() {
+        let content = "foo\r";
+        let whitespace = Matcher::build(&rx(r"\s+$")).unwrap();
+        let hits = scan_content("f", content, &whitespace, 0);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].byte_start, hits[0].byte_end), (3, 4));
+        assert_eq!(hits[0].line_text, "foo\r");
+        assert_eq!(hits[0].content_hash, fnv1a_64(b"foo\r"));
+
+        let edits: Vec<Edit> = hits
+            .iter()
+            .map(|hit| Edit::from_match(hit, "", SearchMode::Regex))
+            .collect();
+        assert_eq!(apply_edits(content, &edits).content, "foo");
+
+        let end_anchor = Matcher::build(&rx("foo$")).unwrap();
+        assert!(scan_content("f", content, &end_anchor, 0).is_empty());
     }
 
     #[test]
