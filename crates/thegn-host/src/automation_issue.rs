@@ -11,8 +11,33 @@ use thegn_core::automation::{AutomationEventKind, AutomationRule};
 use thegn_core::config::Config;
 use thegn_core::issue::{Issue, IssueStatus};
 
-static AUTOPILOT_RETRY_CURSOR: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+type RetryCursorKey = (String, String, String);
+
+static AUTOPILOT_RETRY_CURSORS: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            RetryCursorKey,
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        >,
+    >,
+> = std::sync::OnceLock::new();
+
+fn autopilot_retry_cursor(
+    repo: &str,
+    provider: &str,
+    account: &str,
+) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    let cursors = AUTOPILOT_RETRY_CURSORS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut cursors = cursors
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::sync::Arc::clone(
+        cursors
+            .entry((repo.to_string(), provider.to_string(), account.to_string()))
+            .or_insert_with(|| std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0))),
+    )
+}
 
 /// One tracker refresh's inputs.
 pub(crate) struct IssueRefresh<'a> {
@@ -148,7 +173,7 @@ pub(crate) fn emit_matched(
     // ineligible issue at the front of the baseline can hide eligible work.
     let autopilot_retries = if autopilot_enabled {
         autopilot_retry_batch(
-            &AUTOPILOT_RETRY_CURSOR,
+            &autopilot_retry_cursor(ctx.repo_key, ctx.provider, ctx.account),
             new,
             &changed,
             &autopilot_policy.trigger_label,
@@ -308,6 +333,50 @@ mod tests {
             seen.extend(batch.into_iter().map(|issue| issue.id.clone()));
         }
         assert_eq!(seen.len(), issues.len(), "every eligible issue is retried");
+    }
+
+    #[test]
+    fn autopilot_retry_cursors_are_independent_per_tracker_account() {
+        let max = core::MAX_ISSUE_EVENTS_PER_REFRESH;
+        let issues_a: Vec<Issue> = (0..30)
+            .map(|index| issue(&format!("account-a-{index}"), &["agent-ready"]))
+            .collect();
+        let issues_b: Vec<Issue> = (0..5)
+            .map(|index| issue(&format!("account-b-{index}"), &["agent-ready"]))
+            .collect();
+        let changed_issues: Vec<Issue> = (0..max - 10)
+            .map(|index| issue(&format!("changed-{index}"), &["agent-ready"]))
+            .collect();
+        let changed: Vec<&Issue> = changed_issues.iter().collect();
+        let cursor_a = autopilot_retry_cursor("repo-cursor-test", "tracker", "account-a");
+        let cursor_b = autopilot_retry_cursor("repo-cursor-test", "tracker", "account-b");
+        let mut seen_a = std::collections::HashSet::new();
+
+        for _ in 0..3 {
+            seen_a.extend(
+                autopilot_retry_batch(
+                    &cursor_a,
+                    &issues_a,
+                    &changed,
+                    "agent-ready",
+                    IssueStatus::Todo,
+                    true,
+                )
+                .into_iter()
+                .map(|issue| issue.id.clone()),
+            );
+            let batch_b = autopilot_retry_batch(
+                &cursor_b,
+                &issues_b,
+                &[],
+                "agent-ready",
+                IssueStatus::Todo,
+                true,
+            );
+            assert_eq!(batch_b.len(), 5);
+        }
+
+        assert_eq!(seen_a.len(), 30, "interleaved account refreshes cover A");
     }
 
     #[test]

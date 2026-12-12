@@ -754,11 +754,8 @@ mod tests {
         assert!(!focused_state.take_bell());
     }
 
-    /// With the in-process route live, a failed notification write must
-    /// surface as an error (`automation_events::emit_once` / `emit` return
-    /// it), not as "already recorded" (`false`) or "dropped by routing"
-    /// (`None`). Calls the route directly: the global route slot is shared by
-    /// every test in the process.
+    /// With an explicit live route, failed writes through the production
+    /// automation emission path preserve the database error.
     #[cfg(unix)]
     #[test]
     fn a_failed_write_is_an_error_not_a_dedupe_or_a_drop() {
@@ -771,28 +768,28 @@ mod tests {
             .execute_batch("DROP TABLE notifications")
             .unwrap();
 
-        let (decision, once) = try_record_once_with_facts(
+        let once = crate::automation_events::emit_once_with_route(
             &db,
-            &state,
             "mentioned",
             "ghn:1",
             "hi",
             "/wt",
             Default::default(),
+            Some(&state),
         );
-        assert!(decision.record);
-        assert!(once.is_err(), "{once:?}");
-        let (decision, id) = try_record_with_facts(
+        let once_error = once.expect_err("failed emit_once write must remain an error");
+        assert!(format!("{once_error:#}").contains("no such table: notifications"));
+        let emitted = crate::automation_events::emit_with_route(
             &db,
-            &state,
             "mentioned",
             "ghn:2",
             "hi",
             "/wt",
             Default::default(),
+            Some(&state),
         );
-        assert!(decision.record);
-        assert!(id.is_err(), "{id:?}");
+        let emit_error = emitted.expect_err("failed emit write must remain an error");
+        assert!(format!("{emit_error:#}").contains("no such table: notifications"));
     }
 
     #[cfg(unix)]

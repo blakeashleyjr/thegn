@@ -61,9 +61,22 @@ pub fn emit_with_facts(
     worktree: &str,
     facts: EventFacts,
 ) -> anyhow::Result<i64> {
-    if let Some(state) = crate::notify::global() {
+    let state = crate::notify::global();
+    emit_with_route(db, kind, source_ref, message, worktree, facts, state.as_deref())
+}
+
+pub(crate) fn emit_with_route(
+    db: &thegn_core::db::Db,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    facts: EventFacts,
+    state: Option<&crate::notify::NotifyState>,
+) -> anyhow::Result<i64> {
+    if let Some(state) = state {
         let (_, id) = crate::notify::try_record_with_facts(
-            db, &state, kind, source_ref, message, worktree, facts,
+            db, state, kind, source_ref, message, worktree, facts,
         );
         return id?.ok_or_else(|| anyhow::anyhow!("notification dropped by routing"));
     }
@@ -82,9 +95,22 @@ pub fn emit_once(
     worktree: &str,
 ) -> anyhow::Result<bool> {
     let facts = EventFacts::default();
-    if let Some(state) = crate::notify::global() {
+    let state = crate::notify::global();
+    emit_once_with_route(db, kind, source_ref, message, worktree, facts, state.as_deref())
+}
+
+pub(crate) fn emit_once_with_route(
+    db: &thegn_core::db::Db,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    facts: EventFacts,
+    state: Option<&crate::notify::NotifyState>,
+) -> anyhow::Result<bool> {
+    if let Some(state) = state {
         let (_, inserted) = crate::notify::try_record_once_with_facts(
-            db, &state, kind, source_ref, message, worktree, facts,
+            db, state, kind, source_ref, message, worktree, facts,
         );
         return inserted;
     }

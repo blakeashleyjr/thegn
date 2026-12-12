@@ -18,6 +18,10 @@ rule naming the action SHALL be refused.
 
 Autopilot runs and the Lead's manual spawns SHALL count against
 `max_concurrent_lanes` and `max_spawns_per_day`.
+Spawn actions that execute work at `propose`, including `autopilot.run`,
+`sessions.open` and `lead.wake`, SHALL count against the applicable budgets.
+`pipeline.start` at `propose` only raises an approval request and SHALL NOT
+count as a spawn or reserve a lane.
 
 #### Scenario: Limit reached
 

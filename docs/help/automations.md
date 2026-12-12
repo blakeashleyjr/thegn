@@ -208,7 +208,9 @@ the API, MCP or the Lead's tool surface except by authoring a rule.
 ## Autonomy
 
 `autonomy = "propose" | "review" | "merge"` (default `review`) is the ceiling a
-rule runs at. `propose` starts nothing: it raises an approval request instead.
+rule runs at. `pipeline.start` at `propose` starts nothing and raises an
+approval request instead. Other spawn actions that run at `propose` count
+against the shared spawn and lane budgets as applicable.
 `review` and `merge` both start the pipeline today; the difference is the
 recorded ceiling, which the stage executor enforces at land. Unattended
 `merge` autonomy is **not yet enabled in this release**. Keep every `merge`

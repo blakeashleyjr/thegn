@@ -54,6 +54,8 @@ rule events.
   `inbox_item` fact
 - **AND** an item whose notification was not recorded remains eligible for
   routing on replay
+- **AND** a failed notification write leaves the account cursor and seen-set
+  unadvanced so the item remains eligible on replay
 
 ### Requirement: Untrusted items and secret custody
 

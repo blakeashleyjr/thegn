@@ -814,10 +814,16 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let now_ms: i64 = 10 * 86_400_000;
         let now = now_ms / 1000;
-        // A started (in-flight) pipeline.start holds a spawn and a lane slot;
-        // a started sessions.open holds a spawn only.
-        for (cap, autonomy) in [("pipeline.start", Some("review")), ("sessions.open", None)] {
-            let mut r = run("r", &format!("inflight-{cap}"), now - 30);
+        // Autopilot starts work even at propose; pipeline.start at propose
+        // only raises an approval. Both other actions hold a spawn and the
+        // review pipeline also holds a lane slot.
+        for (cap, autonomy, suffix) in [
+            ("pipeline.start", Some("review"), "pipeline-review"),
+            ("pipeline.start", Some("propose"), "pipeline-propose"),
+            ("autopilot.run", Some("propose"), "autopilot-propose"),
+            ("sessions.open", None, "session"),
+        ] {
+            let mut r = run("r", &format!("inflight-{suffix}"), now - 30);
             r.action_cap = cap.into();
             r.autonomy = autonomy.map(str::to_string);
             db.start_automation_run(&r).unwrap();
@@ -839,8 +845,8 @@ mod tests {
             )
             .unwrap();
         let usage = db.automation_budget_usage(now_ms).unwrap();
-        assert_eq!(usage.active_lanes, 2, "THE-9 plus the in-flight lane");
-        assert_eq!(usage.spawns_24h, 2, "both in-flight runs");
+        assert_eq!(usage.active_lanes, 3, "THE-9 plus both in-flight lanes");
+        assert_eq!(usage.spawns_24h, 3, "pipeline, autopilot and session runs");
     }
 
     #[test]
