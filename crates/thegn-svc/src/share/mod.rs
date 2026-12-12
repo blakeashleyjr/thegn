@@ -832,8 +832,10 @@ fn plan_frp_resolving_token(
         } else {
             "http"
         };
+        // `vhost_https_port` defaults to 443, the HTTPS vhost port. It is never
+        // a plain-HTTP port, so it must not render as `http://…:443`.
         let port_suffix = match (scheme, f.vhost_https_port) {
-            ("https", 443) | ("http", 80) | (_, 0) => String::new(),
+            ("https", 443) | ("http", 80 | 443) | (_, 0) => String::new(),
             (_, p) => format!(":{p}"),
         };
         format!("{scheme}://{subdomain}.{host}{port_suffix}")
@@ -1608,8 +1610,12 @@ impl RunningShare {
             }
             if let Err(error) = crate::plugin::proc::wait_leader_exit_nowait(pid) {
                 tracing::debug!(%error, "share no-wait leader wait failed; using blocking reap");
-                crate::plugin::proc::kill_group(pid);
             }
+            // The leader is exited but unreaped, so its zombie still pins the
+            // pgid: sweep members that outlived it (e.g. ones ignoring SIGTERM)
+            // before the reap releases the group id. The escalation timer only
+            // fires while the leader is alive, so it cannot do this.
+            crate::plugin::proc::kill_group(pid);
             let mut state = self
                 .child
                 .child
@@ -2185,11 +2191,10 @@ fn start_inner(
         anyhow::bail!("share: invalid fixed public endpoint");
     }
     materialize_files(plan, statedir)?;
-    let sd = statedir.to_string_lossy().into_owned();
-    let args: Vec<String> = plan
+    let args: Vec<OsString> = plan
         .args
         .iter()
-        .map(|a| a.replace("{statedir}", &sd))
+        .map(|a| expand_statedir_arg(a, statedir))
         .collect();
 
     let mut cmd = Command::new(&plan.program);
@@ -2388,6 +2393,21 @@ fn start_inner(
             }
         }
     }
+}
+
+/// Expand every `{statedir}` token in `arg` to the native path, preserving
+/// non-UTF-8 path bytes instead of a lossy UTF-8 rendering.
+fn expand_statedir_arg(arg: &str, statedir: &std::path::Path) -> OsString {
+    let mut out = OsString::new();
+    let mut parts = arg.split("{statedir}");
+    if let Some(first) = parts.next() {
+        out.push(first);
+    }
+    for part in parts {
+        out.push(statedir.as_os_str());
+        out.push(part);
+    }
+    out
 }
 
 fn reject_duplicate_announcement(

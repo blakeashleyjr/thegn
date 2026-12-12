@@ -118,6 +118,7 @@ The planner SHALL serialize server, optional token authentication and one proxy 
 - **THEN** its existing proxy type and applicable port/subdomain fields are retained
 - **AND** IPv6 is unbracketed in the FRP server field and bracketed in a derived host-port URL
 - **AND** a zero configured virtual-host port retains the existing omitted URL suffix behavior
+- **AND** an HTTP URL omits the suffix when the HTTPS virtual-host port is 443 (its default), since 443 is never the plain-HTTP port
 - **AND** a 63-byte worktree label remains accepted for a TCP proxy name
 
 ### Requirement: Isolate public-share client credentials and environment
