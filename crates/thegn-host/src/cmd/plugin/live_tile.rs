@@ -163,13 +163,27 @@ impl LiveTile {
         let Some(pending) = self.pending.remove(&response.id) else {
             return;
         };
-        if let Some(error) = response.error {
-            self.ui.delivery_failed(error.message);
-        } else if let AppEvent::Submit(submission) = &pending.event.event {
-            let result = response
+        // A Submit marked its form pending when it was sent; every outcome
+        // (error, malformed or good acknowledgment) must release it, or the
+        // form refuses resubmission with "A submission is still pending".
+        if let AppEvent::Submit(submission) = &pending.event.event {
+            if let Some(error) = response.error {
+                self.ui.acknowledge(
+                    &pending.event.state_scope,
+                    &submission.widget,
+                    &submission.instance,
+                    submission.draft_version,
+                    &submission.values,
+                    &AppEventResult {
+                        message: error.message,
+                        ..Default::default()
+                    },
+                    false,
+                );
+            } else if let Some(result) = response
                 .result
-                .and_then(|value| serde_json::from_value::<AppEventResult>(value).ok());
-            if let Some(result) = result {
+                .and_then(|value| serde_json::from_value::<AppEventResult>(value).ok())
+            {
                 self.ui.acknowledge(
                     &pending.event.state_scope,
                     &submission.widget,
@@ -180,9 +194,15 @@ impl LiveTile {
                     true,
                 );
             } else {
-                self.ui
-                    .delivery_failed("Malformed acknowledgment; outcome unknown");
+                self.ui.submission_failed(
+                    &pending.event.state_scope,
+                    &submission.widget,
+                    &submission.instance,
+                    "Malformed acknowledgment; outcome unknown",
+                );
             }
+        } else if let Some(error) = response.error {
+            self.ui.delivery_failed(error.message);
         }
         self.dirty = true;
     }
@@ -734,6 +754,60 @@ raise SystemExit(3)
                 .unwrap()
                 .contains("Outcome unknown")
         );
+        harness.close();
+    }
+
+    fn submit_once(tile: &mut LiveTile) -> u64 {
+        let before = tile.pending.keys().copied().collect::<Vec<_>>();
+        tile.handle_input(InputEvent::Key {
+            key: Key::Enter,
+            modifiers: tg_kit::Modifiers {
+                ctrl: true,
+                alt: false,
+                shift: false,
+            },
+        });
+        let added = tile
+            .pending
+            .keys()
+            .copied()
+            .filter(|id| !before.contains(id))
+            .collect::<Vec<_>>();
+        assert_eq!(added.len(), 1, "status: {:?}", tile.ui.status_line());
+        added[0]
+    }
+
+    #[test]
+    fn live_tile_error_or_malformed_ack_releases_the_pending_submission() {
+        if !python_available() {
+            return;
+        }
+        let mut harness = Harness::new("no-read");
+        let form: AppView = serde_json::from_value(serde_json::json!({
+            "state_scope": "fixture",
+            "revision": 1,
+            "root": {"kind": "form", "id": "edit", "instance": "1", "title": "Edit",
+                     "fields": [{"id": "title", "label": "Title", "value": "x"}],
+                     "submit": "Save"}
+        }))
+        .unwrap();
+        harness.tile.ui.replace_view(form).unwrap();
+        harness.tile.on_resize(50, 15);
+
+        // An error acknowledgment must release the form for resubmission.
+        let id = submit_once(&mut harness.tile);
+        harness.tile.handle_response(RpcResponse::err(
+            id,
+            RpcError::new(RpcErrorCode::Denied, "refused by plugin"),
+        ));
+        assert!(harness.tile.pending.is_empty());
+        // So must a malformed acknowledgment.
+        let id = submit_once(&mut harness.tile);
+        harness
+            .tile
+            .handle_response(RpcResponse::ok(id, serde_json::json!("not a result")));
+        assert!(harness.tile.pending.is_empty());
+        submit_once(&mut harness.tile);
         harness.close();
     }
 

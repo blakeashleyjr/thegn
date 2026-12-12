@@ -53,15 +53,28 @@ pub enum Action {
         #[arg(long, default_value = "global")]
         scope: String,
         /// Set the monthly USD cap for the scope (0 clears it).
-        #[arg(long)]
+        #[arg(long, value_parser = budget_limit)]
         set_limit: Option<f64>,
         /// Kill-switch: refuse ALL paid lanes for the scope.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "unkill")]
         kill: bool,
         /// Release the kill-switch.
         #[arg(long)]
         unkill: bool,
     },
+}
+
+/// `--set-limit` parser: a finite, non-negative USD amount. Only an explicit
+/// `0` clears the cap; a negative or NaN value must not silently clear it,
+/// and an infinite one must not pose as a cap.
+fn budget_limit(value: &str) -> std::result::Result<f64, String> {
+    let limit = value
+        .parse::<f64>()
+        .map_err(|_| format!("invalid USD amount {value:?}"))?;
+    if !limit.is_finite() || limit < 0.0 {
+        return Err("the cap must be a finite USD amount >= 0 (0 clears it)".into());
+    }
+    Ok(limit)
 }
 
 pub fn run(cfg: &Config, action: Action) -> Result<()> {
@@ -361,4 +374,43 @@ fn events(limit: usize) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    fn parse(args: &[&str]) -> Result<crate::Cli, clap::Error> {
+        let mut argv = vec!["thegn", "placement", "budget"];
+        argv.extend_from_slice(args);
+        crate::Cli::try_parse_from(argv)
+    }
+
+    fn set_limit(args: &[&str]) -> Option<f64> {
+        match parse(args).expect("budget arguments parse").command {
+            Some(crate::Command::Placement {
+                action: super::Action::Budget { set_limit, .. },
+            }) => set_limit,
+            _ => panic!("expected placement budget"),
+        }
+    }
+
+    #[test]
+    fn budget_refuses_kill_and_unkill_together() {
+        assert!(parse(&["--kill", "--unkill"]).is_err());
+        assert!(parse(&["--kill"]).is_ok());
+        assert!(parse(&["--unkill"]).is_ok());
+    }
+
+    #[test]
+    fn budget_set_limit_refuses_negative_and_non_finite_amounts() {
+        for bad in ["-5", "NaN", "inf", "-inf", "abc"] {
+            assert!(
+                parse(&[&format!("--set-limit={bad}")]).is_err(),
+                "{bad} must not parse"
+            );
+        }
+        assert_eq!(set_limit(&["--set-limit", "0"]), Some(0.0));
+        assert_eq!(set_limit(&["--set-limit", "12.5"]), Some(12.5));
+    }
 }
