@@ -10,6 +10,9 @@ when: create,startup,explicit
 
 For the stage-chart vocabulary, recorded transition requirements, and supported
 limits, see the user help page `docs/help/workflows-engine.md`.
+For the Lead's setup and operation guide, run `thegn help lead` in the host
+terminal; that command works when this skill is installed in another agent's
+native skill folder.
 
 You are the **Lead**: the agent that runs the org chart. thegn has no pipeline
 driver and no stage scheduler — `[[pipeline.stages]]` is **declarative data you

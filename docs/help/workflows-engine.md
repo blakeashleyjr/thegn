@@ -16,30 +16,32 @@ supervising agent.
 
 ## Concepts in the current chart
 
-| Concept | Current meaning |
-| ------- | --------------- |
-| Workflow | One configured `[pipeline]` with an ordered list of stages. An empty list means no chart is configured. |
-| Step | A `[[pipeline.stages]]` entry. Each stage names an `agent`, a prompt, and optional launch overrides. |
-| Kind | There is no `kind` field. Every configured stage launches an agent; built-in gate or land step kinds are not available. |
+| Concept    | Current meaning                                                                                                                            |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Workflow   | One configured `[pipeline]` with an ordered list of stages. An empty list means no chart is configured.                                    |
+| Step       | A `[[pipeline.stages]]` entry. Each stage names an `agent`, a prompt, and optional launch overrides.                                       |
+| Kind       | There is no `kind` field. Every configured stage launches an agent; built-in gate or land step kinds are not available.                    |
 | Transition | `next` names the stage the supervisor may consider after this stage. The transition is data; the Lead normally decides whether to take it. |
-| Condition | `requires` lists recorded facts that must hold before dispatch into a stage. |
-| Loop bound | Cycles are rejected, so a chart cannot loop. Use a new run or a human-directed dispatch for another pass. |
-| Join | There is no join primitive. The Lead can wait for multiple rows and decide when to continue, but the chart cannot declare a join. |
+| Condition  | `requires` lists recorded facts that must hold before dispatch into a stage.                                                               |
+| Loop bound | Cycles are rejected, so a chart cannot loop. Use a new run or a human-directed dispatch for another pass.                                  |
+| Join       | There is no join primitive. The Lead can wait for multiple rows and decide when to continue, but the chart cannot declare a join.          |
 
 The condition vocabulary is closed. A typo fails `thegn config validate`.
 
-| `requires` value | Fact checked |
-| --------------- | ----------- |
-| `parent_artifact` | The parent artifact is committed at the lane tip and its verification snapshot is stable. |
-| `parent_report` | The parent dispatch has a worker report. |
+| `requires` value   | Fact checked                                                                                                   |
+| ------------------ | -------------------------------------------------------------------------------------------------------------- |
+| `parent_artifact`  | The parent artifact is committed at the lane tip and its verification snapshot is stable.                      |
+| `parent_report`    | The parent dispatch has a worker report.                                                                       |
 | `validation:green` | Every task listed in the parent stage's `validate` completed with a recorded green result for the current tip. |
-| `approval` | A live operator approval covers the parent stage's current commit. |
+| `approval`         | A live operator approval covers the parent stage's current commit.                                             |
 
-`requires` is checked for the destination stage. For example, put
-`requires = ["approval"]` on the review stage to require approval of its
-parent's commit before dispatching review. The terminal-stage landing policy is
-separate: `[pipeline.supervisor].land_requires` defaults to `approval`.
-Approvals are commit-bound and only an operator can grant them.
+The mechanical supervisor checks `requires` for a destination stage when it
+dispatches that stage. This is not a general prerequisite applied to every
+dispatch path. For example, `requires = ["approval"]` on the review stage
+blocks the supervisor from dispatching review until an operator has approved
+the parent's current commit. The terminal-stage landing policy is separate:
+`[pipeline.supervisor].land_requires` defaults to `approval`. Approvals are
+commit-bound and only an operator can grant them.
 
 ## A stage chart
 
@@ -73,8 +75,10 @@ advances work. `thegn config validate` is the available validator; there is no
 
 ## Verdict artifacts
 
-The host has a bounded JSON verdict artifact format for pipeline output. Its
-shape is:
+The core defines a bounded JSON verdict artifact format named
+`thegn.verdict/v1`. The current pipeline does not consume or validate this JSON
+artifact; pipeline reports use first-line text verdicts instead. The JSON
+contract's shape is:
 
 ```json
 {
@@ -95,9 +99,11 @@ shape is:
 
 The schema requires `schema`, `verdict`, and `reviewed_commit`; `findings` may
 be omitted or empty. Each finding requires `severity`, `category`, and `title`,
-with optional `path` and `detail`. The host checks the schema version, declared
-verdict, reviewed commit, field bounds, and finding count. Finding severity is
-`low`, `medium`, `high`, or `critical`.
+with optional `path` and `detail`. The core validator can check the schema
+version, declared verdict, reviewed commit, field bounds, finding count and
+severity (`low`, `medium`, `high`, or `critical`), but it has no production
+caller in this pipeline. Do not treat this JSON shape as an enforced pipeline
+gate.
 
 The current `[[pipeline.stages]]` config does not declare per-stage verdict
 sets, `block_severity`, or a `when` condition. Do not treat prose in a prompt
