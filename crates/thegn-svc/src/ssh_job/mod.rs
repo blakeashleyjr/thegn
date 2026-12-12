@@ -1,0 +1,1018 @@
+//! The SSH job runner: a `SelectedRunner` that builds and tests on a remote
+//! builder the host reaches over ssh.
+//!
+//! A sandboxed agent has no ssh key; thegn, the host, does. The agent asks for
+//! a typed recipe and thegn does the rest, in four plain steps:
+//!
+//! 1. **Transport.** The worktree's snapshot (the exact bytes the job pinned,
+//!    see `stage`) becomes one git commit in a private local stage repo, is
+//!    `git push --no-verify`ed to a bare repo on the builder, and the builder's
+//!    work tree for this project and runner is reset to exactly that commit
+//!    (unchanged files keep their timestamps, so cargo stays incremental).
+//!    Nothing is rsynced from a dirty tree.
+//! 2. **Capacity.** A FIFO queue of files on the builder (`scripts::admit`)
+//!    holds at most `max_heavy` jobs running at once, across every thegn
+//!    process, so two agents cannot compile at the same time on a small box.
+//!    Once admitted, the builder's free RAM, free disk and load are read
+//!    (`scripts::gate`) against the configured floors; a builder below a floor
+//!    refuses the job with `NotStarted`, and nothing runs locally.
+//! 3. **Execution.** The recipe runs detached in its own process group with a
+//!    pidfile and a log; thegn polls with short bounded ssh calls, so a dropped
+//!    connection loses nothing.
+//! 4. **Receipt.** The exit status and the tail of the log come back; a cancel
+//!    or deadline kills the remote process group.
+//!
+//! Every ssh call goes through [`SshTarget::ssh_base`], so `-J` jump hosts,
+//! `-F`, `-i` and ControlMaster sharing behave as for every other thegn ssh
+//! call.
+
+mod exec;
+pub mod scripts;
+mod stage;
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use thegn_core::remote::SshTarget;
+use thegn_core::config::EnvBuilderConfig;
+use thegn_core::util::sh_join;
+use thegn_job_spec::MAX_SELECTED_LOG_BYTES;
+
+use crate::selected_job::{
+    Digest, Recipe, RunnerRefusal, SelectedCancel, SelectedCompletion, SelectedJobResult,
+    SelectedRunner,
+};
+use crate::sprites::job::{DirSnapshot, SnapshotSource};
+use exec::ExecOut;
+
+/// Output buffered from one ssh call (a log tail plus a few header lines).
+const EXEC_CAP: usize = 256 * 1024;
+/// Consecutive failed polls tolerated before the outcome is called unproven.
+const MAX_EXEC_FAILURES: u32 = 5;
+/// How long a launched job may stay without a pid before it is called lost.
+const START_GRACE: Duration = Duration::from_secs(60);
+
+/// Intervals and limits. The defaults suit a LAN builder; tests shrink them.
+#[derive(Debug, Clone)]
+pub struct Timing {
+    /// Between status polls of a running job.
+    pub poll: Duration,
+    /// Between admission polls of a queued job.
+    pub queue_poll: Duration,
+    /// Limit on one short ssh exec (poll, admit, prepare, clean).
+    pub exec_timeout: Duration,
+    /// Limit on the launch exec (checkout plus start).
+    pub launch_timeout: Duration,
+    /// Limit on the git push.
+    pub push_timeout: Duration,
+    /// Limit on the kill exec (it waits up to ten seconds for a clean stop).
+    pub kill_timeout: Duration,
+    /// The remote log is rotated when it exceeds this many bytes.
+    pub log_cap: u64,
+    /// Bytes of log kept when it rotates.
+    pub log_keep: u64,
+    /// How long polls of a running job may keep failing before thegn gives up
+    /// on it (a Wi-Fi blip must not orphan a long build).
+    pub lost_contact: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            poll: Duration::from_secs(2),
+            queue_poll: Duration::from_secs(2),
+            exec_timeout: Duration::from_secs(45),
+            launch_timeout: Duration::from_secs(120),
+            push_timeout: Duration::from_secs(900),
+            kill_timeout: Duration::from_secs(40),
+            log_cap: 8 * 1024 * 1024,
+            log_keep: 1024 * 1024,
+            lost_contact: Duration::from_secs(120),
+        }
+    }
+}
+
+/// What the runner needs to know about one SSH builder and one project.
+#[derive(Debug, Clone)]
+pub struct SshRunnerSpec {
+    /// The `[env.<name>]` this builder comes from.
+    pub env: String,
+    /// The ledger- and path-safe project key (lowercase alphanumerics, dashes).
+    pub project: String,
+    /// The builder, including its jump host, config and identity.
+    pub target: SshTarget,
+    /// Heavy recipes that may run at once on the builder (at least 1).
+    pub max_heavy: u32,
+    /// The worktree whose snapshot is built.
+    pub root: PathBuf,
+}
+
+/// Resource floors a builder must meet before an admitted job may start. A
+/// zero floor is not checked; all zero (the default) checks nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BuilderLimits {
+    min_free_ram_kib: u64,
+    min_free_disk_kib: u64,
+    max_load: f64,
+}
+
+impl BuilderLimits {
+    /// Floors from the `[env.<name>.jobs]` settings: RAM and disk in MiB, load
+    /// as a one-minute load average.
+    pub fn new(min_free_ram_mib: u64, min_free_disk_mib: u64, max_load: f64) -> Self {
+        Self {
+            min_free_ram_kib: min_free_ram_mib.saturating_mul(1024),
+            min_free_disk_kib: min_free_disk_mib.saturating_mul(1024),
+            max_load,
+        }
+    }
+
+    /// True when at least one floor is set, so the builder must be read.
+    pub fn is_active(&self) -> bool {
+        self.min_free_ram_kib > 0 || self.min_free_disk_kib > 0 || self.max_load > 0.0
+    }
+
+    /// The reason `reading` breaks a floor, or `None` when the job may start.
+    /// A figure that could not be read counts as broken under its floor: the
+    /// gate fails closed rather than guess.
+    pub fn refusal(&self, reading: &GateReading) -> Option<String> {
+        if self.min_free_ram_kib > 0 {
+            match reading.free_ram_kib {
+                None => return Some("free RAM is unknown".to_owned()),
+                Some(kib) if kib < self.min_free_ram_kib => {
+                    return Some(format!(
+                        "free RAM {} MiB is below the {} MiB floor",
+                        kib / 1024,
+                        self.min_free_ram_kib / 1024
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        if self.min_free_disk_kib > 0 {
+            match reading.free_disk_kib {
+                None => return Some("free disk is unknown".to_owned()),
+                Some(kib) if kib < self.min_free_disk_kib => {
+                    return Some(format!(
+                        "free disk {} MiB is below the {} MiB floor",
+                        kib / 1024,
+                        self.min_free_disk_kib / 1024
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        if self.max_load > 0.0 {
+            match reading.load1 {
+                None => return Some("the load average is unknown".to_owned()),
+                Some(load) if load >= self.max_load => {
+                    return Some(format!(
+                        "load average {load:.2} is at or above the {:.2} ceiling",
+                        self.max_load
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        None
+    }
+}
+
+/// What `scripts::gate` reported. Each figure is `None` when the builder did
+/// not print it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GateReading {
+    pub free_ram_kib: Option<u64>,
+    pub free_disk_kib: Option<u64>,
+    pub load1: Option<f64>,
+}
+
+/// A KiB figure from the gate probe; an unparseable figure reads as unknown.
+fn parse_kib(raw: &str) -> Option<u64> {
+    raw.trim().parse().ok()
+}
+
+impl GateReading {
+    /// Parse the `scripts::gate` reply. An unparseable figure reads as unknown.
+    pub fn parse(stdout: &str) -> Self {
+        let mut reading = Self::default();
+        for line in stdout.lines() {
+            let line = line.trim();
+            if let Some(kib) = line.strip_prefix("FREE_RAM_KB ") {
+                reading.free_ram_kib = parse_kib(kib);
+            } else if let Some(kib) = line.strip_prefix("FREE_KB ") {
+                reading.free_disk_kib = parse_kib(kib);
+            } else if let Some(load) = line.strip_prefix("LOAD1 ") {
+                reading.load1 = load.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+            }
+        }
+        reading
+    }
+}
+
+/// The runner. Cheap to build: it holds no connection.
+#[derive(Debug, Clone)]
+pub struct SshSelectedRunner {
+    alias: String,
+    project: String,
+    target_key: String,
+    target: SshTarget,
+    max_heavy: usize,
+    root: PathBuf,
+    ssh_program: String,
+    git_program: String,
+    stage_dir: PathBuf,
+    timing: Timing,
+    limits: BuilderLimits,
+    builder_config: Option<EnvBuilderConfig>,
+}
+
+/// The job-spec alias of an SSH env: `ssh-<env>` with the env name reduced to
+/// lowercase alphanumerics and single dashes.
+pub fn alias_for_env(env: &str) -> String {
+    format!("ssh-{}", slug(env))
+}
+
+fn slug(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out.truncate(64);
+    out
+}
+
+fn safe_word(value: &str, what: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '\'' | '"' | '\\'))
+    {
+        return Err(format!("{what} {value:?} is not usable as an ssh argument"));
+    }
+    Ok(())
+}
+
+static JOB_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A job id that sorts by submission time, so queue order is arrival order.
+fn new_job_id(now_ms: i64) -> String {
+    format!(
+        "{:020}-{:x}-{:x}",
+        now_ms.max(0),
+        std::process::id(),
+        JOB_SEQ.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
+impl SshSelectedRunner {
+    /// Build the runner, refusing a spec whose host, jump host, project or
+    /// capacity cannot be used.
+    pub fn new(spec: SshRunnerSpec) -> Result<Self, String> {
+        safe_word(&spec.target.host, "ssh host")?;
+        if let Some(jump) = &spec.target.jump_host {
+            safe_word(jump, "ssh jump host")?;
+        }
+        if spec.project.is_empty()
+            || !spec
+                .project
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(format!("project key {:?} is not path-safe", spec.project));
+        }
+        if spec.max_heavy == 0 {
+            return Err("max_heavy must be at least 1".to_owned());
+        }
+        let env_slug = slug(&spec.env);
+        if env_slug.is_empty() {
+            return Err(format!("env name {:?} has no letter or digit", spec.env));
+        }
+        Ok(Self {
+            alias: alias_for_env(&spec.env),
+            target_key: format!("{}-{env_slug}", spec.project),
+            stage_dir: thegn_core::util::thegn_dir()
+                .join("jobs")
+                .join("ssh-stage")
+                .join(format!("{}.git", spec.project)),
+            project: spec.project,
+            target: spec.target,
+            max_heavy: spec.max_heavy as usize,
+            root: spec.root,
+            ssh_program: "ssh".to_owned(),
+            git_program: "git".to_owned(),
+            timing: Timing::default(),
+            limits: BuilderLimits::default(),
+            builder_config: None,
+        })
+    }
+
+    /// Use other `ssh` and `git` executables (tests point these at scripts).
+    pub fn with_programs(mut self, ssh: impl Into<String>, git: impl Into<String>) -> Self {
+        self.ssh_program = ssh.into();
+        self.git_program = git.into();
+        self
+    }
+
+    pub fn with_stage_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.stage_dir = dir.into();
+        self
+    }
+
+    pub fn with_timing(mut self, timing: Timing) -> Self {
+        self.timing = timing;
+        self
+    }
+
+    /// Set the builder's resource floors, checked once a job is admitted.
+    pub fn with_limits(mut self, limits: BuilderLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Apply the checked-in SSH builder resource policy.
+    pub fn with_builder_config(mut self, config: EnvBuilderConfig) -> Self {
+        self.builder_config = Some(config);
+        self
+    }
+
+    /// The runner alias a job spec selects it by.
+    pub fn alias(&self) -> &str {
+        &self.alias
+    }
+
+    pub fn max_heavy(&self) -> usize {
+        self.max_heavy
+    }
+
+    /// The full local argv of one remote script run: `ssh <base> <host> --
+    /// <sh -c script args>`.
+    pub fn remote_argv(&self, script: &str, args: &[String]) -> Vec<String> {
+        let mut argv = self.ssh_prefix();
+        argv.push(self.target.host.clone());
+        argv.push("--".to_owned());
+        let mut remote = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            script.to_owned(),
+            "thegn-ssh-job".to_owned(),
+        ];
+        remote.extend(args.iter().cloned());
+        argv.push(sh_join(&remote));
+        argv
+    }
+
+    fn ssh_prefix(&self) -> Vec<String> {
+        let mut argv = self.target.ssh_base(true);
+        argv[0] = self.ssh_program.clone();
+        argv
+    }
+
+    /// The push URL: the builder's bare repo, relative to its home directory.
+    pub fn push_url(&self) -> String {
+        format!(
+            "{}:{}/repos/{}.git",
+            self.target.host,
+            scripts::REMOTE_DIR,
+            self.project
+        )
+    }
+
+    /// The local argv that pushes `commit` to the builder as the job's ref.
+    pub fn push_argv(&self, commit: &str, job: &str) -> Vec<String> {
+        vec![
+            self.git_program.clone(),
+            "--git-dir".to_owned(),
+            self.stage_dir.display().to_string(),
+            "push".to_owned(),
+            "--quiet".to_owned(),
+            "--no-verify".to_owned(),
+            format!("--receive-pack={}", scripts::RECEIVE_PACK),
+            self.push_url(),
+            format!("{commit}:refs/thegn/jobs/{job}"),
+        ]
+    }
+
+    /// `GIT_SSH_COMMAND` for the push: the same ssh prefix every call uses.
+    pub fn push_ssh_command(&self) -> String {
+        sh_join(&self.ssh_prefix())
+    }
+
+    fn exec(&self, script: &str, args: &[String], timeout: Duration) -> std::io::Result<ExecOut> {
+        let argv = self.remote_argv(script, args);
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        exec::run_bounded(cmd, timeout, EXEC_CAP)
+    }
+
+    /// Probe the builder for `thegn doctor`.
+    pub fn check(&self) -> CheckReport {
+        match self.exec(&scripts::check(), &[], self.timing.exec_timeout) {
+            Ok(out) if out.ok() => CheckReport::parse(&out.stdout_text()),
+            Ok(out) => CheckReport::unreachable(out.failure()),
+            Err(error) => CheckReport::unreachable(error.to_string()),
+        }
+    }
+
+    fn receipt(
+        &self,
+        recipe: Recipe,
+        source: &Digest,
+        completion: SelectedCompletion,
+        log_tail: String,
+        truncated: bool,
+    ) -> SelectedJobResult {
+        SelectedJobResult {
+            runner: self.alias.clone(),
+            recipe,
+            source: source.clone(),
+            completion,
+            log_tail,
+            truncated,
+        }
+    }
+
+    fn push(&self, commit: &str, job: &str) -> Result<(), RunnerRefusal> {
+        let argv = self.push_argv(commit, job);
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..])
+            .env("GIT_SSH_COMMAND", self.push_ssh_command())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        let out = exec::run_bounded(cmd, self.timing.push_timeout, EXEC_CAP)
+            .map_err(|error| not_started(format!("cannot run git push: {error}")))?;
+        if out.ok() {
+            Ok(())
+        } else {
+            Err(not_started(format!(
+                "cannot push the job's commit to the builder: {}",
+                out.failure()
+            )))
+        }
+    }
+
+    fn poll(&self, job: &str) -> Option<Polled> {
+        let args = [
+            self.project.clone(),
+            job.to_owned(),
+            self.timing.log_cap.to_string(),
+            self.timing.log_keep.to_string(),
+            MAX_SELECTED_LOG_BYTES.to_string(),
+        ];
+        let out = self
+            .exec(&scripts::poll(), &args, self.timing.exec_timeout)
+            .ok()?;
+        out.ok().then(|| Polled::parse(&out.stdout))?
+    }
+
+    fn stop(&self, job: &str) {
+        let args = [self.project.clone(), job.to_owned()];
+        if let Err(error) = self.exec(&scripts::kill(), &args, self.timing.kill_timeout) {
+            tracing::debug!(%error, job, "ssh job: remote kill did not run");
+        }
+    }
+
+    fn clean(&self, job: &str) {
+        let args = [self.project.clone(), job.to_owned()];
+        if let Err(error) = self.exec(&scripts::clean(), &args, self.timing.exec_timeout) {
+            tracing::debug!(%error, job, "ssh job: remote clean did not run");
+        }
+    }
+
+    /// Wait in the FIFO queue until `max_heavy` or fewer jobs are ahead.
+    fn wait_admitted(
+        &self,
+        job: &str,
+        wait: Duration,
+        cancel: &SelectedCancel,
+    ) -> Result<Admission, RunnerRefusal> {
+        let started = Instant::now();
+        let args = [job.to_owned(), self.max_heavy.to_string()];
+        let mut failures = 0;
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(Admission::Cancelled);
+            }
+            if started.elapsed() >= wait {
+                return Err(not_started(format!(
+                    "waited {}s in the builder's queue without a free slot (max_heavy = {})",
+                    wait.as_secs(),
+                    self.max_heavy
+                )));
+            }
+            match self.exec(&scripts::admit(), &args, self.timing.exec_timeout) {
+                Ok(out) if out.ok() => {
+                    failures = 0;
+                    let text = out.stdout_text();
+                    if text.lines().any(|line| line.trim() == "ADMIT") {
+                        return Ok(Admission::Admitted);
+                    }
+                    if text.lines().any(|line| line.trim() == "LOST") {
+                        return Err(not_started(
+                            "the job's queue entry expired while it waited".to_owned(),
+                        ));
+                    }
+                }
+                other => {
+                    failures += 1;
+                    if failures >= MAX_EXEC_FAILURES {
+                        let why = match other {
+                            Ok(out) => out.failure(),
+                            Err(error) => error.to_string(),
+                        };
+                        return Err(not_started(format!("the builder is unreachable: {why}")));
+                    }
+                }
+            }
+            nap(self.timing.queue_poll, cancel);
+        }
+    }
+
+    /// Read the builder's free RAM, disk and load, and refuse the admitted job
+    /// when a configured floor is broken. A failed read refuses too.
+    fn check_resources(&self) -> Result<(), RunnerRefusal> {
+        let out = self
+            .exec(&scripts::gate(), &[], self.timing.exec_timeout)
+            .map_err(|error| not_started(format!("cannot run ssh: {error}")))?;
+        if !out.ok() {
+            return Err(not_started(format!(
+                "the builder's resources could not be read: {}",
+                out.failure()
+            )));
+        }
+        let reading = GateReading::parse(&out.stdout_text());
+        if let Some(why) = self.limits.refusal(&reading) {
+            return Err(not_started(format!("the builder refused the job: {why}")));
+        }
+        if let Some(config) = &self.builder_config {
+            let load1_milli = reading
+                .load1
+                .map(|load| (load * 1000.0).round() as u32);
+            let sample = thegn_core::host_probe::Headroom {
+                cpus: 1,
+                mem_total_kb: reading.free_ram_kib.unwrap_or(0),
+                mem_available_kb: reading.free_ram_kib.unwrap_or(0),
+                load1_milli: load1_milli.unwrap_or(0),
+                load1_available: load1_milli.is_some(),
+                disk_free_bytes: reading
+                    .free_disk_kib
+                    .unwrap_or(0)
+                    .saturating_mul(1024),
+                containers_running: 0,
+            };
+            if let Some(why) = config.refusal(&sample) {
+                return Err(not_started(format!("the builder refused the job: {why}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Follow a launched job to a terminal state.
+    fn follow(
+        &self,
+        recipe: Recipe,
+        source: &Digest,
+        job: &str,
+        deadline: Duration,
+        cancel: &SelectedCancel,
+    ) -> SelectedJobResult {
+        let started = Instant::now();
+        let mut failures = 0u32;
+        let mut failing_since: Option<Instant> = None;
+        let mut last: Option<Polled> = None;
+        let finish = |completion: SelectedCompletion, polled: Option<&Polled>, note: &str| {
+            let (mut tail, truncated) = polled.map_or((String::new(), false), |p| {
+                (
+                    String::from_utf8_lossy(&p.tail).into_owned(),
+                    p.truncated || p.size > p.tail.len() as u64,
+                )
+            });
+            if !note.is_empty() {
+                if !tail.is_empty() && !tail.ends_with('\n') {
+                    tail.push('\n');
+                }
+                tail.push_str(note);
+                tail.push('\n');
+            }
+            self.receipt(recipe, source, completion, tail, truncated)
+        };
+        loop {
+            if cancel.is_cancelled() {
+                self.stop(job);
+                let polled = self.poll(job).or(last);
+                return finish(SelectedCompletion::Cancelled, polled.as_ref(), "");
+            }
+            if started.elapsed() >= deadline {
+                self.stop(job);
+                let polled = self.poll(job).or(last);
+                return finish(SelectedCompletion::TimedOut, polled.as_ref(), "");
+            }
+            match self.poll(job) {
+                None => {
+                    failures += 1;
+                    let since = *failing_since.get_or_insert_with(Instant::now);
+                    if failures >= MAX_EXEC_FAILURES && since.elapsed() >= self.timing.lost_contact
+                    {
+                        return finish(
+                            SelectedCompletion::Indeterminate,
+                            last.as_ref(),
+                            "thegn: lost contact with the builder; the job may still be running",
+                        );
+                    }
+                }
+                Some(polled) => {
+                    failures = 0;
+                    failing_since = None;
+                    match polled.state {
+                        RunState::Exited => {
+                            let code = polled.exit.unwrap_or(1);
+                            return finish(SelectedCompletion::Exited(code), Some(&polled), "");
+                        }
+                        RunState::Dead => {
+                            return finish(
+                                SelectedCompletion::Indeterminate,
+                                Some(&polled),
+                                "thegn: the builder process ended without an exit status",
+                            );
+                        }
+                        RunState::Missing => {
+                            return finish(
+                                SelectedCompletion::Indeterminate,
+                                last.as_ref(),
+                                "thegn: the builder lost the job's run directory",
+                            );
+                        }
+                        RunState::Starting if started.elapsed() > START_GRACE => {
+                            return finish(
+                                SelectedCompletion::Indeterminate,
+                                Some(&polled),
+                                "thegn: the job never reported a process id",
+                            );
+                        }
+                        RunState::Starting | RunState::Running => {}
+                    }
+                    last = Some(polled);
+                }
+            }
+            nap(self.timing.poll, cancel);
+        }
+    }
+}
+
+enum Admission {
+    Admitted,
+    Cancelled,
+}
+
+/// What a launch reply proves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LaunchOutcome {
+    Started,
+    /// The launcher refused before starting anything.
+    Refused(String),
+    /// The recipe may or may not have started.
+    Unproven,
+}
+
+fn launch_outcome(ok: bool, timed_out: bool, stdout: &str) -> LaunchOutcome {
+    if ok && stdout.lines().any(|line| line.starts_with("STARTED ")) {
+        return LaunchOutcome::Started;
+    }
+    if timed_out {
+        return LaunchOutcome::Unproven;
+    }
+    // `launch-failed: pid` means the detached start was attempted but no pid
+    // appeared in time, so it may still have started.
+    match stdout
+        .lines()
+        .find(|line| line.starts_with("launch-failed: "))
+    {
+        Some(line) if line.trim_end() != "launch-failed: pid" => {
+            LaunchOutcome::Refused(line.trim_end().to_owned())
+        }
+        _ => LaunchOutcome::Unproven,
+    }
+}
+
+fn not_started(reason: String) -> RunnerRefusal {
+    RunnerRefusal::NotStarted(reason)
+}
+
+/// Sleep up to `total`, waking early on a cancel.
+fn nap(total: Duration, cancel: &SelectedCancel) {
+    let end = Instant::now() + total;
+    while !cancel.is_cancelled() {
+        let now = Instant::now();
+        if now >= end {
+            return;
+        }
+        std::thread::sleep((end - now).min(Duration::from_millis(100)));
+    }
+}
+
+/// Removes the job's remote leftovers (queue entry, ref, checkout) when the
+/// submission ends before the job launched.
+struct PendingJob<'a> {
+    runner: &'a SshSelectedRunner,
+    job: String,
+    armed: bool,
+}
+
+impl Drop for PendingJob<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.runner.clean(&self.job);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunState {
+    Starting,
+    Running,
+    Exited,
+    Dead,
+    Missing,
+}
+
+/// One parsed `scripts::poll` reply.
+#[derive(Debug, Clone)]
+struct Polled {
+    state: RunState,
+    exit: Option<i32>,
+    size: u64,
+    truncated: bool,
+    tail: Vec<u8>,
+}
+
+impl Polled {
+    fn parse(stdout: &[u8]) -> Option<Self> {
+        let marker = b"\n---\n";
+        let (head, tail) = match stdout.windows(marker.len()).position(|w| w == marker) {
+            Some(at) => (&stdout[..at], stdout[at + marker.len()..].to_vec()),
+            None => (stdout, Vec::new()),
+        };
+        let head = String::from_utf8_lossy(head);
+        let mut polled = Polled {
+            state: RunState::Missing,
+            exit: None,
+            size: 0,
+            truncated: false,
+            tail,
+        };
+        let mut saw_state = false;
+        for line in head.lines() {
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            match key {
+                "STATE" => {
+                    saw_state = true;
+                    polled.state = match value.trim() {
+                        "starting" => RunState::Starting,
+                        "running" => RunState::Running,
+                        "exited" => RunState::Exited,
+                        "dead" => RunState::Dead,
+                        _ => RunState::Missing,
+                    };
+                }
+                "EXIT" => polled.exit = value.trim().parse().ok(),
+                "SIZE" => polled.size = value.trim().parse().unwrap_or(0),
+                "TRUNC" => polled.truncated = value.trim() == "1",
+                _ => {}
+            }
+        }
+        saw_state.then_some(polled)
+    }
+}
+
+impl SelectedRunner for SshSelectedRunner {
+    fn submit(
+        &self,
+        runner_alias: &str,
+        recipe: Recipe,
+        source: &Digest,
+        deadline: Duration,
+        cancel: &SelectedCancel,
+    ) -> Result<SelectedJobResult, RunnerRefusal> {
+        if runner_alias != self.alias {
+            return Err(RunnerRefusal::WrongRunner);
+        }
+        let content = DirSnapshot::new(&self.root)
+            .capture()
+            .map_err(|error| not_started(format!("cannot snapshot the worktree: {error:#}")))?;
+        let observed = content
+            .digest()
+            .map_err(|error| not_started(format!("cannot digest the worktree: {error:#}")))?;
+        if &observed != source {
+            return Err(RunnerRefusal::SourceMismatch {
+                expected: source.clone(),
+                observed,
+            });
+        }
+        let cancelled = |this: &Self| {
+            this.receipt(
+                recipe,
+                source,
+                SelectedCompletion::Cancelled,
+                String::new(),
+                false,
+            )
+        };
+        if cancel.is_cancelled() {
+            return Ok(cancelled(self));
+        }
+        let now_ms = thegn_core::util::now_ms();
+        let key: String = source.hash().chars().take(24).collect();
+        let commit = stage::stage_commit(
+            &self.git_program,
+            &self.stage_dir,
+            &key,
+            &content,
+            now_ms / 1000,
+        )
+        .map_err(|error| not_started(format!("cannot stage the job's commit: {error:#}")))?;
+        let job = new_job_id(now_ms);
+
+        let prepared = self
+            .exec(
+                &scripts::prepare(),
+                std::slice::from_ref(&self.project),
+                self.timing.exec_timeout,
+            )
+            .map_err(|error| not_started(format!("cannot run ssh: {error}")))?;
+        if !prepared.ok() || !prepared.stdout_text().contains("thegn-ssh-ready") {
+            let hint = if prepared.code == Some(255) {
+                " (ssh could not connect; a sandboxed shell has no ssh keys, so run \
+                 `thegn job run` from a host terminal or check `thegn doctor`)"
+            } else {
+                ""
+            };
+            return Err(not_started(format!(
+                "the builder is not ready: {}{hint}",
+                prepared.failure()
+            )));
+        }
+        let mut pending = PendingJob {
+            runner: self,
+            job: job.clone(),
+            armed: true,
+        };
+        self.push(&commit, &job)?;
+        let queued = self
+            .exec(
+                &scripts::enqueue(),
+                std::slice::from_ref(&job),
+                self.timing.exec_timeout,
+            )
+            .map_err(|error| not_started(format!("cannot run ssh: {error}")))?;
+        if !queued.ok() {
+            return Err(not_started(format!(
+                "cannot join the builder's queue: {}",
+                queued.failure()
+            )));
+        }
+        match self.wait_admitted(&job, deadline, cancel)? {
+            Admission::Cancelled => return Ok(cancelled(self)),
+            Admission::Admitted => {}
+        }
+        if self.limits.is_active()
+            || self.builder_config.as_ref().is_some_and(|config| {
+                config.min_free_ram_mib > 0
+                    || config.min_free_disk_mib > 0
+                    || config.max_load > 0.0
+            })
+        {
+            self.check_resources()?;
+        }
+
+        let mut args = vec![
+            self.project.clone(),
+            job.clone(),
+            commit,
+            self.target_key.clone(),
+        ];
+        args.extend(recipe.argv().iter().map(|word| (*word).to_owned()));
+        let launched = self
+            .exec(&scripts::launch(), &args, self.timing.launch_timeout)
+            .map_err(|error| not_started(format!("cannot run ssh: {error}")))?;
+        let text = launched.stdout_text();
+        match launch_outcome(launched.ok(), launched.timed_out, &text) {
+            LaunchOutcome::Started => {}
+            LaunchOutcome::Refused(why) => {
+                return Err(not_started(format!(
+                    "the builder could not start the job: {why}"
+                )));
+            }
+            LaunchOutcome::Unproven => {
+                // The recipe may have started (a dropped connection, a timeout,
+                // or no pid yet): never claim it did not. Stop whatever did
+                // start so it cannot hold the builder unwatched.
+                pending.armed = false;
+                self.stop(&job);
+                let why = if launched.timed_out {
+                    "timed out".to_owned()
+                } else {
+                    launched.failure()
+                };
+                return Ok(self.receipt(
+                    recipe,
+                    source,
+                    SelectedCompletion::Indeterminate,
+                    format!("thegn: the launch call failed ({why}); the job may have started\n"),
+                    false,
+                ));
+            }
+        }
+        pending.armed = false;
+        let result = self.follow(recipe, source, &job, deadline, cancel);
+        self.clean(&job);
+        Ok(result)
+    }
+}
+
+/// What `thegn doctor` learns about one SSH builder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckReport {
+    pub reachable: bool,
+    pub writable: bool,
+    pub git: bool,
+    pub cargo: bool,
+    pub free_kb: Option<u64>,
+    pub error: Option<String>,
+}
+
+impl CheckReport {
+    fn unreachable(error: String) -> Self {
+        Self {
+            error: Some(error),
+            ..Self::default()
+        }
+    }
+
+    /// Parse the `scripts::check` reply.
+    pub fn parse(stdout: &str) -> Self {
+        let mut report = Self {
+            reachable: true,
+            ..Self::default()
+        };
+        for line in stdout.lines() {
+            match line.trim() {
+                "WRITABLE" => report.writable = true,
+                "GIT" => report.git = true,
+                "CARGO" => report.cargo = true,
+                other => {
+                    if let Some(kb) = other.strip_prefix("FREE_KB ") {
+                        // An unparseable figure reads as unknown, not as zero.
+                        report.free_kb = kb.trim().parse().map(Some).unwrap_or_default();
+                    }
+                }
+            }
+        }
+        report
+    }
+
+    /// True when a job can run: reachable, writable, git present.
+    pub fn healthy(&self) -> bool {
+        self.reachable && self.writable && self.git
+    }
+
+    /// The one doctor line for this builder.
+    pub fn line(&self, env: &str, host: &str, max_heavy: u32) -> String {
+        if !self.reachable {
+            return format!(
+                "ssh runner {env} ({host}): unreachable: {}",
+                self.error.as_deref().unwrap_or("no reply")
+            );
+        }
+        let repo = if self.writable {
+            "bare repo writable"
+        } else {
+            "bare repo NOT writable"
+        };
+        let free = self.free_kb.map_or_else(
+            || "free disk unknown".to_owned(),
+            |kb| format!("{:.1} GiB free", kb as f64 / (1024.0 * 1024.0)),
+        );
+        let mut line =
+            format!("ssh runner {env} ({host}): reachable, {repo}, {free}, max_heavy {max_heavy}");
+        if !self.git {
+            line.push_str(", git MISSING");
+        }
+        if !self.cargo {
+            line.push_str(", cargo not on PATH");
+        }
+        line
+    }
+}

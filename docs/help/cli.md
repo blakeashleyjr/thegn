@@ -739,7 +739,10 @@ On both channels, `thegn job run [--runner <env>] [--deadline <secs>]
 <cargo-build|cargo-test>` runs a typed recipe on one explicitly selected
 runner and exits with the job's exit code. The runner is `--runner`, else
 `[jobs] runner`: an `[env.<name>]` whose provider is `sprites` (its `id` names
-the one bound Sprite) or `vercel` (its `team_id` and `project_id`). It snapshots
+the one bound Sprite), `vercel` (its `team_id` and `project_id`), or whose
+placement is `ssh`. SSH jobs use a pinned commit checked out on the builder and
+refuse to start when an enabled `[env.<name>.builder]` resource floor is not
+met or cannot be measured. It snapshots
 the current worktree (tracked and non-ignored files, honouring your global
 gitignore, minus key, certificate and credential files; a symlink refuses), pins
 the snapshot's digest, and the runner verifies the files it received against

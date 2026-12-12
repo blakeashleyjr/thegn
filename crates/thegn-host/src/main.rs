@@ -1653,8 +1653,8 @@ fn experimental_command(command: &Command) -> Option<(&'static str, thegn_core::
         // `thegn fleet list|cost|inspect` is stable for Sprites and Vercel envs
         // only: the verb is not gated here, `fleet_read::fleet_provider_allowed`
         // scopes what it reads to the stable providers.
-        // `thegn job` is stable: its selected runners are Sprites and Vercel
-        // only (`selected_runner::build_from`), which graduated to stable.
+        // `thegn job` is stable: selected runners include stable providers and
+        // plain SSH placements.
         #[cfg(feature = "iroh")]
         Command::Serve {
             iroh_direct: true, ..

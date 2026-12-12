@@ -1,0 +1,841 @@
+//! SSH runner tests. No network: `ssh` is a script in a temp dir that ignores
+//! the ssh options and runs the remote command locally with `HOME` set to a
+//! temp "builder" directory, so the real remote scripts, real `git push` and a
+//! fake `cargo` all execute for real.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+
+use super::*;
+use crate::sprites::job::SnapshotSource;
+
+struct Rig {
+    _dir: TempDir,
+    /// The builder's `$HOME`.
+    home: PathBuf,
+    /// The worktree that is snapshotted.
+    work: PathBuf,
+    /// Every argv the fake ssh received, one line each.
+    ssh_log: PathBuf,
+    ssh: PathBuf,
+    stage: PathBuf,
+}
+
+fn write_exec(path: &Path, body: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, body).unwrap();
+    let chmod = std::process::Command::new("chmod")
+        .arg("755")
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(chmod.success());
+}
+
+impl Rig {
+    fn new(cargo_body: &str) -> Self {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("builder");
+        let work = dir.path().join("work");
+        let ssh_log = dir.path().join("ssh.log");
+        let ssh = dir.path().join("bin").join("ssh");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(work.join("src")).unwrap();
+        std::fs::write(work.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(work.join("src/main.rs"), "fn main() {}\n").unwrap();
+        write_exec(
+            &ssh,
+            &format!(
+                "#!/bin/sh\n{{ printf '%s' \"$*\" | tr '\\n' ' '; echo; }} >>'{log}'\n\
+                 while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o|-p|-F|-J|-i|-l) shift 2 ;;\n    -*) shift ;;\n    *) break ;;\n  esac\ndone\n\
+                 shift\n[ \"$1\" = \"--\" ] && shift\ncd '{home}' || exit 1\nHOME='{home}' exec sh -c \"$*\"\n",
+                log = ssh_log.display(),
+                home = home.display()
+            ),
+        );
+        write_exec(&home.join(".cargo/bin/cargo"), cargo_body);
+        Self {
+            stage: dir.path().join("stage.git"),
+            _dir: dir,
+            home,
+            work,
+            ssh_log,
+            ssh,
+        }
+    }
+
+    fn target(jump: Option<&str>) -> SshTarget {
+        let mut target = SshTarget::plain("tester@fake-builder".to_owned(), 22, false);
+        target.jump_host = jump.map(str::to_owned);
+        target
+    }
+
+    fn runner_with(&self, max_heavy: u32, jump: Option<&str>) -> SshSelectedRunner {
+        SshSelectedRunner::new(SshRunnerSpec {
+            env: "Mac Builder".to_owned(),
+            project: "demo".to_owned(),
+            target: Self::target(jump),
+            max_heavy,
+            root: self.work.clone(),
+        })
+        .unwrap()
+        .with_programs(self.ssh.display().to_string(), "git")
+        .with_stage_dir(self.stage.clone())
+        .with_timing(fast())
+    }
+
+    fn runner(&self) -> SshSelectedRunner {
+        self.runner_with(1, None)
+    }
+
+    fn digest(&self) -> Digest {
+        DirSnapshot::new(&self.work)
+            .capture()
+            .unwrap()
+            .digest()
+            .unwrap()
+    }
+
+    fn base(&self) -> PathBuf {
+        self.home.join(".thegn/jobs")
+    }
+}
+
+fn fast() -> Timing {
+    Timing {
+        poll: Duration::from_millis(100),
+        queue_poll: Duration::from_millis(100),
+        exec_timeout: Duration::from_secs(30),
+        launch_timeout: Duration::from_secs(30),
+        push_timeout: Duration::from_secs(60),
+        kill_timeout: Duration::from_secs(30),
+        log_cap: 8 * 1024 * 1024,
+        log_keep: 1024 * 1024,
+        lost_contact: Duration::from_secs(5),
+    }
+}
+
+const QUICK_CARGO: &str = "#!/bin/sh\necho \"cargo $*\"\necho \"target=$CARGO_TARGET_DIR\"\n\
+echo \"marker=$THEGN_SELECTED_JOB\"\necho \"cwd=$(pwd)\"\n\
+[ -f \"$HOME/cargo-exit\" ] && exit \"$(cat \"$HOME/cargo-exit\")\"\nexit 0\n";
+
+fn submit(
+    runner: &SshSelectedRunner,
+    rig: &Rig,
+    deadline: Duration,
+    cancel: &SelectedCancel,
+) -> Result<SelectedJobResult, RunnerRefusal> {
+    runner.submit(
+        runner.alias(),
+        Recipe::CargoBuild,
+        &rig.digest(),
+        deadline,
+        cancel,
+    )
+}
+
+#[test]
+fn the_alias_is_a_valid_job_spec_runner() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    assert_eq!(alias_for_env("Mac Builder"), "ssh-mac-builder");
+    assert_eq!(alias_for_env("ws_mac--1"), "ssh-ws-mac-1");
+}
+
+#[test]
+fn an_unusable_spec_is_refused() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    let spec = |host: &str, jump: Option<&str>, project: &str, max_heavy: u32| SshRunnerSpec {
+        env: "mac".to_owned(),
+        project: project.to_owned(),
+        target: {
+            let mut target = SshTarget::plain(host.to_owned(), 22, false);
+            target.jump_host = jump.map(str::to_owned);
+            target
+        },
+        max_heavy,
+        root: rig.work.clone(),
+    };
+    assert!(SshSelectedRunner::new(spec("a@b", None, "demo", 1)).is_ok());
+    assert!(SshSelectedRunner::new(spec("-oProxyCommand=x", None, "demo", 1)).is_err());
+    assert!(SshSelectedRunner::new(spec("a@b", Some("x y"), "demo", 1)).is_err());
+    assert!(SshSelectedRunner::new(spec("a@b", None, "../x", 1)).is_err());
+    assert!(SshSelectedRunner::new(spec("a@b", None, "demo", 0)).is_err());
+}
+
+#[test]
+fn the_ssh_argv_carries_the_jump_host_and_the_quoted_script() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    let runner = rig.runner_with(1, Some("jumper@bastion"));
+    let argv = runner.remote_argv("echo $1", &["it's".to_owned()]);
+    assert_eq!(argv[0], rig.ssh.display().to_string());
+    let jump = argv.iter().position(|a| a == "-J").expect("-J present");
+    assert_eq!(argv[jump + 1], "jumper@bastion");
+    assert!(argv.iter().any(|a| a == "BatchMode=yes"), "{argv:?}");
+    assert!(
+        argv.iter().any(|a| a.starts_with("ControlPath=")),
+        "ControlMaster sharing is on: {argv:?}"
+    );
+    let host = argv
+        .iter()
+        .position(|a| a == "tester@fake-builder")
+        .unwrap();
+    assert_eq!(argv[host + 1], "--");
+    let remote = &argv[host + 2];
+    assert_eq!(argv.len(), host + 3, "the remote command is one word");
+    assert!(
+        remote.starts_with("sh -c 'echo $1' thegn-ssh-job 'it'\\''s'"),
+        "{remote}"
+    );
+}
+
+#[test]
+fn the_push_goes_through_the_same_ssh_prefix_with_no_verify() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    let runner = rig.runner_with(1, Some("jumper@bastion"));
+    let argv = runner.push_argv("abc123", "job-1");
+    assert_eq!(argv[0], "git");
+    assert!(argv.contains(&"--no-verify".to_owned()), "{argv:?}");
+    assert!(
+        argv.iter()
+            .any(|a| a.starts_with("--receive-pack=") && a.ends_with("git receive-pack"))
+    );
+    assert!(argv.contains(&"tester@fake-builder:.thegn/jobs/repos/demo.git".to_owned()));
+    assert_eq!(argv.last().unwrap(), "abc123:refs/thegn/jobs/job-1");
+    let ssh = runner.push_ssh_command();
+    assert!(ssh.contains("-J jumper@bastion"), "{ssh}");
+    assert!(ssh.starts_with(&rig.ssh.display().to_string()), "{ssh}");
+}
+
+#[test]
+fn fast_import_paths_are_quoted_only_when_needed() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    assert_eq!(stage::fast_import_path("src/main.rs"), "src/main.rs");
+    assert_eq!(stage::fast_import_path("a b.txt"), "a b.txt");
+    assert_eq!(stage::fast_import_path("a\"b"), "\"a\\\"b\"");
+    assert_eq!(stage::fast_import_path("a\nb"), "\"a\\nb\"");
+    assert_eq!(stage::fast_import_path("\"x"), "\"\\\"x\"");
+}
+
+#[test]
+fn a_poll_reply_parses_with_its_log_tail() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let reply = b"STATE exited\nEXIT 101\nTRUNC 1\nSIZE 12\n---\nhello\nworld\n";
+    let polled = Polled::parse(reply).unwrap();
+    assert_eq!(polled.state, RunState::Exited);
+    assert_eq!(polled.exit, Some(101));
+    assert!(polled.truncated);
+    assert_eq!(polled.size, 12);
+    assert_eq!(polled.tail, b"hello\nworld\n");
+    assert!(Polled::parse(b"garbage").is_none());
+    let missing = Polled::parse(b"STATE missing\n").unwrap();
+    assert_eq!(missing.state, RunState::Missing);
+}
+
+#[test]
+fn the_doctor_line_names_reachability_the_repo_and_the_disk() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let ok = CheckReport::parse("WRITABLE\nGIT\nCARGO\nFREE_KB 419430400\n");
+    assert!(ok.healthy());
+    assert_eq!(
+        ok.line("mac", "blakea@ws-mac-1", 1),
+        "ssh runner mac (blakea@ws-mac-1): reachable, bare repo writable, 400.0 GiB free, max_heavy 1"
+    );
+    let ro = CheckReport::parse("READONLY\nNOGIT\nNOCARGO\n");
+    assert!(!ro.healthy());
+    let line = ro.line("mac", "h", 2);
+    assert!(
+        line.contains("NOT writable") && line.contains("git MISSING"),
+        "{line}"
+    );
+    assert!(
+        line.contains("free disk unknown") && line.contains("cargo not on PATH"),
+        "{line}"
+    );
+    let down = CheckReport::unreachable("exit status 255".into());
+    assert_eq!(
+        down.line("mac", "h", 1),
+        "ssh runner mac (h): unreachable: exit status 255"
+    );
+}
+
+#[test]
+fn a_job_runs_the_pinned_commit_with_a_warm_target_dir_and_cleans_up() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    let runner = rig.runner();
+    let result = submit(
+        &runner,
+        &rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Exited(0));
+    assert_eq!(result.runner, "ssh-mac-builder");
+    assert!(
+        result.log_tail.contains("cargo build"),
+        "{}",
+        result.log_tail
+    );
+    assert!(result.log_tail.contains("marker=1"), "{}", result.log_tail);
+    let target = rig.base().join("target/demo-mac-builder");
+    assert!(
+        result
+            .log_tail
+            .contains(&format!("target={}", target.display())),
+        "{}",
+        result.log_tail
+    );
+    assert!(target.is_dir(), "the per-runner target dir persists");
+    let work = rig.base().join("work/demo-mac-builder");
+    assert!(
+        result.log_tail.contains(&format!("cwd={}", work.display())),
+        "ran in the stable work tree: {}",
+        result.log_tail
+    );
+    assert!(
+        !rig.base().join("work/demo-mac-builder.lock").exists(),
+        "the work-tree lock is released"
+    );
+    // The commit was pushed and checked out, then released.
+    let runs = rig.base().join("runs/demo");
+    let job = std::fs::read_dir(&runs)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(job.join("log").is_file(), "the log is retained");
+    assert_eq!(
+        std::fs::read_dir(rig.base().join("queue")).unwrap().count(),
+        0
+    );
+    let refs = thegn_core::util::git_cmd(&rig.base().join("repos/demo.git"))
+        .args(["for-each-ref", "refs/thegn/jobs"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&refs.stdout).trim().is_empty());
+}
+
+#[test]
+fn the_checkout_holds_exactly_the_snapshot_files() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new("#!/bin/sh\nfind . -type f | LC_ALL=C sort\nexit 0\n");
+    std::fs::write(rig.work.join(".env.local"), "SECRET=1\n").unwrap();
+    let runner = rig.runner();
+    let result = submit(
+        &runner,
+        &rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Exited(0));
+    assert_eq!(result.log_tail, "./Cargo.toml\n./src/main.rs\n");
+}
+
+#[test]
+fn the_work_tree_is_reset_to_each_commit_and_keeps_unchanged_timestamps() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new("#!/bin/sh\nfind . -type f | LC_ALL=C sort\nexit 0\n");
+    let runner = rig.runner();
+    let first = submit(
+        &runner,
+        &rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(first.completion, SelectedCompletion::Exited(0));
+    let work = rig.base().join("work/demo-mac-builder");
+    let mtime = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+    let kept = mtime(&work.join("Cargo.toml"));
+    // Leftovers on the builder and a changed worktree.
+    std::fs::write(work.join("stray.txt"), "left behind\n").unwrap();
+    std::fs::write(work.join("src/main.rs"), "tampered\n").unwrap();
+    std::fs::write(rig.work.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    let second = submit(
+        &runner,
+        &rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(second.completion, SelectedCompletion::Exited(0));
+    let listing = second.log_tail.lines().filter(|l| l.starts_with("./"));
+    assert_eq!(
+        listing.collect::<Vec<_>>(),
+        ["./Cargo.toml", "./src/lib.rs", "./src/main.rs"],
+        "{}",
+        second.log_tail
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("src/main.rs")).unwrap(),
+        "fn main() {}\n",
+        "a file changed on the builder is restored"
+    );
+    assert_eq!(
+        mtime(&work.join("Cargo.toml")),
+        kept,
+        "unchanged files are not rewritten"
+    );
+}
+
+#[test]
+fn a_launch_reply_proves_a_start_only_when_it_says_so() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    assert_eq!(
+        launch_outcome(true, false, "STARTED 42\n"),
+        LaunchOutcome::Started
+    );
+    assert_eq!(
+        launch_outcome(false, false, "launch-failed: commit\n"),
+        LaunchOutcome::Refused("launch-failed: commit".to_owned())
+    );
+    assert_eq!(
+        launch_outcome(false, false, "launch-failed: pid\n"),
+        LaunchOutcome::Unproven
+    );
+    assert_eq!(launch_outcome(false, false, ""), LaunchOutcome::Unproven);
+    assert_eq!(
+        launch_outcome(false, true, "STARTED 42\n"),
+        LaunchOutcome::Unproven
+    );
+}
+
+#[test]
+fn a_failing_recipe_returns_its_exit_status_and_log() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    std::fs::write(rig.home.join("cargo-exit"), "3").unwrap();
+    let runner = rig.runner_with(1, Some("jumper@bastion"));
+    let result = submit(
+        &runner,
+        &rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Exited(3));
+    let calls = std::fs::read_to_string(&rig.ssh_log).unwrap();
+    assert!(
+        calls.lines().all(|line| line.contains("-J jumper@bastion")),
+        "{calls}"
+    );
+    assert!(
+        calls.lines().any(|line| line.contains("git receive-pack")),
+        "{calls}"
+    );
+}
+
+#[test]
+fn the_log_is_capped_and_marked_truncated() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(
+        "#!/bin/sh\ni=0\nwhile [ $i -lt 400 ]; do echo \"line-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"; i=$((i+1)); done\necho THE-END\nexit 0\n",
+    );
+    let mut timing = fast();
+    timing.log_cap = 2000;
+    timing.log_keep = 500;
+    let runner = rig.runner().with_timing(timing);
+    let result = submit(
+        &runner,
+        &rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Exited(0));
+    assert!(result.truncated);
+    // Rotation keeps 500 bytes; output written after the last rotation adds at
+    // most one cap's worth.
+    assert!(result.log_tail.len() <= 2000, "{}", result.log_tail.len());
+    assert!(result.log_tail.contains("THE-END"));
+    assert!(!result.log_tail.contains("line-0-"));
+}
+
+#[test]
+fn a_cancel_kills_the_remote_process_group() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new("#!/bin/sh\necho started\nsleep 60\n");
+    let runner = rig.runner();
+    let cancel = SelectedCancel::new();
+    let trigger = cancel.clone();
+    let runs = rig.base().join("runs/demo");
+    let canceller = std::thread::spawn(move || {
+        // Cancel once the recipe has really started on the "builder".
+        let until = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < until {
+            let started = std::fs::read_dir(&runs)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|job| job.path().join("pid").is_file());
+            if started {
+                std::thread::sleep(Duration::from_millis(300));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        trigger.cancel();
+    });
+    let began = Instant::now();
+    let result = submit(&runner, &rig, Duration::from_secs(120), &cancel).unwrap();
+    canceller.join().unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Cancelled);
+    assert!(began.elapsed() < Duration::from_secs(40));
+    let job = std::fs::read_dir(rig.base().join("runs/demo"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let pid = std::fs::read_to_string(job.join("pid")).unwrap();
+    let pid = pid.trim();
+    let alive = std::process::Command::new("sh")
+        .args(["-c", "kill -0 \"-$1\"", "t", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(!alive, "the process group {pid} is gone");
+    assert_eq!(
+        std::fs::read_dir(rig.base().join("queue")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn a_cancel_before_dispatch_sends_nothing() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    let runner = rig.runner();
+    let cancel = SelectedCancel::new();
+    cancel.cancel();
+    let result = submit(&runner, &rig, Duration::from_secs(60), &cancel).unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Cancelled);
+    assert!(!rig.ssh_log.exists(), "no ssh call was made");
+}
+
+#[test]
+fn the_deadline_stops_the_recipe() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new("#!/bin/sh\nsleep 60\n");
+    let runner = rig.runner();
+    let result = submit(
+        &runner,
+        &rig,
+        Duration::from_secs(2),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::TimedOut);
+}
+
+#[test]
+fn heavy_jobs_queue_first_in_first_out_with_one_slot() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(
+        "#!/bin/sh\necho \"start $$\" >>\"$HOME/order.log\"\nsleep 2\necho \"end $$\" >>\"$HOME/order.log\"\nexit 0\n",
+    );
+    let first = rig
+        .runner()
+        .with_stage_dir(rig.stage.with_file_name("s1.git"));
+    let second = rig
+        .runner()
+        .with_stage_dir(rig.stage.with_file_name("s2.git"));
+    let digest = rig.digest();
+    let run = |runner: SshSelectedRunner, digest: Digest| {
+        std::thread::spawn(move || {
+            runner
+                .submit(
+                    runner.alias(),
+                    Recipe::CargoBuild,
+                    &digest,
+                    Duration::from_secs(120),
+                    &SelectedCancel::new(),
+                )
+                .unwrap()
+        })
+    };
+    let a = run(first, digest.clone());
+    std::thread::sleep(Duration::from_millis(1500));
+    let b = run(second, digest);
+    let (a, b) = (a.join().unwrap(), b.join().unwrap());
+    assert_eq!(a.completion, SelectedCompletion::Exited(0));
+    assert_eq!(b.completion, SelectedCompletion::Exited(0));
+    let order = std::fs::read_to_string(rig.home.join("order.log")).unwrap();
+    let kinds: Vec<&str> = order
+        .lines()
+        .map(|line| line.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(kinds, ["start", "end", "start", "end"], "{order}");
+}
+
+#[test]
+fn admission_follows_arrival_order_and_the_capacity() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let home = TempDir::new().unwrap();
+    let run = |script: String, args: &[&str]| {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .arg("t")
+            .args(args)
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for entry in [
+        "00000000000000000001-a",
+        "00000000000000000002-b",
+        "00000000000000000003-c",
+    ] {
+        run(scripts::enqueue(), &[entry]);
+    }
+    let a = run(scripts::admit(), &["00000000000000000001-a", "2"]);
+    let b = run(scripts::admit(), &["00000000000000000002-b", "2"]);
+    let c = run(scripts::admit(), &["00000000000000000003-c", "2"]);
+    assert!(a.contains("POS 0") && a.contains("ADMIT"), "{a}");
+    assert!(b.contains("POS 1") && b.contains("ADMIT"), "{b}");
+    assert!(c.contains("POS 2") && !c.contains("ADMIT"), "{c}");
+    run(scripts::dequeue(), &["00000000000000000001-a"]);
+    let c = run(scripts::admit(), &["00000000000000000003-c", "2"]);
+    assert!(c.contains("POS 1") && c.contains("ADMIT"), "{c}");
+    let gone = run(scripts::admit(), &["nope", "2"]);
+    assert!(gone.contains("LOST"), "{gone}");
+}
+
+#[test]
+fn an_unreachable_builder_is_a_refusal_not_a_lost_job() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    write_exec(
+        &rig.ssh,
+        "#!/bin/sh\necho 'ssh: connect timed out' >&2\nexit 255\n",
+    );
+    let runner = rig.runner();
+    let refusal = submit(
+        &runner,
+        &rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .expect_err("nothing was dispatched");
+    match refusal {
+        RunnerRefusal::NotStarted(reason) => {
+            assert!(
+                reason.contains("not ready") && reason.contains("255"),
+                "{reason}"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(!runner.check().reachable);
+}
+
+#[test]
+fn a_changed_worktree_or_foreign_alias_is_refused() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    let runner = rig.runner();
+    let digest = rig.digest();
+    std::fs::write(rig.work.join("src/main.rs"), "fn main() { /* edited */ }\n").unwrap();
+    let refusal = runner
+        .submit(
+            runner.alias(),
+            Recipe::CargoBuild,
+            &digest,
+            Duration::from_secs(5),
+            &SelectedCancel::new(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(refusal, RunnerRefusal::SourceMismatch { .. }),
+        "{refusal:?}"
+    );
+    assert!(!rig.ssh_log.exists(), "source mismatch is refused before SSH");
+    let refusal = runner
+        .submit(
+            "other",
+            Recipe::CargoBuild,
+            &digest,
+            Duration::from_secs(5),
+            &SelectedCancel::new(),
+        )
+        .unwrap_err();
+    assert_eq!(refusal, RunnerRefusal::WrongRunner);
+}
+
+#[test]
+fn configured_builder_floor_refuses_low_or_missing_ram_before_recipe_launch() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    for (awk_body, expected) in [
+        (
+            "#!/bin/sh\necho 'FREE_RAM_KB 1024'\n",
+            "free RAM 1 MiB is below",
+        ),
+        ("#!/bin/sh\nexit 0\n", "free RAM 0 MiB is below"),
+    ] {
+        let rig = Rig::new("#!/bin/sh\ntouch \"$HOME/recipe-started\"\n");
+        write_exec(&rig.home.join(".cargo/bin/awk"), awk_body);
+        let runner = rig.runner().with_builder_config(EnvBuilderConfig {
+            min_free_ram_mib: 8,
+            ..Default::default()
+        });
+        let refusal = submit(
+            &runner,
+            &rig,
+            Duration::from_secs(60),
+            &SelectedCancel::new(),
+        )
+        .expect_err("the enabled RAM floor must fail closed");
+        let RunnerRefusal::NotStarted(reason) = refusal else {
+            panic!("expected a pre-launch refusal, got {refusal:?}");
+        };
+        assert!(reason.contains(expected), "{reason}");
+        assert!(!rig.home.join("recipe-started").exists());
+    }
+}
+
+#[test]
+fn the_doctor_probe_reads_the_builder() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    let report = rig.runner().check();
+    assert!(
+        report.reachable && report.writable && report.git && report.cargo,
+        "{report:?}"
+    );
+    assert!(report.free_kb.is_some_and(|kb| kb > 0), "{report:?}");
+}
+
+#[allow(dead_code)]
+fn _arc_is_send(runner: Arc<SshSelectedRunner>) -> Arc<dyn SelectedRunner> {
+    runner
+}
+
+#[test]
+fn builder_floors_default_off_and_check_nothing() {
+    let limits = BuilderLimits::default();
+    assert!(!limits.is_active());
+    assert_eq!(limits.refusal(&GateReading::default()), None);
+    assert!(!BuilderLimits::new(0, 0, 0.0).is_active());
+}
+
+#[test]
+fn a_builder_below_a_floor_refuses_and_one_above_passes() {
+    // 4 GiB free RAM, 10 GiB free disk, load ceiling 6.0.
+    let limits = BuilderLimits::new(4096, 10240, 6.0);
+    assert!(limits.is_active());
+    let good = GateReading {
+        free_ram_kib: Some(8 * 1024 * 1024),
+        free_disk_kib: Some(20 * 1024 * 1024),
+        load1: Some(1.5),
+    };
+    assert_eq!(limits.refusal(&good), None);
+
+    let low_ram = GateReading {
+        free_ram_kib: Some(2048 * 1024),
+        ..good.clone()
+    };
+    let why = limits.refusal(&low_ram).expect("low RAM refuses");
+    assert!(why.contains("free RAM 2048 MiB"), "{why}");
+
+    let low_disk = GateReading {
+        free_disk_kib: Some(1024 * 1024),
+        ..good.clone()
+    };
+    assert!(limits.refusal(&low_disk).unwrap().contains("free disk"));
+
+    let busy = GateReading {
+        load1: Some(6.0),
+        ..good.clone()
+    };
+    assert!(limits.refusal(&busy).unwrap().contains("load average"));
+}
+
+#[test]
+fn an_unreadable_figure_under_a_floor_fails_closed() {
+    let limits = BuilderLimits::new(4096, 0, 0.0);
+    let unknown = GateReading {
+        free_ram_kib: None,
+        ..GateReading::default()
+    };
+    assert!(limits.refusal(&unknown).unwrap().contains("unknown"));
+    // A floor that is not set does not need its figure.
+    assert_eq!(
+        limits.refusal(&GateReading {
+            free_ram_kib: Some(8 * 1024 * 1024),
+            ..GateReading::default()
+        }),
+        None
+    );
+}
+
+#[test]
+fn the_gate_reply_parses_each_figure_and_drops_garbage() {
+    let parsed = GateReading::parse("FREE_RAM_KB 8388608\nFREE_KB 1048576\nLOAD1 2.5\n");
+    assert_eq!(
+        parsed,
+        GateReading {
+            free_ram_kib: Some(8_388_608),
+            free_disk_kib: Some(1_048_576),
+            load1: Some(2.5),
+        }
+    );
+    let junk = GateReading::parse("FREE_RAM_KB many\nFREE_KB\nLOAD1 nan\n");
+    assert_eq!(junk, GateReading::default());
+}

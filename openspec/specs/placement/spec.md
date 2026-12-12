@@ -381,3 +381,28 @@ least-trusted layer.
   with `overcommit = 16.0` and its own spillover list
 - **THEN** none of it reaches the resolved config (the overlay schema has no
   placement table) and the worktree still opens
+
+### Requirement: Pinned SSH job runners enforce builder resource floors
+
+When an SSH placement is selected for a pinned build or test job, thegn SHALL
+stage and verify the pinned source commit on the configured builder. After the
+job is admitted to the builder queue and before launching its recipe, thegn
+SHALL check each enabled `[env.<name>.builder]` resource floor. A floor that is
+below its minimum, or whose measurement cannot be read, MUST refuse the recipe.
+The job receipt SHALL report the recipe's observed exit status.
+
+#### Scenario: Builder is below or cannot report an enabled floor
+
+- **WHEN** an admitted SSH job's builder reports a resource value below its
+  configured floor, or omits that measurement
+- **THEN** thegn refuses to launch the recipe and reports the refusal
+
+#### Scenario: Pinned source changes before dispatch
+
+- **WHEN** the local worktree no longer matches the submitted source digest
+- **THEN** thegn refuses before contacting the SSH builder
+
+#### Scenario: Recipe exits unsuccessfully
+
+- **WHEN** the recipe exits with a nonzero status on the builder
+- **THEN** the SSH job receipt includes that observed status

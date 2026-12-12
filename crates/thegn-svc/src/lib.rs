@@ -48,6 +48,7 @@ pub mod selected_job;
 pub mod sessions;
 pub mod share;
 pub mod snapshot;
+pub mod ssh_job;
 #[cfg(test)]
 mod spawn_ratchet_tests;
 pub mod sprites;
