@@ -1099,8 +1099,11 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             // rather than implying a class the runtime will not deliver.
             thegn_core::sandbox::warn_unsupported_oci_runtime(&spec, &mut warnings);
             // Plan remote-OCI worktree sync only; the upload runs after admission.
-            let recursive_submodules =
-                crate::git_worktree::recursive_submodules_allowed(cfg, Path::new(worktree));
+            let recursive_submodules = crate::git_worktree::recursive_submodules_allowed(
+                cfg,
+                repo_root,
+                Path::new(worktree),
+            );
             let remote_plan = crate::remote_sync::plan_spec_before_ensure(
                 &mut spec,
                 worktree,

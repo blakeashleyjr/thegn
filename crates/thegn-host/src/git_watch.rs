@@ -20,6 +20,21 @@ pub(crate) fn in_dot_git(p: &std::path::Path) -> bool {
     p.components().any(|c| c.as_os_str() == ".git")
 }
 
+/// The part of `p` below its last `.git` component, or `p` itself when no
+/// component is `.git`. The git-path predicates match directory names such as
+/// `refs` and `logs`; reading them from the whole path would also match a
+/// directory of that name ABOVE the repository (`~/logs/repo/.git/index`).
+fn below_dot_git(p: &std::path::Path) -> &std::path::Path {
+    let mut tail = p;
+    let mut rest = p.components();
+    while let Some(component) = rest.next() {
+        if component.as_os_str() == ".git" {
+            tail = rest.as_path();
+        }
+    }
+    tail
+}
+
 /// True for the subset of `.git`-internal paths that signal a real *git-state*
 /// change — a commit, checkout, reset, branch/tag move, or a merge / rebase /
 /// cherry-pick / revert progressing. These are the events the panel must react
@@ -40,7 +55,7 @@ pub(crate) fn is_git_state_path(p: &std::path::Path) -> bool {
     // `logs/HEAD` (reflog) is appended on commit/checkout/reset/merge/rebase;
     // `refs/…` + `packed-refs` move on branch/tag updates; the rebase-* dirs
     // and *_HEAD pseudo-refs track an in-progress sequencer operation.
-    p.components().any(|c| {
+    below_dot_git(p).components().any(|c| {
         matches!(
             c.as_os_str().to_str(),
             Some("refs") | Some("logs") | Some("rebase-merge") | Some("rebase-apply")
@@ -70,7 +85,7 @@ pub(crate) fn is_ref_move_path(p: &std::path::Path) -> bool {
     if name == "packed-refs" {
         return true;
     }
-    let comps: Vec<&str> = p
+    let comps: Vec<&str> = below_dot_git(p)
         .components()
         .filter_map(|c| c.as_os_str().to_str())
         .collect();
@@ -90,7 +105,7 @@ pub(crate) fn is_remote_ref_path(p: &std::path::Path) -> bool {
     if name.ends_with(".lock") {
         return false; // react to the final write, not the lock churn
     }
-    let comps: Vec<&str> = p
+    let comps: Vec<&str> = below_dot_git(p)
         .components()
         .filter_map(|c| c.as_os_str().to_str())
         .collect();
@@ -107,8 +122,10 @@ pub(crate) fn is_remote_ref_path(p: &std::path::Path) -> bool {
 pub(crate) fn is_head_move_path(p: &std::path::Path) -> bool {
     let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
     name == "HEAD"
-        && p.components().any(|c| c.as_os_str() == ".git")
-        && !p.components().any(|c| c.as_os_str() == "logs")
+        && in_dot_git(p)
+        && !below_dot_git(p)
+            .components()
+            .any(|c| c.as_os_str() == "logs")
 }
 
 /// A path in the form the fs-watcher will report it in.
@@ -427,8 +444,14 @@ pub(crate) fn watcher_path_triggers_refresh(
     roots: &[std::path::PathBuf],
     ignore: &crate::diff_watch::IgnoreRules,
 ) -> bool {
-    if in_dot_git(p) || roots.iter().any(|r| p.starts_with(r)) {
+    if in_dot_git(p) {
         return is_git_state_path(p);
+    }
+    // A gitdir/common-dir root outside the `.git` layout (a bare common dir
+    // such as `/srv/repo.git`): judge only the part below the root, so a
+    // `refs`/`logs` directory above it cannot turn index churn into state.
+    if let Some(relative) = roots.iter().find_map(|r| p.strip_prefix(r).ok()) {
+        return is_git_state_path(relative);
     }
     // `matched_path_or_any_parents` PANICS on a path outside its root (a
     // documented precondition, asserted unless the matcher is empty) — and
@@ -569,6 +592,40 @@ mod tests {
         assert!(!yes("/repo/.git/logs/refs/remotes/origin/main"));
         assert!(!yes("/repo/.git/refs/remotes/origin/main.lock"));
         assert!(!yes("/repo/src/main.rs"));
+    }
+
+    #[test]
+    fn git_path_predicates_ignore_refs_and_logs_dirs_above_the_repo() {
+        use std::path::{Path, PathBuf};
+        // A repository living under a directory named `logs` or `refs`: the
+        // ancestor must not make index/object churn look like git state
+        // (the refresh storm), nor hide real ref/HEAD moves.
+        for base in ["/home/u/logs/repo", "/srv/refs/repo"] {
+            let at = |rel: &str| PathBuf::from(format!("{base}/{rel}"));
+            assert!(!is_git_state_path(&at(".git/index")), "{base}");
+            assert!(!is_git_state_path(&at(".git/objects/ab/cd")), "{base}");
+            assert!(!is_git_state_path(&at(".git/COMMIT_EDITMSG")), "{base}");
+            assert!(is_git_state_path(&at(".git/refs/heads/main")), "{base}");
+            assert!(is_git_state_path(&at(".git/logs/HEAD")), "{base}");
+            assert!(is_ref_move_path(&at(".git/refs/heads/main")), "{base}");
+            assert!(!is_ref_move_path(&at(".git/logs/refs/heads/main")));
+            assert!(is_head_move_path(&at(".git/HEAD")), "{base}");
+            assert!(!is_head_move_path(&at(".git/logs/HEAD")), "{base}");
+            assert!(is_remote_ref_path(&at(".git/refs/remotes/origin/main")));
+            assert!(!is_remote_ref_path(&at(".git/logs/refs/remotes/origin/x")));
+        }
+
+        // A bare common-dir root (no `.git` component) under `logs/`.
+        let ig = crate::diff_watch::IgnoreRules::new(
+            Path::new("/home/u/wt"),
+            ignore::gitignore::Gitignore::empty(),
+        );
+        let roots = vec![PathBuf::from("/srv/logs/repo.git")];
+        let fires = |p: &str| watcher_path_triggers_refresh(Path::new(p), &roots, &ig);
+        assert!(!fires("/srv/logs/repo.git/index"));
+        assert!(!fires("/srv/logs/repo.git/objects/ab/cd"));
+        assert!(fires("/srv/logs/repo.git/refs/heads/main"));
+        assert!(fires("/srv/logs/repo.git/HEAD"));
     }
 
     #[test]
