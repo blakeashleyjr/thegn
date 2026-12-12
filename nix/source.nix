@@ -40,6 +40,10 @@
     "README.md"
     "instance-layout.txt" # crates/thegn-core/src/instance.rs include_str!
     "test/action-routes.tsv" # crates/thegn-proto action route table include_str!
+    "test/mutating-verbs.tsv" # crates/thegn-svc control include_str!
+    "test/network-dependency-ratchet.txt" # include_str! ratchet lists
+    "test/surface-gaps-ratchet.txt"
+    "test/view-invalidation-ratchet.txt"
   ];
   # Keep a path when it IS an allowed root, lives under one, or is a parent on
   # the way to one — nix has to descend `docs/` to reach `docs/help`.

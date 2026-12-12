@@ -7,7 +7,7 @@ Comment=Native GPU client for thegn: worktrees, terminals, diffs and PRs
 # The GUI currently opens its own workspace/session picker; it does not accept
 # document or URI arguments. Keep the entry point argument-free until that
 # protocol exists.
-Exec=thegn-gui
+Exec=thegn-gui %U
 Icon=thegn-gui
 Terminal=false
 Categories=Development;IDE;
