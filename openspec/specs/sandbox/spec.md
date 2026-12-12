@@ -1176,6 +1176,15 @@ blocking the pane).
   agent has no scoped control endpoint; the host remains responsible for
   dispatch and reporting, and user-owned MCP entries are preserved
 
+#### Scenario: A remote placement never receives a host provider home path
+
+- **WHEN** an agent launches on a non-local placement (a Sprite, a provider
+  VM, an ssh host) and the active bundle or account selection names a
+  provider credential home (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, …)
+- **THEN** that host path and the mounts carved for it are not exported into
+  the target, so the agent uses the target's own default home, where an
+  uploaded login lands
+
 ### Requirement: Sprite checkpoints are captured and spares recycle in place
 
 thegn SHALL persist the checkpoint id created at the end of sprite
