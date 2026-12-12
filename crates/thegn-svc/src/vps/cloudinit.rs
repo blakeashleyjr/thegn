@@ -21,8 +21,8 @@ pub fn user_data(pubkey: &str, install_prereqs: bool) -> String {
     doc.push_str("disable_root: false\n");
     doc.push_str("ssh_authorized_keys:\n");
     // Double-quoted: an OpenSSH comment is free text, and a plain YAML scalar
-    // would turn `user: laptop` into a mapping or cut ` #tag` off as a comment,
-    // making cloud-init reject the whole document (no prereqs, no pwauth off).
+    // would turn `user: laptop` into an invalid ssh_authorized_keys entry or
+    // cut ` #tag` off as a comment, so cloud-init cannot apply the managed key.
     writeln!(doc, "  - {}", yaml_quoted(pubkey.trim())).expect("writing to String cannot fail");
     if install_prereqs {
         doc.push_str("runcmd:\n");
@@ -41,7 +41,8 @@ pub fn user_data(pubkey: &str, install_prereqs: bool) -> String {
     doc
 }
 
-/// A YAML double-quoted scalar: escapes backslash, `"` and control characters.
+/// A YAML double-quoted scalar: escapes backslash, `"`, control characters,
+/// and the noncharacters U+FFFE and U+FFFF, which YAML cannot contain literally.
 fn yaml_quoted(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -49,7 +50,7 @@ fn yaml_quoted(value: &str) -> String {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
-            ch if ch.is_control() => {
+            ch if ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}') => {
                 write!(out, "\\u{:04x}", u32::from(ch)).expect("writing to String cannot fail");
             }
             ch => out.push(ch),
@@ -94,5 +95,12 @@ mod tests {
             "{d}"
         );
         assert_eq!(yaml_quoted("a\u{7f}b"), "\"a\\u007fb\"");
+    }
+
+    #[test]
+    fn key_comment_escapes_yaml_noncharacters() {
+        let d = user_data("ssh-ed25519 AAAA comment \u{fffe} and \u{ffff}", false);
+        assert!(d.contains("\\ufffe"), "{d}");
+        assert!(d.contains("\\uffff"), "{d}");
     }
 }

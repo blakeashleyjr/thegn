@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow};
 
+use super::controller::OWNERSHIP_CONFLICT_KEY;
 use super::{CONTROLLER_KEY, HOST_KEY, InventoryPage, MANAGED_KEY, MANAGED_VAL, VpsInstance};
 
 pub const DEFAULT_API_BASE: &str = "https://api.digitalocean.com/v2";
@@ -104,18 +105,20 @@ pub fn tags_from_labels(labels: &BTreeMap<String, String>) -> Vec<String> {
 /// so the reaper's label-based scoping works unchanged across vendors.
 ///
 /// Flat tags, unlike Hetzner labels, can repeat a scope key. Two different
-/// `tg-host:`/`tg-ctl:` values are ambiguous ownership, so the key is kept
-/// with an empty value that matches no host or controller (fails closed to
-/// foreign) instead of letting whichever tag the API lists last win.
+/// `tg-host:`/`tg-ctl:` values are ambiguous ownership, so an internal conflict
+/// marker makes the resource foreign instead of letting whichever tag the API
+/// lists last win.
 pub fn labels_from_tags(tags: &[String]) -> BTreeMap<String, String> {
-    fn scope(labels: &mut BTreeMap<String, String>, key: &str, value: &str) {
+    fn scope(labels: &mut BTreeMap<String, String>, key: &str, value: &str) -> bool {
         match labels.get(key) {
             Some(existing) if existing != value => {
                 labels.insert(key.to_string(), String::new());
+                true
             }
-            Some(_) => {}
+            Some(_) => false,
             None => {
                 labels.insert(key.to_string(), value.to_string());
+                false
             }
         }
     }
@@ -124,9 +127,13 @@ pub fn labels_from_tags(tags: &[String]) -> BTreeMap<String, String> {
         if t == MANAGED_TAG {
             labels.insert(MANAGED_KEY.to_string(), MANAGED_VAL.to_string());
         } else if let Some(host) = t.strip_prefix(HOST_TAG_PREFIX) {
-            scope(&mut labels, HOST_KEY, host);
+            if scope(&mut labels, HOST_KEY, host) {
+                labels.insert(OWNERSHIP_CONFLICT_KEY.to_string(), String::new());
+            }
         } else if let Some(controller) = t.strip_prefix(CONTROLLER_TAG_PREFIX) {
-            scope(&mut labels, CONTROLLER_KEY, controller);
+            if scope(&mut labels, CONTROLLER_KEY, controller) {
+                labels.insert(OWNERSHIP_CONFLICT_KEY.to_string(), String::new());
+            }
         }
     }
     labels
@@ -649,8 +656,18 @@ mod tests {
             );
         }
         for tags in [
-            vec!["tg-host:h2".to_string(), "tg-host:h1".to_string()],
-            vec!["tg-host:h1".to_string(), "tg-host:h2".to_string()],
+            vec![
+                "tg-managed".to_string(),
+                format!("tg-ctl:{ours}"),
+                "tg-host:h2".to_string(),
+                "tg-host:h1".to_string(),
+            ],
+            vec![
+                "tg-managed".to_string(),
+                format!("tg-ctl:{ours}"),
+                "tg-host:h1".to_string(),
+                "tg-host:h2".to_string(),
+            ],
         ] {
             let labels = labels_from_tags(&tags);
             assert_eq!(
@@ -659,6 +676,12 @@ mod tests {
                 "{tags:?}"
             );
         }
+        let one_host = labels_from_tags(&[format!("tg-ctl:{ours}"), "tg-host:h2".to_string()]);
+        assert_eq!(
+            classify_ownership(&one_host, ours, "h1"),
+            Ownership::Ours,
+            "a single host tag keeps controller precedence"
+        );
         // An exact repeat is not a conflict.
         let repeated = labels_from_tags(&[format!("tg-ctl:{ours}"), format!("tg-ctl:{ours}")]);
         assert_eq!(classify_ownership(&repeated, ours, "h1"), Ownership::Ours);

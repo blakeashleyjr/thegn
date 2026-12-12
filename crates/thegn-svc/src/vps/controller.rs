@@ -11,6 +11,9 @@ use super::{CONTROLLER_KEY, HOST_KEY};
 
 pub const CONTROLLER_ID_FILE: &str = "controller-id";
 
+/// Internal label used to reject provider metadata with conflicting scope tags.
+pub(super) const OWNERSHIP_CONFLICT_KEY: &str = "thegn-internal:ownership-conflict";
+
 #[derive(Debug)]
 pub enum ControllerIdError {
     Io(std::io::Error),
@@ -178,6 +181,9 @@ pub fn classify_ownership(
     ours_ctl: &str,
     ours_host: &str,
 ) -> Ownership {
+    if labels.contains_key(OWNERSHIP_CONFLICT_KEY) {
+        return Ownership::Foreign;
+    }
     if let Some(controller) = labels.get(CONTROLLER_KEY) {
         return if controller == ours_ctl {
             Ownership::Ours
