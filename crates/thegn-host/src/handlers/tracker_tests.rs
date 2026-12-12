@@ -605,7 +605,13 @@ fn self_assign_without_a_configured_tracker_is_an_error_not_a_noop() {
         ..Default::default()
     };
     let error = run_self_assign(&router, &issue).expect_err("unconfigured tracker must fail");
-    assert_eq!(error.to_string(), "no issue tracker is configured");
+    assert!(
+        matches!(
+            error,
+            thegn_svc::issue::IssueError::Policy("no issue tracker is configured")
+        ),
+        "unexpected error: {error}"
+    );
 }
 
 /// HUNT-host-80: branch-from-issue while a wizard form is open. The preset is
