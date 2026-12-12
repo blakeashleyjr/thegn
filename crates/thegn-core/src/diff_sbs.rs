@@ -130,6 +130,12 @@ pub fn parse_unified(diff: &str) -> SbsFile {
         };
 
     for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            finish(&mut cur, &mut removed, &mut added);
+            old_left = 0;
+            new_left = 0;
+            continue;
+        }
         if line.starts_with("@@") {
             match parse_hunk_header(line) {
                 Some(header) => {
@@ -199,8 +205,29 @@ pub fn parse_unified(diff: &str) -> SbsFile {
                 new_no = new_no.saturating_add(1);
                 file.added = file.added.saturating_add(1);
             }
-            // "\ No newline at end of file", file headers inside a hunk
-            // region (can't happen in well-formed output), blank lines.
+            None => {
+                // With Git's diff.suppressBlankEmpty setting, blank context
+                // lines have no leading space but still consume one line per
+                // side and remain visible as an aligned blank row.
+                old_left = old_left.saturating_sub(1);
+                new_left = new_left.saturating_sub(1);
+                flush_run(&mut h.rows, &mut removed, &mut added);
+                h.rows.push(SbsRow {
+                    old: Some(SbsCell {
+                        line_no: old_no,
+                        text: String::new(),
+                        kind: CellKind::Context,
+                    }),
+                    new: Some(SbsCell {
+                        line_no: new_no,
+                        text: String::new(),
+                        kind: CellKind::Context,
+                    }),
+                });
+                old_no = old_no.saturating_add(1);
+                new_no = new_no.saturating_add(1);
+            }
+            // "\\ No newline at end of file" and other metadata inside a hunk.
             _ => {}
         }
     }
@@ -413,6 +440,36 @@ mod tests {
             Some("target")
         );
         assert!(file.hunks[0].rows[0].new.is_none());
+    }
+
+    #[test]
+    fn prefixless_blank_context_and_next_file_boundary_are_parsed() {
+        let file = parse_unified(&diff(&[
+            "diff --git a/one.txt b/one.txt",
+            "--- a/one.txt",
+            "+++ b/one.txt",
+            "@@ -1,2 +1,2 @@",
+            "-old",
+            "+new",
+            "",
+            "diff --git a/two.txt b/two.txt",
+            "--- a/two.txt",
+            "+++ b/two.txt",
+            "@@ -4 +4 @@",
+            "-before",
+            "+after",
+        ]));
+
+        assert_eq!((file.added, file.deleted), (2, 2));
+        assert_eq!(file.hunks.len(), 2);
+        let blank = &file.hunks[0].rows[1];
+        assert_eq!(blank.old.as_ref().unwrap().line_no, 2);
+        assert_eq!(blank.new.as_ref().unwrap().line_no, 2);
+        assert_eq!(blank.old.as_ref().unwrap().text, "");
+        assert_eq!(blank.new.as_ref().unwrap().text, "");
+        assert_eq!(blank.old.as_ref().unwrap().kind, CellKind::Context);
+        assert_eq!(blank.new.as_ref().unwrap().kind, CellKind::Context);
+        assert_eq!(file.hunks[1].rows.len(), 1);
     }
 
     #[test]

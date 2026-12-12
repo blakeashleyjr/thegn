@@ -382,17 +382,11 @@ pub(crate) fn spawn_scan(
             }
             let usage = thegn_core::disk::measure_worktree(path);
             remember_walk(path, thegn_core::util::now());
-            // A repo root's `du` already includes any worktree checked out
-            // beneath it (`worktree_mode = "in_repo"` puts them at
-            // `<root>/.worktrees/<slug>`), so subtract the children we have
-            // already measured or the same bytes get counted twice.
-            //
-            // Re-read per target rather than once per round: the planner orders
-            // by staleness, not by nesting, so a child measured earlier in THIS
-            // round must already be visible when its parent is folded. (A child
-            // not yet measured at all simply isn't subtracted — the root reads
-            // high for one round and self-corrects on the next.) An indexed
-            // scan of a table this small is free next to the `du` above.
+            // A repo root's `du` includes worktrees checked out beneath it, so
+            // cache its own bytes net of the registered children already
+            // measured. `grand_total` adds all these net rows back together.
+            // Re-read per target so a child measured earlier in this round is
+            // included; a not-yet-measured child self-corrects on a later scan.
             let known = cached_sizes(&db);
             let known: Vec<(&std::path::Path, u64)> =
                 known.iter().map(|(p, b)| (p.as_path(), *b)).collect();

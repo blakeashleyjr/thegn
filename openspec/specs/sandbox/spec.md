@@ -533,6 +533,13 @@ produce a bounded deprecation diagnostic.
 - **WHEN** a worktree pane is spawned in a repo with a previously-created valid cache
 - **THEN** the pane's PATH includes the devShell tool directories
 
+#### Scenario: Invalid cached environment entries are dropped independently
+
+- **WHEN** a usable cached devShell environment contains an entry with a NUL
+  byte alongside valid environment entries
+- **THEN** the invalid entry is dropped, valid entries are preserved, and the
+  pane launches with the cached environment
+
 #### Scenario: Cold repository environment is not evaluated by the host
 
 - **WHEN** a worktree pane is spawned in a repo with a cold devShell or `.envrc`

@@ -147,6 +147,14 @@ The panel SHALL expose content tabs (e.g. DIFF, FILES, PR, CHECKS, TESTS) and re
 - **THEN** it renders in the panel via in-process highlighting, without spawning a
   pager subprocess
 
+#### Scenario: Diff file boundaries and prefixless blank context
+
+- **WHEN** a multi-file unified diff has a prefixless blank context line at the
+  end of one hunk
+- **THEN** the line remains an aligned blank row with both side line numbers
+  advanced, only added and removed lines count as edits, and the next file's
+  headers remain unhighlighted metadata
+
 #### Scenario: Auto-expand on drill
 
 - **WHEN** the user drills into a diff or preview

@@ -97,12 +97,20 @@ pub fn highlight_diff(diff_text: &str, file_path: &str) -> String {
     let (mut old_left, mut new_left) = (0u32, 0u32);
 
     for line in diff_text.lines() {
+        if line.starts_with("diff --git ") {
+            old_left = 0;
+            new_left = 0;
+        }
         if line.starts_with("@@") {
             (old_left, new_left) = crate::diff_sbs::parse_hunk_header(line)
                 .map_or((0, 0), |header| (header.old_count, header.new_count));
         }
         let in_hunk = old_left > 0 || new_left > 0;
         if line.is_empty() {
+            if in_hunk {
+                old_left = old_left.saturating_sub(1);
+                new_left = new_left.saturating_sub(1);
+            }
             out.push('\n');
             continue;
         }
@@ -388,6 +396,29 @@ diff --git a/r.sql b/r.sql
         // Real file headers between hunks still pass through verbatim.
         assert!(out.contains("\n--- a/q.sql\n+++ b/q.sql\n"));
         assert!(out.contains("\n--- a/r.sql\n+++ b/r.sql\n"));
+    }
+
+    #[test]
+    fn prefixless_blank_context_ends_hunk_before_next_file_headers() {
+        let diff = "\
+diff --git a/one.txt b/one.txt
+--- a/one.txt
++++ b/one.txt
+@@ -1,2 +1,2 @@
+-old
++new
+
+diff --git a/two.txt b/two.txt
+--- a/two.txt
++++ b/two.txt
+@@ -4 +4 @@
+-before
++after
+";
+        let out = highlight_diff(diff, "one.txt");
+
+        assert!(out.contains("\n--- a/one.txt\n+++ b/one.txt\n"));
+        assert!(out.contains("\n--- a/two.txt\n+++ b/two.txt\n"));
     }
 
     #[test]
