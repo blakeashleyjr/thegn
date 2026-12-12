@@ -139,7 +139,11 @@ impl SessionMigrationStore for Db {
             dispatch_id_map: BTreeMap::new(),
             fingerprint: plan.fingerprint.clone(),
         };
-        self.transaction(|db| {
+        // IMMEDIATE: the write lock must be held before the re-plan reads.
+        // A deferred transaction reads a snapshot first and then fails with
+        // SQLITE_BUSY_SNAPSHOT (no busy wait) if the live target daemon
+        // commits any write before the first INSERT.
+        self.transaction_immediate(|db| {
             // Re-run conflict/resume planning under the target write
             // transaction. The target may have changed after the read-only
             // preflight; never let INSERT OR IGNORE silently turn that race
@@ -311,7 +315,9 @@ impl SessionMigrationStore for Db {
 
     fn cleanup_migration(&self, bundle: &MigrationBundle) -> Result<MigrationCleanupResult> {
         let mut result = MigrationCleanupResult::default();
-        self.transaction(|db| {
+        // IMMEDIATE for the same reason as `import_migration`: the equality
+        // check and the deletes must share one write-locked snapshot.
+        self.transaction_immediate(|db| {
             let current = db.migration_snapshot(
                 &bundle.source_profile,
                 &bundle.target_profile,
@@ -1383,6 +1389,55 @@ mod tests {
             MigrationCounts::default()
         );
         source.cleanup_migration(&bundle).unwrap();
+    }
+
+    /// Holds the target's write lock on a second connection and commits an
+    /// unrelated write after a delay, while `import_migration` runs.
+    fn import_racing_a_target_writer(dir: &std::path::Path) -> Result<MigrationImportResult> {
+        let source = Db::open_memory().unwrap();
+        source
+            .conn()
+            .execute(
+                "INSERT INTO tab_groups(session_name,name,kind,worktree,ordinal,active_tab)
+                 VALUES('default','g','worktree','/w',0,0)",
+                [],
+            )
+            .unwrap();
+        let path = dir.join("target.db");
+        let target = Db::open_at(&path).unwrap();
+        let bundle = source
+            .migration_snapshot("default", "target", "default", "/w")
+            .unwrap();
+        let plan = plan_migration(
+            bundle,
+            target.migration_target_snapshot("default", "/w").unwrap(),
+            HistoryPolicy::Include,
+        )
+        .unwrap();
+
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer
+            .execute(
+                "INSERT INTO ui_state(scope,key,value) VALUES('panel','unrelated','1')",
+                [],
+            )
+            .unwrap();
+        let committer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            writer.execute_batch("COMMIT").unwrap();
+        });
+        let result = target.import_migration(&plan);
+        committer.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn import_waits_for_a_concurrent_target_writer_instead_of_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let imported = import_racing_a_target_writer(dir.path())
+            .expect("an unrelated concurrent target write must not fail the import");
+        assert_eq!(imported.counts.tab_groups, 1);
     }
 
     /// Imports one source dispatch row (raw INSERT of `columns`/`values`) and

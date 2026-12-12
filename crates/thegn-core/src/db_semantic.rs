@@ -155,16 +155,17 @@ impl SemanticStore for Db {
 
     fn entities_under(&self, root_prefix: &str) -> Result<Vec<SemEntityRow>> {
         let conn = self.conn();
-        // Prefix-anchor on a path boundary: `<root>/%` never captures a sibling
-        // `<root>2/…`. `\` escapes SQL-LIKE wildcards in a path that happens to
-        // contain `%` or `_`. The existing `idx_sem_entity_file` serves it.
-        let pattern = format!("{}/%", like_escape(root_prefix));
+        // Prefix-anchor on a path boundary: `<root>/…` never captures a sibling
+        // `<root>2/…`. A byte-wise range (not `LIKE`, which folds ASCII case and
+        // treats `%`/`_` as wildcards) so `/Proj` never captures `/proj/…`. The
+        // existing `idx_sem_entity_file` serves it.
+        let (lower, upper) = path_prefix_bounds(root_prefix);
         let mut stmt = conn.prepare(
             r#"SELECT id, file, name, kind, span, source_hash
                FROM sem_entity
-               WHERE file LIKE ?1 ESCAPE '\'"#,
+               WHERE file >= ?1 AND file < ?2"#,
         )?;
-        let rows = stmt.query_map(params![pattern], |r| {
+        let rows = stmt.query_map(params![lower, upper], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -223,13 +224,13 @@ impl Db {
         root: &str,
         listed: &HashSet<String>,
     ) -> Result<usize> {
-        let pattern = format!("{}/%", like_escape(root));
+        let (lower, upper) = path_prefix_bounds(root);
         let files = {
             let mut stmt = self.conn().prepare(
                 r#"SELECT DISTINCT file FROM sem_entity
-                   WHERE file LIKE ?1 ESCAPE '\'"#,
+                   WHERE file >= ?1 AND file < ?2"#,
             )?;
-            let rows = stmt.query_map(params![pattern], |row| row.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![lower, upper], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let roots = {
@@ -352,17 +353,11 @@ impl Db {
     }
 }
 
-/// Escape SQL-LIKE metacharacters (`%`, `_`, and the escape char `\`) so a path
-/// used as a `LIKE` prefix matches literally. Paired with `ESCAPE '\'`.
-fn like_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if matches!(c, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
+/// Half-open byte range `[<root>/, <root>0)` holding exactly the paths under
+/// `root`: `'0'` is the byte after `'/'`, and SQLite compares TEXT byte-wise
+/// (BINARY collation), so the range is case-sensitive and wildcard-free.
+fn path_prefix_bounds(root: &str) -> (String, String) {
+    (format!("{root}/"), format!("{root}0"))
 }
 
 #[cfg(test)]
@@ -901,8 +896,59 @@ mod tests {
     }
 
     #[test]
-    fn like_escape_escapes_metacharacters() {
-        assert_eq!(like_escape("plain"), "plain");
-        assert_eq!(like_escape("a%b_c\\d"), "a\\%b\\_c\\\\d");
+    fn entities_under_is_case_sensitive() {
+        // SQLite `LIKE` folds ASCII case, which made `/Proj` capture the
+        // distinct directory `/proj/…` on a case-sensitive filesystem.
+        let db = Db::open_memory().unwrap();
+        let upper = entity_id("/Proj", "/Proj/a.rs", "a", EntityKind::Function);
+        let lower = entity_id("/proj", "/proj/a.rs", "a", EntityKind::Function);
+        db.upsert_entity(&row(&upper, "/Proj/a.rs", "a", EntityKind::Function, "h1"))
+            .unwrap();
+        db.upsert_entity(&row(&lower, "/proj/a.rs", "a", EntityKind::Function, "h2"))
+            .unwrap();
+        let under = db.entities_under("/Proj").unwrap();
+        assert_eq!(under.len(), 1, "{under:?}");
+        assert_eq!(under[0].file, "/Proj/a.rs");
+        let under = db.entities_under("/proj").unwrap();
+        assert_eq!(under.len(), 1, "{under:?}");
+        assert_eq!(under[0].file, "/proj/a.rs");
+    }
+
+    #[test]
+    fn prune_unlisted_semantic_files_ignores_a_case_variant_root() {
+        // Pruning `/case-root` must not reach a missing file under the
+        // unregistered, differently-cased `/CASE-ROOT`.
+        let db = Db::open_memory().unwrap();
+        db.upsert_entity(&row(
+            "other",
+            "/CASE-ROOT/missing.rs",
+            "other",
+            EntityKind::Function,
+            "h1",
+        ))
+        .unwrap();
+        assert_eq!(
+            db.prune_unlisted_semantic_files("/case-root", &HashSet::new())
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.file_source_hash("/CASE-ROOT/missing.rs")
+                .unwrap()
+                .as_deref(),
+            Some("h1")
+        );
+    }
+
+    #[test]
+    fn path_prefix_bounds_cover_exactly_the_subtree() {
+        let (lower, upper) = path_prefix_bounds("/wt");
+        let inside = |p: &str| p >= lower.as_str() && p < upper.as_str();
+        assert!(inside("/wt/a.rs"));
+        assert!(inside("/wt/deep/\u{e9}.rs"));
+        assert!(!inside("/wt"));
+        assert!(!inside("/wt2/a.rs"));
+        assert!(!inside("/wt-x/a.rs"));
+        assert!(!inside("/WT/a.rs"));
     }
 }

@@ -45,10 +45,26 @@ impl Db {
                 |row| row.get(0),
             )
             .optional()?;
+        let existing_status = existing_status.map(|stored| AgentDispatchStatus::parse(&stored));
         let existing_is_active = existing_status
             .as_ref()
-            .is_some_and(|stored| active_statuses.contains(&AgentDispatchStatus::parse(stored)));
-        let task_is_active = active_statuses.contains(&task.status);
+            .is_some_and(|stored| active_statuses.contains(stored));
+        // The planner carries `Spawning`/`Running` forward from its roster
+        // snapshot, but the handoff may have parked or finished the row since.
+        // Only a row that is still in flight may stay in flight; anything else
+        // takes the new revision as queued work, never as a phantom run that
+        // no worker owns and `claim_review_task` can never claim.
+        let existing_in_flight = matches!(
+            existing_status,
+            Some(AgentDispatchStatus::Spawning | AgentDispatchStatus::Running)
+        );
+        let status = match task.status {
+            AgentDispatchStatus::Spawning | AgentDispatchStatus::Running if !existing_in_flight => {
+                AgentDispatchStatus::Queued
+            }
+            status => status,
+        };
+        let task_is_active = active_statuses.contains(&status);
         if task_is_active && !existing_is_active {
             let active: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM agent_dispatches WHERE status IN (?1, ?2, ?3, ?4, ?5)",
@@ -118,7 +134,7 @@ impl Db {
                 task.worktree_path,
                 task.role,
                 util::now_ms(),
-                task.status.as_str(),
+                status.as_str(),
                 REVIEW_TASK_KIND,
                 task.source_key,
                 task.source_revision,
@@ -532,6 +548,58 @@ mod tests {
             row.message.chars().count() <= crate::notification::MAX_REVIEW_NOTIFICATION_CHARS
                 && !row.message.chars().any(char::is_control)
         }));
+    }
+
+    #[test]
+    fn stale_running_upsert_requeues_a_row_the_handoff_already_parked() {
+        let db = Db::open_memory().unwrap();
+        let id = db.upsert_review_task(&task("r1", "first")).unwrap();
+        assert!(db.claim_review_task(id, "r1").unwrap());
+        // The refresh snapshots the row while it is running...
+        let mut stale = task("r2", "second");
+        stale.status = AgentDispatchStatus::Running;
+        // ...then the handoff parks it before the refresh writes.
+        db.update_review_task_status(id, AgentDispatchStatus::WaitingHuman)
+            .unwrap();
+        db.upsert_review_task(&stale).unwrap();
+
+        let row = db.get_review_task(id).unwrap().unwrap();
+        assert_eq!(row.status, AgentDispatchStatus::Queued);
+        assert_eq!(row.source_revision, "r2");
+        assert!(row.pending_source_revision.is_none());
+        assert!(
+            db.claim_review_task(id, "r2").unwrap(),
+            "the new revision must be claimable, not stuck as a phantom run"
+        );
+    }
+
+    #[test]
+    fn stale_running_upsert_requeues_a_finished_row() {
+        let db = Db::open_memory().unwrap();
+        let id = db.upsert_review_task(&task("r1", "first")).unwrap();
+        db.update_review_task_status(id, AgentDispatchStatus::Done)
+            .unwrap();
+        let mut stale = task("r2", "second");
+        stale.status = AgentDispatchStatus::Spawning;
+        db.upsert_review_task(&stale).unwrap();
+        assert_eq!(
+            db.get_review_task(id).unwrap().unwrap().status,
+            AgentDispatchStatus::Queued
+        );
+    }
+
+    #[test]
+    fn running_upsert_on_a_running_row_still_freezes_it() {
+        let db = Db::open_memory().unwrap();
+        let id = db.upsert_review_task(&task("r1", "first")).unwrap();
+        assert!(db.claim_review_task(id, "r1").unwrap());
+        let mut revised = task("r2", "second");
+        revised.status = AgentDispatchStatus::Running;
+        db.upsert_review_task(&revised).unwrap();
+        let row = db.get_review_task(id).unwrap().unwrap();
+        assert_eq!(row.status, AgentDispatchStatus::Running);
+        assert_eq!(row.source_revision, "r1");
+        assert_eq!(row.pending_source_revision.as_deref(), Some("r2"));
     }
 
     fn seed_active(db: &Db, count: usize) {
