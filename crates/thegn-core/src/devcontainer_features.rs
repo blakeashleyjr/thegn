@@ -150,11 +150,14 @@ pub fn install_order(features: &[Feature], override_order: &[String]) -> Vec<Fea
     ordered
 }
 
-/// The env-var name `install.sh` expects for an option: uppercased, with every
-/// non-alphanumeric character replaced by `_`. `version` → `VERSION`,
-/// `install-zsh` → `INSTALL_ZSH`.
+/// The env-var name `install.sh` expects for an option, following the
+/// reference implementation's safe-id rule: every non-alphanumeric character
+/// becomes `_`, a leading run of digits/underscores collapses to one `_`, and
+/// the result is uppercased. `version` → `VERSION`, `install-zsh` →
+/// `INSTALL_ZSH`, `2fa` → `_FA`. The result is always a valid shell name.
 pub fn option_env_name(opt: &str) -> String {
-    opt.chars()
+    let sanitized: String = opt
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
                 c.to_ascii_uppercase()
@@ -162,7 +165,13 @@ pub fn option_env_name(opt: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    let rest = sanitized.trim_start_matches(|c: char| c.is_ascii_digit() || c == '_');
+    if rest.len() == sanitized.len() && !rest.is_empty() {
+        sanitized
+    } else {
+        format!("_{rest}")
+    }
 }
 
 /// The self-contained install script for one feature (fetch → extract → run
@@ -199,6 +208,7 @@ pub fn install_script(f: &Feature, remote_user: &str) -> String {
 /// header). Kept as a plain literal so its embedded regex/glob braces are not
 /// treated as format placeholders.
 const FEATURE_INSTALL_BODY: &str = r#"_tg_d=$(mktemp -d)
+trap 'rm -rf "$_tg_d"' EXIT
 cd "$_tg_d"
 if command -v oras >/dev/null 2>&1; then
   oras pull "$_tg_ref" >/dev/null
@@ -206,14 +216,15 @@ else
   _tg_tok=$(curl -sSL "https://$_tg_reg/token?scope=repository:$_tg_repo:pull" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
   _tg_auth=""
   [ -n "$_tg_tok" ] && _tg_auth="Authorization: Bearer $_tg_tok"
-  _tg_man=$(curl -sSL -H "$_tg_auth" -H "Accept: application/vnd.oci.image.manifest.v1+json" "https://$_tg_reg/v2/$_tg_repo/manifests/$_tg_tag")
+  _tg_man=$(curl -fsSL -H "$_tg_auth" -H "Accept: application/vnd.oci.image.manifest.v1+json" "https://$_tg_reg/v2/$_tg_repo/manifests/$_tg_tag")
   _tg_dig=$(printf '%s' "$_tg_man" | grep -o 'sha256:[a-f0-9]\{64\}' | tail -1)
-  curl -sSL -H "$_tg_auth" "https://$_tg_reg/v2/$_tg_repo/blobs/$_tg_dig" -o feature.tgz
+  if [ -z "$_tg_dig" ]; then echo "devcontainer feature $_tg_name: no layer digest in manifest for $_tg_ref" >&2; exit 1; fi
+  curl -fsSL -H "$_tg_auth" "https://$_tg_reg/v2/$_tg_repo/blobs/$_tg_dig" -o feature.tgz
 fi
 tar xzf ./*.tgz 2>/dev/null || tar xzf ./*.tar 2>/dev/null || true
 chmod +x ./install.sh 2>/dev/null || true
-if [ -f ./install.sh ]; then ./install.sh; else echo "devcontainer feature $_tg_name: no install.sh" >&2; fi
-rm -rf "$_tg_d"
+if [ ! -f ./install.sh ]; then echo "devcontainer feature $_tg_name: no install.sh in $_tg_ref" >&2; exit 1; fi
+./install.sh
 "#;
 
 /// The ordered feature-install [`ProvisionStep`]s for a devcontainer, to be
@@ -343,6 +354,95 @@ mod tests {
         assert_eq!(option_env_name("version"), "VERSION");
         assert_eq!(option_env_name("install-zsh"), "INSTALL_ZSH");
         assert_eq!(option_env_name("a.b/c"), "A_B_C");
+    }
+
+    /// Option ids that start with a digit (or are empty) used to produce
+    /// `export 2FA=…`, which is not a valid shell name: under `set -e` the
+    /// whole feature install aborted.
+    #[test]
+    fn option_env_name_is_always_a_valid_shell_name() {
+        assert_eq!(option_env_name("2fa"), "_FA");
+        assert_eq!(option_env_name("__x"), "_X");
+        assert_eq!(option_env_name("_x"), "_X");
+        assert_eq!(option_env_name("123"), "_");
+        assert_eq!(option_env_name(""), "_");
+        for opt in ["2fa", "", "-", "9-lives", "é"] {
+            let name = option_env_name(opt);
+            let first = name.chars().next().unwrap();
+            assert!(
+                first == '_' || first.is_ascii_alphabetic(),
+                "{opt:?} -> {name}"
+            );
+            assert!(name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()));
+        }
+        let f = Feature {
+            id: "ghcr.io/x/y:1".into(),
+            options: BTreeMap::from([("2fa".into(), "on".into())]),
+        };
+        let script = install_script(&f, "root");
+        assert!(script.contains("export _FA=on"), "{script}");
+    }
+
+    /// Runs the generated script with a stub `oras` on PATH. A fetch that
+    /// yields no `install.sh` used to print a warning and exit 0, so a failed
+    /// feature install looked like success; the temp dir also leaked on any
+    /// failing command under `set -e`.
+    #[cfg(unix)]
+    #[test]
+    fn install_script_fails_without_install_sh_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let run = |oras_body: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            let tmp = dir.path().join("tmp");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(&tmp).unwrap();
+            let oras = bin.join("oras");
+            std::fs::write(&oras, format!("#!/bin/sh\n{oras_body}\n")).unwrap();
+            std::fs::set_permissions(&oras, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let f = Feature {
+                id: "ghcr.io/x/demo:1".into(),
+                options: BTreeMap::new(),
+            };
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(install_script(&f, "root"))
+                .env("PATH", path)
+                .env("TMPDIR", &tmp)
+                .output()
+                .expect("run sh");
+            let leftovers = std::fs::read_dir(&tmp).unwrap().count();
+            (out, leftovers)
+        };
+
+        // Fetch produced nothing: must fail, and still remove its temp dir.
+        let (out, leftovers) = run("exit 0");
+        assert!(!out.status.success(), "missing install.sh reported success");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no install.sh"));
+        assert_eq!(leftovers, 0, "temp dir leaked");
+
+        // Fetch itself failed: must fail and clean up.
+        let (out, leftovers) = run("exit 3");
+        assert!(!out.status.success());
+        assert_eq!(leftovers, 0, "temp dir leaked after fetch failure");
+
+        // A fetched install.sh runs and the step succeeds.
+        let (out, leftovers) = run(
+            "printf '#!/bin/sh\\necho installed-ok\\n' > install.sh; tar czf feature.tgz install.sh; rm install.sh",
+        );
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("installed-ok"));
+        assert_eq!(leftovers, 0);
     }
 
     #[test]

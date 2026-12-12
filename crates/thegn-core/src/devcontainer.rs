@@ -481,11 +481,18 @@ fn substitute_with_id_report(
     let mut report = SubstitutionReport::default();
     let bytes = input.as_bytes();
     let mut i = 0;
+    // Once a search for `}` fails, no later `${` can close either; skipping
+    // further searches keeps expansion linear for inputs like `${${${…`.
+    let mut closing_brace_exhausted = false;
     while i < bytes.len() {
         if bytes[i] == b'$'
             && i + 1 < bytes.len()
             && bytes[i + 1] == b'{'
-            && let Some(end) = input[i + 2..].find('}')
+            && !closing_brace_exhausted
+            && let Some(end) = input[i + 2..].find('}').or_else(|| {
+                closing_brace_exhausted = true;
+                None
+            })
         {
             let name = &input[i + 2..i + 2 + end];
             let next = i + 2 + end + 1;
@@ -740,7 +747,12 @@ fn parse_mount_shorthand(s: &str) -> Option<Mount> {
             "source" | "src" => source = Some(val.trim().to_string()),
             "target" | "destination" | "dst" => target = Some(val.trim().to_string()),
             "type" => kind = mount_kind(val.trim()),
-            "readonly" | "ro" => readonly = true,
+            // Docker `--mount` syntax: a bare flag or `=true`/`=1` is
+            // read-only, `=false`/`=0` is writable. Anything else stays
+            // read-only (the conservative reading).
+            "readonly" | "ro" => {
+                readonly = !matches!(val.trim().to_ascii_lowercase().as_str(), "false" | "0")
+            }
             _ => {}
         }
     }
@@ -1039,6 +1051,20 @@ mod tests {
     }
 
     #[test]
+    fn mount_shorthand_readonly_honors_explicit_value() {
+        let d = dc(r#"{ "mounts": [
+            "source=/a,target=/a,type=bind,readonly=false",
+            "source=/b,target=/b,type=bind,ro=0",
+            "source=/c,target=/c,type=bind,readonly=true",
+            "source=/d,target=/d,type=bind,readonly",
+            "source=/e,target=/e,type=bind,ro=1",
+            "source=/f,target=/f,type=bind"
+        ] }"#);
+        let ro: Vec<bool> = d.mounts.iter().map(|m| m.readonly).collect();
+        assert_eq!(ro, vec![false, false, true, true, true, false]);
+    }
+
+    #[test]
     fn env_users_runargs_and_features() {
         let text = r#"{
             "image": "x",
@@ -1221,6 +1247,30 @@ mod tests {
         let (output, report) = substitute_with_report(&input, &ctx, &|_| true);
         assert!(report.output_limit_exceeded);
         assert!(output.len() <= MAX_SUBSTITUTION_OUTPUT_BYTES + input.len());
+    }
+
+    #[test]
+    fn substitution_of_unclosed_openers_is_linear() {
+        let ctx = SubstCtx {
+            local_workspace_folder: "/w".into(),
+            container_workspace_folder: String::new(),
+            local_env: &|_| None,
+            container_env: &|_| None,
+        };
+        // Each unclosed `${` used to rescan the whole remaining input for a
+        // `}`: quadratic, many seconds for a config-sized value.
+        let input = "${".repeat(400_000);
+        let started = std::time::Instant::now();
+        let (output, report) = substitute_with_report(&input, &ctx, &|_| true);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(output, input);
+        assert!(!report.output_limit_exceeded);
+        // A closed variable before the unclosed tail still expands.
+        assert_eq!(substitute("${localWorkspaceFolder}${x${", &ctx), "/w${x${");
     }
 
     #[test]
