@@ -67,18 +67,45 @@ impl std::fmt::Display for TransportStatus {
 
 impl std::error::Error for TransportStatus {}
 
+#[derive(Debug)]
+struct JsonRpcError(String);
+
+impl std::fmt::Display for JsonRpcError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JsonRpcError {}
+
 pub(super) fn is_definite_refusal(error: &anyhow::Error) -> bool {
     error.downcast_ref::<DefiniteRefusal>().is_some()
 }
 
-/// Whether the error is a non-success HTTP status of the MCP endpoint itself
-/// (for example a 404 for an expired session or a wrong endpoint path). Such a
-/// status says nothing about whether the named VM exists.
-pub(super) fn is_transport_status(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<TransportStatus>().is_some()
-        || error
-            .downcast_ref::<DefiniteRefusal>()
-            .is_some_and(|refusal| refusal.transport)
+/// Whether the error came from a machine0 business refusal inside a successful
+/// MCP tool response. JSON-RPC and transport errors are deliberately excluded.
+pub(super) fn is_vm_absence(error: &anyhow::Error) -> bool {
+    let Some(refusal) = error.downcast_ref::<DefiniteRefusal>() else {
+        return false;
+    };
+    if refusal.transport {
+        return false;
+    }
+    let Some((_, payload)) = refusal.message.split_once(": ") else {
+        return false;
+    };
+    let payload = payload.to_ascii_lowercase();
+    let names_vm = payload.contains("vm")
+        || payload.contains("machine")
+        || payload.contains("instance");
+    let indicates_absence = payload.contains("not found")
+        || payload.contains("does not exist")
+        || payload.contains("no such")
+        || payload.contains("no machine")
+        || payload.contains("unknown machine");
+    let indicates_method_error = payload.contains("method not found")
+        || payload.contains("no such method");
+    names_vm && indicates_absence && !indicates_method_error
 }
 
 fn definite_refusal_status(status: reqwest::StatusCode) -> bool {
@@ -347,11 +374,12 @@ impl Mcp0Client {
                     let rpc = parse_rpc_body(&ctype, &text)
                         .with_context(|| format!("machine0 mcp {name}: decode response"))?;
                     if let Some(err) = rpc.error {
-                        return Err(anyhow!(
+                        return Err(JsonRpcError(format!(
                             "machine0 mcp {name}: rpc error {}: {}",
                             err.code,
                             err.message
-                        ));
+                        ))
+                        .into());
                     }
                     let result = rpc
                         .result

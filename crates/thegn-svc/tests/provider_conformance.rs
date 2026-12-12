@@ -701,6 +701,8 @@ struct Machine0FakeState {
     vms: HashMap<String, serde_json::Value>,
     requests: Vec<(String, serde_json::Value)>,
     scripted: HashMap<String, VecDeque<ScriptedMcpResponse>>,
+    hold_custody_lock_on_vm_create: bool,
+    held_custody_lock: Option<std::fs::File>,
 }
 
 struct Machine0Fake {
@@ -811,6 +813,17 @@ fn machine0_fake_tool(
                 "id": format!("id-{name}"), "name": name, "status": "RUNNING",
                 "ipAddress": "192.0.2.10"
             });
+            if state.hold_custody_lock_on_vm_create {
+                state.hold_custody_lock_on_vm_create = false;
+                let lock_path = thegn_core::managed_ssh::dir().join(".custody.lock");
+                let lock = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(lock_path)
+                    .map_err(|error| error.to_string())?;
+                lock.try_lock().map_err(|error| error.to_string())?;
+                state.held_custody_lock = Some(lock);
+            }
             state.vms.insert(name.to_string(), vm.clone());
             Ok(vm)
         }
@@ -1025,4 +1038,58 @@ async fn machine0_restore_records_ssh_custody_for_the_recreated_vm() {
             .is_some(),
         "the restored VM's managed SSH key must be recorded in custody"
     );
+}
+
+#[tokio::test]
+async fn machine0_restore_keeps_reservation_when_custody_lock_times_out() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let key_path = tmp.path().join("id_ed25519");
+    let name = "tg-machine0-restore-lock";
+    let fake = machine0_fake();
+    let p = machine0_provider(&fake, key_path.clone(), name);
+    p.create().await.expect("initial machine0 create");
+    fake.script(
+        "image_list",
+        ScriptedMcpResponse::Result(serde_json::json!({"images": [{"name": "snap-1"}]})),
+    );
+    fake.state.lock().unwrap().hold_custody_lock_on_vm_create = true;
+
+    let restore_error = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        p.restore(name, "snap-1"),
+    )
+    .await
+    .expect("bounded custody lock wait must not stall restore")
+    .expect_err("custody publication must report lock contention");
+    assert!(format!("{restore_error:#}").contains("timed out waiting for managed SSH custody ledger lock"));
+    assert!(fake.state.lock().unwrap().vms.contains_key(name));
+
+    let create_count_before_adoption = fake
+        .state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(tool, _)| tool == "vm_create")
+        .count();
+    drop(fake.state.lock().unwrap().held_custody_lock.take());
+    p.create()
+        .await
+        .expect("pending restore reservation must allow VM adoption and custody repair");
+
+    let state = fake.state.lock().unwrap();
+    assert_eq!(
+        state
+            .requests
+            .iter()
+            .filter(|(tool, _)| tool == "vm_create")
+            .count(),
+        create_count_before_adoption,
+        "adoption must not issue a second vm_create"
+    );
+    let account = thegn_core::managed_ssh::account_label(&key_path);
+    assert!(thegn_core::managed_ssh::read("machine0", &account, name)
+        .unwrap()
+        .is_some());
 }

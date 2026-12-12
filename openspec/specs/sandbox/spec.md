@@ -1533,6 +1533,14 @@ api key rides the `x-api-key` header; the ssh private key stays host-side).
   pending reservation and managed SSH custody, instead of treating the VM as
   already gone
 
+#### Scenario: Restore retains its reservation until custody is published
+
+- **WHEN** machine0 recreates a VM during restore but the managed SSH custody
+  ledger cannot be written
+- **THEN** restore fails with the pending reservation retained, and a later
+  open adopts the live VM and repairs custody without issuing another
+  `vm_create`
+
 ### Requirement: machine0 provisions NixOS VMs from a Nix flake
 
 thegn SHALL support NixOS on machine0: an env MAY set
@@ -1583,7 +1591,8 @@ WSS-native exec provider.
 restore <image>` is later invoked
 - **THEN** an `image_create` captures the VM, and restore destroys the VM and
   recreates it from the saved image under the same sandbox name, recording the
-  recreated VM's managed SSH key custody again
+  recreated VM's managed SSH key custody again before retiring its pending
+  reservation
 
 #### Scenario: An idle machine0 sandbox suspends instead of being destroyed
 
