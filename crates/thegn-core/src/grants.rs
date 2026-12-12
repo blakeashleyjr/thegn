@@ -131,6 +131,14 @@ impl Grants {
 /// is a bottom-up table in O(pattern × value) time and O(value) memory — a
 /// backtracking matcher goes exponential on patterns with several wildcards.
 pub fn glob_match(pattern: &str, value: &str) -> bool {
+    let first_wildcard = pattern.as_bytes().iter().position(|byte| *byte == b'*');
+    let Some(prefix_len) = first_wildcard else {
+        return pattern == value;
+    };
+    if !value.as_bytes().starts_with(&pattern.as_bytes()[..prefix_len]) {
+        return false;
+    }
+
     let (p, v) = (pattern.as_bytes(), value.as_bytes());
     // `row(i)[j]` = whether `p[i..]` matches `v[j..]`. Row `i` reads rows
     // `i + 1` and `i + 2` (`**` consumes two pattern bytes) and itself.
@@ -183,16 +191,35 @@ mod tests {
         // A server-advertised tool name is untrusted; a user pattern with a
         // handful of `*`/`**` must not turn a long near-miss into
         // exponential backtracking (the old recursive matcher never returned).
-        let value = "a".repeat(4096);
-        let start = std::time::Instant::now();
-        assert!(!glob_match("*a*a*a*a*a*a*a*a*a*a*a*a*b", &value));
-        assert!(!glob_match("**a**a**a**a**a**a**a**a**a**b", &value));
-        assert!(glob_match("*a*a*a*a*a*a*a*a*a*a*a*a*", &value));
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "glob_match took {:?}",
-            start.elapsed()
-        );
+        run_with_timeout(std::time::Duration::from_secs(5), || {
+            let value = "a".repeat(4096);
+            assert!(!glob_match("*a*a*a*a*a*a*a*a*a*a*a*a*b", &value));
+            assert!(!glob_match("**a**a**a**a**a**a**a**a**a**b", &value));
+            assert!(glob_match("*a*a*a*a*a*a*a*a*a*a*a*a*", &value));
+        });
+    }
+
+    #[test]
+    fn glob_rejects_exact_and_literal_prefix_mismatches_quickly() {
+        run_with_timeout(std::time::Duration::from_secs(5), || {
+            let value = "a".repeat(16 * 1024 * 1024);
+            assert!(!glob_match("b", &value));
+            assert!(!glob_match("expected-prefix/**", &value));
+        });
+    }
+
+    fn run_with_timeout<T: Send + 'static>(
+        timeout: std::time::Duration,
+        task: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        drop(std::thread::spawn(move || {
+            let result = task();
+            drop(sender.send(result));
+        }));
+        receiver
+            .recv_timeout(timeout)
+            .unwrap_or_else(|_| panic!("task exceeded {timeout:?}"))
     }
 
     /// The original recursive definition, kept as the semantic oracle.
