@@ -260,7 +260,7 @@ impl TouchReducer {
                             && separation > Self::PINCH_EPSILON =>
                     {
                         let scale = separation / self.previous_distance;
-                        if scale.is_finite() && scale != 1.0 {
+                        if scale.is_finite() && scale > 0.0 && scale != 1.0 {
                             gestures.push(TouchGesture::Pinch {
                                 scale,
                                 center_x: center.0,
@@ -443,18 +443,29 @@ mod tests {
     fn touch_pinch_skips_near_zero_separation() {
         let mut reducer = TouchReducer::default();
         reducer.feed(frame(0, &[(1, 0.0, 10.0), (2, 10.0, 10.0)]));
-        assert!(reducer
-            .feed(frame(16, &[(1, 5.0, 10.0), (2, 5.0005, 10.0)]))
-            .is_empty());
+        assert!(
+            reducer
+                .feed(frame(16, &[(1, 5.0, 10.0), (2, 5.0005, 10.0)]))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn touch_pinch_skips_zero_scale_after_distance_overflow() {
+        let mut reducer = TouchReducer::default();
+        reducer.feed(frame(0, &[(1, 0.0, 10.0), (2, 1.0e20, 10.0)]));
+        assert!(
+            reducer
+                .feed(frame(16, &[(1, 0.0, 10.0), (2, 10.0, 10.0)]))
+                .is_empty()
+        );
     }
 
     #[test]
     fn touch_non_finite_frame_is_ignored_without_losing_long_press_state() {
         let mut reducer = TouchReducer::default();
         reducer.feed(frame(0, &[(1, 3.0, 5.0)]));
-        assert!(reducer
-            .feed(frame(500, &[(1, f32::NAN, 5.0)]))
-            .is_empty());
+        assert!(reducer.feed(frame(500, &[(1, f32::NAN, 5.0)])).is_empty());
         assert_eq!(
             reducer.feed(frame(501, &[(1, 3.0, 5.0)])),
             [TouchGesture::LongPress { x: 3.0, y: 5.0 }]

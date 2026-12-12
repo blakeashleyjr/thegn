@@ -13,12 +13,18 @@ snapshot or replace its previous valid snapshot.
 
 ### Requirement: Pinch gestures avoid degenerate scales
 
-The shared touch reducer MUST NOT emit a pinch scale when the previous or
-current contact separation is at or below its small separation threshold.
+The shared touch reducer MUST NOT emit a zero or non-finite pinch scale. It
+MUST NOT emit a pinch scale when the previous or current contact separation is
+at or below its small separation threshold.
 
 #### Scenario: Contacts coincide during a pinch
 
 - **WHEN** two contacts reach zero or near-zero separation
+- **THEN** the reducer emits no pinch scale for that frame
+
+#### Scenario: Finite coordinates overflow the distance calculation
+
+- **WHEN** finite coordinates produce an infinite distance and a zero scale
 - **THEN** the reducer emits no pinch scale for that frame
 
 ### Requirement: Standalone input survives a run ending
