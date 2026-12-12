@@ -925,7 +925,7 @@ pub(crate) fn fork_command_for(
     stage: Option<&str>,
     native_session_id: &str,
 ) -> Result<String> {
-    if !thegn_core::harness::session_id_ok(native_session_id) {
+    if !thegn_core::harness::fork_session_id_ok(native_session_id) {
         bail!("invalid fork session id {native_session_id}");
     }
     let harness = harness_for_agent_stage(cfg, agent, stage)
@@ -1481,6 +1481,7 @@ mod tests {
                 .contains("configured for harness `codex`")
         );
         validate_fork_harness(&c, "worker", None, "codex").expect("matching native harness");
+        assert!(fork_command_for(&c, "worker", None, "--help").is_err());
     }
 
     #[test]

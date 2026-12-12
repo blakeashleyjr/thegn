@@ -294,12 +294,7 @@ fn plan_harness(
         .ok_or_else(|| ForkError::NativeSessionIdUnavailable {
             harness: harness_id.into(),
         })?;
-    checked_session_id(native_session_id)?;
-    // The id lands as a bare word after a vendor flag (`--resume <id>`,
-    // `fork <id>`), and `sh_quote` leaves `-`-led words unquoted. An id such as
-    // `--dangerously-skip-permissions` would be parsed by the harness as an
-    // option rather than as a session id.
-    if native_session_id.starts_with('-') {
+    if !harness::fork_session_id_ok(native_session_id) {
         return Err(ForkError::InvalidSessionId(native_session_id.into()));
     }
     let command = harness_command(harness_id, native_session_id)?;
