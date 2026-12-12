@@ -216,6 +216,14 @@ SHALL report the same classification without starting resident plugins.
 - **THEN** negotiation reports each contribution's real state and does not
   silently activate the reserved section
 
+#### Scenario: An unsupported mode or cadence does not claim a contribution slot
+
+- **WHEN** a contribution is rejected for its mode or cadence before a later
+  contribution with the same id, surface, or IssueProvider slot is negotiated
+- **THEN** the rejected contribution does not claim that id, surface, or slot,
+  so the later contribution is negotiated on its own merits; the loader still
+  refuses the plugin spec because it contains a rejected contribution
+
 ### Requirement: Contract inspection is side-effect free
 
 Version/support/scope inspection and `plugin check` SHALL validate manifests,

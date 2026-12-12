@@ -29,6 +29,11 @@ Plugin API v0.2 SHALL add a `RpcResponse` carrying `id` plus either `result` or 
 - **WHEN** the line `{"id":7,"result":{"ok":true}}` is decoded as a `Frame`
 - **THEN** it is a `Response` with id 7 and the given result
 
+#### Scenario: Null result decodes as a successful response
+
+- **WHEN** the line `{"id":7,"result":null}` is decoded as a `Frame`
+- **THEN** it is a successful `Response` with id 7 and a present null result
+
 #### Scenario: Legacy message line decodes
 
 - **WHEN** the line `{"method":"manifest"}` is decoded as a `Frame`

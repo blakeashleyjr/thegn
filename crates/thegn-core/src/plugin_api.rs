@@ -2103,10 +2103,13 @@ impl SurfaceCache {
         let view = if let Some((v, _)) = self.surfaces.get(surface) {
             let mut degraded_view = v.clone();
             let marker = Span::styled(" ⚠", StyleRole::Warning);
-            // A multi-row view renders `rows`, not `spans`: mark its last row so
-            // the degradation is visible in the effective content.
+            // Preserve the v0.2 compatibility row as well as the effective
+            // content of a multi-row view.
             match degraded_view.rows.last_mut() {
-                Some(row) => row.push(marker),
+                Some(row) => {
+                    row.push(marker.clone());
+                    degraded_view.spans.push(marker);
+                }
                 None => degraded_view.spans.push(marker),
             }
             degraded_view
@@ -4245,6 +4248,26 @@ timeout_secs = 5
         assert_eq!(degraded.text_content(), "one\ntwo ⚠");
         let rows = degraded.view.effective_rows();
         assert_eq!(rows.len(), 2);
+        assert_eq!(
+            degraded
+                .view
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>(),
+            "one ⚠"
+        );
+        assert_eq!(
+            degraded.view.spans.last().map(|span| span.role),
+            Some(StyleRole::Warning)
+        );
+        assert_eq!(
+            rows[1]
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>(),
+            "two ⚠"
+        );
         assert_eq!(
             rows[1].last().map(|span| span.role),
             Some(StyleRole::Warning)
