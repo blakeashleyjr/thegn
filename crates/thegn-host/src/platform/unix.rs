@@ -1752,3 +1752,43 @@ mod interrupt_guard_tests {
         assert!(!guard.fired());
     }
 }
+
+#[cfg(test)]
+mod host_provision_umask_tests {
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    const CHILD_ENV: &str = "THEGN_HOST_PROVISION_UMASK_CHILD";
+    const TEST_NAME: &str =
+        "platform::unix::host_provision_umask_tests::staging_modes_are_private_under_permissive_host_umask";
+
+    #[test]
+    fn staging_modes_are_private_under_permissive_host_umask() {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            crate::host_provision::assert_private_staging_modes_under_test_umask();
+            return;
+        }
+
+        let executable = std::env::current_exe().expect("test executable path");
+        let mut command = Command::new(executable);
+        command
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1");
+        // SAFETY: the pre-exec closure only invokes umask, which is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                // SAFETY: this changes only the child process's file-creation mask.
+                libc::umask(0);
+                Ok(())
+            });
+        }
+        let output = command.output().expect("run permissive-umask child");
+        assert!(
+            output.status.success(),
+            "status={} stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
