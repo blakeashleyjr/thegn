@@ -471,18 +471,13 @@ impl Editor for TemplateEditor {
 impl TemplateEditor {
     fn plan(&self, target: &EditorTarget) -> EditorLaunch {
         let target_path = target.path();
-        let path = target_path.to_string_lossy();
-        let command = self
-            .template
-            .replace("{path}", &util::sh_quote(&path))
-            .replace(
-                "{line}",
-                &target.line.map(|line| line.to_string()).unwrap_or_default(),
-            )
-            .replace(
-                "{col}",
-                &target.col.map(|col| col.to_string()).unwrap_or_default(),
-            );
+        let path = util::sh_quote(&target_path.to_string_lossy());
+        let line = target.line.map(|line| line.to_string()).unwrap_or_default();
+        let col = target.col.map(|col| col.to_string()).unwrap_or_default();
+        let command = render_template(
+            &self.template,
+            &[("{path}", &path), ("{line}", &line), ("{col}", &col)],
+        );
         EditorLaunch::shell("template", command, target, self.placement())
     }
 
@@ -496,6 +491,28 @@ impl TemplateEditor {
             },
         )
     }
+}
+
+/// Substitute every placeholder in one left-to-right pass, so a substituted
+/// value (a path holding a literal `{line}`) is never re-expanded.
+fn render_template(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    'scan: while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let tail = &rest[open..];
+        for (placeholder, value) in values {
+            if let Some(after) = tail.strip_prefix(placeholder) {
+                out.push_str(value);
+                rest = after;
+                continue 'scan;
+            }
+        }
+        out.push('{');
+        rest = &tail[1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 pub struct ProgramEditor {
@@ -794,6 +811,21 @@ mod tests {
         assert_eq!(launch.command, "myed --file /work/tree --at :");
         assert_eq!(launch.cwd, Path::new("/work/tree"));
         assert_eq!(launch.operation, EditorOperation::OpenDirectory);
+    }
+
+    #[test]
+    fn template_does_not_reexpand_placeholders_inside_the_path() {
+        let mut cfg = Config::default();
+        cfg.editor.command = "myed {path} +{line}:{col} {unknown} {".into();
+        let target =
+            EditorTarget::file("/work/tree", "gen/{line}-{col}.rs", Some(7), Some(3)).unwrap();
+        let launch = editor_with_env(&cfg, |_| None)
+            .open_target(&target)
+            .unwrap();
+        assert_eq!(
+            launch.command,
+            "myed '/work/tree/gen/{line}-{col}.rs' +7:3 {unknown} {"
+        );
     }
 
     #[test]
