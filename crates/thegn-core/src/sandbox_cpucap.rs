@@ -393,22 +393,34 @@ pub fn detected_scope_skipped_note() -> Option<&'static str> {
 /// The aggregate ceiling must be derived from the hardware, so it is idempotent
 /// no matter where the process that computes it happens to live.
 ///
-/// Linux answers from sysfs (`/sys/devices/system/cpu/possible`), then
-/// `/proc/cpuinfo`; anywhere else both reads simply fail and it falls back to
-/// `available_parallelism`, which is the best available answer off Linux (and
-/// where there is no cgroup to skew it). No `#[cfg]` is needed for that — a
-/// missing path is already the "not Linux" signal, and this file's cgroup probe
-/// reads `/proc` the same way.
+/// Linux answers from sysfs (`/sys/devices/system/cpu/online`, then
+/// `…/possible`), then `/proc/cpuinfo`; anywhere else every read simply fails
+/// and it falls back to `available_parallelism`, which is the best available
+/// answer off Linux (and where there is no cgroup to skew it). No `#[cfg]` is
+/// needed for that — a missing path is already the "not Linux" signal, and this
+/// file's cgroup probe reads `/proc` the same way.
+///
+/// `online` comes first because `possible` counts CPU *hotplug slots*, not
+/// CPUs: firmware and hypervisors routinely advertise far more than exist (a
+/// 4-vCPU VM reporting `0-63`), and `auto` then published a slice ceiling of
+/// dozens of cores that bounds nothing. `online` is the schedulable set and,
+/// like `possible`, is not clamped by any cgroup quota or affinity mask.
 pub fn physical_ncpu() -> usize {
-    if let Some(n) = std::fs::read_to_string("/sys/devices/system/cpu/possible")
-        .ok()
-        .as_deref()
-        .and_then(parse_cpu_possible)
-    {
-        return n;
+    physical_ncpu_from(&|path| std::fs::read_to_string(path).ok())
+}
+
+/// [`physical_ncpu`] over an injected file reader, so the source ladder is
+/// unit-testable without the host's own sysfs.
+fn physical_ncpu_from(read: &dyn Fn(&str) -> Option<String>) -> usize {
+    for mask in [
+        "/sys/devices/system/cpu/online",
+        "/sys/devices/system/cpu/possible",
+    ] {
+        if let Some(n) = read(mask).as_deref().and_then(parse_cpu_possible) {
+            return n;
+        }
     }
-    if let Some(n) = std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
+    if let Some(n) = read("/proc/cpuinfo")
         .as_deref()
         .and_then(parse_cpuinfo_processors)
     {
@@ -487,13 +499,17 @@ fn cgroup_in_thegn_slice(cgroup: &str) -> bool {
 /// Translate a "cores" value (`"2"`, `"1.5"`, `"0.5"`) into a systemd
 /// `CPUQuota` percent (`"200%"`, `"150%"`, `"50%"`). `None` on non-positive or
 /// unparseable input, so junk config silently means "no cap" rather than a
-/// malformed unit property.
+/// malformed unit property — and also when the value rounds to `0%`
+/// (`"0.004"`): systemd rejects `CPUQuota=0%` ("CPU quota too small"), which
+/// would fail the whole `systemd-run` (the pane never spawns) or void the
+/// whole `set-property` transaction for the slice.
 fn cpu_cores_to_percent(cores: &str) -> Option<String> {
     let cores: f64 = cores.trim().parse().ok()?;
     if !cores.is_finite() || cores <= 0.0 {
         return None;
     }
-    Some(format!("{}%", (cores * 100.0).round() as i64))
+    let percent = (cores * 100.0).round() as i64;
+    (percent > 0).then(|| format!("{percent}%"))
 }
 
 /// Resolve `[sandbox.limits] cpu_total` into an aggregate `CPUQuota` percent for
@@ -1075,16 +1091,52 @@ fn background_scope_usable() -> bool {
     current_scope_bus_env().is_some_and(|bus_env| background_scope_usable_with_env(&bus_env))
 }
 
+/// Memoized per bus environment: the verdict is cached for each distinct
+/// `ScopeBusEnv` this process has probed, so [`warm_scope_probe`] really does
+/// leave the answer for every later control-API `sessions.open` (which wraps on
+/// an async worker), instead of every wrap spawning a fresh `systemd-run`.
 fn background_scope_usable_with_env(bus_env: &ScopeBusEnv) -> bool {
-    let mut command = std::process::Command::new("env");
+    static VERDICTS: OnceLock<std::sync::Mutex<Vec<(ScopeBusEnv, bool)>>> = OnceLock::new();
+    memoized_scope_probe(
+        VERDICTS.get_or_init(Default::default),
+        bus_env,
+        &probe_scope_with_env,
+    )
+}
+
+/// Return the cached verdict for `bus_env`, or run `probe` once and cache it.
+/// The lock is held across the probe so concurrent first callers share one
+/// spawn rather than racing their own.
+fn memoized_scope_probe(
+    cache: &std::sync::Mutex<Vec<(ScopeBusEnv, bool)>>,
+    bus_env: &ScopeBusEnv,
+    probe: &dyn Fn(&ScopeBusEnv) -> bool,
+) -> bool {
+    let mut verdicts = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, usable)) = verdicts.iter().find(|(env, _)| env == bus_env) {
+        return *usable;
+    }
+    let usable = probe(bus_env);
+    verdicts.push((bus_env.clone(), usable));
+    usable
+}
+
+/// Upper bound on the scope probe: a wedged user manager must not hang the
+/// caller (the probe has run inline on async workers) forever.
+const SCOPE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn probe_scope_with_env(bus_env: &ScopeBusEnv) -> bool {
+    let mut argv = vec!["env".to_string()];
     if let Some(runtime_dir) = &bus_env.runtime_dir {
-        command.arg(format!("XDG_RUNTIME_DIR={runtime_dir}"));
+        argv.push(format!("XDG_RUNTIME_DIR={runtime_dir}"));
     }
     if let Some(bus_address) = &bus_env.bus_address {
-        command.arg(format!("DBUS_SESSION_BUS_ADDRESS={bus_address}"));
+        argv.push(format!("DBUS_SESSION_BUS_ADDRESS={bus_address}"));
     }
-    command
-        .args([
+    argv.extend(
+        [
             "systemd-run",
             "--user",
             "--scope",
@@ -1095,11 +1147,10 @@ fn background_scope_usable_with_env(bus_env: &ScopeBusEnv) -> bool {
             "--unsetenv=DBUS_SESSION_BUS_ADDRESS",
             "--",
             "true",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    command.status().map(|s| s.success()).unwrap_or(false)
+        ]
+        .map(String::from),
+    );
+    crate::sandbox::status_with_timeout(&argv, SCOPE_PROBE_TIMEOUT).unwrap_or(false)
 }
 
 /// Wrap a thegn-spawned **background job** — the merge-queue gate, an agent
@@ -2709,6 +2760,82 @@ mod tests {
         assert_eq!(parse_cpu_possible("0-"), None);
         assert_eq!(parse_cpu_possible("3-1"), None);
         assert_eq!(parse_cpu_possible("0-2,"), None);
+    }
+
+    #[test]
+    fn physical_ncpu_prefers_online_over_hotplug_slots() {
+        // A 4-vCPU VM whose firmware advertises 64 hotplug slots: `possible`
+        // read 64 and `auto` published a 6200% ceiling on a 4-core box.
+        let read = |path: &str| match path {
+            "/sys/devices/system/cpu/online" => Some("0-3\n".to_string()),
+            "/sys/devices/system/cpu/possible" => Some("0-63\n".to_string()),
+            _ => None,
+        };
+        assert_eq!(physical_ncpu_from(&read), 4);
+        // Without `online`, the older sources still answer.
+        let possible_only =
+            |path: &str| (path == "/sys/devices/system/cpu/possible").then(|| "0-7".to_string());
+        assert_eq!(physical_ncpu_from(&possible_only), 8);
+        let cpuinfo_only = |path: &str| {
+            (path == "/proc/cpuinfo").then(|| "processor\t: 0\nprocessor\t: 1\n".to_string())
+        };
+        assert_eq!(physical_ncpu_from(&cpuinfo_only), 2);
+    }
+
+    #[test]
+    fn sub_percent_core_values_never_emit_a_zero_quota() {
+        // systemd rejects `CPUQuota=0%`; one would fail the pane's
+        // `systemd-run` outright, or void the slice's whole set-property.
+        assert_eq!(cpu_cores_to_percent("0.004"), None);
+        assert_eq!(cpu_cores_to_percent("0.001"), None);
+        assert_eq!(resolve_cpu_total("0.001", 8), None);
+        assert_eq!(cpu_cores_to_percent("0.005").as_deref(), Some("1%"));
+        let l = limits(Some("0.001"), None, Some("off"));
+        let argv = vec!["sh".to_string()];
+        let out = cap_prefix(
+            Backend::None,
+            true,
+            &l,
+            argv.clone(),
+            CpuCap::ScopeHard,
+            CapRole::Pane,
+        );
+        assert!(!out.iter().any(|w| w.starts_with("CPUQuota=")), "{out:?}");
+        assert!(systemd_cap_args(&l).iter().all(|w| w != "CPUQuota=0%"));
+    }
+
+    #[test]
+    fn scope_probe_runs_once_per_bus_environment() {
+        // `warm_scope_probe` promises later control-API wraps find the verdict
+        // cached; uncached, every `sessions.open` spawned `systemd-run` on an
+        // async worker.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = std::sync::Mutex::new(Vec::new());
+        let calls = AtomicUsize::new(0);
+        let probe = |_: &ScopeBusEnv| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            true
+        };
+        let a = ScopeBusEnv {
+            runtime_dir: Some("/run/user/1000".into()),
+            bus_address: None,
+        };
+        let b = ScopeBusEnv {
+            runtime_dir: Some("/run/user/1001".into()),
+            bus_address: None,
+        };
+        assert!(memoized_scope_probe(&cache, &a, &probe));
+        assert!(memoized_scope_probe(&cache, &a, &probe));
+        assert!(memoized_scope_probe(&cache, &a, &probe));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // A different bus environment is a different question.
+        assert!(memoized_scope_probe(&cache, &b, &probe));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // A negative verdict is cached too.
+        let never = |_: &ScopeBusEnv| false;
+        let cache = std::sync::Mutex::new(Vec::new());
+        assert!(!memoized_scope_probe(&cache, &a, &never));
+        assert!(!memoized_scope_probe(&cache, &a, &probe));
     }
 
     #[test]
