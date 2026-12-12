@@ -35,6 +35,13 @@ A worktree `.env` SHALL load only when explicitly opted in and allowlisted by co
 - **WHEN** an allowlisted `.env` defines `FOO` and `SECRET_KEY`
 - **THEN** `FOO` fills only an unset gap and `SECRET_KEY` is filtered out
 
+#### Scenario: A .env that is not a small regular file is skipped
+
+- **WHEN** the worktree `.env` is a FIFO, a device (directly or through a
+  symlink), or larger than 1 MiB
+- **THEN** it is not read past that check, contributes no keys, and the
+  launch does not block
+
 ### Requirement: Secrets resolve at launch and are never persisted
 
 Bundle values referencing a secret resolver SHALL be resolved at launch time off the event loop and MUST NOT be persisted to config, DB, or logs; a resolver failure MUST degrade (warn + skip the key) without blocking the spawn.
