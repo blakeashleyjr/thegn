@@ -47,14 +47,17 @@ pub(crate) fn delete_worktree_cache_rows(db: &Db, wt: &str) -> Result<()> {
         None
     };
     let conn = tx.as_deref().unwrap_or(base_conn);
-    let prefix = if wt.ends_with('/') {
-        wt.to_string()
-    } else {
-        format!("{wt}/")
-    };
+    // Normalize a trailing separator so `/wt/a/` and `/wt/a` scope the same
+    // descendants: the range end must be built from the same stem as the
+    // prefix, or `/wt/a/` would yield the empty range [`/wt/a/`, `/wt/a/0`).
+    let stem = wt.trim_end_matches('/');
+    let prefix = format!("{stem}/");
     // '/' sorts immediately before '0', so this range includes descendants
     // while excluding sibling prefixes such as `/wt/a2`.
-    let prefix_end = format!("{wt}0");
+    let prefix_end = format!("{stem}0");
+    // An empty (or all-`/`) key has no descendants of its own: its range
+    // would be [`/`, `0`), i.e. every absolute path in the semantic index.
+    let scope_descendants = !stem.is_empty();
     let has_glyph_cache = table_exists(conn, "glyph_cache")?;
     for table in [
         "worktree_disk",
@@ -87,9 +90,9 @@ pub(crate) fn delete_worktree_cache_rows(db: &Db, wt: &str) -> Result<()> {
     let entity_ids = {
         let mut stmt = conn.prepare(
             "SELECT id FROM sem_entity
-             WHERE file=?1 OR (file>=?2 AND file<?3)",
+             WHERE file=?1 OR (?4 AND file>=?2 AND file<?3)",
         )?;
-        let rows = stmt.query_map(params![wt, prefix, prefix_end], |row| {
+        let rows = stmt.query_map(params![wt, prefix, prefix_end, scope_descendants], |row| {
             row.get::<_, String>(0)
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -347,15 +350,14 @@ impl WorkspaceStore for Db {
 
     /// Whether thegn already knows this repo (registered, or in recents).
     fn is_known_repo(&self, repo_path: &str) -> Result<bool> {
-        let found: i64 = self
-            .conn()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM workspaces WHERE repo_path=?1)
-                     OR EXISTS(SELECT 1 FROM repos WHERE path=?1)",
-                params![repo_path],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        // A failed read propagates: callers such as `thegn wt reopen` would
+        // otherwise misreport a DB error as "repo is not registered".
+        let found: i64 = self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspaces WHERE repo_path=?1)
+                 OR EXISTS(SELECT 1 FROM repos WHERE path=?1)",
+            params![repo_path],
+            |r| r.get(0),
+        )?;
         Ok(found != 0)
     }
 
@@ -606,15 +608,19 @@ impl WorkspaceStore for Db {
 
     /// The recorded agent for a worktree (for `pick-agent --resume` on restart).
     fn worktree_agent(&self, worktree: &str) -> Result<Option<String>> {
+        // No row, a NULL agent (a minimal row from `set_worktree_env`) and an
+        // empty agent all read as "none"; a real DB error propagates instead
+        // of masquerading as "no remembered agent".
         let r = self
             .conn()
             .query_row(
                 "SELECT agent FROM worktrees WHERE worktree=?1",
                 params![worktree],
-                |r| r.get::<_, String>(0),
+                |r| r.get::<_, Option<String>>(0),
             )
-            .ok()
-            .filter(|s: &String| !s.is_empty());
+            .optional()?
+            .flatten()
+            .filter(|s| !s.is_empty());
         Ok(r)
     }
 
@@ -3480,5 +3486,93 @@ mod tests {
         let db = Db::open_memory().unwrap();
         assert_eq!(db.repo_slug_lookup("/unknown").unwrap(), None);
         assert!(db.repo_slug_rows().unwrap().is_empty());
+    }
+
+    fn hunt_entity(id: &str, file: &str) -> crate::store::SemEntityRow {
+        crate::store::SemEntityRow {
+            id: id.to_string(),
+            file: file.to_string(),
+            name: "f".to_string(),
+            kind: crate::semantic::EntityKind::Function,
+            start_line: 1,
+            end_line: 1,
+            source_hash: "hash".to_string(),
+        }
+    }
+
+    fn hunt_entity_ids(db: &Db) -> Vec<String> {
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT id FROM sem_entity ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn cache_cascade_with_trailing_slash_key_reaches_descendants() {
+        use crate::store::SemanticStore;
+
+        let db = Db::open_memory().unwrap();
+        db.upsert_entity(&hunt_entity("child", "/wt/a/src/a.rs"))
+            .unwrap();
+        db.upsert_entity(&hunt_entity("sibling", "/wt/a2/src/b.rs"))
+            .unwrap();
+
+        super::delete_worktree_cache_rows(&db, "/wt/a/").unwrap();
+
+        assert_eq!(hunt_entity_ids(&db), vec!["sibling".to_string()]);
+    }
+
+    #[test]
+    fn cache_cascade_with_empty_key_keeps_unrelated_semantic_rows() {
+        use crate::store::SemanticStore;
+
+        let db = Db::open_memory().unwrap();
+        db.upsert_entity(&hunt_entity("a", "/wt/a/src/a.rs"))
+            .unwrap();
+        db.upsert_entity(&hunt_entity("b", "/other/b.rs")).unwrap();
+
+        super::delete_worktree_cache_rows(&db, "").unwrap();
+        super::delete_worktree_cache_rows(&db, "/").unwrap();
+
+        assert_eq!(hunt_entity_ids(&db), vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn is_known_repo_surfaces_read_errors() {
+        use crate::store::WorkspaceStore;
+
+        let db = Db::open_memory().unwrap();
+        db.touch_repo("/r", "r").unwrap();
+        assert!(db.is_known_repo("/r").unwrap());
+        db.conn().execute_batch("DROP TABLE repos").unwrap();
+
+        assert!(db.is_known_repo("/r").is_err());
+    }
+
+    #[test]
+    fn worktree_agent_surfaces_read_errors_but_reads_null_as_none() {
+        use crate::store::WorkspaceStore;
+
+        let db = Db::open_memory().unwrap();
+        // A minimal env-pin row leaves `agent` NULL: that is "no agent".
+        db.set_worktree_env("/wt/new", "dev").unwrap();
+        assert_eq!(db.worktree_agent("/wt/new").unwrap(), None);
+        assert_eq!(db.worktree_agent("/wt/missing").unwrap(), None);
+        db.put_worktree("tab", "/repo", "/wt/a", "feat", None, None)
+            .unwrap();
+        db.set_worktree_agent("/wt/a", "claude").unwrap();
+        assert_eq!(
+            db.worktree_agent("/wt/a").unwrap().as_deref(),
+            Some("claude")
+        );
+
+        db.conn()
+            .execute_batch("ALTER TABLE worktrees RENAME COLUMN agent TO agent_gone")
+            .unwrap();
+        assert!(db.worktree_agent("/wt/a").is_err());
     }
 }
