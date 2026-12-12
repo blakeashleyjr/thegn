@@ -531,6 +531,9 @@ fn transform_hunk_lines(
     let mut pending: Vec<PatchLine> = Vec::new();
     let mut saw_dropped_new_side = false;
     let mut prev_dropped = false;
+    // The previous body line was pushed straight to `out` (so it is
+    // `out.last()`), rather than buffered in `pending` or dropped.
+    let mut prev_in_out = false;
 
     for (li, line) in hunk.lines.iter().enumerate() {
         match line.kind {
@@ -538,10 +541,23 @@ fn transform_hunk_lines(
                 out.append(&mut pending);
                 saw_dropped_new_side = false;
                 prev_dropped = false;
+                prev_in_out = true;
                 out.push(line.clone());
             }
             LineKind::NoNewlineOld | LineKind::NoNewlineNew => {
                 if !prev_dropped {
+                    // The marker binds to the line right before it. When that
+                    // line is a kept addition and converted context is still
+                    // buffered, flush the context BEFORE the addition: after
+                    // it, the marker would re-bind to the context line and
+                    // strip that line's newline.
+                    if prev_in_out
+                        && !pending.is_empty()
+                        && let Some(owner) = out.pop_if(|l| l.kind == LineKind::Add)
+                    {
+                        out.append(&mut pending);
+                        out.push(owner);
+                    }
                     out.append(&mut pending);
                     out.push(line.clone());
                 }
@@ -556,21 +572,81 @@ fn transform_hunk_lines(
                     }
                     out.push(line.clone());
                     prev_dropped = false;
+                    prev_in_out = true;
                 } else if old_side {
                     pending.push(PatchLine {
                         kind: LineKind::Context,
                         text: line.text.clone(),
                     });
                     prev_dropped = false;
+                    prev_in_out = false;
                 } else {
                     saw_dropped_new_side = true;
                     prev_dropped = true;
+                    prev_in_out = false;
                 }
             }
         }
     }
     out.append(&mut pending);
+    repair_eof_markers(&mut out);
     out
+}
+
+/// Keep every `\ No newline at end of file` marker on the LAST line of the
+/// side(s) it describes. A partial selection can leave more lines after a
+/// marked line (e.g. staging only `+b` after an unselected `-a` that had no
+/// trailing newline), and `git apply` then glues the next line onto it
+/// (`a` + `b` → `ab`) instead of rejecting the patch.
+///
+/// - A marked context line followed by lines on only one side is split into
+///   `-t`/`+t` so the side that continues gains its newline.
+/// - A marked context line followed by lines on both sides, and a marked
+///   `-`/`+` line followed by more lines on its own side, loses the marker:
+///   that line is no longer the last one of its side.
+fn repair_eof_markers(out: &mut Vec<PatchLine>) {
+    let mut i = 1;
+    while i < out.len() {
+        if !matches!(out[i].kind, LineKind::NoNewlineOld | LineKind::NoNewlineNew) {
+            i += 1;
+            continue;
+        }
+        let later = &out[i + 1..];
+        let old_more = later
+            .iter()
+            .any(|l| matches!(l.kind, LineKind::Context | LineKind::Del));
+        let new_more = later
+            .iter()
+            .any(|l| matches!(l.kind, LineKind::Context | LineKind::Add));
+        let owner = out[i - 1].clone();
+        let add = PatchLine {
+            kind: LineKind::Add,
+            text: owner.text.clone(),
+        };
+        match (owner.kind, old_more, new_more) {
+            (LineKind::Context, true, true)
+            | (LineKind::Del, true, _)
+            | (LineKind::Add, _, true) => {
+                out.remove(i);
+                continue;
+            }
+            (LineKind::Context, false, true) => {
+                // Old side ends here; the new side keeps going.
+                out[i - 1].kind = LineKind::Del;
+                out[i].kind = LineKind::NoNewlineOld;
+                out.insert(i + 1, add);
+                i += 2;
+            }
+            (LineKind::Context, true, false) => {
+                // New side ends here; the old side keeps going.
+                out[i - 1].kind = LineKind::Del;
+                out[i].kind = LineKind::NoNewlineNew;
+                out.insert(i, add);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
 }
 
 /// Count body lines of the given kinds.
@@ -1747,11 +1823,14 @@ mod tests {
     }
 
     #[test]
-    fn no_eol_marker_dropped_with_unselected_add() {
+    fn no_eol_converted_del_before_selected_add_gains_newline() {
         let files = parse_patch(&no_eol_fixture());
-        // Forward, select only the add: the del converts to context and its
-        // marker survives attached to the kept line (git-verified: this exact
-        // patch is accepted by `git apply --cached`).
+        // Forward, select only the add. The unselected `-old` cannot become
+        // plain context with its marker: `git apply --cached` accepts
+        // ` old` + `\ No newline` + `+new` and stages `first\noldnew`. The
+        // old side still ends without a newline, but the new side continues,
+        // so `old` is re-emitted as `-old`/`+old` (git-verified: stages
+        // `first\nold\nnew`).
         let out = transform(&files[0], &sel(&[(0, 3)]), false).unwrap();
         let expected = d(&[
             "diff --git a/n.txt b/n.txt",
@@ -1759,10 +1838,95 @@ mod tests {
             "+++ b/n.txt",
             "@@ -1,2 +1,3 @@",
             " first",
-            " old",
+            "-old",
             "\\ No newline at end of file",
+            "+old",
             "+new",
             "\\ No newline at end of file",
+        ]);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn no_eol_staging_an_append_keeps_the_last_line_whole() {
+        // `a⍉` → `a\nb\n`: git emits `-a ⍉ +a +b`. Staging only `+b` used to
+        // produce ` a ⍉ +b`, which `git apply --cached` turns into `ab\n`.
+        let files = parse_patch(&d(&[
+            "diff --git a/f b/f",
+            "--- a/f",
+            "+++ b/f",
+            "@@ -1 +1,2 @@",
+            "-a",
+            "\\ No newline at end of file",
+            "+a",
+            "+b",
+        ]));
+        let out = transform(&files[0], &sel(&[(0, 3)]), false).unwrap();
+        let expected = d(&[
+            "diff --git a/f b/f",
+            "--- a/f",
+            "+++ b/f",
+            "@@ -1,1 +1,2 @@",
+            "-a",
+            "\\ No newline at end of file",
+            "+a",
+            "+b",
+        ]);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn no_eol_marker_stays_on_its_selected_add() {
+        // `a\n` → `A⍉`: git emits `-a +A ⍉`. Staging only `+A` used to put
+        // the converted ` a` between `+A` and its marker, so the marker
+        // re-bound to ` a` and `git apply --cached` staged `A\na` (newline
+        // stripped from the untouched line). Context now flushes first.
+        let files = parse_patch(&d(&[
+            "diff --git a/f b/f",
+            "--- a/f",
+            "+++ b/f",
+            "@@ -1 +1 @@",
+            "-a",
+            "+A",
+            "\\ No newline at end of file",
+        ]));
+        let out = transform(&files[0], &sel(&[(0, 1)]), false).unwrap();
+        let expected = d(&[
+            "diff --git a/f b/f",
+            "--- a/f",
+            "+++ b/f",
+            "@@ -1,1 +1,2 @@",
+            " a",
+            "+A",
+            "\\ No newline at end of file",
+        ]);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn no_eol_reverse_selected_del_followed_by_context_loses_marker() {
+        // HEAD `a⍉`, index `a\nb\n`. Unstaging only `-a` used to emit
+        // `-a ⍉  a  b`, which `git apply --cached --reverse` turns into
+        // `aa\nb\n`. The restored `a` is no longer the old side's last line.
+        let files = parse_patch(&d(&[
+            "diff --git a/f b/f",
+            "--- a/f",
+            "+++ b/f",
+            "@@ -1 +1,2 @@",
+            "-a",
+            "\\ No newline at end of file",
+            "+a",
+            "+b",
+        ]));
+        let out = transform(&files[0], &sel(&[(0, 0)]), true).unwrap();
+        let expected = d(&[
+            "diff --git a/f b/f",
+            "--- a/f",
+            "+++ b/f",
+            "@@ -1,3 +1,2 @@",
+            "-a",
+            " a",
+            " b",
         ]);
         assert_eq!(out, expected);
     }
@@ -1788,8 +1952,11 @@ mod tests {
     #[test]
     fn no_eol_reverse_add_converted_to_context_keeps_marker() {
         let files = parse_patch(&no_eol_fixture());
-        // Reverse, select only the del: the add converts to context, its
-        // marker stays bound to it (git-verified accept).
+        // Reverse, select only the del: the add converts to context and its
+        // marker stays bound to it. The restored `-old` is no longer the old
+        // side's last line, so its marker goes (keeping it made
+        // `git apply --cached --reverse` produce `first\noldnew`; this output
+        // is git-verified to produce `first\nold\nnew`).
         let out = transform(&files[0], &sel(&[(0, 1)]), true).unwrap();
         let expected = d(&[
             "diff --git a/n.txt b/n.txt",
@@ -1798,7 +1965,6 @@ mod tests {
             "@@ -1,3 +1,2 @@",
             " first",
             "-old",
-            "\\ No newline at end of file",
             " new",
             "\\ No newline at end of file",
         ]);

@@ -66,7 +66,9 @@ impl std::error::Error for ParseError {}
 /// `[a, b]` list on the key line (a bare scalar — `after: chunk-1` — is read
 /// as that one item). Unknown keys are ignored, along with any `- item` lines
 /// they carry (forward compatibility: the architect may annotate chunks with
-/// keys thegn does not know yet). A file with no opening `---` parses as an
+/// keys thegn does not know yet). `#` starts a comment, either on its own
+/// line or after whitespace on a value line; comment lines do not end a block
+/// list. A file with no opening `---` parses as an
 /// all-empty [`ChunkScope`] — never an error, because the gate is opt-in.
 ///
 /// Errors (each naming the line):
@@ -109,13 +111,16 @@ pub fn parse_frontmatter(md: &str) -> Result<ChunkScope, ParseError> {
         if trimmed == "---" {
             return Ok(scope);
         }
-        if trimmed.is_empty() {
+        // Blank lines and `#` comment lines are skipped without ending the
+        // current block list: a comment between `files:` and its items must
+        // not silently drop the items (and with them the whole gate).
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         // A list item: `- item` (any indentation). It belongs to the key
         // above it; under an unknown key it is skipped with the key.
         if let Some(rest) = trimmed.strip_prefix('-') {
-            let item = rest.trim();
+            let item = strip_comment(rest);
             if let (Some(key), false) = (current, item.is_empty()) {
                 let list = match key {
                     Key::Files => &mut scope.files,
@@ -144,7 +149,7 @@ pub fn parse_frontmatter(md: &str) -> Result<ChunkScope, ParseError> {
             continue;
         };
         let key = key.trim();
-        let value = value.trim();
+        let value = strip_comment(value);
         current = match key {
             "files" => Some(Key::Files),
             "overlaps" => Some(Key::Overlaps),
@@ -229,6 +234,18 @@ pub fn parse_frontmatter(md: &str) -> Result<ChunkScope, ParseError> {
         line: 1,
         message: "frontmatter block opens with `---` but is never closed".to_string(),
     })
+}
+
+/// Drop a trailing YAML-style comment: a `#` at the start of the value or
+/// preceded by whitespace ends it (`src/a.rs  # owner` → `src/a.rs`). A `#`
+/// inside a word (`issue#12`) is kept. Without this the comment text became
+/// part of a `files:` path that then never matched a sibling's scope.
+fn strip_comment(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    let cut = (0..bytes.len())
+        .find(|&i| bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
+        .unwrap_or(bytes.len());
+    value[..cut].trim()
 }
 
 const MAX_PATTERNS: usize = 64;
@@ -806,6 +823,29 @@ mod tests {
     fn unsupported_colon_in_a_file_path_is_rejected() {
         let md = "---\nfiles:\n  - crates/_a:b.rs\n---\n";
         assert!(parse_frontmatter(md).is_err());
+    }
+
+    #[test]
+    fn comments_neither_end_a_block_list_nor_leak_into_paths() {
+        // A comment line inside the block used to end it, so the items after
+        // it were dropped and the chunk silently opted out of the gate.
+        let md = "---\nfiles:\n  # core\n  - src/a.rs  # owner: alice\n  # note: tests\n  - tests/a.rs\nafter: chunk-1 # first\noverlaps: [chunk-2] # legacy\n---\n";
+        let scope = parse_frontmatter(md).unwrap();
+        assert_eq!(scope.files, s(&["src/a.rs", "tests/a.rs"]));
+        assert_eq!(scope.after, s(&["chunk-1"]));
+        assert_eq!(scope.overlaps, s(&["chunk-2"]));
+        // And the parsed scope really collides with a sibling owning src/a.rs.
+        assert!(matches!(
+            verdict(&scope, &[active(1, "chunk-9", &["src/a.rs"])], &done(&[])),
+            ScopeVerdict::Conflict { .. }
+        ));
+        // A `#` inside a word is not a comment.
+        assert_eq!(
+            parse_frontmatter("---\nafter: [issue#12]\n---\n")
+                .unwrap()
+                .after,
+            s(&["issue#12"])
+        );
     }
 
     #[test]
