@@ -614,6 +614,18 @@
       "summary": "A versioned proxy-backed registry remains distinct from shipped embedded skills."
     },
     {
+      "change": "add-smolvm-backend",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-2090",
+          "project": "Cross-Platform Support & Verification"
+        }
+      ],
+      "summary": "smolvm remains unverified because this Linux host has no KVM and its launcher cannot execute; live Linux and Mac evidence gates the shipped definition."
+    },
+    {
       "change": "add-sqlite-attempt-recovery",
       "lifecycle": "active",
       "disposition": "residual-split",

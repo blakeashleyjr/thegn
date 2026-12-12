@@ -686,6 +686,13 @@
       ]
     },
     {
+      "issue": "THE-2090",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "add-smolvm-backend"
+      ]
+    },
+    {
       "issue": "THE-2099",
       "project": "Sandbox & Remote 05: macOS",
       "changes": [
