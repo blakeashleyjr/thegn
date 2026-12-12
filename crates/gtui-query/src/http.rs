@@ -1,6 +1,7 @@
 use gtui_core::datasource::QueryError;
 
 pub(crate) const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const ERROR_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
 pub(crate) async fn read_limited(
     mut response: reqwest::Response,
@@ -30,29 +31,43 @@ pub(crate) async fn read_limited(
     String::from_utf8(body).map_err(|e| QueryError::Syntax(e.to_string()))
 }
 
-/// Map a non-success HTTP response to a typed error, surfacing the server's
-/// own `{"status":"error","error":"..."}` message (Prometheus and Loki both
-/// send one with 4xx) instead of only the status code. 400/422 are query
-/// errors ([`QueryError::Syntax`]); everything else stays a network error.
+/// Map a non-success HTTP response to a typed error. Only query failures get a
+/// short, bounded diagnostic read; status-only failures return immediately.
 pub(crate) async fn status_error(response: reqwest::Response, label: &str) -> QueryError {
     let status = response.status();
-    let detail = match read_limited(response, label).await {
-        Ok(body) => error_message(&body),
-        Err(_) => None,
-    };
-    if matches!(status.as_u16(), 400 | 422)
-        && let Some(message) = &detail
-    {
-        return QueryError::Syntax(message.clone());
+    if matches!(status.as_u16(), 401 | 403) {
+        return QueryError::Auth(format!("{label} HTTP status {status}"));
     }
-    match detail {
-        Some(message) => QueryError::Network(format!("{label} HTTP status {status}: {message}")),
-        None => QueryError::Network(format!("{label} HTTP status {status}")),
+
+    if matches!(status.as_u16(), 400 | 422) {
+        let detail =
+            match tokio::time::timeout(ERROR_BODY_TIMEOUT, read_limited(response, label)).await {
+                Ok(Ok(body)) => body_diagnostic(&body),
+                _ => None,
+            };
+        if let Some((category, message)) = detail {
+            return match (status.as_u16(), category.as_deref()) {
+                (400, Some("bad_data" | "parse")) | (400, None) => {
+                    QueryError::Syntax(message)
+                }
+                _ => QueryError::Other(format!("{label} HTTP status {status}: {message}")),
+            };
+        }
     }
+
+    QueryError::Network(format!("{label} HTTP status {status}"))
 }
 
-fn error_message(body: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    let message = value.get("error")?.as_str()?.trim();
-    (!message.is_empty()).then(|| message.chars().take(500).collect())
+fn body_diagnostic(body: &str) -> Option<(Option<String>, String)> {
+    let message = if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        let message = value.get("error")?.as_str()?;
+        let category = value
+            .get("errorType")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        (category, message.trim().to_owned())
+    } else {
+        (None, body.trim().to_owned())
+    };
+    (!message.1.is_empty()).then(|| (message.0, message.1.chars().take(500).collect()))
 }

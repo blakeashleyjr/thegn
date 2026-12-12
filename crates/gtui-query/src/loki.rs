@@ -1,5 +1,5 @@
 //! `LokiSource` — queries a Loki HTTP API (`/loki/api/v1/query_range`) and parses
-//! the JSON with [`crate::loki_parser::parse_loki_response`]. Runs on the query
+//! the JSON with `crate::loki_parser::parse_loki_response`. Runs on the query
 //! engine's tokio task (never the UI thread).
 
 use std::future::Future;
@@ -155,5 +155,43 @@ mod tests {
         assert!(matches!(error, QueryError::Network(_)));
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn bad_logql_plain_text_error_is_reported_as_syntax() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 512];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&chunk[..count]);
+            }
+            let body = b"parse error at line 1, col 11: syntax error: unexpected EOF";
+            let head = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+        });
+
+        let source = LokiSource::new(format!("http://{address}"), "");
+        let now = Utc::now();
+        let error = source
+            .query(vec![Query {
+                ref_id: "A".into(),
+                expr: "{app=\"foo\"".into(),
+                time_range: gtui_core::datasource::TimeRange { from: now, to: now },
+            }])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, QueryError::Syntax(message) if message.contains("unexpected EOF")));
+        server.await.unwrap();
     }
 }

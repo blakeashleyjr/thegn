@@ -28,6 +28,13 @@ Data sources are the backend abstraction behind every Observe query. Each implem
 
 - **WHEN** a source returns 401/403
 - **THEN** the error is classified as auth, not a generic failure
+- **AND** the diagnostic contains the HTTP status without exposing the response body
+
+#### Scenario: Query failure preserves a bounded backend diagnostic
+
+- **WHEN** Prometheus or Loki returns HTTP 400/422 with a query diagnostic
+- **THEN** the diagnostic is retained for the user, with parse failures classified as syntax errors and execution failures classified separately
+- **AND** reading the optional diagnostic is bounded so status-only failures do not wait for an open response body
 
 ### Requirement: Built-in sources
 

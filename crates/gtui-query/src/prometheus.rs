@@ -175,6 +175,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execution_error_is_not_classified_as_syntax() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 512];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&chunk[..count]);
+            }
+            let body =
+                r#"{"status":"error","errorType":"execution","error":"query execution failed"}"#;
+            let head = format!(
+                "HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+        });
+        let source = PrometheusSource::new(format!("http://{address}"), "");
+        let now = Utc::now();
+        let error = source
+            .query(vec![Query {
+                ref_id: "A".into(),
+                expr: "valid_but_fails_during_evaluation".into(),
+                time_range: gtui_core::datasource::TimeRange { from: now, to: now },
+            }])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, QueryError::Other(message)
+            if message.contains("query execution failed")));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn auth_failure_is_classified_without_exposing_response_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 512];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&chunk[..count]);
+            }
+            let body = r#"{"error":"secret authentication detail"}"#;
+            let head = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+        });
+        let source = PrometheusSource::new(format!("http://{address}"), "");
+        let now = Utc::now();
+        let error = source
+            .query(vec![Query {
+                ref_id: "A".into(),
+                expr: "up".into(),
+                time_range: gtui_core::datasource::TimeRange { from: now, to: now },
+            }])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, QueryError::Auth(message)
+            if message.contains("401") && !message.contains("secret")));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_only_failure_does_not_wait_for_an_open_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 512];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&chunk[..count]);
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let source = PrometheusSource::with_timeouts(
+            format!("http://{address}"),
+            "",
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(10),
+        );
+        let now = Utc::now();
+        let started = tokio::time::Instant::now();
+        let error = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            source.query(vec![Query {
+                ref_id: "A".into(),
+                expr: "up".into(),
+                time_range: gtui_core::datasource::TimeRange { from: now, to: now },
+            }]),
+        )
+        .await
+        .expect("status-only failure waited for the response body")
+        .unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        assert!(matches!(error, QueryError::Network(message) if message.contains("503")));
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
     async fn response_content_length_over_four_mib_is_rejected() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

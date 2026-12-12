@@ -25,8 +25,8 @@ pub struct LokiResult {
 }
 
 /// One `[timestamp, line]` entry. Loki 3 may append a third element
-/// (structured metadata); extra elements are ignored rather than failing the
-/// whole response.
+/// (structured metadata) when `categorize-labels` response encoding is enabled;
+/// extra elements are ignored rather than failing the whole response.
 #[derive(Debug)]
 pub struct LokiValueTuple(String, String);
 
