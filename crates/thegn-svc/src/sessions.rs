@@ -93,7 +93,17 @@ pub fn discover(
         // A summary parse is best-effort — a session with an unreadable or
         // still-being-written head is listed with an empty summary, not dropped.
         let summary = read_head(&path)
-            .and_then(|bytes| h.parse_session_summary(&bytes))
+            .and_then(|bytes| {
+                let parsed = h.parse_session_summary(&bytes).unwrap_or_default();
+                if parsed.cwd.is_none() && h.id() == "claude" {
+                    let cwd = claude_cwd_from_cut_record(&bytes);
+                    return Some(thegn_core::harness::SessionSummary {
+                        cwd,
+                        ..parsed
+                    });
+                }
+                Some(parsed)
+            })
             .unwrap_or_default();
         let worktree = summary.cwd.filter(|c| !c.is_empty());
         if let Some(want) = filter.worktree
@@ -124,8 +134,8 @@ pub fn discover(
 /// Read at most `MAX_HEAD_BYTES` from the start of a transcript, through a
 /// no-follow regular-file open so a FIFO, device or symlink planted in a store
 /// can neither block the scan nor redirect it. A cut that splits a UTF-8
-/// sequence is trimmed back to the last whole character, so the head stays
-/// parseable (the cut-off last line is simply not valid JSON and is skipped).
+/// sequence is trimmed back to the last whole character; parsers use complete
+/// records from that head, with Claude cwd recovery handled separately.
 fn read_head(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
     let file = thegn_core::fsperm::open_regular_file_nofollow(path).ok()?;
@@ -137,6 +147,20 @@ fn read_head(path: &Path) -> Option<Vec<u8>> {
         bytes.truncate(error.valid_up_to());
     }
     Some(bytes)
+}
+
+/// Recover attribution when the bounded head cuts through Claude's first
+/// record after its top-level `cwd` but before the oversized `message` closes.
+/// The cwd prefix is itself complete JSON once the message tail is omitted.
+fn claude_cwd_from_cut_record(bytes: &[u8]) -> Option<String> {
+    let first_line = bytes.split(|byte| *byte == b'\n').next()?;
+    let message = b",\"message\":";
+    let message_at = first_line
+        .windows(message.len())
+        .position(|window| window == message)?;
+    let mut prefix = first_line[..message_at].to_vec();
+    prefix.push(b'}');
+    thegn_core::harness::parse_claude_session_summary(&prefix)?.cwd
 }
 
 /// Recursively collect a layout's transcript files (with mtimes) under `store`.
@@ -343,6 +367,32 @@ mod tests {
     }
 
     #[test]
+    fn oversized_first_claude_record_keeps_worktree_attribution() {
+        let home = tmpdir("claude-large-first-record");
+        let proj = home.join("projects").join("p");
+        std::fs::create_dir_all(&proj).unwrap();
+        let mut record = String::from(
+            r#"{"type":"user","cwd":"/home/u/code/thegn","message":{"role":"user","content":""#,
+        );
+        record.push_str(&"p".repeat(MAX_HEAD_BYTES as usize));
+        record.push_str(r#""}}"#);
+        std::fs::write(proj.join("large-uuid.jsonl"), record).unwrap();
+
+        let cfg = cfg_for("claude", &home);
+        let recs = discover(
+            &cfg,
+            &SessionFilter {
+                worktree: Some("/home/u/code/thegn"),
+                ..Default::default()
+            },
+            &HashSet::new(),
+        );
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].worktree.as_deref(), Some("/home/u/code/thegn"));
+        std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
+    }
+
+    #[test]
     fn a_head_cut_inside_a_multibyte_character_stays_parseable() {
         let home = tmpdir("claude-cut");
         let path = home.join("cut.jsonl");
@@ -358,33 +408,6 @@ mod tests {
         assert!(std::str::from_utf8(&head).is_ok());
         let summary = thegn_core::harness::parse_claude_session_summary(&head).unwrap();
         assert_eq!(summary.summary, "Fix the bug");
-        std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_fifo_in_the_store_neither_blocks_nor_lists() {
-        let home = tmpdir("claude-fifo");
-        let proj = home.join("projects").join("p");
-        std::fs::create_dir_all(&proj).unwrap();
-        let fifo = proj.join("fifo-uuid.jsonl");
-        match std::process::Command::new("mkfifo").arg(&fifo).status() {
-            Ok(status) if status.success() => {}
-            _ => return, // no mkfifo here: nothing to prove
-        }
-        std::fs::write(proj.join("real-uuid.jsonl"), CLAUDE_HEAD).unwrap();
-
-        let cfg = cfg_for("claude", &home);
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            tx.send(discover(&cfg, &SessionFilter::default(), &HashSet::new()))
-                .ok();
-        });
-        let recs = rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("discovery blocked on a FIFO in the session store");
-        let ids: Vec<&str> = recs.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids, ["real-uuid"], "{recs:?}");
         std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
     }
 

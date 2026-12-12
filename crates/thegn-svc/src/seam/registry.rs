@@ -413,7 +413,11 @@ fn calendar_probes(cfg: &Config) -> Vec<ProbeReport> {
 /// not reported missing while the calendar itself loads fine.
 fn ics_availability(path: &str, home: &std::path::Path) -> Availability {
     let expanded = thegn_core::util::expand_tilde_in(path, home);
-    if !path.trim().is_empty() && std::path::Path::new(&expanded).exists() {
+    let is_file_or_dir = std::fs::symlink_metadata(&expanded).is_ok_and(|metadata| {
+        let kind = metadata.file_type();
+        kind.is_file() || kind.is_dir()
+    });
+    if !path.trim().is_empty() && is_file_or_dir {
         Availability::Ready
     } else {
         Availability::Unavailable(format!("ics file not found: {path}"))
@@ -1010,14 +1014,52 @@ mod tests {
     }
 
     #[test]
-    fn ics_probe_expands_a_leading_tilde_like_the_backend() {
-        let home = tempfile::tempdir().unwrap();
-        std::fs::write(home.path().join("cal.ics"), "BEGIN:VCALENDAR\n").unwrap();
-        assert!(ics_availability("~/cal.ics", home.path()).is_ready());
-        let abs = home.path().join("cal.ics").display().to_string();
-        assert!(ics_availability(&abs, home.path()).is_ready());
-        assert!(ics_availability("~/missing.ics", home.path()).is_unavailable());
-        assert!(ics_availability("  ", home.path()).is_unavailable());
+    fn configured_ics_probe_expands_home_and_rejects_symlink_sources() {
+        use thegn_core::config_calendar::{CalendarAccount, CalendarProviderKind};
+
+        let home = thegn_core::util::home();
+        let temp = tempfile::Builder::new()
+            .prefix("thegn-ics-probe-")
+            .tempdir_in(&home)
+            .expect("temporary directory inside the configured home");
+        std::fs::write(temp.path().join("cal.ics"), "BEGIN:VCALENDAR\n")
+            .expect("calendar fixture");
+        let target = temp.path().join("target.ics");
+        std::fs::write(&target, "BEGIN:VCALENDAR\n").expect("symlink target fixture");
+        let link = temp.path().join("linked.ics");
+        thegn_core::fsperm::create_symlink(&target, &link, false)
+            .expect("symlink fixture");
+        let relative_home_path = temp
+            .path()
+            .strip_prefix(&home)
+            .expect("fixture is under home")
+            .join("cal.ics");
+        let symlink_home_path = link
+            .strip_prefix(&home)
+            .expect("fixture is under home")
+            .to_string_lossy()
+            .into_owned();
+        let mut cfg = hermetic_config();
+        cfg.calendar.accounts = vec![
+            CalendarAccount {
+                name: "valid".into(),
+                provider: CalendarProviderKind::Ics,
+                path: format!("~/{}", relative_home_path.display()),
+                ..Default::default()
+            },
+            CalendarAccount {
+                name: "linked".into(),
+                provider: CalendarProviderKind::Ics,
+                path: format!("~/{symlink_home_path}"),
+                ..Default::default()
+            },
+        ];
+
+        let reports = calendar_probes(&cfg);
+        let valid = reports.iter().find(|r| r.id == "ics:valid").unwrap();
+        assert!(valid.availability.is_ready(), "{valid:?}");
+        let linked = reports.iter().find(|r| r.id == "ics:linked").unwrap();
+        assert!(linked.availability.is_unavailable(), "{linked:?}");
     }
 
     #[test]

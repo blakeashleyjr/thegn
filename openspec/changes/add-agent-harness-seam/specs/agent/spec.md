@@ -45,7 +45,14 @@ capability row (Read scope) projected across the catalog surfaces, including
 read-on-demand filesystem scan that runs off the event loop, MUST NOT spawn the
 harness or spend tokens, and MUST NOT include credential material or transcript
 bodies in results. Sessions in worktrees thegn does not track SHALL still be
-listed, marked as unlinked.
+listed, marked as unlinked. Discovery SHALL traverse directories but count only
+regular, non-symlink files matching the harness layout as transcripts. It SHALL
+consider at most the 500 newest matching files and read at most 256 KiB from
+each transcript. If that per-transcript budget ends inside a record, parsers
+SHALL use complete records in the prefix; Claude discovery SHALL retain a
+complete `cwd` prefix before an oversized message so the session remains
+attributable, while summary or attribution data outside the bounded prefix may
+be absent.
 
 #### Scenario: Listing a worktree's sessions
 
