@@ -220,6 +220,16 @@ fn merge_optional(
             let empty = match (ours, theirs) {
                 (Value::Array(_), Value::Array(_)) => Value::Array(Vec::new()),
                 (Value::Object(_), Value::Object(_)) => Value::Object(serde_json::Map::new()),
+                // Both sides added a non-container member: there is no base to
+                // call one side "unchanged" (a `null` placeholder would make an
+                // added `null` silently lose), so only identical adds agree.
+                _ if base.is_none() => {
+                    return if ours == theirs {
+                        Ok(Some(ours.clone()))
+                    } else {
+                        Err("JSON sides added different values for the same member".to_string())
+                    };
+                }
                 _ => Value::Null,
             };
             let base = base.unwrap_or(&empty);
@@ -757,6 +767,26 @@ mod tests {
                 None,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn both_sides_adding_a_member_with_different_scalars_conflicts() {
+        // With no base member there is nothing to call "unchanged": an explicit
+        // `null` added on one side must not lose silently to the other side.
+        for (ours, theirs) in [
+            (r#"{"x":null}"#, r#"{"x":"v"}"#),
+            (r#"{"x":"v"}"#, r#"{"x":null}"#),
+            (r#"{"x":1}"#, r#"{"x":2}"#),
+        ] {
+            assert!(
+                json_array_union("{}", ours, theirs, None, None).is_err(),
+                "{ours} vs {theirs} must conflict"
+            );
+        }
+        assert_eq!(
+            json_array_union("{}", r#"{"x":null}"#, r#"{"x":null}"#, None, None).unwrap(),
+            "{\n  \"x\": null\n}\n"
         );
     }
 
