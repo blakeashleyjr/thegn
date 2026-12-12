@@ -175,9 +175,13 @@
         {
           "issue": "THE-2874",
           "project": "Thegn hosted execution — pools and recovery"
+        },
+        {
+          "issue": "THE-2887",
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
-      "summary": "Substrate-free agent-only worker model, routing limits, and transport refusal contract."
+      "summary": "Substrate-free worker contract and routing policy, with Codex Cloud and OpenAI Agents kind registration, config, admission, and channel gating; provider adapters and transport verification remain open."
     },
     {
       "change": "add-command-authority",

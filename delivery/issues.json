@@ -1357,10 +1357,17 @@
       ]
     },
     {
-      "issue": "THE-2945",
-      "project": "Agent & Workflow Platform",
+      "issue": "THE-2874",
+      "project": "Thegn hosted execution — pools and recovery",
       "changes": [
-        "add-job-contract-v0"
+        "add-cloud-workers"
+      ]
+    },
+    {
+      "issue": "THE-2887",
+      "project": "Thegn hosted execution — pools and recovery",
+      "changes": [
+        "add-cloud-workers"
       ]
     },
     {
@@ -1368,6 +1375,13 @@
       "project": "Client API & Remote Access",
       "changes": [
         "mcp-state-output-scope"
+      ]
+    },
+    {
+      "issue": "THE-2945",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-job-contract-v0"
       ]
     },
     {
@@ -1529,13 +1543,6 @@
       "project": "Workspace Product & Observability",
       "changes": [
         "the-3072-tab-strip-overflow"
-      ]
-    },
-    {
-      "issue": "THE-2874",
-      "project": "Thegn hosted execution — pools and recovery",
-      "changes": [
-        "add-cloud-workers"
       ]
     }
   ]

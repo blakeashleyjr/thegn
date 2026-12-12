@@ -797,10 +797,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             return Err(SandboxHalt {
                 env_name: env_name.clone(),
                 placement: format!("env {env_name}"),
-                reason: crate::env_halt::unresolved_env_reason(
-                    &env_name,
-                    crate::env_halt::remote_features_clamped(),
-                ),
+                reason: crate::env_halt::unresolved_env_reason(&env_name),
                 ask,
                 dormant: None,
                 sealed_home: sb.profile.hides_home(),

@@ -117,7 +117,7 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
             return Some(SandboxHalt {
                 env_name: environment.name.clone(),
                 placement: format!("env {}", environment.name),
-                reason: unresolved_env_reason(&environment.name, remote_features_clamped()),
+                reason: unresolved_env_reason(&environment.name),
                 ask: matches!(mode, thegn_core::config::FailoverMode::Ask),
                 dormant: None,
                 sealed_home: false,
@@ -228,8 +228,8 @@ pub(crate) fn remote_features_clamped() -> bool {
         || crate::channel_state::clamped(Feature::CloudWorkers)
 }
 
-pub(crate) fn unresolved_env_reason(name: &str, channel_clamped: bool) -> String {
-    if channel_clamped {
+pub(crate) fn unresolved_env_reason(name: &str) -> String {
+    if remote_features_clamped() {
         format!(
             "env '{name}' is not available on the stable channel: Kubernetes ([env.{name}] placement = \"k8s\"), cloud-provider environments other than Sprites and Vercel, and agent-only cloud workers are dev-channel only, so thegn dropped it (ssh and mosh environments are stable; to use this one set THEGN_CHANNEL=dev), or [env.{name}] is missing; its selection was dropped"
         )
@@ -452,8 +452,9 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_reason_names_the_stable_channel_when_clamped() {
-        let stable = unresolved_env_reason("box", true);
+    fn cloud_worker_clamp_reaches_selected_env_diagnostic() {
+        crate::channel_state::record_clamped(&[Feature::CloudWorkers]);
+        let stable = unresolved_env_reason("worker");
         assert!(stable.contains("stable channel"));
         assert!(stable.contains("THEGN_CHANNEL=dev"));
         assert!(stable.contains("Kubernetes"));
@@ -461,8 +462,8 @@ mod tests {
         assert!(stable.contains("dev-channel only"));
         assert!(!stable.contains("beta"));
         assert_eq!(
-            unresolved_env_reason("box", false),
-            "env 'box' is not defined ([env.box] missing); its selection was dropped"
+            stable,
+            "env 'worker' is not available on the stable channel: Kubernetes ([env.worker] placement = \"k8s\"), cloud-provider environments other than Sprites and Vercel, and agent-only cloud workers are dev-channel only, so thegn dropped it (ssh and mosh environments are stable; to use this one set THEGN_CHANNEL=dev), or [env.worker] is missing; its selection was dropped"
         );
     }
 }

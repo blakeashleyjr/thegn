@@ -927,7 +927,8 @@ and refuses `api_key_env`. OpenAI Agents accepts `api_key_env` as a SecretRef,
 `api_base`, `container_size`, `network`, `allowed_domains`, `vault_ids` and
 `budget_usd`; it is metered and requires a positive budget. `network = "enabled"`
 requires the explicit `allow_unrestricted_egress = true` opt-in. Domain entries
-must be exact hostnames without wildcards.
+must be exact hostnames without wildcards. `allowed_domains` may be omitted;
+when specified, it must contain 1–100 entries.
 
 The complete key-by-key documentation is the generated
 [[config-reference]] — schema/example coverage and generated-key coverage keep

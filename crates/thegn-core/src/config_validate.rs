@@ -2616,8 +2616,24 @@ template = "image:registry.example/dev:1"
         let valid_codex = "[env.codex]\nplacement = \"agent-only\"\n[env.codex.provider]\nprovider = \"codex-cloud\"\nattempts = 4\n";
         assert!(validate_str(valid_codex).is_empty(), "{valid_codex}");
 
-        let valid_openai = "[env.openai]\nplacement = \"agent-only\"\n[env.openai.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nallowed_domains = [\"api.example.test\"]\n";
+        let valid_openai = "[env.openai]\nplacement = \"agent-only\"\n[env.openai.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\n";
         assert!(validate_str(valid_openai).is_empty(), "{valid_openai}");
+
+        let opted_in_egress = "[env.openai]\nplacement = \"agent-only\"\n[env.openai.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nnetwork = \"enabled\"\nallow_unrestricted_egress = true\n";
+        assert!(validate_str(opted_in_egress).is_empty(), "{opted_in_egress}");
+
+        let hundred_hosts = vec!["\"api.example.test\""; 100].join(", ");
+        let hundred_domains = format!(
+            "[env.openai]\nplacement = \"agent-only\"\n[env.openai.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nallowed_domains = [{hundred_hosts}]\n"
+        );
+        assert!(validate_str(&hundred_domains).is_empty(), "{hundred_domains}");
+        let hundred_one_hosts = vec!["\"api.example.test\""; 101].join(", ");
+        let hundred_one_domains = format!(
+            "[env.openai]\nplacement = \"agent-only\"\n[env.openai.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nallowed_domains = [{hundred_one_hosts}]\n"
+        );
+        assert!(validate_str(&hundred_one_domains)
+            .iter()
+            .any(|error| error.contains("allowed_domains") && error.contains("1..=100")));
 
         for (body, field, reason) in [
             (
@@ -2636,6 +2652,31 @@ template = "image:registry.example/dev:1"
                 "require a finite positive budget",
             ),
             (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nallowed_domains = []\n",
+                "allowed_domains",
+                "1..=100",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\nbudget_usd = 1.0\n",
+                "api_key_env",
+                "valid API key SecretRef",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:\"\nbudget_usd = 1.0\n",
+                "api_key_env",
+                "valid API key SecretRef",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"\"\nbudget_usd = 1.0\n",
+                "api_key_env",
+                "valid API key SecretRef",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:KEY=VALUE\"\nbudget_usd = 1.0\n",
+                "api_key_env",
+                "valid API key SecretRef",
+            ),
+            (
                 "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nnetwork = \"enabled\"\n",
                 "allow_unrestricted_egress",
                 "requires explicit",
@@ -2650,6 +2691,31 @@ template = "image:registry.example/dev:1"
                 "attempts",
                 "must be 1..=4",
             ),
+            (
+                "[env.c]\nplacement = \"agent-only\"\n[env.c.provider]\nprovider = \"codex-cloud\"\nattempts = 0\n",
+                "attempts",
+                "must be 1..=4",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 0.0\n",
+                "budget_usd",
+                "require a finite positive budget",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = -1.0\n",
+                "budget_usd",
+                "require a finite positive budget",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = inf\n",
+                "budget_usd",
+                "require a finite positive budget",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = nan\n",
+                "budget_usd",
+                "require a finite positive budget",
+            ),
         ] {
             let errors = validate_str(body);
             assert!(
@@ -2658,6 +2724,12 @@ template = "image:registry.example/dev:1"
                     .any(|error| error.contains(field) && error.contains(reason)),
                 "{body:?} -> {errors:?}"
             );
+            if body.contains("KEY=VALUE") {
+                assert!(
+                    errors.iter().all(|error| !error.contains("KEY=VALUE")),
+                    "secret ref contents must not appear in diagnostics: {errors:?}"
+                );
+            }
         }
     }
 

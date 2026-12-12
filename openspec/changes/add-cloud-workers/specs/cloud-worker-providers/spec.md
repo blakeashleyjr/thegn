@@ -22,14 +22,16 @@ the standard stable-channel message and without a beta label.
 Worker providers SHALL advertise only their supported capability bits. The
 current core capability table is:
 
-| Provider | Shell transport | Billing | Spawn | Status | Cancel | Results | Send message | Bundle input | Branch output |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `codex-cloud` | none | included | yes | yes | no | yes | no | no | yes |
-| `openai-agents` | none | metered | yes | yes | yes | yes | no | no | no |
+| Provider | Shell transport | Billing | Spawn | Status | Cancel | Results | Send message | Bundle input | Branch input | Branch output | Interrupt | Approvals | Transcript | Best-of-N |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `codex-cloud` | none | included | yes | yes | no | yes | no | no | yes | yes | no | no | no | yes |
+| `openai-agents` | none | metered | yes | yes | yes | yes | no | no | no | no | no | no | no | no |
 
-Codex Cloud SHALL support best-of-N, but it SHALL NOT support interrupt,
-approvals, or transcript operations. Those operations are outside the current
-`WorkerProvider` contract and are not represented by `WorkerCaps` bits.
+`BRANCH_INPUT` and `BRANCH_OUTPUT` are independent capabilities. Codex Cloud
+SHALL accept a branch as input and SHALL return results as a branch. Interrupt,
+approvals, and transcript are represented by independent `WorkerCaps` bits;
+neither provider advertises them in this contract. Codex Cloud SHALL support
+best-of-N.
 
 #### Scenario: An unsupported worker operation is requested
 
@@ -48,9 +50,10 @@ SHALL be in the range 1–4 when specified. Codex Cloud SHALL reject
 
 OpenAI Agents SHALL accept `api_key_env` as a SecretRef, `api_base`,
 `container_size`, `network`, `allowed_domains`, `vault_ids`, and `budget_usd`.
-It SHALL be metered and SHALL require a finite positive `budget_usd`. The
-`allowed_domains` list SHALL contain at most 100 exact hostnames and SHALL NOT
-accept wildcard entries. `network = "enabled"` SHALL require the explicit
+It SHALL be metered and SHALL require a finite positive `budget_usd`. When
+`allowed_domains` is supplied, the list SHALL contain 1–100 exact hostnames and
+SHALL NOT accept wildcard entries. Omitting the list is valid.
+`network = "enabled"` SHALL require the explicit
 `allow_unrestricted_egress = true` opt-in.
 
 #### Scenario: Metered worker lacks a budget

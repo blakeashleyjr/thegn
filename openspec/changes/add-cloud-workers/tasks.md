@@ -8,8 +8,10 @@
 - [x] 3. Add `[workers]` defaults and semantic validation, example, help, and
   reload classification. Dedicated Home Manager options are intentionally
   omitted; its explicit option subset does not expose this table.
-- [x] 4. Clamp agent-only envs on stable and keep them on dev. Provider-kind
-  registration remains in THE-2849 and THE-2852.
+- [x] 4. Clamp agent-only envs on stable and keep them on dev. Codex Cloud and
+  OpenAI Agents kind registration, config, admission, and channel gating are
+  owned by THE-2887; provider adapter implementation remains in its follow-on
+  issues.
 - [x] 5. Specify provider capabilities, async contract, transitions, routing,
   results, and safe diagnostics. THE-2873 itself was inaccessible, so the
   contract details use the supplied review requirements and remain unverified
@@ -18,3 +20,7 @@
   tests. The shell ratchet script was run separately and printed no errors.
 - [ ] 7. Confirm THE-2874's Linear project and reconcile both delivery ledgers;
   the Linear issue page is inaccessible from this environment.
+- [ ] 8. THE-2887 adds Codex Cloud and OpenAI Agents provider registration,
+  config, admission, capabilities, billing, and channel gating. Its Linear
+  project maps to Thegn hosted execution — pools and recovery; capability-row
+  and Codex Cloud billing confirmation against the epic remains outstanding.

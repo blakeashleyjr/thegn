@@ -23,21 +23,22 @@ impl WorkerCaps {
     pub const APPROVALS: Self = Self(1 << 8);
     pub const TRANSCRIPT: Self = Self(1 << 9);
     pub const BEST_OF_N: Self = Self(1 << 10);
+    pub const BRANCH_INPUT: Self = Self(1 << 11);
 
     /// Capabilities explicitly assigned to Codex Cloud in THE-2887: it can
-    /// start and inspect work, return results as a branch, and cannot be
-    /// cancelled or sent follow-up messages through this worker contract.
+    /// start and inspect work, accept branch input, return a branch result, and
+    /// run best-of-N, but cannot be cancelled or receive follow-up messages.
     pub const CODEX_CLOUD: Self = Self(
         Self::SPAWN.0
             | Self::STATUS.0
             | Self::RESULTS.0
+            | Self::BRANCH_INPUT.0
             | Self::BRANCH_OUTPUT.0
             | Self::BEST_OF_N.0,
     );
 
-    /// Minimal OpenAI Agents lifecycle contract pending the provider adapter:
-    /// start, inspect, cancel, and retrieve work; optional input/output modes
-    /// remain unadvertised until the adapter proves them.
+    /// OpenAI Agents lifecycle contract from THE-2887: start, inspect, cancel,
+    /// and retrieve work. Other capabilities are not advertised.
     pub const OPENAI_AGENTS: Self =
         Self(Self::SPAWN.0 | Self::STATUS.0 | Self::CANCEL.0 | Self::RESULTS.0);
 
@@ -294,6 +295,7 @@ mod tests {
         assert!(WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::SPAWN));
         assert!(WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::STATUS));
         assert!(WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::RESULTS));
+        assert!(WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::BRANCH_INPUT));
         assert!(WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::BRANCH_OUTPUT));
         assert!(WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::BEST_OF_N));
         assert!(!WorkerCaps::CODEX_CLOUD.contains(WorkerCaps::CANCEL));
@@ -310,6 +312,11 @@ mod tests {
         assert!(!WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::SEND_MESSAGE));
         assert!(!WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::BUNDLE_INPUT));
         assert!(!WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::BRANCH_OUTPUT));
+        assert!(!WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::BRANCH_INPUT));
+        assert!(!WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::INTERRUPT));
+        assert!(!WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::APPROVALS));
+        assert!(!WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::TRANSCRIPT));
+        assert!(!WorkerCaps::OPENAI_AGENTS.contains(WorkerCaps::BEST_OF_N));
     }
 
     #[test]

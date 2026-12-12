@@ -281,8 +281,9 @@ pub struct EnvProviderConfig {
     pub container_size: String,
     /// OpenAI Agents network mode.
     pub network: OpenAiNetwork,
-    /// Exact hostnames OpenAI Agents may reach when network access is restricted.
-    pub allowed_domains: Vec<String>,
+    /// Exact hostnames OpenAI Agents may reach when network access is restricted;
+    /// when supplied, the list must contain 1–100 entries.
+    pub allowed_domains: Option<Vec<String>>,
     /// OpenAI vault identifiers made available to the worker.
     pub vault_ids: Vec<String>,
     /// Per-request USD budget. Required for metered OpenAI Agents workers.
@@ -464,7 +465,7 @@ impl EnvProviderConfig {
             && !self.push_ok
             && self.container_size.is_empty()
             && self.network == OpenAiNetwork::Disabled
-            && self.allowed_domains.is_empty()
+            && self.allowed_domains.is_none()
             && self.vault_ids.is_empty()
             && self.budget_usd == 0.0
             && !self.allow_unrestricted_egress
@@ -1801,16 +1802,8 @@ mod tests {
 
     #[test]
     fn cloud_worker_provider_keys_parse_and_round_trip() {
-        let config = r#"
-provider = "openai-agents"
-api_key_env = "env:OPENAI_API_KEY"
-api_base = "https://api.example.test/v1"
-container_size = "medium"
-network = "disabled"
-allowed_domains = ["api.example.test"]
-vault_ids = ["vault-1"]
-budget_usd = 2.5
-allow_unrestricted_egress = false
+        let codex_config = r#"
+provider = "codex-cloud"
 codex_env_id = "codex-env"
 codex_home = "/home/agent/.codex"
 codex_bin = "/usr/bin/codex"
@@ -1824,20 +1817,75 @@ timeout_secs = 900
 max_active = 3
 push_ok = true
 "#;
-        let parsed: EnvProviderConfig = toml::from_str(config).expect("worker keys parse");
-        assert_eq!(parsed.provider, "openai-agents");
-        assert_eq!(parsed.api_key_env, "env:OPENAI_API_KEY");
-        assert_eq!(parsed.allowed_domains, vec!["api.example.test".to_owned()]);
-        assert_eq!(parsed.vault_ids, vec!["vault-1".to_owned()]);
-        assert_eq!(parsed.budget_usd, 2.5);
-        assert_eq!(parsed.attempts, Some(4));
-        let round_trip: EnvProviderConfig =
-            toml::from_str(&toml::to_string(&parsed).expect("worker keys serialize"))
-                .expect("serialized worker config parses");
-        assert_eq!(round_trip.provider, parsed.provider);
-        assert_eq!(round_trip.network, parsed.network);
-        assert_eq!(round_trip.allowed_domains, parsed.allowed_domains);
-        assert_eq!(round_trip.vault_ids, parsed.vault_ids);
+        let codex: EnvProviderConfig = toml::from_str(codex_config).expect("Codex keys parse");
+        assert_eq!(codex.provider, "codex-cloud");
+        assert_eq!(codex.codex_env_id, "codex-env");
+        assert_eq!(codex.codex_home, "/home/agent/.codex");
+        assert_eq!(codex.codex_bin, "/usr/bin/codex");
+        assert!(codex.remote);
+        assert_eq!(codex.push_prefix, "codex/");
+        assert_eq!(codex.attempts, Some(4));
+        assert_eq!(codex.model, "gpt-test");
+        assert_eq!(codex.effort, "high");
+        assert_eq!(codex.poll_secs, 5);
+        assert_eq!(codex.timeout_secs, 900);
+        assert_eq!(codex.max_active, 3);
+        assert!(codex.push_ok);
+        let codex_round_trip: EnvProviderConfig =
+            toml::from_str(&toml::to_string(&codex).expect("Codex keys serialize"))
+                .expect("serialized Codex config parses");
+        assert_eq!(codex_round_trip.codex_env_id, codex.codex_env_id);
+        assert_eq!(codex_round_trip.codex_home, codex.codex_home);
+        assert_eq!(codex_round_trip.codex_bin, codex.codex_bin);
+        assert_eq!(codex_round_trip.remote, codex.remote);
+        assert_eq!(codex_round_trip.push_prefix, codex.push_prefix);
+        assert_eq!(codex_round_trip.attempts, codex.attempts);
+        assert_eq!(codex_round_trip.model, codex.model);
+        assert_eq!(codex_round_trip.effort, codex.effort);
+        assert_eq!(codex_round_trip.poll_secs, codex.poll_secs);
+        assert_eq!(codex_round_trip.timeout_secs, codex.timeout_secs);
+        assert_eq!(codex_round_trip.max_active, codex.max_active);
+        assert_eq!(codex_round_trip.push_ok, codex.push_ok);
+
+        let openai_config = r#"
+provider = "openai-agents"
+api_key_env = "env:OPENAI_API_KEY"
+api_base = "https://api.example.test/v1"
+container_size = "medium"
+network = "disabled"
+allowed_domains = ["api.example.test"]
+vault_ids = ["vault-1"]
+budget_usd = 2.5
+allow_unrestricted_egress = false
+"#;
+        let openai: EnvProviderConfig =
+            toml::from_str(openai_config).expect("OpenAI Agents keys parse");
+        assert_eq!(openai.provider, "openai-agents");
+        assert_eq!(openai.api_key_env, "env:OPENAI_API_KEY");
+        assert_eq!(openai.api_base, "https://api.example.test/v1");
+        assert_eq!(openai.container_size, "medium");
+        assert_eq!(openai.network, OpenAiNetwork::Disabled);
+        assert_eq!(
+            openai.allowed_domains,
+            Some(vec!["api.example.test".to_owned()])
+        );
+        assert_eq!(openai.vault_ids, vec!["vault-1".to_owned()]);
+        assert_eq!(openai.budget_usd, 2.5);
+        assert!(!openai.allow_unrestricted_egress);
+        let openai_round_trip: EnvProviderConfig =
+            toml::from_str(&toml::to_string(&openai).expect("OpenAI keys serialize"))
+                .expect("serialized OpenAI config parses");
+        assert_eq!(openai_round_trip.api_key_env, openai.api_key_env);
+        assert_eq!(openai_round_trip.api_base, openai.api_base);
+        assert_eq!(openai_round_trip.container_size, openai.container_size);
+        assert_eq!(openai_round_trip.network, openai.network);
+        assert_eq!(openai_round_trip.allowed_domains, openai.allowed_domains);
+        assert_eq!(openai_round_trip.vault_ids, openai.vault_ids);
+        assert_eq!(openai_round_trip.budget_usd, openai.budget_usd);
+        assert_eq!(
+            openai_round_trip.allow_unrestricted_egress,
+            openai.allow_unrestricted_egress
+        );
     }
 
     #[test]

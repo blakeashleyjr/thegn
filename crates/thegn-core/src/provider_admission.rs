@@ -466,11 +466,11 @@ pub fn validate_vps_config(
     .map(|_| ())
 }
 
-/// Validate every configured Fly/VPS table using the same local grammar that
-/// the service constructors use. Provider names outside these implemented
-/// adapters are handled by the schema/enum validator and are not probed here.
-/// Managed provider ids must also be lowercase; custom and Daytona ids remain
-/// vendor-opaque and are exempt.
+/// Validate every configured Fly/VPS table and cloud-worker admission using
+/// the same local grammar that the service constructors use. Provider names
+/// outside these implemented adapters are handled by the schema/enum validator
+/// and are not probed here. Managed provider ids must also be lowercase; custom
+/// and Daytona ids remain vendor-opaque and are exempt.
 pub fn validate_config(cfg: &crate::config::Config) -> Vec<String> {
     let mut errors = Vec::new();
     for (env_name, env) in &cfg.env {
@@ -499,9 +499,15 @@ pub fn validate_config(cfg: &crate::config::Config) -> Vec<String> {
                 &env.provider.api_key_env,
                 crate::secretref::BareAs::EnvName,
             );
-            if !key.is_configured() {
+            let valid_key_ref = key.is_configured()
+                && !matches!(
+                    &key,
+                    crate::secretref::SecretRef::Env { var }
+                        if var.contains('=') || var.contains('\0')
+                );
+            if !valid_key_ref {
                 errors.push(format!(
-                    "env.{env_name}.provider.api_key_env: openai-agents requires an API key SecretRef"
+                    "env.{env_name}.provider.api_key_env: openai-agents requires a valid API key SecretRef"
                 ));
             }
             if env.provider.budget_usd <= 0.0 || !env.provider.budget_usd.is_finite() {
@@ -524,18 +530,19 @@ pub fn validate_config(cfg: &crate::config::Config) -> Vec<String> {
                     error.reason
                 ));
             }
-            let domains = &env.provider.allowed_domains;
-            if !domains.is_empty() && !(1..=100).contains(&domains.len()) {
-                errors.push(format!(
-                    "env.{env_name}.provider.allowed_domains: must contain 1..=100 exact hostnames"
-                ));
-            }
-            for domain in domains {
-                if !valid_host(domain) {
+            if let Some(domains) = &env.provider.allowed_domains {
+                if !(1..=100).contains(&domains.len()) {
                     errors.push(format!(
-                        "env.{env_name}.provider.allowed_domains: entries must be exact hostnames without wildcards"
+                        "env.{env_name}.provider.allowed_domains: when specified, must contain 1..=100 exact hostnames"
                     ));
-                    break;
+                }
+                for domain in domains {
+                    if !valid_host(domain) {
+                        errors.push(format!(
+                            "env.{env_name}.provider.allowed_domains: entries must be exact hostnames without wildcards"
+                        ));
+                        break;
+                    }
                 }
             }
             if !env.provider.container_size.is_empty()
