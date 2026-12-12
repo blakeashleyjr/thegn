@@ -1055,6 +1055,15 @@ fn refresh_client(
     thegn_svc::ci::provider_and_context_for_deadline(loc, cfg, cancel, budget.deadline)
 }
 
+/// Branch named by `git rev-parse --abbrev-ref HEAD` output, or `None` when
+/// the checkout has no branch: empty output, or `HEAD` for a detached head.
+/// Matches `local_ci_cache_branch` so remote and local worktrees key the
+/// cache, the backoff and the provider branch filter the same way.
+fn refresh_branch_from_abbrev_ref(text: &str) -> Option<String> {
+    let branch = text.trim();
+    (!branch.is_empty() && branch != "HEAD").then(|| branch.to_string())
+}
+
 /// Branch to filter the refresh's run list by. Outer `None` means skip the
 /// refresh (budget spent or cancelled); the remote read is cancellable.
 fn remote_branch_for_refresh(
@@ -1067,8 +1076,7 @@ fn remote_branch_for_refresh(
     }
     let branch = if loc.is_remote() {
         match loc.git_text_cancellable(&["rev-parse", "--abbrev-ref", "HEAD"], cancel) {
-            Ok(branch) if !branch.is_empty() => Some(branch),
-            Ok(_) => None,
+            Ok(branch) => refresh_branch_from_abbrev_ref(&branch),
             Err(error) => {
                 tracing::debug!(%error, "could not read remote worktree branch for CI refresh");
                 None
@@ -2018,6 +2026,59 @@ mod tests {
         let live = CallBudget::per_refresh();
         let cancelled = std::sync::atomic::AtomicBool::new(true);
         assert_eq!(remote_branch_for_refresh(&loc, &live, &cancelled), None);
+    }
+
+    /// A remote/provider worktree on a detached HEAD has no branch: `rev-parse
+    /// --abbrev-ref HEAD` prints `HEAD`, which must not become the provider
+    /// branch filter or the repo/branch cache and backoff key (the local path,
+    /// the daemon and the panel all treat it as "no branch").
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture git commands build a detached-HEAD worktree"
+    )]
+    fn remote_refresh_treats_a_detached_head_as_no_branch() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let git = |args: &[&str]| {
+            let status = thegn_core::util::git_cmd(temp.path())
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "feature"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let path = temp.path().to_string_lossy().into_owned();
+        // `env` as the control prefix runs the provider shell locally.
+        let loc = thegn_core::remote::GitLoc::provider(vec!["env".into()], path);
+        assert!(loc.is_remote());
+        let budget = CallBudget::per_refresh();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            remote_branch_for_refresh(&loc, &budget, &cancel),
+            Some(Some("feature".to_string()))
+        );
+
+        git(&["checkout", "-q", "--detach"]);
+        assert_eq!(
+            remote_branch_for_refresh(&loc, &budget, &cancel),
+            Some(None)
+        );
+
+        assert_eq!(refresh_branch_from_abbrev_ref(" HEAD\n"), None);
+        assert_eq!(refresh_branch_from_abbrev_ref(""), None);
+        assert_eq!(
+            refresh_branch_from_abbrev_ref("main\n"),
+            Some("main".to_string())
+        );
     }
 
     #[test]
