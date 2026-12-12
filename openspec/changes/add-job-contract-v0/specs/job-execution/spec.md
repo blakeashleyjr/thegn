@@ -85,9 +85,19 @@ The authority SHALL require an exact worker, run and epoch match in the committi
 - **WHEN** an authenticated worker resends its accepted commit after expiry
 - **THEN** the same publication returns its stored receipt and a conflicting publication fails
 
+#### Scenario: Duplicate artifact names in one publication
+
+- **WHEN** an authenticated worker submits a publication containing the same artifact name more than once
+- **THEN** the authority rejects it as invalid before writing any artifacts
+
 ### Requirement: SQLite command authority
 
 The local command authority SHALL admit one logical invocation per submit key, reject a changed request under that key, issue bounded claims with monotonically increasing epochs, and serialize heartbeat, release, cancellation and publication against the current attempt. Only the current unexpired worker and epoch may release an attempt; a successful release makes the logical command eligible for another claim. A failed attempt MAY be retried only by its current live worker, with the attempt retained and the next claim delayed until its persisted backoff deadline. Cancellation of a queued or leased run SHALL close its active attempt; completed and cancelled runs SHALL remain terminal. The authority SHALL retain physical attempt rows and retry deadlines across reopen, commit the receipt and completion outbox event atomically, expose pending work to restart scans, and hold an attempt whose external effect has an unknown outcome.
+
+#### Scenario: Admission replay after deadline
+
+- **WHEN** the authority receives an identical admission replay after the stored deadline
+- **THEN** it returns success, while a changed replay conflicts and a fresh admission with an expired deadline is rejected
 
 #### Scenario: Durable claim and publication
 

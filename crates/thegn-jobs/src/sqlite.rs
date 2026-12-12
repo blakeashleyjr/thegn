@@ -2,6 +2,7 @@
 //! callers must run them on a bounded worker, not an event loop.
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
+    collections::HashSet,
     num::NonZeroU64,
     path::Path,
     sync::{Arc, Mutex},
@@ -315,14 +316,13 @@ impl Queue {
         receipt: &str,
         artifacts: &[(String, String)],
     ) -> Result<CommitOutcome, QueueError> {
-        if fingerprint.is_empty()
-            || receipt.is_empty()
-            || artifacts.iter().any(|(n, d)| n.is_empty() || d.is_empty())
-            || artifacts
-                .iter()
-                .enumerate()
-                .any(|(i, (name, _))| artifacts[..i].iter().any(|(prior, _)| prior == name))
-        {
+        if fingerprint.is_empty() || receipt.is_empty() {
+            return Err(QueueError::Invalid);
+        }
+        let mut artifact_names = HashSet::with_capacity(artifacts.len());
+        if artifacts.iter().any(|(name, digest)| {
+            name.is_empty() || digest.is_empty() || !artifact_names.insert(name.as_str())
+        }) {
             return Err(QueueError::Invalid);
         }
         let now = sql_int((self.clock)())?;
@@ -343,15 +343,14 @@ impl Queue {
             return Err(QueueError::Fenced);
         }
         for (name, digest) in artifacts {
-            tx.execute(
-                "INSERT INTO job_artifact(run_id,epoch,name,digest) VALUES(?1,?2,?3,?4)",
+            let inserted = tx.execute(
+                "INSERT INTO job_artifact(run_id,epoch,name,digest) VALUES(?1,?2,?3,?4) \
+                 ON CONFLICT(run_id,name) DO NOTHING",
                 params![attempt.run_id, epoch, name, digest],
-            )
-            .map_err(|error| match error.sqlite_error_code() {
-                // A name already published for this run (PRIMARY KEY(run_id,name)).
-                Some(rusqlite::ErrorCode::ConstraintViolation) => QueueError::Conflict,
-                _ => QueueError::Sql(error),
-            })?;
+            )?;
+            if inserted == 0 {
+                return Err(QueueError::Conflict);
+            }
         }
         tx.execute("UPDATE job_attempt SET state='committed',fingerprint=?3,receipt=?4 WHERE run_id=?1 AND epoch=?2", params![attempt.run_id,epoch,fingerprint,receipt])?;
         tx.execute(
