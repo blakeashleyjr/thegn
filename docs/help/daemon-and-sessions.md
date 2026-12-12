@@ -482,7 +482,8 @@ Set it to `0` to keep retrying indefinitely; retries still use increasing
 backoff delays.
 
 `[daemon] idle_exit_secs` (default 30 minutes) exits the daemon once it
-holds no sessions at all. A daemon started by `thegn serve` ignores it —
+holds no sessions at all and has no armed automation schedule or headless
+producer. A daemon started by `thegn serve` ignores it —
 it keeps its listener up for clients that have not attached yet.
 
 ## Turning it off
