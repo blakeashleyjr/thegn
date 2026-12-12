@@ -1,47 +1,59 @@
 # Pi runtime compatibility evidence
 
-Status: **partial; no runtime qualification performed**  
-Issue: [THE-2334](https://linear.app/blakeashley/issue/THE-2334)  
+Status: **partial; portable V8 path unsupported in this worktree**
+
+Issue: [THE-2334](https://linear.app/blakeashley/issue/THE-2334)
+
 Evidence date: 2026-12-12
 
-This record separates repository facts and upstream architecture claims from
-runtime evidence. It is not a pass for production queue activation. The
-qualification requested by THE-2334 requires a disposable runtime run; this
-lane was instructed not to build or run tests, so no package was installed or
-executed and no runtime measurements are claimed.
+This record distinguishes repository facts, upstream architecture claims, and
+measurements. It is not a production queue activation qualification. This lane
+was instructed not to run tests or builds, and no Pi package or isolate host is
+installed in the worktree.
 
 ## Compatibility matrix
 
-| Harness and mode | Verdict | Evidence in this worktree | State and ownership |
+| Harness, mode, substrate | Verdict | Evidence in this worktree | Checkpoint, retry, and timer ownership |
 | --- | --- | --- | --- |
-| Pi core in a V8 isolate with Thegn bindings | **Partial / unqualified** | The agent execution RFC defines an `advance(checkpoint, event, recorded_inputs)` activation shape and calls for deterministic model, workspace, edit-proposal and command effects. No Pi core package, V8 isolate host, reducer, binding implementation, or compatibility fixture existed in the source paths inspected. | Proposed Thegn-managed path: Thegn owns activation/checkpoint metadata, queue delivery, effect receipts, retries and timers; the isolate computes one bounded activation and returns checkpoint/effects/wait/reply. The four bindings and ownership boundary remain unimplemented and unmeasured. |
-| Stock Pi CLI | **Partial / unqualified** | `thegn_core::harness::Pi` in `crates/thegn-core/src/harness.rs` registers `pi`, builds `pi -p {prompt}`, selects models with `--model {model}`, and advertises `CONTINUE`. Existing resolver tests in `crates/thegn-host/src/daemon/agent_open.rs` pin the headless and continue command shapes. These are launch-shape checks, not a runtime qualification. | Pi CLI owns its process, native conversation and model/tool loop; Thegn resolves and sandbox-wraps its process launch. No cold-entry, RSS, process lifetime, access-denial, checkpoint or cross-host-resume evidence was captured. |
-| Actor-backed Pi Durable | **Partial / unqualified for Thegn** | Upstream Rivet documentation describes a Pi Durable harness in a Rivet Actor, with conversation/tool steps in the Actor's SQLite database, sleeping while idle or waiting, and resuming saved work on wake. See [Pi Durable](https://rivet.dev/ecosystem/pi-durable/) and [Rivet durability](https://rivet.dev/docs/actors/agents/durability/). | In the documented Rivet deployment, the Actor owns Pi Durable's internal checkpoint, retry state and scheduled wake for retry/poll waits. Thegn can own an external test/task queue and receipts only through an explicit adapter contract. This worktree has no such adapter or cross-host delivery proof. |
+| Pi agent core in an isolated V8 runtime, Thegn-managed activation | **Unsupported / unqualified** | `docs/rfcs/agent-execution.md` proposes `advance(checkpoint, event, recorded_inputs)` and named effects. No executable Pi bundle, V8 host, four-binding adapter, durable stand-in queue, or recovery fixture exists here. | The RFC proposes Thegn-owned checkpoint metadata, queue delivery, effect receipts, retries, and timers. These are not implemented or verified. Isolate state would be disposable, but no persisted checkpoint or cross-host resume was exercised. |
+| Stock Pi CLI, headless local launch | **Partial / unqualified** | `crates/thegn-core/src/harness.rs` registers `pi -p {prompt}`, model selection, and `CONTINUE`. `crates/thegn-host/src/daemon/agent_open.rs` tests command resolution. These establish launch shape only. The resolved launch normally uses the configured execution boundary, but `crates/thegn-host/src/agent.rs` permits host execution for local disabled/`none` policy and the explicit run-on-host choice. The CLI sandbox claim therefore depends on the selected local policy and is not universal. | Pi owns its native process and session behavior. The inspected Thegn resolver proves launch construction, not checkpoint format, retry ownership, timer ownership, or cross-host resume. Those are unknown for this Thegn integration. |
+| Pi Durable inside a Rivet Actor | **Partial / unqualified for Thegn** | Upstream [Pi Durable](https://rivet.dev/ecosystem/pi-durable/) and [Rivet durability](https://rivet.dev/docs/actors/agents/durability/) describe durable actor-backed execution. This worktree has no Thegn adapter or delivery proof. | Rivet Actor storage owns Pi Durable's internal state and wake behavior in that deployment. Thegn may own an external task receipt only through an adapter that defines retry and deduplication ownership. This mapping is not implemented or tested here. |
 
-## Requested measurements and checks
+## Runtime details and measurements
 
 | Evidence | Result |
 | --- | --- |
-| Exact Pi core / Pi Durable package versions | Not captured; no package was installed or executed. |
-| V8 runtime and isolate version | Not captured; no V8 host is present in the inspected repository paths. |
-| Required imports and cold entry | Not captured; no isolate entry point exists in the inspected paths. |
+| Host Node runtime available in this environment | Node.js `v24.22.3`; V8 `13.6.233.17-node.63`; Linux x64, captured with `node -p 'JSON.stringify({node:process.version,v8:process.versions.v8,platform:process.platform,arch:process.arch})'`. This is the host Node runtime, not an isolated-vm qualification. |
+| Actual Pi core package and version | Not captured. No Pi package is installed or bundled in this worktree. |
+| Isolate runtime package and version | Not captured. No V8 isolate host is installed or bundled in this worktree. |
+| Required Pi imports and cold-entry time | Not captured; there is no isolate entry point to import or time. |
 | RSS and process lifetime | Not captured. |
-| Denial of ungranted filesystem, network and extension access | Not tested; the four host bindings and deny boundary are not implemented here. |
-| Kill after persisted wait, fresh isolate on another host, duplicate delivery and one reply | Not tested; there is no activation reducer or stand-in queue fixture in this worktree. |
+| Denial of ungranted filesystem, network, and extension access | Not checked. No fixture or capability boundary exists to exercise these denials. |
+| Persisted wait, isolate termination, fresh host, duplicate receipt, one reply | Not checked. No activation reducer or stand-in queue fixture exists. |
 
-## Implementation boundary
+To qualify this row, add and run a fixture that pins the Pi package and isolate
+runtime, bundles the Pi core, exposes only Thegn's model, scoped-read,
+proposed-edit, and durable-command bindings, and drives the failing-test task
+through a stand-in queue. The recovery check must persist a wait, dispose the
+first isolate, create a fresh isolate under another host identity from only the
+checkpoint and test receipt, deliver that receipt twice, and assert exactly one
+reply. Record package and runtime versions, imports, cold entry, peak RSS,
+process lifetime, and explicit denied-access results from that run.
 
-The RFC's proposed reference activation is new work, not a behavior hidden in
-the stock harness resolver. `crates/thegn-core/src/harness.rs` is a closed
-registry of external CLI launch knowledge, and
-`crates/thegn-host/src/daemon/agent_open.rs` resolves that launch through the
-ordinary sandbox path. Neither file owns a JavaScript runtime, portable
-checkpoint format, durable activation queue, or cross-host receipt protocol.
+## Source boundary
 
-The production queue must not activate this path based on this record. The
-next qualification needs a pinned Pi core package and V8 host, four explicit
-scoped bindings (model, file access, proposed edit, durable command), a
-deterministic failing-test task, and a durable stand-in queue. It must record
-the versions and measurements above, prove denied capabilities, then kill the
-first isolate after committing its wait and prove that a fresh isolate on a
-different host can receive the same test receipt twice and emit one reply.
+`crates/thegn-core/src/harness.rs` is a registry of external CLI launch
+knowledge. `crates/thegn-host/src/daemon/agent_open.rs` resolves a launch
+through the configured execution path. Neither is an implementation of a
+JavaScript isolate, portable checkpoint format, durable activation queue, or
+cross-host receipt protocol.
+
+The stock CLI's effective isolation depends on the selected placement and
+local policy. `host_fallback_allowed` in `crates/thegn-host/src/agent.rs`
+allows host execution only for local placement when host execution is explicitly
+permitted by disabled/`none` sandbox policy or the explicit run-on-host choice.
+A command-resolution test does not establish which boundary a live launch
+selected or qualify that boundary.
+
+The production queue must not activate the portable V8 path based on this
+record. The required executable fixture and runtime measurements remain open.
