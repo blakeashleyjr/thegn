@@ -2930,8 +2930,7 @@ impl ControlApi for DaemonService {
                     let Ok(pane_id) = u32::try_from(index) else {
                         break;
                     };
-                    let mut history =
-                        thegn_core::history::HistoryBuffer::new(lines.len().max(1));
+                    let mut history = thegn_core::history::HistoryBuffer::new(lines.len().max(1));
                     for line in lines {
                         history.push_line_at(line, std::time::SystemTime::UNIX_EPOCH);
                     }
@@ -5681,14 +5680,17 @@ mod tests {
         let closed_at_ms = loop {
             let closed_at_ms = {
                 let tombs = svc.tombs.lock().await;
-                tombs.get(&session.id, now_ms()).map(|tomb| {
-                    u64::try_from(tomb.exited_at_ms).expect("positive close timestamp")
-                })
+                tombs
+                    .get(&session.id, now_ms())
+                    .map(|tomb| u64::try_from(tomb.exited_at_ms).expect("positive close timestamp"))
             };
             if let Some(closed_at_ms) = closed_at_ms {
                 break closed_at_ms;
             }
-            assert!(std::time::Instant::now() < deadline, "pane exits and is retained");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pane exits and is retained"
+            );
             tokio::task::yield_now().await;
         };
 
@@ -5726,10 +5728,7 @@ mod tests {
         let (msg_tx, _msg_rx) = mpsc::channel(1);
         let mut live = shutdown_test_entry(msg_tx);
         live.meta.id = "closed-pane".into();
-        svc.sessions
-            .lock()
-            .await
-            .insert("closed-pane".into(), live);
+        svc.sessions.lock().await.insert("closed-pane".into(), live);
         let locator = TombstoneMatchLocator {
             daemon_id: svc.daemon_id.clone(),
             session_id: "closed-pane".into(),

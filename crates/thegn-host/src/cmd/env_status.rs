@@ -202,8 +202,23 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
             },
             Err(error) => (None, Some(format!("inventory read failed: {error:#}"))),
         };
+    let api_created_ms = info.as_ref().and_then(|i| i.created_at_ms);
+    // A sprite's lifetime counts from the later of its API `created_at` and
+    // its ledger record (written at create or adoption), as `env reap` and
+    // the lifetime reaper age it.
+    let lifetime_start_ms = match &provider {
+        thegn_svc::provider::Provider::Sprites(sprites) => match sprites.scope() {
+            Some(scope) => sprite_lifetime_start_ms(
+                scope,
+                info.as_ref().and_then(|i| i.name.as_deref()).unwrap_or(&id),
+                api_created_ms,
+            ),
+            None => api_created_ms,
+        },
+        _ => api_created_ms,
+    };
     let lifetime_left = super::fleet_inspect::lifetime_left_from_ms(
-        info.as_ref().and_then(|i| i.created_at_ms),
+        lifetime_start_ms,
         pc.max_lifetime_secs,
         now_ms,
     );
@@ -271,6 +286,32 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
         health,
         ssh: None,
     })
+}
+
+/// When a sprite's lifetime started: the later of the API `created_at` and
+/// the `created_at` of this scope's ledger record for `name`; either alone
+/// when the other is unknown. A record of another scope or provider, or an
+/// unreadable one, is ignored.
+fn sprite_lifetime_start_ms(
+    scope: &thegn_svc::sprites::ledger::OwnerScope,
+    name: &str,
+    api_ms: Option<i64>,
+) -> Option<i64> {
+    let record_ms = thegn_svc::vps::registry::read_checked(name)
+        .ok()
+        .flatten()
+        .filter(|record| {
+            record.provider == thegn_svc::sprites::ledger::LEDGER_PROVIDER
+                && !scope.owner.is_empty()
+                && record.owner == scope.owner
+                && record.account == scope.account
+                && record.created_at > 0
+        })
+        .and_then(|record| record.created_at.checked_mul(1000));
+    match (api_ms, record_ms) {
+        (Some(api), Some(record)) => Some(api.max(record)),
+        (api, record) => api.or(record),
+    }
 }
 
 fn ssh_report(env: String, worktree: String, ssh: crate::ssh_probe::SshStatus) -> EnvStatusReport {
@@ -571,6 +612,58 @@ mod tests {
         r.health = super::super::fleet_inspect::unprobed_report("asleep".into(), None);
         assert!(watch_events(&mut prev, &r).is_empty());
         assert!(prev.is_some(), "the last real sample is kept");
+    }
+
+    #[test]
+    fn adopted_sprite_lifetime_counts_from_its_ledger_record() {
+        use thegn_svc::sprites::ledger::{LEDGER_PROVIDER, OwnerScope};
+        use thegn_svc::vps::registry::{self, VpsRecord};
+        let _state = crate::testenv::IsolatedState::new();
+        let scope = OwnerScope {
+            owner: "ctl-status".into(),
+            account: "acct-status".into(),
+        };
+        let write = |name: &str, owner: &str, created_secs: i64| {
+            registry::write(&VpsRecord {
+                name: name.into(),
+                provider: LEDGER_PROVIDER.into(),
+                state: "ready".into(),
+                instance_id: String::new(),
+                ip: String::new(),
+                created_at: created_secs,
+                owner: owner.into(),
+                account: "acct-status".into(),
+                worktree: String::new(),
+            })
+            .unwrap();
+        };
+        let api_ms = Some(1_000_000_000_000);
+        // Adopted long after creation: lifetime starts at adoption.
+        write("sx-adopted", "ctl-status", 1_700_000_000);
+        assert_eq!(
+            sprite_lifetime_start_ms(&scope, "sx-adopted", api_ms),
+            Some(1_700_000_000_000)
+        );
+        let left = super::super::fleet_inspect::lifetime_left_from_ms(
+            sprite_lifetime_start_ms(&scope, "sx-adopted", api_ms),
+            3600,
+            1_700_000_600_000,
+        );
+        assert_eq!(left, Some(3000));
+        // Another controller's record and no record keep the API time.
+        write("sx-foreign", "ctl-other", 1_700_000_000);
+        assert_eq!(
+            sprite_lifetime_start_ms(&scope, "sx-foreign", api_ms),
+            api_ms
+        );
+        assert_eq!(sprite_lifetime_start_ms(&scope, "sx-none", api_ms), api_ms);
+        // An older record never extends past the API time.
+        write("sx-old", "ctl-status", 900_000_000);
+        assert_eq!(sprite_lifetime_start_ms(&scope, "sx-old", api_ms), api_ms);
+        assert_eq!(
+            sprite_lifetime_start_ms(&scope, "sx-adopted", None),
+            Some(1_700_000_000_000)
+        );
     }
 
     #[test]

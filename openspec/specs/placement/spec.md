@@ -188,6 +188,13 @@ their count; `fleet list --all` SHALL show them.
 - **THEN** it reports the cost using the published Sprites CPU and memory
   rates, matching the pricing source used by the fleet cost report
 
+#### Scenario: Adopted sprite's lifetime counts from adoption in env status
+
+- **WHEN** `env status` reads a Sprites sandbox whose ledger record under this
+  host's scope is newer than its API `created_at` (an adopted sprite)
+- **THEN** the time left before `max_lifetime_secs` counts from the later of
+  the two, as `env reap` and the lifetime reaper age it
+
 #### Scenario: Fleet list hides down records by default
 
 - **WHEN** the fleet contains down records and the user runs `fleet list`
