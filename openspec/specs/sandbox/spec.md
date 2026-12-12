@@ -666,9 +666,12 @@ updates/removals under the shared registry lock. Capacity checks SHALL include
 all controllers in the same provider authority and account, plus unreadable or
 ambiguous rows that may belong to that scope. Legacy name-keyed rows remain
 available to Sprites and Vercel and may be migrated only after the caller's
-fresh identity proof matches the locked legacy snapshot. Migration SHALL
-publish the scoped row before retiring the legacy row so interruption cannot
-free capacity.
+fresh identity proof binds the full destination scope and immutable provider
+resource id to the locked legacy snapshot. Authorities SHALL be canonicalized
+and credential-bearing authority inputs refused. Migration SHALL durably sync
+the scoped directory and its parent before retiring the legacy row, including
+when retrying an already published destination. Strict scoped reads SHALL take
+the shared registry lock so they cannot observe an in-progress migration.
 
 #### Scenario: Missing ledger state cannot authorize deletion
 

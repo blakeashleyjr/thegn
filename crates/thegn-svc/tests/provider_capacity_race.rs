@@ -39,9 +39,7 @@ fn capacity_race_child_fixture() {
         .expect("fixture cap is set")
         .parse::<usize>()
         .expect("fixture cap is a usize");
-    let scope_name = std::env::var(FIXTURE_SCOPE)
-        .expect("fixture scope is set")
-        .to_owned();
+    let scope_name = std::env::var(FIXTURE_SCOPE).expect("fixture scope is set");
     let scope = match scope_name.as_str() {
         "all" => ReserveScope::All,
         "hetzner" => ReserveScope::Provider("hetzner"),

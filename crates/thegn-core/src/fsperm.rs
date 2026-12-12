@@ -1213,6 +1213,74 @@ impl PrivateDir {
         }
     }
 
+    /// Open or create one private child directory relative to this held handle.
+    /// A newly created entry is followed by a sync of this directory so its
+    /// name is durable before callers publish data beneath it.
+    pub fn ensure_private_child_dir(&self, name: &str) -> std::io::Result<PrivateDir> {
+        let name_path = single_component(name)?;
+        #[cfg(unix)]
+        {
+            use nix::fcntl::{OFlag, openat};
+            use nix::sys::stat::{Mode, SFlag, fstat, mkdirat};
+            let fd = match openat(
+                &self.fd,
+                name_path,
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(nix::errno::Errno::ENOENT) => {
+                    match mkdirat(&self.fd, name_path, Mode::from_bits_truncate(0o700)) {
+                        Ok(()) => {}
+                        Err(nix::errno::Errno::EEXIST) => {}
+                        Err(error) => return Err(nix_io_error(error)),
+                    }
+                    openat(
+                        &self.fd,
+                        name_path,
+                        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(map_directory_open_error)?
+                }
+                Err(error) => return Err(map_directory_open_error(error)),
+            };
+            let stat = fstat(&fd).map_err(nix_io_error)?;
+            if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "private child entry is not a directory",
+                ));
+            }
+            check_private_child_dir(stat.st_uid, stat.st_mode & 0o022 != 0)?;
+            self.sync()?;
+            Ok(PrivateDir {
+                path: self.path.join(name_path),
+                fd,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let path = self.path.join(name_path);
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "private child entry is a symlink or not a directory",
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&path)?;
+                    restrict_dir_to_owner(&path)?;
+                }
+                Err(error) => return Err(error),
+            }
+            self.sync()?;
+            open_private_dir(&path)
+        }
+    }
+
     /// Read one entry's metadata relative to this held handle without
     /// following a leaf symlink. A missing entry is `None`.
     ///
