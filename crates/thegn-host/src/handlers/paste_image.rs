@@ -20,9 +20,8 @@
 //! invoked a paste — never on a timer, at startup, on focus, or from a watcher.**
 //! Image bytes are never logged (byte counts and outcomes only).
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use termwiz::terminal::TerminalWaker;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -269,130 +268,63 @@ struct DriveOutcome {
     stderr: String,
 }
 
-fn read_capped(mut r: impl Read, cap: u64) -> String {
-    let mut buf = Vec::new();
-    if let Err(error) = (&mut r).take(cap).read_to_end(&mut buf) {
-        tracing::debug!(target: "thegn::paste", error = %error, "remote drop output read failed");
-    }
-    if let Err(error) = std::io::copy(&mut r, &mut std::io::sink()) {
-        tracing::debug!(target: "thegn::paste", error = %error, "remote drop output drain failed");
-    }
-    String::from_utf8_lossy(&buf).into_owned()
-}
-
-// off-loop: this driver runs inside the paste worker; process waits are bounded
-// and stay off the event loop.
-#[expect(clippy::disallowed_methods)]
+/// Run the remote drop command with `payload` on stdin under the shared
+/// `thegn-proc` supervisor: its own process group, a wall-clock bound that
+/// covers the pipes as well as the leader, and bounded output capture. A
+/// descendant that inherits the pipes (a provider wrapper's helper, a
+/// backgrounded process) is terminated with the group instead of holding the
+/// paste worker until it exits. Success also requires the whole payload to have
+/// been written: a remote that exits 0 after a short read must not be reported
+/// as a delivered image.
 fn drive_child(
     mut cmd: std::process::Command,
     payload: &[u8],
     timeout: std::time::Duration,
     cap: u64,
 ) -> Result<DriveOutcome, String> {
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|error| format!("ssh spawn: {error}"))?;
-    let deadline = std::time::Instant::now() + timeout;
-
-    let Some(mut stdin) = child.stdin.take() else {
-        if let Err(error) = child.kill() {
-            tracing::debug!(target: "thegn::paste", %error, "remote drop child kill failed");
-        }
-        if let Err(error) = child.wait() {
-            tracing::debug!(target: "thegn::paste", %error, "remote drop child wait failed");
-        }
-        return Err("no stdin pipe".to_string());
+    let cap = usize::try_from(cap).unwrap_or(usize::MAX);
+    let limits = thegn_proc::Limits {
+        quiesce_after_leader: Some(std::time::Duration::ZERO),
+        term_grace: std::time::Duration::from_millis(500),
+        reader_grace: std::time::Duration::from_millis(250),
+        stdout: thegn_proc::Stream::Head { cap },
+        stderr: thegn_proc::Stream::Head { cap },
+        ..thegn_proc::Limits::silent(timeout)
     };
-    let Some(stdout) = child.stdout.take() else {
-        if let Err(error) = child.kill() {
-            tracing::debug!(target: "thegn::paste", %error, "remote drop child kill failed");
-        }
-        if let Err(error) = child.wait() {
-            tracing::debug!(target: "thegn::paste", %error, "remote drop child wait failed");
-        }
-        return Err("no stdout pipe".to_string());
-    };
-    let Some(stderr) = child.stderr.take() else {
-        if let Err(error) = child.kill() {
-            tracing::debug!(target: "thegn::paste", %error, "remote drop child kill failed");
-        }
-        if let Err(error) = child.wait() {
-            tracing::debug!(target: "thegn::paste", %error, "remote drop child wait failed");
-        }
-        return Err("no stderr pipe".to_string());
-    };
-
-    // The independent workers let a full input pipe and either full output pipe
-    // make progress at the same time.
-    let payload = payload.to_vec();
-    let writer = thegn_core::thread_name::spawn_named("thegn-paste-in", move || {
-        crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
-        // best-effort: a short write here is EPIPE — the remote died mid-stream
-        // — and that already surfaces as a non-zero child status below.
-        if let Err(error) = stdin.write_all(&payload) {
-            tracing::debug!(target: "thegn::paste", %error, "remote drop input write failed");
-        }
-        // Drop closes the pipe → the remote `cat` sees EOF and finishes.
-    });
-    let stdout_reader = thegn_core::thread_name::spawn_named("thegn-paste-out", move || {
-        crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
-        read_capped(stdout, cap)
-    });
-    let stderr_reader = thegn_core::thread_name::spawn_named("thegn-paste-err", move || {
-        crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
-        read_capped(stderr, cap)
-    });
-
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            Ok(None) => {
-                timed_out = true;
-                if let Err(error) = child.kill() {
-                    tracing::debug!(target: "thegn::paste", %error, "remote drop timeout kill failed");
-                }
-                break child.wait().map_err(|error| format!("ssh wait: {error}"));
-            }
-            Err(error) => {
-                if let Err(kill_error) = child.kill() {
-                    tracing::debug!(target: "thegn::paste", %kill_error, "remote drop child kill after wait error failed");
-                }
-                if let Err(wait_error) = child.wait() {
-                    tracing::debug!(target: "thegn::paste", %wait_error, "remote drop child wait after wait error failed");
-                }
-                break Err(format!("ssh wait: {error}"));
-            }
-        }
-    };
-
-    if writer.join().is_err() {
-        tracing::debug!(target: "thegn::paste", "remote drop input worker panicked");
+    // off-loop: this driver runs inside the paste worker.
+    let (run, feed) = thegn_proc::run_with_input(
+        &mut cmd,
+        &limits,
+        payload,
+        &std::sync::atomic::AtomicBool::new(false),
+    );
+    if let thegn_proc::End::Spawn(error) = &run.end {
+        return Err(format!("ssh spawn: {error}"));
     }
-    let stdout = match stdout_reader.join() {
-        Ok(output) => output,
-        Err(_) => {
-            tracing::debug!(target: "thegn::paste", "remote drop stdout worker panicked");
-            String::new()
+    let timed_out = matches!(run.end, thegn_proc::End::TimedOut);
+    let mut stderr = String::from_utf8_lossy(&run.stderr.bytes).into_owned();
+    let success = run.success() && feed.complete;
+    if run.success() && !feed.complete {
+        tracing::debug!(
+            target: "thegn::paste",
+            written = feed.written,
+            total = payload.len(),
+            "remote drop exited before reading the whole image"
+        );
+        if stderr.trim().is_empty() {
+            stderr = "remote drop stopped reading before the whole image was sent".into();
         }
-    };
-    let stderr = match stderr_reader.join() {
-        Ok(output) => output,
-        Err(_) => {
-            tracing::debug!(target: "thegn::paste", "remote drop stderr worker panicked");
-            String::new()
-        }
-    };
-
-    let status = status?;
+    } else if !success
+        && !timed_out
+        && stderr.trim().is_empty()
+        && let Some(error) = run.error()
+    {
+        stderr = format!("remote drop {error}");
+    }
     Ok(DriveOutcome {
-        success: status.success(),
+        success,
         timed_out,
-        stdout,
+        stdout: String::from_utf8_lossy(&run.stdout.bytes).into_owned(),
         stderr,
     })
 }
@@ -549,6 +481,64 @@ mod tests {
             elapsed < std::time::Duration::from_secs(10),
             "deadline should stop the child promptly, elapsed: {elapsed:?}"
         );
+    }
+
+    /// A descendant that inherits the output pipes must not hold the paste
+    /// worker past the deadline. The old driver killed only the direct child,
+    /// then joined its pipe readers, which waited for the grandchild's EOF.
+    #[cfg(unix)]
+    #[test]
+    fn drive_child_deadline_is_not_held_by_a_pipe_holding_grandchild() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 20 & exec sleep 20"]);
+        let started = std::time::Instant::now();
+
+        let outcome = drive_child(cmd, &[], std::time::Duration::from_millis(300), 4096)
+            .expect("timed-out child is reaped");
+        let elapsed = started.elapsed();
+
+        assert!(outcome.timed_out);
+        assert!(!outcome.success);
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "a grandchild holding the pipes must not extend the deadline, elapsed: {elapsed:?}"
+        );
+    }
+
+    /// The same holder after a successful exit: the path is reported promptly
+    /// instead of after the grandchild finishes.
+    #[cfg(unix)]
+    #[test]
+    fn drive_child_success_is_not_held_by_a_pipe_holding_grandchild() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "cat >/dev/null; sleep 20 & echo /remote/img.png"]);
+        let started = std::time::Instant::now();
+
+        let outcome = drive_child(cmd, b"png", std::time::Duration::from_secs(15), 4096)
+            .expect("child completes");
+        let elapsed = started.elapsed();
+
+        assert!(outcome.success, "stderr: {}", outcome.stderr);
+        assert_eq!(outcome.stdout.trim(), "/remote/img.png");
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "elapsed: {elapsed:?}"
+        );
+    }
+
+    /// A remote that exits 0 without reading the image has not delivered it.
+    #[cfg(unix)]
+    #[test]
+    fn drive_child_short_read_with_a_zero_exit_is_not_success() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exec 0<&-; echo /remote/img.png"]);
+
+        let payload = vec![7_u8; 300_000];
+        let outcome = drive_child(cmd, &payload, std::time::Duration::from_secs(20), 4096)
+            .expect("child status is returned");
+
+        assert!(!outcome.success, "a truncated image must not be pasted");
+        assert!(!outcome.stderr.trim().is_empty());
     }
 
     #[test]
