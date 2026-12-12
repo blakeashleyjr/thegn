@@ -18,6 +18,13 @@ pub fn log_text(text: &str) -> Cow<'_, str> {
     let mut changed = false;
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
+        // Line/paragraph separators are in `is_format`'s range, so they must be
+        // replaced before the removal below or they silently join two lines.
+        if matches!(ch as u32, 0x2028 | 0x2029) {
+            changed = true;
+            out.push('\u{FFFD}');
+            continue;
+        }
         if is_format(ch) {
             changed = true;
             continue;
@@ -30,9 +37,6 @@ pub fn log_text(text: &str) -> Cow<'_, str> {
                 '\u{7f}' => out.push_str("^?"),
                 _ => push_unicode_escape(&mut out, ch),
             }
-        } else if matches!(ch as u32, 0x2028 | 0x2029) {
-            changed = true;
-            out.push('\u{FFFD}');
         } else {
             out.push(ch);
         }
@@ -111,6 +115,11 @@ mod tests {
         assert_eq!(log_text("x\u{1b}[2J"), "x^[[2J");
         assert_eq!(log_text("x\u{9b}z"), "x\\u{9b}z");
         assert_eq!(display_text("a\u{00ad}\u{fff9}b"), "a\u{FFFD}\u{FFFD}b");
+    }
+
+    #[test]
+    fn log_text_replaces_line_separators_instead_of_joining_words() {
+        assert_eq!(log_text("a\u{2028}b\u{2029}c"), "a\u{FFFD}b\u{FFFD}c");
     }
 
     fn thegn_core_width(text: &str) -> usize {
