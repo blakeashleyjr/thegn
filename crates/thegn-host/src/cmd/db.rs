@@ -584,7 +584,7 @@ fn plan_name(step: MaintenanceStep) -> String {
             live_bytes,
             free_bytes,
         } => format!(
-            "manual conversion ({} MB live, {} MB reclaimable)",
+            "manual conversion ({} MiB live, {} MiB reclaimable)",
             live_bytes.div_ceil(MIB),
             free_bytes.div_ceil(MIB)
         ),
@@ -1114,7 +1114,7 @@ mod tests {
                 live_bytes: 300 * MIB,
                 free_bytes: 5 * MIB,
             }),
-            "manual conversion (300 MB live, 5 MB reclaimable)"
+            "manual conversion (300 MiB live, 5 MiB reclaimable)"
         );
     }
 

@@ -279,6 +279,63 @@ fn static_output_precedes_legacy_migration_and_both_profile_selectors() {
 }
 
 #[test]
+fn config_set_redacts_signed_calendar_url_in_array_confirmation() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("calendar.toml");
+    let sentinel = "SIGNED_SUBSCRIPTION_SENTINEL";
+    let value = format!(
+        r#"[{{ name = "work", provider = "ics_url", url = "https://example.test/feed?sig={sentinel}" }}]"#
+    );
+    let output = fixture.run(
+        &["config", "set", "calendar.accounts", &value],
+        Some(&config),
+        false,
+    );
+    assert!(
+        output.status.success(),
+        "config set failed: {}",
+        output.stderr
+    );
+    assert!(config.exists(), "config set did not write the file");
+    assert!(
+        !output.stdout.contains(sentinel),
+        "confirmation leaked the signed URL: {}",
+        output.stdout
+    );
+    fixture.close();
+}
+
+#[test]
+fn config_validate_omits_absent_main_layer_and_reports_admission_refusal() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("missing-config.toml");
+    let mut command = fixture.command(
+        &fixture.binary(),
+        &["config", "validate"],
+        Some(&config),
+        false,
+    );
+    command.env("THEGN_SANDBOX_ENABLED", "not-a-bool");
+    let output = fixture.run_command(command);
+    assert!(
+        !output.status.success(),
+        "invalid environment value was accepted"
+    );
+    assert!(
+        output.stderr.contains("startup would refuse this configuration"),
+        "missing admission diagnostic: {}",
+        output.stderr
+    );
+    assert!(
+        !output.stdout.contains("no config file") && !output.stderr.contains("no config file"),
+        "absent main layer was summarized: stdout={} stderr={}",
+        output.stdout,
+        output.stderr
+    );
+    fixture.close();
+}
+
+#[test]
 fn paths_alias_registration_help_and_version_keep_their_output_contract() {
     let mut fixture = Fixture::new();
     fixture.legacy();
