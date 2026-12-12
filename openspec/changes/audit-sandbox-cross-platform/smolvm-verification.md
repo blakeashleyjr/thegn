@@ -2,13 +2,20 @@
 
 ## Status: verification tracked by THE-2090
 
-The verification gate and its current host evidence now live in
-[`../add-smolvm-backend/verification.md`](../add-smolvm-backend/verification.md).
-That record is unverified: this Linux host lacks `/dev/kvm` and its existing
-smolvm launcher cannot execute; the owner's Mac was not available in this
-session. No live behavior was inferred. Keep `Backend::Smol` reserved and do not
-add activation code or change its matrix class until the new record contains
-the required live evidence and applies the decision rules.
+The verification gate and host evidence now live in
+[`../add-smolvm-backend/verification.md`](../add-smolvm-backend/verification.md),
+with task policy in [`../add-smolvm-backend/tasks.md`](../add-smolvm-backend/tasks.md).
+The recorded launcher and missing-KVM preflight was in the worktree environment,
+not the named Linux dev box, so it does not answer THE-141's installability
+fallback. No live behavior was inferred. All required live results from the
+named Linux host gate starting WS07-P2-03. A failed installability attempt
+answers THE-141's fallback but leaves WS07-P2-03 blocked until a later Linux
+session supplies the results. Mac rows may be marked not run when unavailable
+and do not block writing the definition; macOS must remain out of
+`live_tested_on` and unsupported until those rows pass. Keep
+`Backend::Smol` reserved: no liveness, enter, or teardown code and no matrix
+class flip before the CLI surface is verified against a real live smolvm
+install.
 
 Task tracking is in `openspec/changes/add-smolvm-backend/tasks.md`. The
 candidate-runtime evaluation below remains here for WS07-P3-03 to update.

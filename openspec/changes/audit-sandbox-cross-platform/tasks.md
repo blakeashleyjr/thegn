@@ -74,11 +74,19 @@
 
 ## 5. smolvm verification (moved; activation remains gated)
 
-- [ ] 5.1 See `openspec/changes/add-smolvm-backend/verification.md` for the
-      per-host evidence table and current unverified status. Complete the live
-      Linux and macOS checks there before starting WS07-P2-03.
-- [ ] 5.2 Apply that change's decision rules before adding liveness, enter, or
-      teardown wiring, changing the matrix class, or removing the
+- [ ] 5.1 Verification evidence and task tracking are in
+      `openspec/changes/add-smolvm-backend/verification.md` and
+      `openspec/changes/add-smolvm-backend/tasks.md`. All required live results
+      from the named Linux host gate starting WS07-P2-03. A failed
+      installability attempt answers THE-141's fallback but leaves WS07-P2-03
+      blocked until a later Linux session supplies the results. Unavailable Mac
+      rows may be recorded as not run and do not block writing the definition;
+      the Mac remains out of
+      `live_tested_on` and macOS support cannot be claimed until its rows pass.
+- [ ] 5.2 Keep the activation restriction explicit: no liveness, enter, or
+      teardown wiring and no matrix-class flip before the CLI surface is
+      verified against a real live smolvm install. Apply the new change's
+      platform-specific decision rules before activation or removing the
       `Backend::Smol` verification caveat.
 
 ## 6. Finish

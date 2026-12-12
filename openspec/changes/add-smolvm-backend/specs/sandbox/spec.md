@@ -14,8 +14,11 @@ used to activate the backend or to claim support for that host platform.
 
 - **WHEN** the runtime cannot be installed or run on a required verification
   host
-- **THEN** the verification record names the host, runtime version as
-  unavailable, and the failure reason
+- **THEN** the verification record names the host and failure reason
+- **AND** it records the runtime version if the CLI can report it, even when
+  the host cannot boot a VM
+- **AND** it records the version as unavailable only when the CLI cannot report
+  a version
 - **AND** the backend remains unverified for that host
 
 #### Scenario: A required manifest claim fails
@@ -37,4 +40,5 @@ is provided.
 - **WHEN** a profile uses a backend without single-file mount support
 - **THEN** the backend reports git metadata as unpinnable
 - **AND** an integrity mode that depends on pinned git metadata refuses that
-  backend
+  backend unless an equivalent integrity boundary has been verified for that
+  backend under B23 and O23

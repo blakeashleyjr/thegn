@@ -2,13 +2,31 @@
 
 ## Status: unverified; downstream definition blocked
 
-No smolvm runtime check was run in this worktree. The Linux host is NixOS 27.05
-(`7.3.8 #1-NixOS x86_64`) on an AMD Ryzen AI 9 HX 370 w/ Radeon 890M. It has no
-`/dev/kvm`. The existing `~/.local/bin/smolvm` link resolves to
-`~/.smolvm/smolvm`, but that launcher fails before starting with
-`/bin/bash: bad interpreter: No such file or directory`. The smolvm version,
-installation method, and checksum are therefore unavailable. No machine was
-created, and no runtime output was captured.
+No smolvm runtime check was run in this worktree environment. This is a local
+preflight record, not evidence from the named Linux KVM dev box in the issue
+brief, and it does not establish whether smolvm is installable on that intended
+host. The worktree environment is NixOS 27.05 (`7.3.8 #1-NixOS x86_64`) on an
+AMD Ryzen AI 9 HX 370 w/ Radeon 890M; it has no `/dev/kvm`. The existing
+`~/.local/bin/smolvm` link resolves to `~/.smolvm/smolvm`, but its interpreter
+is unavailable here. No fresh install was attempted because this environment
+does not have KVM and is not the intended Linux host. The smolvm version,
+installation method, and checksum are therefore unavailable here. No machine
+was created, and no runtime output was captured.
+
+Exact local preflight commands and outcomes:
+
+| Command | Exit status | Raw output / observation |
+| --- | --- | --- |
+| `readlink -f "$HOME/.local/bin/smolvm"` | 0 | `/home/blake/.smolvm/smolvm` |
+| `test -e /dev/kvm` | 1 | No output; `/dev/kvm` is absent. |
+| `test -r /dev/kvm -a -w /dev/kvm` | 1 | No output; `/dev/kvm` is not both readable and writable. |
+| `"$HOME/.local/bin/smolvm" --version` | 126 | `/run/current-system/sw/bin/bash: /home/blake/.local/bin/smolvm: /bin/bash: bad interpreter: No such file or directory` |
+
+These results show only that the worktree environment could not run the
+existing launcher and lacked KVM. They do not answer THE-141's fallback for its
+named Linux dev box. That host still needs an installability attempt or an
+explicitly recorded reason the host could not be accessed; WS07-P2-03 remains
+blocked until the required Linux results exist.
 
 The owner's Mac was not available in this session. The Mac rows are separately
 marked not run; no Linux result substitutes for them. Since the spike did not
@@ -18,14 +36,15 @@ start, there are no spike machines to delete. No VMM process was launched.
 
 | Host ID | Platform facts | smolvm version | Install method | Checksum |
 | --- | --- | --- | --- | --- |
-| Linux-WS3 | NixOS 27.05; kernel `7.3.8 #1-NixOS x86_64`; AMD Ryzen AI 9 HX 370 w/ Radeon 890M; `/dev/kvm` absent | unavailable: launcher cannot execute | Existing launcher at `~/.local/bin/smolvm` resolves to `~/.smolvm/smolvm`, but its `/bin/bash` interpreter is missing; no new install attempted because KVM is absent | unavailable |
+| Worktree environment (not the named Linux dev box) | NixOS 27.05; kernel `7.3.8 #1-NixOS x86_64`; AMD Ryzen AI 9 HX 370 w/ Radeon 890M; `/dev/kvm` absent | unavailable: launcher cannot execute (exit 126) | Existing launcher resolves to `/home/blake/.smolvm/smolvm`; no fresh install attempted because this environment lacks KVM and is not the intended host | unavailable |
 | Owner-Mac | Not available in this session | unavailable | Not run | unavailable |
 
 ## Check results
 
-Linux rows use host ID `Linux-WS3` and version `unavailable` as recorded above.
-Mac rows use host ID `Owner-Mac` and version `unavailable`. No raw command
-output from the smolvm CLI exists because the executable could not start.
+Linux rows use the worktree environment and version `unavailable` as recorded above.
+Mac rows use host ID `Owner-Mac` and version `unavailable`. No raw runtime-check
+output from smolvm exists because the executable could not start; local
+preflight output and statuses are recorded above.
 
 | Check | Linux result | Mac result | Evidence / decision |
 | --- | --- | --- | --- |
@@ -48,9 +67,10 @@ output from the smolvm CLI exists because the executable could not start.
 
 ## Decision-rule outcomes
 
-- **Installability / THE-141:** unverified on this Linux host. The launcher
-- failure and missing KVM are recorded above. This answers the fallback branch
-  of the owner decision for this host only; macOS remains unrun.
+- **Installability / THE-141:** unresolved for the named Linux dev box. The
+  worktree preflight failure above is from a separate environment and does not
+  satisfy the owner decision's fallback. No fresh install was attempted here;
+  the named host still needs the installability result. macOS remains unrun.
 - **Check 4 / shipped status:** unresolved. No path-preserving result exists;
   smolvm remains reserved and WS07-P2-03 is blocked pending a runnable host.
 - **CLI argv differences:** unknown. No live CLI surface was observed, so the
@@ -79,3 +99,17 @@ output from the smolvm CLI exists because the executable could not start.
   returned, so do not finalize the lower bound.
 
 No spike machine or VMM process was launched by this run.
+
+## Strict OpenSpec validation
+
+Attempted from the worktree root:
+
+```text
+$ openspec validate --all --strict
+/run/current-system/sw/bin/bash: line 1: openspec: command not found
+exit status: 127
+```
+
+Strict validation remains unverified. This environment has no `openspec`
+executable, so the acceptance criterion must be rerun where the CLI is
+available; hardware availability does not affect this validation requirement.

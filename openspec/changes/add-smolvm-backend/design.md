@@ -4,17 +4,29 @@
 
 The spike script is `scripts/spikes/ws07-p2-01.sh`. It uses an empty scratch
 directory, throwaway `tgspike-*` machine names, and only the scratch directory
-as a guest mount. It does not start `smolvm serve` and its cleanup trap deletes
-machines. The script must only be run on a host with a working smolvm binary and
-the required hypervisor; this worktree host has neither a usable launcher nor
-`/dev/kvm`.
+as a guest mount. It does not start `smolvm serve`. Its cleanup trap is not
+proof of cleanup: the probe suppresses delete errors and clears its machine
+list afterward. After the probe, explicitly confirm every named machine is
+deleted and no VMM or helper process remains; record the commands, outputs, and
+exit statuses. For check 16, measure one idle machine only, record the process
+count and RSS after 60 seconds, then record the count after stop and delete.
+The script's four-machine snapshot is not per-machine evidence. The script must
+only be run on a host with a working smolvm binary and the required hypervisor.
 
-The Linux host observed for this record is NixOS 27.05, kernel
-`7.3.8 #1-NixOS x86_64`, CPU AMD Ryzen AI 9 HX 370 w/ Radeon 890M. The
-`~/.local/bin/smolvm` symlink resolves to `~/.smolvm/smolvm`, whose launcher
-fails with `bad interpreter: No such file or directory` for `/bin/bash`.
-`/dev/kvm` does not exist. Therefore no smolvm version or checksum can be
-reported, and no CLI or runtime claim has been tested.
+The probe's automatic output also leaves required observations to the operator.
+For check 7, perform and record the DNS lookup as well as the public TCP test.
+For check 9, record whether hostname re-resolution follows an IP change, not
+only whether the initial hostname is reachable. For check 10, inspect and
+record the process argv while the secret-bearing exec is active; a post-exit
+`ps` search is insufficient.
+
+The worktree environment observed for this record is NixOS 27.05, kernel
+`7.3.8 #1-NixOS x86_64`, CPU AMD Ryzen AI 9 HX 370 w/ Radeon 890M. It is not
+the named Linux KVM dev box from the issue. Its existing launcher resolves to
+`/home/blake/.smolvm/smolvm` and fails with `bad interpreter: No such file or
+directory` for `/bin/bash`; `/dev/kvm` does not exist. No fresh install was
+attempted. This local preflight does not answer the intended host's
+installability fallback; see `verification.md` for exact commands and outputs.
 
 The owner's Mac was not available to this session. Linux results must not stand
 in for macOS results. The complete row-by-row record is in `verification.md`.

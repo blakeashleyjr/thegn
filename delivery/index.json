@@ -679,7 +679,7 @@
           "project": "Cross-Platform Support & Verification"
         }
       ],
-      "summary": "smolvm remains unverified because this Linux host has no KVM and its launcher cannot execute; live Linux and Mac evidence gates the shipped definition."
+      "summary": "The worktree preflight is not evidence from the named Linux dev box; required live Linux results gate WS07-P2-03. Mac rows may be unavailable while the backend remains unverified and excluded from macOS support."
     },
     {
       "change": "add-sqlite-attempt-recovery",
@@ -1001,7 +1001,7 @@
           "project": "Cross-Platform Support & Verification"
         }
       ],
-      "summary": "The isolation matrix shipped; smolvm and WSL still need real-host verification."
+      "summary": "The isolation matrix shipped; smolvm verification is tracked by THE-2090 and WSL still needs real-host verification. THE-141's tracker transition remains with the lead."
     },
     {
       "change": "authenticate-pr-agent-authorship",
