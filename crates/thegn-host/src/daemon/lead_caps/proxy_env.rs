@@ -41,9 +41,15 @@ pub(crate) async fn profile_env(
 }
 
 /// Refuse a profile name that is empty, longer than 128 bytes, or carries a
-/// control character: it reaches the served and refused log lines verbatim.
+/// control or format character (line separators, bidi overrides, zero-width
+/// marks): it reaches the served and refused log lines verbatim.
 fn validate_profile_name(profile: &str) -> Result<(), ControlError> {
-    if profile.is_empty() || profile.len() > 128 || profile.chars().any(char::is_control) {
+    if profile.is_empty()
+        || profile.len() > 128
+        || profile
+            .chars()
+            .any(thegn_core::terminal_text::is_terminal_sensitive)
+    {
         return Err(ControlError::InvalidArgument("invalid profile name".into()));
     }
     Ok(())
@@ -157,5 +163,30 @@ mod tests {
                 Err(ControlError::InvalidArgument(_))
             ));
         }
+    }
+
+    /// A Read-scoped caller's refused request logs the name verbatim, so a
+    /// line separator or bidi override must be refused like a C0 control:
+    /// either can forge or visually reorder the daemon's audit line.
+    #[test]
+    fn profile_env_rejects_line_separators_and_bidi_controls() {
+        for bad in [
+            "lead\u{2028}forged line",
+            "lead\u{2029}forged",
+            "lead\u{202e}dael",
+            "lead\u{2066}x\u{2069}",
+            "lead\u{200b}",
+            "\u{feff}lead",
+        ] {
+            assert!(
+                matches!(
+                    validate_profile_name(bad),
+                    Err(ControlError::InvalidArgument(_))
+                ),
+                "{bad:?} must be refused"
+            );
+        }
+        // Ordinary non-ASCII names stay valid.
+        assert!(validate_profile_name("équipe").is_ok());
     }
 }
