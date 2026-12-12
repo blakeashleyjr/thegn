@@ -164,6 +164,7 @@ fn collect_streams(
     err: Reader,
     stop: &AtomicBool,
     deadline: Option<Instant>,
+    watch_cancel: bool,
     mut out_ready: Option<io::Result<TailResult>>,
     mut err_ready: Option<io::Result<TailResult>>,
 ) -> Result<StreamResult, (TailResult, TailResult)> {
@@ -180,7 +181,9 @@ fn collect_streams(
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
-            if deadline.is_some_and(|end| Instant::now() >= end) {
+            if deadline.is_some_and(|end| Instant::now() >= end)
+                || (watch_cancel && crate::fold_cancel::requested())
+            {
                 return None;
             }
             std::thread::sleep(POLL);
@@ -376,6 +379,7 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> CaptureResult {
                 err_rx,
                 &stop,
                 Some(Instant::now() + TERM_GRACE),
+                false,
                 out_ready,
                 err_ready,
             )
@@ -401,6 +405,9 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> CaptureResult {
         err_rx,
         &stop,
         streams_deadline,
+        // An unbounded gate (timeout 0) must still stop on cancellation when
+        // a descendant keeps an output pipe open after the leader exits.
+        !cancelled,
         out_ready,
         err_ready,
     ) {
@@ -430,8 +437,13 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> CaptureResult {
                     log,
                 };
             }
+            let reason = if !cancelled && crate::fold_cancel::requested() {
+                "gate was cancelled while a descendant retained an output pipe; the gate workspace lease is quarantined"
+            } else {
+                "gate descendant retained an output pipe after the deadline; the gate workspace lease is quarantined"
+            };
             return CaptureResult::Poisoned {
-                reason: "gate descendant retained an output pipe after the deadline; the gate workspace lease is quarantined".into(),
+                reason: reason.into(),
                 log,
             };
         }
@@ -458,7 +470,9 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> CaptureResult {
     };
     let mut group_deadline_expired = false;
     while !group.is_empty() {
-        if deadline.is_some_and(|end| Instant::now() >= end) {
+        if deadline.is_some_and(|end| Instant::now() >= end)
+            || (!cancelled && crate::fold_cancel::requested())
+        {
             group_deadline_expired = true;
             break;
         }
@@ -754,6 +768,57 @@ mod tests {
             matches!(output, CaptureResult::Poisoned { reason, .. } if reason.contains("process group remained active"))
         );
         std::thread::sleep(Duration::from_millis(500));
+    }
+
+    fn cancel_after(
+        delay: Duration,
+    ) -> (crate::fold_cancel::CancelScope, std::thread::JoinHandle<()>) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&cancelled);
+        let signal_thread = std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            signal.store(true, Ordering::Release);
+        });
+        let scope = crate::fold_cancel::scope(move || cancelled.load(Ordering::Acquire));
+        (scope, signal_thread)
+    }
+
+    #[test]
+    fn cancel_stops_an_unbounded_gate_whose_descendant_retains_a_pipe() {
+        let command = shell!("(sleep 2) & exit 0");
+        let (_scope, signal_thread) = cancel_after(Duration::from_millis(150));
+        let started = Instant::now();
+        let output = run(command, Duration::ZERO);
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "cancellation waited for the descendant: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(&output, CaptureResult::Poisoned { reason, .. } if reason.contains("cancelled")),
+            "got {output:?}"
+        );
+        signal_thread.join().expect("cancellation signal thread");
+    }
+
+    #[test]
+    fn cancel_stops_an_unbounded_gate_whose_group_outlives_its_leader() {
+        let command = shell!("(sleep 2 >/dev/null 2>&1) & exit 0");
+        let (_scope, signal_thread) = cancel_after(Duration::from_millis(150));
+        let started = Instant::now();
+        let output = run(command, Duration::ZERO);
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "cancellation waited for the process group: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(&output, CaptureResult::Poisoned { reason, .. } if reason.contains("process group remained active")),
+            "got {output:?}"
+        );
+        signal_thread.join().expect("cancellation signal thread");
+        // The escaped sleeper cannot be signalled after its leader was reaped.
+        std::thread::sleep(Duration::from_millis(1900));
     }
 
     #[test]
