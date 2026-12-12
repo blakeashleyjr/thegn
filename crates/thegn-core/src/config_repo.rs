@@ -430,24 +430,57 @@ impl std::error::Error for RepoOverlayParseError {}
 /// tolerant loader's precedence: a malformed winner does not fall through.
 pub fn repo_overlay_parse_error(repo_root: &Path) -> Option<RepoOverlayParseError> {
     let discovery = discover_repo_overlay(repo_root);
+    // Discovery falls through unreadable candidates so ordinary config loads
+    // remain tolerant. Admission must not do that for a size-rejected winner:
+    // its sandbox policy may be the one the queued agent is required to honor.
+    if let Some(rejected) = discovery.unreadable_candidates().iter().find(|unreadable| {
+        unreadable.error.contains("repo overlay exceeds the")
+            && discovery.selected().map_or(true, |selected| {
+                overlay_precedence(&unreadable.path) < overlay_precedence(&selected.path)
+            })
+    }) {
+        return Some(RepoOverlayParseError {
+            path: rejected.path.clone(),
+            error: rejected.error.clone(),
+            selected_env: String::new(),
+        });
+    }
     let candidate = discovery.selected()?;
     parse_repo_config(&candidate.body, candidate.format)
         .err()
         .map(|error| RepoOverlayParseError {
             path: candidate.path.clone(),
             error,
-            selected_env: lenient_env_selector(&candidate.body),
+            selected_env: lenient_env_selector(&candidate.body, candidate.format),
         })
+}
+
+fn overlay_precedence(path: &Path) -> usize {
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("toml") => 0,
+        Some("yaml") => 1,
+        Some("yml") => 2,
+        Some("json") => 3,
+        _ => usize::MAX,
+    }
 }
 
 /// Best-effort extraction of a top-level `env = "VALUE"` or `env: VALUE`
 /// selector from malformed overlay text.
 ///
 /// Only top-level keys count: a TOML `env =` after the first `[table]`
-/// header, or an indented YAML `env:`, belongs to a nested table and is not
-/// the repo's env selector. A trailing `# comment` is not part of the value.
-pub(crate) fn lenient_env_selector(text: &str) -> String {
+/// header, or a YAML `env:` more indented than the document's root mapping,
+/// belongs to a nested table. A trailing `# comment` is not part of the value.
+pub(crate) fn lenient_env_selector(text: &str, format: OverlayFormat) -> String {
     let mut in_toml_table = false;
+    let yaml_root_indent = (format == OverlayFormat::Yaml)
+        .then(|| {
+            text.lines()
+                .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+                .map(|line| line.len() - line.trim_start().len())
+                .min()
+        })
+        .flatten();
     for line in text.lines() {
         let t = line.trim();
         if t.starts_with('[') {
@@ -464,7 +497,9 @@ pub(crate) fn lenient_env_selector(text: &str) -> String {
             }
             rest
         } else if let Some(rest) = rest.strip_prefix(':') {
-            if line.starts_with(char::is_whitespace) {
+            if format != OverlayFormat::Yaml
+                || yaml_root_indent != Some(line.len() - line.trim_start().len())
+            {
                 continue;
             }
             rest
@@ -473,6 +508,9 @@ pub(crate) fn lenient_env_selector(text: &str) -> String {
         };
         let rest = rest.trim();
         let value = match rest.chars().next() {
+            Some('"') if format == OverlayFormat::Toml && rest.starts_with("\"\"\"") => {
+                rest[3..].split("\"\"\"").next().unwrap_or("")
+            }
             Some(quote @ ('"' | '\'')) => rest[1..].split(quote).next().unwrap_or(""),
             _ => rest.split(" #").next().unwrap_or(""),
         }
@@ -700,25 +738,64 @@ mod tests {
     #[test]
     fn lenient_env_selector_ignores_trailing_comments() {
         assert_eq!(
-            lenient_env_selector("env = \"sprites\" # remote box\n"),
+            lenient_env_selector("env = \"sprites\" # remote box\n", OverlayFormat::Toml),
             "sprites"
         );
-        assert_eq!(lenient_env_selector("env = 'sprites'  # x\n"), "sprites");
-        assert_eq!(lenient_env_selector("env: bigbox # remote\n"), "bigbox");
+        assert_eq!(
+            lenient_env_selector("env = 'sprites'  # x\n", OverlayFormat::Toml),
+            "sprites"
+        );
+        assert_eq!(
+            lenient_env_selector("env: bigbox # remote\n", OverlayFormat::Yaml),
+            "bigbox"
+        );
     }
 
     #[test]
     fn lenient_env_selector_ignores_nested_env_keys() {
         // A TOML `env =` under a table header is not the top-level selector.
         assert_eq!(
-            lenient_env_selector("[hooks.post_create]\nenv = \"nested\"\n"),
+            lenient_env_selector(
+                "[hooks.post_create]\nenv = \"nested\"\n",
+                OverlayFormat::Toml
+            ),
             ""
         );
         // An indented YAML `env:` is nested too.
-        assert_eq!(lenient_env_selector("sandbox:\n  env: nested\n"), "");
+        assert_eq!(
+            lenient_env_selector("sandbox:\n  env: nested\n", OverlayFormat::Yaml),
+            ""
+        );
         // The top-level selector is still found before any table.
         assert_eq!(
-            lenient_env_selector("env = \"sprites\"\n[sandbox]\nenv = \"other\"\n"),
+            lenient_env_selector(
+                "env = \"sprites\"\n[sandbox]\nenv = \"other\"\n",
+                OverlayFormat::Toml
+            ),
+            "sprites"
+        );
+    }
+
+    #[test]
+    fn repo_overlay_parse_error_recovers_indented_yaml_and_triple_quoted_toml_env() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".thegn.yaml"),
+            "  env: sprites\n  sandbox: [\n",
+        )
+        .unwrap();
+        assert_eq!(
+            repo_overlay_parse_error(dir.path()).unwrap().selected_env,
+            "sprites"
+        );
+
+        std::fs::write(
+            dir.path().join(".thegn.toml"),
+            "env = \"\"\"sprites\"\"\"\nsandbox = 1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            repo_overlay_parse_error(dir.path()).unwrap().selected_env,
             "sprites"
         );
     }
@@ -740,6 +817,32 @@ mod tests {
         assert_eq!(discovery.unreadable_candidates().len(), 1);
         assert_eq!(discovery.unreadable_candidates()[0].path, path);
         assert!(discovery.unreadable_candidates()[0].error.contains("limit"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlay_reader_refuses_a_symlink_after_the_metadata_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("outside.toml");
+        std::fs::write(&target, "env = 'sprites'\n").unwrap();
+        let link = dir.path().join(".thegn.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(read_overlay_body(&link).is_err());
+    }
+
+    #[test]
+    fn parse_error_preserves_size_rejection_ahead_of_lower_priority_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let oversized = dir.path().join(".thegn.toml");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(MAX_REPO_OVERLAY_BYTES + 1).unwrap();
+        drop(file);
+        std::fs::write(dir.path().join(".thegn.json"), "{}").unwrap();
+
+        let error = repo_overlay_parse_error(dir.path()).unwrap();
+        assert_eq!(error.path, oversized);
+        assert!(error.error.contains("limit"));
     }
 
     #[test]

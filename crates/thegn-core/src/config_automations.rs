@@ -962,6 +962,18 @@ urgency = "alert"
         assert_eq!(cfg.effective_automations().rules[0].name, "blocked-coder");
     }
 
+    #[test]
+    fn repo_automation_detection_ignores_candidates_rejected_by_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut body = String::from("[automations]\nenabled = true\n");
+        body.push_str(&format!("#{}\n", "x".repeat(1024 * 1024)));
+        std::fs::write(dir.path().join(".thegn.toml"), body).unwrap();
+        std::fs::write(dir.path().join(".thegn.yaml"), "sandbox: {}\n").unwrap();
+
+        let cfg = crate::config::Config::default();
+        assert!(cfg.repo_automation_warnings(dir.path()).is_empty());
+    }
+
     fn rule_with(when: &str, then: AutomationActionConfig) -> AutomationsConfig {
         let mut cfg = valid();
         cfg.rules[0].when = when.into();

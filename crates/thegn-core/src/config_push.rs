@@ -653,7 +653,7 @@ mod tests {
             inbox.validate_errors()
         );
         let c = inbox.ceiling();
-        assert!(c.allows(Scope::Read) && c.allows(Scope::Git));
+        assert!(c.contains(Scope::Read) && c.contains(Scope::Git));
         assert!(!c.allows(Scope::Write));
     }
 

@@ -8084,29 +8084,14 @@ pub use crate::config_validate::validate_str;
 /// Parsing into a generic value is detection-only; the content is never
 /// deserialized as [`AutomationsConfig`] or merged into [`Config`].
 fn repo_overlay_with_automations(repo_root: &std::path::Path) -> Option<PathBuf> {
-    for (ext, kind) in [
-        ("toml", "toml"),
-        ("yaml", "yaml"),
-        ("yml", "yaml"),
-        ("json", "json"),
-    ] {
-        let path = repo_root.join(format!(".thegn.{ext}"));
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let value = match kind {
-            "toml" => toml::from_str::<toml::Value>(&text)
-                .ok()
-                .and_then(|value| serde_json::to_value(value).ok()),
-            "yaml" => serde_saphyr::from_str::<serde_json::Value>(&text).ok(),
-            _ => serde_json::from_str::<serde_json::Value>(&text).ok(),
-        };
-        return value
-            .and_then(|value| value.as_object().map(|map| map.contains_key("automations")))
-            .filter(|present| *present)
-            .map(|_| path);
-    }
-    None
+    let discovery = crate::config_repo::discover_repo_overlay(repo_root);
+    let candidate = discovery.selected()?;
+    let value = crate::config_repo::parse_overlay_value(&candidate.body, candidate.format).ok()?;
+    value
+        .as_object()
+        .map(|map| map.contains_key("automations"))
+        .filter(|present| *present)
+        .map(|_| candidate.path.clone())
 }
 
 /// Load and parse a repo-root `.thegn.*` overlay, if present. Tries TOML,

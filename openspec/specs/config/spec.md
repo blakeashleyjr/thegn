@@ -169,10 +169,15 @@ type, and `config set` MUST retain its atomic rollback behavior.
 
 The trusted layers (main file, profile overlay) SHALL be TOML only. The
 repo-root overlay SHALL be read from `.thegn.toml`, `.thegn.yaml`,
-`.thegn.yml`, or `.thegn.json` — in that precedence order, first existing
-file wins. When more than one `.thegn.*` candidate exists in a repo root, the
-load MUST warn once, naming the file used and the file(s) ignored, by path
-only (never echoing file contents).
+`.thegn.yml`, or `.thegn.json` — in that precedence order, selecting the first
+readable regular file. A candidate larger than 1 MiB is unreadable and MUST
+not be buffered or parsed; it remains visible in diagnostics while tolerant
+configuration discovery may select a lower-priority readable candidate. Queue
+agent admission MUST refuse to proceed when a higher-priority candidate was
+rejected for exceeding this limit, since the omitted file may contain sandbox
+policy. When more than one readable `.thegn.*` candidate exists in a repo
+root, the load MUST warn once, naming the file used and the file(s) ignored,
+by path only (never echoing file contents).
 
 #### Scenario: A shadowed overlay is named
 

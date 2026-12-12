@@ -2498,6 +2498,20 @@ mod tests {
     }
 
     #[test]
+    fn oversized_high_priority_repo_overlay_holds_queue_agent_with_lower_candidate() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        let mut body = String::from("[sandbox\n");
+        body.push_str(&format!("#{}\n", "x".repeat(1024 * 1024)));
+        std::fs::write(repo.path().join(".thegn.toml"), body).unwrap();
+        std::fs::write(repo.path().join(".thegn.json"), "{}").unwrap();
+        let full = thegn_core::config::Config::default();
+
+        let effective = effective_agent_sandbox_at(&full, repo.path(), repo.path());
+        assert!(matches!(effective, Err(reason) if reason.contains(".thegn.toml")));
+    }
+
+    #[test]
     fn stricter_of_global_and_effective_floor_wins() {
         use thegn_core::sandbox_floor::AgentGate;
 
