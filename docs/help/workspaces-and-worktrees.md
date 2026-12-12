@@ -214,9 +214,13 @@ aliases; their chords do not change.
 ## Closing and deleting
 
 - `Alt-x` closes the focused pane if the tab is split, else the tab.
-- `Alt-X` removes the worktree and its tab; **the branch is kept**.
-- Deleting from disk is always an explicit second step in the [[sidebar]]
-  delete menu — nothing destructive rides on a single keystroke.
+- `Alt-X` deletes the worktree's checkout from disk and closes its tab;
+  **the branch is kept**. With the default `confirm_delete = true` it opens
+  the delete menu first, with "keep files (safe)" preselected. With
+  `confirm_delete = false` a clean worktree is deleted at once. A dirty
+  worktree, or one whose status is not yet known, always asks first.
+- In the [[sidebar]], `d` opens a close-or-delete chooser; deleting from disk
+  is the explicit second choice there.
 
 Deleting from disk stops the worktree's programs first. After the
 `pre_destroy` hook passes, thegn stops every pane in the worktree, including
