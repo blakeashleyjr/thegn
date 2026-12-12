@@ -1214,6 +1214,23 @@ fn rejection_detail_names_source_and_key_without_values() {
     );
 }
 
+#[test]
+fn rejection_detail_names_semantically_invalid_client_scope_override() {
+    let clean = TestEnv::default();
+    let overrides = ["client.scope.media=both".to_string()];
+    let detail = rejection_detail(&LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, b""),
+        profile: None,
+        env: &clean,
+        overrides: &overrides,
+        paths: &path_context(),
+    })
+    .expect("invalid client scope override detail");
+    assert!(detail.contains("client.scope.media"), "{detail}");
+    assert!(!detail.contains("=both"), "{detail}");
+}
+
 /// One shared config.toml is read by builds of different ages. An unknown key
 /// in a security-relevant table still refuses (an ignored policy key can mean
 /// policy silently not applied); anywhere else it is an ignorable warning, so

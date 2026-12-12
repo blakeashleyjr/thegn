@@ -12,6 +12,8 @@ mod common;
 use common::{Required, walk};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use thegn_core::client_scope::{HostRelation, Surface, Target, resolve};
+use thegn_core::config::Config;
 use thegn_core::config::reload_class::{
     RELOAD_CLASSES, ReloadClass, ReloadHook, class_for, pattern_matches,
 };
@@ -100,6 +102,10 @@ fn no_reload_class_row_is_dead() {
 /// reload handler (run.rs), so it cannot be skipped by the plan.
 const LIVE_WITHOUT_HOOK: &[(&str, &str)] = &[
     (
+        "client.*",
+        "published through the unconditional current_config swap; no client worker exists",
+    ),
+    (
         "session.scrollback_lines",
         "one unconditional atomic store (snapshot::set_scrollback_lines) on every reload",
     ),
@@ -160,5 +166,25 @@ fn watch_pr_interval_is_live_on_the_schedule_hook() {
     assert_eq!(
         class_for("watch"),
         Some((ReloadClass::Restart, ReloadHook::None))
+    );
+}
+
+#[test]
+fn client_scope_change_is_visible_after_config_reload_without_restart() {
+    let before = Config::default();
+    let after: Config =
+        toml::from_str("[client.scope]\nmedia = \"client\"\n").expect("valid reloaded config");
+    let relation = HostRelation::Different;
+    assert_eq!(
+        resolve(Surface::Media, &before.client.scope, relation),
+        Target::Remote
+    );
+    assert_eq!(
+        resolve(Surface::Media, &after.client.scope, relation),
+        Target::Local
+    );
+    assert_eq!(
+        class_for("client.scope.media"),
+        Some((ReloadClass::Live, ReloadHook::None))
     );
 }

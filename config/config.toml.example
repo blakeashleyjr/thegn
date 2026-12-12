@@ -5136,6 +5136,30 @@ dir = ""
 # rather than filling the disk; the session is unaffected. 0 ⇒ no cap. (256 MiB)
 max_bytes = 268435456
 
+# ── Split-host client policy ────────────────────────────────────────────────
+# Values here are parsed and validated by the local client. Consent decisions
+# are enforced by each surface as its client-side support lands.
+[client]
+host_label = ""                   # optional human-readable local host label
+report_presence = true            # opt-out takes effect when the presence consumer lands
+
+[client.consent]
+clipboard = "ask"                 # ask | allow | deny
+notify = "ask"                    # ask | allow | deny; governs notifications
+open = "ask"                      # ask | allow | deny; governs file opens
+open_roots = []                   # approved directories, normalized and symlink-resolved before matching
+                                  # empty permits no file opens
+
+[client.scope]
+perf_monitor = "server"           # server | client | both
+media = "server"                  # server | client
+notifications = "server"         # server | client
+clipboard = "server"              # server | client
+open = "server"                   # server | client
+appearance = "server"            # server | client
+voice = "server"                  # server | client
+presence = "server"              # server | client
+
 # ── Clipboard image paste (optional) ───────────────────────────────────────
 # Paste a screenshot straight into a pane. Copy an image, then run the
 # "Paste image" palette command (`paste-image`) — or the register paste `"` `+`

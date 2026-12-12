@@ -69,6 +69,8 @@
 # Voice is an explicit, structured consent surface. In particular, argv
 # arrays are config-only so a launcher cannot silently redirect microphone
 # audio or transcription through an environment alias.
+# client.* is reviewed host identity, consent, and placement policy; ambient
+# overrides must not silently change which machine receives client operations.
 
 accounts.dir
 accounts.name
@@ -90,6 +92,20 @@ activity.red_requires_agent
 activity.resume_grace_secs
 activity.spawn_grace_secs
 activity.unsolicited_gap_secs
+client.consent.clipboard
+client.consent.notify
+client.consent.open
+client.consent.open_roots
+client.host_label
+client.report_presence
+client.scope.appearance
+client.scope.clipboard
+client.scope.media
+client.scope.notifications
+client.scope.open
+client.scope.perf_monitor
+client.scope.presence
+client.scope.voice
 agents.command
 agents.drawer_cwd
 agents.drawer_scope

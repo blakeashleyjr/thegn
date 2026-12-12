@@ -229,6 +229,9 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("log.*", Restart, H::None),
     ("diagnostics.*", Restart, H::None),
     ("database.*", Restart, H::None),
+    // Client policy is published by the unconditional current_config swap;
+    // no plugin or automation worker needs rebuilding for these keys.
+    ("client.*", Live, H::None),
     // Sandbox policy (including `sandbox.git.*`) is resolved per launch.
     ("sandbox.*", NextUse, H::None),
     ("hooks.*", NextUse, H::None),
