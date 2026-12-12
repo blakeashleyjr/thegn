@@ -7,7 +7,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
@@ -206,14 +206,24 @@ fn resume_initial_thread(pid: u32) -> io::Result<()> {
 }
 
 /// Write `payload` to `out`, returning how many bytes were accepted even when the write fails.
-fn feed_stdin<W: Write>(out: &mut W, payload: &[u8]) -> (u64, io::Result<()>) {
+fn feed_stdin<W: Write>(
+    out: &mut W,
+    payload: &[u8],
+    progress: &AtomicU64,
+) -> (u64, io::Result<()>) {
     let mut written = 0_usize;
     while written < payload.len() {
-        match out.write(&payload[written..]) {
+        // Keep each unconfirmed Windows pipe write bounded. Successful chunks are independently
+        // visible even if the child closes stdin while the next write is pending.
+        let end = written.saturating_add(1024).min(payload.len());
+        match out.write(&payload[written..end]) {
             Ok(0) => {
                 return (written as u64, Err(io::ErrorKind::WriteZero.into()));
             }
-            Ok(count) => written += count,
+            Ok(count) => {
+                written += count;
+                progress.store(written as u64, Ordering::Release);
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return (written as u64, Err(error)),
         }
@@ -236,6 +246,7 @@ fn reader<R: Read + Send + 'static>(
     sink: Arc<AtomicBool>,
 ) {
     let mut buf = [0_u8; 8192];
+    let mut discarding = false;
     loop {
         match pipe.read(&mut buf) {
             Ok(0) => {
@@ -245,12 +256,17 @@ fn reader<R: Read + Send + 'static>(
                 break;
             }
             Ok(count) => {
-                if tx
-                    .send(Message::Bytes(which, buf[..count].to_vec()))
-                    .is_err()
-                    && !sink.load(Ordering::Acquire)
-                {
-                    break;
+                if !discarding {
+                    if tx
+                        .send(Message::Bytes(which, buf[..count].to_vec()))
+                        .is_err()
+                    {
+                        if sink.load(Ordering::Acquire) {
+                            discarding = true;
+                        } else {
+                            break;
+                        }
+                    }
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -322,7 +338,8 @@ fn drain(
     limits: &Limits,
     consume: &mut dyn FnMut(Which, &[u8]),
 ) -> Option<Which> {
-    loop {
+    // Return to supervision after a bounded batch so a slow consumer cannot starve deadlines.
+    for _ in 0..16 {
         match rx.try_recv() {
             Ok(Message::Bytes(which, bytes)) => {
                 let (capture, stream) = match which {
@@ -344,6 +361,7 @@ fn drain(
             Err(mpsc::TryRecvError::Disconnected) => return None,
         }
     }
+    None
 }
 
 /// Whether both piped streams are finished (EOF seen, or never piped).
@@ -527,16 +545,18 @@ fn run_inner(
         let stdin = child.stdin.take();
         let payload = input.to_vec();
         let (feed_tx, feed_rx) = mpsc::sync_channel(1);
+        let written = Arc::new(AtomicU64::new(0));
         match stdin {
             Some(mut stdin) => {
+                let worker_written = Arc::clone(&written);
                 let spawned = thread::Builder::new()
                     .name("thegn-proc-feed".to_owned())
                     .spawn(move || {
-                        let result = feed_stdin(&mut stdin, &payload);
+                        let result = feed_stdin(&mut stdin, &payload, &worker_written);
+                        drop(stdin);
                         if feed_tx.send(result).is_err() {
                             // The run ended before it could observe the writer result.
                         }
-                        drop(stdin);
                     });
                 match spawned {
                     Ok(handle) => drop(handle),
@@ -545,7 +565,7 @@ fn run_inner(
             }
             None => feed_error = Some(io::ErrorKind::Other),
         }
-        Some(feed_rx)
+        Some((feed_rx, written))
     } else {
         None
     };
@@ -755,20 +775,24 @@ fn run_inner(
             error: Some(kind),
         }
     } else {
-        match feed_rx.map(|rx| rx.try_recv()) {
-            Some(Ok((written, Ok(())))) => InputFeed {
+        match feed_rx.map(|(rx, progress)| (rx.try_recv(), progress.load(Ordering::Acquire))) {
+            Some((Ok((written, Ok(()))), _)) => InputFeed {
                 written,
                 complete: true,
                 error: None,
             },
-            Some(Ok((written, Err(error)))) => InputFeed {
+            Some((Ok((written, Err(error))), _)) => InputFeed {
                 written,
                 complete: false,
                 error: Some(error.kind()),
             },
-            Some(Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected)) | None => {
-                InputFeed::default()
+            Some((Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected), written)) => {
+                InputFeed {
+                    written,
+                    ..InputFeed::default()
+                }
             }
+            None => InputFeed::default(),
         }
     };
     (run, feed)
@@ -918,12 +942,92 @@ mod tests {
 
     #[test]
     fn feed_stdin_reports_bytes_accepted_before_a_broken_pipe() {
-        let (written, result) = feed_stdin(&mut ShortWriter { accept: 7 }, b"0123456789");
+        let progress = AtomicU64::new(0);
+        let (written, result) = feed_stdin(
+            &mut ShortWriter { accept: 7 },
+            b"0123456789",
+            &progress,
+        );
         assert_eq!(written, 7);
+        assert_eq!(progress.load(Ordering::Acquire), 7);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-        let (written, result) = feed_stdin(&mut ShortWriter { accept: 100 }, b"0123456789");
+        let (written, result) = feed_stdin(
+            &mut ShortWriter { accept: 100 },
+            b"0123456789",
+            &progress,
+        );
         assert_eq!(written, 10);
         assert!(result.is_ok());
+    }
+
+    struct PendingWriter {
+        started: mpsc::SyncSender<()>,
+        release: Receiver<()>,
+        first: bool,
+    }
+
+    impl Write for PendingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.first {
+                self.first = false;
+                Ok(buf.len().min(1))
+            } else {
+                self.started.send(()).unwrap();
+                self.release.recv().unwrap();
+                Ok(buf.len())
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn feeder_progress_is_visible_while_terminal_result_is_pending() {
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let progress = Arc::new(AtomicU64::new(0));
+        let worker_progress = Arc::clone(&progress);
+        let worker = thread::spawn(move || {
+            feed_stdin(
+                &mut PendingWriter {
+                    started: started_tx,
+                    release: release_rx,
+                    first: true,
+                },
+                b"payload",
+                &worker_progress,
+            )
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("first write should complete");
+        assert_eq!(progress.load(Ordering::Acquire), 1);
+        release_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap().0, 7);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_with_input_reports_progress_when_child_reads_a_prefix_then_closes_stdin() {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-Command",
+            "$b = New-Object byte[] 16; [Console]::OpenStandardInput().Read($b, 0, 16) | Out-Null",
+        ]);
+        let limits = Limits {
+            stdout: Stream::Null,
+            stderr: Stream::Null,
+            ..Limits::silent(Duration::from_secs(5))
+        };
+        let payload = vec![b'x'; 8 * 1024 * 1024];
+        let (_, feed) = run_with_input(&mut cmd, &limits, &payload, &AtomicBool::new(false));
+        assert!(feed.written >= 16, "child's known prefix was accepted: {feed:?}");
+        assert!(feed.written < payload.len() as u64);
+        assert!(!feed.complete);
+        assert_eq!(feed.error, Some(io::ErrorKind::BrokenPipe));
     }
 
     struct CountingReader {
@@ -962,10 +1066,77 @@ mod tests {
         assert!(run_reader(false) < 10_000, "other runs close the pipe");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn detached_runner_sinks_later_output_from_a_surviving_child() {
+        let marker = std::env::temp_dir().join(format!(
+            "thegn-proc-detach-{}.txt",
+            std::process::id()
+        ));
+        let mut cmd = Command::new("cmd.exe");
+        cmd.env("THEGN_PROC_DETACH_MARKER", &marker);
+        cmd.args([
+            "/C",
+            "start /B powershell.exe -NoProfile -Command \"Start-Sleep -Milliseconds 500; [Console]::Out.Write('x' * 131072); [IO.File]::WriteAllText($env:THEGN_PROC_DETACH_MARKER, 'ok')\"",
+        ]);
+        let limits = Limits {
+            leader_exit: LeaderExit::Detach,
+            reader_grace: Duration::from_millis(100),
+            stdout: Stream::Tail { cap: 64 },
+            stderr: Stream::Tail { cap: 64 },
+            ..Limits::silent(Duration::from_secs(3))
+        };
+        let result = run(&mut cmd, &limits, &AtomicBool::new(false));
+        assert!(matches!(result.end, End::LeaderExited));
+        assert_eq!(result.group, GroupState::Detached);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !marker.exists() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let completed = std::fs::read_to_string(&marker).ok();
+        let _ = std::fs::remove_file(marker);
+        assert_eq!(
+            completed.as_deref(),
+            Some("ok"),
+            "child output write must complete"
+        );
+    }
+
     #[test]
     fn detached_group_reports_detached_only_while_a_pipe_is_held() {
         assert_eq!(detached_group(true), GroupState::Drained);
         assert_eq!(detached_group(false), GroupState::Detached);
+    }
+
+    #[test]
+    fn drain_returns_after_a_bounded_message_batch() {
+        let (tx, rx) = mpsc::sync_channel(32);
+        for _ in 0..17 {
+            tx.send(Message::Bytes(Which::Stdout, vec![b'x']))
+                .unwrap();
+        }
+        let mut run = Run {
+            end: End::LeaderExited,
+            group: GroupState::Drained,
+            leader: Leader::NotSpawned,
+            leader_exited_first: false,
+            stdout: Capture::default(),
+            stderr: Capture::default(),
+            containment: Containment::DirectChildOnly,
+            idle_expired: false,
+        };
+        let limits = Limits {
+            stdout: Stream::Consume,
+            stderr: Stream::Null,
+            ..Limits::silent(Duration::from_secs(1))
+        };
+        let mut consumed = 0;
+        assert_eq!(
+            drain(&rx, &mut run, &limits, &mut |_which, _bytes| consumed += 1),
+            None
+        );
+        assert_eq!(consumed, 16);
+        assert!(matches!(rx.try_recv(), Ok(Message::Bytes(Which::Stdout, _))));
     }
 
     #[test]
