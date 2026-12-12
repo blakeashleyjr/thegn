@@ -750,15 +750,15 @@ pub fn openai_completion_to_stream(
     if let Some(usage) = resp.get("usage") {
         let prompt = usage
             .get("prompt_tokens")
-            .and_then(Value::as_i64)
+            .and_then(Value::as_u64)
             .unwrap_or(0);
         let completion = usage
             .get("completion_tokens")
-            .and_then(Value::as_i64)
+            .and_then(Value::as_u64)
             .unwrap_or(0);
         let mut total = usage
             .get("total_tokens")
-            .and_then(Value::as_i64)
+            .and_then(Value::as_u64)
             .unwrap_or(0);
         if total > 0 || prompt > 0 || completion > 0 {
             if total == 0 {
@@ -1190,15 +1190,14 @@ mod tests {
         assert_eq!(out["usage"]["total_tokens"], json!(u64::MAX));
 
         let raw = format!(
-            r#"{{"choices":[{{"index":0,"message":{{"content":"hi"}}}}],"usage":{{"prompt_tokens":{max},"completion_tokens":{max}}}}}"#,
-            max = i64::MAX
+            r#"{{"choices":[{{"index":0,"message":{{"content":"hi"}}}}],"usage":{{"prompt_tokens":{max},"completion_tokens":1}}}}"#,
+            max = u64::MAX
         );
         let sse = String::from_utf8(openai_completion_to_stream(raw.as_bytes(), 1, "f").unwrap())
             .unwrap();
-        assert!(
-            sse.contains(&format!("\"total_tokens\":{}", i64::MAX)),
-            "{sse}"
-        );
+        assert!(sse.contains(&format!("\"prompt_tokens\":{}", u64::MAX)), "{sse}");
+        assert!(sse.contains("\"completion_tokens\":1"), "{sse}");
+        assert!(sse.contains(&format!("\"total_tokens\":{}", u64::MAX)), "{sse}");
     }
 
     #[test]

@@ -40,7 +40,7 @@ impl Usage {
     /// Billable base total (prompt + completion). Cache tokens are reported but
     /// not folded into the cost base.
     pub fn total(&self) -> u64 {
-        self.prompt_tokens + self.completion_tokens
+        self.prompt_tokens.saturating_add(self.completion_tokens)
     }
     /// Whether any billable token was observed.
     pub fn is_empty(&self) -> bool {
