@@ -228,7 +228,10 @@ fn mount_source(mount: &Value) -> Option<PathBuf> {
 /// a symlinked alias cannot slip past a literal comparison. Relative sources
 /// are volume names, not host paths.
 fn protected_source(source: &std::path::Path, sockets: &[PathBuf]) -> bool {
-    if !source.is_absolute() {
+    // `has_root` accepts engine paths such as `/run/docker.sock` on Windows,
+    // where they have a root directory but no drive prefix. Relative strings
+    // (including empty volume names) remain non-host volume sources.
+    if !source.has_root() {
         return false;
     }
     let source = crate::sandbox_runtime_escape::canonical_or_normalized(source);
@@ -300,6 +303,13 @@ mod tests {
             json!({ "mergedConfiguration": { "mounts": ["type=volume,source=,target=/s"] } });
         assert!(
             requests_from_merged(&volume, std::slice::from_ref(&socket))
+                .unwrap()
+                .is_empty()
+        );
+        let relative_volume =
+            json!({ "mergedConfiguration": { "mounts": ["type=volume,source=cache,target=/s"] } });
+        assert!(
+            requests_from_merged(&relative_volume, std::slice::from_ref(&socket))
                 .unwrap()
                 .is_empty()
         );

@@ -392,9 +392,10 @@ fn status_for_selected_with_probe(
     };
     let allow_local_env =
         |key: &str| allowed.iter().any(|allowed_key| allowed_key == key) && firewall.admits(key);
+    let workspace_folder = worktree.to_string_lossy().into_owned();
     let ctx = thegn_core::devcontainer::SubstCtx {
-        local_workspace_folder: String::new(),
-        container_workspace_folder: String::new(),
+        local_workspace_folder: workspace_folder.clone(),
+        container_workspace_folder: workspace_folder,
         local_env: &local_env,
         container_env: &|_| None,
     };
@@ -424,6 +425,7 @@ fn status_for_selected_with_probe(
         && !user_source_pinned
         && source_approved
         && outcome.substitution.blocked_local_env.is_empty()
+        && outcome.raw_cli_mount_eligibility.is_eligible()
         && inventory.refused.is_empty()
         && inventory.reserved.is_empty()
         && inventory.unknown.is_empty();
@@ -1895,6 +1897,81 @@ mod tests {
             },
         );
         assert_eq!(status.state, DevcontainerState::Degraded);
+    }
+
+    #[test]
+    fn skipped_bind_keeps_raw_cli_ineligible_and_native_fallback_omits_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".devcontainer");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("devcontainer.json");
+        std::fs::write(
+            &config_path,
+            r#"{
+                "image": "repo",
+                "mounts": [{
+                    "source": "/workspace/cache",
+                    "target": "/cache:ro",
+                    "type": "bind"
+                }]
+            }"#,
+        )
+        .unwrap();
+        let selection = thegn_core::devcontainer_select::select_and_parse(dir.path(), None);
+        let config = selection.config.as_ref().unwrap();
+        let approvals = thegn_core::config_resolve::Approvals::from_canonical(
+            thegn_core::devcontainer_overlay::gate_requests(config)
+                .into_iter()
+                .map(|request| request.canonical()),
+        );
+        let sandbox = thegn_core::config::SandboxConfig {
+            profile: thegn_core::config::SandboxProfile::Open,
+            network: thegn_core::config::Network::Nat,
+            ..Default::default()
+        };
+        let status = status_for_selected(
+            config,
+            &selection,
+            dir.path(),
+            &sandbox,
+            &approvals,
+            &ProbeReport {
+                state: ProbeState::Ready,
+                executable: Some("devcontainer".into()),
+                version: Some("1".into()),
+                reason: None,
+            },
+        );
+        assert_eq!(status.state, DevcontainerState::Degraded);
+
+        let allowed = |_: &str| false;
+        let local_env = |_: &str| None;
+        let container_env = |_: &str| None;
+        let worktree = dir.path().to_string_lossy().into_owned();
+        let ctx = thegn_core::devcontainer::SubstCtx {
+            local_workspace_folder: worktree.clone(),
+            container_workspace_folder: worktree.clone(),
+            local_env: &local_env,
+            container_env: &container_env,
+        };
+        let mut native = sandbox.clone();
+        let outcome = thegn_core::devcontainer_overlay::apply_gated_with_policy(
+            config,
+            &mut native,
+            &ctx,
+            &worktree,
+            &approvals,
+            &allowed,
+        );
+        assert!(!outcome.raw_cli_mount_eligibility.is_eligible());
+        assert_eq!(
+            outcome.raw_cli_mount_eligibility.issues,
+            vec![thegn_core::devcontainer_overlay::RawCliMountIssue {
+                index: 0,
+                disposition: thegn_core::devcontainer_overlay::RawCliMountDisposition::Skipped,
+            }]
+        );
+        assert!(native.mounts.is_empty());
     }
 
     #[test]
