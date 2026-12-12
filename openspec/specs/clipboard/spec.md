@@ -87,15 +87,19 @@ thegn SHALL read the clipboard only within an explicit user paste action —
 never on a timer, at startup, on focus, or from any background watcher — and
 SHALL enforce `[clipboard] max_image_bytes` (default 10 MiB) **before** any
 byte is written locally or leaves the machine, refusing over-limit images
-with a status message stating the size and the cap. Image content MUST never
+with a status message stating the cap (and the size when the whole image was
+read). The clipboard read itself SHALL be bounded: it stops and kills the
+reader tool once the output exceeds the cap, and gives up on a reader that
+does not finish within a fixed time budget. Image content MUST never
 be logged or traced (byte counts and outcomes only), and `[clipboard]
 image_paste = false` SHALL disable the feature entirely.
 
 #### Scenario: Over-limit image is refused before transfer
 
 - **WHEN** the clipboard image exceeds `max_image_bytes` at paste time
-- **THEN** no file is created, nothing is streamed to any host, and the
-  status line reports the image size and the configured cap
+- **THEN** no file is created, nothing is streamed to any host, the reader
+  tool is stopped without buffering the whole image, and the status line
+  reports the configured cap
 
 #### Scenario: No paste action, no clipboard read
 
