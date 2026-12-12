@@ -30,21 +30,26 @@ pub(crate) struct CommitOutcome {
     pub retried: bool,
 }
 
-fn git(worktree: &Path, args: &[&str]) -> GitOutcome {
-    git_run(
-        worktree,
-        args,
-        &GitPolicy::read(COMMIT_GIT_DEADLINE),
-        &NO_CANCEL,
-    )
+fn git(worktree: &Path, args: &[&str], deadline: Duration) -> GitOutcome {
+    git_run(worktree, args, &GitPolicy::read(deadline), &NO_CANCEL)
 }
 
-fn git_checked(worktree: &Path, args: &[&str]) -> Result<()> {
-    let outcome = git(worktree, args);
+fn git_checked(worktree: &Path, args: &[&str], deadline: Duration) -> Result<()> {
+    let outcome = git(worktree, args, deadline);
     if outcome.is_success() {
         Ok(())
     } else {
         bail!("git {}: {outcome}", args.first().copied().unwrap_or(""))
+    }
+}
+
+/// True when the index differs from `HEAD`.
+fn anything_staged(worktree: &Path, deadline: Duration) -> Result<bool> {
+    // `diff --cached --quiet` exits 1 when something is staged.
+    match git(worktree, &["diff", "--cached", "--quiet"], deadline) {
+        GitOutcome::Exit { code: Some(1), .. } => Ok(true),
+        o if o.is_success() => Ok(false),
+        other => bail!("git diff --cached: {other}"),
     }
 }
 
@@ -100,6 +105,15 @@ pub(crate) fn commit_in(
     msg_file: &Path,
     trailers: &[String],
 ) -> Result<CommitOutcome> {
+    commit_in_within(worktree, msg_file, trailers, COMMIT_GIT_DEADLINE)
+}
+
+fn commit_in_within(
+    worktree: &Path,
+    msg_file: &Path,
+    trailers: &[String],
+    deadline: Duration,
+) -> Result<CommitOutcome> {
     let raw = std::fs::read_to_string(msg_file)
         .with_context(|| format!("reading message file {}", msg_file.display()))?;
     if raw.trim().is_empty() {
@@ -117,27 +131,29 @@ pub(crate) fn commit_in(
     let tmp_path = tmp.path().to_string_lossy().into_owned();
 
     let _scope = thegn_core::util::GitWriteScope::begin();
-    git_checked(worktree, &["add", "-A"])?;
-    // `diff --cached --quiet` exits 1 when something is staged.
-    match git(worktree, &["diff", "--cached", "--quiet"]) {
-        GitOutcome::Exit { code: Some(1), .. } => {}
-        o if o.is_success() => {
-            return Ok(CommitOutcome {
-                committed: false,
-                sha: None,
-                retried: false,
-            });
-        }
-        other => bail!("git diff --cached: {other}"),
+    let nothing = |retried| CommitOutcome {
+        committed: false,
+        sha: None,
+        retried,
+    };
+    git_checked(worktree, &["add", "-A"], deadline)?;
+    if !anything_staged(worktree, deadline)? {
+        return Ok(nothing(false));
     }
 
     let commit_args = ["commit", "-q", "-F", tmp_path.as_str()];
     let mut retried = false;
-    let first = git(worktree, &commit_args);
+    let first = git(worktree, &commit_args, deadline);
     if !first.is_success() {
+        // Only a commit that Git itself rejected (a hook exiting non-zero) can
+        // be a formatter rewrite. A timed-out or unsupervisable attempt is
+        // reported as is: retrying would run the hung hook a second time.
+        if !matches!(first, GitOutcome::Exit { .. }) {
+            bail!("git commit failed: {first}");
+        }
         // `add -A` just staged everything, so unstaged tracked changes now
         // mean a hook rewrote files.
-        let rewritten = match git(worktree, &["diff", "--name-only"]) {
+        let rewritten = match git(worktree, &["diff", "--name-only"], deadline) {
             GitOutcome::Ok(_) => true,
             GitOutcome::EmptyOk => false,
             outcome => bail!("git diff --name-only: {outcome}"),
@@ -146,13 +162,17 @@ pub(crate) fn commit_in(
             bail!("git commit failed: {first}");
         }
         retried = true;
-        git_checked(worktree, &["add", "-A"])?;
-        let second = git(worktree, &commit_args);
+        git_checked(worktree, &["add", "-A"], deadline)?;
+        // The formatter may have reverted the only change back to `HEAD`.
+        if !anything_staged(worktree, deadline)? {
+            return Ok(nothing(true));
+        }
+        let second = git(worktree, &commit_args, deadline);
         if !second.is_success() {
             bail!("git commit failed after re-staging hook changes: {second}");
         }
     }
-    let sha = git(worktree, &["rev-parse", "--short", "HEAD"])
+    let sha = git(worktree, &["rev-parse", "--short", "HEAD"], deadline)
         .into_text()
         .map(|s| s.trim().to_string())
         .map_err(|e| anyhow::anyhow!("git rev-parse: {e}"))?;
@@ -303,6 +323,55 @@ mod tests {
             error.to_string().contains("git diff --name-only"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn dispatch_commit_reports_nothing_when_the_hook_reverts_the_only_change() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (dir, root) = repo();
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nif [ ! -f .git/hook-ran ]; then\n  touch .git/hook-ran\n  printf 'one\\n' > a.txt\n  exit 1\nfi\nexit 0\n",
+        )
+        .unwrap();
+        crate::managed_tool::make_executable(&hook).unwrap();
+        std::fs::write(root.join("a.txt"), "one   \n").unwrap();
+        let m = msg(dir.path(), "style: whitespace\n");
+        let out = commit_in(&root, &m, &[]).unwrap();
+        assert_eq!(
+            out,
+            CommitOutcome {
+                committed: false,
+                sha: None,
+                retried: true
+            }
+        );
+        assert!(sh_git(&root, &["status", "--porcelain"]).trim().is_empty());
+    }
+
+    #[test]
+    fn dispatch_commit_does_not_retry_a_timed_out_commit() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (dir, root) = repo();
+        let hook = root.join(".git/hooks/pre-commit");
+        let runs = dir.path().join("hook-runs");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\necho run >> '{}'\necho formatted >> a.txt\nexec sleep 30\n",
+                runs.display()
+            ),
+        )
+        .unwrap();
+        crate::managed_tool::make_executable(&hook).unwrap();
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+        let m = msg(dir.path(), "feat: hang\n");
+        let error = commit_in_within(&root, &m, &[], Duration::from_secs(2)).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("timed out"), "{text}");
+        assert!(!text.contains("re-staging"), "{text}");
+        assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 1);
     }
 
     #[test]
