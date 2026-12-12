@@ -71,8 +71,9 @@ static TABLE: Mutex<Table> = Mutex::new(Table::new());
 
 /// Reduce git argv to a safe subcommand label. Leading options are skipped
 /// (`-c`/`-C` and the separated forms of `--git-dir`, `--work-tree`,
-/// `--namespace`, `--super-prefix`, `--config-env` and `--attr-source` consume
-/// the next arg); only a `[a-z0-9-]{1,24}` word survives.
+/// `--namespace`, `--super-prefix`, `--config-env`, `--attr-source` and
+/// `--shallow-file` consume the next arg); only a `[a-z0-9-]{1,24}` word
+/// survives.
 pub fn subcommand_label(args: &[&str]) -> String {
     const TAKES_VALUE: &[&str] = &[
         "-c",
@@ -83,6 +84,7 @@ pub fn subcommand_label(args: &[&str]) -> String {
         "--super-prefix",
         "--config-env",
         "--attr-source",
+        "--shallow-file",
     ];
     let mut it = args.iter();
     let mut first = None;
@@ -216,6 +218,7 @@ mod tests {
             "--super-prefix",
             "--config-env",
             "--attr-source",
+            "--shallow-file",
         ] {
             assert_eq!(
                 subcommand_label(&[opt, "cache", "rerere"]),
@@ -223,6 +226,10 @@ mod tests {
                 "{opt}"
             );
         }
+        assert_eq!(
+            subcommand_label(&["--shallow-file", "cache", "rev-parse", "HEAD"]),
+            "rev-parse"
+        );
         assert_eq!(subcommand_label(&["--git-dir=cache", "log"]), "log");
     }
 
