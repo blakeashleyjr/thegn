@@ -579,8 +579,6 @@ impl SessionActor {
             self.record_truncated = Some(reason.to_string());
         }
 
-        self.drain_mailbox_after_exit(&mut msg_rx);
-
         // Bury the corpse BEFORE anything observable. The ordering is the whole
         // fix for a real, reproduced bug: a `wait` woken by the exit event
         // re-queries the session table, and if the entry has already been
@@ -589,10 +587,17 @@ impl SessionActor {
         // never absent from *both* maps, so no observer can look between them
         // and see nothing. This is closed by construction, not by timing.
         let tomb = self.build_tombstone(exit_code);
+        let final_screen = tomb.final_screen.clone();
         self.tombs
             .lock()
             .await
             .insert(self.meta.id.clone(), tomb, now_ms());
+
+        // Publish the tombstone before closing the mailbox: a service caller
+        // may already hold its sender, or be waiting for capacity, and that
+        // send will fail when close() runs. Buffered snapshots reuse the same
+        // final frame retained by the tombstone.
+        self.drain_mailbox_after_exit(&mut msg_rx, &final_screen);
 
         // Any waiter still holding a matcher will never be satisfied now; drop
         // the senders so their `wait` resolves as exited rather than hanging
@@ -1262,17 +1267,17 @@ impl SessionActor {
         }
     }
 
-    fn answer_after_exit(&mut self, msg: SessionMsg) {
+    fn answer_after_exit(&mut self, msg: SessionMsg, final_screen: &EventFrame) {
         match msg {
             // A snapshot queued while the session tore down still answers with
             // the final screen — the frame the tombstone keeps — instead of
             // dropping its reply, which the service reports as not-found (the
             // control-plane spec: a late snapshot answers, never 404s).
             SessionMsg::Snapshot { reply } => {
-                if reply
-                    .send(self.snapshot_frame_with(TOMBSTONE_HISTORY_LINES))
-                    .is_err()
-                {
+                if reply.is_closed() {
+                    return;
+                }
+                if reply.send(final_screen.clone()).is_err() {
                     tracing::trace!(
                         target: "thegn::daemon",
                         session = %self.meta.id,
@@ -1284,6 +1289,9 @@ impl SessionActor {
             // attach gets from the service, not a dropped reply read as
             // not-found.
             SessionMsg::Attach { reply, .. } => {
+                if reply.is_closed() {
+                    return;
+                }
                 let exited = ControlError::Conflict(format!("session {} exited", self.meta.id));
                 if reply.send(Err(exited)).is_err() {
                     tracing::trace!(
@@ -1317,10 +1325,14 @@ impl SessionActor {
         }
     }
 
-    fn drain_mailbox_after_exit(&mut self, msg_rx: &mut mpsc::Receiver<SessionMsg>) {
+    fn drain_mailbox_after_exit(
+        &mut self,
+        msg_rx: &mut mpsc::Receiver<SessionMsg>,
+        final_screen: &EventFrame,
+    ) {
         msg_rx.close();
         while let Ok(msg) = msg_rx.try_recv() {
-            self.answer_after_exit(msg);
+            self.answer_after_exit(msg, final_screen);
         }
     }
 
@@ -2019,7 +2031,8 @@ mod tests {
             .await
             .expect("actor accepts queued recording start");
 
-        actor.drain_mailbox_after_exit(&mut msg_rx);
+        let final_screen = actor.snapshot_frame_with(TOMBSTONE_HISTORY_LINES);
+        actor.drain_mailbox_after_exit(&mut msg_rx, &final_screen);
 
         let stopped = stop_rx
             .await
@@ -3899,7 +3912,8 @@ mod tests {
             .await
             .expect("queue attach");
 
-        actor.drain_mailbox_after_exit(&mut msg_rx);
+        let final_screen = actor.snapshot_frame_with(TOMBSTONE_HISTORY_LINES);
+        actor.drain_mailbox_after_exit(&mut msg_rx, &final_screen);
 
         let frame = snap_rx.await.expect("queued snapshot is answered");
         let (_, text) = snapshot_parts(&frame);

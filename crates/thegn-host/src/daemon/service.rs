@@ -1479,6 +1479,18 @@ impl DaemonService {
         self.tombs.lock().await.get(id, now_ms()).cloned()
     }
 
+    /// A sender retained across actor teardown can fail after the tombstone
+    /// exists. Preserve the exited-session conflict that a fresh attach gets,
+    /// falling back to not-found only after the tombstone expires.
+    async fn closed_session_error(&self, session: &str) -> ControlError {
+        self.tombstone(session)
+            .await
+            .map(|t| {
+                ControlError::Conflict(format!("session {session} exited (code {:?})", t.exit_code))
+            })
+            .unwrap_or_else(|| Self::not_found(session))
+    }
+
     pub(crate) fn not_found(session: &str) -> ControlError {
         ControlError::NotFound(format!("session {session}"))
     }
@@ -3118,7 +3130,7 @@ impl ControlApi for DaemonService {
             check_pty_size(rows, cols)?;
             let tx = self.live_tx(session).await?;
             let (reply_tx, reply_rx) = oneshot::channel();
-            tx.send(SessionMsg::Attach {
+            if tx.send(SessionMsg::Attach {
                 client_id: client_id.to_string(),
                 kind,
                 rows,
@@ -3127,10 +3139,14 @@ impl ControlApi for DaemonService {
                 reply: reply_tx,
             })
             .await
-            .map_err(|_| ControlError::NotFound(format!("session {session}")))?;
-            let reply = reply_rx
-                .await
-                .map_err(|_| ControlError::NotFound(format!("session {session}")))??;
+            .is_err()
+            {
+                return Err(self.closed_session_error(session).await);
+            }
+            let reply = match reply_rx.await {
+                Ok(reply) => reply?,
+                Err(_) => return Err(self.closed_session_error(session).await),
+            };
             // Attaching cancels the relay grace period — but ONLY for an
             // interactive attach. An Observer never resizes the PTY and must not
             // hold the relay lease open (the AttachKind contract), so a watcher
@@ -3232,10 +3248,24 @@ impl ControlApi for DaemonService {
                 Lookup::Unknown => return Err(Self::not_found(session)),
             };
             let (reply_tx, reply_rx) = oneshot::channel();
-            tx.send(SessionMsg::Snapshot { reply: reply_tx })
+            if tx.send(SessionMsg::Snapshot { reply: reply_tx })
                 .await
-                .map_err(|_| Self::not_found(session))?;
-            reply_rx.await.map_err(|_| Self::not_found(session))
+                .is_err()
+            {
+                return self
+                    .tombstone(session)
+                    .await
+                    .map(|t| t.final_screen)
+                    .ok_or_else(|| Self::not_found(session));
+            }
+            match reply_rx.await {
+                Ok(frame) => Ok(frame),
+                Err(_) => self
+                    .tombstone(session)
+                    .await
+                    .map(|t| t.final_screen)
+                    .ok_or_else(|| Self::not_found(session)),
+            }
         })
     }
 
@@ -9638,6 +9668,39 @@ mod tests {
         assert!(matches!(
             svc.snapshot("nobody").await,
             Err(ControlError::NotFound(_))
+        ));
+    }
+
+    /// A caller can hold the live sender after teardown has published its
+    /// tombstone but before the live table entry is removed. Failed sends in
+    /// that overlap still resolve as the exited session.
+    #[tokio::test]
+    async fn closed_live_sender_uses_retained_tombstone_for_snapshot_and_attach() {
+        let (svc, _rx) = service(0);
+        let (msg_tx, msg_rx) = mpsc::channel(1);
+        drop(msg_rx);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), shutdown_test_entry(msg_tx));
+        svc.tombs.lock().await.insert(
+            "s1".into(),
+            super::super::tombstone::tests::tomb("s1", Some(17)),
+            now_ms(),
+        );
+
+        let frame = svc
+            .snapshot("s1")
+            .await
+            .expect("closed sender falls back to the final screen");
+        match frame {
+            EventFrame::PaneSnapshot { bytes, .. } => assert_eq!(bytes, b"final"),
+            other => panic!("expected the final screen, got {other:?}"),
+        }
+        assert!(matches!(
+            svc.attach("client", "s1", AttachKind::Interactive, 24, 80, false)
+                .await,
+            Err(ControlError::Conflict(message)) if message.contains("exited")
         ));
     }
 
