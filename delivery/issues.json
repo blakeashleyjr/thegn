@@ -885,9 +885,8 @@
     {
       "issue": "THE-2314",
       "project": "Cross-Platform Support & Verification",
-      "changes": [
-        "the-2314-evaluate-jcode-cloud"
-      ]
+      "changes": [],
+      "no_spec_rationale": "Documentation investigation; evidence and the defer decision are recorded in [the provider catalogue](../docs/audits/provider-catalogue.md). No behavior change or OpenSpec delta is proposed."
     },
     {
       "issue": "THE-2317",
