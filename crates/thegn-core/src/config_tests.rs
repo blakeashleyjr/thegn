@@ -3704,7 +3704,10 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
         .apps
         .tab_order
         .push("plugin:todoist:workspace".into());
-    assert_eq!(graduated.clamp_to_channel(Channel::Stable), [Feature::Observe]);
+    assert_eq!(
+        graduated.clamp_to_channel(Channel::Stable),
+        [Feature::Observe]
+    );
     assert!(!graduated.observe.enabled);
     assert_eq!(graduated.apps.default_tab, "plugin:todoist:workspace");
     assert_eq!(

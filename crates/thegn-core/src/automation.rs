@@ -338,6 +338,14 @@ impl AutomationEvent {
             AutomationEventKind::PrReviewRequested if self.pr_review_requested.is_none() => {
                 Err("pr_review_requested events require pr_review_requested")
             }
+            AutomationEventKind::IssueMatched
+                if self
+                    .issue
+                    .as_ref()
+                    .is_none_or(|facts| facts.issue_id.is_empty()) =>
+            {
+                Err("issue_matched events require issue facts with an issue_id")
+            }
             _ => Ok(()),
         }
     }
@@ -1005,6 +1013,41 @@ mod tests {
             checks.validate_required_facts(),
             Err("pr_checks events require pr_checks_passed")
         );
+    }
+
+    #[test]
+    fn issue_matched_requires_a_non_empty_issue_id() {
+        let mut issue_event = event();
+        issue_event.kind = AutomationEventKind::IssueMatched;
+        let msg = "issue_matched events require issue facts with an issue_id";
+        assert_eq!(issue_event.validate_required_facts(), Err(msg));
+        // A hostile tracker id fails the shape gate and is left empty.
+        let mut hostile = crate::issue::Issue {
+            id: "linear:A-1; rm -rf".into(),
+            number: "1".into(),
+            provider: "linear".into(),
+            title: "t".into(),
+            body: None,
+            status: crate::issue::IssueStatus::Todo,
+            priority: Default::default(),
+            assignees: vec![],
+            labels: vec![],
+            url: String::new(),
+            integration_urls: vec![],
+            branch_hint: None,
+            updated_at_ms: 0,
+            project_ids: vec![],
+            blocked_by: vec![],
+            due_at_ms: None,
+            account: None,
+        };
+        let facts = crate::automation_issue::facts_from_issue(&hostile, "acct", false);
+        let refused = crate::automation_issue::issue_event(facts, "thegn", 1);
+        assert_eq!(refused.validate_required_facts(), Err(msg));
+        hostile.id = "linear:A-1".into();
+        let facts = crate::automation_issue::facts_from_issue(&hostile, "acct", false);
+        let ok = crate::automation_issue::issue_event(facts, "thegn", 1);
+        assert_eq!(ok.validate_required_facts(), Ok(()));
     }
 
     #[test]
