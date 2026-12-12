@@ -27,6 +27,18 @@ pub(crate) fn rename_folder(
     if name.is_empty() {
         return "Folder name is empty".into();
     }
+    // Folder names are unique per workspace (case-insensitive, trimmed —
+    // `ensure_folder`'s rule). A rename onto a sibling's name would make
+    // filing-by-name land in whichever twin the DB lists first.
+    if let Some(repo_path) = model
+        .sidebar_db_folders
+        .iter()
+        .find(|f| f.folder_id == folder_id)
+        .map(|f| f.repo_path.clone())
+        && folder_name_taken(&model.sidebar_db_folders, &repo_path, name, Some(folder_id))
+    {
+        return format!("A folder named \"{name}\" already exists");
+    }
     if let Some(f) = model
         .sidebar_db_folders
         .iter_mut()
@@ -61,6 +73,22 @@ pub(crate) fn rename_folder(
     "Folder renamed".into()
 }
 
+/// Whether a folder in `repo_path` other than `except` already uses `name`
+/// under `ensure_folder`'s case-insensitive, trimmed matching rule.
+fn folder_name_taken(
+    folders: &[thegn_core::models::FolderRow],
+    repo_path: &str,
+    name: &str,
+    except: Option<i64>,
+) -> bool {
+    let name = name.trim();
+    folders.iter().any(|f| {
+        Some(f.folder_id) != except
+            && f.repo_path == repo_path
+            && f.name.trim().eq_ignore_ascii_case(name)
+    })
+}
+
 /// Create an empty folder named `name` in `repo_path`'s workspace,
 /// optimistically (synthetic negative id until the deferred `ensure_folder`
 /// write lands — same sentinel scheme as `sidebar_folder::apply_optimistic_move`).
@@ -77,39 +105,36 @@ pub(crate) fn create_empty_folder(
     if name.is_empty() {
         return "Folder name is empty".into();
     }
-    let exists = model
+    if folder_name_taken(&model.sidebar_db_folders, repo_path, name, None) {
+        return format!("A folder named \"{name}\" already exists");
+    }
+    let sentinel = model
         .sidebar_db_folders
         .iter()
-        .any(|f| f.repo_path == repo_path && f.name.trim().eq_ignore_ascii_case(name));
-    if !exists {
-        let sentinel = model
-            .sidebar_db_folders
-            .iter()
-            .map(|f| f.folder_id)
-            .min()
-            .unwrap_or(0)
-            .min(0)
-            - 1;
-        let position = model
-            .sidebar_db_folders
-            .iter()
-            .filter(|f| f.repo_path == repo_path)
-            .map(|f| f.position)
-            .max()
-            .unwrap_or(-1)
-            + 1;
-        model
-            .sidebar_db_folders
-            .push(thegn_core::models::FolderRow {
-                folder_id: sentinel,
-                repo_path: repo_path.to_string(),
-                name: name.to_string(),
-                position,
-                created_at: now_secs(),
-            });
-        sb.optimistic_db_edit_at = Some(std::time::Instant::now());
-        sb.rebuild(model, session);
-    }
+        .map(|f| f.folder_id)
+        .min()
+        .unwrap_or(0)
+        .min(0)
+        - 1;
+    let position = model
+        .sidebar_db_folders
+        .iter()
+        .filter(|f| f.repo_path == repo_path)
+        .map(|f| f.position)
+        .max()
+        .unwrap_or(-1)
+        + 1;
+    model
+        .sidebar_db_folders
+        .push(thegn_core::models::FolderRow {
+            folder_id: sentinel,
+            repo_path: repo_path.to_string(),
+            name: name.to_string(),
+            position,
+            created_at: now_secs(),
+        });
+    sb.optimistic_db_edit_at = Some(std::time::Instant::now());
+    sb.rebuild(model, session);
 
     let repo_path = repo_path.to_string();
     let name_owned = name.to_string();
@@ -282,4 +307,69 @@ pub(crate) fn close_terminal(
     } else {
         format!("No terminal named \"{name}\"")
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thegn_core::models::FolderRow;
+
+    fn folder(id: i64, repo: &str, name: &str) -> FolderRow {
+        FolderRow {
+            folder_id: id,
+            repo_path: repo.into(),
+            name: name.into(),
+            position: id,
+            created_at: 0,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_onto_a_sibling_folder_name_is_refused() {
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut model = FrameModel {
+            sidebar_db_folders: vec![folder(1, "/repo", "Ready"), folder(2, "/repo", "Done")],
+            ..FrameModel::default()
+        };
+        let mut sb = SidebarState::default();
+        let session = crate::session::Session::default();
+
+        let status = rename_folder(&session, &mut sb, &mut model, 2, " ready ", &tx, &waker);
+
+        assert_eq!(status, "A folder named \"ready\" already exists");
+        assert_eq!(model.sidebar_db_folders[1].name, "Done");
+        assert!(sb.optimistic_db_edit_at.is_none(), "no optimistic edit");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn creating_an_existing_folder_does_not_claim_it_was_created() {
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut model = FrameModel {
+            sidebar_db_folders: vec![folder(1, "/repo", "Ready")],
+            ..FrameModel::default()
+        };
+        let mut sb = SidebarState::default();
+        let session = crate::session::Session::default();
+
+        let status =
+            create_empty_folder(&session, &mut sb, &mut model, "/repo", "READY", &tx, &waker);
+
+        assert_eq!(status, "A folder named \"READY\" already exists");
+        assert_eq!(model.sidebar_db_folders.len(), 1);
+    }
+
+    #[test]
+    fn folder_name_taken_ignores_self_and_other_workspaces() {
+        let folders = vec![folder(1, "/repo", "Ready"), folder(2, "/other", "Done")];
+        // Re-casing a folder's own name is not a collision.
+        assert!(!folder_name_taken(&folders, "/repo", "READY", Some(1)));
+        assert!(folder_name_taken(&folders, "/repo", " ready", Some(2)));
+        assert!(folder_name_taken(&folders, "/repo", "Ready", None));
+        // Same name in a different workspace is fine.
+        assert!(!folder_name_taken(&folders, "/repo", "Done", None));
+    }
 }

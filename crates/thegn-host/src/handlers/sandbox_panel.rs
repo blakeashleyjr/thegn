@@ -119,7 +119,13 @@ pub(crate) struct ControlRequest {
 }
 
 pub(crate) fn control_status(req: &ControlRequest) -> String {
-    format!("{}ing {}…", req.action, req.name)
+    // Spelled out: suffixing "ing" onto the verb gave "stoping".
+    let doing = match req.action {
+        "stop" => "Stopping",
+        "restart" => "Restarting",
+        other => other,
+    };
+    format!("{doing} {}…", req.name)
 }
 
 pub(crate) fn resolve_choice(
@@ -390,6 +396,20 @@ mod tests {
             target(&containers, "thegn-repo-home", true, PanelWidth::Half, 1)
                 .map(|container| container.name.as_str()),
             Some("postgres-dev")
+        );
+    }
+
+    #[test]
+    fn control_status_spells_the_progress_verb() {
+        let req = |action| ControlRequest {
+            name: "thegn-repo-home".into(),
+            backend: Backend::Podman,
+            action,
+        };
+        assert_eq!(control_status(&req("stop")), "Stopping thegn-repo-home…");
+        assert_eq!(
+            control_status(&req("restart")),
+            "Restarting thegn-repo-home…"
         );
     }
 

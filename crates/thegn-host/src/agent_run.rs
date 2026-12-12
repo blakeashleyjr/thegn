@@ -854,7 +854,8 @@ fn effective_uncontained_agent_sandbox(
         full,
         &worktree_path.to_string_lossy(),
         &mut environment,
-    );
+    )
+    .map_err(|error| format!("{error:#}; refusing the agent without its zone policy"))?;
     sandbox.profile = environment.sandbox.profile;
     Ok((sandbox, true))
 }
@@ -943,7 +944,8 @@ fn effective_agent_sandbox_at(
             env.name
         ));
     }
-    crate::handlers::repo_trust::apply_zone(&db, full, &worktree.to_string_lossy(), &mut env);
+    crate::handlers::repo_trust::apply_zone(&db, full, &worktree.to_string_lossy(), &mut env)
+        .map_err(|error| format!("{error:#}; refusing queued agent without its zone policy"))?;
     Ok(env.sandbox)
 }
 

@@ -780,7 +780,7 @@ fn effective_profile_of(
     let selection = db.effective_env_selection(worktree, &repo_root.to_string_lossy())?;
     let mut environment =
         cfg.resolve_env(&repo_root, &loc, std::path::Path::new(worktree), &selection);
-    crate::handlers::repo_trust::apply_zone(db, cfg, worktree, &mut environment);
+    crate::handlers::repo_trust::apply_zone(db, cfg, worktree, &mut environment)?;
     Ok(environment.sandbox.profile)
 }
 
