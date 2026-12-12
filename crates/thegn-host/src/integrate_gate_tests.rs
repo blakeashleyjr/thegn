@@ -382,6 +382,29 @@ fn native_gate_command_rewriting_tracked_file_is_rejected_by_snapshot() {
 }
 
 #[test]
+fn native_isolated_snapshot_error_records_quarantine_for_retained_workspace() {
+    let f = Fixture::new();
+    if !posix_shell_gate_only() {
+        return;
+    }
+    let mut config = f.config.clone();
+    config.gate_setup_command = String::new();
+    config.gate_command = "printf rewritten > value".into();
+    let error = run_native_isolated(&f.repo, &f.first, &config, GateExec::Host)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("tracked file(s) under test"), "{error}");
+    let quarantines = poisoned_gate_workspaces();
+    let (workspace, reason) = quarantines
+        .iter()
+        .find(|(_, reason)| reason.contains("tracked file(s) under test"))
+        .unwrap_or_else(|| panic!("retained native gate was not quarantined: {quarantines:?}"));
+    assert!(workspace.ends_with("wt"), "{}", workspace.display());
+    assert!(workspace.exists(), "{reason}");
+    std::fs::remove_dir_all(workspace.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn native_gate_unchanged_tracked_tree_passes_snapshot() {
     let f = Fixture::new();
     if !posix_shell_gate_only() {

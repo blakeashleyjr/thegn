@@ -1444,8 +1444,14 @@ fn run_native_isolated(
         Ok(verdict)
     })();
     if poisoned {
-        if let Ok(GateVerdict::Error { reason, .. }) = &verdict {
-            record_external_quarantine(&workspace.worktree, reason);
+        // The retained workspace must be operator-visible whether the hold
+        // is a poisoned capture or a snapshot/input verification error.
+        match &verdict {
+            Ok(GateVerdict::Error { reason, .. }) => {
+                record_external_quarantine(&workspace.worktree, reason);
+            }
+            Err(error) => record_external_quarantine(&workspace.worktree, &format!("{error:#}")),
+            Ok(_) => {}
         }
         return verdict;
     }
