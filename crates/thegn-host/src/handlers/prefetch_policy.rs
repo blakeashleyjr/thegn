@@ -55,7 +55,9 @@ pub(crate) fn cross_workspace_targets(
             if n >= limit_per_ws {
                 break;
             }
-            if wt.path.is_empty() || wt.path == *repo_path {
+            // A vanished checkout has nothing to warm: its worker would just
+            // early-return, and the slot belongs to a live worktree instead.
+            if wt.path.is_empty() || wt.path == *repo_path || wt.folder_gone {
                 continue;
             }
             let p = PathBuf::from(&wt.path);
@@ -241,6 +243,23 @@ mod tests {
         let wts = vec![wt("/r/a", "/r/a"), wt("/r/a", "/wt/a1")];
         let got = cross_workspace_targets(&workspaces, &wts, "/r/act", 2, 3);
         assert_eq!(got, vec![PathBuf::from("/r/a"), PathBuf::from("/wt/a1")]);
+    }
+
+    #[test]
+    fn targets_skip_vanished_worktrees_so_live_ones_get_the_slots() {
+        let workspaces = vec![ws("act", "/r/act"), ws("a", "/r/a")];
+        let mut gone = wt("/r/a", "/wt/gone");
+        gone.folder_gone = true;
+        let wts = vec![gone, wt("/r/a", "/wt/a1"), wt("/r/a", "/wt/a2")];
+        let got = cross_workspace_targets(&workspaces, &wts, "/r/act", 2, 3);
+        assert_eq!(
+            got,
+            vec![
+                PathBuf::from("/r/a"),
+                PathBuf::from("/wt/a1"),
+                PathBuf::from("/wt/a2"),
+            ]
+        );
     }
 
     #[test]
