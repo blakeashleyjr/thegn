@@ -49,7 +49,9 @@ pub(crate) fn delete_worktree_cache_rows(db: &Db, wt: &str) -> Result<()> {
     let conn = tx.as_deref().unwrap_or(base_conn);
     // Normalize a trailing separator so `/wt/a/` and `/wt/a` scope the same
     // descendants: the range end must be built from the same stem as the
-    // prefix, or `/wt/a/` would yield the empty range [`/wt/a/`, `/wt/a/0`).
+    // prefix, or `/wt/a/` would stop at `/wt/a/0` and split the descendants:
+    // it includes `/wt/a/.gitignore` but misses higher-sorting paths like
+    // `/wt/a/src/a.rs`.
     let stem = wt.trim_end_matches('/');
     let prefix = format!("{stem}/");
     // '/' sorts immediately before '0', so this range includes descendants
@@ -3536,9 +3538,21 @@ mod tests {
         db.upsert_entity(&hunt_entity("b", "/other/b.rs")).unwrap();
 
         super::delete_worktree_cache_rows(&db, "").unwrap();
-        super::delete_worktree_cache_rows(&db, "/").unwrap();
 
         assert_eq!(hunt_entity_ids(&db), vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn cache_cascade_with_root_key_keeps_dotfile_descendants() {
+        use crate::store::SemanticStore;
+
+        let db = Db::open_memory().unwrap();
+        db.upsert_entity(&hunt_entity("dotfile", "/.hidden/a.rs"))
+            .unwrap();
+
+        super::delete_worktree_cache_rows(&db, "/").unwrap();
+
+        assert_eq!(hunt_entity_ids(&db), vec!["dotfile".to_string()]);
     }
 
     #[test]
