@@ -486,15 +486,15 @@ fn run_startup(operation: &Arc<Operation>, resources: &mut Resources) {
         operation.not_started(StartReason::ProbeUnavailable);
         return;
     }
-    resources.prepared = match provider.prepare_start(
-        &request.endpoint,
-        &request.workspace,
-        &request.config_path,
-        &request.config_identity,
-        &request.digest,
-        &request.content,
-        &request.env,
-    ) {
+    resources.prepared = match provider.prepare_start(super::ProviderStartInput {
+        endpoint: &request.endpoint,
+        workspace_folder: &request.workspace,
+        config_path: &request.config_path,
+        config_identity: &request.config_identity,
+        config_digest: &request.digest,
+        config_content: &request.content,
+        env: &request.env,
+    }) {
         Ok(prepared) => Some(prepared),
         Err(_) => {
             operation.not_started(StartReason::Preparation);

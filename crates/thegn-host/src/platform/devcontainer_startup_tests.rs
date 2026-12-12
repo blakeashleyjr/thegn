@@ -117,16 +117,9 @@ impl DevcontainerProvider for ReadyCli {
     }
     fn prepare_start(
         &self,
-        endpoint: &crate::devcontainer_provider::OciEndpoint,
-        workspace: &Path,
-        path: &Path,
-        identity: &thegn_core::devcontainer_select::SelectedIdentity,
-        digest: &[u8; 32],
-        content: &[u8],
-        env: &[(String, String)],
+        input: crate::devcontainer_provider::ProviderStartInput<'_>,
     ) -> anyhow::Result<PreparedStartup> {
-        self.0
-            .prepare_start(endpoint, workspace, path, identity, digest, content, env)
+        self.0.prepare_start(input)
     }
     fn exec_argv(
         &self,
@@ -610,16 +603,9 @@ mod unix {
         }
         fn prepare_start(
             &self,
-            endpoint: &crate::devcontainer_provider::OciEndpoint,
-            workspace: &Path,
-            path: &Path,
-            identity: &thegn_core::devcontainer_select::SelectedIdentity,
-            digest: &[u8; 32],
-            content: &[u8],
-            env: &[(String, String)],
+            input: crate::devcontainer_provider::ProviderStartInput<'_>,
         ) -> anyhow::Result<PreparedStartup> {
-            self.inner
-                .prepare_start(endpoint, workspace, path, identity, digest, content, env)
+            self.inner.prepare_start(input)
         }
         fn exec_argv(
             &self,
@@ -695,7 +681,10 @@ mod unix {
             let session = h.fixture.start().unwrap();
             let argv = session.exec_argv("printf fixture").unwrap();
             assert!(argv.contains(&"exec".to_string()));
-            assert_eq!(session.handle.endpoint.executable, PathBuf::from("fake-engine"));
+            assert_eq!(
+                session.handle.endpoint.executable,
+                PathBuf::from("fake-engine")
+            );
             assert_eq!(
                 session.handle.endpoint.context,
                 crate::devcontainer_provider::OciEndpointContext::Local
@@ -730,7 +719,7 @@ mod unix {
     #[test]
     fn nonzero_exit_keeps_bounded_stderr_diagnostic_and_resource_marker() {
         let h =
-            harness("printf created > \"$3/resource\"; printf 'provider broke\\n' >&2; exit 23");
+            harness("printf created > \"$5/resource\"; printf 'provider broke\\n' >&2; exit 23");
         let error = assert_held(
             h.fixture.pending(Duration::from_secs(3)),
             StartReason::Nonzero,
@@ -745,9 +734,9 @@ mod unix {
     fn hung_leader_and_nonzero_inherited_stderr_respect_the_caller_deadline() {
         for inherited in [false, true] {
             let body = if inherited {
-                format!("({HOLD}) &\nprintf 'created\\n' > \"$3/resource\"; exit 23")
+                format!("({HOLD}) &\nprintf 'created\\n' > \"$5/resource\"; exit 23")
             } else {
-                format!("printf 'created\\n' > \"$3/resource\"; {HOLD}")
+                format!("printf 'created\\n' > \"$5/resource\"; {HOLD}")
             };
             let h = harness(&body);
             let before = Instant::now();
@@ -962,8 +951,8 @@ mod unix {
     #[test]
     fn shipping_agent_startup_decision_holds_nonzero_and_inherited_pipe_without_fallback() {
         for body in [
-            "printf created > \"$3/resource\"; printf 'failure\\n' >&2; exit 23".to_string(),
-            format!("({HOLD}) & printf created > \"$3/resource\"; exit 23"),
+            "printf created > \"$5/resource\"; printf 'failure\\n' >&2; exit 23".to_string(),
+            format!("({HOLD}) & printf created > \"$5/resource\"; exit 23"),
         ] {
             let h = harness(&body);
             let fallback = AtomicUsize::new(0);

@@ -165,6 +165,17 @@ pub(crate) fn apply_ready(worktree: &str, spec: &mut thegn_core::sandbox::Sandbo
     }
 }
 
+/// Whether Ready-host data would select a daemon outside the CLI provider's
+/// local endpoint contract. The agent checks this before choosing the provider
+/// path, since `apply_ready` normally runs later during native spec creation.
+pub(crate) fn has_ready_remote_oci(worktree: &str) -> bool {
+    READY_SPECS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(worktree)
+        .is_some_and(|spec| spec.oci_url.is_some())
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

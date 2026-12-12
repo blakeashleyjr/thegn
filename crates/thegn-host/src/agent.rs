@@ -742,6 +742,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     if placement.is_local()
         && projection.is_none()
         && !unresolved_selection
+        && !crate::host_flow::has_ready_remote_oci(worktree)
         && crate::devcontainer_provider::can_honor_sandbox(&sb)
         && let Some(endpoint) = crate::devcontainer_provider::resolve_oci_endpoint(&sb)
         && let Some(dc) = &devcontainer

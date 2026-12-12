@@ -6,15 +6,19 @@ Before using the devcontainer CLI, thegn SHALL resolve one unambiguous,
 supported local OCI executable from the configured backend chain. The resolved
 executable and endpoint context SHALL travel through startup inputs and the
 provider command contract so CLI startup and later inspection/removal address
-the same endpoint. An unavailable, ambiguous, or unsupported endpoint SHALL
-keep startup on the native OCI path.
+the same endpoint. Docker CLI calls SHALL pin the default Docker context and
+decline configured remote contexts that cannot be represented by the local
+provider contract. The selected engine SHALL pass a bounded usability probe
+before `up` is admitted. Compose projects and Ready-host remote OCI endpoints
+SHALL keep startup on the native OCI path.
 
 #### Scenario: A unique engine is carried through provider startup
 
 - **WHEN** exactly one supported local engine is available in the eligible
   backend chain
 - **THEN** the provider receives that engine executable and its local context
-  and passes the executable to the devcontainer CLI
+  and passes the executable to the devcontainer CLI, while Docker `up` and
+  pane `exec` use the same default Docker context
 
 #### Scenario: Ambiguous or unavailable engine falls back to native OCI
 
@@ -22,6 +26,20 @@ keep startup on the native OCI path.
   available, or the configured chain requires an unsupported endpoint
 - **THEN** the devcontainer CLI provider is ineligible and native OCI startup
   resolves the sandbox endpoint
+
+#### Scenario: Compose and Ready-host endpoints remain native
+
+- **WHEN** the selected devcontainer uses Compose or a Ready host supplies a
+  remote OCI URL
+- **THEN** the devcontainer CLI provider is ineligible and native OCI startup
+  keeps control of engine selection
+
+#### Scenario: An installed but unusable engine declines before `up`
+
+- **WHEN** the selected engine executable exists but its bounded `info` probe
+  fails or times out
+- **THEN** CLI startup is declined before `up` is spawned and native OCI may
+  resolve its configured backend chain
 
 ## MODIFIED Requirements
 
