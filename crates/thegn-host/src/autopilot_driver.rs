@@ -1359,20 +1359,62 @@ fn worker_tree_rejection(
         Ok(current) => current,
         Err(error) => {
             return Some(format!(
-                "could not read the worktree's current branch: {error:#}"
+                "could not read the worktree's current branch: {}",
+                sanitize_git_diagnostic(&format!("{error:#}"))
             ));
         }
     };
     let clean = match clean {
         Ok(clean) => clean,
-        Err(error) => return Some(format!("could not read the worktree's status: {error:#}")),
+        Err(error) => {
+            return Some(format!(
+                "could not read the worktree's status: {}",
+                sanitize_git_diagnostic(&format!("{error:#}"))
+            ));
+        }
     };
     let ahead = match ahead() {
         Ok(ahead) => ahead,
-        Err(error) => return Some(format!("could not read commits ahead of base: {error}")),
+        Err(error) => {
+            return Some(format!(
+                "could not read commits ahead of base: {}",
+                sanitize_git_diagnostic(&error.to_string())
+            ));
+        }
     };
     (current != expected || !clean || ahead == 0)
         .then(|| worker_failure(&current, expected, clean, ahead))
+}
+
+const MAX_GIT_DIAGNOSTIC_CHARS: usize = 256;
+
+/// Keep Git error causes readable without letting controls or long stderr
+/// content change the journal's plain-text layout or terminal display.
+fn sanitize_git_diagnostic(input: &str) -> String {
+    let mut output = String::with_capacity(MAX_GIT_DIAGNOSTIC_CHARS);
+    let mut output_chars = 0;
+    for ch in input.chars() {
+        let escaped = match ch {
+            '\n' => "\\n".to_owned(),
+            '\r' => "\\r".to_owned(),
+            '\t' => "\\t".to_owned(),
+            ch if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') => {
+                format!("\\u{{{:x}}}", ch as u32)
+            }
+            ch => ch.to_string(),
+        };
+        let escaped_chars = escaped.chars().count();
+        if output_chars + escaped_chars > MAX_GIT_DIAGNOSTIC_CHARS {
+            if output_chars == MAX_GIT_DIAGNOSTIC_CHARS {
+                output.pop();
+            }
+            output.push('…');
+            break;
+        }
+        output.push_str(&escaped);
+        output_chars += escaped_chars;
+    }
+    output
 }
 
 fn worker_failure(current: &str, expected: &str, clean: bool, ahead: u64) -> String {
@@ -1477,8 +1519,9 @@ pub(crate) fn on_pr_merged(cfg: &Config, repo_root: &Path, number: u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTOPILOT_RULE_PREFIX, BUDGET_WARN_EVERY, PickupRefusal, admit_pickup_at,
-        autopilot_rule_id, budget_warn_due, finish_pickup_row, rule_target, run_from_rule,
+        AUTOPILOT_RULE_PREFIX, BUDGET_WARN_EVERY, MAX_GIT_DIAGNOSTIC_CHARS, PickupRefusal,
+        admit_pickup_at, autopilot_rule_id, budget_warn_due, finish_pickup_row, rule_target,
+        run_from_rule,
     };
     use super::{
         autopilot_backend_is_isolated, autopilot_issue_router, autopilot_pickup_hold,
@@ -1799,7 +1842,7 @@ mod tests {
         assert!(!production.contains("crate::agent_run::run(&"));
         assert!(stop < production.find("current_branch(").unwrap());
         assert!(stop < production.find("push_set_upstream(").unwrap());
-        assert!(stop < production.find("worker_failure(&current").unwrap());
+        assert!(stop < production.find("worker_tree_rejection(current, clean").unwrap());
     }
 
     fn dispatch(db: &Db) -> i64 {
@@ -2111,6 +2154,36 @@ mod tests {
         )
         .unwrap();
         assert!(ahead_err.contains("commits ahead"), "{ahead_err}");
+    }
+
+    #[test]
+    fn worker_tree_read_failure_sanitizes_git_controls_and_bounds_the_cause() {
+        let reason = worker_tree_rejection(
+            Err(anyhow::anyhow!("permission denied\n\u{1b}[31mfake audit row\u{1b}[0m")),
+            Ok(true),
+            || Ok(1),
+            "feat",
+        )
+        .unwrap();
+
+        assert!(reason.contains("permission denied"), "{reason}");
+        assert!(reason.contains("\\nfake audit row"), "{reason}");
+        assert!(!reason.contains('\n'), "{reason}");
+        assert!(!reason.contains('\u{1b}'), "{reason}");
+
+        let long_reason = worker_tree_rejection(
+            Ok("feat".into()),
+            Ok(true),
+            || Err(anyhow::anyhow!("{}", "x".repeat(MAX_GIT_DIAGNOSTIC_CHARS + 50))),
+            "feat",
+        )
+        .unwrap();
+        assert!(
+            long_reason.chars().count()
+                <= "could not read commits ahead of base: ".chars().count()
+                    + MAX_GIT_DIAGNOSTIC_CHARS
+        );
+        assert!(long_reason.ends_with('…'));
     }
 
     #[test]
