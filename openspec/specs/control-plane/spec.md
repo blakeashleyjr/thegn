@@ -34,6 +34,15 @@ known to differ. A same-host or unknown relation SHALL always produce one
 target. Scope changes SHALL be visible from the newly reloaded configuration
 without restarting the client.
 
+The client SHALL determine the host relation from the control connection. A
+unix-socket connection SHALL be `Same` without comparing identities. Network
+connections SHALL compare the client's opaque host ID with the daemon's host
+ID from its hello frame; equal IDs mean `Same`, unequal IDs mean `Different`,
+and a missing ID (including an older daemon's hello) means `Unknown`. A daemon
+hello SHALL expose a stable host ID derived from a salted machine ID and a
+human-readable host label; the raw machine ID SHALL never leave that host.
+Reconnections and active-endpoint changes SHALL recompute the relation.
+
 The config contract and config-key ratchet checklist are tracked in
 [OpenSpec change `the-2820-client-scope-config`](../../changes/the-2820-client-scope-config/proposal.md)
 for THE-2820.
@@ -52,6 +61,15 @@ for THE-2820.
 
 - **WHEN** `perf_monitor` uses `both` scope and the host relation is same or unknown
 - **THEN** resolution selects only the local client host
+
+#### Scenario: Determine relation from the control transport
+
+- **WHEN** a client uses a unix socket
+- **THEN** its relation is `Same` without comparing host IDs
+- **WHEN** a client uses TCP, an HTTP origin, or Iroh with both host IDs
+- **THEN** equal IDs resolve to `Same` and unequal IDs resolve to `Different`
+- **WHEN** a network daemon omits its host ID
+- **THEN** the relation is `Unknown` and scope resolution treats it like `Same`
 
 #### Scenario: Reject both for a non-performance surface
 
