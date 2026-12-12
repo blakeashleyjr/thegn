@@ -322,46 +322,6 @@ fn jobs_persist_across_reopen() {
 }
 
 #[test]
-fn publish_rechecks_expiry_after_waiting_for_write_lock() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("queue.db");
-    let now = Arc::new(AtomicU64::new(10));
-    let clock = now.clone();
-    let mut queue = Queue::open_with_clock(&path, move || clock.load(Ordering::SeqCst)).unwrap();
-    queue.admit("run", "submit", "digest", 1_000).unwrap();
-    let attempt = queue.claim("run", "pool", "worker", 20).unwrap();
-    drop(queue);
-
-    let (clock_tx, clock_rx) = mpsc::channel();
-    let clock = now.clone();
-    let publish_queue = Queue::open_with_clock(&path, move || {
-        clock_tx.send(()).unwrap();
-        clock.load(Ordering::SeqCst)
-    })
-    .unwrap();
-    let mut lock_connection = rusqlite::Connection::open(&path).unwrap();
-    let lock = lock_connection
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .unwrap();
-    let (started_tx, started_rx) = mpsc::channel();
-    let publish = std::thread::spawn(move || {
-        let mut queue = publish_queue;
-        started_tx.send(()).unwrap();
-        let result = queue.publish(&attempt, "fp", "receipt", &[]);
-        (result, queue)
-    });
-    started_rx.recv().unwrap();
-    let clock_called_while_locked = clock_rx.recv_timeout(Duration::from_millis(50)).is_ok();
-    now.store(31, Ordering::SeqCst);
-    lock.commit().unwrap();
-    let (result, recovered) = publish.join().unwrap();
-
-    assert!(!clock_called_while_locked);
-    assert!(matches!(result, Err(QueueError::Fenced)));
-    assert_eq!(recovered.history("run").unwrap()[0].state, "leased");
-}
-
-#[test]
 fn admit_reusing_run_id_under_new_key_is_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let mut queue = Queue::open_with_clock(dir.path().join("q.db"), || 10).unwrap();

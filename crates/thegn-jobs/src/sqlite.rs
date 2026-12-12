@@ -401,3 +401,104 @@ impl Queue {
             .collect::<Result<Vec<_>, _>>()?)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Queue, QueueError};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+
+    fn pause_on_sqlite_contention(queue: &mut Queue) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (contention_tx, contention_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        queue
+            .conn
+            .busy_handler(Some(move |attempt| {
+                if attempt == 0 {
+                    contention_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                }
+                true
+            }))
+            .unwrap();
+        (contention_rx, resume_tx)
+    }
+
+    #[test]
+    fn claim_reads_clock_after_sqlite_write_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(10));
+        let clock = now.clone();
+        let mut setup =
+            Queue::open_with_clock(&path, move || clock.load(Ordering::SeqCst)).unwrap();
+        setup.admit("run", "submit", "digest", 30).unwrap();
+        drop(setup);
+
+        let clock = now.clone();
+        let mut queue =
+            Queue::open_with_clock(&path, move || clock.load(Ordering::SeqCst)).unwrap();
+        let (contention_rx, resume_tx) = pause_on_sqlite_contention(&mut queue);
+        let mut lock_connection = rusqlite::Connection::open(&path).unwrap();
+        let lock = lock_connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let claim = std::thread::spawn(move || {
+            let result = queue.claim("run", "pool", "worker", 100);
+            (result, queue)
+        });
+
+        contention_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        now.store(30, Ordering::SeqCst);
+        lock.commit().unwrap();
+        resume_tx.send(()).unwrap();
+        let (result, queue) = claim.join().unwrap();
+
+        assert!(matches!(
+            result,
+            Err(QueueError::Lease(thegn_lease::Error::InvalidClaim))
+        ));
+        assert!(queue.history("run").unwrap().is_empty());
+    }
+
+    #[test]
+    fn publish_reads_clock_after_sqlite_write_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(10));
+        let clock = now.clone();
+        let mut setup =
+            Queue::open_with_clock(&path, move || clock.load(Ordering::SeqCst)).unwrap();
+        setup.admit("run", "submit", "digest", 1_000).unwrap();
+        let attempt = setup.claim("run", "pool", "worker", 20).unwrap();
+        drop(setup);
+
+        let clock = now.clone();
+        let mut queue =
+            Queue::open_with_clock(&path, move || clock.load(Ordering::SeqCst)).unwrap();
+        let (contention_rx, resume_tx) = pause_on_sqlite_contention(&mut queue);
+        let mut lock_connection = rusqlite::Connection::open(&path).unwrap();
+        let lock = lock_connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let publish = std::thread::spawn(move || {
+            let result = queue.publish(&attempt, "fp", "receipt", &[]);
+            (result, queue)
+        });
+
+        contention_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        now.store(31, Ordering::SeqCst);
+        lock.commit().unwrap();
+        resume_tx.send(()).unwrap();
+        let (result, queue) = publish.join().unwrap();
+
+        assert!(matches!(result, Err(QueueError::Fenced)));
+        assert_eq!(queue.history("run").unwrap()[0].state, "leased");
+    }
+}
