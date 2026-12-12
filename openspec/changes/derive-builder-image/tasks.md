@@ -8,4 +8,6 @@
 
 ## 2. Integration
 
-- [ ] 2.1 Connect the derived image to the SSH builder lifecycle.
+- [ ] 2.1 Connect the derived image to the SSH builder lifecycle. When the SSH
+  bake path lands, wire start, success and failure to the same attempt token on
+  the record owner, and verify both terminal outcomes through that path.

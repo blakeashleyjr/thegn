@@ -53,3 +53,39 @@ rejected rather than read as an empty queue.
 
 - **WHEN** the probe output contains `RUNNING=` but no `QUEUED=`
 - **THEN** the job-count parser returns an error
+
+### Requirement: Builder image state follows its desired key and bake record
+
+Each builder image record SHALL be keyed by builder, workspace and platform.
+The record SHALL preserve the last successfully baked key independently from
+the in-flight or failed key. Image state SHALL be derived from the desired key
+and record as `unsupported`, `current`, `stale`, `baking`, `unbuilt` or
+`failed`. A completion or failure SHALL affect a record only when it belongs to
+the current bake attempt for that target. No desired key SHALL yield
+`unsupported`. Otherwise, a matching in-flight key SHALL yield `baking`, even
+when it matches the baked key. Next, a matching baked key SHALL yield `current`,
+including when it also matches the failed key. Next, a matching failed key
+SHALL yield `failed`. A different baked key SHALL yield `stale` only when no
+matching in-flight or failed key takes precedence. Otherwise, the state SHALL
+be `unbuilt`.
+
+#### Scenario: A desired image key changes after a successful bake with no matching attempt
+
+- **WHEN** the successfully baked key differs from the desired key and there is
+  no matching in-flight or failed key
+- **THEN** the image state is `stale`
+
+#### Scenario: An active bake takes precedence over a matching baked key
+
+- **WHEN** the desired key matches both the in-flight and successfully baked keys
+- **THEN** the image state is `baking`
+
+#### Scenario: A matching failed attempt takes precedence over a different baked key
+
+- **WHEN** the desired key matches the failed key and differs from the successfully baked key
+- **THEN** the image state is `failed`
+
+#### Scenario: An older bake completes after a newer attempt starts
+
+- **WHEN** a completion arrives for a superseded bake attempt
+- **THEN** it does not replace the current attempt or successfully baked key
