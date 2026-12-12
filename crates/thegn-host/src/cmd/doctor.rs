@@ -1024,28 +1024,31 @@ struct LiveSliceCaps {
 /// no `systemctl`, or the unit does not exist — best-effort, never a failure:
 /// doctor reports what it can observe and stays silent about what it cannot.
 // off-loop: doctor is a synchronous CLI verb
-#[expect(clippy::disallowed_methods)]
 fn live_slice_caps() -> Option<LiveSliceCaps> {
-    let out = std::process::Command::new("systemctl")
-        .args([
-            "--user",
-            "show",
-            thegn_core::sandbox_cpucap::CPU_SLICE,
-            "-p",
-            "CPUQuotaPerSecUSec",
-            "-p",
-            "CPUWeight",
-            "-p",
-            "MemoryHigh",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    let mut command = std::process::Command::new("systemctl");
+    command.args([
+        "--user",
+        "show",
+        thegn_core::sandbox_cpucap::CPU_SLICE,
+        "-p",
+        "CPUQuotaPerSecUSec",
+        "-p",
+        "CPUWeight",
+        "-p",
+        "MemoryHigh",
+    ]);
+    live_slice_caps_from(command)
+}
+
+/// `live_slice_caps` with the `systemctl show` invocation injected. Runs it
+/// under the doctor probe bound: a user manager that stops answering D-Bus must
+/// cost doctor a few seconds and an "unreadable" line, not hang it.
+fn live_slice_caps_from(command: std::process::Command) -> Option<LiveSliceCaps> {
+    let run = doctor_probe(command);
+    if !(run.success() && run.group == thegn_proc::GroupState::Drained && run.stdout.eof) {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&run.stdout.bytes);
     let get = |key: &str| -> Option<String> {
         text.lines()
             .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
@@ -4061,7 +4064,12 @@ fn reaper_hold_lines(holds: &[ReaperHold]) -> Vec<String> {
         out.push(format!(
             "  {kind:<10} {:>4} ago  {}",
             thegn_core::util::age_secs(*age),
-            message.replace(['\n', '\r'], " ")
+            // Not just CR/LF: the message names provider resources, and an
+            // ESC or other control byte in one would reach the terminal.
+            message
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect::<String>()
         ));
     }
     out
@@ -5178,10 +5186,17 @@ fn runtime_probe_from_word(word: &str) -> RuntimeProbe {
     }
 }
 
+/// Whether `ssh -O check` (or a stand-in in tests) succeeds within the doctor
+/// probe bound. A wedged or stopped master still accepts the connection on its
+/// socket and never replies, so an unbounded wait hangs `thegn doctor`; a probe
+/// that times out counts as not alive.
+fn control_master_answers(command: std::process::Command) -> bool {
+    doctor_probe(command).success()
+}
+
 /// One-word ControlMaster status for an ssh host: is a multiplex socket on
 /// disk, and does the master behind it answer `ssh -O check`?
 // off-loop: doctor is a synchronous CLI; `-O check` pings a local unix socket.
-#[expect(clippy::disallowed_methods)]
 fn master_status(placement: &thegn_core::placement::Placement) -> String {
     let thegn_core::placement::Placement::Ssh(p) = placement else {
         return String::new();
@@ -5195,17 +5210,12 @@ fn master_status(placement: &thegn_core::placement::Placement) -> String {
     if !sock.exists() {
         return "  (no ControlMaster socket)".into();
     }
-    let alive = std::process::Command::new("ssh")
+    let mut command = std::process::Command::new("ssh");
+    command
         .arg("-o")
         .arg(format!("ControlPath={}", sock.display()))
-        .args(["-O", "check", &p.host])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if alive {
+        .args(["-O", "check", &p.host]);
+    if control_master_answers(command) {
         "  (ControlMaster alive)".into()
     } else {
         "  (ControlMaster socket STALE — cleared on next connect)".into()
@@ -8676,6 +8686,66 @@ mod tests {
         );
         assert!(lines[2].contains("sprite") && lines[2].contains("2h ago"));
         assert_eq!(reaper_holds_json(&holds)[1]["kind"], "sprite");
+    }
+
+    #[test]
+    fn reaper_hold_lines_strip_terminal_control_characters() {
+        let holds: Vec<ReaperHold> = vec![(
+            "fly".into(),
+            60,
+            "kept \u{1b}]0;owned\u{7}box-1\u{1b}[2J\tand\nbox-2\u{9b}".into(),
+        )];
+        let lines = reaper_hold_lines(&holds);
+        assert!(
+            !lines[1].chars().any(char::is_control),
+            "control characters reached the terminal: {:?}",
+            lines[1]
+        );
+        assert!(lines[1].contains("box-1") && lines[1].contains("box-2"));
+    }
+
+    #[test]
+    fn control_master_probe_is_bounded_and_reports_a_hung_master_as_not_alive() {
+        let mut ok = std::process::Command::new("sh");
+        ok.args(["-c", "exit 0"]);
+        assert!(control_master_answers(ok));
+
+        let mut hung = std::process::Command::new("sh");
+        hung.args(["-c", "sleep 60"]);
+        let started = std::time::Instant::now();
+        assert!(!control_master_answers(hung));
+        assert!(
+            started.elapsed() < DOCTOR_PROBE_TIMEOUT + std::time::Duration::from_secs(5),
+            "ssh -O check probe was not bounded: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn live_slice_caps_parse_systemctl_output_and_bound_a_hung_manager() {
+        let mut ok = std::process::Command::new("sh");
+        ok.args([
+            "-c",
+            "printf 'CPUQuotaPerSecUSec=6s\\nCPUWeight=[not set]\\nMemoryHigh=60129542144\\n'",
+        ]);
+        let live = live_slice_caps_from(ok).expect("parsed");
+        assert_eq!(live.cpu_quota.as_deref(), Some("600%"));
+        assert_eq!(live.cpu_weight, None);
+        assert_eq!(live.memory_high.as_deref(), Some("56G"));
+
+        let mut failed = std::process::Command::new("sh");
+        failed.args(["-c", "exit 1"]);
+        assert!(live_slice_caps_from(failed).is_none());
+
+        let mut hung = std::process::Command::new("sh");
+        hung.args(["-c", "sleep 60"]);
+        let started = std::time::Instant::now();
+        assert!(live_slice_caps_from(hung).is_none());
+        assert!(
+            started.elapsed() < DOCTOR_PROBE_TIMEOUT + std::time::Duration::from_secs(5),
+            "systemctl show probe was not bounded: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
