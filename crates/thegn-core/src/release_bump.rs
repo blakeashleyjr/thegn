@@ -60,6 +60,8 @@ pub enum ReleaseError {
     },
     /// Fewer than [`MIN_LOCK_ENTRIES`] workspace entries in `Cargo.lock`.
     TooFewLockEntries { found: usize },
+    /// The bumped patch or pre-release counter would exceed `u32::MAX`.
+    Overflow { from: String, kind: &'static str },
 }
 
 impl fmt::Display for ReleaseError {
@@ -91,6 +93,12 @@ impl fmt::Display for ReleaseError {
                 f,
                 "Cargo.lock: only {found} workspace entries bumped (need at least {MIN_LOCK_ENTRIES})"
             ),
+            Self::Overflow { from, kind } => {
+                write!(
+                    f,
+                    "cannot bump `{from}` with `{kind}`: the counter overflows"
+                )
+            }
         }
     }
 }
@@ -173,18 +181,26 @@ impl Version {
             from: self.to_string(),
             kind: kind.name(),
         };
+        // `parse` accepts any u32, so a `+ 1` here must not wrap (a release
+        // build would silently produce `X.Y.0`) or panic (debug).
+        let inc = |value: u32| {
+            value.checked_add(1).ok_or_else(|| ReleaseError::Overflow {
+                from: self.to_string(),
+                kind: kind.name(),
+            })
+        };
         let ch = self.channel.as_str();
         match (kind, ch) {
-            (BumpKind::Alpha, "") => Ok(self.with(self.patch + 1, "alpha", 1)),
-            (BumpKind::Alpha, "alpha") => Ok(self.with(self.patch, "alpha", self.n + 1)),
+            (BumpKind::Alpha, "") => Ok(self.with(inc(self.patch)?, "alpha", 1)),
+            (BumpKind::Alpha, "alpha") => Ok(self.with(self.patch, "alpha", inc(self.n)?)),
             (BumpKind::Alpha, _) => Err(backwards()),
             (BumpKind::Beta, "alpha") => Ok(self.with(self.patch, "beta", 1)),
-            (BumpKind::Beta, "beta") => Ok(self.with(self.patch, "beta", self.n + 1)),
+            (BumpKind::Beta, "beta") => Ok(self.with(self.patch, "beta", inc(self.n)?)),
             (BumpKind::Beta, _) => Err(backwards()),
             (BumpKind::Rc, "alpha" | "beta") => Ok(self.with(self.patch, "rc", 1)),
-            (BumpKind::Rc, "rc") => Ok(self.with(self.patch, "rc", self.n + 1)),
+            (BumpKind::Rc, "rc") => Ok(self.with(self.patch, "rc", inc(self.n)?)),
             (BumpKind::Rc, _) => Err(backwards()),
-            (BumpKind::Patch, "") => Ok(self.with(self.patch + 1, "", 0)),
+            (BumpKind::Patch, "") => Ok(self.with(inc(self.patch)?, "", 0)),
             (BumpKind::Patch, _) => Ok(self.with(self.patch, "", 0)),
         }
     }
@@ -321,7 +337,16 @@ pub fn bump_cargo_lock(text: &str, plan: &BumpPlan) -> Result<String> {
 }
 
 /// Replace the first `` (`<old>`) `` status marker with `` (`<new>`) ``.
+/// Refuses when a `` (`<new>`) `` marker is already present, so a second run
+/// never rewrites a later, unrelated mention of the old version.
 pub fn bump_readme(text: &str, plan: &BumpPlan) -> Result<String> {
+    let new_marker = format!("(`{}`)", plan.new);
+    if text.contains(&new_marker) {
+        return Err(ReleaseError::AlreadyBumped {
+            file: "README.md",
+            version: plan.new.to_string(),
+        });
+    }
     let marker = format!("(`{}`)", plan.old);
     let Some(at) = text.find(&marker) else {
         return Err(ReleaseError::MissingMarker {
@@ -521,6 +546,10 @@ mod tests {
                 expected: "b".into(),
             },
             ReleaseError::TooFewLockEntries { found: 1 },
+            ReleaseError::Overflow {
+                from: "1.0.0".into(),
+                kind: "patch",
+            },
         ];
         for e in errs {
             assert!(!e.to_string().is_empty());
@@ -643,6 +672,42 @@ mod tests {
         assert_eq!(
             bump_readme(text, &plan()).unwrap(),
             "> **Status** (`0.1.0-alpha.63`). more\n\nlater (`0.1.0-alpha.62`)\n"
+        );
+    }
+
+    #[test]
+    fn next_refuses_counter_overflow() {
+        let max = u32::MAX;
+        for (from, kind) in [
+            (format!("0.1.{max}"), BumpKind::Alpha),
+            (format!("0.1.{max}"), BumpKind::Patch),
+            (format!("0.1.0-alpha.{max}"), BumpKind::Alpha),
+            (format!("0.1.0-beta.{max}"), BumpKind::Beta),
+            (format!("0.1.0-rc.{max}"), BumpKind::Rc),
+        ] {
+            assert!(
+                matches!(v(&from).next(kind), Err(ReleaseError::Overflow { .. })),
+                "{from} {kind:?}"
+            );
+        }
+        // The largest bumpable values still bump.
+        let below = max - 1;
+        assert_eq!(
+            next(&format!("0.1.0-rc.{below}"), BumpKind::Rc),
+            format!("0.1.0-rc.{max}")
+        );
+    }
+
+    #[test]
+    fn readme_second_run_refuses_instead_of_bumping_a_later_marker() {
+        let text = "> **Status** (`0.1.0-alpha.62`). more\n\nlater (`0.1.0-alpha.62`)\n";
+        let once = bump_readme(text, &plan()).unwrap();
+        assert_eq!(
+            bump_readme(&once, &plan()),
+            Err(ReleaseError::AlreadyBumped {
+                file: "README.md",
+                version: "0.1.0-alpha.63".into(),
+            })
         );
     }
 

@@ -15,8 +15,10 @@
 //!
 //! # The counter
 //!
-//! With polarity assigned, both planners walk newest→oldest. `Other` entries
-//! and checkouts that didn't move are transparent. Then:
+//! With polarity assigned, both planners walk newest→oldest. `Other` entries,
+//! checkouts that didn't move, and non-checkout entries whose sha equals the
+//! next-older entry's (`rebase (finish)`, `reset: moving to HEAD`) are
+//! transparent. Then:
 //!
 //! - undo mark → `counter += 1` (it already cancelled one user action below);
 //! - redo mark → `counter -= 1` (it re-applied one);
@@ -248,7 +250,8 @@ pub enum UndoPlan {
 /// How an entry participates in the counter walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
-    /// Transparent: `Other`, or a checkout that didn't move.
+    /// Transparent: `Other`, a checkout that didn't move, or any other entry
+    /// that left HEAD at the next-older entry's sha.
     Noise,
     /// One of our resets that cancelled a user action below it (an undo).
     UndoMark,
@@ -279,6 +282,17 @@ fn classify_steps(entries: &[ReflogEntry], marks: &OurMarks) -> Vec<Step> {
                     open.push(entries.get(i + 1).map(|p| p.sha.as_str()));
                     Step::UndoMark
                 }
+            }
+            // A checkout changes the branch even when the sha stays, so it
+            // keeps its own rule above. Any other entry that left HEAD where
+            // it was (`rebase (finish)`, `reset: moving to HEAD`) has nothing
+            // to invert: undoing it would be a no-op hard reset.
+            ReflogAction::Checkout { .. } => Step::User,
+            _ if entries
+                .get(i + 1)
+                .is_some_and(|prev| sha_matches(&prev.sha, &entries[i].sha)) =>
+            {
+                Step::Noise
             }
             _ => Step::User,
         };
@@ -711,6 +725,40 @@ mod tests {
             UndoPlan::Checkout {
                 branch: "feature/x".into(),
                 undoing: "checkout: moving from main to feature/x".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn undo_skips_entries_that_did_not_move_head() {
+        // `rebase (finish)` repeats the last pick's sha; undoing it would be
+        // a no-op reset. Undo must target the newest entry that moved HEAD.
+        let entries = vec![
+            entry("ccc3", "rebase (finish): returning to refs/heads/main"),
+            entry("ccc3", "rebase (pick): three"),
+            entry("bbb2", "rebase (pick): two"),
+            entry("aaa1", "rebase (start): checkout HEAD~2"),
+            entry("zzz9", "commit: three"),
+        ];
+        assert_eq!(
+            plan_undo(&entries, &OurMarks::default()),
+            hard_reset("bbb2", "rebase (pick): three")
+        );
+        // A user `reset --hard HEAD` is equally transparent.
+        let mut entries = base();
+        entries.insert(0, entry("bbb2", "reset: moving to HEAD"));
+        assert_eq!(
+            plan_undo(&entries, &OurMarks::default()),
+            hard_reset("aaa1", "commit: two")
+        );
+        // A checkout between branches at the same sha still counts.
+        let mut entries = base();
+        entries.insert(0, entry("bbb2", "checkout: moving from main to feat"));
+        assert_eq!(
+            plan_undo(&entries, &OurMarks::default()),
+            UndoPlan::Checkout {
+                branch: "main".into(),
+                undoing: "checkout: moving from main to feat".into(),
             }
         );
     }

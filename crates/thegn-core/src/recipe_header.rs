@@ -112,6 +112,24 @@ fn is_date(s: &str) -> bool {
     (1..=max_day).contains(&day)
 }
 
+/// An `os/arch@YYYY-MM-DD` live-test record: non-empty `os` and `arch`
+/// without spaces, `/` or `@`, and a valid date.
+fn is_live_test_record(s: &str) -> bool {
+    let Some((platform, date)) = s.split_once('@') else {
+        return false;
+    };
+    let Some((os, arch)) = platform.split_once('/') else {
+        return false;
+    };
+    let part_ok = |part: &str| {
+        !part.is_empty()
+            && !part
+                .chars()
+                .any(|c| c.is_whitespace() || c == '/' || c == '@')
+    };
+    part_ok(os) && part_ok(arch) && is_date(date)
+}
+
 /// `YYYY-MM-DD.N` with `N` a positive decimal number.
 fn is_revision(s: &str) -> bool {
     let Some((date, n)) = s.split_once('.') else {
@@ -125,14 +143,24 @@ fn is_revision(s: &str) -> bool {
 
 impl RecipeHeader {
     /// Check the rules a parse cannot: `shipped` only for sandbox recipes,
-    /// `live-tested` needs at least one `live_tested_on` entry, and `revision`
-    /// is `YYYY-MM-DD.N`. The error is a one-line reason.
+    /// `live-tested` needs at least one `live_tested_on` entry, every
+    /// `live_tested_on` entry is `os/arch@YYYY-MM-DD`, and `revision` is
+    /// `YYYY-MM-DD.N`. The error is a one-line reason.
     pub fn validate(&self) -> Result<(), String> {
         if self.register == RecipeRegister::Shipped && self.kind != RecipeKind::Sandbox {
             return Err("register = \"shipped\" is only valid for sandbox recipes".into());
         }
         if self.tier == RecipeTier::LiveTested && self.live_tested_on.is_empty() {
             return Err("tier = \"live-tested\" needs at least one live_tested_on entry".into());
+        }
+        if let Some(bad) = self
+            .live_tested_on
+            .iter()
+            .find(|entry| !is_live_test_record(entry))
+        {
+            return Err(format!(
+                "live_tested_on entry {bad:?} is not os/arch@YYYY-MM-DD"
+            ));
         }
         if self
             .last_verified
@@ -235,6 +263,37 @@ mod tests {
         .unwrap();
         let err = header.recipe.validate().unwrap_err();
         assert!(err.contains("live_tested_on"), "{err}");
+    }
+
+    #[test]
+    fn live_tested_on_entries_must_be_evidence() {
+        // An empty or shapeless entry is not evidence for `live-tested`.
+        for bad in [
+            "",
+            "linux",
+            "linux/x86_64",
+            "linux/x86_64@",
+            "linux/x86_64@2026-02-30",
+            "/x86_64@2026-11-20",
+            "linux/@2026-11-20",
+            "linux/x86 64@2026-11-20",
+            "linux/x86_64/extra@2026-11-20",
+        ] {
+            let header = parse(&format!(
+                "[recipe]\nkind = \"sandbox\"\ntier = \"live-tested\"\n\
+                 live_tested_on = [{bad:?}]\nrevision = \"2026-11-20.1\"\n"
+            ))
+            .unwrap();
+            let err = header.recipe.validate().unwrap_err();
+            assert!(err.contains("live_tested_on"), "{bad:?}: {err}");
+        }
+        let header = parse(
+            "[recipe]\nkind = \"sandbox\"\ntier = \"live-tested\"\n\
+             live_tested_on = [\"linux/x86_64@2026-11-20\", \"macos/aarch64@2024-02-29\"]\n\
+             revision = \"2026-11-20.1\"\n",
+        )
+        .unwrap();
+        assert_eq!(header.recipe.validate(), Ok(()));
     }
 
     #[test]
