@@ -454,15 +454,17 @@ mod tests {
     #[test]
     fn one_non_utf8_line_does_not_drop_the_whole_file() {
         // A live transcript's tail can be cut mid multi-byte character. That
-        // must cost the broken line, not every complete response before it.
+        // must cost the broken line, not any complete responses around it.
         let mut bytes = record("r1", "m1", 10, 20).into_bytes();
         bytes.push(b'\n');
         bytes.extend_from_slice(b"{\"requestId\":\"r2\",\"cwd\":\"/x/caf\xc3");
+        bytes.push(b'\n');
+        bytes.extend_from_slice(record("r3", "m3", 30, 40).as_bytes());
         let mut acc = TokenRollup::default();
         let mut seen = HashSet::new();
         fold_transcript(&bytes, "fallback", &mut seen, &mut acc);
-        assert_eq!(acc.records, 1);
-        assert_eq!(acc.total.input, 10);
+        assert_eq!(acc.records, 2);
+        assert_eq!(acc.total.input, 40);
     }
 
     #[test]

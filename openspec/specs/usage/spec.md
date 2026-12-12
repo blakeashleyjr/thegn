@@ -43,6 +43,32 @@ Antigravity credential files SHALL be read only when
 network request. Credential values SHALL NOT be written to logs or included in
 debug bundles.
 
+### Requirement: Transcript token rollups tolerate damaged and duplicate records
+
+When a transcript contains an undecodable line, the rollup SHALL skip that line
+and continue processing valid lines before and after it. A zero-count placeholder
+SHALL NOT claim a response identity, so a later nonzero record with the same
+identity SHALL contribute exactly once. Token sums SHALL saturate at `u64::MAX`
+rather than overflow or wrap. These host-wide totals SHALL be consistent across
+the rollup's total and its day, model, and project buckets, including CLI JSON.
+
+#### Scenario: Invalid UTF-8 is between valid records
+
+- **WHEN** a transcript has a valid record, an invalid UTF-8 line, and another
+  valid record
+- **THEN** both valid records contribute to the rollup
+
+#### Scenario: A zero-count placeholder precedes its response
+
+- **WHEN** a zero-count record and a nonzero record have the same response
+  identity
+- **THEN** the nonzero record is counted once
+
+#### Scenario: Transcript counters exceed the representable sum
+
+- **WHEN** valid transcript counters sum beyond `u64::MAX`
+- **THEN** the corresponding total saturates at `u64::MAX`
+
 #### Scenario: Claude status-line data is absent or expired
 
 - **WHEN** the documented Claude snapshot has no usable rate-limit window
