@@ -50,6 +50,12 @@ state.
 - **THEN** only the runtime's files-only prewarm path may request a files pane;
   no legacy drawer request or pool is used
 
+#### Scenario: Failed files prewarm preserves the selected worktree occupant
+
+- **WHEN** a files prewarm fails while a different worktree occupant is
+  selected
+- **THEN** the selected occupant remains selected in the worktree state slot
+
 ### Requirement: Scope and persistence are explicit
 
 Worktree occupants SHALL use one pane and state slot per worktree. Global
