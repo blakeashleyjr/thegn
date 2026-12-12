@@ -785,34 +785,30 @@ pub(crate) fn drain_msgs(
     more_pending
 }
 
-/// The toast line for a finished pass. Every bucket that makes the pass
-/// non-empty is named, so a pass that only dropped rows (merged or closed on
-/// the forge) never reads as all zeros.
+/// The toast line for a finished pass. Every non-empty bucket is named, so a
+/// pass that only dropped rows (merged or closed on the forge) never reads as
+/// all zeros or hides its outcome past the toast's visible width.
 fn done_summary(out: &PrOutcome) -> String {
-    let total = out.merged.len()
-        + out.merge_requested.len()
-        + out.auto_merge_armed.len()
-        + out.queued.len()
-        + out.merge_unknown.len()
-        + out.ready.len()
-        + out.blocked.len()
-        + out.needs_human.len()
-        + out.dropped.len();
-    if total == 0 {
+    let mut outcomes = Vec::new();
+    for (count, label) in [
+        (out.dropped.len(), "left the queue"),
+        (out.merged.len(), "merged (confirmed)"),
+        (out.merge_requested.len(), "merge requested"),
+        (out.auto_merge_armed.len(), "auto-merge armed"),
+        (out.queued.len(), "queued"),
+        (out.merge_unknown.len(), "unknown"),
+        (out.ready.len(), "ready"),
+        (out.blocked.len(), "blocked"),
+        (out.needs_human.len(), "need a human"),
+    ] {
+        if count > 0 {
+            outcomes.push(format!("{count} {label}"));
+        }
+    }
+    if outcomes.is_empty() {
         return "PR queue: nothing to refresh".to_string();
     }
-    format!(
-        "PR queue: {} merged (confirmed), {} merge requested, {} auto-merge armed, {} queued, {} unknown, {} ready, {} blocked, {} need a human, {} left the queue",
-        out.merged.len(),
-        out.merge_requested.len(),
-        out.auto_merge_armed.len(),
-        out.queued.len(),
-        out.merge_unknown.len(),
-        out.ready.len(),
-        out.blocked.len(),
-        out.needs_human.len(),
-        out.dropped.len()
-    )
+    format!("PR queue: {}", outcomes.join(", "))
 }
 
 /// Patch one panel row in place. Pure over `PanelData` so it is unit-testable
@@ -1824,6 +1820,29 @@ mod tests {
         }
         assert!(PrqMsg::Failed("pass failed".into()).ends_refresh());
         assert!(PrqMsg::Done(Box::default()).ends_refresh());
+
+        with_prq_ctx(|ctx| {
+            *ctx.inflight = true;
+            let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+            assert!(tx.send(sent.remove(0)).is_ok());
+            let mut rotation = 0usize;
+            let mut budget = crate::ingress_budget::IterationBudget::new(
+                Instant::now(),
+                std::time::Duration::from_secs(3600),
+                false,
+            );
+            assert!(!drain_msgs(&mut rx, ctx, &mut budget, &mut rotation));
+            assert!(*ctx.inflight, "a mutation refusal must not end the refresh");
+
+            assert!(tx.send(PrqMsg::Done(Box::default())).is_ok());
+            let mut budget = crate::ingress_budget::IterationBudget::new(
+                Instant::now(),
+                std::time::Duration::from_secs(3600),
+                false,
+            );
+            assert!(!drain_msgs(&mut rx, ctx, &mut budget, &mut rotation));
+            assert!(!*ctx.inflight, "the refresh terminal message ends the pass");
+        });
     }
 
     #[test]
@@ -1863,6 +1882,22 @@ mod tests {
             matches!(&foreign[0], PrqMsg::Refused(m) if m.contains("not queued for this repository")),
             "a refused re-watch must not toast as a success note"
         );
+        with_prq_ctx(|ctx| {
+            let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+            assert!(tx.send(foreign.into_iter().next().unwrap()).is_ok());
+            let mut rotation = 0usize;
+            let mut budget = crate::ingress_budget::IterationBudget::new(
+                Instant::now(),
+                std::time::Duration::from_secs(3600),
+                false,
+            );
+            assert!(!drain_msgs(&mut rx, ctx, &mut budget, &mut rotation));
+            let lines = ctx.toasts.lines();
+            let crate::seg::Line::Segs(segs) = &lines[0] else {
+                panic!("a refused re-watch should produce a toast line");
+            };
+            assert_eq!(segs[0].fg, crate::toast::INFO);
+        });
     }
 
     #[test]
@@ -1871,11 +1906,32 @@ mod tests {
             dropped: vec![4, 5],
             ..Default::default()
         };
-        let msg = done_summary(&out);
-        assert!(
-            msg.contains("2 left the queue"),
-            "a pass that only dropped rows must not read as all zeros: {msg}"
-        );
+        with_prq_ctx(|ctx| {
+            let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+            assert!(tx.send(PrqMsg::Done(Box::new(out))).is_ok());
+            let mut rotation = 0usize;
+            let mut budget = crate::ingress_budget::IterationBudget::new(
+                Instant::now(),
+                std::time::Duration::from_secs(3600),
+                false,
+            );
+            assert!(!drain_msgs(&mut rx, ctx, &mut budget, &mut rotation));
+            let mut surface = termwiz::surface::Surface::new(80, 24);
+            ctx.toasts.render(
+                &mut surface,
+                crate::compositor::Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 80,
+                    rows: 24,
+                },
+            );
+            let rendered = surface.screen_chars_to_string();
+            assert!(
+                rendered.contains("2 left the queue"),
+                "the dropped-only pass outcome must fit in the rendered toast: {rendered}"
+            );
+        });
         assert_eq!(
             done_summary(&PrOutcome::default()),
             "PR queue: nothing to refresh"

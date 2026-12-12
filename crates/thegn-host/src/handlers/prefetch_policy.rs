@@ -55,8 +55,8 @@ pub(crate) fn cross_workspace_targets(
             if n >= limit_per_ws {
                 break;
             }
-            // A vanished checkout has nothing to warm: its worker would just
-            // early-return, and the slot belongs to a live worktree instead.
+            // A row with no usable checkout has nothing to warm: its worker
+            // would just early-return, and the slot belongs to a live worktree.
             if wt.path.is_empty() || wt.path == *repo_path || wt.folder_gone {
                 continue;
             }
