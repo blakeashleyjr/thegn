@@ -2506,6 +2506,31 @@ fn worktree_disk_roundtrip_upsert_bulk_and_delete() {
 }
 
 #[test]
+fn worktree_disk_unchanged_sizes_still_refresh_the_measurement_stamp() {
+    // The disk lane re-stamps a quiet row from cache with the same sizes so the
+    // scheduler treats it as fresh; a no-op write left it due for ever.
+    let db = db();
+    db.put_worktree_disk("/wt/a", 5_000, 4_200).unwrap();
+    db.conn()
+        .execute(
+            "UPDATE worktree_disk SET fetched_at=1 WHERE worktree='/wt/a'",
+            [],
+        )
+        .unwrap();
+    db.put_worktree_disk("/wt/a", 5_000, 4_200).unwrap();
+    let (size, target, at) = db.get_worktree_disk("/wt/a").unwrap().unwrap();
+    assert_eq!((size, target), (5_000, 4_200));
+    assert!(
+        at > 1,
+        "an unchanged re-measure must move fetched_at forward"
+    );
+    assert_eq!(
+        db.all_worktree_disk_stamps().unwrap().get("/wt/a"),
+        Some(&at)
+    );
+}
+
+#[test]
 fn open_pr_counts_by_branch_counts_only_open_prs() {
     let db = db();
     // No cache yet → empty map.
