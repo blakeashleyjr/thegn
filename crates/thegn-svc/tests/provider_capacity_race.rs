@@ -16,6 +16,7 @@ const FIXTURE_NAME: &str = "THEGN_CAPACITY_RACE_NAME";
 const FIXTURE_CAP: &str = "THEGN_CAPACITY_RACE_CAP";
 const FIXTURE_SCOPE: &str = "THEGN_CAPACITY_RACE_SCOPE";
 const FIXTURE_ACCOUNT: &str = "THEGN_CAPACITY_RACE_ACCOUNT";
+const FIXTURE_RESOURCE: &str = "THEGN_CAPACITY_RACE_RESOURCE";
 const FIXTURE_GO: &str = "THEGN_CAPACITY_RACE_GO";
 const FIXTURE_REPORT: &str = "THEGN_CAPACITY_RACE_REPORT";
 
@@ -38,12 +39,13 @@ fn capacity_race_child_fixture() {
         .expect("fixture cap is set")
         .parse::<usize>()
         .expect("fixture cap is a usize");
-    let scope = match std::env::var(FIXTURE_SCOPE)
+    let scope_name = std::env::var(FIXTURE_SCOPE)
         .expect("fixture scope is set")
-        .as_str()
-    {
+        .to_owned();
+    let scope = match scope_name.as_str() {
         "all" => ReserveScope::All,
         "hetzner" => ReserveScope::Provider("hetzner"),
+        "scoped" => ReserveScope::All,
         other => panic!("unsupported fixture scope: {other}"),
     };
     let account = std::env::var(FIXTURE_ACCOUNT).expect("fixture account is set");
@@ -73,7 +75,24 @@ fn capacity_race_child_fixture() {
             account,
             worktree: String::new(),
         };
-        match registry::reserve_at(Path::new(&directory), &record, cap, scope) {
+        let result = if scope_name == "scoped" {
+            let resource = std::env::var(FIXTURE_RESOURCE).expect("scoped resource name is set");
+            let key = registry::ScopedKey::new(
+                "hetzner",
+                "https://api.example",
+                &record.account,
+                &format!("ctl-{name}"),
+                &resource,
+            )
+            .expect("valid scoped fixture key");
+            let mut scoped_record = record;
+            scoped_record.name = resource;
+            let row = registry::ScopedRecord::new(key, scoped_record).expect("valid scoped row");
+            registry::reserve_scoped_at(Path::new(&directory), &row, cap)
+        } else {
+            registry::reserve_at(Path::new(&directory), &record, cap, scope)
+        };
+        match result {
             Ok(()) => "ok".to_owned(),
             Err(ReserveError::AtCap { .. }) => "atcap".to_owned(),
             Err(error) => format!("err:{error:?}"),
@@ -420,6 +439,34 @@ fn capacity_race_six_processes_fill_a_ceiling_of_two() {
         records
             .iter()
             .all(|record| successful_names.contains(record.name.as_str()))
+    );
+}
+
+#[test]
+fn scoped_capacity_race_sibling_controllers_share_account_cap() {
+    let (_temporary, directory, start_file, report_dir) = temporary_paths();
+    let extra_env = [(FIXTURE_SCOPE, "scoped"), (FIXTURE_RESOURCE, "same-name")];
+    let child_env = shared_child_env(&extra_env, 6);
+    let results = run_children(
+        RaceFixture {
+            directory: &directory,
+            start_file: &start_file,
+            report_dir: &report_dir,
+            child_count: 6,
+            cap: 2,
+            account: "acct-a",
+        },
+        "capacity_race_child_fixture",
+        CAPACITY_RACE_ENV,
+        &child_env,
+    );
+
+    assert_outcomes(&results, 2, 4);
+    assert_eq!(
+        fs::read_dir(directory.join(registry::SCOPED_RECORDS_DIR))
+            .expect("scoped records directory")
+            .count(),
+        2
     );
 }
 

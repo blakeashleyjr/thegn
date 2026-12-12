@@ -659,6 +659,16 @@ SHALL be quarantined regardless of age. The reaper drops ledger records with
 no live instance only after a complete provider inventory, and enforces the
 env's `max_lifetime_secs` ceiling. Creates MUST be refused beyond the env's
 `max_instances` cap (default 5).
+VPS and Fly registry transactions SHALL identify scoped rows by provider kind,
+canonical API authority, account fingerprint, controller id, and validated
+resource name. Scoped rows SHALL use contained paths and exact-key compare
+updates/removals under the shared registry lock. Capacity checks SHALL include
+all controllers in the same provider authority and account, plus unreadable or
+ambiguous rows that may belong to that scope. Legacy name-keyed rows remain
+available to Sprites and Vercel and may be migrated only after the caller's
+fresh identity proof matches the locked legacy snapshot. Migration SHALL
+publish the scoped row before retiring the legacy row so interruption cannot
+free capacity.
 
 #### Scenario: Missing ledger state cannot authorize deletion
 
@@ -691,6 +701,14 @@ env's `max_lifetime_secs` ceiling. Creates MUST be refused beyond the env's
   `creating` record left by a lost provider response
 - **THEN** a new create with that name is refused until reconciliation or
   destruction settles the existing record
+
+#### Scenario: Scoped VPS capacity is shared across controllers
+
+- **WHEN** multiple controllers reserve scoped VPS rows for one provider
+  authority and account
+- **THEN** every controller counts the other controllers' rows toward the same
+  `max_instances` ceiling while same-name rows in other identities remain
+  distinct
 
 ### Requirement: Vercel capacity refusals identify their holders
 
