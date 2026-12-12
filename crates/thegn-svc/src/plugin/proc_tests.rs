@@ -376,6 +376,41 @@ fn a_frame_of_exactly_max_line_bytes_is_accepted_with_its_newline() {
 }
 
 #[test]
+fn shared_framer_accepts_exact_crlf_limit_across_chunks_and_rejects_one_over() {
+    #[derive(Default)]
+    struct Lines(Vec<String>);
+
+    impl NdjsonSink for Lines {
+        fn line(&mut self, text: &str) -> bool {
+            self.0.push(text.to_owned());
+            true
+        }
+    }
+
+    let exact = vec![b'x'; MAX_LINE_BYTES];
+    let oversized = vec![b'y'; MAX_LINE_BYTES + 1];
+    let mut framer = OutputFramer::new(Lines::default());
+    framer.push(&exact);
+    framer.push(b"\r");
+    framer.push(b"\n");
+    assert!(
+        framer.line.capacity() <= MAX_LINE_BYTES,
+        "the CRLF delimiter must not grow retained line capacity"
+    );
+    framer.push(&oversized);
+    framer.push(b"\r");
+    framer.push(b"\n");
+    framer.push(b"after\r");
+    framer.push(b"\n");
+
+    let (lines, truncated) = framer.finish(true);
+    assert_eq!(lines.0.len(), 2);
+    assert_eq!(lines.0[0], "x".repeat(MAX_LINE_BYTES));
+    assert_eq!(lines.0[1], "after");
+    assert!(truncated, "the one-byte-over CRLF record is truncated");
+}
+
+#[test]
 fn an_unbounded_timeout_does_not_overflow_the_deadline() {
     // `Duration::MAX` is the conventional "no limit"; adding it to an
     // `Instant` used to panic before the plugin was even observed.

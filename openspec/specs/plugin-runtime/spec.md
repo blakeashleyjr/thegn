@@ -36,10 +36,21 @@ grant that trust.
 
 Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON (`activate` on start, `render` per their cadence, `deactivate` on shutdown), with stdout parsed on a reader thread that forwards messages over a channel and pulses the terminal waker. One-shot plugins SHALL be executed on their `Interval` cadence by a scheduler thread through `spawn_ndjson`. No plugin work SHALL run on the event loop thread or before the first frame, and an idle session with plugins configured SHALL still make the loop block in `poll_input(None)`.
 
+One-shot stdout framing SHALL accept payloads up to and including 1 MiB per
+record. LF and CRLF delimiters SHALL not count toward that limit, including
+when the delimiter is split across reads. A record whose payload exceeds the
+limit SHALL be discarded through its delimiter, and framing SHALL resume at
+the next record.
+
 #### Scenario: Resident output wakes the loop
 
 - **WHEN** a resident plugin writes an `update` message while the loop is blocked
 - **THEN** the reader thread's channel send + waker pulse wake the loop and the handler applies the verb
+
+#### Scenario: One-shot line limit excludes LF and CRLF delimiters
+
+- **WHEN** a one-shot plugin writes a 1 MiB record followed by LF or CRLF, including a delimiter split across reads
+- **THEN** the record is accepted, while a record with a payload one byte larger is discarded and the next record is parsed
 
 #### Scenario: A crashed resident restarts with backoff
 

@@ -618,71 +618,29 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
     let (stderr_tx, stderr_rx) = mpsc::channel();
     #[cfg(not(unix))]
     thegn_core::thread_name::spawn_named("thegn-plug-out", move || {
-        let mut sink = sink;
-        let mut truncated = false;
-        let mut accepting = true;
-        let mut lines = 0usize;
-        if let Some(out) = stdout {
+        let (sink, truncated) = if let Some(out) = stdout {
             let mut buf = BufReader::new(out);
-            let mut line = Vec::new();
-            let mut oversized = false;
+            let mut framer = OutputFramer::new(sink);
+            let mut eof = false;
             loop {
-                let (consumed, newline, eof) = match buf.fill_buf() {
-                    Ok([]) => (0, false, true),
+                let consumed = match buf.fill_buf() {
+                    Ok([]) => {
+                        eof = true;
+                        break;
+                    }
                     Ok(available) => {
-                        let end = available
-                            .iter()
-                            .position(|byte| *byte == b'\n')
-                            .map_or(available.len(), |idx| idx + 1);
-                        let newline = available.get(end.wrapping_sub(1)) == Some(&b'\n');
-                        let remaining = MAX_LINE_BYTES.saturating_sub(line.len());
-                        if !oversized {
-                            // The terminating newline does not count
-                            // against MAX_LINE_BYTES.
-                            if end - usize::from(newline) <= remaining {
-                                line.extend_from_slice(&available[..end]);
-                            } else {
-                                line.clear();
-                                oversized = true;
-                                truncated = true;
-                            }
-                        }
-                        (end, newline, false)
+                        framer.push(available);
+                        available.len()
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 };
-                if eof {
-                    if !oversized && !line.is_empty() && accepting && lines < MAX_LINES {
-                        deliver_line(&mut sink, &line, &mut accepting, &mut lines);
-                        truncated |= !accepting;
-                    } else if !line.is_empty() || oversized {
-                        truncated = true;
-                    }
-                    break;
-                }
                 buf.consume(consumed);
-                if !newline {
-                    continue;
-                }
-                if oversized {
-                    // Discard the rest of this one frame, then resume at the
-                    // next frame boundary. Never reinterpret a suffix as JSON.
-                    truncated = true;
-                    oversized = false;
-                    line.clear();
-                    continue;
-                }
-                if lines >= MAX_LINES {
-                    truncated = true;
-                    line.clear();
-                    continue;
-                }
-                deliver_line(&mut sink, &line, &mut accepting, &mut lines);
-                truncated |= !accepting;
-                line.clear();
             }
-        }
+            framer.finish(eof)
+        } else {
+            (sink, false)
+        };
         if stdout_tx.send((sink, truncated)).is_err() {
             tracing::debug!("plugin stdout reader detached: run already gave up");
         }
@@ -1245,7 +1203,6 @@ fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 struct OutputFramer<S> {
     sink: S,
     truncated: bool,
@@ -1253,9 +1210,9 @@ struct OutputFramer<S> {
     lines: usize,
     line: Vec<u8>,
     oversized: bool,
+    pending_cr: bool,
 }
 
-#[cfg(unix)]
 impl<S: NdjsonSink> OutputFramer<S> {
     fn new(sink: S) -> Self {
         Self {
@@ -1265,52 +1222,82 @@ impl<S: NdjsonSink> OutputFramer<S> {
             lines: 0,
             line: Vec::with_capacity(MAX_LINE_BYTES.min(8192)),
             oversized: false,
+            pending_cr: false,
         }
     }
 
     fn push(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
-            let end = bytes
+            let newline = bytes
                 .iter()
                 .position(|byte| *byte == b'\n')
-                .map_or(bytes.len(), |i| i + 1);
-            let newline = bytes[end - 1] == b'\n';
-            let remaining = MAX_LINE_BYTES.saturating_sub(self.line.len());
-            if !self.oversized {
-                // The terminating newline is not part of the line, so it does
-                // not count against MAX_LINE_BYTES.
-                if end - usize::from(newline) <= remaining {
-                    self.line.extend_from_slice(&bytes[..end]);
+                .unwrap_or(bytes.len());
+            let has_newline = newline < bytes.len();
+            let segment = &bytes[..newline];
+            if self.pending_cr {
+                if has_newline && segment.is_empty() {
+                    // The CR at the end of the previous chunk is part of CRLF.
                 } else {
-                    self.line.clear();
-                    self.oversized = true;
-                    self.truncated = true;
+                    self.append_payload(b"\r");
                 }
+                self.pending_cr = false;
             }
-            bytes = &bytes[end..];
-            if newline {
-                if self.oversized {
-                    self.truncated = true;
-                    self.oversized = false;
-                    self.line.clear();
-                } else if self.lines >= MAX_LINES {
-                    self.truncated = true;
-                    self.line.clear();
-                } else {
-                    deliver_line(
-                        &mut self.sink,
-                        &self.line,
-                        &mut self.accepting,
-                        &mut self.lines,
-                    );
-                    self.truncated |= !self.accepting;
-                    self.line.clear();
-                }
+            if has_newline {
+                let payload = segment.strip_suffix(b"\r").unwrap_or(segment);
+                self.append_payload(payload);
+                self.finish_line();
+                bytes = &bytes[newline + 1..];
+            } else {
+                let (payload, trailing_cr) = match segment.strip_suffix(b"\r") {
+                    Some(payload) => (payload, true),
+                    None => (segment, false),
+                };
+                self.append_payload(payload);
+                self.pending_cr = trailing_cr;
+                break;
             }
         }
     }
 
+    fn append_payload(&mut self, payload: &[u8]) {
+        if self.oversized || payload.is_empty() {
+            return;
+        }
+        let remaining = MAX_LINE_BYTES.saturating_sub(self.line.len());
+        if payload.len() <= remaining {
+            self.line.extend_from_slice(payload);
+        } else {
+            self.line.clear();
+            self.oversized = true;
+            self.truncated = true;
+        }
+    }
+
+    fn finish_line(&mut self) {
+        if self.oversized {
+            self.truncated = true;
+            self.oversized = false;
+            self.line.clear();
+        } else if self.lines >= MAX_LINES {
+            self.truncated = true;
+            self.line.clear();
+        } else {
+            deliver_line(
+                &mut self.sink,
+                &self.line,
+                &mut self.accepting,
+                &mut self.lines,
+            );
+            self.truncated |= !self.accepting;
+            self.line.clear();
+        }
+    }
+
     fn finish(mut self, eof: bool) -> (S, bool) {
+        if self.pending_cr {
+            self.append_payload(b"\r");
+            self.pending_cr = false;
+        }
         if eof
             && !self.oversized
             && !self.line.is_empty()
