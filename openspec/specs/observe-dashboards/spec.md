@@ -15,6 +15,14 @@ Dashboards give Observe a persistent, hand-editable definition of panels, layout
 - **WHEN** Observe starts with a dashboards directory configured
 - **THEN** each dashboard file is loaded and selectable from the palette
 
+#### Scenario: Structurally invalid dashboard is rejected at load
+
+- **WHEN** a dashboard file parses but has two panels with the same id, a panel
+  with zero width or height, or a grid position whose right or bottom edge
+  overflows
+- **THEN** loading fails with a visible "dashboard invalid" error naming the
+  panel, and no panels from that file are queried or rendered
+
 ### Requirement: In-TUI editing and reload
 
 [S] Dashboards SHALL be editable/saveable from within the TUI (written back to file) and [S] reloaded on file change.

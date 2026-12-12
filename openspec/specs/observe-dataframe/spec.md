@@ -16,6 +16,13 @@ The data frame is Observe's unified in-memory result model: query results from e
 - **THEN** they are normalized into one or more typed frames carrying field and
   frame metadata
 
+#### Scenario: Extreme numeric cells stay narrow
+
+- **WHEN** a numeric cell's magnitude is at least 1e15, or non-zero and below
+  1e-6
+- **THEN** its display string uses scientific notation (for example `1e300`)
+  instead of expanding to hundreds of digits
+
 ### Requirement: First-class time semantics with wide/long conversion
 
 [M] A frame MAY designate a time field, and Observe SHALL support both wide (one time column + N value columns) and long (label-keyed) representations with conversion between them.
