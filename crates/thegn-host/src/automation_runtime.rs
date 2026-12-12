@@ -224,21 +224,47 @@ async fn run(
     rules: Vec<thegn_core::automation::AutomationRule>,
     settings: thegn_core::config_automations::AutomationsConfig,
 ) {
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(settings.max_concurrent));
+    let max_concurrent = settings.max_concurrent;
+    run_bounded(&mut rx, max_concurrent, move |event| {
+        let cfg = Arc::clone(&cfg);
+        let rules = rules.clone();
+        let settings = settings.clone();
+        async move {
+            if let Err(error) = process_event(cfg, rules, settings, event).await {
+                tracing::warn!(target: "thegn::automation", error = %error, outcome = "failed", "automation event processing failed");
+            }
+        }
+    })
+    .await;
+}
+
+/// Process events with at most `max_concurrent` in flight, and return only
+/// once every spawned event has finished. The caller drops the runtime when
+/// this returns (a config reload replaces the sender), and dropping a runtime
+/// cancels its tasks: returning early would abandon in-flight actions with
+/// their audit rows left `started` and the `drain` count never settled.
+async fn run_bounded<F, Fut>(
+    rx: &mut mpsc::Receiver<AutomationEvent>,
+    max_concurrent: usize,
+    handle: F,
+) where
+    F: Fn(AutomationEvent) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
     while let Some(event) = rx.recv().await {
         let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
             break;
         };
-        let cfg = Arc::clone(&cfg);
-        let rules = rules.clone();
-        let settings = settings.clone();
+        let work = handle(event);
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(error) = process_event(cfg, rules, settings, event).await {
-                tracing::warn!(target: "thegn::automation", error = %error, outcome = "failed", "automation event processing failed");
-            }
+            work.await;
             pending_done();
         });
+    }
+    if let Ok(all) = u32::try_from(max_concurrent) {
+        let _ = semaphore.acquire_many(all).await;
     }
 }
 
@@ -1506,6 +1532,42 @@ mod tests {
         assert!(!rule_has_live_session("live-test-other-rule"));
         clear_session_origin("live-test-session");
         assert!(!rule_has_live_session("live-test-rule"));
+    }
+
+    #[test]
+    fn a_closed_queue_waits_for_in_flight_events_before_the_runtime_drops() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let finished = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::channel(4);
+        pending_add();
+        tx.try_send(AutomationEvent::bare(
+            thegn_core::automation::AutomationEventKind::DiskLow,
+            "in-flight",
+            1,
+        ))
+        .unwrap();
+        // A config reload replaces the sender: the queue closes while the
+        // event is still being processed.
+        drop(tx);
+        let flag = Arc::clone(&finished);
+        rt.block_on(run_bounded(&mut rx, 2, move |_event| {
+            let flag = Arc::clone(&flag);
+            async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                flag.store(true, Ordering::SeqCst);
+            }
+        }));
+        // `install`'s thread drops its runtime right after `run` returns.
+        drop(rt);
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "an in-flight automation event was cancelled by the runtime drop"
+        );
     }
 
     #[test]
