@@ -546,6 +546,12 @@ pub fn overlay_selection(
     fg: termwiz::color::ColorAttribute,
     bg: termwiz::color::ColorAttribute,
 ) {
+    // An empty rect has no cell to highlight; without this guard the
+    // saturating `last_col`/`last_row` below collapse to 0 and the patch lands
+    // on `(content.x, content.y)` — a cell the rect does not own.
+    if content.cols == 0 || content.rows == 0 {
+        return;
+    }
     let (sr, sc, er, ec) = sel.ordered();
     let last_col = content.cols.saturating_sub(1);
     // Selection rows are absolute grid lines; the highlight is screen-relative,
@@ -621,9 +627,16 @@ pub fn overlay_predicted(
     surface.add_change(Change::Attribute(AttributeChange::Underline(
         Underline::Single,
     )));
-    // Clip to the pane's right edge — only as many predictions as fit.
-    let room = (rect.x + rect.cols).saturating_sub(x);
-    for &c in predicted.iter().take(room) {
+    // Clip to the pane's right edge — only as many predictions as fit, by
+    // display width: a double-width glyph (CJK typed through an IME) takes
+    // two cells, and counting it as one would overrun the border column.
+    let mut room = (rect.x + rect.cols).saturating_sub(x);
+    for &c in predicted {
+        let width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if room == 0 || width > room {
+            break;
+        }
+        room -= width;
         surface.add_change(Change::Text(c.to_string()));
     }
     surface.add_change(Change::Attribute(AttributeChange::Underline(
@@ -1046,6 +1059,83 @@ mod tests {
             &rgb(crate::chrome::S::Accent),
         );
         assert!(ratio >= 4.5, "selection pair = {ratio:.2}:1 (want ≥ 4.5)");
+    }
+
+    #[test]
+    fn predicted_wide_glyphs_are_clipped_by_display_width() {
+        // A 4-cell pane at x=1 with a border sentinel at x=5. Two CJK
+        // predictions from col 1 need 4 cells but only 3 remain: the second
+        // one must be dropped, not drawn across the border.
+        let mut surface = Surface::new(8, 1);
+        surface.add_change(Change::CursorPosition {
+            x: Position::Absolute(5),
+            y: Position::Absolute(0),
+        });
+        surface.add_change(Change::Text("\u{2502}".into()));
+        let rect = Rect {
+            x: 1,
+            y: 0,
+            cols: 4,
+            rows: 1,
+        };
+        overlay_predicted(&mut surface, rect, 0, 1, &['世', '界']);
+        let cells = surface.screen_cells();
+        assert_eq!(cells[0][2].str(), "世", "the first glyph fits");
+        assert_eq!(
+            cells[0][5].str(),
+            "\u{2502}",
+            "a prediction must not overrun the pane's right edge"
+        );
+
+        // Narrow predictions still fill exactly the room there is.
+        let mut surface = Surface::new(8, 1);
+        overlay_predicted(&mut surface, rect, 0, 1, &['a', 'b', 'c', 'd']);
+        let text = surface.screen_chars_to_string();
+        assert_eq!(text.lines().next().unwrap_or("").trim_end(), "  abc");
+    }
+
+    #[test]
+    fn selection_overlay_on_an_empty_rect_paints_nothing() {
+        // A collapsed pane (zero columns or rows) has no cell to highlight;
+        // the overlay must not tint the cell at the rect's origin, which
+        // belongs to a neighbour.
+        let bg = ColorAttribute::PaletteIndex(6);
+        let sel = crate::copymode::Selection {
+            anchor: (0, 0),
+            cursor: (0, 3),
+        };
+        for (cols, rows) in [(0, 2), (4, 0)] {
+            let mut surface = Surface::new(6, 3);
+            surface.add_change(Change::CursorPosition {
+                x: Position::Absolute(0),
+                y: Position::Absolute(1),
+            });
+            surface.add_change(Change::Text("neighb".into()));
+            let content = Rect {
+                x: 1,
+                y: 1,
+                cols,
+                rows,
+            };
+            overlay_selection(
+                &mut surface,
+                content,
+                &sel,
+                0,
+                ColorAttribute::PaletteIndex(0),
+                bg,
+            );
+            let cells = surface.screen_cells();
+            for row in cells.iter() {
+                for cell in row.iter() {
+                    assert_ne!(
+                        cell.attrs().background(),
+                        bg,
+                        "{cols}x{rows} rect painted a selection cell"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
