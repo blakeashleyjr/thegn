@@ -548,11 +548,9 @@ fn meta_field(meta: Option<&Value>, keys: &[&str]) -> Option<String> {
 /// mpv reports durations as float seconds.
 fn secs(v: Value) -> Option<Duration> {
     let s = v.as_f64()?;
-    if s.is_finite() && s >= 0.0 {
-        Some(Duration::from_secs_f64(s))
-    } else {
-        None
-    }
+    // `try_from_secs_f64` rejects negatives, NaN and values past `Duration::MAX`
+    // (e.g. `1e300`), where `from_secs_f64` would panic.
+    Duration::try_from_secs_f64(s).ok()
 }
 
 #[cfg(test)]
@@ -580,6 +578,9 @@ mod tests {
         assert_eq!(secs(json!(248.5)), Some(Duration::from_secs_f64(248.5)));
         assert_eq!(secs(json!(-1.0)), None);
         assert_eq!(secs(json!("nope")), None);
+        // A hostile or buggy player must not be able to panic the poller.
+        assert_eq!(secs(json!(1e300)), None);
+        assert_eq!(secs(json!(f64::MAX)), None);
     }
 
     #[test]

@@ -42,10 +42,16 @@ impl MprisCli {
 
     /// `--player=a,b,c` priority list, when configured.
     fn player_arg(&self) -> Option<String> {
-        if self.priority.is_empty() {
+        let names: Vec<&str> = self
+            .priority
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !p.is_empty())
+            .collect();
+        if names.is_empty() {
             None
         } else {
-            Some(format!("--player={}", self.priority.join(",")))
+            Some(format!("--player={}", names.join(",")))
         }
     }
 
@@ -403,6 +409,17 @@ fn malformed_escape() -> MediaError {
 mod tests {
     use super::*;
     use std::fmt::Write as _;
+
+    #[test]
+    fn empty_priority_entries_are_not_passed_to_playerctl() {
+        assert_eq!(MprisCli::new(vec![String::new()]).player_arg(), None);
+        assert_eq!(
+            MprisCli::new(vec!["mpv".into(), String::new(), "spotify".into()])
+                .player_arg()
+                .as_deref(),
+            Some("--player=mpv,spotify")
+        );
+    }
 
     #[test]
     fn parses_full_line() {

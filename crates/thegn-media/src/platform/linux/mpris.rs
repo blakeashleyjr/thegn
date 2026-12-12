@@ -884,7 +884,7 @@ fn choose_player(
         return None;
     }
     // 1. Explicit priority pin.
-    for p in priority {
+    for p in priority.iter().filter(|p| !p.is_empty()) {
         if let Some((bus, _)) = candidates
             .iter()
             .find(|(bus, _)| tail(bus) == p || bus.contains(p.as_str()))
@@ -1139,6 +1139,25 @@ fn caps_from_props(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_priority_entry_does_not_pin_a_player() {
+        let candidates = vec![
+            (
+                "org.mpris.MediaPlayer2.a".to_string(),
+                PlaybackState::Paused,
+            ),
+            (
+                "org.mpris.MediaPlayer2.b".to_string(),
+                PlaybackState::Playing,
+            ),
+        ];
+        let priority = vec![String::new()];
+        assert_eq!(
+            choose_player(&candidates, &priority, None).as_deref(),
+            Some("org.mpris.MediaPlayer2.b")
+        );
+    }
 
     #[test]
     fn playlist_unavailable_logs_once_per_bus() {
