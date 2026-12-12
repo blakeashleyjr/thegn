@@ -46,9 +46,9 @@ pub trait BisectOps: GitBackend {
     /// the next candidate, so the caller re-hydrates after every step).
     /// Returns the culprit sha if git already narrowed it to one commit.
     ///
-    /// The seeds are followed by `--`: without it git reads an argument that
-    /// does not resolve to a commit as the start of a pathspec, so a mistyped
-    /// revision would silently start an unseeded, path-limited session.
+    /// The seeds are followed by `--`: without it Git can accept the seeds
+    /// parsed before an invalid token, then treat that token as the start of a
+    /// pathspec and start a session with only those earlier seeds.
     fn bisect_start(
         &self,
         loc: &GitLoc,

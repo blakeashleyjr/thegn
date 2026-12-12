@@ -201,6 +201,6 @@ pub fn exec_bridge_argv(rt_prefix: &[String], container: &str, port: u16) -> Vec
 /// unrequested connection to the same port through `nc`.
 fn bridge_script(port: u16) -> String {
     format!(
-        "if command -v socat >/dev/null 2>&1; then exec socat -d0 STDIO TCP:127.0.0.1:{port} 2>/dev/null; else exec nc 127.0.0.1 {port}; fi"
+        "if command -v socat >/dev/null 2>&1; then socat -d0 STDIO TCP:127.0.0.1:{port} 2>/dev/null; status=$?; if [ \"$status\" -eq 126 ] || [ \"$status\" -eq 127 ]; then exec nc 127.0.0.1 {port}; fi; exit \"$status\"; else exec nc 127.0.0.1 {port}; fi"
     )
 }

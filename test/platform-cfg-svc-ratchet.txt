@@ -37,7 +37,11 @@
 # spawn `sh` with a backgrounded child and probe it with `libc::kill(pid, 0)`;
 # `libc` is a unix-only dependency here, so ungated they break the Windows
 # test-target build (CI run 45091904082). No production logic is cfg'd.
+# forward/tests.rs: only `#[cfg(unix)]` on tests that create executable fake
+# bridge tools and invoke `/bin/sh`; these fixture semantics have no Windows
+# equivalent. No production forwarding logic is cfg'd.
 bridge/mod.rs
+forward/tests.rs
 calendar/command_tests.rs
 calendar/tests.rs
 control/client.rs

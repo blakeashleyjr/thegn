@@ -299,7 +299,11 @@ impl ForgeSet {
     /// entry — the probe registry reports them; `kind_coverage` pins the rule.
     pub fn from_config(cfg: &Config) -> ForgeSet {
         let mut set = ForgeSet::default();
-        for f in &cfg.forges {
+        let mut configured: Vec<_> = cfg.forges.iter().collect();
+        // Origins route by bare host, so give an explicitly configured bare
+        // host precedence over a port-qualified alias that normalizes to it.
+        configured.sort_by_key(|forge| config_host_has_port(&forge.host));
+        for f in configured {
             if let Some(forge) = forge_for_kind(f.kind) {
                 set.entries
                     .push((config_host_key(&f.host), f.name.clone(), forge));
@@ -356,7 +360,7 @@ pub fn forge_for_kind(kind: ForgeKind) -> Option<Box<dyn Forge>> {
     }
 }
 
-/// The routing key for a `[[forges]].host` value. [`remote_host`] keys a
+/// The routing key for a `[[forges]].host` value. `remote_host` keys a
 /// worktree by its bare host (port and IPv6 brackets dropped), so the
 /// configured authority is normalised the same way; otherwise an entry such
 /// as `git.example.com:8443` could never match its own origin. A value that
@@ -367,6 +371,27 @@ fn config_host_key(host: &str) -> String {
         return "github.com".to_string();
     }
     authority_host(host).unwrap_or_else(|| host.to_ascii_lowercase())
+}
+
+fn config_host_has_port(host: &str) -> bool {
+    let host = host.trim();
+    let authority = if let Some(after_bracket) = host.strip_prefix('[') {
+        let Some((_, suffix)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        suffix
+    } else {
+        let Some((_, suffix)) = host.rsplit_once(':') else {
+            return false;
+        };
+        if host.matches(':').count() != 1 {
+            return false;
+        }
+        return !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit());
+    };
+    authority
+        .strip_prefix(':')
+        .is_some_and(|port| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// Host of a git remote URL, lowercased. Only the authority is inspected, so
@@ -888,6 +913,49 @@ mod tests {
         }
         assert_eq!(config_host_key(""), "github.com");
         assert_eq!(config_host_key("[2001:DB8::1]:22"), "2001:db8::1");
+    }
+
+    #[test]
+    fn bare_host_entry_wins_over_port_alias_with_same_normalized_key() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            thegn_core::util::git_cmd(dir.path())
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            thegn_core::util::git_cmd(dir.path())
+                .args([
+                    "config",
+                    "remote.origin.url",
+                    "https://github.com/org/repo.git",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut cfg = Config::default();
+        cfg.forges.push(thegn_core::config_forge::ForgeConfig {
+            name: "enterprise-alias".into(),
+            kind: ForgeKind::Ghe,
+            host: "github.com:8443".into(),
+            ..Default::default()
+        });
+        cfg.forges.push(thegn_core::config_forge::ForgeConfig {
+            name: "public".into(),
+            kind: ForgeKind::Github,
+            host: "github.com".into(),
+            ..Default::default()
+        });
+
+        assert_eq!(
+            ForgeSet::from_config(&cfg)
+                .for_loc(&GitLoc::Local(dir.path().into()))
+                .id(),
+            "github"
+        );
     }
 
     #[test]

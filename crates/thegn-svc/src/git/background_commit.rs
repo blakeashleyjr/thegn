@@ -56,6 +56,11 @@ pub enum BackgroundCommitFailure {
         stream: &'static str,
         limit: usize,
     },
+    OutputReadFailed {
+        command: String,
+        stream: &'static str,
+        error: String,
+    },
     LockUnavailable {
         lock_path: String,
         error: String,
@@ -98,6 +103,9 @@ impl std::fmt::Display for BackgroundCommitFailure {
                 f,
                 "git {command} {stream} exceeded its {limit} byte capture limit"
             ),
+            Self::OutputReadFailed { command, stream, error } => {
+                write!(f, "git {command} {stream} read failed: {error}")
+            }
             Self::LockUnavailable { lock_path, error } => {
                 write!(f, "git mutation lock `{lock_path}` is unavailable: {error}")
             }
@@ -306,45 +314,74 @@ pub(crate) fn run_with_timeout(
         operation: "reap background git commit",
         error: error.to_string(),
     })?;
-    let (stdout, stdout_truncated) = stdout_result?;
-    let (stderr, stderr_truncated) = stderr_result?;
-    if stdout_truncated && status.success() {
-        return Err(BackgroundCommitFailure::OutputTruncated {
-            command: args.join(" "),
+    let stdout = stdout_result?;
+    let stderr = stderr_result?;
+    let command = args.join(" ");
+    let is_commit = args.iter().any(|arg| *arg == "commit");
+    // A successful `git commit` has already advanced HEAD, and its stdout is
+    // unused. Returning a capture error here makes snapshot_worktree restore
+    // the old index against the new HEAD. commit-tree stdout is parsed as an
+    // object id and must remain complete.
+    if status.success() && is_commit {
+        input_result.map_err(|error| BackgroundCommitFailure::StdinWrite {
+            error: error.to_string(),
+        })?;
+        return successful_stdout(&command, true, stdout);
+    }
+    if let Some(error) = &stdout.read_error {
+        return Err(BackgroundCommitFailure::OutputReadFailed {
+            command: command.clone(),
             stream: "stdout",
-            limit: MAX_STREAM_CAPTURE_BYTES,
+            error: error.clone(),
+        }
+        .into());
+    }
+    if let Some(error) = &stderr.read_error {
+        return Err(BackgroundCommitFailure::OutputReadFailed {
+            command: command.clone(),
+            stream: "stderr",
+            error: error.clone(),
         }
         .into());
     }
     if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr);
-        let stdout_text = String::from_utf8_lossy(&stdout);
+        let stderr = String::from_utf8_lossy(&stderr.bytes);
+        let stdout_text = String::from_utf8_lossy(&stdout.bytes);
         let detail = match (stderr.trim(), stdout_text.trim()) {
             ("", "") => String::new(),
             ("", output) => output.to_string(),
             (error, "") => error.to_string(),
             (error, output) => format!("{error}\n{output}"),
         };
-        let truncated = stdout_truncated || stderr_truncated;
+        let truncated = stdout.overflowed || stderr.overflowed;
         return Err(BackgroundCommitFailure::Exited {
-            command: args.join(" "),
+            command,
             detail,
             truncated,
         }
         .into());
     }
-    if stderr_truncated {
+    let stdout = successful_stdout(&command, false, stdout)?;
+    if stderr.overflowed {
         return Err(BackgroundCommitFailure::OutputTruncated {
-            command: args.join(" "),
+            command: command.clone(),
             stream: "stderr",
             limit: MAX_STREAM_CAPTURE_BYTES,
+        }
+        .into());
+    }
+    if let Some(error) = stderr.read_error {
+        return Err(BackgroundCommitFailure::OutputReadFailed {
+            command,
+            stream: "stderr",
+            error,
         }
         .into());
     }
     input_result.map_err(|error| BackgroundCommitFailure::StdinWrite {
         error: error.to_string(),
     })?;
-    Ok(String::from_utf8_lossy(&stdout).into_owned())
+    Ok(stdout)
 }
 
 fn timeout_error(args: &[&str], timeout: Duration) -> anyhow::Error {
@@ -356,12 +393,41 @@ fn timeout_error(args: &[&str], timeout: Duration) -> anyhow::Error {
 }
 
 /// Drain `reader`, keeping at most `limit` bytes. The flag is set whenever the
-/// capture is incomplete: output beyond the limit, or a read error that ends
-/// the drain early (an interrupted read is retried). Callers fail closed on
-/// the flag rather than trusting a partial stream such as a commit sha.
-fn read_capped(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
+/// capture exceeds the limit; permanent read errors retain their I/O cause
+/// separately (an interrupted read is retried).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Capture {
+    bytes: Vec<u8>,
+    overflowed: bool,
+    read_error: Option<String>,
+}
+
+fn successful_stdout(command: &str, is_commit: bool, capture: Capture) -> Result<String> {
+    if !is_commit && capture.overflowed {
+        return Err(BackgroundCommitFailure::OutputTruncated {
+            command: command.to_string(),
+            stream: "stdout",
+            limit: MAX_STREAM_CAPTURE_BYTES,
+        }
+        .into());
+    }
+    if !is_commit
+        && let Some(error) = capture.read_error
+    {
+        return Err(BackgroundCommitFailure::OutputReadFailed {
+            command: command.to_string(),
+            stream: "stdout",
+            error,
+        }
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&capture.bytes).into_owned())
+}
+
+fn read_capped(mut reader: impl Read, limit: usize) -> Capture {
     let mut output = Vec::with_capacity(limit.min(8192));
-    let mut truncated = false;
+    let mut overflowed = false;
+    let mut read_error = None;
     let mut buffer = [0u8; 8192];
     loop {
         match reader.read(&mut buffer) {
@@ -369,24 +435,28 @@ fn read_capped(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => {
                 tracing::debug!(target: "thegn::git", %error, "background git output read failed");
-                truncated = true;
+                read_error = Some(error.to_string());
                 break;
             }
             Ok(count) => {
                 let room = limit.saturating_sub(output.len());
                 let keep = count.min(room);
                 output.extend_from_slice(&buffer[..keep]);
-                truncated |= keep < count;
+                overflowed |= keep < count;
             }
         }
     }
-    (output, truncated)
+    Capture {
+        bytes: output,
+        overflowed,
+        read_error,
+    }
 }
 
 fn spawn_capture_reader(
     reader: impl Read + Send + 'static,
     name: &'static str,
-) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+) -> std::sync::mpsc::Receiver<Capture> {
     let (sender, receiver) = std::sync::mpsc::channel();
     drop(thegn_core::thread_name::spawn_named(
         "thegn-commit-rd",
@@ -401,10 +471,10 @@ fn spawn_capture_reader(
 }
 
 fn collect_capture(
-    receiver: std::sync::mpsc::Receiver<(Vec<u8>, bool)>,
+    receiver: std::sync::mpsc::Receiver<Capture>,
     name: &str,
     deadline: Instant,
-) -> Result<(Vec<u8>, bool)> {
+) -> Result<Capture> {
     match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(capture) => Ok(capture),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -431,8 +501,8 @@ fn join_worker<T>(handle: std::thread::JoinHandle<T>, name: &str) {
 }
 
 fn collect_captures_best_effort(
-    stdout_rx: std::sync::mpsc::Receiver<(Vec<u8>, bool)>,
-    stderr_rx: std::sync::mpsc::Receiver<(Vec<u8>, bool)>,
+    stdout_rx: std::sync::mpsc::Receiver<Capture>,
+    stderr_rx: std::sync::mpsc::Receiver<Capture>,
 ) {
     let deadline = Instant::now()
         .checked_add(CAPTURE_JOIN_GRACE)
@@ -495,7 +565,7 @@ fn kill_process_tree(_pid: u32) {}
 
 #[cfg(test)]
 mod read_capped_tests {
-    use super::read_capped;
+    use super::{Capture, read_capped, successful_stdout};
     use std::io::{Error, ErrorKind, Read};
 
     /// Yields each scripted step once, then EOF.
@@ -523,15 +593,43 @@ mod read_capped_tests {
             ]
             .into(),
         );
-        assert_eq!(read_capped(reader, 1024), (b"abcdef\n".to_vec(), false));
+        assert_eq!(
+            read_capped(reader, 1024),
+            Capture {
+                bytes: b"abcdef\n".to_vec(),
+                overflowed: false,
+                read_error: None,
+            }
+        );
     }
 
     #[test]
     fn failed_read_marks_the_capture_incomplete() {
         let reader = Scripted([Ok(&b"0123"[..]), Err(ErrorKind::Other), Ok(&b"4567\n"[..])].into());
-        let (output, incomplete) = read_capped(reader, 1024);
-        assert_eq!(output, b"0123");
-        assert!(incomplete, "a partial capture must not read as complete");
+        let capture = read_capped(reader, 1024);
+        assert_eq!(capture.bytes, b"0123");
+        assert!(capture.read_error.is_some());
+        assert!(!capture.overflowed, "a read error is not capture overflow");
+    }
+
+    #[test]
+    fn successful_commit_keeps_mutation_but_commit_tree_rejects_incomplete_stdout() {
+        let capture = Capture {
+            bytes: b"partial".to_vec(),
+            overflowed: false,
+            read_error: Some("input/output error".into()),
+        };
+        assert_eq!(successful_stdout("commit", true, capture.clone()).unwrap(), "partial");
+
+        let error = successful_stdout("commit-tree", false, capture).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<super::BackgroundCommitFailure>(),
+            Some(super::BackgroundCommitFailure::OutputReadFailed {
+                stream: "stdout",
+                error,
+                ..
+            }) if error == "input/output error"
+        ));
     }
 }
 
