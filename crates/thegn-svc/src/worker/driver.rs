@@ -2,15 +2,15 @@
 //! new events to the log, applies legal state transitions (which move the
 //! roster row), and backs off on transient errors, honouring `retry-after`.
 //! Drivers run on the tokio runtime and do ledger I/O on `spawn_blocking`, so
-//! none of this touches the render loop. [`reattach_all`] restarts a driver for
-//! every non-terminal worker after a restart.
+//! none of this touches the render loop. [`reattach_all`] restores live
+//! workers and drains retained final events after a restart.
 
 use std::time::Duration;
 
 use thegn_core::worker::{WorkerCaps, WorkerState};
 use tokio::task::JoinHandle;
 
-use super::events::{encode, open_approvals};
+use super::events::encode;
 use super::{ProviderError, ProviderRef, WorkerRuntime};
 
 #[derive(Debug, Clone, Copy)]
@@ -47,22 +47,79 @@ impl WorkerRuntime {
         let Some(row) = self.ledger.get(id).await? else {
             return Ok(Tick::Done);
         };
-        if row.state.is_terminal() {
-            return Ok(Tick::Done);
+        if row.provider != self.provider.provider()
+            || self
+                .environment
+                .as_deref()
+                .is_some_and(|env| row.env != env)
+            || self
+                .provider_account
+                .as_deref()
+                .is_some_and(|account| row.provider_account != account)
+        {
+            anyhow::bail!("worker runtime scope does not match ledger row");
+        }
+        if row.cancel_pending {
+            if let Some(reference) = row.provider_ref.as_deref() {
+                match self
+                    .provider
+                    .cancel(&ProviderRef(reference.to_string()))
+                    .await
+                {
+                    Ok(()) | Err(ProviderError::NotFound) => {
+                        self.ledger.set_cancel_pending(id, false).await?;
+                        self.ledger
+                            .apply_state(id, WorkerState::Cancelled, false, None, None)
+                            .await?;
+                        return Ok(Tick::Done);
+                    }
+                    Err(ProviderError::RateLimited { retry_after }) => {
+                        return Ok(Tick::Backoff(Some(retry_after)));
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            worker = id,
+                            code = error.stable_code(),
+                            "worker cancellation retry failed: {}",
+                            error.safe_summary()
+                        );
+                        return Ok(Tick::Backoff(None));
+                    }
+                }
+            }
         }
         let Some(reference) = row.provider_ref.clone().map(ProviderRef) else {
             // Intent only: try to resolve the crash window.
-            if self.provider.caps().contains(WorkerCaps::INVENTORY)
-                && let Err(error) = self.reconcile().await
-            {
-                tracing::debug!(worker = id, %error, "worker reconcile failed");
-                return Ok(Tick::Backoff(None));
+            if self.provider.caps().contains(WorkerCaps::INVENTORY) {
+                match self.reconcile().await {
+                    Ok(_) => return Ok(Tick::Polled),
+                    Err(super::WorkerOpError::Provider(ProviderError::RateLimited {
+                        retry_after,
+                    })) => return Ok(Tick::Backoff(Some(retry_after))),
+                    Err(error) => {
+                        tracing::debug!(
+                            worker = id,
+                            code = error.stable_code(),
+                            "worker reconcile failed: {}",
+                            error.safe_summary()
+                        );
+                        return Ok(Tick::Backoff(None));
+                    }
+                }
             }
             return Ok(Tick::Polled);
         };
         let caps = self.provider.caps();
         match self.poll_remote(id, &row, &reference, caps).await {
-            Ok(()) => Ok(Tick::Polled),
+            Ok(()) if row.state.is_terminal() => Ok(Tick::Done),
+            Ok(()) => {
+                let updated = self
+                    .ledger
+                    .get(id)
+                    .await?
+                    .is_some_and(|row| row.state.is_terminal());
+                Ok(if updated { Tick::Done } else { Tick::Polled })
+            }
             Err(ProviderError::RateLimited { retry_after }) => Ok(Tick::Backoff(Some(retry_after))),
             Err(ProviderError::NotFound) => {
                 self.ledger
@@ -77,7 +134,12 @@ impl WorkerRuntime {
                 Ok(Tick::Done)
             }
             Err(error) => {
-                tracing::debug!(worker = id, %error, "worker poll failed");
+                tracing::debug!(
+                    worker = id,
+                    code = error.stable_code(),
+                    "worker poll failed: {}",
+                    error.safe_summary()
+                );
                 Ok(Tick::Backoff(None))
             }
         }
@@ -126,12 +188,8 @@ impl WorkerRuntime {
             new_state = Some(status.state);
             cost = status.cost_usd.or(cost);
         }
-        let log = self
-            .ledger
-            .events(id, 0, 100_000)
-            .await
-            .map_err(ledger_err)?;
-        let waiting = !open_approvals(&log).is_empty();
+        let open = self.ledger.open_approvals(id).await.map_err(ledger_err)?;
+        let waiting = !open.is_empty();
         let state = new_state.unwrap_or(row.state);
         self.ledger
             .apply_state_walk(id, state, waiting, cost, None)
@@ -157,7 +215,7 @@ pub async fn drive_worker(runtime: WorkerRuntime, id: String, config: DriverConf
                     .backoff_base
                     .saturating_mul(1u32 << failures.min(10).saturating_sub(1))
                     .min(config.backoff_max);
-                retry_after.map_or(exp, |r| r.max(config.backoff_base))
+                retry_after.map_or(exp, |r| r.max(exp))
             }
             Err(error) => {
                 tracing::warn!(worker = %id, %error, "worker ledger error; backing off");
@@ -175,7 +233,7 @@ pub fn spawn_driver(runtime: &WorkerRuntime, id: String, config: DriverConfig) -
 }
 
 /// After a restart: resolve crash-window intents, then drive every
-/// non-terminal worker of this provider.
+/// live worker of this provider and any terminal worker with events to drain.
 pub async fn reattach_all(
     runtime: &WorkerRuntime,
     config: DriverConfig,
@@ -183,18 +241,37 @@ pub async fn reattach_all(
     if runtime.provider.caps().contains(WorkerCaps::INVENTORY)
         && let Err(error) = runtime.reconcile().await
     {
-        tracing::warn!(%error, "worker reconcile at reattach failed");
+        tracing::warn!(
+            code = error.stable_code(),
+            "worker reconcile at reattach failed: {}",
+            error.safe_summary()
+        );
     }
     let provider = runtime.provider.provider().to_string();
     Ok(runtime
         .ledger
-        .live()
+        .list(Some(&provider))
         .await?
         .into_iter()
-        .filter(|row| row.provider == provider)
+        .filter(|row| {
+            row.provider == provider
+                && runtime
+                    .environment
+                    .as_deref()
+                    .is_none_or(|env| row.env == env)
+                && runtime
+                    .provider_account
+                    .as_deref()
+                    .is_none_or(|account| row.provider_account == account)
+                && (row.cancel_pending
+                    || !row.state.is_terminal()
+                    || (runtime.provider.caps().contains(WorkerCaps::EVENTS)
+                        && row.provider_ref.is_some()))
+        })
         .map(|row| {
-            let handle = spawn_driver(runtime, row.id.clone(), config);
+            let handle = runtime.start_driver(row.id.clone(), config);
             (row.id, handle)
         })
+        .filter_map(|(id, handle)| handle.map(|handle| (id, handle)))
         .collect())
 }

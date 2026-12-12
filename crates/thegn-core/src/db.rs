@@ -3056,6 +3056,7 @@ impl Db {
         // OLD version on disk so the next open re-runs the (idempotent) steps
         // instead of skipping a migration that never completed.
         if ver < SCHEMA_VERSION {
+            crate::db_migrate::verify_v124_schema(&conn)?;
             crate::db_migrate::verify_v125_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }

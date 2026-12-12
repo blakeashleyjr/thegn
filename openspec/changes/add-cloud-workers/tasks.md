@@ -18,6 +18,8 @@
   tests. The shell ratchet script was run separately and printed no errors.
 - [ ] 7. Confirm THE-2874's Linear project and reconcile both delivery ledgers;
   the Linear issue page is inaccessible from this environment.
-- [x] 8. THE-2877: `WorkerProvider` service trait, schema v125 worker ledger and
-  event log, roster rows, per-worker driver with reattach, fake provider and
-  conformance suite in `thegn-svc::worker`.
+- [ ] 8. THE-2877: `WorkerProvider` service trait, schema v125 worker ledger and
+  event log, roster rows, production driver ownership and startup reattach,
+  fake provider and conformance suite. Stream/list overlap, account-scoped
+  recovery, final-event draining and several crash-boundary acceptance tests
+  remain open.

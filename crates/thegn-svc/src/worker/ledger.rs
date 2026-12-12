@@ -47,14 +47,16 @@ impl WorkerLedger {
         id: &str,
         env: &str,
         provider: &str,
+        provider_account: &str,
         worktree: &str,
         base_sha: &str,
         issue_id: &str,
-    ) -> Result<CloudWorkerRow> {
-        let (id, env, provider, worktree, base_sha, issue_id) = (
+    ) -> Result<(CloudWorkerRow, bool)> {
+        let (id, env, provider, provider_account, worktree, base_sha, issue_id) = (
             id.to_string(),
             env.to_string(),
             provider.to_string(),
+            provider_account.to_string(),
             worktree.to_string(),
             base_sha.to_string(),
             issue_id.to_string(),
@@ -64,11 +66,11 @@ impl WorkerLedger {
                 id: &id,
                 env: &env,
                 provider: &provider,
+                provider_account: &provider_account,
                 worktree: &worktree,
                 base_sha: &base_sha,
                 issue_id: &issue_id,
             })
-            .map(|(row, _)| row)
         })
         .await
     }
@@ -92,6 +94,12 @@ impl WorkerLedger {
     pub async fn bind_ref(&self, id: &str, provider_ref: &str) -> Result<()> {
         let (id, provider_ref) = (id.to_string(), provider_ref.to_string());
         self.with(move |db| db.cloud_worker_set_ref(&id, &provider_ref))
+            .await
+    }
+
+    pub async fn set_cancel_pending(&self, id: &str, pending: bool) -> Result<()> {
+        let id = id.to_string();
+        self.with(move |db| db.cloud_worker_set_cancel_pending(&id, pending))
             .await
     }
 
@@ -203,5 +211,11 @@ impl WorkerLedger {
         f: impl FnOnce(&Db) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.with(f).await
+    }
+
+    pub async fn open_approvals(&self, id: &str) -> Result<Vec<(String, String)>> {
+        let id = id.to_string();
+        self.with(move |db| db.cloud_worker_open_approvals(&id))
+            .await
     }
 }

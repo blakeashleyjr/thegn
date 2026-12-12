@@ -37,6 +37,7 @@ pub struct CloudWorkerRow {
     pub id: String,
     pub env: String,
     pub provider: String,
+    pub provider_account: String,
     /// `None` while only the intent is recorded (the create has not returned).
     pub provider_ref: Option<String>,
     pub worktree: String,
@@ -48,6 +49,7 @@ pub struct CloudWorkerRow {
     pub events_cursor: Option<String>,
     pub collected: bool,
     pub archived: bool,
+    pub cancel_pending: bool,
     pub note: Option<String>,
     pub created_ms: i64,
     pub updated_ms: i64,
@@ -58,6 +60,7 @@ pub struct NewCloudWorker<'a> {
     pub id: &'a str,
     pub env: &'a str,
     pub provider: &'a str,
+    pub provider_account: &'a str,
     pub worktree: &'a str,
     pub base_sha: &'a str,
     /// Roster issue identity.
@@ -70,6 +73,8 @@ pub struct NewWorkerEvent {
     pub at_ms: i64,
     pub kind: String,
     pub detail: String,
+    pub approval_id: Option<String>,
+    pub approval_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,31 +84,35 @@ pub struct WorkerEventRow {
     pub at_ms: i64,
     pub kind: String,
     pub detail: String,
+    pub approval_id: Option<String>,
+    pub approval_summary: Option<String>,
 }
 
-const COLS: &str = "id, env, provider, provider_ref, worktree, base_sha, state, \
+const COLS: &str = "id, env, provider, provider_account, provider_ref, worktree, base_sha, state, \
     waiting_approval, roster_id, cost_usd, events_cursor, collected, archived, note, \
-    created_ms, updated_ms";
+    created_ms, updated_ms, cancel_pending";
 
 fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CloudWorkerRow> {
-    let state: String = row.get(6)?;
+    let state: String = row.get(7)?;
     Ok(CloudWorkerRow {
         id: row.get(0)?,
         env: row.get(1)?,
         provider: row.get(2)?,
-        provider_ref: row.get(3)?,
-        worktree: row.get(4)?,
-        base_sha: row.get(5)?,
+        provider_account: row.get(3)?,
+        provider_ref: row.get(4)?,
+        worktree: row.get(5)?,
+        base_sha: row.get(6)?,
         state: WorkerState::parse(&state).unwrap_or(WorkerState::Failed),
-        waiting_approval: row.get::<_, i64>(7)? != 0,
-        roster_id: row.get(8)?,
-        cost_usd: row.get(9)?,
-        events_cursor: row.get(10)?,
-        collected: row.get::<_, i64>(11)? != 0,
-        archived: row.get::<_, i64>(12)? != 0,
-        note: row.get(13)?,
-        created_ms: row.get(14)?,
-        updated_ms: row.get(15)?,
+        waiting_approval: row.get::<_, i64>(8)? != 0,
+        roster_id: row.get(9)?,
+        cost_usd: row.get(10)?,
+        events_cursor: row.get(11)?,
+        collected: row.get::<_, i64>(12)? != 0,
+        archived: row.get::<_, i64>(13)? != 0,
+        note: row.get(14)?,
+        created_ms: row.get(15)?,
+        updated_ms: row.get(16)?,
+        cancel_pending: row.get::<_, i64>(17)? != 0,
     })
 }
 
@@ -137,13 +146,14 @@ impl Db {
             let roster_id = db.conn().last_insert_rowid();
             db.conn().execute(
                 "INSERT INTO cloud_workers
-                   (id, env, provider, worktree, base_sha, state, roster_id,
+                   (id, env, provider, provider_account, worktree, base_sha, state, roster_id,
                     created_ms, updated_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?7)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?8)",
                 params![
                     new.id,
                     new.env,
                     new.provider,
+                    new.provider_account,
                     new.worktree,
                     new.base_sha,
                     roster_id,
@@ -163,13 +173,21 @@ impl Db {
     /// Look a worker up by the provider's reference.
     pub fn cloud_worker_by_ref(
         &self,
+        env: &str,
+        provider_account: &str,
         provider: &str,
         provider_ref: &str,
     ) -> Result<Option<CloudWorkerRow>> {
-        let sql = format!("SELECT {COLS} FROM cloud_workers WHERE provider=?1 AND provider_ref=?2");
+        let sql = format!(
+            "SELECT {COLS} FROM cloud_workers WHERE env=?1 AND provider_account=?2 AND provider=?3 AND provider_ref=?4"
+        );
         Ok(self
             .conn()
-            .query_row(&sql, params![provider, provider_ref], read_row)
+            .query_row(
+                &sql,
+                params![env, provider_account, provider, provider_ref],
+                read_row,
+            )
             .optional()?)
     }
 
@@ -189,7 +207,7 @@ impl Db {
         Ok(self
             .cloud_workers(None)?
             .into_iter()
-            .filter(|row| !row.state.is_terminal())
+            .filter(|row| !row.state.is_terminal() || row.cancel_pending)
             .collect())
     }
 
@@ -198,12 +216,21 @@ impl Db {
     pub fn cloud_worker_set_ref(&self, id: &str, provider_ref: &str) -> Result<()> {
         let changed = self.conn().execute(
             "UPDATE cloud_workers SET provider_ref=?2, updated_ms=?3
-             WHERE id=?1 AND (provider_ref IS NULL OR provider_ref=?2)",
+             WHERE id=?1 AND (provider_ref IS NULL OR provider_ref=?2)
+               AND (state IN ('queued','starting','running') OR cancel_pending=1)",
             params![id, provider_ref, crate::util::now_ms()],
         )?;
         if changed == 0 {
             bail!("cloud worker {id} is unknown or already bound to another provider reference");
         }
+        Ok(())
+    }
+
+    pub fn cloud_worker_set_cancel_pending(&self, id: &str, pending: bool) -> Result<()> {
+        self.conn().execute(
+            "UPDATE cloud_workers SET cancel_pending=?2, updated_ms=?3 WHERE id=?1",
+            params![id, pending as i64, crate::util::now_ms()],
+        )?;
         Ok(())
     }
 
@@ -269,30 +296,91 @@ impl Db {
         cursor: Option<&str>,
     ) -> Result<Vec<WorkerEventRow>> {
         self.transaction_immediate(|db| {
+            let Some(initial) = db.cloud_worker(id)? else {
+                bail!("unknown cloud worker {id}");
+            };
+            let mut projected_state = initial.state;
+            let mut projected_cost = None;
             let mut fresh = Vec::new();
             for event in events {
                 let inserted = db.conn().execute(
                     "INSERT INTO cloud_worker_events
-                       (worker_id, provider_event_id, at_ms, kind, detail)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(worker_id, provider_event_id) DO NOTHING",
+                       (worker_id, provider_event_id, at_ms, kind, detail, approval_id, approval_summary)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+                     WHERE NOT EXISTS (SELECT 1 FROM cloud_worker_event_ids WHERE worker_id=?1 AND provider_event_id=?2)",
                     params![
                         id,
                         event.provider_event_id,
                         event.at_ms,
                         event.kind,
-                        event.detail
+                        event.detail,
+                        event.approval_id,
+                        event.approval_summary
                     ],
                 )?;
                 if inserted == 1 {
+                    db.conn().execute(
+                        "INSERT INTO cloud_worker_event_ids(worker_id, provider_event_id) VALUES (?1, ?2)",
+                        params![id, event.provider_event_id],
+                    )?;
+                    if let Some(request_id) = event.approval_id.as_deref() {
+                        match event.kind.as_str() {
+                            "approval_requested" => { db.conn().execute(
+                                "INSERT INTO cloud_worker_approvals(worker_id, request_id, summary, resolved) VALUES (?1, ?2, ?3, 0) ON CONFLICT(worker_id, request_id) DO NOTHING",
+                                params![id, request_id, event.approval_summary.as_deref().unwrap_or_default()],
+                            )?; }
+                            "approval_resolved" => { db.conn().execute(
+                                "UPDATE cloud_worker_approvals SET resolved=1 WHERE worker_id=?1 AND request_id=?2",
+                                params![id, request_id],
+                            )?; }
+                            _ => {}
+                        }
+                    }
+                    match event.kind.as_str() {
+                        "state" => {
+                            if let Some(next) = WorkerState::parse(&event.detail) {
+                                let mut current = projected_state;
+                                for candidate in [WorkerState::Starting, WorkerState::Running, next] {
+                                    if current == candidate {
+                                        continue;
+                                    }
+                                    if current.can_transition_to(candidate) {
+                                        current = candidate;
+                                    }
+                                }
+                                projected_state = current;
+                            }
+                        }
+                        "cost" => projected_cost = event.detail.parse::<f64>().ok(),
+                        _ => {}
+                    }
                     fresh.push(WorkerEventRow {
                         seq: db.conn().last_insert_rowid(),
                         provider_event_id: event.provider_event_id.clone(),
                         at_ms: event.at_ms,
                         kind: event.kind.clone(),
                         detail: event.detail.clone(),
+                        approval_id: event.approval_id.clone(),
+                        approval_summary: event.approval_summary.clone(),
                     });
                 }
+            }
+            let pending: i64 = db.conn().query_row(
+                "SELECT COUNT(*) FROM cloud_worker_approvals WHERE worker_id=?1 AND resolved=0",
+                [id],
+                |row| row.get(0),
+            )?;
+            let waiting = pending > 0 && projected_state == WorkerState::Running;
+            db.conn().execute(
+                "UPDATE cloud_workers SET state=?2, waiting_approval=?3, \
+                   cost_usd=COALESCE(?4, cost_usd), updated_ms=?5 WHERE id=?1",
+                params![id, projected_state.as_str(), waiting as i64, projected_cost, crate::util::now_ms()],
+            )?;
+            if let Some(roster) = initial.roster_id {
+                db.conn().execute(
+                    "UPDATE agent_dispatches SET status=?2 WHERE id=?1",
+                    params![roster, roster_status(projected_state, waiting).as_str()],
+                )?;
             }
             if let Some(cursor) = cursor {
                 db.conn().execute(
@@ -310,6 +398,14 @@ impl Db {
         })
     }
 
+    pub fn cloud_worker_open_approvals(&self, id: &str) -> Result<Vec<(String, String)>> {
+        let mut statement = self.conn().prepare(
+            "SELECT request_id, summary FROM cloud_worker_approvals WHERE worker_id=?1 AND resolved=0 ORDER BY rowid",
+        )?;
+        let rows = statement.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Logged events after `after_seq`, oldest first.
     pub fn cloud_worker_events(
         &self,
@@ -318,7 +414,7 @@ impl Db {
         limit: usize,
     ) -> Result<Vec<WorkerEventRow>> {
         let mut statement = self.conn().prepare(
-            "SELECT seq, provider_event_id, at_ms, kind, detail FROM cloud_worker_events
+            "SELECT seq, provider_event_id, at_ms, kind, detail, approval_id, approval_summary FROM cloud_worker_events
              WHERE worker_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
         )?;
         let rows = statement.query_map(params![id, after_seq, limit as i64], |row| {
@@ -328,6 +424,8 @@ impl Db {
                 at_ms: row.get(2)?,
                 kind: row.get(3)?,
                 detail: row.get(4)?,
+                approval_id: row.get(5)?,
+                approval_summary: row.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -343,6 +441,7 @@ mod tests {
             id,
             env: "build-host-1",
             provider: "fake-worker",
+            provider_account: "default",
             worktree: "wt/one",
             base_sha: "abc",
             issue_id: "worker:one",
@@ -419,6 +518,8 @@ mod tests {
             at_ms: n as i64,
             kind: "output".into(),
             detail: String::new(),
+            approval_id: None,
+            approval_summary: None,
         };
         let first = db
             .cloud_worker_append_events("w1", &[ev(1), ev(2)], Some("e2"))
@@ -450,6 +551,114 @@ mod tests {
             kept.last().unwrap().provider_event_id,
             format!("e{}", 10 + EVENT_RETENTION + 49)
         );
+    }
+
+    #[test]
+    fn approval_identity_and_pending_state_survive_pruning_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workers.db");
+        let db = Db::open_at(&path).unwrap();
+        db.cloud_worker_begin(new("w1")).unwrap();
+        let request = NewWorkerEvent {
+            provider_event_id: "approval-open".into(),
+            at_ms: 1,
+            kind: "approval_requested".into(),
+            detail: String::new(),
+            approval_id: Some("opaque\nrequest".into()),
+            approval_summary: Some("review".into()),
+        };
+        db.cloud_worker_append_events("w1", &[request.clone()], Some("approval-open"))
+            .unwrap();
+        let padding: Vec<_> = (0..EVENT_RETENTION + 2)
+            .map(|n| NewWorkerEvent {
+                provider_event_id: format!("padding-{n}"),
+                at_ms: n as i64 + 2,
+                kind: "output".into(),
+                detail: String::new(),
+                approval_id: None,
+                approval_summary: None,
+            })
+            .collect();
+        db.cloud_worker_append_events("w1", &padding, None).unwrap();
+        drop(db);
+
+        let reopened = Db::open_at(&path).unwrap();
+        assert_eq!(
+            reopened.cloud_worker_open_approvals("w1").unwrap(),
+            vec![("opaque\nrequest".into(), "review".into())]
+        );
+        assert!(
+            reopened
+                .cloud_worker_append_events("w1", &[request], Some("approval-open"))
+                .unwrap()
+                .is_empty()
+        );
+        let resolved = NewWorkerEvent {
+            provider_event_id: "approval-close".into(),
+            at_ms: 2000,
+            kind: "approval_resolved".into(),
+            detail: String::new(),
+            approval_id: Some("opaque\nrequest".into()),
+            approval_summary: None,
+        };
+        reopened
+            .cloud_worker_append_events("w1", &[resolved.clone()], Some("approval-close"))
+            .unwrap();
+        let more: Vec<_> = (0..EVENT_RETENTION + 2)
+            .map(|n| NewWorkerEvent {
+                provider_event_id: format!("later-{n}"),
+                at_ms: n as i64 + 3000,
+                kind: "output".into(),
+                detail: String::new(),
+                approval_id: None,
+                approval_summary: None,
+            })
+            .collect();
+        reopened
+            .cloud_worker_append_events("w1", &more, None)
+            .unwrap();
+        assert!(
+            reopened
+                .cloud_worker_append_events("w1", &[resolved], Some("approval-close"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            reopened
+                .cloud_worker_open_approvals("w1")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn event_cursor_state_and_cost_projection_commit_together() {
+        let db = Db::open_memory().unwrap();
+        db.cloud_worker_begin(new("w1")).unwrap();
+        let events = [
+            NewWorkerEvent {
+                provider_event_id: "running".into(),
+                at_ms: 1,
+                kind: "state".into(),
+                detail: "running".into(),
+                approval_id: None,
+                approval_summary: None,
+            },
+            NewWorkerEvent {
+                provider_event_id: "cost".into(),
+                at_ms: 2,
+                kind: "cost".into(),
+                detail: "1.25".into(),
+                approval_id: None,
+                approval_summary: None,
+            },
+        ];
+        db.cloud_worker_append_events("w1", &events, Some("cost"))
+            .unwrap();
+        let row = db.cloud_worker("w1").unwrap().unwrap();
+        assert_eq!(row.state, WorkerState::Running);
+        assert_eq!(row.cost_usd, 1.25);
+        assert_eq!(row.events_cursor.as_deref(), Some("cost"));
     }
 
     #[test]

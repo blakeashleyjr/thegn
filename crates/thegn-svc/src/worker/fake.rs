@@ -61,16 +61,10 @@ pub struct FakeWorkerProvider {
     inner: Arc<Mutex<Inner>>,
 }
 
-impl Default for FakeWorkerProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl FakeWorkerProvider {
     /// All caps, `Included` billing, and a `Running -> output -> Completed`
     /// timeline that advances one step per `status` call.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 caps: all_caps(),
@@ -313,6 +307,9 @@ impl WorkerProvider for FakeWorkerProvider {
 
     fn interrupt<'a>(&'a self, worker: &'a ProviderRef) -> PFuture<'a, ()> {
         let mut inner = self.lock();
+        if let Some(error) = Self::take_failure(&mut inner, verb::INTERRUPT) {
+            return ready(Err(error));
+        }
         if !inner.workers.contains_key(&worker.0) {
             return ready(Err(ProviderError::NotFound));
         }
@@ -331,6 +328,9 @@ impl WorkerProvider for FakeWorkerProvider {
         _allow: bool,
     ) -> PFuture<'a, ()> {
         let mut inner = self.lock();
+        if let Some(error) = Self::take_failure(&mut inner, verb::APPROVE) {
+            return ready(Err(error));
+        }
         if !inner.workers.contains_key(&worker.0) {
             return ready(Err(ProviderError::NotFound));
         }

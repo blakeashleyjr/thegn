@@ -56,6 +56,174 @@ async fn fake_caps_and_billing_are_configurable_and_dev_only() {
     assert!(provider_for("nope", true).is_none());
 }
 
+#[tokio::test]
+async fn provider_failure_diagnostics_and_ledger_note_are_redacted() {
+    let fake = FakeWorkerProvider::new();
+    fake.fail_next("spawn", ProviderError::Failed("sentinel-secret".into()));
+    let rt = runtime(&fake);
+    let error = rt
+        .spawn("build-host-1", spec(), "wt/secret", "abc", "worker:secret")
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("sentinel-secret"));
+    assert!(!format!("{error:?}").contains("sentinel-secret"));
+    let row = rt.ledger().list(None).await.unwrap().pop().unwrap();
+    assert_eq!(
+        row.note.as_deref(),
+        Some("failed: The worker operation failed.")
+    );
+    assert!(!row.note.unwrap_or_default().contains("sentinel-secret"));
+}
+
+#[tokio::test]
+async fn environment_scoped_runtime_refuses_foreign_worker_rows() {
+    let fake = FakeWorkerProvider::new();
+    let ledger = WorkerLedger::in_memory().unwrap();
+    let created = WorkerRuntime::new(ledger.clone(), Arc::new(fake.clone()));
+    let id = created
+        .spawn("build-host-1", spec(), "wt/scope", "abc", "worker:scope")
+        .await
+        .unwrap();
+    let foreign = WorkerRuntime::new_for_env(ledger, Arc::new(fake.clone()), "other-env");
+    let before = fake.worker_count();
+    assert!(foreign.poll_once(&id).await.is_err());
+    assert_eq!(fake.worker_count(), before);
+    assert_eq!(
+        foreign.ledger().get(&id).await.unwrap().unwrap().state,
+        WorkerState::Starting
+    );
+    let foreign_account = WorkerRuntime::new_scoped(
+        foreign.ledger().clone(),
+        Arc::new(fake.clone()),
+        "build-host-1",
+        "other-account",
+    );
+    assert!(foreign_account.poll_once(&id).await.is_err());
+    assert_eq!(fake.worker_count(), before);
+}
+
+#[tokio::test]
+async fn environment_scoped_spawn_owns_and_drives_worker_lifecycle() {
+    let fake = FakeWorkerProvider::new();
+    let rt = WorkerRuntime::new_for_env(
+        WorkerLedger::in_memory().unwrap(),
+        Arc::new(fake.clone()),
+        "build-host-1",
+    );
+    let id = rt
+        .spawn(
+            "build-host-1",
+            spec(),
+            "wt/lifecycle",
+            "abc",
+            "worker:lifecycle",
+        )
+        .await
+        .unwrap();
+    assert!(rt.drivers.lock().unwrap().contains_key(&id));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if rt
+                .ledger()
+                .get(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+                .is_terminal()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("owned worker driver advances the spawned worker");
+}
+
+#[tokio::test]
+async fn cancelled_unresolved_create_is_found_and_stopped_by_inventory() {
+    let fake = FakeWorkerProvider::new();
+    let rt = runtime(&fake);
+    fake.lose_next_spawn_response(true);
+    assert!(
+        rt.spawn(
+            "build-host-1",
+            spec(),
+            "wt/cancel-race",
+            "abc",
+            "worker:cancel-race"
+        )
+        .await
+        .is_err()
+    );
+    let row = rt.ledger().list(None).await.unwrap().pop().unwrap();
+    rt.cancel(&row.id).await.unwrap();
+    assert!(
+        rt.ledger()
+            .get(&row.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .cancel_pending
+    );
+    rt.reconcile().await.unwrap();
+    let bound = rt.ledger().get(&row.id).await.unwrap().unwrap();
+    assert_eq!(bound.state, WorkerState::Cancelled);
+    assert!(!bound.cancel_pending);
+    let reference = bound.provider_ref.unwrap();
+    assert_eq!(fake.state_of(&reference), Some(WorkerState::Cancelled));
+}
+
+#[tokio::test]
+async fn pending_cancel_retries_after_transient_provider_failure() {
+    let fake = FakeWorkerProvider::new();
+    let first = runtime(&fake);
+    let id = first
+        .spawn(
+            "build-host-1",
+            spec(),
+            "wt/cancel-retry",
+            "abc",
+            "worker:cancel-retry",
+        )
+        .await
+        .unwrap();
+    let reference = first
+        .ledger()
+        .get(&id)
+        .await
+        .unwrap()
+        .unwrap()
+        .provider_ref
+        .unwrap();
+    fake.fail_next("cancel", ProviderError::Transient("sentinel-secret".into()));
+    assert!(first.cancel(&id).await.is_err());
+    assert!(
+        first
+            .ledger()
+            .get(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .cancel_pending
+    );
+
+    let restarted = WorkerRuntime::new(first.ledger().clone(), Arc::new(fake.clone()));
+    let handles = reattach_all(&restarted, fast()).await.unwrap();
+    assert!(!handles.is_empty());
+    for (_, handle) in handles {
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("recovery driver finishes")
+            .unwrap();
+    }
+    let row = restarted.ledger().get(&id).await.unwrap().unwrap();
+    assert_eq!(row.state, WorkerState::Cancelled);
+    assert!(!row.cancel_pending);
+    assert_eq!(fake.state_of(&reference), Some(WorkerState::Cancelled));
+}
+
 /// Crash window: the process dies after the intent is written and the create
 /// reached the provider, before the ref was recorded. A restarted runtime on
 /// the same database resolves it through `inventory` and reattaches.
@@ -238,7 +406,15 @@ async fn dedupe_property_holds_for_random_overlapping_replays() {
     for _case in 0..40 {
         let ledger = WorkerLedger::in_memory().unwrap();
         ledger
-            .begin("w", "build-host-1", FAKE_PROVIDER, "wt", "abc", "worker:p")
+            .begin(
+                "w",
+                "build-host-1",
+                FAKE_PROVIDER,
+                "default",
+                "wt",
+                "abc",
+                "worker:p",
+            )
             .await
             .unwrap();
         let total = 5 + (next() % 40) as usize;

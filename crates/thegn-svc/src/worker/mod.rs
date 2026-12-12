@@ -23,10 +23,12 @@ pub mod events;
 pub mod fake;
 pub mod ledger;
 
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use thegn_core::worker::{BillingClass, ResultArtifact, WorkerCaps, WorkerSpec, WorkerState};
@@ -57,7 +59,7 @@ pub mod verb {
 
 /// What a provider call can fail with. Only [`Transient`](Self::Transient) and
 /// [`RateLimited`](Self::RateLimited) are retried by the driver.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum ProviderError {
     /// The provider does not implement this verb.
     Unsupported(&'static str),
@@ -73,6 +75,15 @@ pub enum ProviderError {
     Failed(String),
 }
 
+impl std::fmt::Debug for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderError")
+            .field("code", &self.stable_code())
+            .field("summary", &self.safe_summary())
+            .finish()
+    }
+}
+
 impl std::fmt::Display for ProviderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -80,10 +91,34 @@ impl std::fmt::Display for ProviderError {
             Self::RateLimited { retry_after } => {
                 write!(f, "rate limited; retry after {}s", retry_after.as_secs())
             }
-            Self::Transient(m) => write!(f, "transient provider error: {m}"),
+            Self::Transient(_) => f.write_str("provider is temporarily unavailable"),
             Self::NotFound => f.write_str("provider has no such worker"),
-            Self::Refused(m) => write!(f, "provider refused: {m}"),
-            Self::Failed(m) => write!(f, "provider failed: {m}"),
+            Self::Refused(_) => f.write_str("provider refused the worker operation"),
+            Self::Failed(_) => f.write_str("provider failed the worker operation"),
+        }
+    }
+}
+
+impl ProviderError {
+    pub fn stable_code(&self) -> &'static str {
+        use thegn_core::worker::WorkerError as E;
+        match self {
+            Self::Unsupported(_) => E::UnsupportedCapability.code(),
+            Self::RateLimited { .. } | Self::Transient(_) => E::ProviderUnavailable.code(),
+            Self::NotFound => E::NotFound.code(),
+            Self::Refused(_) => E::InvalidRequest.code(),
+            Self::Failed(_) => E::Failed.code(),
+        }
+    }
+
+    pub fn safe_summary(&self) -> &'static str {
+        use thegn_core::worker::WorkerError as E;
+        match self {
+            Self::Unsupported(_) => E::UnsupportedCapability.message(),
+            Self::RateLimited { .. } | Self::Transient(_) => E::ProviderUnavailable.message(),
+            Self::NotFound => E::NotFound.message(),
+            Self::Refused(_) => E::InvalidRequest.message(),
+            Self::Failed(_) => E::Failed.message(),
         }
     }
 }
@@ -222,12 +257,36 @@ impl std::fmt::Display for WorkerOpError {
             }
             Self::NoProviderRef(id) => write!(f, "worker {id} has no provider reference yet"),
             Self::Provider(e) => e.fmt(f),
-            Self::Ledger(e) => write!(f, "worker ledger: {e:#}"),
+            Self::Ledger(_) => f.write_str("worker ledger operation failed"),
         }
     }
 }
 
 impl std::error::Error for WorkerOpError {}
+
+impl WorkerOpError {
+    pub fn stable_code(&self) -> &'static str {
+        use thegn_core::worker::WorkerError as E;
+        match self {
+            Self::Unsupported(_) => E::UnsupportedCapability.code(),
+            Self::Unrecorded(_) | Self::NoProviderRef(_) => E::InvalidRequest.code(),
+            Self::CollectFirst(_) | Self::WrongState { .. } => E::InvalidTransition.code(),
+            Self::Provider(error) => error.stable_code(),
+            Self::Ledger(_) => E::Failed.code(),
+        }
+    }
+
+    pub fn safe_summary(&self) -> &'static str {
+        use thegn_core::worker::WorkerError as E;
+        match self {
+            Self::Unsupported(_) => E::UnsupportedCapability.message(),
+            Self::Unrecorded(_) | Self::NoProviderRef(_) => E::InvalidRequest.message(),
+            Self::CollectFirst(_) | Self::WrongState { .. } => E::InvalidTransition.message(),
+            Self::Provider(error) => error.safe_summary(),
+            Self::Ledger(_) => E::Failed.message(),
+        }
+    }
+}
 
 impl From<ProviderError> for WorkerOpError {
     fn from(error: ProviderError) -> Self {
@@ -257,11 +316,16 @@ pub struct ReconcileReport {
     pub unrecorded: Vec<ProviderRef>,
 }
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-fn new_worker_id() -> String {
-    let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    format!("wk-{:x}-{n:x}", thegn_core::util::now_ms())
+fn new_worker_id() -> Result<String, WorkerOpError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| WorkerOpError::Ledger(anyhow::anyhow!(error)))?;
+    let mut id = String::from("wk-");
+    for byte in bytes {
+        use std::fmt::Write as _;
+        write!(&mut id, "{byte:02x}")
+            .map_err(|error| WorkerOpError::Ledger(anyhow::anyhow!(error)))?;
+    }
+    Ok(id)
 }
 
 /// A provider bound to the ledger. Cheap to clone.
@@ -269,11 +333,49 @@ fn new_worker_id() -> String {
 pub struct WorkerRuntime {
     pub(crate) ledger: WorkerLedger,
     pub(crate) provider: Arc<dyn WorkerProvider>,
+    environment: Option<String>,
+    provider_account: Option<String>,
+    drivers: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    creating: Arc<Mutex<HashSet<String>>>,
+    inventory_retry_until: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 impl WorkerRuntime {
-    pub fn new(ledger: WorkerLedger, provider: Arc<dyn WorkerProvider>) -> Self {
-        Self { ledger, provider }
+    pub(crate) fn new(ledger: WorkerLedger, provider: Arc<dyn WorkerProvider>) -> Self {
+        Self {
+            ledger,
+            provider,
+            environment: None,
+            provider_account: None,
+            drivers: Arc::new(Mutex::new(HashMap::new())),
+            creating: Arc::new(Mutex::new(HashSet::new())),
+            inventory_retry_until: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn new_for_env(
+        ledger: WorkerLedger,
+        provider: Arc<dyn WorkerProvider>,
+        environment: impl Into<String>,
+    ) -> Self {
+        Self::new_scoped(ledger, provider, environment, "default")
+    }
+
+    pub fn new_scoped(
+        ledger: WorkerLedger,
+        provider: Arc<dyn WorkerProvider>,
+        environment: impl Into<String>,
+        provider_account: impl Into<String>,
+    ) -> Self {
+        Self {
+            ledger,
+            provider,
+            environment: Some(environment.into()),
+            provider_account: Some(provider_account.into()),
+            drivers: Arc::new(Mutex::new(HashMap::new())),
+            creating: Arc::new(Mutex::new(HashSet::new())),
+            inventory_retry_until: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn ledger(&self) -> &WorkerLedger {
@@ -282,6 +384,34 @@ impl WorkerRuntime {
 
     pub fn provider(&self) -> &Arc<dyn WorkerProvider> {
         &self.provider
+    }
+
+    pub(crate) fn attach_driver(&self, id: String, config: driver::DriverConfig) {
+        drop(self.start_driver(id, config));
+    }
+
+    pub(crate) fn start_driver(
+        &self,
+        id: String,
+        config: driver::DriverConfig,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let Ok(mut drivers) = self.drivers.lock() else {
+            return None;
+        };
+        if drivers.contains_key(&id) {
+            return None;
+        }
+        let registry = Arc::clone(&self.drivers);
+        let worker_id = id.clone();
+        let runtime = self.clone();
+        let handle = tokio::spawn(async move {
+            driver::drive_worker(runtime, worker_id.clone(), config).await;
+            if let Ok(mut drivers) = registry.lock() {
+                drivers.remove(&worker_id);
+            }
+        });
+        drivers.insert(id, handle.abort_handle());
+        Some(handle)
     }
 
     fn require(&self, cap: WorkerCaps, verb: &'static str) -> Result<(), WorkerOpError> {
@@ -301,7 +431,14 @@ impl WorkerRuntime {
             .ledger
             .get(id)
             .await?
-            .filter(|row| row.provider == self.provider.provider())
+            .filter(|row| {
+                row.provider == self.provider.provider()
+                    && self.environment.as_deref().is_none_or(|env| row.env == env)
+                    && self
+                        .provider_account
+                        .as_deref()
+                        .is_none_or(|account| row.provider_account == account)
+            })
             .ok_or_else(|| WorkerOpError::Unrecorded(id.to_string()))?;
         let reference = row.provider_ref.clone().map(ProviderRef);
         Ok((row, reference))
@@ -327,45 +464,96 @@ impl WorkerRuntime {
         issue_id: &str,
     ) -> Result<String, WorkerOpError> {
         self.require(WorkerCaps::SPAWN, verb::SPAWN)?;
+        self.require(WorkerCaps::INVENTORY, verb::INVENTORY)?;
+        if spec.env != env {
+            return Err(WorkerOpError::Unrecorded(
+                "worker request environment does not match the selected environment".into(),
+            ));
+        }
+        if self
+            .environment
+            .as_deref()
+            .is_some_and(|configured| configured != env)
+        {
+            return Err(WorkerOpError::Unrecorded(format!(
+                "environment {env} is not configured for this runtime"
+            )));
+        }
         self.provider.preflight(&spec).await?;
-        let id = new_worker_id();
+        let id = new_worker_id()?;
         // Intent first: if the process dies between here and the bind below,
         // `reconcile` finds the remote worker by this id.
-        self.ledger
+        let (_, inserted) = self
+            .ledger
             .begin(
                 &id,
                 env,
                 self.provider.provider(),
+                self.provider_account.as_deref().unwrap_or("default"),
                 worktree,
                 base_sha,
                 issue_id,
             )
             .await?;
+        if !inserted {
+            return Err(WorkerOpError::Ledger(anyhow::anyhow!(
+                "generated duplicate worker id"
+            )));
+        }
         let request = SpawnRequest {
             worker_id: id.clone(),
             spec,
             worktree: worktree.to_string(),
             base_sha: base_sha.to_string(),
         };
-        match self.provider.spawn(&request).await {
+        if let Ok(mut creating) = self.creating.lock() {
+            creating.insert(id.clone());
+        }
+        let create_result = self.provider.spawn(&request).await;
+        if let Ok(mut creating) = self.creating.lock() {
+            creating.remove(&id);
+        }
+        match create_result {
             Ok(reference) => {
-                self.ledger.bind_ref(&id, &reference.0).await?;
-                self.ledger
+                if let Err(error) = self.ledger.bind_ref(&id, &reference.0).await {
+                    self.ledger.set_cancel_pending(&id, true).await?;
+                    match self.provider.cancel(&reference).await {
+                        Ok(()) | Err(ProviderError::NotFound) => {
+                            self.ledger.set_cancel_pending(&id, false).await?;
+                        }
+                        Err(_) => {}
+                    }
+                    return Err(WorkerOpError::Ledger(error));
+                }
+                let bound = self
+                    .ledger
                     .apply_state(&id, WorkerState::Starting, false, None, None)
                     .await?;
+                if !bound {
+                    self.ledger.set_cancel_pending(&id, true).await?;
+                    match self.provider.cancel(&reference).await {
+                        Ok(()) | Err(ProviderError::NotFound) => {
+                            self.ledger.set_cancel_pending(&id, false).await?
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                    return Err(WorkerOpError::WrongState {
+                        id,
+                        state: WorkerState::Cancelled,
+                        verb: verb::SPAWN,
+                    });
+                }
+                if self.environment.is_some() {
+                    self.attach_driver(id.clone(), driver::DriverConfig::default());
+                }
                 Ok(id)
             }
             // Outcome unknown: keep the intent for `reconcile`.
             Err(error @ ProviderError::Transient(_)) => Err(error.into()),
             Err(error) => {
+                let note = format!("{}: {}", error.stable_code(), error.safe_summary());
                 self.ledger
-                    .apply_state(
-                        &id,
-                        WorkerState::Failed,
-                        false,
-                        None,
-                        Some(&error.to_string()),
-                    )
+                    .apply_state(&id, WorkerState::Failed, false, None, Some(&note))
                     .await?;
                 Err(error.into())
             }
@@ -375,21 +563,29 @@ impl WorkerRuntime {
     /// Cancel. Idempotent: a terminal worker and a vanished remote both succeed.
     pub async fn cancel(&self, id: &str) -> Result<(), WorkerOpError> {
         let (row, reference) = self.recorded(id).await?;
+        self.require(WorkerCaps::CANCEL, verb::CANCEL)?;
         if row.state == WorkerState::Cancelled && reference.is_none() {
             return Ok(());
         }
         if row.state.is_terminal() && row.state != WorkerState::Cancelled {
             return Ok(());
         }
-        if let Some(reference) = reference {
+        self.ledger.set_cancel_pending(id, true).await?;
+        let cancellation_acknowledged = if let Some(reference) = reference {
             match self.provider.cancel(&reference).await {
                 Ok(()) | Err(ProviderError::NotFound) => {}
                 Err(error) => return Err(error.into()),
             }
-        }
+            true
+        } else {
+            false
+        };
         self.ledger
             .apply_state(id, WorkerState::Cancelled, false, None, None)
             .await?;
+        if cancellation_acknowledged {
+            self.ledger.set_cancel_pending(id, false).await?;
+        }
         Ok(())
     }
 
@@ -436,10 +632,7 @@ impl WorkerRuntime {
     /// provider that can collect must be collected first.
     pub async fn archive(&self, id: &str) -> Result<(), WorkerOpError> {
         self.require(WorkerCaps::ARCHIVE, verb::ARCHIVE)?;
-        let (row, reference) = self.recorded(id).await?;
-        if row.archived {
-            return Ok(());
-        }
+        let (row, reference) = self.recorded_ref(id).await?;
         if !row.state.is_terminal() {
             return Err(WorkerOpError::WrongState {
                 id: id.to_string(),
@@ -447,17 +640,12 @@ impl WorkerRuntime {
                 verb: verb::ARCHIVE,
             });
         }
-        if row.state == WorkerState::Completed
-            && !row.collected
-            && self.provider.caps().contains(WorkerCaps::RESULTS)
-        {
+        if row.state == WorkerState::Completed && !row.collected {
             return Err(WorkerOpError::CollectFirst(id.to_string()));
         }
-        if let Some(reference) = reference {
-            match self.provider.archive(&reference).await {
-                Ok(()) | Err(ProviderError::NotFound) => {}
-                Err(error) => return Err(error.into()),
-            }
+        match self.provider.archive(&reference).await {
+            Ok(()) | Err(ProviderError::NotFound) => {}
+            Err(error) => return Err(error.into()),
         }
         self.ledger.mark_archived(id).await?;
         Ok(())
@@ -468,23 +656,87 @@ impl WorkerRuntime {
     /// not contain, and report (never touch) remote workers with no row.
     pub async fn reconcile(&self) -> Result<ReconcileReport, WorkerOpError> {
         self.require(WorkerCaps::INVENTORY, verb::INVENTORY)?;
-        let inventory = self.provider.inventory().await?;
+        // Snapshot eligible intents before inventory starts. Rows created while
+        // the provider call is in flight cannot be disproven by its result.
         let rows = self.ledger.list(Some(self.provider.provider())).await?;
+        if let Ok(retry) = self.inventory_retry_until.lock()
+            && let Some(until) = *retry
+            && until > std::time::Instant::now()
+        {
+            return Err(WorkerOpError::Provider(ProviderError::RateLimited {
+                retry_after: until.duration_since(std::time::Instant::now()),
+            }));
+        }
+        let inventory = match self.provider.inventory().await {
+            Ok(inventory) => {
+                if let Ok(mut retry) = self.inventory_retry_until.lock() {
+                    *retry = None;
+                }
+                inventory
+            }
+            Err(error @ ProviderError::RateLimited { retry_after }) => {
+                if let Ok(mut retry) = self.inventory_retry_until.lock() {
+                    *retry = Some(std::time::Instant::now() + retry_after);
+                }
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
         let mut report = ReconcileReport::default();
-        for row in rows.iter().filter(|r| r.provider_ref.is_none()) {
-            let found = inventory
+        for row in rows.iter().filter(|r| {
+            r.cancel_pending
+                && r.provider_ref.is_some()
+                && self.environment.as_deref().is_none_or(|env| r.env == env)
+                && self
+                    .provider_account
+                    .as_deref()
+                    .is_none_or(|account| r.provider_account == account)
+        }) {
+            let reference = ProviderRef(row.provider_ref.clone().unwrap_or_default());
+            match self.provider.cancel(&reference).await {
+                Ok(()) | Err(ProviderError::NotFound) => {
+                    self.ledger.set_cancel_pending(&row.id, false).await?;
+                    self.ledger
+                        .apply_state(&row.id, WorkerState::Cancelled, false, None, None)
+                        .await?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        for row in rows.iter().filter(|r| {
+            r.provider_ref.is_none()
+                && self.environment.as_deref().is_none_or(|env| r.env == env)
+                && self
+                    .provider_account
+                    .as_deref()
+                    .is_none_or(|account| r.provider_account == account)
+        }) {
+            if self
+                .creating
+                .lock()
+                .is_ok_and(|creating| creating.contains(&row.id))
+            {
+                report.unresolved.push(row.id.clone());
+                continue;
+            }
+            let matches: Vec<_> = inventory
                 .entries
                 .iter()
-                .find(|entry| entry.token.as_deref() == Some(row.id.as_str()));
-            match found {
-                Some(entry) => {
+                .filter(|entry| entry.token.as_deref() == Some(row.id.as_str()))
+                .collect();
+            match matches.as_slice() {
+                [entry] => {
                     self.ledger.bind_ref(&row.id, &entry.provider_ref.0).await?;
-                    if row.state == WorkerState::Cancelled {
+                    if row.cancel_pending || row.state == WorkerState::Cancelled {
                         // Cancelled while the create was in doubt: finish it.
                         match self.provider.cancel(&entry.provider_ref).await {
                             Ok(()) | Err(ProviderError::NotFound) => {}
                             Err(error) => return Err(error.into()),
                         }
+                        self.ledger.set_cancel_pending(&row.id, false).await?;
+                        self.ledger
+                            .apply_state(&row.id, WorkerState::Cancelled, false, None, None)
+                            .await?;
                     } else {
                         self.ledger
                             .apply_state_walk(&row.id, entry.state, false, None, None)
@@ -492,7 +744,12 @@ impl WorkerRuntime {
                     }
                     report.adopted.push(row.id.clone());
                 }
-                None if inventory.complete => {
+                [] if inventory.complete => {
+                    if row.cancel_pending {
+                        self.ledger.set_cancel_pending(&row.id, false).await?;
+                        report.failed.push(row.id.clone());
+                        continue;
+                    }
                     if !row.state.is_terminal() {
                         self.ledger
                             .apply_state(
@@ -506,13 +763,24 @@ impl WorkerRuntime {
                     }
                     report.failed.push(row.id.clone());
                 }
-                None => report.unresolved.push(row.id.clone()),
+                [] => report.unresolved.push(row.id.clone()),
+                _ => {
+                    return Err(WorkerOpError::Ledger(anyhow::anyhow!(
+                        "ambiguous inventory token for worker {}",
+                        row.id
+                    )));
+                }
             }
         }
         for entry in &inventory.entries {
             let known = rows.iter().any(|row| {
-                row.provider_ref.as_deref() == Some(entry.provider_ref.0.as_str())
-                    || entry.token.as_deref() == Some(row.id.as_str())
+                self.environment.as_deref().is_none_or(|env| row.env == env)
+                    && self
+                        .provider_account
+                        .as_deref()
+                        .is_none_or(|account| row.provider_account == account)
+                    && (row.provider_ref.as_deref() == Some(entry.provider_ref.0.as_str())
+                        || entry.token.as_deref() == Some(row.id.as_str()))
             });
             if !known {
                 report.unrecorded.push(entry.provider_ref.clone());
