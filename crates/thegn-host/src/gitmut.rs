@@ -865,19 +865,30 @@ fn execute_at_with_db(
                 // The reset can land even when the op fails (autostash pop
                 // conflict): its target is still ours, so record the mark or
                 // the next undo would treat our reset as the user's.
-                if let Some(applied) = e.downcast_ref::<thegn_svc::git::ResetAppliedStashKept>()
-                    && let Err(failure) = open_db()
+                let provenance_failure = if let Some(applied) =
+                    e.downcast_ref::<thegn_svc::git::ResetAppliedStashKept>()
+                {
+                    open_db()
                         .map_err(|error| format!("could not open undo mark database: {error:#}"))
                         .and_then(|db| add_mark(&db, worktree_key, &applied.sha))
-                {
+                        .err()
+                } else {
+                    None
+                };
+                if let Some(failure) = provenance_failure {
                     tracing::warn!(
                         target: "thegn::git",
                         operation = "undo",
                         error = %failure,
                         "undo provenance was not recorded"
                     );
+                    GitOpResult::Err(format!(
+                        "{}; undo provenance not recorded: {failure}",
+                        first_line(&e)
+                    ))
+                } else {
+                    GitOpResult::Err(first_line(&e))
                 }
-                GitOpResult::Err(first_line(&e))
             }
         },
         GitOp::Custom { command, capture } => {
@@ -1147,6 +1158,55 @@ mod tests {
         );
         let db = thegn_core::db::Db::open_at(&db_path).unwrap();
         assert_eq!(db.undo_marks(&worktree_key).unwrap(), vec![initial]);
+    }
+
+    #[test]
+    fn undo_reports_stash_and_provenance_failures_when_mark_database_is_unavailable() {
+        let dir = tmp_repo("undo-pop-db-failure");
+        let loc = GitLoc::Local(dir.clone());
+        let initial = git_out(&dir, &["rev-parse", "HEAD"]);
+        std::fs::write(dir.join("f.txt"), "two\n").unwrap();
+        git_out(&dir, &["add", "f.txt"]);
+        git_out(
+            &dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "-m",
+                "c1",
+            ],
+        );
+        std::fs::write(dir.join("f.txt"), "dirty\n").unwrap();
+        let worktree_key = GitLoc::worktree_cache_key(std::path::Path::new("/host/worktree"));
+
+        let result = execute_at_with_db(
+            GitOp::UndoApply {
+                plan: thegn_core::reflog::UndoPlan::HardResetTo {
+                    sha: initial,
+                    undoing: "commit: c1".into(),
+                },
+                autostash: true,
+            },
+            &loc,
+            &worktree_key,
+            false,
+            || Err(anyhow::anyhow!("simulated mark database failure")),
+        );
+
+        assert!(
+            matches!(
+                result,
+                GitOpResult::Err(message)
+                if message.contains("stash pop failed")
+                        && message.contains("undo provenance not recorded")
+                        && message.contains("simulated mark database failure")
+            ),
+            "{result:?}"
+        );
     }
 
     #[test]
