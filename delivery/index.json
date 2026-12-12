@@ -824,7 +824,7 @@
           "project": "Cross-Platform Support & Verification"
         }
       ],
-      "summary": "The daemon IPC implementation requires a real Windows two-terminal race proof."
+      "summary": "Windows daemon IPC uses an owner-and-SYSTEM protected pipe DACL and per-connection SID policy. Live DACL denial, remote-client positive-control, token-boundary, successor-failure, and native Windows cross-check evidence remain verification-gated under THE-145."
     },
     {
       "change": "add-windows-job-objects",

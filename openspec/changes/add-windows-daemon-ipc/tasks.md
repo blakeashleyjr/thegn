@@ -32,3 +32,11 @@
 - [x] 3.3 Windows CI job runs the ipc tests on a real pipe (`[ci-windows]`).
 - [ ] 3.4 Manual on a Windows box: `thegn daemon` two-terminal race (second
       exits 0), daemon-backed pane attach (phase-4 checklist).
+- [ ] 3.5 Inspect the live protected pipe DACL and prove a different local user
+      cannot connect; cover the first, successor, and restarted instances.
+- [ ] 3.6 Run a remote-capable positive-control fixture and prove remote pipe
+      clients are rejected on the first, successor, and restarted instances.
+- [ ] 3.7 Exercise unavailable and malformed token identity, explicit-token
+      scope enforcement, and effective local-admin policy in native tests.
+- [ ] 3.8 Link native Windows IPC/auth results and the Windows cross-check to
+      THE-145; record any remaining machine-only verification there.

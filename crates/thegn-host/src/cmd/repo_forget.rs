@@ -389,13 +389,15 @@ fn resolve_registered(rows: &[WorkspaceRow], arg: &str) -> Result<String> {
         return Ok(found);
     }
     let mut candidates = vec![given.clone()];
-    if given.is_dir() {
-        if let Some(root) = repo::main_worktree(&given).or_else(|| repo::toplevel(&given)) {
-            candidates.push(root);
-        }
-        if let Ok(canonical) = std::fs::canonicalize(&given) {
-            candidates.push(canonical);
-        }
+    if given.is_dir()
+        && let Some(root) = repo::main_worktree(&given).or_else(|| repo::toplevel(&given))
+    {
+        candidates.push(root);
+    }
+    if given.is_dir()
+        && let Ok(canonical) = std::fs::canonicalize(&given)
+    {
+        candidates.push(canonical);
     }
     for candidate in &candidates {
         if let Some(found) = registered(candidate.as_path()) {
@@ -404,7 +406,7 @@ fn resolve_registered(rows: &[WorkspaceRow], arg: &str) -> Result<String> {
     }
     if given.is_absolute()
         && given.is_dir()
-        && let Ok(resolved_given) = std::fs::canonicalize(&given).map_err(|error| {
+        && let Ok(candidate) = std::fs::canonicalize(&given).map_err(|error| {
             tracing::debug!(
                 path = %given.display(),
                 %error,
@@ -417,7 +419,7 @@ fn resolve_registered(rows: &[WorkspaceRow], arg: &str) -> Result<String> {
             .iter()
             .filter(|row| {
                 std::fs::canonicalize(&row.repo_path)
-                    .is_ok_and(|root| resolved_given.starts_with(root))
+                    .is_ok_and(|root| candidate.starts_with(root))
             })
             .max_by_key(|row| row.repo_path.len());
         if let Some(row) = containing {
