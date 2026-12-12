@@ -181,6 +181,14 @@ idle_fixture_checks_a_live_pane_after_sidebar_adoption() {
   perf_live_pane_input_ready 3 3
 }
 
+missing_window_samples_keep_one_failed_json_result() {
+  local result
+  result="$(perf_result_with_sample_error '{"scenario":"idle","cores_total":null,"rss_host_kb":null}' \
+    'darwin_cpu_end_sample_missing,host_rss_window_sample_missing')"
+  [ "$result" = '{"scenario":"idle","cores_total":null,"rss_host_kb":null} ,"sample_error":"darwin_cpu_end_sample_missing,host_rss_window_sample_missing"}' ]
+  printf '%s\n' "$result" | python3 -c 'import json,sys; lines=sys.stdin.read().splitlines(); assert len(lines)==1; d=json.loads(lines[0]); assert d["cores_total"] is None and d["rss_host_kb"] is None and d["sample_error"].startswith("darwin_cpu_end_sample_missing")'
+}
+
 darwin_top_uses_second_target_sample
 darwin_top_rejects_missing_second_target_sample
 idle_cpu_busy_process_exits_2
@@ -191,3 +199,4 @@ darwin_top_rejects_target_missing_from_first_sample
 linux_cpu_counter_rejects_missing_endpoint
 rss_window_does_not_take_delayed_samples_past_deadline
 darwin_missing_end_sample_reaps_isolated_daemon
+missing_window_samples_keep_one_failed_json_result

@@ -857,6 +857,7 @@ RES_JSON="null"
 RSS_HOST_JSON="null"
 RSS_DAEMON_JSON="null"
 PERF_LOG_LINE_START=0
+SAMPLE_ERROR=""
 
 if [ "$SAMPLER" = proc ]; then
   # Settle, then capture the process + per-thread baseline at the SAME instant
@@ -957,7 +958,7 @@ if [ "$SAMPLER" = proc ]; then
   # monotonic end deadline, so reader latency cannot extend the RSS window.
   J0="$(perf_proc_jiffies "$PID")" || {
     echo 'FAIL: could not read thegn CPU counter at the sample start' >&2
-    exit 1
+    SAMPLE_ERROR="linux_cpu_start_sample_missing"
   }
   # Boundary RSS is read alongside the CPU start, after resource and thread setup.
   RSS0="$(proc_rss_kb "$PID")"
@@ -981,7 +982,7 @@ if [ "$SAMPLER" = proc ]; then
   sleep "$WINDOW_S"
   J1="$(perf_proc_jiffies "$PID")" || {
     echo 'FAIL: could not read thegn CPU counter at the sample end' >&2
-    exit 1
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}linux_cpu_end_sample_missing"
   }
   MEASURE_STOP="$(perf_monotonic_seconds)"
   RSS1="$(proc_rss_kb "$PID")"
@@ -1021,7 +1022,11 @@ if [ "$SAMPLER" = proc ]; then
     read -r DC1 DZ1 DFD1 _ _ _ _ DTH1 _ <<<"$(res_sample "$DPID")"
   fi
   MEASURED_SECONDS="$(awk -v start="$MEASURE_START" -v stop="$MEASURE_STOP" 'BEGIN { printf "%.9f", stop-start }')"
-  CORES_TOTAL="$(perf_proc_cores "$J0" "$J1" "$CLK_TCK" "$MEASURED_SECONDS")"
+  if [ -n "$J0" ] && [ -n "$J1" ]; then
+    CORES_TOTAL="$(perf_proc_cores "$J0" "$J1" "$CLK_TCK" "$MEASURED_SECONDS")"
+  else
+    CORES_TOTAL="null"
+  fi
   SYSCR_RATE="$(awk "BEGIN{printf \"%.1f\", ($SR1-$SR0)/$MEASURED_SECONDS}")"
   # High-water, not end-of-window: a child reaped just before the second sample
   # still happened, and the peak is what sizes the process table.
@@ -1075,19 +1080,19 @@ if [ "$SAMPLER" = proc ]; then
   # the boundary readings.
   if ! wait "$RSS_HOST_JOB" || [ ! -s "$PERF_TMP/rss.host.peak" ]; then
     echo 'FAIL: host RSS sampler did not produce an in-window sample' >&2
-    if [ -n "${DAEMON_LAUNCHER:-}" ]; then
-      perf_stop_isolated_daemon "$BIN_ABS" "$DAEMON_LAUNCHER"
-    fi
-    exit 1
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}host_rss_window_sample_missing"
+    RSS_HOST_SAMPLED=""
+  else
+    RSS_HOST_SAMPLED="$(cat "$PERF_TMP/rss.host.peak")"
   fi
-  RSS_HOST_SAMPLED="$(cat "$PERF_TMP/rss.host.peak")"
   if [ -n "${DPID:-}" ]; then
     if ! wait "$RSS_DAEMON_JOB" || [ ! -s "$PERF_TMP/rss.daemon.peak" ]; then
       echo 'FAIL: daemon RSS sampler did not produce an in-window sample' >&2
-      perf_stop_isolated_daemon "$BIN_ABS" "$DAEMON_LAUNCHER"
-      exit 1
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}daemon_rss_window_sample_missing"
+      RSS_DAEMON_SAMPLED=""
+    else
+      RSS_DAEMON_SAMPLED="$(cat "$PERF_TMP/rss.daemon.peak")"
     fi
-    RSS_DAEMON_SAMPLED="$(cat "$PERF_TMP/rss.daemon.peak")"
   fi
   RSS_HOST_JSON="$(perf_rss_peak_kb "$RSS0" "$RSS1" "${RSS_HOST_SAMPLED:-}")"
   # Same for the daemon, when one was sampled.
@@ -1128,30 +1133,26 @@ else
     DRSS1="$(proc_rss_kb "$DPID")"
   fi
   if [ -z "$CORES_TOTAL" ] || ! proc_running "$PID"; then
-    kill "$RSS_HOST_JOB" ${RSS_DAEMON_JOB:+"$RSS_DAEMON_JOB"} 2>/dev/null || true
-    wait "$RSS_HOST_JOB" ${RSS_DAEMON_JOB:+"$RSS_DAEMON_JOB"} 2>/dev/null || true
     echo 'FAIL: Darwin CPU sampler did not observe thegn through the end of the sample window' >&2
-    if [ -n "${DAEMON_LAUNCHER:-}" ]; then
-      perf_stop_isolated_daemon "$BIN_ABS" "$DAEMON_LAUNCHER"
-    fi
-    exit 1
+    CORES_TOTAL="null"
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_cpu_end_sample_missing"
   fi
   if ! wait "$RSS_HOST_JOB" || [ ! -s "$PERF_TMP/rss.host.peak" ]; then
     echo 'FAIL: host RSS sampler did not produce an in-window sample' >&2
-    if [ -n "${DAEMON_LAUNCHER:-}" ]; then
-      perf_stop_isolated_daemon "$BIN_ABS" "$DAEMON_LAUNCHER"
-    fi
-    exit 1
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}host_rss_window_sample_missing"
+    RSS_HOST_SAMPLED=""
+  else
+    RSS_HOST_SAMPLED="$(cat "$PERF_TMP/rss.host.peak")"
   fi
-  RSS_HOST_SAMPLED="$(cat "$PERF_TMP/rss.host.peak")"
   RSS_HOST_JSON="$(perf_rss_peak_kb "$RSS0" "$RSS1" "$RSS_HOST_SAMPLED")"
   if [ -n "${RSS_DAEMON_JOB:-}" ]; then
     if ! wait "$RSS_DAEMON_JOB" || [ ! -s "$PERF_TMP/rss.daemon.peak" ]; then
       echo 'FAIL: daemon RSS sampler did not produce an in-window sample' >&2
-      perf_stop_isolated_daemon "$BIN_ABS" "$DAEMON_LAUNCHER"
-      exit 1
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}daemon_rss_window_sample_missing"
+      RSS_DAEMON_SAMPLED=""
+    else
+      RSS_DAEMON_SAMPLED="$(cat "$PERF_TMP/rss.daemon.peak")"
     fi
-    RSS_DAEMON_SAMPLED="$(cat "$PERF_TMP/rss.daemon.peak")"
     RSS_DAEMON_JSON="$(perf_rss_peak_kb "$DRSS0" "$DRSS1" "$RSS_DAEMON_SAMPLED")"
   fi
 fi
@@ -1249,6 +1250,7 @@ fi
 INPUT_JSON="${INPUT_JSON:-null}"
 perf_check_systemd_calls
 RESULT="{\"scenario\":\"$SCENARIO\",\"build\":\"$BUILD\",\"worktrees\":$WORKTREES,\"worktrees_collected\":$WORKTREES_COLLECTED,\"window_ms\":$WINDOW_MS,\"settle_used_ms\":${SETTLE_USED_MS:-$SETTLE_MS},\"cores_total\":$CORES_TOTAL,\"rss_host_kb\":$RSS_HOST_JSON,\"rss_daemon_kb\":$RSS_DAEMON_JSON,\"threads\":$THREAD_JSON,\"resources\":$RES_JSON,\"spawn_rate\":$SPAWN_JSON,\"input\":$INPUT_JSON,\"git_sha\":\"$GIT_SHA\",\"host_tag\":\"$HOST_TAG\"}"
+RESULT="$(perf_result_with_sample_error "$RESULT" "$SAMPLE_ERROR")"
 if [ -n "$WAKE_CEILING" ]; then
   RESULT="${RESULT%\}} ,\"wakes_per_s_max\":$WAKE_RATE_MAX,\"wake_rollups\":$WAKE_ROLLUPS,\"wake_ceiling\":$WAKE_CEILING}"
 fi
@@ -1320,13 +1322,18 @@ fi
 # The idle scenario encodes the 0%-idle invariant against a FIXED ceiling so a
 # regressed baseline can never silently raise the bar.
 if [ "$SCENARIO" = idle ] && [ "$BUILD" != debug ]; then
-  perf_check_idle_cpu "$CORES_TOTAL" "$CEILING"
+  if [ "$CORES_TOTAL" != null ]; then
+    perf_check_idle_cpu "$CORES_TOTAL" "$CEILING"
+  fi
 fi
 if [ -n "$RSS_CEILING" ] && [ "$BUILD" != debug ]; then
   perf_check_rss_ceiling rss_host_kb "$RSS_HOST_JSON" "$RSS_CEILING"
   if [ "$SCENARIO" = soak-daemon ]; then
     perf_check_rss_ceiling rss_daemon_kb "$RSS_DAEMON_JSON" "$RSS_CEILING"
   fi
+fi
+if [ -n "$SAMPLE_ERROR" ]; then
+  exit 1
 fi
 if [ -n "$WAKE_CEILING" ] && [ "$BUILD" != debug ]; then
   if awk "BEGIN{exit !($WAKE_RATE_MAX > $WAKE_CEILING)}"; then

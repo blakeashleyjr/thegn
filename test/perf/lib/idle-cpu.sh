@@ -59,6 +59,14 @@ perf_emit_result() { # one JSON result line, shared with production-path fixture
   printf '%s\n' "$1"
 }
 
+perf_result_with_sample_error() { # result JSON and comma-separated error codes
+  if [ -n "$2" ]; then
+    printf '%s' "${1%\}} ,\"sample_error\":\"$2\"}"
+  else
+    printf '%s' "$1"
+  fi
+}
+
 perf_live_pane_input_ready() { # expected printable chars, forwarded printable chars
   [ "$1" -eq 0 ] || [ "$2" -ge "$1" ]
 }
