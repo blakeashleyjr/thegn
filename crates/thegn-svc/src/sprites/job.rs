@@ -469,8 +469,17 @@ impl SnapshotSource for DirSnapshot {
             let Some(file_type) = entry.file_type() else {
                 continue;
             };
-            let Some(rel) = rel_of(&self.root, entry.path()) else {
+            if entry.depth() == 0 {
                 continue;
+            }
+            // A name that is not UTF-8 cannot be a job path; skipping it would
+            // silently drop a file (or a whole directory) from the snapshot.
+            let Some(rel) = rel_of(&self.root, entry.path()) else {
+                bail!(
+                    "snapshot refuses the non-UTF-8 path {}: it cannot be transferred \
+                     faithfully, so a tree that contains one is not a supported job input",
+                    entry.path().display()
+                );
             };
             if file_type.is_symlink() {
                 bail!(
@@ -2220,15 +2229,25 @@ impl SpritesSelectedRunner {
             return Err(self.reject(record, error, false).await);
         }
 
-        let transferred = tokio::time::timeout(
-            self.options.transfer_budget,
-            self.materialize(&record.checkout, content),
-        )
-        .await;
+        // A cancel during the transfer stops it at once: nothing was dispatched
+        // yet, so the attempt closes as rejected instead of waiting out the
+        // whole transfer budget.
+        let transferred = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            transferred = tokio::time::timeout(
+                self.options.transfer_budget,
+                self.materialize(&record.checkout, content),
+            ) => Some(transferred),
+        };
         let transfer = match transferred {
-            Ok(Ok(transfer)) => transfer,
-            Ok(Err(error)) => return Err(self.reject(record, error, true).await),
-            Err(_) => {
+            None => {
+                let error = anyhow!("cancelled before dispatch");
+                return Err(self.reject(record, error, true).await);
+            }
+            Some(Ok(Ok(transfer))) => transfer,
+            Some(Ok(Err(error))) => return Err(self.reject(record, error, true).await),
+            Some(Err(_)) => {
                 let error = anyhow!(
                     "the transfer exceeded its {}s budget",
                     self.options.transfer_budget.as_secs()
@@ -2545,7 +2564,7 @@ impl SpritesSelectedRunner {
                 );
                 Ok(())
             }
-            Err(error) if format!("{error:#}").contains("404") => {
+            Err(error) if is_not_found(&error) => {
                 // A 404 is a missing file or a missing sprite; only the sprite
                 // lookup tells them apart. Say so plainly for the second.
                 if matches!(self.provider.inspect(sprite).await, Ok(None)) {
@@ -2558,7 +2577,7 @@ impl SpritesSelectedRunner {
                     // The fs write API may not create parent directories, and a
                     // sprite that was never prepared has no checkout root: make
                     // it, then write the marker once more.
-                    Err(error) if format!("{error:#}").contains("404") => {
+                    Err(error) if is_not_found(&error) => {
                         self.make_marker_parent(&marker).await?;
                         self.provider
                             .write(sprite, &marker, project)
@@ -3337,6 +3356,15 @@ impl SpritesSelectedRunner {
         // about which call the sprite rejected and why.
         RunnerRefusal::NotStarted(format!("sprite {}: {error:#}", self.binding.sprite()))
     }
+}
+
+/// True when a Sprites fs call failed with HTTP 404. Only the status the
+/// provider appends to its own message counts: a `404` elsewhere in the chain
+/// (a checkout root, a sprite name or a URL) must never read as "absent",
+/// because the owner-marker check would then fail open and overwrite another
+/// project's marker.
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error.root_cause().to_string().ends_with("(404 Not Found)")
 }
 
 pub(crate) fn millis_i64(duration: Duration) -> i64 {

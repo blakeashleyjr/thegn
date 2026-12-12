@@ -53,7 +53,8 @@ list the checkout, and run only when the REAPI root `Directory` digest of what
 the Sprite holds equals the pinned source digest. Snapshot capture MUST follow
 the worktree's ignore rules (tracked and non-ignored untracked files), MUST deny
 version control, thegn state and credential paths at every depth, MUST preserve
-the executable bit, and MUST refuse symlinks rather than drop them. After the
+the executable bit, and MUST refuse symlinks and non-UTF-8 names rather than
+drop them. After the
 attempt settles with no pending cleanup, the runner MUST delete the checkout,
 the per-attempt home and the control file; only the project-scoped build cache
 MAY remain between attempts. The cache is runner policy and not a job-spec
@@ -70,9 +71,11 @@ MAY remain between attempts. The cache is runner policy and not a job-spec
 #### Scenario: Stray or secret content
 
 - **WHEN** the checkout holds an entry the snapshot does not, or the worktree
-  holds `services/api/.env`, an ignored `target/`, or a symlink
+  holds `services/api/.env`, an ignored `target/`, a symlink or a non-UTF-8
+  name
 - **THEN** a stray entry refuses the attempt before dispatch, secrets and
-  ignored output are never captured, and a symlink fails capture explicitly
+  ignored output are never captured, and a symlink or a non-UTF-8 name fails
+  capture explicitly
 
 ### Requirement: One project per Sprite, scrubbed environment
 
