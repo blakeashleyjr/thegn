@@ -321,7 +321,7 @@ bridge:
 # Run the native host compositor. Builds it first. Run from a real terminal —
 # it acquires raw mode and owns the screen.
 host *args: build
-    {{bin}} {{args}}
+    "{{bin}}" {{args}}
 
 # Regenerate the help allowlists from the current state: test/help-ratchet.txt
 # (actions no page claims), test/help-prose-ratchet.txt (actions a page claims
@@ -1241,7 +1241,7 @@ smoke-pkg:
 
 # Run a subcommand against the debug build, e.g. `just run list`.
 run *args: build
-    env THEGN_NO_MIGRATE=1 {{bin}} {{args}}
+    env THEGN_NO_MIGRATE=1 "{{bin}}" {{args}}
 
 # Build and run the native host locally in an isolated state root.
 # Do not override XDG_RUNTIME_DIR: masks and the control-socket guard key off the env runtime dir.
@@ -1251,7 +1251,7 @@ start name="dev": build
       "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
       "XDG_STATE_HOME=$state" \
       "THEGN_NO_MIGRATE=1" \
-      {{bin}}
+      "{{bin}}"
 
 # Alias for `start`.
 attach: start
@@ -1294,7 +1294,7 @@ start-dev name="dev": build
       "XDG_STATE_HOME=$state" \
       "THEGN_NO_MIGRATE=1" \
       "THEGN_CHANNEL=dev" \
-      {{bin}}
+      "{{bin}}"
 
 # Start the DEV instance with the DEBUG build (`just live` uses a release build). The first launch seeds ~/.config/thegn-dev from the stable config (ports shifted, secrets not copied). See `thegn help two-instances`.
 devel: build
@@ -1409,7 +1409,7 @@ start-mq name="dev" gate="cargo build --workspace": build
       "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
       "XDG_STATE_HOME=$state" \
       "THEGN_NO_MIGRATE=1" \
-      {{bin}} --set merge_queue.enabled=true \
+      "{{bin}}" --set merge_queue.enabled=true \
               --set 'merge_queue.gate_command={{gate}}' \
               --set merge_queue.regenerate_command="cargo update --workspace"
 

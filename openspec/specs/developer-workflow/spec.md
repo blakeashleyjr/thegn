@@ -25,3 +25,19 @@ Git metadata inputs needed to invalidate that identity when HEAD changes.
 
 - **WHEN** Git metadata is unavailable
 - **THEN** the build succeeds with empty commit identity and no missing Git watches
+
+### Requirement: Smoke and just recipes use the active Cargo binary
+
+The smoke script and just recipes that build and run `thegn` SHALL resolve the
+binary from `CARGO_TARGET_DIR` when it is set. Smoke SHALL refuse to run a
+binary whose embedded commit differs from the checkout's `HEAD`.
+
+#### Scenario: Smoke uses the selected target directory
+
+- **WHEN** `just smoke` runs with `CARGO_TARGET_DIR` set
+- **THEN** it runs the binary built at `$CARGO_TARGET_DIR/debug/thegn`
+
+#### Scenario: Smoke refuses a stale binary
+
+- **WHEN** the binary's embedded commit differs from the checkout's `HEAD`
+- **THEN** smoke refuses to run its checks

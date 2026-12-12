@@ -35,7 +35,8 @@ thegn_binary_revision() {
 # stderr for 1 and 2.
 thegn_binary_freshness() {
   local bin="$1" repo="$2" head sha built
-  if ! head="$(git -C "$repo" rev-parse --verify --quiet HEAD 2>/dev/null)"; then
+  if ! head="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE \
+    git -C "$repo" rev-parse --verify --quiet HEAD 2>/dev/null)"; then
     echo "binary freshness: $repo is not a git checkout; not checking $bin" >&2
     return 2
   fi
@@ -46,7 +47,8 @@ thegn_binary_freshness() {
   fi
   # Compare full object names: the embedded sha is abbreviated with whatever
   # core.abbrev the build saw, which need not match this shell's.
-  built="$(git -C "$repo" rev-parse --verify --quiet "$sha^{commit}" 2>/dev/null || true)"
+  built="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE \
+    git -C "$repo" rev-parse --verify --quiet "$sha^{commit}" 2>/dev/null || true)"
   if [[ $built != "$head" ]]; then
     echo "binary freshness: $bin was built from $sha, but HEAD is ${head:0:12}" >&2
     return 1

@@ -70,8 +70,21 @@ thegn_binary_freshness "$(stub stale "$old_sha (build 1)")" "$repo" 2>"$TMP/stal
 grep -Fq "was built from $old_sha" "$TMP/stale.err" || fail "stale binary message: $(cat "$TMP/stale.err")"
 
 rc=0
-thegn_binary_freshness "$(stub fresh "$head_sha (build 1)")" "$repo" 2>"$TMP/fresh.err" || rc=$?
+fresh_repo_bin="$(stub fresh "$head_sha (build 1)")"
+thegn_binary_freshness "$fresh_repo_bin" "$repo" 2>"$TMP/fresh.err" || rc=$?
 [[ $rc -eq 0 ]] || fail "HEAD binary refused: rc=$rc $(cat "$TMP/fresh.err")"
+
+# Git hooks export these variables for their own checkout. They must not make
+# the probe inspect the hook's repository instead of the requested repo.
+hook_repo="$TMP/hook-repo"
+git init -q -b hook "$hook_repo"
+git -C "$hook_repo" -c user.name=t -c user.email=t@t -c commit.gpgsign=false \
+  commit -q --allow-empty -m hook
+rc=0
+GIT_DIR="$hook_repo/.git" GIT_WORK_TREE="$hook_repo" \
+  GIT_INDEX_FILE="$hook_repo/.git/index" \
+  thegn_binary_freshness "$fresh_repo_bin" "$repo" 2>"$TMP/hook-env.err" || rc=$?
+[[ $rc -eq 0 ]] || fail "hook Git environment made fresh binary stale: rc=$rc $(cat "$TMP/hook-env.err")"
 
 rc=0
 thegn_binary_freshness "$(stub nosha "build 1")" "$repo" 2>"$TMP/nosha.err" || rc=$?
