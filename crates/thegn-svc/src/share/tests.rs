@@ -617,6 +617,7 @@ fn start_expands_statedir_token_with_non_utf8_path_bytes() {
 
     let temp = tempfile::tempdir().expect("temporary root");
     let statedir = temp.path().join(std::ffi::OsStr::from_bytes(b"state-\xff"));
+    let ready = temp.path().join("file-check-passed");
     match std::fs::create_dir(&statedir) {
         Ok(()) => {}
         Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => return,
@@ -627,13 +628,15 @@ fn start_expands_statedir_token_with_non_utf8_path_bytes() {
         "sh",
         vec![
             "-c".into(),
-            "test -f \"$1\" || exit 3; exec sleep 30".into(),
+            "test -f \"$1\" || exit 3; : > \"$2\"; exec sleep 30".into(),
             "sh".into(),
             "{statedir}/frpc.toml".into(),
+            ready.to_string_lossy().into_owned(),
         ],
     );
     let running = start(&plan, &statedir, Duration::from_secs(3))
         .expect("provider must find its materialized file under a non-UTF-8 state dir");
+    assert!(ready.is_file(), "provider must announce after checking the file");
     running.stop();
 }
 
@@ -806,6 +809,7 @@ fn frp_http_default_vhost_https_port_does_not_leak_into_http_url() {
         ..FrpConfig::default()
     };
     assert_eq!(frp.vhost_https_port, 443, "test relies on the default");
+    assert_eq!(frp.vhost_http_port, 80, "test relies on the default");
     let plan = process_plan(&frp_spec(frp, "wt", 3000));
     assert_eq!(
         plan.url_rule
@@ -814,6 +818,45 @@ fn frp_http_default_vhost_https_port_does_not_leak_into_http_url() {
             .as_deref(),
         Some("http://wt-3000.share.example.com")
     );
+}
+
+#[test]
+fn frp_http_and_https_urls_use_their_matching_vhost_ports() {
+    for (proxy_type, http_port, expected_url) in [
+        (
+            FrpProxyType::Http,
+            8080,
+            "http://wt-3000.share.example.com:8080",
+        ),
+        (
+            FrpProxyType::Https,
+            8080,
+            "https://wt-3000.share.example.com:8443",
+        ),
+        (
+            FrpProxyType::Http,
+            443,
+            "http://wt-3000.share.example.com:443",
+        ),
+    ] {
+        let frp = FrpConfig {
+            server_addr: "frps.example.com".into(),
+            subdomain_host: "share.example.com".into(),
+            proxy_type,
+            vhost_http_port: http_port,
+            vhost_https_port: 8443,
+            token: String::new(),
+            ..FrpConfig::default()
+        };
+        let plan = process_plan(&frp_spec(frp, "wt", 3000));
+        assert_eq!(
+            plan.url_rule
+                .fixed()
+                .map(|endpoint| endpoint.canonical())
+                .as_deref(),
+            Some(expected_url)
+        );
+    }
 }
 
 #[test]
@@ -1922,18 +1965,18 @@ fn group_stop_kills_pipe_holding_grandchild() {
     );
 }
 
-/// HUNT-svc-43: the leader exits on SIGTERM, but a group member that ignores
-/// SIGTERM must not outlive the stop. The escalation timer only fires while
-/// the leader is alive, so the reap must kill the group before releasing the
-/// leader's zombie (which pins the pgid).
+/// HUNT-svc-43: a descendant must complete bounded TERM cleanup after its
+/// leader exits, while the group sweep still closes inherited output pipes.
 #[cfg(unix)]
 #[test]
-fn group_stop_kills_term_ignoring_grandchild_when_leader_exits() {
+fn group_stop_preserves_grace_for_grandchild_after_leader_exits() {
     let state = tempfile::tempdir().expect("private temporary state");
-    let pid_path = state.path().join("grandchild.pid");
+    let ready_path = state.path().join("grandchild-ready");
+    let cleaned_path = state.path().join("grandchild-cleaned");
     let script = format!(
-        "(trap '' TERM; exec sleep 30) </dev/null >/dev/null 2>&1 & echo $! > '{}'; echo 'public: grand.example:443'; wait",
-        pid_path.display()
+        "(trap 'trap \"\" TERM; sleep 0.25; : > \"{}\"; sleep 3; exit' TERM; : > \"{}\"; while :; do sleep 1; done) </dev/null & echo 'public: grand.example:443'; wait",
+        cleaned_path.display(),
+        ready_path.display(),
     );
     let plan = group_stop_plan(script);
     let running = start_cancellable(
@@ -1943,43 +1986,26 @@ fn group_stop_kills_term_ignoring_grandchild_when_leader_exits() {
         &AtomicBool::new(false),
     )
     .expect("start grouped client");
-    let pid: i32 = std::fs::read_to_string(&pid_path)
-        .expect("grandchild pid")
-        .trim()
-        .parse()
-        .expect("pid number");
+    let ready_deadline = Instant::now() + Duration::from_secs(2);
+    while !ready_path.exists() && Instant::now() < ready_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ready = ready_path.is_file();
     assert_eq!(
         running
             .stop_handle()
-            .stop_with_grace(Duration::from_secs(30)),
+            .stop_with_grace(Duration::from_secs(1)),
         StopOutcome::Terminated
     );
-    running.wait_verified();
-    // An orphan that was killed may linger as a zombie when the container's
-    // init does not reap; a zombie no longer runs, so count it as gone.
-    let dead = || {
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            && let Some((_, rest)) = stat.rsplit_once(')')
-        {
-            return rest.trim_start().starts_with('Z');
-        }
-        // SAFETY: signal zero checks process existence and does not deliver a signal.
-        let rc = unsafe { libc::kill(pid, 0) };
-        rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-    };
-    let mut gone = false;
-    for _ in 0..200 {
-        if dead() {
-            gone = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if !gone {
-        // SAFETY: clean up the leaked test process before failing.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-    }
-    assert!(gone, "TERM-ignoring group member must not outlive the stop");
+    let started = Instant::now();
+    let report = running.wait_verified();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(report.leaked_readers, 0);
+    assert!(ready, "grandchild must install TERM handler before stop");
+    assert!(
+        cleaned_path.is_file(),
+        "descendant must finish bounded TERM cleanup before the group sweep"
+    );
 }
 
 #[cfg(unix)]

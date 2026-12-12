@@ -4468,7 +4468,9 @@ pub struct FrpConfig {
     /// Remote port for `tcp`/`udp`. Must be nonzero because Thegn publishes a
     /// fixed address and does not implement server-assigned-port discovery.
     pub remote_port: u16,
-    /// HTTPS vhost port on the server (for the derived URL when not 443).
+    /// Match the server's `vhostHTTPPort` (default 80) for the derived HTTP URL.
+    pub vhost_http_port: u16,
+    /// Match the server's `vhostHTTPSPort` (default 443) for the derived HTTPS URL.
     pub vhost_https_port: u16,
     /// Reserved for forward compatibility. Nonempty values are rejected until
     /// each field has a typed, audited representation.
@@ -4485,6 +4487,7 @@ impl Default for FrpConfig {
             subdomain_host: String::new(),
             subdomain: String::new(),
             remote_port: 0,
+            vhost_http_port: 80,
             vhost_https_port: 443,
             extra: Vec::new(),
         }

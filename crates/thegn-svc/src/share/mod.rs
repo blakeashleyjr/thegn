@@ -61,6 +61,7 @@ struct ShareChild {
     pid: u32,
     grouped: bool,
     stop_requested: bool,
+    grace_deadline: Option<Instant>,
     #[cfg(test)]
     escalation_count: Arc<std::sync::atomic::AtomicUsize>,
     reaped: bool,
@@ -82,6 +83,7 @@ impl StopHandle {
             return StopOutcome::AlreadyExited;
         }
         if state.grouped {
+            state.grace_deadline = None;
             let exited = crate::plugin::proc::leader_exited_nowait(state.pid);
             crate::plugin::proc::kill_group(state.pid);
             return match exited {
@@ -126,6 +128,7 @@ impl StopHandle {
             crate::plugin::proc::term_group(state.pid);
             if !state.stop_requested {
                 state.stop_requested = true;
+                state.grace_deadline = Some(Instant::now() + grace);
                 #[cfg(test)]
                 state.escalation_count.fetch_add(1, Ordering::Relaxed);
                 let child = Arc::clone(&self.child);
@@ -832,11 +835,18 @@ fn plan_frp_resolving_token(
         } else {
             "http"
         };
-        // `vhost_https_port` defaults to 443, the HTTPS vhost port. It is never
-        // a plain-HTTP port, so it must not render as `http://…:443`.
-        let port_suffix = match (scheme, f.vhost_https_port) {
-            ("https", 443) | ("http", 80 | 443) | (_, 0) => String::new(),
-            (_, p) => format!(":{p}"),
+        let vhost_port = match scheme {
+            "https" => f.vhost_https_port,
+            _ => f.vhost_http_port,
+        };
+        let default_port = match scheme {
+            "https" => 443,
+            _ => 80,
+        };
+        let port_suffix = match vhost_port {
+            0 => String::new(),
+            port if port == default_port => String::new(),
+            port => format!(":{port}"),
         };
         format!("{scheme}://{subdomain}.{host}{port_suffix}")
     } else {
@@ -1611,10 +1621,27 @@ impl RunningShare {
             if let Err(error) = crate::plugin::proc::wait_leader_exit_nowait(pid) {
                 tracing::debug!(%error, "share no-wait leader wait failed; using blocking reap");
             }
-            // The leader is exited but unreaped, so its zombie still pins the
-            // pgid: sweep members that outlived it (e.g. ones ignoring SIGTERM)
-            // before the reap releases the group id. The escalation timer only
-            // fires while the leader is alive, so it cannot do this.
+            // Keep the unreaped leader pinned while TERM handlers in descendants
+            // finish their bounded cleanup, even if the leader exited first.
+            // stop_now clears this deadline so host shutdown remains immediate.
+            if !matches!(&outcome, StopOutcome::Failed(_)) {
+                loop {
+                    let deadline = self
+                        .child
+                        .child
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .grace_deadline;
+                    let Some(deadline) = deadline else { break };
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+            }
+            // The leader's zombie still pins the pgid, so sweep members that
+            // outlived TERM (including ones that ignore it) before reaping.
             crate::plugin::proc::kill_group(pid);
             let mut state = self
                 .child
@@ -2283,6 +2310,7 @@ fn start_inner(
                     grouped: matches!(grouping, ProcessGrouping::OwnGroup)
                         && crate::plugin::proc::bounded_group_termination_supported(),
                     stop_requested: false,
+                    grace_deadline: None,
                     #[cfg(test)]
                     escalation_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     child,
@@ -2334,6 +2362,7 @@ fn start_inner(
                         grouped: matches!(grouping, ProcessGrouping::OwnGroup)
                             && crate::plugin::proc::bounded_group_termination_supported(),
                         stop_requested: false,
+                        grace_deadline: None,
                         #[cfg(test)]
                         escalation_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                         child,
@@ -2373,6 +2402,7 @@ fn start_inner(
                                 grouped: matches!(grouping, ProcessGrouping::OwnGroup)
                                     && crate::plugin::proc::bounded_group_termination_supported(),
                                 stop_requested: false,
+                                grace_deadline: None,
                                 #[cfg(test)]
                                 escalation_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                                 child,
