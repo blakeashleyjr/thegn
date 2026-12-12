@@ -25,6 +25,22 @@ SZ="$(cd "$(dirname "$SZ")" && pwd)/$(basename "$SZ")"
   exit 1
 }
 
+# Refuse a binary built from another commit (THE-3101): with CARGO_TARGET_DIR
+# set, an old ./target/debug/thegn once turned a green tree into 32 smoke
+# failures. Checked before the isolation below, which empties git's global
+# config (safe.directory included). SMOKE_ALLOW_STALE_BINARY=1 tests it anyway.
+# shellcheck source=test/lib/binary_freshness.sh disable=SC1091
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/binary_freshness.sh"
+if [[ ${SMOKE_ALLOW_STALE_BINARY:-0} != 1 ]]; then
+  smoke_fresh_rc=0
+  thegn_binary_freshness "$SZ" "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || smoke_fresh_rc=$?
+  if [[ $smoke_fresh_rc -eq 1 ]]; then
+    echo "smoke: refusing a stale binary. Rebuild it (just build; check CARGO_TARGET_DIR)," >&2
+    echo "smoke: or set SMOKE_ALLOW_STALE_BINARY=1 to test it anyway." >&2
+    exit 1
+  fi
+fi
+
 # shellcheck source=test/lib/podman_pause.sh disable=SC1091
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/podman_pause.sh"
 

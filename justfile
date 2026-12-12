@@ -2,7 +2,11 @@
 # Recipes assume the dev shell (`nix develop`) or the deps on PATH.
 
 # The native compositor host (crate `thegn-host`); the shipped `thegn`.
-bin := "target/debug/thegn"
+# Follows CARGO_TARGET_DIR the way `cargo build` does (THE-3101): a hardcoded
+# `target/debug/thegn` let `just smoke` build into one place and test a stale
+# binary left in the other. Absolute, so recipes that `cd` can still run it.
+target_dir := env("CARGO_TARGET_DIR", "")
+bin := absolute_path(if target_dir == "" { "target" } else { target_dir }) / "debug" / "thegn"
 
 # Detach a long-running GUI process from this shell, portably. `setsid` is
 # util-linux and absent on macOS; `nohup … &` is the POSIX equivalent that
@@ -257,7 +261,7 @@ completions: build
     # The generator names the script from argv[0], so the `tg` script has to come
     # from a binary *invoked as* `tg`. A symlink beside the real one is enough.
     mkdir -p "$out"
-    ln -sf "$PWD/{{bin}}" "$out/tg"
+    ln -sf "{{bin}}" "$out/tg"
     # Per-shell filenames follow each shell's own convention, matching what a
     # packager installs (bash: <name>, zsh: _<name>, fish: <name>.fish).
     dest() { case "$1" in
@@ -269,7 +273,7 @@ completions: build
     esac; }
     for sh in bash zsh fish elvish powershell; do
       mkdir -p "$out/$sh"
-      "$PWD/{{bin}}" completions "$sh" > "$out/$sh/$(dest "$sh" thegn)"
+      "{{bin}}" completions "$sh" > "$out/$sh/$(dest "$sh" thegn)"
       "$out/tg" completions "$sh" > "$out/$sh/$(dest "$sh" tg)"
     done
     rm -f "$out/tg"
@@ -653,9 +657,9 @@ check-features:
 
 # Offline conformance for `thegn plugin preview` and the embedded app-tab PTY conformance (build the host first: `cargo build -p thegn-host`). Not part of `ci`.
 plugin-conformance:
-    python3 test/plugin-preview.py --binary target/debug/thegn
+    python3 test/plugin-preview.py --binary "{{bin}}"
     python3 test/plugin-apps.py --selftest
-    python3 test/plugin-apps.py --binary target/debug/thegn || test $? -eq 77
+    python3 test/plugin-apps.py --binary "{{bin}}" || test $? -eq 77
 
 # The declared MSRV (`rust-version` in Cargo.toml) actually builds. `cargo-1.96`
 # is the flake's pinned MSRV toolchain (msrvRustToolchain) — bump both together.
@@ -1017,7 +1021,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-test: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance
+test: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance test-justfile-bin
     #!/usr/bin/env bash
     set -euo pipefail
     if ! cargo nextest run --workspace; then
@@ -1177,8 +1181,8 @@ smoke: build
     ./test/make-app.sh
     ./test/dev-tui-plan.sh
     ./test/instance-lifecycle.sh
-    ./test/smoke.sh {{bin}}
-    ./test/pty-smoke.sh {{bin}}
+    ./test/smoke.sh "{{bin}}"
+    ./test/pty-smoke.sh "{{bin}}"
 
 # Sandbox integration tests: require podman (or docker) to be available.
 # Set PODMAN_E2E_FORCE=1 to assert it must pass (CI with podman).
@@ -1294,7 +1298,7 @@ start-dev name="dev": build
 
 # Start the DEV instance with the DEBUG build (`just live` uses a release build). The first launch seeds ~/.config/thegn-dev from the stable config (ports shifted, secrets not copied). See `thegn help two-instances`.
 devel: build
-    exec env THEGN_DEVEL_BIN="$PWD/target/debug/thegn" "$PWD/scripts/devel-launch.sh"
+    exec env THEGN_DEVEL_BIN="{{bin}}" "$PWD/scripts/devel-launch.sh"
 
 # Print the dev instance's environment as `export` lines (no side effects):
 # `eval "$(just devel-env)"` targets the dev instance with CLI calls.
@@ -1332,7 +1336,7 @@ test-sprites-exec-repro:
 term-check: build
     #!/usr/bin/env bash
     set -euo pipefail
-    bin="$PWD/{{bin}}"
+    bin="{{bin}}"
     tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
     base=(PATH="$PATH" HOME="$tmp" XDG_STATE_HOME="$tmp/state" XDG_CONFIG_HOME="$tmp/cfg")
     fail=0
@@ -1443,7 +1447,7 @@ start-term name="dev" backend="": build-profiling (_apply-backend backend)
       "SPRITES_TOKEN=${SPRITES_TOKEN:-}" \
       "THEGN_LOG=info,thegn::frame=debug,thegn::hydrate=debug,thegn::perf=debug" \
       "THEGN_PERF=1" \
-      "$PWD/{{bin}}"
+      "{{bin}}"
 
 # Same dev/profiling/instrumentation rig as `start-term`, but a RELEASE binary —
 # the daily-driver launcher. `start-term` stays debug for fast `cargo watch`
@@ -1546,6 +1550,11 @@ test-heredoc-guard:
 # freshness without rebuilding the application.
 test-build-metadata:
     python3 -B test/build_metadata_test.py
+
+# `bin` follows CARGO_TARGET_DIR and smoke refuses a binary from another commit
+# (THE-3101). Needs just and git; builds nothing.
+test-justfile-bin:
+    bash test/justfile-bin-test.sh
 
 # Nix package identity and license metadata drift regression; pure Python.
 test-nix-metadata:
