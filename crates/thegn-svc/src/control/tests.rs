@@ -4487,10 +4487,13 @@ async fn the_default_confined_open_fails_closed() {
 #[derive(Default)]
 struct SplitApi {
     opened: Mutex<Vec<OpenSpec>>,
+    list_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl ControlApi for SplitApi {
     fn list_sessions(&self) -> BoxFuture<'_, ControlResult<Vec<SessionInfo>>> {
+        self.list_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Box::pin(async {
             Ok(vec![
                 SessionInfo {
@@ -4671,5 +4674,62 @@ async fn default_split_requires_a_live_target_and_inherits_its_context() {
                 ..bare
             },
         ]
+    );
+}
+
+/// HTTP leaves unset split fields to the shared method, so the target roster
+/// is resolved once and that snapshot supplies the inherited open context.
+#[tokio::test]
+async fn http_split_resolves_target_once_and_inherits_its_context() {
+    let api = Arc::new(SplitApi::default());
+    let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+    let state = ControlState {
+        api: api.clone(),
+        store: db.clone(),
+        local_admin: false,
+        daemon_euid: None,
+        require_approval: false,
+        server_label: "test thegn".into(),
+        cors_origins: Vec::new(),
+        event_streams: Default::default(),
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
+    };
+    let bearer = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read,write"),
+        "test",
+        None,
+        None,
+        1_000,
+    );
+    {
+        use thegn_core::store::ControlStore;
+        db.lock().unwrap().put_pairing(&bearer.row).unwrap();
+    }
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/sessions/live/split")
+        .header("authorization", format!("Bearer {}", bearer.token))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"dir":"right","argv":["sh"]}"#))
+        .unwrap();
+    let response = router(state).oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        api.list_calls.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        *api.opened.lock().unwrap(),
+        vec![OpenSpec {
+            argv: vec!["sh".into()],
+            cwd: Some("/w/sub".into()),
+            worktree: Some("/w".into()),
+            rows: 40,
+            cols: 120,
+            ..Default::default()
+        }]
     );
 }
