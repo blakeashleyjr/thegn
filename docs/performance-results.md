@@ -183,6 +183,8 @@ RSS is the resident set of the host and daemon processes at the sample window
 boundaries; each soak opens a handful of panes (4 to 5 sessions on Linux), so
 daemon RSS includes those panes' scrollback. macOS has no strace axis and no
 per-thread CPU, so the spawn-rate and resource ceilings are not measured there.
+These rows preserve the earlier run's output; the five-minute idle recipe now
+records Darwin thread and descriptor peaks for both processes.
 The Linux exit-2 results are real ceiling breaches, recorded rather than
 discarded; one run per cell, so no variance is available.
 
@@ -272,9 +274,10 @@ rule. They are included only because every run is reported.
   Raising `--switches` was not done in this run.
 - **Daemon RSS with a controlled pane count**: the soak-daemon fixture opens 4 to
   5 panes; no pane-count sweep was run.
-- **Idle spawn rate, per-thread CPU and descriptor/thread growth on macOS**: the
-  macOS sampler has no strace or per-thread CPU axis (`resources: not measured
-on Darwin`).
+- **Idle spawn rate and per-thread CPU on macOS**: the macOS sampler has no
+  strace or per-thread CPU axis. Darwin thread and descriptor growth are now
+  covered by the five-minute idle recipe, but these earlier runs predate that
+  reader.
 - **Physical paint latency**: the harness measures submission to the pty, not
   display. No tmux or zellij comparison (THE-2661) was run here.
 - **Quiet-machine Linux numbers**: the Linux host was loaded for the whole run.
