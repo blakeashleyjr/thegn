@@ -248,6 +248,7 @@ mod preview_pane;
 mod preview_render;
 mod preview_retry;
 mod preview_watch;
+mod private_workspace_candidate;
 mod probe;
 mod proc_worker;
 #[cfg(test)]
