@@ -579,14 +579,21 @@ impl VtzRules {
                     let Some((month, nth, weekday, until)) = observance.yearly else {
                         continue;
                     };
-                    let date = nth_weekday(y, month, nth, weekday)?;
-                    let local = date.and_time(observance.onset_local.time());
-                    if until.is_none_or(|bound| local <= bound) {
-                        onsets.push(Onset {
-                            local,
-                            offset_from: observance.offset_from,
-                            offset_to: observance.offset_to,
-                        });
+                    // A `5SU`-style rule has no occurrence in a year whose
+                    // month lacks a fifth such weekday (RFC 5545); that year
+                    // simply has no onset rather than invalidating the rest.
+                    let Some(date) = nth_weekday(y, month, nth, weekday) else {
+                        continue;
+                    };
+                    let onset = Onset {
+                        local: date.and_time(observance.onset_local.time()),
+                        offset_from: observance.offset_from,
+                        offset_to: observance.offset_to,
+                    };
+                    // VTIMEZONE `UNTIL` is a UTC instant (RFC 5545 §3.6.5), so
+                    // bound the onset's instant, not its local wall time.
+                    if until.is_none_or(|bound| onset.instant().naive_utc() <= bound) {
+                        onsets.push(onset);
                     }
                 }
             }

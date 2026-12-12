@@ -138,3 +138,86 @@ fn old_one_shot_onset_does_not_override_preferred_zone_history() {
         Some(chrono_tz::Asia::Dubai)
     );
 }
+
+/// RFC 5545 requires a VTIMEZONE `UNTIL` in UTC. Sydney's pre-2008 rules end
+/// with `UNTIL=20070324T160000Z` / `20071027T160000Z`, which are exactly the
+/// final 2007 onsets (03:00 AEDT / 02:00 AEST) expressed in UTC. Comparing the
+/// *local* onset against that UTC bound dropped both final onsets for any zone
+/// east of UTC, so 2007 kept summer time all year and matched no real zone.
+#[test]
+fn utc_until_keeps_the_final_onset_of_a_zone_east_of_utc() {
+    let rules = VtzRules::new(vec![
+        VtzRules::observance(
+            "19960331T030000",
+            "+1100",
+            "+1000",
+            Some("FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU;UNTIL=20070324T160000Z"),
+            false,
+        )
+        .unwrap(),
+        VtzRules::observance(
+            "20010128T020000",
+            "+1000",
+            "+1100",
+            Some("FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU;UNTIL=20071027T160000Z"),
+            false,
+        )
+        .unwrap(),
+        VtzRules::observance(
+            "20080406T030000",
+            "+1100",
+            "+1000",
+            Some("FREQ=YEARLY;BYMONTH=4;BYDAY=1SU"),
+            false,
+        )
+        .unwrap(),
+        VtzRules::observance(
+            "20081005T020000",
+            "+1000",
+            "+1100",
+            Some("FREQ=YEARLY;BYMONTH=10;BYDAY=1SU"),
+            false,
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(
+        rules.match_zone(2007, Some(chrono_tz::Australia::Sydney)),
+        Some(chrono_tz::Australia::Sydney)
+    );
+}
+
+/// `BYDAY=5SU` names a fifth Sunday that some months lack in some years; RFC
+/// 5545 says such a year simply has no onset. It used to abort evaluation of
+/// the whole year, so every probe read offset 0 and the definition matched no
+/// zone even though the other observance still applied.
+#[test]
+fn fifth_weekday_rule_skips_years_without_one_instead_of_failing() {
+    let rules = VtzRules::new(vec![
+        VtzRules::observance(
+            "19700329T020000",
+            "+0100",
+            "+0200",
+            Some("FREQ=YEARLY;BYMONTH=3;BYDAY=5SU"),
+            false,
+        )
+        .unwrap(),
+        VtzRules::observance(
+            "19701025T030000",
+            "+0200",
+            "+0100",
+            Some("FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU"),
+            false,
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    // March 2027 has four Sundays, so 2027 has no daylight onset at all.
+    assert!(rules.onsets_for_year(2027).is_some());
+    let july = chrono::NaiveDate::from_ymd_opt(2027, 7, 1)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_utc();
+    assert_eq!(rules.offset_at(july), 3600);
+}
