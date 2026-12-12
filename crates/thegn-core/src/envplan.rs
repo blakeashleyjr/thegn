@@ -170,14 +170,19 @@ pub fn detect_from_probe(out: &str) -> EnvRequirements {
             languages.push(lang);
         }
     }
+    let nix_flake_devshell = has("FLAKE_DEVSHELL");
+    let devenv = has("DEVENV");
     EnvRequirements {
-        nix_flake_devshell: has("FLAKE_DEVSHELL"),
-        devenv: has("DEVENV"),
+        nix_flake_devshell,
+        devenv,
         direnv: has("DIRENV"),
         direnv_uses_flake: has("DIRENV_FLAKE"),
         tool_versions: has("TOOL_VERSIONS") || !toolchain_files.is_empty(),
         toolchain_files,
-        nix_classic: has("NIX_CLASSIC"),
+        // Same rule as the local detector: classic Nix only counts when no
+        // flake devShell / devenv outranks it (a flake-compat `default.nix`
+        // must not switch the warm to `nix-shell`).
+        nix_classic: has("NIX_CLASSIC") && !nix_flake_devshell && !devenv,
         languages,
         devcontainer: has("DEVCONTAINER"),
     }
@@ -1163,7 +1168,9 @@ fn printf_fmt_escape(s: &str) -> String {
 }
 
 /// Single-user Nix install (no systemd/daemon — sprites are minimal microVMs),
-/// idempotent: a no-op if `nix` is already on `PATH`. Enables flakes.
+/// idempotent: skips the install if a usable `nix` is already on `PATH` (a
+/// baked image, a checkpoint), but still writes `nix.conf` so flakes and the
+/// configured caches apply either way.
 fn nix_install_script(
     installer: crate::config::NixInstaller,
     parallel: Option<u32>,
@@ -1309,16 +1316,16 @@ fn nix_install_script(
          ensure_tools() {{ miss=; for t in xz tar curl; do command -v \"$t\" >/dev/null 2>&1 || miss=\"$miss $t\"; done; [ -z \"$miss\" ] && return 0; echo \"nix: installing missing prerequisites:$miss\"; if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then S='sudo -n'; else S=; fi; if command -v apt-get >/dev/null 2>&1; then $S apt-get update -y && $S apt-get install -y xz-utils tar curl ca-certificates; elif command -v apk >/dev/null 2>&1; then $S apk add --no-cache xz tar curl ca-certificates; elif command -v dnf >/dev/null 2>&1; then $S dnf install -y xz tar curl ca-certificates; elif command -v yum >/dev/null 2>&1; then $S yum install -y xz tar curl ca-certificates; fi; miss=; for t in xz tar curl; do command -v \"$t\" >/dev/null 2>&1 || miss=\"$miss $t\"; done; [ -z \"$miss\" ] && return 0; echo \"nix: prerequisites still missing:$miss (no usable package manager or no root/sudo)\"; return 1; }}; \
          do_install() {{ {install}; [ -r \"$HOME/.nix-profile/etc/profile.d/nix.sh\" ] && . \"$HOME/.nix-profile/etc/profile.d/nix.sh\" 2>/dev/null || true; [ -r /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true; export PATH=\"$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH\"; claim_store; command -v nix >/dev/null 2>&1; }}; \
          prep_nix_root() {{ [ -e /nix ] && return 0; [ \"$(id -u)\" = 0 ] || return 0; mkdir -m 0755 /nix && chown 0:0 /nix; }}; \
+         write_conf() {{ mkdir -p \"$HOME/.config/nix\"; printf '{conf}' > \"$HOME/.config/nix/nix.conf\"; }}; \
          export HOME=${{HOME:-/root}}; \
          export USER=${{USER:-$(id -un 2>/dev/null || echo root)}}; \
          claim_store; \
-         if command -v nix >/dev/null 2>&1 && {{ [ \"$(stat -c %u /nix/var/nix/db 2>/dev/null)\" = \"$(id -u)\" ] || [ -S /nix/var/nix/daemon-socket/socket ] || [ \"$(id -u)\" = 0 ]; }}; then exit 0; fi; \
+         if command -v nix >/dev/null 2>&1 && {{ [ \"$(stat -c %u /nix/var/nix/db 2>/dev/null)\" = \"$(id -u)\" ] || [ -S /nix/var/nix/daemon-socket/socket ] || [ \"$(id -u)\" = 0 ]; }}; then write_conf; exit 0; fi; \
          {wait}; \
          ensure_tools || true; \
          prep_nix_root || true; \
          i=1; while :; do do_install && break; [ $i -ge 3 ] && break; echo \"nix: install attempt $i failed; retrying in 5s\"; i=$((i+1)); sleep 5; done; \
-         mkdir -p \"$HOME/.config/nix\"; \
-         printf '{conf}' > \"$HOME/.config/nix/nix.conf\"; \
+         write_conf; \
          command -v nix >/dev/null 2>&1"
     )
 }
@@ -1771,7 +1778,10 @@ fn agents_install_script(agents: &[String]) -> String {
                 known_programs.push("hermes");
                 "{ have hermes || (curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash) >>\"$log\" 2>&1 || true; echo \"thegn-agent-install: hermes $(( $(date +%s) - t0 ))s\" >>\"$log\"; } & hermes_pid=$!".to_string()
             }
-            other => format!("# {other}: install via [sandbox.home] setup/tools"),
+            // Unknown agents are installed by `[sandbox.home] setup/tools`. Emit
+            // nothing: the lines are joined with `; ` into ONE shell line, so a
+            // `#` comment here would comment out every agent and check after it.
+            _ => continue,
         };
         lines.push(line);
     }
@@ -1911,6 +1921,22 @@ mod tests {
         let classic = detect_from_probe("NIX_CLASSIC=1\n");
         assert!(classic.nix_classic);
         assert_eq!(classic.tier(), Tier::Nix);
+    }
+
+    #[test]
+    fn probe_flake_devshell_or_devenv_outrank_classic_nix_like_local() {
+        // A flake repo with a flake-compat `default.nix` must warm with
+        // `nix develop` on an ssh host exactly as it does locally.
+        let flake = detect_from_probe("FLAKE_DEVSHELL=1\nNIX_CLASSIC=1\n");
+        assert!(flake.nix_flake_devshell && !flake.nix_classic);
+        let warm = devshell_warm_script("/workspace", &flake);
+        assert!(
+            warm.contains("thegn_warm() { nix develop --command true; }"),
+            "{warm}"
+        );
+        assert!(!warm.contains("nix-shell --run"), "{warm}");
+        let devenv = detect_from_probe("DEVENV=1\nNIX_CLASSIC=1\n");
+        assert!(devenv.devenv && !devenv.nix_classic);
     }
 
     #[test]
@@ -3148,7 +3174,41 @@ mod tests {
         assert!(s.contains("wait \"$hermes_pid\""));
         // a genuinely unknown agent doesn't fabricate an installer.
         let unknown = agents_install_script(&["frobnicator".into()]);
-        assert!(unknown.contains("frobnicator: install via"));
+        assert!(!unknown.contains("frobnicator"), "{unknown}");
+        assert!(unknown.ends_with("true"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agents_installer_unknown_agent_does_not_disable_later_agents() {
+        // The script is ONE `; `-joined shell line: an unknown agent listed
+        // before a known one must not comment out the rest of it.
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("agents_unknown_first");
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A failing `npm` so nothing is really installed.
+        let npm = bin.join("npm");
+        std::fs::write(&npm, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = agents_install_script(&["frobnicator".into(), "codex".into()]);
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", &d)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("agent CLI not installed: codex"),
+            "the codex install + missing check must run: {stderr}"
+        );
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -3288,6 +3348,57 @@ mod tests {
         assert!(s.contains("max-substitution-jobs = 100"));
         // still enables flakes.
         assert!(s.contains("experimental-features = nix-command flakes"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nix_conf_is_written_when_nix_is_already_installed() {
+        // A baked image (or checkpoint) already has a usable `nix`, so the
+        // install step takes its early exit. The cache/parallel nix.conf must
+        // still be written there, or the host cache is never configured.
+        use crate::config::NixInstaller;
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("nix_preinstalled_conf");
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, body) in [
+            ("nix", "#!/bin/sh\nexit 0\n"),
+            // Report uid 0 so the early exit is taken without a real store.
+            ("id", "#!/bin/sh\necho 0\n"),
+        ] {
+            let p = bin.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let s = nix_install_script(
+            NixInstaller::Official,
+            Some(16),
+            None,
+            Some("http://127.0.0.1:8484"),
+            Some("thegn-host-1:abc"),
+        );
+        let home = d.join("home");
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&s)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let conf = std::fs::read_to_string(home.join(".config/nix/nix.conf"))
+            .expect("nix.conf written on the already-installed path");
+        assert!(conf.contains("experimental-features = nix-command flakes"));
+        assert!(conf.contains("http-connections = 16"));
+        assert!(conf.contains("extra-substituters = http://127.0.0.1:8484"));
+        assert!(conf.contains("extra-trusted-public-keys = thegn-host-1:abc"));
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
