@@ -539,11 +539,11 @@ pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
             tx.commit()?;
             Ok(())
         };
-        // best-effort: a cache table; a failed rebuild keeps the legacy table
-        // intact (rolled back) and the next full open retries.
-        if let Err(e) = rebuild() {
-            tracing::warn!(target: "thegn::db", error = %e, "v50 attention_acks rebuild failed; keeping legacy table");
-        }
+        // Do not stamp the current schema version when this required rebuild
+        // fails: later opens trust that stamp and would skip the migration.
+        rebuild().map_err(|error| {
+            anyhow::anyhow!("schema v50 attention_acks rebuild failed: {error}")
+        })?;
     }
     // v51: the PR queue. Purely additive — a `CREATE TABLE IF NOT EXISTS` here
     // (rather than an ALTER) so an older DB gains the table on open with every
@@ -7747,9 +7747,8 @@ mod tests {
     #[test]
     fn v50_failed_attention_acks_rebuild_leaves_no_open_transaction() {
         // A legacy attention_acks the rebuild's copy cannot read (no
-        // `acked_at`): the copy fails part-way. That failure is best-effort,
-        // but it must roll back rather than leave the connection inside the
-        // rebuild's transaction, where every later init step would run.
+        // `acked_at`): the copy fails part-way. It must report the migration
+        // failure and roll back rather than leave the connection in a transaction.
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE merge_queue (worktree TEXT PRIMARY KEY);
@@ -7758,7 +7757,8 @@ mod tests {
              INSERT INTO attention_acks VALUES ('/wt/a', 'ci', NULL);",
         )
         .unwrap();
-        super::additive_schema(&conn).unwrap();
+        let error = super::additive_schema(&conn).unwrap_err();
+        assert!(error.to_string().contains("schema v50"));
         assert!(
             conn.is_autocommit(),
             "a failed v50 rebuild must not leave a transaction open"
@@ -7781,6 +7781,40 @@ mod tests {
         assert_eq!(leftover, 0, "no half-built rebuild table survives");
         // Later ladder steps can still open their own transactions.
         conn.unchecked_transaction().unwrap().commit().unwrap();
+    }
+
+    #[test]
+    fn v50_failed_attention_acks_rebuild_does_not_advance_file_schema_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE attention_acks (
+                 worktree_path TEXT PRIMARY KEY, reason TEXT NOT NULL, since INTEGER);
+             INSERT INTO attention_acks VALUES ('/wt/a', 'ci', 42);
+             PRAGMA user_version = 123;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let error = Db::open_at(&path)
+            .err()
+            .expect("a failed v50 migration must fail database open");
+        assert!(error.to_string().contains("schema v50"));
+
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 123, "failed migrations must remain retryable");
+        let row: (String, String, Option<i64>) = conn
+            .query_row(
+                "SELECT worktree_path, reason, since FROM attention_acks",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("/wt/a".into(), "ci".into(), Some(42)));
     }
 
     #[test]
