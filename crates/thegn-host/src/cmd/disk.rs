@@ -998,39 +998,45 @@ pub fn disk(cfg: &Config, worktree_arg: Option<String>, all: bool, json: bool) -
     let db = Db::open()?;
 
     // Target set: every known worktree (default / --all), or just the resolved one.
-    let targets: Vec<(String, String)> = if all || worktree_arg.is_none() {
-        db.worktrees()?
-            .into_iter()
-            .map(|w| (w.worktree, w.branch))
-            .collect()
-    } else {
-        // best-effort: an unreadable store only loses the branch label.
-        let known = db.worktrees().unwrap_or_default();
-        let p = known_worktree_key(
-            &resolve_worktree(worktree_arg),
-            known.iter().map(|w| w.worktree.as_str()),
-        );
-        let branch = known
-            .into_iter()
-            .find(|w| w.worktree == p)
-            .map(|w| w.branch)
-            .unwrap_or_default();
-        vec![(p, branch)]
-    };
+    let targets: Vec<(std::path::PathBuf, Option<String>, String)> =
+        if all || worktree_arg.is_none() {
+            db.worktrees()?
+                .into_iter()
+                .map(|w| {
+                    let key = w.worktree;
+                    (std::path::PathBuf::from(&key), Some(key), w.branch)
+                })
+                .collect()
+        } else {
+            // best-effort: an unreadable store only loses the branch label.
+            let known = db.worktrees().unwrap_or_default();
+            let path = resolve_worktree(worktree_arg);
+            let key = known_worktree_key(&path, known.iter().map(|w| w.worktree.as_str()));
+            let branch = known
+                .into_iter()
+                .find(|w| Some(w.worktree.as_str()) == key.as_deref())
+                .map(|w| w.branch)
+                .unwrap_or_default();
+            vec![(path, key, branch)]
+        };
 
     let mut rows: Vec<(String, String, disk::DiskUsage)> = targets
         .into_iter()
-        .filter_map(|(path, branch)| {
-            let p = std::path::Path::new(&path);
-            if !p.is_dir() {
+        .filter_map(|(path, key, branch)| {
+            if !path.is_dir() {
                 return None;
             }
-            let usage = disk::measure_worktree(p);
+            let usage = disk::measure_worktree(&path);
             // Refresh the cache the UI reads.
             // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-            let _ =
-                db.put_worktree_disk(&path, usage.total_bytes as i64, usage.target_bytes as i64);
-            Some((path, branch, usage))
+            if let Some(key) = key {
+                let _ = db.put_worktree_disk(
+                    &key,
+                    usage.total_bytes as i64,
+                    usage.target_bytes as i64,
+                );
+            }
+            Some((path.to_string_lossy().into_owned(), branch, usage))
         })
         .collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.2.total_bytes));
@@ -1106,54 +1112,61 @@ pub fn disk(cfg: &Config, worktree_arg: Option<String>, all: bool, json: bool) -
 /// concurrent build serializes rather than corrupts. Prompts unless `--force`.
 pub fn clean(cfg: &Config, worktree_arg: Option<String>, all: bool, force: bool) -> Result<()> {
     let db = Db::open()?;
-    let active = std::env::var("THEGN_WORKTREE").unwrap_or_default();
+    let active = std::env::var_os("THEGN_WORKTREE").map(std::path::PathBuf::from);
 
-    let targets: Vec<String> = if all {
-        db.worktrees()?.into_iter().map(|w| w.worktree).collect()
+    let targets: Vec<(std::path::PathBuf, Option<String>)> = if all {
+        db.worktrees()?
+            .into_iter()
+            .map(|w| {
+                let key = w.worktree;
+                (std::path::PathBuf::from(&key), Some(key))
+            })
+            .collect()
     } else {
         // best-effort: an unknown store row still cleans the canonical path.
         let known = db.worktrees().unwrap_or_default();
-        vec![known_worktree_key(
-            &resolve_worktree(worktree_arg),
-            known.iter().map(|w| w.worktree.as_str()),
-        )]
+        let path = resolve_worktree(worktree_arg);
+        let key = known_worktree_key(&path, known.iter().map(|w| w.worktree.as_str()));
+        vec![(path, key)]
     };
 
     let mut total_reclaimed = 0u64;
     let mut cleaned = 0u32;
     let mut failed = 0u32;
-    for path in targets {
-        let p = std::path::Path::new(&path);
-        if !p.is_dir() {
+    for (path, key) in targets {
+        if !path.is_dir() {
             continue;
         }
-        if is_active_worktree(p, &active) {
-            outln!("skip (active worktree): {path}");
+        if is_active_worktree(&path, active.as_deref()) {
+            outln!("skip (active worktree): {}", path.display());
             continue;
         }
-        let target = p.join("target");
+        let target = path.join("target");
         if !target.is_dir() {
             continue;
         }
-        let size = disk::measure_worktree(p).target_bytes;
+        let size = disk::measure_worktree(&path).target_bytes;
         if !force
             && !confirm(&format!(
-                "Remove {} of build artifacts in {path}?",
-                disk::human(size)
+                "Remove {} of build artifacts in {}?",
+                disk::human(size),
+                path.display()
             ))
         {
-            outln!("skip: {path}");
+            outln!("skip: {}", path.display());
             continue;
         }
-        match worktree::clean_target(p) {
+        match worktree::clean_target(&path) {
             Ok(reclaimed) => {
-                let _ = db.delete_worktree_disk(&path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+                if let Some(key) = key {
+                    let _ = db.delete_worktree_disk(&key); // best-effort cache invalidation
+                }
                 total_reclaimed += reclaimed;
                 cleaned += 1;
-                outln!("cleaned {} from {path}", disk::human(reclaimed));
+                outln!("cleaned {} from {}", disk::human(reclaimed), path.display());
             }
             Err(e) => {
-                outln!("failed to clean {path}: {e}");
+                outln!("failed to clean {}: {e}", path.display());
                 failed += 1;
             }
         }
@@ -1192,18 +1205,26 @@ fn canonical_path(path: &std::path::Path) -> std::path::PathBuf {
 fn known_worktree_key<'a>(
     path: &std::path::Path,
     known: impl IntoIterator<Item = &'a str>,
-) -> String {
+) -> Option<String> {
+    let known: Vec<&str> = known.into_iter().collect();
+    if let Some(exact) = path
+        .to_str()
+        .and_then(|path| known.iter().find(|row| **row == path))
+    {
+        return Some((*exact).to_string());
+    }
     let canonical = canonical_path(path);
     known
-        .into_iter()
+        .iter()
         .find(|row| canonical_path(std::path::Path::new(row)) == canonical)
-        .map_or_else(|| canonical.to_string_lossy().into_owned(), str::to_string)
+        .map(|row| (*row).to_string())
+        .or_else(|| canonical.to_str().map(str::to_string))
 }
 
 /// Whether `path` is the active worktree named by `$THEGN_WORKTREE`, by
 /// filesystem identity rather than string spelling.
-fn is_active_worktree(path: &std::path::Path, active: &str) -> bool {
-    !active.is_empty() && canonical_path(path) == canonical_path(std::path::Path::new(active))
+fn is_active_worktree(path: &std::path::Path, active: Option<&std::ffi::OsStr>) -> bool {
+    active.is_some_and(|active| canonical_path(path) == canonical_path(std::path::Path::new(active)))
 }
 
 #[cfg(test)]
@@ -1227,17 +1248,26 @@ mod path_tests {
         let wt = temp.path().join("wt");
         std::fs::create_dir(&wt).unwrap();
         let active = wt.to_string_lossy().into_owned();
-        assert!(is_active_worktree(&wt, &active));
-        assert!(is_active_worktree(&wt.join("."), &active), "dot suffix");
-        assert!(is_active_worktree(&temp.path().join("wt/../wt"), &active));
+        assert!(is_active_worktree(&wt, Some(std::ffi::OsStr::new(&active))));
+        assert!(
+            is_active_worktree(&wt.join("."), Some(std::ffi::OsStr::new(&active))),
+            "dot suffix"
+        );
+        assert!(is_active_worktree(
+            &temp.path().join("wt/../wt"),
+            Some(std::ffi::OsStr::new(&active))
+        ));
         #[cfg(unix)]
         {
             let link = temp.path().join("link");
             std::os::unix::fs::symlink(&wt, &link).unwrap();
-            assert!(is_active_worktree(&link, &active), "symlinked spelling");
+            assert!(
+                is_active_worktree(&link, Some(std::ffi::OsStr::new(&active))),
+                "symlinked spelling"
+            );
         }
-        assert!(!is_active_worktree(temp.path(), &active));
-        assert!(!is_active_worktree(&wt, ""), "no active worktree");
+        assert!(!is_active_worktree(temp.path(), Some(std::ffi::OsStr::new(&active))));
+        assert!(!is_active_worktree(&wt, None), "no active worktree");
     }
 
     #[test]
@@ -1247,10 +1277,28 @@ mod path_tests {
         std::fs::create_dir(&wt).unwrap();
         let row = wt.to_string_lossy().into_owned();
         let typed = temp.path().join("wt/../wt/.");
-        assert_eq!(known_worktree_key(&typed, [row.as_str()]), row);
+        assert_eq!(known_worktree_key(&typed, [row.as_str()]), Some(row));
         // Unknown to the store: the canonical path, never the raw spelling.
         let canonical = wt.canonicalize().unwrap().to_string_lossy().into_owned();
-        assert_eq!(known_worktree_key(&typed, std::iter::empty()), canonical);
+        assert_eq!(known_worktree_key(&typed, std::iter::empty()), Some(canonical));
+    }
+
+    #[test]
+    fn exact_store_key_wins_over_an_earlier_canonical_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let wt = temp.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let alias = temp.path().join("alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&wt, &alias).unwrap();
+        #[cfg(not(unix))]
+        let alias = wt.clone();
+        let alias_row = alias.to_string_lossy().into_owned();
+        let exact_row = wt.to_string_lossy().into_owned();
+        assert_eq!(
+            known_worktree_key(&wt, [alias_row.as_str(), exact_row.as_str()]),
+            Some(exact_row)
+        );
     }
 }
 

@@ -168,30 +168,25 @@ fn ensure_bin(cfg: &Config) -> Result<String> {
 /// never runs on the compositor event loop, so exec-replacing is safe here.
 #[cfg(unix)]
 fn exec_replace(argv: Vec<String>) -> Result<()> {
-    use anyhow::Context;
     use std::os::unix::process::CommandExt;
     let Some((program, args)) = argv.split_first() else {
         bail!("debugger launch plan is empty");
     };
     let mut cmd = std::process::Command::new(program);
     cmd.args(args);
-    // `exec` only returns on failure. Name the binary: a stale override or a
-    // vanished PATH entry otherwise surfaces as a bare "No such file".
-    Err(cmd.exec()).with_context(|| format!("failed to start debugger {program}"))
+    // Keep the diagnostic useful while avoiding configured path details in CLI output.
+    let _error = cmd.exec();
+    Err(crate::public_refusal(
+        concat!(
+            "failed to start the configured BugStalker debugger; ",
+            "check [managed_tools.bugstalker].path and retry."
+        ),
+    ))
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::exec_replace;
-
-    #[test]
-    fn exec_failure_names_the_debugger_binary() {
-        let missing = "/nonexistent/build-host-1/bs";
-        let error = exec_replace(vec![missing.into(), "-p".into(), "1".into()])
-            .expect_err("a missing binary cannot exec");
-        let shown = format!("{error:#}");
-        assert!(shown.contains(missing), "{shown}");
-    }
 
     #[test]
     fn empty_launch_plan_is_an_error_not_a_panic() {

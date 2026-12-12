@@ -25,7 +25,7 @@ pub struct DiffArgs {
     /// Summary (--stat) only.
     #[arg(long)]
     pub stat: bool,
-    /// Full diff of a single file.
+    /// Limit the output to a single file.
     #[arg(long)]
     pub file: Option<String>,
     /// Render structurally (difftastic) instead of the internal unified view.

@@ -23,6 +23,21 @@ The decision SHALL be a pure function of already-measured facts (path, `target/`
 bytes, seconds since the newest modification, and the active/building/dirty
 flags), so it is testable without a filesystem.
 
+Explicit `thegn wt disk --worktree P` and `thegn wt clean --worktree P` SHALL
+perform filesystem operations on the resolved `PathBuf`, preserving all path
+bytes. Cache operations SHALL use a separate store key: an exact path key takes
+precedence over canonical aliases, and a cache write or deletion SHALL be
+skipped when no lossless UTF-8 key is available. The active-worktree guard
+SHALL read `$THEGN_WORKTREE` as an OS path so non-UTF-8 paths remain protected.
+
+#### Scenario: Explicit path and cache key differ
+
+- **WHEN** an explicit worktree path resolves through a symlink to a path with
+  non-UTF-8 bytes, or multiple store keys name the same directory
+- **THEN** measurement and cleanup use the resolved filesystem path, cleanup
+  protects it when active, and cache work uses the exact matching row or is
+  skipped when no lossless key exists
+
 #### Scenario: A worktree nobody has touched for weeks
 
 - **WHEN** a worktree with a multi-GiB `target/`, no running build, and no
