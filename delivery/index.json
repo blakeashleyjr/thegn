@@ -18,7 +18,7 @@
     "Sandbox & Remote 05: macOS",
     "Sandbox & Remote 06: Windows",
     "Host Lifecycle & Reliability",
-    "Thegn hosted execution \u2014 pools and recovery"
+    "Thegn hosted execution — pools and recovery"
   ],
   "entries": [
     {
@@ -676,7 +676,7 @@
       "owners": [
         {
           "issue": "THE-2332",
-          "project": "Thegn hosted execution \u2014 pools and recovery"
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
       "summary": "SQLite persists attempt history and acknowledged artifact references; managed pool failover and independent data recovery remain open."
@@ -776,7 +776,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511\u2013THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
+      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511–THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
     },
     {
       "change": "add-vps-providers",
@@ -894,18 +894,6 @@
         }
       ],
       "summary": "Zone policy and config shipped; sidebar, palette, and detail discoverability remain."
-    },
-    {
-      "change": "add-wsl-connector",
-      "lifecycle": "active",
-      "disposition": "verification-gated",
-      "owners": [
-        {
-          "issue": "THE-2079",
-          "project": "Sandbox & Remote 06: Windows"
-        }
-      ],
-      "summary": "The WSL connector is gated on real-device capture of CLI bytes, registry layout, PTY behavior, environment transport and provisioning streaming."
     },
     {
       "change": "admit-set-only-pane-clipboard",
