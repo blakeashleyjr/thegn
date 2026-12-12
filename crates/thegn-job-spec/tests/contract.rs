@@ -621,3 +621,23 @@ fn a_runner_that_proves_nothing_was_dispatched_is_a_refusal_not_unproven() {
     let readback = selected_job_readback("job-never-sent", Err(failure));
     assert!(matches!(readback.status, JobStatus::Rejected { .. }));
 }
+
+#[test]
+fn service_names_differing_only_in_whitespace_are_duplicates() {
+    let spec = format!("{MINIMAL}services: [{{name: db, image: pg}}, {{name: ' db ', image: pg}}]");
+    assert!(JobSpec::parse_yaml(&spec).is_err());
+}
+
+#[test]
+fn a_panicking_cancel_hook_does_not_skip_later_hooks() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancel = SelectedCancel::new();
+    let ran = Arc::new(AtomicBool::new(false));
+    cancel.on_cancel(|| panic!("hook failed"));
+    let flag = ran.clone();
+    cancel.on_cancel(move || flag.store(true, Ordering::SeqCst));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cancel.cancel()));
+    assert!(result.is_err());
+    assert!(ran.load(Ordering::SeqCst));
+}

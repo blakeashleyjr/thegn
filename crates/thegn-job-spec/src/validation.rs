@@ -94,7 +94,7 @@ impl JobSpec {
         let mut names = BTreeSet::new();
         for (i, service) in self.services.iter().enumerate() {
             ensure!(
-                !service.name.trim().is_empty() && names.insert(&service.name),
+                !service.name.trim().is_empty() && names.insert(service.name.trim()),
                 "services[{i}].name is empty or duplicated"
             );
             ensure!(
