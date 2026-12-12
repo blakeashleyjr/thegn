@@ -1104,9 +1104,11 @@ pub(crate) fn upload_agent_configs(
     // -----------------------------------------------------------------------
     // Phase 1: auth-critical files — explicit allowlist, always uploaded,
     // no deadline. Even a slow provider finishes these in a few seconds.
-    // The agent is guaranteed to be logged-in after this phase completes.
+    // The agent's available auth-critical files are present after this phase;
+    // any failed write aborts the step instead of claiming the login synced.
     // -----------------------------------------------------------------------
     let (auth_ok, auth_failed) = sync_agent_auth_critical(provider, id, base, &sources);
+    auth_critical_upload_result(auth_ok, auth_failed)?;
 
     // -----------------------------------------------------------------------
     // Phase 2: full config tree — walk directories, skip bulky-state dirs,
@@ -1342,6 +1344,18 @@ pub(crate) fn upload_agent_configs(
     anyhow::ensure!(
         ok > 0 || failed == 0,
         "no agent-config files could be uploaded ({failed} failed)"
+    );
+    Ok(())
+}
+
+/// Auth-critical files are the only files Phase 1 promises to deliver before
+/// Phase 2's best-effort tree walk. Do not report a successful login sync when
+/// any of those writes failed: a later settings-file upload cannot make a
+/// missing OAuth credential usable.
+fn auth_critical_upload_result(ok: usize, failed: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        failed == 0,
+        "agent-login sync failed: {failed} auth-critical file(s) could not be uploaded ({ok} succeeded)"
     );
     Ok(())
 }
@@ -2554,6 +2568,16 @@ mod tests {
         assert!(agent_configs_step_result(Ok(()), &[]).is_ok());
         let error = agent_configs_step_result(Err(anyhow::anyhow!("x")), &[]).unwrap_err();
         assert_eq!(error.to_string(), "x");
+    }
+
+    #[test]
+    fn auth_critical_upload_failure_fails_the_login_sync() {
+        assert!(auth_critical_upload_result(4, 0).is_ok());
+        let error = auth_critical_upload_result(3, 1).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "agent-login sync failed: 1 auth-critical file(s) could not be uploaded (3 succeeded)"
+        );
     }
 
     #[test]

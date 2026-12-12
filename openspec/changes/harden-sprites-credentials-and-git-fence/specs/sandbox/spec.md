@@ -20,6 +20,13 @@ no UI and no remembered answer it MUST withhold, never block, and print the same
 - **WHEN** a sprites env sets `model_credentials = "upload"`
 - **THEN** credentials and logins are forwarded as before
 
+#### Scenario: Auth-critical login upload fails visibly
+
+- **WHEN** an auth-critical agent login file cannot be written to the sprite
+- **THEN** the "Sync agent logins" provisioning step fails with the number of
+  failed auth-critical writes
+- **AND** it does not report a successful login sync because other config files uploaded
+
 #### Scenario: Unset asks once per project
 
 - **WHEN** a sprites env leaves `model_credentials` unset and no answer is remembered and a UI is active
