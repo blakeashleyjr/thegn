@@ -138,6 +138,12 @@ mod tests {
         let left = panel_rect(area, &gp(3, 3), 16);
         let right = panel_rect(area, &gp(6, 3), 16);
         assert_eq!(left.x + left.width, right.x);
+
+        let offset_area = Rect::new(10, 5, 50, 16);
+        let upper = panel_rect(offset_area, &GridPos { x: 0, y: 3, w: 24, h: 3 }, 12);
+        let lower = panel_rect(offset_area, &GridPos { x: 0, y: 6, w: 24, h: 3 }, 12);
+        assert_eq!(upper.y + upper.height, lower.y);
+
         for w in 20..120u16 {
             let area = Rect::new(0, 0, w, 16);
             let mut end = 0;
