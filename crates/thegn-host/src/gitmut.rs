@@ -744,11 +744,16 @@ fn execute_at_with_db(
             marked_base,
         } => stopped(g.rebase_onto(loc, &target, &marked_base, &opts)),
         GitOp::FastForward { branch, current } => {
-            // Fetch from the branch's own configured remote, as PushBranch
-            // does; a hard-coded `origin` updates the branch from the wrong
-            // remote (or fails) when it tracks e.g. `upstream`.
-            let remote = branch_remote(loc, &branch);
-            done(g.fast_forward(loc, &branch, current, &remote))
+            if current {
+                // The current-branch operation uses `@{u}` directly and does
+                // not need a remote lookup.
+                done(g.fast_forward(loc, &branch, true, "origin"))
+            } else {
+                match branch_fast_forward_remote(loc, &branch) {
+                    Ok(remote) => done(g.fast_forward(loc, &branch, false, &remote)),
+                    Err(error) => GitOpResult::Err(first_line_str(&error)),
+                }
+            }
         }
         GitOp::PushBranch { branch, force } => {
             let remote = branch_remote(loc, &branch);
@@ -995,6 +1000,28 @@ fn branch_remote(loc: &GitLoc, branch: &str) -> String {
         .unwrap_or_else(|| "origin".to_owned())
 }
 
+/// Resolve the remote for a non-current branch fast-forward only when svc's
+/// same-name fetch ref can honor the configured upstream. A configured merge
+/// ref with a different name must not silently fetch `refs/heads/{branch}`.
+fn branch_fast_forward_remote(loc: &GitLoc, branch: &str) -> std::result::Result<String, String> {
+    let remote_key = format!("branch.{branch}.remote");
+    let merge_key = format!("branch.{branch}.merge");
+    let remote = loc
+        .git_text(&["config", "--get", &remote_key])
+        .map_err(|error| format!("could not read {remote_key}: {error}"))?;
+    let merge = loc
+        .git_text(&["config", "--get", &merge_key])
+        .map_err(|error| format!("could not read {merge_key}: {error}"))?;
+    let expected_merge = format!("refs/heads/{branch}");
+    if merge != expected_merge {
+        return Err(format!(
+            "cannot fast-forward {branch}: configured upstream {merge} does not match \
+             {expected_merge}"
+        ));
+    }
+    Ok(remote)
+}
+
 fn no_upstream_result(
     branch: std::result::Result<String, GitTextError>,
     push_error: &str,
@@ -1191,12 +1218,18 @@ mod tests {
     fn tmp_repo(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("tg-gitmut-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
-        std::fs::create_dir_all(&dir).unwrap();
+        init_repo(&dir);
+        dir
+    }
+
+    #[expect(clippy::disallowed_methods)]
+    fn init_repo(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir).unwrap();
         let git = |args: &[&str]| {
             // `git -C dir` with GIT_DIR/GIT_WORK_TREE/etc. scrubbed so this
             // setup can't write to the OUTER repo's shared config when the
             // suite runs inside a commit hook (the core.worktree pollution bug).
-            let ok = thegn_core::util::git_cmd(&dir)
+            let ok = thegn_core::util::git_cmd(dir)
                 .args(args)
                 .env("GIT_AUTHOR_NAME", "t")
                 .env("GIT_AUTHOR_EMAIL", "t@e")
@@ -1214,7 +1247,6 @@ mod tests {
         std::fs::write(dir.join("f.txt"), "one\n").unwrap();
         git(&["add", "f.txt"]);
         git(&["commit", "-q", "-m", "c0"]);
-        dir
     }
 
     fn commit_file_via_execute(dir: &std::path::Path, loc: &GitLoc, content: &str, message: &str) {
@@ -1498,35 +1530,84 @@ mod tests {
 
     #[test]
     fn fast_forward_fetches_from_the_branch_remote_not_origin() {
-        let source = tmp_repo("ff-remote-src");
-        git_out(&source, &["branch", "feat"]);
-        let clone =
-            std::env::temp_dir().join(format!("tg-gitmut-ff-remote-clone-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&clone); // best-effort: cleanup: the target may already be gone
-        let (src, dst) = (source.display().to_string(), clone.display().to_string());
-        git_out(&source, &["clone", "-q", "-o", "upstream", &src, &dst]);
-        git_out(&clone, &["branch", "feat", "upstream/feat"]);
+        let source = tempfile::tempdir().unwrap();
+        let clone = tempfile::tempdir().unwrap();
+        init_repo(source.path());
+        git_out(source.path(), &["branch", "feat"]);
+        let (src, dst) = (
+            source.path().display().to_string(),
+            clone.path().display().to_string(),
+        );
+        git_out(source.path(), &["clone", "-q", "-o", "upstream", &src, &dst]);
+        git_out(clone.path(), &["branch", "--track", "feat", "upstream/feat"]);
         assert_eq!(
-            git_out(&clone, &["config", "--get", "branch.feat.remote"]),
+            git_out(clone.path(), &["config", "--get", "branch.feat.remote"]),
             "upstream"
         );
-        git_out(&source, &["checkout", "-q", "feat"]);
-        std::fs::write(source.join("f.txt"), "two\n").unwrap();
-        git_out(&source, &["commit", "-q", "-am", "c1"]);
-        let tip = git_out(&source, &["rev-parse", "HEAD"]);
+        git_out(source.path(), &["checkout", "-q", "feat"]);
+        std::fs::write(source.path().join("f.txt"), "two\n").unwrap();
+        git_out(source.path(), &["commit", "-q", "-am", "c1"]);
+        let tip = git_out(source.path(), &["rev-parse", "HEAD"]);
 
         let result = execute(
             GitOp::FastForward {
                 branch: "feat".into(),
                 current: false,
             },
-            &GitLoc::Local(clone.clone()),
+            &GitLoc::Local(clone.path().to_path_buf()),
             false,
         );
         assert!(matches!(result, GitOpResult::Ok(_)), "{result:?}");
-        assert_eq!(git_out(&clone, &["rev-parse", "refs/heads/feat"]), tip);
-        let _ = std::fs::remove_dir_all(&source); // best-effort: cleanup: the target may already be gone
-        let _ = std::fs::remove_dir_all(&clone); // best-effort: cleanup: the target may already be gone
+        assert_eq!(git_out(clone.path(), &["rev-parse", "refs/heads/feat"]), tip);
+    }
+
+    #[test]
+    fn fast_forward_refuses_a_branch_whose_upstream_ref_has_another_name() {
+        let source = tempfile::tempdir().unwrap();
+        let clone = tempfile::tempdir().unwrap();
+        init_repo(source.path());
+        git_out(source.path(), &["branch", "feat"]);
+        git_out(source.path(), &["checkout", "-q", "-b", "feature-x"]);
+        std::fs::write(source.path().join("f.txt"), "feature-x\n").unwrap();
+        git_out(source.path(), &["commit", "-q", "-am", "feature-x"]);
+
+        let (src, dst) = (
+            source.path().display().to_string(),
+            clone.path().display().to_string(),
+        );
+        git_out(source.path(), &["clone", "-q", "-o", "upstream", &src, &dst]);
+        git_out(clone.path(), &["branch", "--track", "feat", "upstream/feat"]);
+        git_out(
+            clone.path(),
+            &["branch", "--set-upstream-to=upstream/feature-x", "feat"],
+        );
+        let feat_tip = git_out(clone.path(), &["rev-parse", "refs/remotes/upstream/feat"]);
+        let feature_tip = git_out(
+            clone.path(),
+            &["rev-parse", "refs/remotes/upstream/feature-x"],
+        );
+        assert_ne!(feat_tip, feature_tip, "upstream refs must have different tips");
+        let local_tip = git_out(clone.path(), &["rev-parse", "refs/heads/feat"]);
+
+        let result = execute(
+            GitOp::FastForward {
+                branch: "feat".into(),
+                current: false,
+            },
+            &GitLoc::Local(clone.path().to_path_buf()),
+            false,
+        );
+        assert!(
+            matches!(
+                result,
+                GitOpResult::Err(ref message) if message.contains("configured upstream")
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            git_out(clone.path(), &["rev-parse", "refs/heads/feat"]),
+            local_tip
+        );
     }
 
     #[test]

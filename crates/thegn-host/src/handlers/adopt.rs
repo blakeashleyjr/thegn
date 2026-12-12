@@ -147,33 +147,6 @@ pub(crate) fn refuse_pending_grafts(
         })
 }
 
-/// Plan a whole claimed batch. A session grafted by an earlier row in the
-/// same batch counts as already shown, so a duplicated intent (a retried
-/// `sessions.open --adopt`) never opens the same daemon session twice. Pure.
-pub(crate) fn plan_batch(
-    rows: &[IntentRow],
-    now_secs: i64,
-    live_sessions: &[String],
-    groups: &[String],
-    active: usize,
-    deleting: &std::collections::HashSet<String>,
-) -> Vec<AdoptPlan> {
-    let mut shown = live_sessions.to_vec();
-    rows.iter()
-        .map(|row| {
-            let plan = refuse_pending_grafts(
-                plan(row, now_secs, &shown, groups, active),
-                groups,
-                deleting,
-            );
-            if let AdoptPlan::Graft { session, .. } = &plan {
-                shown.push(session.clone());
-            }
-            plan
-        })
-        .collect()
-}
-
 /// Apply every claimed `adopt_session` row. Returns `true` when the frame
 /// changed.
 ///
@@ -219,15 +192,13 @@ pub(crate) fn apply(
     let mut changed = false;
     let mut adopted = 0usize;
     let mut focus_to: Option<usize> = None;
-    let plans = plan_batch(
-        &rows,
-        now_secs,
-        &live_sessions,
-        &groups,
-        session.active,
-        &sb.deleting,
-    );
-    for (row, plan) in rows.iter().zip(plans) {
+    let mut shown = live_sessions;
+    for row in &rows {
+        let plan = refuse_pending_grafts(
+            plan(row, now_secs, &shown, &groups, session.active),
+            &groups,
+            &sb.deleting,
+        );
         match plan {
             AdoptPlan::Drop(reason) => {
                 tracing::debug!(
@@ -258,7 +229,9 @@ pub(crate) fn apply(
                 // The intent names no tab (the CLI has no tab notion), so it
                 // lands in the group's ACTIVE tab; `graft` itself now takes
                 // `(gi, ti)` so the attach-on-open drain can target any tab.
-                let previous_tab = session.worktrees[group].active_tab;
+                let previous_tab = session.worktrees[group]
+                    .active_tab
+                    .min(session.worktrees[group].tabs.len().saturating_sub(1));
                 let tab_index = if tab {
                     let added = session.worktrees[group].add_tab();
                     // `add_tab` activates the new tab; without `focus` the
@@ -277,6 +250,7 @@ pub(crate) fn apply(
                     discard_added_tab(&mut session.worktrees[group], tab_index, previous_tab);
                 }
                 if grafted {
+                    shown.push(sid.clone());
                     adopted += 1;
                     changed = true;
                     *need_relayout = true;
@@ -329,6 +303,13 @@ pub(crate) fn graft(
     let Some(g) = session.worktrees.get_mut(gi) else {
         return false;
     };
+    let ti = ti.min(g.tabs.len().saturating_sub(1));
+    let Some(tab) = g.tabs.get(ti) else {
+        return false;
+    };
+    if !can_place_leaf(tab) {
+        return false;
+    }
     let cwd = (!g.path.is_empty() && std::path::Path::new(&g.path).is_dir())
         .then(|| std::path::PathBuf::from(&g.path));
     // The fallback spec the relay's reconnect ladder uses if this session turns
@@ -351,9 +332,6 @@ pub(crate) fn graft(
             return false;
         }
     };
-    // Clamp like `active_tab_mut` so an out-of-range index degrades to the
-    // last tab instead of dropping the session on the floor.
-    let ti = ti.min(g.tabs.len().saturating_sub(1));
     let Some(tab) = g.tabs.get_mut(ti) else {
         panes.table.remove(&id);
         return false;
@@ -365,6 +343,16 @@ pub(crate) fn graft(
         return false;
     }
     true
+}
+
+/// Check placement on a copy before creating an attach relay. A failed split
+/// must not drop a provisional pane that owns a daemon session.
+fn can_place_leaf(tab: &crate::session::Tab) -> bool {
+    if tab.center == crate::center::CenterTree::Leaf(0) {
+        return true;
+    }
+    let mut center = tab.center.clone();
+    center.split(tab.focused_pane, crate::center::Dir::Row, u32::MAX)
 }
 
 /// Put pane `id` into `tab` and focus it. A tab still holding `Tab::new`'s
@@ -525,26 +513,6 @@ mod tests {
     }
 
     #[test]
-    fn a_session_repeated_in_one_batch_is_grafted_once() {
-        let rows = [
-            row(r#"{"session":"s1"}"#, 100),
-            row(r#"{"session":"s1"}"#, 100),
-            row(r#"{"session":"s2"}"#, 100),
-        ];
-        let plans = plan_batch(
-            &rows,
-            100,
-            &[],
-            &groups(),
-            0,
-            &std::collections::HashSet::new(),
-        );
-        assert!(matches!(&plans[0], AdoptPlan::Graft { session, .. } if session == "s1"));
-        assert_eq!(plans[1], AdoptPlan::Drop(DropReason::AlreadyShown));
-        assert!(matches!(&plans[2], AdoptPlan::Graft { session, .. } if session == "s2"));
-    }
-
-    #[test]
     fn place_leaf_replaces_the_new_tab_placeholder_instead_of_splitting_it() {
         let mut fresh = crate::session::Tab::new("2");
         assert!(place_leaf(&mut fresh, 9));
@@ -613,6 +581,9 @@ mod tests {
     fn a_tab_adoption_without_focus_gets_a_tab_of_its_own_and_keeps_the_view() {
         let _state = crate::testenv::IsolatedState::new();
         let (mut session, mut panes) = apply_fixture(true);
+        // A stale stored index resolves to the last existing tab. Appending a
+        // new tab must preserve that effective view when focus is false.
+        session.worktrees[0].active_tab = 1;
         run_apply(
             vec![
                 row(r#"{"session":"s1","tab":true}"#, 100),
@@ -629,6 +600,29 @@ mod tests {
         assert_ne!(adopted[0], 0);
         assert_eq!(panes.table.len(), 1, "the session is attached once");
         assert_eq!(group.tabs[0].center, crate::center::CenterTree::Leaf(4));
+    }
+
+    #[test]
+    fn failed_placement_does_not_mark_session_shown_before_a_later_tab_adoption() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (mut session, mut panes) = apply_fixture(true);
+        session.worktrees[0].tabs[0].center = crate::center::CenterTree::Stack {
+            panes: vec![4],
+            active: 0,
+        };
+        let model = run_apply(
+            vec![
+                row(r#"{"session":"s1"}"#, 100),
+                row(r#"{"session":"s1","tab":true,"focus":true}"#, 100),
+            ],
+            &mut session,
+            &mut panes,
+        );
+        let group = &session.worktrees[0];
+        assert_eq!(group.tabs.len(), 2);
+        assert_eq!(group.tabs[1].center.pane_ids().len(), 1);
+        assert_eq!(panes.table.len(), 1, "only the successful attach is spawned");
+        assert!(model.status.contains("adopted 1 agent session"));
     }
 
     #[test]
