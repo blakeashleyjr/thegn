@@ -215,10 +215,10 @@ impl CommandQueue {
     /// deadline, and make eligible commands visible to the scheduler. Claim
     /// also runs this sweep transactionally. Returns the expired-attempt count.
     pub fn reap_expired(&mut self) -> Result<usize, QueueError> {
-        let now = sqlite_integer((self.clock)())?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = sqlite_integer((self.clock)())?;
         let expired = Self::sweep_expired(&tx, now)?;
         tx.commit()?;
         Ok(expired)
