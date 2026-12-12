@@ -307,30 +307,30 @@ fn proc_read_dir(path: &Path) -> io::Result<std::fs::ReadDir> {
 }
 
 #[cfg(target_os = "linux")]
-fn proc_read_to_string(path: &Path) -> io::Result<String> {
+fn proc_read(path: &Path) -> io::Result<Vec<u8>> {
     #[cfg(test)]
     PROC_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
-    std::fs::read_to_string(path)
+    std::fs::read(path)
 }
 
 #[cfg(target_os = "linux")]
-fn proc_stat_state_pgrp(stat: &str) -> Option<(u8, libc::pid_t)> {
-    let (_, rest) = stat.rsplit_once(')')?;
-    let mut fields = rest.split_whitespace();
-    let state = *fields.next()?.as_bytes().first()?;
+fn proc_stat_state_pgrp(stat: &[u8]) -> Option<(u8, libc::pid_t)> {
+    let rest = stat.rsplit(|byte| *byte == b')').next()?;
+    let mut fields = rest.split(u8::is_ascii_whitespace).filter(|field| !field.is_empty());
+    let state = *fields.next()?.first()?;
     let _ppid = fields.next()?;
-    let pgrp = fields.next()?.parse().ok()?;
+    let pgrp = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
     Some((state, pgrp))
 }
 
 #[cfg(target_os = "linux")]
-fn proc_stat_live_in_group(stat: &str, pid: libc::pid_t) -> Option<bool> {
+fn proc_stat_live_in_group(stat: &[u8], pid: libc::pid_t) -> Option<bool> {
     let (state, pgrp) = proc_stat_state_pgrp(stat)?;
     Some(state != b'Z' && state != b'X' && pgrp == pid)
 }
 
 #[cfg(target_os = "linux")]
-fn proc_stat_is_live(stat: &str) -> Option<bool> {
+fn proc_stat_is_live(stat: &[u8]) -> Option<bool> {
     let (state, _) = proc_stat_state_pgrp(stat)?;
     Some(state != b'Z' && state != b'X')
 }
@@ -350,7 +350,7 @@ fn global_group_scan(proc_root: &Path, pid: libc::pid_t) -> bool {
         else {
             continue;
         };
-        let Ok(stat) = proc_read_to_string(&entry.path().join("stat")) else {
+        let Ok(stat) = proc_read(&entry.path().join("stat")) else {
             continue;
         };
         if (member == pid && proc_stat_is_live(&stat).is_some_and(|live| live))
@@ -381,7 +381,7 @@ fn group_live_with_scan(proc_root: &Path, pid: libc::pid_t, scan: &mut LivenessS
     if !group_exists(pid) {
         return false;
     }
-    let leader_stat = proc_read_to_string(&proc_root.join(pid.to_string()).join("stat"));
+    let leader_stat = proc_read(&proc_root.join(pid.to_string()).join("stat"));
     if let Ok(stat) = &leader_stat
         && proc_stat_is_live(stat).is_some_and(|live| live)
     {
@@ -392,16 +392,16 @@ fn group_live_with_scan(proc_root: &Path, pid: libc::pid_t, scan: &mut LivenessS
 
 #[cfg(target_os = "linux")]
 fn proc_stat_live_in_session_group(
-    stat: &str,
+    stat: &[u8],
     pid: libc::pid_t,
     session: libc::pid_t,
 ) -> Option<bool> {
-    let (_, rest) = stat.rsplit_once(')')?;
-    let mut fields = rest.split_whitespace();
-    let state = *fields.next()?.as_bytes().first()?;
+    let rest = stat.rsplit(|byte| *byte == b')').next()?;
+    let mut fields = rest.split(u8::is_ascii_whitespace).filter(|field| !field.is_empty());
+    let state = *fields.next()?.first()?;
     let _ppid = fields.next()?;
-    let pgrp: libc::pid_t = fields.next()?.parse().ok()?;
-    let member_session: libc::pid_t = fields.next()?.parse().ok()?;
+    let pgrp: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    let member_session: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
     Some(state != b'Z' && state != b'X' && pgrp == pid && member_session == session)
 }
 
@@ -420,7 +420,7 @@ fn group_confirmed_in(proc_root: &Path, pid: libc::pid_t, session: libc::pid_t) 
             .to_str()
             .is_some_and(|name| name.parse::<libc::pid_t>().is_ok());
         numeric
-            && proc_read_to_string(&entry.path().join("stat")).is_ok_and(|stat| {
+            && proc_read(&entry.path().join("stat")).is_ok_and(|stat| {
                 proc_stat_live_in_session_group(&stat, pid, session) == Some(true)
             })
     })
@@ -579,12 +579,27 @@ fn macos_process_status_is_live(status: u32) -> bool {
     status != libc::SZOMB
 }
 
-/// `from + span`, saturating at a far-future instant instead of panicking when
-/// a caller passes an effectively unbounded span such as `Duration::MAX`.
-fn deadline_after(from: Instant, span: Duration) -> Instant {
-    from.checked_add(span)
-        .or_else(|| from.checked_add(Duration::from_secs(100 * 365 * 24 * 3600)))
-        .unwrap_or(from)
+#[derive(Clone, Copy)]
+struct PhaseDeadline {
+    started: Instant,
+    span: Duration,
+}
+
+impl PhaseDeadline {
+    fn from_now(span: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            span,
+        }
+    }
+
+    fn expired(self) -> bool {
+        self.started.elapsed() >= self.span
+    }
+
+    fn remaining(self) -> Duration {
+        self.span.saturating_sub(self.started.elapsed())
+    }
 }
 
 fn wait_leader(child: &mut Child) -> Leader {
@@ -608,7 +623,7 @@ fn wait_leader(child: &mut Child) -> Leader {
 ///   re-confirms the group first.
 /// - Reaping impossible (`waitid`/`waitpid` fails, i.e. the leader is not our
 ///   waitable child): the cached global `/proc` scan answers instead, as it
-///   does for [`group_has_live_members`].
+///   does for `group_has_live_members`.
 ///
 /// macOS keeps the leader pinned and uses libproc to ignore zombie-only
 /// membership; other non-Linux Unix targets keep the leader pinned and use
@@ -762,30 +777,44 @@ fn nap(pipes: &mut Pipes<'_>, backoff: Duration) -> io::Result<()> {
     Ok(())
 }
 
+struct WaitEmpty {
+    empty: bool,
+    output_limit: Option<Which>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wait_empty(
     guard: &mut Guard,
     child: &mut Child,
-    deadline: Instant,
+    deadline: PhaseDeadline,
     pipes: &mut Pipes<'_>,
     out: &mut Accumulator,
     err: &mut Accumulator,
     backoff: &mut Duration,
     liveness: &mut LivenessScan,
-) -> io::Result<bool> {
+) -> io::Result<WaitEmpty> {
+    let mut output_limit = None;
     loop {
         if !own_group_live(guard, child, liveness) {
-            return Ok(true);
+            return Ok(WaitEmpty {
+                empty: true,
+                output_limit,
+            });
         }
-        if Instant::now() >= deadline {
-            return Ok(false);
+        if deadline.expired() {
+            return Ok(WaitEmpty {
+                empty: false,
+                output_limit,
+            });
         }
         let before = out.capture.total.saturating_add(err.capture.total);
-        drain(pipes, out, err)?;
+        if let Some(which) = drain(pipes, out, err)? {
+            output_limit.get_or_insert(which);
+        }
         if out.capture.total.saturating_add(err.capture.total) > before {
             *backoff = POLL_INTERVAL;
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.remaining();
         nap(pipes, (*backoff).min(remaining))?;
         *backoff = crate::next_backoff(*backoff, remaining);
     }
@@ -829,11 +858,13 @@ fn reap_after(
             Err(error) => Leader::ReapFailed(error),
         };
     }
-    let deadline = deadline_after(Instant::now(), kill_settle);
+    let deadline = PhaseDeadline::from_now(kill_settle);
     loop {
         match leader_exited(pid) {
             Ok(true) => return wait_leader(child),
-            Ok(false) if Instant::now() < deadline => std::thread::sleep(POLL_INTERVAL),
+            Ok(false) if !deadline.expired() => {
+                std::thread::sleep(POLL_INTERVAL.min(deadline.remaining()))
+            }
             Ok(false) => return detach(child),
             Err(error) => return Leader::ReapFailed(error),
         }
@@ -1032,7 +1063,10 @@ fn run_inner(
         );
     }
     let start = Instant::now();
-    let deadline = deadline_after(start, limits.timeout);
+    let deadline = PhaseDeadline {
+        started: start,
+        span: limits.timeout,
+    };
     let mut out = Accumulator {
         capture: Capture::default(),
         stream: limits.stdout,
@@ -1069,9 +1103,10 @@ fn run_inner(
                         Ok(None) | Err(_) => End::LeaderExited,
                     };
                 }
-                let quiesce = limits.quiesce_after_leader.map_or(deadline, |span| {
-                    deadline.min(deadline_after(Instant::now(), span))
-                });
+                let quiesce_span = limits
+                    .quiesce_after_leader
+                    .map_or(deadline.remaining(), |span| deadline.remaining().min(span));
+                let quiesce = PhaseDeadline::from_now(quiesce_span);
                 let quiesce_end = loop {
                     if cancel.load(Ordering::Acquire) {
                         break End::Cancelled;
@@ -1088,10 +1123,10 @@ fn run_inner(
                     if out.capture.total.saturating_add(err.capture.total) > before {
                         backoff = POLL_INTERVAL;
                     }
-                    if Instant::now() >= quiesce {
+                    if quiesce.expired() {
                         break End::LeaderExited;
                     }
-                    let remaining = quiesce.saturating_duration_since(Instant::now());
+                    let remaining = quiesce.remaining();
                     if let Err(_error) = nap(&mut pipes, backoff.min(remaining)) {}
                     backoff = crate::next_backoff(backoff, remaining);
                 };
@@ -1100,7 +1135,7 @@ fn run_inner(
             Ok(false) => {}
             Err(error) => break End::Supervise(error),
         }
-        if Instant::now() >= deadline {
+        if deadline.expired() {
             break End::TimedOut;
         }
         let before = out.capture.total.saturating_add(err.capture.total);
@@ -1115,15 +1150,16 @@ fn run_inner(
         // resets the clock before it can expire.
         let idle_deadline = limits
             .idle_output
-            .and_then(|span| last_output.checked_add(span));
-        if idle_deadline.is_some_and(|idle| Instant::now() >= idle) {
+            .map(|span| span.saturating_sub(last_output.elapsed()));
+        if idle_deadline.is_some_and(|remaining| remaining.is_zero()) {
             idle_expired = true;
             break End::TimedOut;
         }
         // The nap wakes for whichever bound comes first; the timeout check
         // above still runs first.
-        let wake = idle_deadline.map_or(deadline, |idle| deadline.min(idle));
-        let remaining = wake.saturating_duration_since(Instant::now());
+        let remaining = idle_deadline.map_or(deadline.remaining(), |idle| {
+            deadline.remaining().min(idle)
+        });
         if let Err(_error) = nap(&mut pipes, backoff.min(remaining)) {}
         backoff = crate::next_backoff(backoff, remaining);
     };
@@ -1137,32 +1173,47 @@ fn run_inner(
             match wait_empty(
                 &mut guard,
                 &mut child,
-                deadline_after(Instant::now(), limits.term_grace),
+                PhaseDeadline::from_now(limits.term_grace),
                 &mut pipes,
                 &mut out,
                 &mut err,
                 &mut backoff,
                 &mut liveness,
             ) {
-                Ok(true) => group = GroupState::Terminated,
-                Ok(false) => {}
+                Ok(wait) => {
+                    if let Some(which) = wait.output_limit {
+                        end = End::OutputLimit(which);
+                    }
+                    if wait.empty {
+                        group = GroupState::Terminated;
+                    }
+                }
                 Err(_error) => {}
             }
         }
         if group != GroupState::Terminated {
             signal_group(&guard, Signal::SIGKILL);
-            group = match wait_empty(
+            let wait = wait_empty(
                 &mut guard,
                 &mut child,
-                deadline_after(Instant::now(), limits.kill_settle),
+                PhaseDeadline::from_now(limits.kill_settle),
                 &mut pipes,
                 &mut out,
                 &mut err,
                 &mut backoff,
                 &mut liveness,
-            ) {
-                Ok(true) => GroupState::Terminated,
-                Ok(false) => GroupState::Survivors,
+            );
+            group = match wait {
+                Ok(wait) => {
+                    if let Some(which) = wait.output_limit {
+                        end = End::OutputLimit(which);
+                    }
+                    if wait.empty {
+                        GroupState::Terminated
+                    } else {
+                        GroupState::Survivors
+                    }
+                }
                 Err(_error) => GroupState::Survivors,
             };
         }
@@ -1181,14 +1232,18 @@ fn run_inner(
                 match wait_empty(
                     &mut guard,
                     &mut child,
-                    deadline_after(Instant::now(), limits.term_grace),
+                    PhaseDeadline::from_now(limits.term_grace),
                     &mut pipes,
                     &mut out,
                     &mut err,
                     &mut backoff,
                     &mut liveness,
                 ) {
-                    Ok(_) => {}
+                    Ok(wait) => {
+                        if let Some(which) = wait.output_limit {
+                            end = End::OutputLimit(which);
+                        }
+                    }
                     Err(_error) => {}
                 }
             }
@@ -1196,15 +1251,23 @@ fn run_inner(
             match wait_empty(
                 &mut guard,
                 &mut child,
-                deadline_after(Instant::now(), limits.kill_settle),
+                PhaseDeadline::from_now(limits.kill_settle),
                 &mut pipes,
                 &mut out,
                 &mut err,
                 &mut backoff,
                 &mut liveness,
             ) {
-                Ok(false) => group = GroupState::Survivors,
-                Ok(true) => group = GroupState::Terminated,
+                Ok(wait) => {
+                    if let Some(which) = wait.output_limit {
+                        end = End::OutputLimit(which);
+                    }
+                    group = if wait.empty {
+                        GroupState::Terminated
+                    } else {
+                        GroupState::Survivors
+                    };
+                }
                 Err(_error) => group = GroupState::Survivors,
             }
         }
@@ -1220,14 +1283,14 @@ fn run_inner(
     // or be recycled. Disarm before the reader-grace drain, so a consumer panic
     // there cannot SIGKILL a detached group or waitpid a reused pid.
     guard.disarm();
-    let grace_end = deadline_after(Instant::now(), limits.reader_grace);
-    while (pipes.out_open || pipes.err_open) && Instant::now() < grace_end {
+    let grace_end = PhaseDeadline::from_now(limits.reader_grace);
+    while (pipes.out_open || pipes.err_open) && !grace_end.expired() {
         match drain(&mut pipes, &mut out, &mut err) {
             Ok(Some(which)) => end = End::OutputLimit(which),
             Ok(None) => {}
             Err(_error) => {}
         }
-        let remaining = grace_end.saturating_duration_since(Instant::now());
+        let remaining = grace_end.remaining();
         if let Err(_error) = nap(&mut pipes, BACKOFF_CAP.min(remaining)) {}
     }
     match drain(&mut pipes, &mut out, &mut err) {
@@ -1310,6 +1373,11 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn fake_proc_process(root: &Path, pid: libc::pid_t, stat: &str, children: &str) {
+        fake_proc_process_bytes(root, pid, stat.as_bytes(), children);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fake_proc_process_bytes(root: &Path, pid: libc::pid_t, stat: &[u8], children: &str) {
         let task = root
             .join(pid.to_string())
             .join("task")
@@ -1365,10 +1433,14 @@ mod tests {
     #[test]
     fn liveness_stat_parser_accepts_spaces_parentheses_and_rejects_truncated() {
         assert_eq!(
-            proc_stat_state_pgrp("9 (name with ) spaces) S 1 9 0"),
+            proc_stat_state_pgrp(b"9 (name with ) spaces) S 1 9 0"),
             Some((b'S', 9))
         );
-        assert_eq!(proc_stat_state_pgrp("9 (truncated) S"), None);
+        assert_eq!(proc_stat_state_pgrp(b"9 (truncated) S"), None);
+        assert_eq!(
+            proc_stat_state_pgrp(b"9 (non-utf8 \xff name) S 1 9 0"),
+            Some((b'S', 9))
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1428,15 +1500,17 @@ mod tests {
 
     #[test]
     fn unbounded_durations_do_not_overflow_instant_arithmetic() {
-        // `Instant + Duration::MAX` panics; every span in Limits must saturate.
+        // This exits without an orphan, so the huge quiesce span cannot depend
+        // on an init process reaping a zombie before the test can finish.
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", "echo hi; sleep 0.2 & exit 0"]);
+        cmd.args(["-c", "echo hi; exit 0"]);
+        let started = Instant::now();
         let result = run(
             &mut cmd,
             &Limits {
                 stdout: Stream::Tail { cap: 64 },
                 quiesce_after_leader: Some(Duration::MAX),
-                term_grace: Duration::from_millis(20),
+                term_grace: Duration::MAX,
                 kill_settle: Duration::MAX,
                 reader_grace: Duration::MAX,
                 ..Limits::silent(Duration::MAX)
@@ -1444,7 +1518,59 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert!(matches!(&result.end, End::LeaderExited), "{:?}", result.end);
+        assert_eq!(result.group, GroupState::Drained);
         assert_eq!(result.stdout.bytes, b"hi\n");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn phase_deadline_preserves_spans_larger_than_instant_addition() {
+        let two_hundred_years = Duration::from_secs(200 * 365 * 24 * 60 * 60);
+        let long = PhaseDeadline::from_now(two_hundred_years);
+        assert!(long.remaining() >= two_hundred_years - Duration::from_secs(1));
+
+        let maximum = PhaseDeadline::from_now(Duration::MAX);
+        assert!(maximum.remaining() >= Duration::from_secs(100 * 365 * 24 * 60 * 60));
+    }
+
+    #[test]
+    fn timeout_term_grace_and_kill_settle_are_bounded() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "trap '' TERM; exec sleep 30"]);
+        let started = Instant::now();
+        let result = run(
+            &mut cmd,
+            &Limits {
+                term_grace: Duration::from_millis(120),
+                kill_settle: Duration::from_millis(500),
+                ..limits(Duration::from_millis(60))
+            },
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(&result.end, End::TimedOut));
+        assert_eq!(result.group, GroupState::Terminated);
+        assert!(started.elapsed() >= Duration::from_millis(140));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn reap_after_waits_for_its_configured_settle_span() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").process_group(0);
+        let mut child = cmd.spawn().unwrap();
+        let mut guard = Guard {
+            pid: child.id() as libc::pid_t,
+            active: true,
+            reaped: None,
+        };
+        let started = Instant::now();
+        let leader = reap_after(&mut child, &mut guard, Duration::from_millis(100), true);
+        let elapsed = started.elapsed();
+        assert!(matches!(leader, Leader::Detached));
+        assert!(elapsed >= Duration::from_millis(80));
+        assert!(elapsed < Duration::from_secs(2));
+        guard.disarm();
+        send_group_signal(guard.pid, Signal::SIGKILL);
     }
 
     #[test]
@@ -1697,6 +1823,15 @@ mod tests {
         let zombies = tempfile::tempdir().unwrap();
         fake_proc_process(zombies.path(), 401, &fake_proc_stat(401, 'Z', pid), "");
         assert!(!group_confirmed_in(zombies.path(), pid, 0), "zombie member");
+
+        let non_utf8 = tempfile::tempdir().unwrap();
+        fake_proc_process_bytes(
+            non_utf8.path(),
+            401,
+            b"401 (member-\xff-name) S 1 400 0",
+            "",
+        );
+        assert!(group_confirmed_in(non_utf8.path(), pid, 0));
     }
 
     #[test]
@@ -1792,6 +1927,41 @@ mod tests {
         assert!(matches!(&result.end, End::OutputLimit(Which::Stdout)));
         assert_eq!(result.group, GroupState::Terminated);
         assert!(result.stdout.bytes.len() <= 1024);
+    }
+
+    #[test]
+    fn head_or_fail_overflow_during_term_grace_is_preserved() {
+        let dir = Scripts::new();
+        let ready = dir.path().join("term-child-ready");
+        let script = dir.write(
+            "term-overflow.sh",
+            &format!(
+                "(trap '' TERM; : > '{}'; sleep 0.03; head -c 128 /dev/zero; sleep 30) &\n\
+                 while [ ! -e '{}' ]; do :; done\n\
+                 exit 0\n",
+                ready.display(),
+                ready.display()
+            ),
+        );
+        let configured = Limits {
+            stdout: Stream::HeadOrFail { cap: 16 },
+            stderr: Stream::Null,
+            quiesce_after_leader: Some(Duration::ZERO),
+            term_grace: Duration::from_millis(300),
+            kill_settle: Duration::from_millis(500),
+            ..limits(Duration::from_secs(2))
+        };
+        let started = Instant::now();
+        let result = run(&mut command(&script), &configured, &AtomicBool::new(false));
+        assert!(
+            matches!(&result.end, End::OutputLimit(Which::Stdout)),
+            "end {:?}",
+            result.end
+        );
+        assert_eq!(result.stdout.bytes.len(), 16);
+        assert!(result.stdout.truncated);
+        assert_eq!(result.stdout.total, 128);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
