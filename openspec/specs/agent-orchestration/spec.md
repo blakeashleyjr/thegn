@@ -158,6 +158,18 @@ supervisor closes it — exiting is not the same as being reconciled.
 - **THEN** the row reports as live, so nothing closes work that may still be
   running
 
+#### Scenario: An unobservable handoff stays active for retry
+
+- **WHEN** a worker has a durable exit stamp but an artifact-specific Git
+  probe fails, or HEAD/artifact observations change while the reap facts are
+  collected
+- **THEN** `dispatch reap --apply` leaves the row active and periodic daemon
+  reconciliation does not park it; both may fail or park the row only after a
+  stable observation confirms that the artifact is absent, untracked, or
+  modified relative to HEAD
+- **AND** the row continues occupying its stage slot until a later reap pass
+  can establish the artifact state or a supervisor reconciles it
+
 ### Requirement: Creating a dispatch is one atomic, checkable step
 
 thegn SHALL offer a claim operation that decides whether a dispatch may be
