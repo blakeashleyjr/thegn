@@ -345,9 +345,11 @@ impl AutomationStore for Db {
         // about to open a lane with no dispatch or autopilot row yet: it holds
         // a lane slot.
         let lanes_in_flight: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM automation_runs \
-             WHERE action_cap IN ('pipeline.start','autopilot.run') AND outcome = 'started' \
-               AND COALESCE(autonomy,'') <> 'propose' AND started_at >= ?1",
+            &format!(
+                "SELECT COUNT(*) FROM automation_runs \
+                 WHERE action_cap IN ('pipeline.start','autopilot.run') AND outcome = 'started' \
+                   AND NOT {PROPOSE_ONLY} AND started_at >= ?1"
+            ),
             params![since_secs],
             |row| row.get(0),
         )?;
@@ -363,7 +365,7 @@ impl AutomationStore for Db {
                 "SELECT COUNT(*) FROM automation_runs \
                  WHERE action_cap IN ({}) \
                    AND outcome IN ('started','succeeded','failed','timed_out') \
-                   AND COALESCE(autonomy,'') <> 'propose' AND started_at >= ?1",
+                   AND NOT {PROPOSE_ONLY} AND started_at >= ?1",
                 sql_list(&SPAWN_CAPS)
             ),
             params![since_secs],
@@ -434,6 +436,12 @@ fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationRunRow> {
 /// holds, as stored tokens. Pinned against `is_active` by a test.
 pub(crate) const ACTIVE_DISPATCH_TOKENS: [&str; 5] =
     ["queued", "spawning", "running", "waiting_human", "pr_open"];
+
+/// SQL predicate for the one run shape that is not a spawn: a
+/// `pipeline.start` at `propose` stores a proposal and starts nothing. Every
+/// other spawn cap (`sessions.open`, `lead.wake`, `autopilot.run`) ignores the
+/// autonomy ceiling and spawns at `propose` too, so it must still count.
+const PROPOSE_ONLY: &str = "(action_cap = 'pipeline.start' AND COALESCE(autonomy,'') = 'propose')";
 
 /// The automation actions whose succeeded runs count as spawns (6e). A Lead
 /// manual open is recorded as `sessions.open` (`rule_id = "lead:manual"`);
@@ -774,6 +782,14 @@ mod tests {
                 false,
             ),
             ("pipeline.start", "failed", Some("review"), now - 60, true),
+            // Only pipeline.start is free at propose: a session cap spawns.
+            (
+                "sessions.open",
+                "succeeded",
+                Some("propose"),
+                now - 60,
+                true,
+            ),
             ("sessions.open", "timed_out", None, now - 60, true),
             ("notify.push", "succeeded", None, now - 60, false),
             ("sessions.open", "succeeded", None, now - 86_401, false),
@@ -788,9 +804,9 @@ mod tests {
         }
         let usage = db.automation_budget_usage(now_ms).unwrap();
         assert_eq!(usage.active_lanes, 2, "THE-1 and THE-2");
-        // 5 counted runs + 2 parent-linked advances inside 24 h.
-        assert_eq!(counted, 5);
-        assert_eq!(usage.spawns_24h, 7);
+        // 6 counted runs + 2 parent-linked advances inside 24 h.
+        assert_eq!(counted, 6);
+        assert_eq!(usage.spawns_24h, 8);
     }
 
     #[test]

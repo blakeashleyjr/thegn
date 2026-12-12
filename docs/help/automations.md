@@ -259,8 +259,9 @@ max_spawns_per_day = 12   # automation spawns in a rolling 24 h window
   `pipeline.start` run still in flight. Manual dispatches never count; autopilot runs and the Lead's manual spawns do.
 - A spawn is a `pipeline.start`, `sessions.open`, `lead.wake` or `autopilot.run` run that
   succeeded, failed, timed out or is still in flight (a failed or timed-out
-  run may still have started something; a `propose` start is not a spawn: it
-  starts nothing), plus each stage the executor advances an automation lane
+  run may still have started something; a `pipeline.start` at `propose` is
+  not a spawn: it starts nothing. The other actions open a session at any
+  autonomy, so they count at `propose` too), plus each stage the executor advances an automation lane
   to. Several rules firing on one event share the budget: each takes a slot
   in turn, and the ones past the limit are skipped. Audit pruning never drops
   a spawn inside the 24 h window.
