@@ -101,16 +101,22 @@ Every top-level scalar key and every `section.key` one level deep SHALL either h
 `thegn config validate` SHALL strict-check every configuration layer it can
 locate — the main file, the active profile overlay, and (when run inside a
 repository or given `--repo <path>`) the repo `.thegn.*` overlay in whichever
-of its supported formats it is written — reporting every key present in a
-document but absent from that layer's schema as `path: unknown key`, with a
-nearest-key hint when one is within two edits. Type failures MUST name the
-dotted key and expected/actual type. Every problem MUST be prefixed with the
-file that carries it. Map-valued tables accept any name; legacy sections the
-loader already warns about are not double-reported; an absent layer is
-skipped without comment. The exit code MUST be non-zero when any layer has a
-problem. Syntax diagnostics MUST identify their source format. Lenient load
-MUST keep dropping unknown keys with at most a warning, but a failure to
-deserialize the remaining configuration MUST still be reported as an error.
+of its supported formats it is written — reporting every genuine key absent
+from that layer's schema as `path: unknown key`, with a nearest-key hint when
+one is within two edits. A marker appearing inside an enum or other value
+diagnostic MUST NOT change that diagnostic's classification. Type failures
+MUST name the dotted key and expected/actual type. Every problem MUST be
+prefixed with the file that carries it. Map-valued tables accept any name;
+legacy sections the loader already warns about are not double-reported; an
+absent layer is skipped without comment. The exit code MUST be non-zero when
+any layer has a problem. Syntax diagnostics MUST identify their source
+format. Lenient load MUST keep dropping unknown keys with at most a warning,
+but a failure to deserialize the remaining configuration MUST still be
+reported as an error. The declared `metrics` serde aliases SHALL be accepted
+in trusted layers and compose as their canonical fields. Non-finite display
+floats in trusted layers SHALL be retained with warnings, while non-finite
+duration values and literal null for required numeric fields SHALL be
+rejected.
 
 #### Scenario: Typo'd key
 
@@ -141,6 +147,27 @@ deserialize the remaining configuration MUST still be reported as an error.
   key and `[stats] battery_warn = 256`
 - **THEN** validation warns about the unknown key and reports the deserialization
   failure as an error
+
+#### Scenario: Metrics aliases compose in trusted layers
+
+- **WHEN** the base file uses `metrics.interval-secs` and
+  `metrics.max-body-bytes` and the selected profile uses `metrics.timeout-ms`
+- **THEN** admission applies their values to the canonical metrics fields
+  without treating a serialized default and alias as duplicate fields
+
+#### Scenario: Non-finite display floats are retained with warnings
+
+- **WHEN** trusted layers set `media.volume_step` or an entry in
+  `stats.refresh_rates` to a non-finite float
+- **THEN** admission retains the effective value and reports a warning for
+  that display setting
+- **AND** a non-finite duration remains an admission error
+
+#### Scenario: Literal null is invalid for required numeric fields
+
+- **WHEN** a JSON or YAML repo overlay sets
+  `notifications.sound.volume` to `null`
+- **THEN** validation reports a numeric type error for that field
 
 ### Requirement: The home-manager module derives from the schema
 

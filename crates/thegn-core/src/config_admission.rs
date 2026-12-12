@@ -965,8 +965,10 @@ fn parse_layer(
         .map_err(|_| layer_error(layer, ConfigAdmissionError::ParseInvalid))?;
     config_budget::check_toml_value(&raw)
         .map_err(|_| layer_error(layer, ConfigAdmissionError::Oversized))?;
-    let json = serde_json::to_value(raw)
+    let mut json = serde_json::to_value(&raw)
         .map_err(|_| layer_error(layer, ConfigAdmissionError::ParseInvalid))?;
+    normalize_metrics_aliases(&mut json);
+    replace_non_finite_display_values(&mut json, &raw);
     // One shared config.toml is read by builds of different ages: an unknown
     // key in a security-relevant table refuses (an ignored policy key can
     // mean policy silently not applied), everywhere else it is an ignorable
@@ -1026,9 +1028,135 @@ fn parse_layer(
 }
 
 fn apply_layer_overlay(cfg: &mut Config, normalized: &str) -> Result<(), ConfigAdmissionError> {
-    let value: serde_json::Value =
+    let raw: toml::Value =
         toml::from_str(normalized).map_err(|_| ConfigAdmissionError::ParseInvalid)?;
-    crate::config::apply_json_overlay(cfg, value).map_err(|_| ConfigAdmissionError::SchemaInvalid)
+    let mut value = serde_json::to_value(&raw).map_err(|_| ConfigAdmissionError::ParseInvalid)?;
+    normalize_metrics_aliases(&mut value);
+    replace_non_finite_display_values(&mut value, &raw);
+    crate::config::apply_json_overlay(cfg, value).map_err(|_| ConfigAdmissionError::SchemaInvalid)?;
+    restore_non_finite_display_values(cfg, &raw);
+    Ok(())
+}
+
+fn normalize_metrics_aliases(value: &mut serde_json::Value) {
+    let Some(metrics) = value.get_mut("metrics").and_then(serde_json::Value::as_object_mut) else {
+        return;
+    };
+    for (alias, canonical) in [
+        ("interval-secs", "interval_secs"),
+        ("timeout-ms", "timeout_ms"),
+        ("max-body-bytes", "max_body_bytes"),
+    ] {
+        if let Some(value) = metrics.remove(alias) {
+            metrics.entry(canonical).or_insert(value);
+        }
+    }
+}
+
+pub(crate) fn replace_non_finite_display_values(
+    value: &mut serde_json::Value,
+    raw: &toml::Value,
+) {
+    let Some(object) = value.as_object_mut() else { return };
+    let Some(raw_object) = raw.as_table() else { return };
+    for (section, fields) in [
+        ("media", &["volume_step"][..]),
+        ("usage", &["warn_percent", "crit_percent"][..]),
+        ("activity", &["cpu_percent", "runaway_core_fraction"][..]),
+    ] {
+        for field in fields {
+            if raw_object
+                .get(section)
+                .and_then(toml::Value::as_table)
+                .and_then(|table| table.get(*field))
+                .and_then(toml::Value::as_float)
+                .is_some_and(|number| !number.is_finite())
+                && let Some(json) = object
+                    .get_mut(section)
+                    .and_then(serde_json::Value::as_object_mut)
+                    .and_then(|table| table.get_mut(*field))
+            {
+                *json = serde_json::json!(0.0);
+            }
+        }
+    }
+    if let (Some(raw_rates), Some(json_rates)) = (
+        raw_object
+            .get("stats")
+            .and_then(toml::Value::as_table)
+            .and_then(|table| table.get("refresh_rates"))
+            .and_then(toml::Value::as_array),
+        object
+            .get_mut("stats")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|table| table.get_mut("refresh_rates"))
+            .and_then(serde_json::Value::as_array_mut),
+    ) {
+        for (raw, json) in raw_rates.iter().zip(json_rates) {
+            if raw.as_float().is_some_and(|number| !number.is_finite()) {
+                *json = serde_json::json!(0.0);
+            }
+        }
+    }
+}
+
+fn restore_non_finite_display_values(cfg: &mut Config, raw: &toml::Value) {
+    let Some(root) = raw.as_table() else { return };
+    if let Some(value) = root
+        .get("media")
+        .and_then(toml::Value::as_table)
+        .and_then(|table| table.get("volume_step"))
+        .and_then(toml::Value::as_float)
+        .filter(|number| !number.is_finite())
+    {
+        cfg.media.volume_step = value;
+    }
+    if let Some(usage) = root.get("usage").and_then(toml::Value::as_table) {
+        if let Some(value) = usage
+            .get("warn_percent")
+            .and_then(toml::Value::as_float)
+            .filter(|number| !number.is_finite())
+        {
+            cfg.usage.warn_percent = value as f32;
+        }
+        if let Some(value) = usage
+            .get("crit_percent")
+            .and_then(toml::Value::as_float)
+            .filter(|number| !number.is_finite())
+        {
+            cfg.usage.crit_percent = value as f32;
+        }
+    }
+    if let Some(activity) = root.get("activity").and_then(toml::Value::as_table) {
+        if let Some(value) = activity
+            .get("cpu_percent")
+            .and_then(toml::Value::as_float)
+            .filter(|number| !number.is_finite())
+        {
+            cfg.activity.cpu_percent = value;
+        }
+        if let Some(value) = activity
+            .get("runaway_core_fraction")
+            .and_then(toml::Value::as_float)
+            .filter(|number| !number.is_finite())
+        {
+            cfg.activity.runaway_core_fraction = value;
+        }
+    }
+    if let Some(values) = root
+        .get("stats")
+        .and_then(toml::Value::as_table)
+        .and_then(|table| table.get("refresh_rates"))
+        .and_then(toml::Value::as_array)
+    {
+        for (index, value) in values.iter().enumerate() {
+            if let Some(number) = value.as_float().filter(|number| !number.is_finite())
+                && let Some(value) = cfg.stats.refresh_rates.get_mut(index)
+            {
+                *value = number;
+            }
+        }
+    }
 }
 
 fn layer_error(layer: LayerKind, error: ConfigAdmissionError) -> ConfigAdmissionError {

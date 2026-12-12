@@ -275,6 +275,40 @@ pub(crate) fn split_unknown_keys(
     (errors, warnings)
 }
 
+fn split_classified_unknown_keys(
+    messages: Vec<String>,
+    unknown_keys: &[String],
+    policy: UnknownKeys,
+) -> (Vec<String>, Vec<String>) {
+    if policy == UnknownKeys::Reject {
+        return (messages, Vec::new());
+    }
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    for message in messages {
+        if !unknown_keys.contains(&message) {
+            errors.push(message);
+            continue;
+        }
+        let (path, hint) = message
+            .split_once(UNKNOWN_KEY)
+            .map(|(path, tail)| {
+                let hint = tail
+                    .split_once(HINT_PREFIX)
+                    .and_then(|(_, rest)| rest.split_once('`'))
+                    .map(|(hint, _)| hint);
+                (path, hint)
+            })
+            .unwrap_or((&message, None));
+        if unknown_key_refuses(path, hint) {
+            errors.push(message);
+        } else {
+            warnings.push(format!("{message} (ignored by this build)"));
+        }
+    }
+    (errors, warnings)
+}
+
 /// Validate the same normalized document that runtime loading accepts, retaining
 /// advisory compatibility diagnostics separately from actual admission errors.
 /// Canonical/legacy collisions remain warnings: normalization deliberately
@@ -328,7 +362,9 @@ pub fn validate_diagnostics_with_policy(
             message: locate_compat_diagnostic(body, message.clone()),
         })
         .collect();
-    let (errors, ignorable) = split_unknown_keys(validate_normalized(&normalized.body), policy);
+    let (schema_errors, unknown_keys) = validate_normalized(&normalized.body);
+    let (errors, ignorable) =
+        split_classified_unknown_keys(schema_errors, &unknown_keys, policy);
     diagnostics.extend(ignorable.into_iter().map(|message| ValidationDiagnostic {
         severity: ValidationSeverity::Warning,
         message,
@@ -773,11 +809,11 @@ fn mount_exposure_warnings(
     crate::sandbox_runtime_escape::exposure_warnings(&labelled, runtime_dir, home)
 }
 
-fn validate_normalized(body: &str) -> Vec<String> {
+fn validate_normalized(body: &str) -> (Vec<String>, Vec<String>) {
     let mut errs = Vec::new();
-    let val: toml::Value = match toml::from_str(body) {
+    let raw: toml::Value = match toml::from_str(body) {
         Ok(v) => v,
-        Err(e) => return vec![format!("TOML syntax error: {e}")],
+        Err(e) => return (vec![format!("TOML syntax error: {e}")], Vec::new()),
     };
     // The wholesale check load_layered enforces: if the body fails to
     // deserialize into `Config`, the entire file is discarded for defaults.
@@ -792,15 +828,28 @@ fn validate_normalized(body: &str) -> Vec<String> {
             false
         }
     };
-    let val = serde_json::to_value(val).expect("TOML values are JSON-compatible");
+    let mut val = serde_json::to_value(&raw).expect("TOML values are JSON-compatible");
+    // JSON has no representation for TOML's non-finite floats. Replace only
+    // known warn-and-keep display floats for the shape walk; typed diagnostics
+    // below still see the original TOML values through `Config`.
+    crate::config_admission::replace_non_finite_display_values(&mut val, &raw);
     let root = config_schema();
     let before_schema = errs.len();
-    walk_object(&root.schema, root, &val, "", &mut errs, true);
+    let mut unknown_keys = Vec::new();
+    walk_object(
+        &root.schema,
+        root,
+        &val,
+        "",
+        &mut errs,
+        &mut unknown_keys,
+        true,
+    );
     if load_error {
         let schema_errors = &errs[before_schema..];
         let unknown_key_errors: Vec<String> = schema_errors
             .iter()
-            .filter(|message| message.contains(": unknown key"))
+            .filter(|message| unknown_keys.contains(message))
             .cloned()
             .collect();
         let type_errors: Vec<String> = schema_errors
@@ -819,7 +868,7 @@ fn validate_normalized(body: &str) -> Vec<String> {
             ));
         }
     }
-    errs
+    (errs, unknown_keys)
 }
 
 /// Existing typed checks in their original diagnostic order. Checked host
@@ -1297,10 +1346,8 @@ pub(crate) fn validate_config_schema_value(value: &serde_json::Value) -> Vec<Str
 pub(crate) fn validate_config_layer_schema_value(
     value: &serde_json::Value,
 ) -> (Vec<String>, Vec<String>) {
-    split_unknown_keys(
-        validate_schema_value_with_root(value, config_schema()),
-        UnknownKeys::RejectSecurityRelevant,
-    )
+    let (errors, unknown_keys) = validate_schema_value_with_root_classified(value, config_schema());
+    split_classified_unknown_keys(errors, &unknown_keys, UnknownKeys::RejectSecurityRelevant)
 }
 
 #[cfg(test)]
@@ -1346,9 +1393,25 @@ pub(crate) fn validate_schema_value_with_root(
     value: &serde_json::Value,
     root: &RootSchema,
 ) -> Vec<String> {
+    validate_schema_value_with_root_classified(value, root).0
+}
+
+fn validate_schema_value_with_root_classified(
+    value: &serde_json::Value,
+    root: &RootSchema,
+) -> (Vec<String>, Vec<String>) {
     let mut errs = Vec::new();
-    walk_object(&root.schema, root, value, "", &mut errs, true);
-    errs
+    let mut unknown_keys = Vec::new();
+    walk_object(
+        &root.schema,
+        root,
+        value,
+        "",
+        &mut errs,
+        &mut unknown_keys,
+        true,
+    );
+    (errs, unknown_keys)
 }
 
 /// Check every agent prompt/command template against the variables its surface
@@ -1543,13 +1606,14 @@ fn walk_schema(
     value: &serde_json::Value,
     path: &str,
     errs: &mut Vec<String>,
+    unknown_keys: &mut Vec<String>,
     check_types: bool,
 ) {
     // `Schema::Bool` (e.g. `additionalProperties: false`) constrains shape,
     // which the wholesale `Config` parse already enforces — nothing enum-shaped
     // to check.
     if let Schema::Object(obj) = schema {
-        walk_object(obj, root, value, path, errs, check_types);
+        walk_object(obj, root, value, path, errs, unknown_keys, check_types);
     }
 }
 
@@ -1560,12 +1624,13 @@ fn walk_object(
     value: &serde_json::Value,
     path: &str,
     errs: &mut Vec<String>,
+    unknown_keys: &mut Vec<String>,
     check_types: bool,
 ) {
     // Resolve `$ref` through the root's definitions.
     if let Some(reference) = &obj.reference {
         if let Some(def) = root.definitions.get(ref_name(reference)) {
-            walk_schema(def, root, value, path, errs, check_types);
+            walk_schema(def, root, value, path, errs, unknown_keys, check_types);
         }
         return;
     }
@@ -1575,13 +1640,13 @@ fn walk_object(
     // branch in isolation and accept the union as soon as one branch is clean.
     if let Some(sub) = &obj.subschemas {
         for s in sub.all_of.iter().flatten() {
-            walk_schema(s, root, value, path, errs, check_types);
+            walk_schema(s, root, value, path, errs, unknown_keys, check_types);
         }
         if let Some(branches) = &sub.any_of {
-            walk_union(branches, root, value, path, errs, check_types);
+            walk_union(branches, root, value, path, errs, unknown_keys, check_types);
         }
         if let Some(branches) = &sub.one_of {
-            walk_union(branches, root, value, path, errs, check_types);
+            walk_union(branches, root, value, path, errs, unknown_keys, check_types);
         }
     }
     // `sandbox.failover` and `env.<name>.failover` retain a legacy boolean
@@ -1589,15 +1654,8 @@ fn walk_object(
     // the enum's canonical string shape. Preserve that compatibility while
     // still type-checking every other schema node.
     let legacy_failover_bool = value.is_boolean() && path.rsplit('.').next() == Some("failover");
-    // TOML has no null: serde_json renders a parsed `nan` / `inf` float as
-    // null. Let it reach `check_number` (durations refuse non-finite values)
-    // and the typed range warnings instead of misreporting a type error.
-    let non_finite_float = value.is_null()
-        && expected_type(obj, value)
-            .is_some_and(|expected| expected.split(" or ").any(|kind| kind == "number"));
     if check_types
         && !legacy_failover_bool
-        && !non_finite_float
         && let Some(expected) = expected_type(obj, value)
         && !value_matches_type(value, &expected)
     {
@@ -1625,28 +1683,48 @@ fn walk_object(
                     let child_path = join_key(path, key);
                     // Serde field aliases (`metrics.interval-secs`) resolve to
                     // the canonical schema property, as the loader does.
-                    let property = crate::config_duration::duration_property_key(path, key);
+                    let property = schema_property_key(path, key);
                     if let Some(prop) = ov.properties.get(property) {
-                        walk_schema(prop, root, child, &child_path, errs, check_types);
+                        walk_schema(
+                            prop,
+                            root,
+                            child,
+                            &child_path,
+                            errs,
+                            unknown_keys,
+                            check_types,
+                        );
                     } else if path == "inbox" {
                         // `InboxConfig` denies unknown fields at deserialize
                         // time, but schemars exposes an open object here. Keep
                         // the security-relevant account root strict in the
                         // admitted-layer schema walk as well.
-                        errs.push(format!("{child_path}: unknown key"));
+                        let message = format!("{child_path}: unknown key");
+                        unknown_keys.push(message.clone());
+                        errs.push(message);
                     } else if let Some(additional) = &ov.additional_properties {
                         // Map tables: `[env.<name>]`, `[host.<name>]`, …
-                        walk_schema(additional, root, child, &child_path, errs, check_types);
+                        walk_schema(
+                            additional,
+                            root,
+                            child,
+                            &child_path,
+                            errs,
+                            unknown_keys,
+                            check_types,
+                        );
                     } else if !LEGACY_KEYS.contains(&child_path.as_str()) {
                         // Not in the schema: the lenient loader drops it
                         // silently (a typo'd key is the classic "my config
                         // does nothing" bug), so strict validation names it,
                         // with a nearest-key hint when one is close.
                         let hint = nearest_key(key, ov.properties.keys().map(String::as_str));
-                        errs.push(match hint {
+                        let message = match hint {
                             Some(h) => format!("{child_path}: unknown key (did you mean `{h}`?)"),
                             None => format!("{child_path}: unknown key"),
-                        });
+                        };
+                        unknown_keys.push(message.clone());
+                        errs.push(message);
                     }
                 }
             }
@@ -1662,12 +1740,22 @@ fn walk_object(
                         child,
                         &format!("{path}[{i}]"),
                         errs,
+                        unknown_keys,
                         check_types,
                     );
                 }
             }
         }
         _ => {}
+    }
+}
+
+fn schema_property_key<'a>(path: &str, key: &'a str) -> &'a str {
+    match (path, key) {
+        ("metrics", "interval-secs") => "interval_secs",
+        ("metrics", "timeout-ms") => "timeout_ms",
+        ("metrics", "max-body-bytes") => "max_body_bytes",
+        _ => crate::config_duration::duration_property_key(path, key),
     }
 }
 
@@ -1681,13 +1769,26 @@ fn walk_union(
     value: &serde_json::Value,
     path: &str,
     errs: &mut Vec<String>,
+    unknown_keys: &mut Vec<String>,
     check_types: bool,
 ) {
     let matched = branches.iter().any(|branch| match branch {
         Schema::Bool(allowed) => *allowed,
         Schema::Object(_) => {
             let mut branch_errs = Vec::new();
-            walk_schema(branch, root, value, path, &mut branch_errs, check_types);
+            let mut branch_unknown_keys = Vec::new();
+            walk_schema(
+                branch,
+                root,
+                value,
+                path,
+                &mut branch_errs,
+                &mut branch_unknown_keys,
+                check_types,
+            );
+            if branch_errs.is_empty() {
+                unknown_keys.extend(branch_unknown_keys);
+            }
             branch_errs.is_empty()
         }
     });
@@ -2437,6 +2538,7 @@ mod tests {
             &serde_json::json!(false),
             "value",
             &mut errs,
+            &mut Vec::new(),
             true,
         );
         assert_eq!(
@@ -2751,7 +2853,7 @@ template = "image:registry.example/dev:1"
         // `ui` is not security-relevant, so a REAL unknown key there is an
         // ignorable warning; an invalid enum value that merely contains the
         // marker text must not be mistaken for one and demoted.
-        let body = "[ui]\nsidebar_project_sort = \"a: unknown key\"\n";
+        let body = "[ui]\nsidebar_project_sort = \"a: unknown key (did you mean `zzz`?)\"\n";
         let diagnostics =
             validate_diagnostics_with_policy(body, UnknownKeys::RejectSecurityRelevant);
         assert!(
@@ -2766,6 +2868,18 @@ template = "image:registry.example/dev:1"
             !diagnostics
                 .iter()
                 .any(|d| d.message.contains("ignored by this build")),
+            "{diagnostics:?}"
+        );
+        let key_marker = "[ui]\n\"future: unknown key\" = true\n";
+        let diagnostics =
+            validate_diagnostics_with_policy(key_marker, UnknownKeys::RejectSecurityRelevant);
+        assert!(
+            diagnostics.iter().any(|d| d.severity == ValidationSeverity::Warning
+                && d.message.contains("future: unknown key: unknown key")),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics.iter().all(|d| d.severity != ValidationSeverity::Error),
             "{diagnostics:?}"
         );
         // The genuine unknown-key shapes keep their relaxed treatment.
@@ -2798,7 +2912,9 @@ template = "image:registry.example/dev:1"
                         && d.message.contains("finite numbers only")),
                 "{body:?}"
             );
-            let value = serde_json::to_value(toml::from_str::<toml::Value>(body).unwrap()).unwrap();
+            let raw = toml::from_str::<toml::Value>(body).unwrap();
+            let mut value = serde_json::to_value(&raw).unwrap();
+            crate::config_admission::replace_non_finite_display_values(&mut value, &raw);
             assert!(
                 validate_config_layer_schema_value(&value).0.is_empty(),
                 "{body:?} must not be refused by layer admission"
