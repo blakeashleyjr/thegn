@@ -292,7 +292,10 @@ struct InFlight;
 
 impl InFlight {
     fn claim() -> Option<Self> {
-        (!IN_FLIGHT.swap(true, Ordering::SeqCst)).then_some(Self)
+        IN_FLIGHT
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self)
     }
 }
 
@@ -1070,7 +1073,12 @@ fn publish_generation(
         verify_published(store, key, &manifest)?;
         Ok(manifest)
     })();
+    let occupied = publish
+        .as_ref()
+        .err()
+        .is_some_and(is_occupied_generation_error);
     if publish.is_err()
+        && !occupied
         && let Err(cleanup) = store.delete(key, &id)
     {
         tracing::debug!(
@@ -1081,6 +1089,13 @@ fn publish_generation(
         );
     }
     publish
+}
+
+fn is_occupied_generation_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<SnapshotAlreadyExists>().is_some()
+        || error
+            .chain()
+            .any(|cause| cause.to_string().contains("already exists"))
 }
 
 fn hex_sha256(data: &[u8]) -> String {
@@ -1428,10 +1443,14 @@ mod tests {
 
     impl SnapshotStore for ReadbackStore {
         fn put(&self, _key: &SnapshotKey, id: &str, name: &str, data: &[u8]) -> anyhow::Result<()> {
-            self.objects
+            let mut objects = self.objects
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(Self::object_key(id, name), data.to_vec());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let key = Self::object_key(id, name);
+            if objects.contains_key(&key) {
+                anyhow::bail!("snapshot object {key} already exists");
+            }
+            objects.insert(key, data.to_vec());
             Ok(())
         }
 
@@ -1652,6 +1671,39 @@ mod tests {
     }
 
     #[test]
+    fn occupied_generation_survives_publish_conflict() {
+        let key = readback_fixture(Tamper::None).1;
+        let store = ReadbackStore::new(Tamper::None);
+        let manifest = fixture_manifest(vec![ArtifactMeta {
+            name: "bundle".into(),
+            bytes: b"original-data".len() as u64,
+            sha256: hex_sha256(b"original-data"),
+        }]);
+        store
+            .put(&key, &manifest.id, "bundle", b"original-data")
+            .unwrap();
+        store.put_manifest(&key, &manifest).unwrap();
+
+        let error = publish_generation(&store, &key, &capture_artifacts(), fixture_manifest, |a| {
+            let data = if a.name == "bundle" {
+                b"bundle-bytes".to_vec()
+            } else {
+                b"patch-bytes".to_vec()
+            };
+            Ok((data, a.sha256.clone()))
+        })
+        .unwrap_err();
+
+        assert!(is_occupied_generation_error(&error));
+        let bundle_key = format!("{}/bundle", manifest.id);
+        assert_eq!(
+            store.objects.lock().unwrap().get(&bundle_key).map(Vec::as_slice),
+            Some(b"original-data".as_slice())
+        );
+        assert_eq!(store.manifests.lock().unwrap().get(&manifest.id), Some(&manifest));
+    }
+
+    #[test]
     fn successful_publish_keeps_every_artifact_and_the_manifest() {
         let key = readback_fixture(Tamper::None).1;
         let store = ReadbackStore::new(Tamper::None);
@@ -1678,6 +1730,7 @@ mod tests {
     fn a_panicking_cycle_releases_the_in_flight_claim() {
         let claim = InFlight::claim().expect("no cycle in flight in tests");
         assert!(InFlight::claim().is_none(), "the claim is exclusive");
+        assert!(InFlight::claim().is_none(), "a competing claim must not clear the claim");
         let worker = std::thread::spawn(move || {
             let _claim = claim;
             panic!("provider blew up mid-cycle");

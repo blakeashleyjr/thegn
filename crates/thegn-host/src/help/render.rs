@@ -46,9 +46,9 @@ fn seg_like(base: &Seg, text: &str) -> Seg {
 }
 
 /// `seg::take_cols` for the start of a row: never empty for non-empty
-/// text. A grapheme wider than the whole row is taken alone (the row overflows
-/// and `draw_line` truncates it) instead of yielding nothing, which would make
-/// every wrapping loop here spin forever.
+/// text. A grapheme wider than the whole row is taken alone; this is the only
+/// case where the returned row may exceed `width`, and `draw_line` truncates it.
+/// Taking it instead of yielding nothing keeps every wrapping loop progressing.
 fn take_row_cols(text: &str, width: usize) -> &str {
     let chunk = crate::seg::take_cols(text, width);
     if chunk.is_empty() {
@@ -1156,15 +1156,19 @@ mod tests {
         }
     }
 
-    /// Run `f` on a helper thread and fail (instead of hanging the suite) if it
-    /// does not finish promptly.
-    fn finishes<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(f()); // best-effort: test: the receiver may have timed out
-        });
-        rx.recv_timeout(std::time::Duration::from_secs(10))
-            .expect("render did not finish: a wrapping loop made no progress")
+    /// Check the progress primitive with a hard iteration bound before testing
+    /// callers that would otherwise loop forever if it returned an empty row.
+    fn assert_bounded_progress(text: &str, width: usize) {
+        let mut rest = text;
+        for _ in 0..text.len() {
+            if rest.is_empty() {
+                return;
+            }
+            let row = take_row_cols(rest, width);
+            assert!(!row.is_empty(), "wrapping made no progress at {rest:?}");
+            rest = &rest[row.len()..];
+        }
+        assert!(rest.is_empty(), "wrapping exceeded its byte-length bound");
     }
 
     /// A grapheme wider than the row used to make `take_cols` return "" at
@@ -1172,20 +1176,20 @@ mod tests {
     /// the render path.
     #[test]
     fn grapheme_wider_than_the_row_does_not_hang() {
-        assert_eq!(finishes(|| wrap_cols("你好", 1)), vec!["你", "好"]);
+        assert_bounded_progress("你好", 1);
+        assert_eq!(wrap_cols("你好", 1), vec!["你", "好"]);
 
-        let texts = finishes(|| {
-            let mut flow = Flow {
-                width: 1,
-                lines: Vec::new(),
-                links: Vec::new(),
-                headings: Vec::new(),
-            };
-            let mut atoms = Vec::new();
-            split_runs("你好 x", &seg(Tok::Slot(S::Text), ""), &mut atoms);
-            flow.flow(atoms, &[], &[], &[]);
-            flow.lines.iter().map(line_text).collect::<Vec<_>>()
-        });
+        assert_bounded_progress("你好 x", 1);
+        let mut flow = Flow {
+            width: 1,
+            lines: Vec::new(),
+            links: Vec::new(),
+            headings: Vec::new(),
+        };
+        let mut atoms = Vec::new();
+        split_runs("你好 x", &seg(Tok::Slot(S::Text), ""), &mut atoms);
+        flow.flow(atoms, &[], &[], &[]);
+        let texts: Vec<String> = flow.lines.iter().map(line_text).collect();
         assert_eq!(texts.concat(), "你好x", "no characters lost: {texts:?}");
 
         // Through the public entry point: a nested ordered item numbered 100+
@@ -1194,7 +1198,8 @@ mod tests {
         for _ in 0..100 {
             src.push_str("   1. 你\n");
         }
-        let page = finishes(move || render_page(&parse(&src), 8, None));
+        assert_bounded_progress("你", 1);
+        let page = render_page(&parse(&src), 8, None);
         assert!(
             page.lines.iter().any(|l| line_text(l).contains("100. 你")),
             "{:?}",
