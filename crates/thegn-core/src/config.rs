@@ -6758,14 +6758,21 @@ impl Config {
         // Config-shaped overlay) merges over the shared base, from the REAL
         // config home — `XDG_CONFIG_HOME` is deliberately NOT rerooted, so the
         // shared base still loads while the profile refines it. Below env/`--set`.
-        if let Some(pfile) = Self::profile_overlay_path(env)
-            && let Ok(Some(ps)) = read_tolerant_config_source(&pfile)
-            && let Err(e) = {
-                let _profile_source = crate::config_diagnostics::source(&pfile, &ps);
-                Self::apply_toml_overlay(&mut cfg, &ps)
+        if let Some(pfile) = Self::profile_overlay_path(env) {
+            // Only an absent profile file is optional. An existing one that
+            // cannot be read (a directory, FIFO, oversized, EACCES, invalid
+            // UTF-8) must say so rather than silently dropping the profile.
+            let applied = match read_tolerant_config_source(&pfile) {
+                Ok(Some(ps)) => {
+                    let _profile_source = crate::config_diagnostics::source(&pfile, &ps);
+                    Self::apply_toml_overlay(&mut cfg, &ps)
+                }
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = applied {
+                config_warn(&format!("profile config {}: {e}", pfile.display()));
             }
-        {
-            config_warn(&format!("profile config {}: {e}", pfile.display()));
         }
 
         let update_check_env = apply_env_duration_checked(&mut cfg, env);
@@ -6875,7 +6882,35 @@ impl Config {
         if let Ok(n) = val.parse::<u64>() {
             return serde_json::Value::Number(n.into());
         }
+        if let Ok(n) = val.parse::<i64>() {
+            return serde_json::Value::Number(n.into());
+        }
+        if let Some(n) = val
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+        {
+            return serde_json::Value::Number(n);
+        }
         serde_json::Value::String(val.to_string())
+    }
+
+    /// [`Self::coerce_override_value`] guided by the value currently at the
+    /// target key: a string-typed field keeps an unquoted `2024`/`true`/`1.5`
+    /// as the string the user typed instead of turning it into a number or
+    /// bool that the field then rejects as a type error.
+    pub(crate) fn coerce_override_value_for(
+        existing: Option<&serde_json::Value>,
+        val: &str,
+    ) -> serde_json::Value {
+        let value = Self::coerce_override_value(val);
+        match (existing, &value) {
+            (
+                Some(serde_json::Value::String(_)),
+                serde_json::Value::Bool(_) | serde_json::Value::Number(_),
+            ) => serde_json::Value::String(val.to_string()),
+            _ => value,
+        }
     }
 
     pub(crate) fn apply_override_str(cfg: &mut Config, key: &str, val: &str) -> Result<(), String> {
@@ -6905,7 +6940,7 @@ impl Config {
                 if !current.is_object() {
                     return Err(format!("Invalid path: {}", key));
                 }
-                let value = Self::coerce_override_value(val);
+                let value = Self::coerce_override_value_for(current.get(*part), val);
                 if current.get(*part) != Some(&value) {
                     crate::config_duration::validate_override(&key, &value)?;
                 }
@@ -8083,30 +8118,18 @@ pub use crate::config_validate::validate_str;
 /// Return the first repo overlay that contains a top-level `automations` key.
 /// Parsing into a generic value is detection-only; the content is never
 /// deserialized as [`AutomationsConfig`] or merged into [`Config`].
+///
+/// Uses the same discovery as every other repo-overlay reader, so the
+/// untrusted repo cannot point a `.thegn.*` symlink outside the checkout or
+/// make it a FIFO/device that blocks the caller in `read_to_string`.
 fn repo_overlay_with_automations(repo_root: &std::path::Path) -> Option<PathBuf> {
-    for (ext, kind) in [
-        ("toml", "toml"),
-        ("yaml", "yaml"),
-        ("yml", "yaml"),
-        ("json", "json"),
-    ] {
-        let path = repo_root.join(format!(".thegn.{ext}"));
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let value = match kind {
-            "toml" => toml::from_str::<toml::Value>(&text)
-                .ok()
-                .and_then(|value| serde_json::to_value(value).ok()),
-            "yaml" => serde_saphyr::from_str::<serde_json::Value>(&text).ok(),
-            _ => serde_json::from_str::<serde_json::Value>(&text).ok(),
-        };
-        return value
-            .and_then(|value| value.as_object().map(|map| map.contains_key("automations")))
-            .filter(|present| *present)
-            .map(|_| path);
-    }
-    None
+    let discovery = discover_repo_overlay(repo_root);
+    let candidate = discovery.selected()?;
+    parse_overlay_value(&candidate.body, candidate.format)
+        .ok()?
+        .as_object()?
+        .contains_key("automations")
+        .then(|| candidate.path.clone())
 }
 
 /// Load and parse a repo-root `.thegn.*` overlay, if present. Tries TOML,

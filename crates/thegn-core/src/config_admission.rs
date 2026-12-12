@@ -1151,18 +1151,6 @@ fn validate_cli_override_shape(
 ) -> Result<(), ConfigAdmissionError> {
     let key = crate::config_compat::canonical_key(key);
     let mut tree = bounded_json_value(cfg)?;
-    let value = if key == "apps.tab_order" && !raw_value.trim().starts_with('[') {
-        serde_json::Value::Array(
-            raw_value
-                .split(',')
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(|value| serde_json::Value::String(value.to_string()))
-                .collect(),
-        )
-    } else {
-        Config::coerce_override_value(raw_value)
-    };
     let parts: Vec<&str> = key.split('.').collect();
     let mut current = &mut tree;
     for (index, part) in parts.iter().enumerate() {
@@ -1170,7 +1158,19 @@ fn validate_cli_override_shape(
             if !current.is_object() {
                 return Err(ConfigAdmissionError::CliInvalid);
             }
-            current[*part] = value.clone();
+            let value = if key == "apps.tab_order" && !raw_value.trim().starts_with('[') {
+                serde_json::Value::Array(
+                    raw_value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(|value| serde_json::Value::String(value.to_string()))
+                        .collect(),
+                )
+            } else {
+                Config::coerce_override_value_for(current.get(*part), raw_value)
+            };
+            current[*part] = value;
         } else {
             current = current
                 .get_mut(*part)
