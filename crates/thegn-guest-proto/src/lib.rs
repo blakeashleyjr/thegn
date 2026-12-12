@@ -196,10 +196,10 @@ fn check_frame(size: usize, limit: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Write one length-prefixed frame with a single `write_all`, so a failed or
-/// interrupted write never leaves a header without its payload in a buffered
-/// writer and concurrent callers on a shared writer cannot interleave a header
-/// with another frame's payload.
+/// Write the length-prefixed header and protobuf payload from one contiguous
+/// buffer with a single `write_all` call. An I/O error may still leave a partial
+/// frame in the underlying writer; callers sharing a writer must serialize
+/// access themselves.
 pub fn write_frame(writer: &mut impl Write, message: &Envelope, limit: u32) -> io::Result<()> {
     let size = message.encoded_len();
     check_frame(size, limit)?;

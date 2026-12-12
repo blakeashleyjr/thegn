@@ -129,8 +129,8 @@ fn verified_assignment_is_rejected_once_its_lease_expires() {
     }
 }
 
-/// Accepts the first `write` call whole and fails every later one, the way a
-/// socket with a send timeout fails partway through a multi-write frame.
+/// Accepts the first `write` call whole and fails every later one, exposing
+/// whether a frame is offered as one contiguous buffer.
 struct FailAfterFirstWrite {
     written: Vec<u8>,
     calls: usize,
@@ -152,7 +152,7 @@ impl Write for FailAfterFirstWrite {
 }
 
 #[test]
-fn write_frame_never_emits_a_header_without_its_payload() {
+fn write_frame_offers_the_complete_frame_in_one_write_call() {
     let mut writer = FailAfterFirstWrite {
         written: Vec::new(),
         calls: 0,
