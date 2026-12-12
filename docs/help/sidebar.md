@@ -86,7 +86,7 @@ easy to identify. Remote worktrees are not judged by a local path check.
 
 - `↑↓` / `j` `k` — move; `↵` opens the row (or folds a header; on the
   empty TERMINALS hint it creates a terminal)
-- `PgUp` `PgDn` — move by ten rows; `Home` `End` — first / last row
+- `PgUp` `PgDn` — move by one screen of rows; `Home` `End` — first / last row
 - `←` / `h` — fold a header (from a row inside one: jump to the header);
   `→` / `l` — unfold
 - `/` — filter the tree (`↵` applies it; the next `Esc` or `q` clears it)

@@ -417,7 +417,7 @@ pub(crate) fn on_menu_mouse(
                 .sidebar_rows
                 .iter()
                 .filter(|r| r.visible)
-                .position(|r| r.pin_key == menu.target_pin_key)
+                .position(|r| menu.targets(r))
             else {
                 model.status = "That row is gone — menu closed".into();
                 sb.sync(model);
