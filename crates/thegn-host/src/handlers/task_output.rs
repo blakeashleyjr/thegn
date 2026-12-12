@@ -8,12 +8,18 @@
 //! module owns the two defenses — filename sanitization and a private per-user
 //! scratch dir — extracted from the pinned `run.rs`.
 
+/// Longest sanitized segment, in bytes. Callers append an extension (`.txt`),
+/// and the result must stay under the common 255-byte `NAME_MAX`, or the dump
+/// fails with "File name too long" for a long package.json script name.
+const MAX_TASK_FILENAME_BYTES: usize = 200;
+
 /// Sanitize a repo-controlled task name into a single safe filename segment:
-/// keep only `[A-Za-z0-9._-]`, collapse everything else to `_`, and never let
-/// the result be empty or a `.`/`..` traversal.
+/// keep only `[A-Za-z0-9._-]`, collapse everything else to `_`, cap the length,
+/// and never let the result be empty or a `.`/`..` traversal.
 pub(crate) fn safe_task_filename(name: &str) -> String {
     let mut out: String = name
         .chars()
+        .take(MAX_TASK_FILENAME_BYTES)
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
                 c
@@ -90,5 +96,18 @@ mod tests {
         assert_eq!(safe_task_filename(""), "task");
         assert_eq!(safe_task_filename("."), "task");
         assert_eq!(safe_task_filename(".."), "task");
+    }
+
+    /// A very long (repo-controlled) task name must still produce a writable
+    /// filename once the caller appends `.txt`.
+    #[test]
+    fn safe_task_filename_stays_under_name_max() {
+        let long = "x".repeat(400);
+        let name = format!("{}.txt", safe_task_filename(&format!("tests-{long}")));
+        assert!(name.len() <= 255, "filename is {} bytes", name.len());
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join(&name), b"out").expect("long task name writes");
+        // Multi-byte input is mapped to `_` per char, so the cap holds in bytes.
+        assert!(safe_task_filename(&"é".repeat(400)).len() <= MAX_TASK_FILENAME_BYTES);
     }
 }
