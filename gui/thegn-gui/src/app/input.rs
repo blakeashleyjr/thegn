@@ -201,7 +201,7 @@ impl App {
     pub(super) fn on_key(&mut self, mut k: KeyInput, fx: &mut Vec<Effect>) {
         self.mods = k.mods;
         #[cfg(target_os = "macos")]
-        let option_text = !self.prefs.option_as_meta
+        let option_text = !self.surfaces.prefs.option_as_meta
             && k.mods.contains(Mods::ALT)
             && !k.mods.contains(Mods::CTRL)
             && !k.mods.contains(Mods::SUPER)
