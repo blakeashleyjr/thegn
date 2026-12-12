@@ -8,7 +8,7 @@
 //! `project_id`, provider-side issue-tracker data). `thegn program` groups repos.
 //! See [`thegn_core::project`] for the pure feature-branch/plan logic.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
 use thegn_core::config::Config;
 use thegn_core::db::Db;
@@ -90,12 +90,20 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
             }
         }
         Action::Assign { repo, project } => {
-            let root = repo_root_arg(repo);
-            let root_s = root.to_string_lossy().to_string();
             if project.eq_ignore_ascii_case("none") || project == "-" {
+                // Unassigning stays lenient: a repo deleted since it was
+                // assigned is still unassignable by the path it was stored as.
+                let root = match (repo_root_arg(repo.clone()), repo) {
+                    (Ok(root), _) => root,
+                    (Err(_), Some(raw)) => PathBuf::from(raw),
+                    (Err(error), None) => return Err(error),
+                };
+                let root_s = root.to_string_lossy().to_string();
                 db.assign_workspace_project(&root_s, None)?;
                 outln!("unassigned {} from its program", root.display());
             } else {
+                let root = repo_root_arg(repo)?;
+                let root_s = root.to_string_lossy().to_string();
                 let p = find_project(&db, &project)?;
                 // Ensure a workspaces row exists (a repo not yet opened as a
                 // workspace has none, so the assignment would hit 0 rows).
@@ -118,9 +126,39 @@ fn find_project(db: &Db, name: &str) -> Result<i64> {
         })
 }
 
-fn repo_root_arg(path: Option<String>) -> PathBuf {
-    let start = path
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    repo::main_worktree(&start).unwrap_or(start)
+/// The main checkout of the repo at `path` (default: the current directory).
+/// A path that is not inside a git repository is refused: storing it would
+/// create a bogus `repo` workspace row (possibly a relative or missing path).
+fn repo_root_arg(path: Option<String>) -> Result<PathBuf> {
+    let start = match path {
+        Some(path) => PathBuf::from(path),
+        None => std::env::current_dir().context("reading the current directory")?,
+    };
+    repo::main_worktree(&start).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{} is not inside a git repository; nothing was assigned",
+            start.display()
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::repo_root_arg;
+
+    #[test]
+    fn assign_refuses_a_path_outside_any_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("not-a-repo");
+        let error = repo_root_arg(Some(missing.display().to_string())).unwrap_err();
+        assert!(
+            error.to_string().contains("is not inside a git repository"),
+            "{error}"
+        );
+        let error = repo_root_arg(Some(dir.path().display().to_string())).unwrap_err();
+        assert!(
+            error.to_string().contains("nothing was assigned"),
+            "{error}"
+        );
+    }
 }
