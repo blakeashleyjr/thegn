@@ -103,6 +103,35 @@ fn model_credentials_required(
     })
 }
 
+/// The harness a run launches: the selected backend's harness when a backend
+/// was chosen, else the agent entry's resolved harness (its `harness`/
+/// `provider`, or the command's program basename), else the agent name as a
+/// bare harness id. A role like `reviewer` whose command is `claude …` is a
+/// Claude run.
+fn run_harness(cfg: &Config, agent: &str, backend: Option<&str>) -> String {
+    let name = agent.trim();
+    if let Some(harness) = backend.and_then(|backend| {
+        cfg.agents
+            .iter()
+            .find(|entry| entry.name == name)
+            .and_then(|entry| entry.backends.iter().find(|b| b.name == backend))
+            .map(|b| b.harness.trim().to_string())
+    }) {
+        return harness;
+    }
+    thegn_core::agent_task::effective_agent_with(cfg, name, None, &[], false)
+        .map(|effective| effective.harness)
+        .unwrap_or_else(|_| name.to_string())
+}
+
+/// The `--wait` deadline, saturating instead of panicking when `--timeout`
+/// is too large to add to the clock (e.g. `--timeout 18446744073709551615`).
+fn wait_deadline(now: tokio::time::Instant, timeout: Duration) -> tokio::time::Instant {
+    /// ~30 years: effectively "never" while staying far from overflow.
+    const FAR_FUTURE: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+    now.checked_add(timeout).unwrap_or(now + FAR_FUTURE)
+}
+
 /// How a `--wait` ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaitStatus {
@@ -684,7 +713,11 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     let target = crate::provision_gate::provider_target(cfg, &wt)?;
     if let Some((env_name, _)) = target
         && let Some(env_cfg) = cfg.env.get(&env_name)
-        && let Some(error) = model_credentials_required(&env_name, &agent, &env_cfg.provider)
+        && let Some(error) = model_credentials_required(
+            &env_name,
+            &run_harness(cfg, &agent, backend.as_deref()),
+            &env_cfg.provider,
+        )
     {
         if json {
             crate::cmd::emit_json(&error.json())?;
@@ -1683,7 +1716,7 @@ async fn observe_until_exit(
 ) -> Result<(WaitStatus, Vec<u8>)> {
     use thegn_core::control_wire::EventFrame;
     let observed = tokio::time::Instant::now();
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = wait_deadline(observed, timeout);
     let mut next_note = observed + PROGRESS_EVERY;
     let mut ring = TailRing::new(TAIL_BYTES);
     let client_id = format!("agent-run-{}", std::process::id());
@@ -1736,8 +1769,8 @@ mod tests {
         cli_check_outcome, cli_missing_warning, close_result, close_tracked_row, env_choice,
         exit_hint, fallback_json, local_fallback_env, model_credentials_required,
         other_live_sessions, output_tail, pin_env_for_run, process_exit_code, progress_line,
-        pull_result, should_stop_after_run, stop_result, strip_ansi, tail_lines,
-        tracked_exit_status,
+        pull_result, run_harness, should_stop_after_run, stop_result, strip_ansi, tail_lines,
+        tracked_exit_status, wait_deadline,
     };
     use std::time::Duration;
     use thegn_core::config::Config;
@@ -2089,6 +2122,61 @@ mod tests {
     fn output_tail_strips_then_caps() {
         let raw = b"\x1b[1mstart\x1b[0m\r\n\r\n\x1b]0;t\x07end\r\n";
         assert_eq!(output_tail(raw), "start\nend");
+    }
+
+    #[test]
+    fn agent_run_credentials_refusal_covers_roles_backed_by_claude_or_codex() {
+        let cfg: Config = toml::from_str(
+            r#"
+                [[agents]]
+                name = "reviewer"
+                command = "claude --model sonnet"
+
+                [[agents]]
+                name = "fixer"
+                command = "pi"
+
+                [[agents.backends]]
+                name = "alt"
+                harness = "codex"
+            "#,
+        )
+        .expect("config parses");
+        let provider = EnvProviderConfig {
+            provider: "sprites".into(),
+            ..EnvProviderConfig::default()
+        };
+        let reviewer =
+            model_credentials_required("remote", &run_harness(&cfg, "reviewer", None), &provider)
+                .expect("a role whose command is claude is a Claude run");
+        assert!(reviewer.to_string().contains("login_homes.claude"));
+        assert!(
+            model_credentials_required(
+                "remote",
+                &run_harness(&cfg, "fixer", Some("alt")),
+                &provider
+            )
+            .is_some(),
+            "the selected backend's harness decides"
+        );
+        assert!(
+            model_credentials_required("remote", &run_harness(&cfg, "fixer", None), &provider)
+                .is_none()
+        );
+        assert_eq!(run_harness(&cfg, "claude", None), "claude");
+    }
+
+    #[test]
+    fn wait_deadline_saturates_instead_of_panicking() {
+        let now = tokio::time::Instant::now();
+        assert_eq!(
+            wait_deadline(now, Duration::from_secs(5)),
+            now + Duration::from_secs(5)
+        );
+        assert!(
+            wait_deadline(now, Duration::from_secs(u64::MAX))
+                > now + Duration::from_secs(365 * 24 * 60 * 60)
+        );
     }
 
     #[test]
