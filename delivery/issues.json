@@ -1185,6 +1185,13 @@
       ]
     },
     {
+      "issue": "THE-2759",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "add-builder-status-snapshot"
+      ]
+    },
+    {
       "issue": "THE-2758",
       "project": "Workspace Product & Observability",
       "changes": [

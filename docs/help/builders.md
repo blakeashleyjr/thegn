@@ -7,11 +7,15 @@ order: 7
 
 # SSH build hosts
 
-An SSH build host is a machine thegn can reach to run remote work and jobs. Add
-the machine under `[host.<name>]`, then bind an SSH environment to it. A host
-needs SSH access and a container runtime such as Podman or Docker for sandboxed
-work. You can install and configure the runtime yourself, or allow thegn to
-install one with `install_runtime = "auto"`.
+Configure an SSH host when you want thegn to connect to a machine for a
+worktree. Add the machine under `[host.<name>]`, then bind an SSH environment
+to it. A host needs SSH access and a container runtime such as Podman or Docker
+for sandboxed work. You can install and configure the runtime yourself, or
+allow thegn to install one with `install_runtime = "auto"`.
+
+The SSH builder policy values shown below are configuration groundwork. They
+do not enable SSH job execution or job admission today. The `[jobs].runner`
+setting currently accepts Sprites and Vercel environments.
 
 ## macOS host
 
@@ -37,8 +41,7 @@ max_load = 8.0
 
 `install_runtime = "never"` leaves runtime installation to you. Set it to
 `"auto"` to let thegn install a runtime when none is found. The builder limits
-are optional capacity gates for job admission; omit them to leave those limits
-disabled.
+are optional policy values; they do not currently gate job admission.
 
 ## Linux box
 
@@ -68,8 +71,13 @@ connection settings.
 
 ## Check builder status
 
-Run `thegn doctor` to see each configured host's SSH reachability, last saved
-heartbeat and headroom sample, and durable image state. The `builders` array in
-`thegn doctor --json` contains the same facts. A missing sample or heartbeat
-means the host has not recorded one yet; doctor does not start provisioning or
-refresh the saved sample.
+Run `thegn host provision <name>` to provision the configured host and save
+its durable state. Then run `thegn doctor` to see each configured host's SSH
+reachability, saved heartbeat, headroom sample and effective image. The
+`builders` array in `thegn doctor --json` contains the same facts. Doctor does
+not start provisioning or refresh saved samples.
+
+The heartbeat shown here belongs to the provisioning driver. The driver clears
+it when provisioning reaches `Ready` or `Failed`, so a blank heartbeat is
+normal for a provisioned host. The durable checkpoint and latest headroom
+sample remain available after that heartbeat is cleared.

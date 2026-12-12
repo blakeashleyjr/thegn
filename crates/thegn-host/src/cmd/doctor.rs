@@ -4866,13 +4866,20 @@ fn hosts_report(cfg: &Config, ssh_persistence: &serde_json::Value) {
             None => "unknown",
         };
         outln!(
-            "  {} · reachable {} · heartbeat {} · headroom {} · image {} ({}) · {}",
+            "  {} · reachable {} · heartbeat {} · headroom {} · {} · effective image {} · saved checkpoint {} · {}",
             row["name"].as_str().unwrap_or("unknown"),
             reachable,
             row["heartbeat"].as_str().unwrap_or("unknown"),
             row["headroom"].as_str().unwrap_or("unavailable"),
-            row["image"].as_str().unwrap_or("unknown"),
-            row["image_state"].as_str().unwrap_or("unknown"),
+            row["headroom_age_secs"]
+                .as_i64()
+                .map(|age| format!("sampled {age}s ago"))
+                .unwrap_or_else(|| "never sampled".into()),
+            row["effective_image"]
+                .as_str()
+                .map(escape_terminal_controls)
+                .unwrap_or_else(|| "unknown".into()),
+            row["saved_checkpoint"].as_str().unwrap_or("unknown"),
             row["probe_age_secs"]
                 .as_i64()
                 .map(|age| format!("probed {age}s ago"))
@@ -4913,22 +4920,23 @@ fn builder_status_rows(
 ) -> Vec<serde_json::Value> {
     cfg.host
         .iter()
-        .map(|(name, host)| {
-            let id = thegn_core::host::HostId::named(name);
+        .map(|(name, _host)| {
+            let binding = cfg.host_binding(name);
+            let id = binding
+                .as_ref()
+                .map(|binding| binding.id.clone())
+                .unwrap_or_else(|| thegn_core::host::HostId::named(name));
             let saved = db.and_then(|db| db.host_get(&id).ok().flatten());
             let reachability = ssh_persistence
                 .as_array()
                 .into_iter()
                 .flatten()
-                .find(|entry| entry["source"] == "host" && entry["name"] == name)
+                .find(|entry| entry["source"] == "host" && entry["name"] == name.as_str())
                 .and_then(|entry| entry["reachable"].as_bool());
             builder_status_row(
                 name,
-                if host.image.trim().is_empty() {
-                    thegn_core::image::ImageRef::default_base().name_tag()
-                } else {
-                    host.image.clone()
-                },
+                id.as_str(),
+                binding.map(|binding| binding.image.to_string()),
                 reachability,
                 saved.as_ref(),
                 now,
@@ -4939,7 +4947,8 @@ fn builder_status_rows(
 
 fn builder_status_row(
     name: &str,
-    image: String,
+    host_id: &str,
+    effective_image: Option<String>,
     reachable: Option<bool>,
     saved: Option<&thegn_core::host_db::HostRow>,
     now: i64,
@@ -4956,9 +4965,17 @@ fn builder_status_row(
         "probe_age_secs": saved.and_then(|row| age(row.last_probe)),
         "headroom": headroom.map(crate::host_ui::headroom_line),
         "headroom_age_secs": saved.and_then(|row| age(row.last_headroom)),
-        "image": image,
-        "image_state": saved.and_then(|row| row.state.durable_tag()),
+        "host_id": host_id,
+        "effective_image": effective_image,
+        "saved_checkpoint": saved.and_then(|row| row.state.durable_tag()),
     })
+}
+
+fn escape_terminal_controls(value: &str) -> String {
+    value
+        .chars()
+        .flat_map(char::escape_default)
+        .collect()
 }
 
 fn probe_word(p: RuntimeProbe) -> &'static str {
@@ -8331,7 +8348,8 @@ mod tests {
 
         let status = builder_status_row(
             "build-host-1",
-            "thegn-sandbox:latest".into(),
+            "host:build-host-1",
+            Some("thegn-sandbox:latest".into()),
             Some(true),
             Some(&row),
             100,
@@ -8343,15 +8361,17 @@ mod tests {
         assert_eq!(status["headroom_age_secs"], 5);
         assert_eq!(status["probe_age_secs"], 5);
         assert!(status["headroom"].as_str().unwrap().contains("8 cpu"));
-        assert_eq!(status["image"], "thegn-sandbox:latest");
-        assert_eq!(status["image_state"], "image_ready");
+        assert_eq!(status["host_id"], "host:build-host-1");
+        assert_eq!(status["effective_image"], "thegn-sandbox:latest");
+        assert_eq!(status["saved_checkpoint"], "image_ready");
     }
 
     #[test]
     fn builder_status_without_probe_or_state_reports_unknowns() {
         let status = builder_status_row(
             "build-host-1",
-            "thegn-sandbox:latest".into(),
+            "host:build-host-1",
+            Some("thegn-sandbox:latest".into()),
             None,
             None,
             100,
@@ -8360,7 +8380,7 @@ mod tests {
         assert!(status["reachable"].is_null());
         assert!(status["heartbeat"].is_null());
         assert!(status["headroom"].is_null());
-        assert!(status["image_state"].is_null());
+        assert!(status["saved_checkpoint"].is_null());
         assert!(status["probe_age_secs"].is_null());
     }
 
@@ -8383,7 +8403,106 @@ mod tests {
         assert_eq!(rows[0]["name"], "build-host-1");
         assert_eq!(rows[0]["reachable"], true);
         assert!(rows[0]["heartbeat"].is_null());
-        assert_eq!(rows[0]["image_state"], serde_json::Value::Null);
+        assert_eq!(rows[0]["saved_checkpoint"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn builder_status_uses_cloud_binding_identity_and_sandbox_image_fallback() {
+        use thegn_core::store::HostStore as _;
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let cfg: Config = toml::from_str(
+            "[host.build-host-1]\nreach = \"cloud\"\n\n\
+             [host.build-host-1.cloud]\nprovider = \"sprites\"\ntemplate = \"base\"\n\n\
+             [sandbox]\nimage = \"registry.example/build-base:v3\"\n",
+        )
+        .expect("cloud builder config parses");
+        let binding = cfg.host_binding("build-host-1").expect("cloud binding");
+        let db = Db::open().expect("create isolated db");
+        db.host_checkpoint(
+            &binding.id,
+            "build-host-1",
+            "cloud",
+            &thegn_core::host_machine::HostState::Ready,
+            None,
+            90,
+        )
+        .expect("save cloud host checkpoint");
+        let persistence = serde_json::json!([{
+            "source": "host",
+            "name": "build-host-1",
+            "reachable": true,
+        }]);
+
+        let rows = builder_status_rows(&cfg, Some(&db), &persistence, 100);
+
+        assert_eq!(rows[0]["host_id"], "cloud:sprites/base");
+        assert_eq!(rows[0]["reachable"], true);
+        assert_eq!(rows[0]["effective_image"], "registry.example/build-base:v3");
+        assert_eq!(rows[0]["saved_checkpoint"], "ready");
+    }
+
+    #[test]
+    fn builder_status_headroom_projection_preserves_load_availability_and_age() {
+        let mut row = thegn_core::host_db::HostRow {
+            id: thegn_core::host::HostId::named("build-host-1"),
+            name: "build-host-1".into(),
+            reach_kind: "ssh".into(),
+            state: thegn_core::host_machine::HostState::Ready,
+            caps: None,
+            arch: None,
+            install_consent: None,
+            heartbeat: None,
+            active_step: None,
+            last_probe: None,
+            last_used: None,
+            updated_at: 100,
+            headroom: Some(thegn_core::host_probe::Headroom {
+                cpus: 4,
+                mem_total_kb: 8 * 1024 * 1024,
+                mem_available_kb: 4 * 1024 * 1024,
+                load1_milli: 0,
+                load1_available: false,
+                disk_free_bytes: 0,
+                containers_running: 0,
+            }),
+            last_headroom: Some(95),
+        };
+
+        let mut saved = row.clone();
+        let unavailable_load = builder_status_row(
+            "build-host-1",
+            "host:build-host-1",
+            Some("debian:stable".into()),
+            None,
+            Some(&saved),
+            100,
+        );
+        assert!(unavailable_load["headroom"]
+            .as_str()
+            .unwrap()
+            .contains("load unavailable"));
+        assert_eq!(unavailable_load["headroom_age_secs"], 5);
+
+        row.headroom.as_mut().expect("sample exists").load1_available = true;
+        saved = row;
+        let measured_zero = builder_status_row(
+            "build-host-1",
+            "host:build-host-1",
+            Some("debian:stable".into()),
+            None,
+            Some(&saved),
+            100,
+        );
+        assert!(measured_zero["headroom"]
+            .as_str()
+            .unwrap()
+            .contains("load 0.0"));
+    }
+
+    #[test]
+    fn doctor_image_text_escapes_terminal_control_characters() {
+        assert_eq!(escape_terminal_controls("image\u{1b}[31m"), "image\\u{1b}[31m");
     }
 
     #[test]
