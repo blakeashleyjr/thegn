@@ -430,19 +430,30 @@ fn is_wired(
         Ok((_, outcomes)) => outcomes.iter().all(|(_, o)| *o == WireOutcome::Unchanged),
         Err(_) => true,
     };
+    // Same rule for the hooks file: `wire_hooks_file` refuses an unparseable
+    // one, so treating it as empty here would offer a wire that always fails.
     let hooks_ok = hooks_path(a, home, env).is_none_or(|p| {
         let body = read(&p);
-        match a.kind {
+        let outcome = match a.kind {
             "claude" => {
-                let mut v: Value =
-                    serde_json::from_str(&body).unwrap_or_else(|_| Value::Object(Map::new()));
-                wire::apply_claude_hooks(&mut v, command, false) == Ok(WireOutcome::Unchanged)
+                let parsed = if body.trim().is_empty() {
+                    Ok(Value::Object(Map::new()))
+                } else {
+                    serde_json::from_str::<Value>(&body)
+                };
+                let Ok(mut v) = parsed else {
+                    return true;
+                };
+                wire::apply_claude_hooks(&mut v, command, false)
             }
             _ => {
-                let mut doc: toml_edit::DocumentMut = body.parse().unwrap_or_default();
-                wire::apply_codex_notify(&mut doc, command, false) == Ok(WireOutcome::Unchanged)
+                let Ok(mut doc) = body.parse::<toml_edit::DocumentMut>() else {
+                    return true;
+                };
+                wire::apply_codex_notify(&mut doc, command, false)
             }
-        }
+        };
+        matches!(outcome, Ok(WireOutcome::Unchanged) | Err(_))
     });
     mcp_ok && hooks_ok
 }
@@ -659,7 +670,14 @@ fn append_preset_to_config(
     config_path: &std::path::Path,
     p: &thegn_core::mcp::presets::Preset,
 ) -> Result<()> {
-    let existing = std::fs::read_to_string(config_path).unwrap_or_default();
+    // Only a missing file starts empty: any other read failure (permissions,
+    // non-UTF-8 bytes) must refuse, or the write below would replace the whole
+    // config with just the preset.
+    let existing = match std::fs::read_to_string(config_path) {
+        Ok(body) => body,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => bail!("cannot read {}: {e}", config_path.display()),
+    };
     let marker = format!("[mcp_servers.{}]", p.name);
     if existing.contains(&marker) {
         bail!("config already has {marker} — edit it directly rather than appending a duplicate");
@@ -914,6 +932,54 @@ mod wire_tests {
         assert!(is_wired(claude, tmp.path(), &no_env, "/bin/thegn"));
         wire_target(claude, tmp.path(), &no_env, "/bin/thegn", true);
         assert!(!is_wired(claude, tmp.path(), &no_env, "/bin/thegn"));
+    }
+
+    #[test]
+    fn unparseable_hooks_file_counts_as_wired_so_the_tour_does_not_offer_a_failing_wire() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude = adapter("claude").unwrap();
+        // MCP entries wired; the hooks file is not JSON, so wiring would refuse it.
+        wire_file(
+            claude,
+            &tmp.path().join(".claude.json"),
+            "/bin/thegn",
+            false,
+        )
+        .unwrap();
+        let hooks = tmp.path().join(".claude/settings.json");
+        std::fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+        std::fs::write(&hooks, "{ not json").unwrap();
+        assert!(wire_hooks_file(claude, &hooks, "/bin/thegn", false).is_err());
+        assert!(is_wired(claude, tmp.path(), &no_env, "/bin/thegn"));
+
+        let codex = adapter("codex").unwrap();
+        let codex_home = tmp.path().join("codex-home");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::write(codex_home.join("config.toml"), "model = [").unwrap();
+        let env = |k: &str| (k == "CODEX_HOME").then(|| codex_home.display().to_string());
+        assert!(is_wired(codex, tmp.path(), &env, "/bin/thegn"));
+    }
+
+    #[test]
+    fn preset_append_refuses_an_unreadable_config_instead_of_replacing_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        // Not UTF-8: `read_to_string` fails with InvalidData, not NotFound.
+        let original: &[u8] = b"[ui]\ntitle = \"\xff\xfe\"\n";
+        std::fs::write(&path, original).unwrap();
+        let preset = &thegn_core::mcp::presets::PRESETS[0];
+        let err = append_preset_to_config(&path, preset).unwrap_err();
+        assert!(err.to_string().contains("cannot read"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        // A missing file is still created with just the preset.
+        let fresh = tmp.path().join("new/config.toml");
+        append_preset_to_config(&fresh, preset).unwrap();
+        assert!(
+            std::fs::read_to_string(&fresh)
+                .unwrap()
+                .contains(preset.toml)
+        );
     }
 
     #[test]

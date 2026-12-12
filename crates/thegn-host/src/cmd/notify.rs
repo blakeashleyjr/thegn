@@ -67,11 +67,10 @@ pub fn run(action: Action) -> anyhow::Result<()> {
             println!("{id}");
         }
         Action::List { all, json, limit } => {
-            let notifs = db.get_all_notifications(limit)?;
-            let filtered: Vec<_> = notifs.iter().filter(|n| all || !n.read).collect();
+            let filtered = list_rows(&db, all, limit)?;
             if json {
                 for n in filtered {
-                    println!("{}", super::serialize_terminal_json(n)?);
+                    println!("{}", super::serialize_terminal_json(&n)?);
                 }
             } else {
                 for n in filtered {
@@ -106,6 +105,22 @@ pub fn run(action: Action) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The rows `notify list` prints: newest first, at most `limit`. The unread
+/// filter runs in the query, before the cap — capping all rows first and then
+/// dropping read ones hid older unread notifications behind newer read ones.
+fn list_rows(
+    db: &thegn_core::db::Db,
+    all: bool,
+    limit: usize,
+) -> anyhow::Result<Vec<thegn_core::notification::Notification>> {
+    if all {
+        return db.get_all_notifications(limit);
+    }
+    let mut unread = db.get_unread_notifications()?;
+    unread.truncate(limit);
+    Ok(unread)
+}
+
 /// The `--kind` long help, generated from `NotificationKind::ALL` so the CLI
 /// can never list a stale subset of the kinds (the single source is the enum;
 /// `config.toml.example`'s prose is pinned to it by a core test).
@@ -125,4 +140,35 @@ fn kind_help() -> String {
         .expect("writing to String cannot fail");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::list_rows;
+    use thegn_core::db::Db;
+    use thegn_core::store::NotificationStore;
+
+    #[test]
+    fn unread_list_caps_after_filtering_so_older_unread_rows_still_show() {
+        let db = Db::open_memory().unwrap();
+        let unread = db
+            .put_notification("agent_done", "ref:old", "old unread", "/wt")
+            .unwrap();
+        for i in 0..3 {
+            let id = db
+                .put_notification("agent_done", &format!("ref:{i}"), "newer", "/wt")
+                .unwrap();
+            db.mark_notification_read(id).unwrap();
+        }
+        let rows = list_rows(&db, false, 2).unwrap();
+        assert_eq!(
+            rows.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![unread],
+            "the only unread row must be listed even behind newer read rows"
+        );
+        assert!(list_rows(&db, false, 0).unwrap().is_empty());
+        let all = list_rows(&db, true, 2).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|n| n.read));
+    }
 }
