@@ -216,9 +216,14 @@ aliases; their chords do not change.
 - `Alt-x` closes the focused pane if the tab is split, else the tab.
 - `Alt-X` deletes the worktree's checkout from disk and closes its tab;
   **the branch is kept**. With the default `confirm_delete = true` it opens
-  the delete menu first, with "keep files (safe)" preselected. With
-  `confirm_delete = false` a clean worktree is deleted at once. A dirty
-  worktree, or one whose status is not yet known, always asks first.
+  the delete menu first. Enter defaults to "keep files (safe)" for a clean
+  local worktree, Cancel for a dirty worktree or one whose status is unknown,
+  and "keep sandbox running (cancel delete)" for a clean remote worktree with
+  placement details. With `confirm_delete = false` a clean worktree is deleted
+  at once. A dirty worktree, or one whose status is not yet known, always asks
+  first. If edits appear after a clean status snapshot, Git refuses the
+  background removal and keeps the checkout and edits unless force-delete was
+  explicitly chosen.
 - In the [[sidebar]], `d` opens a close-or-delete chooser; deleting from disk
   is the explicit second choice there.
 

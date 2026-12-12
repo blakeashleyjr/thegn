@@ -72,6 +72,13 @@ from plain shell/tool panes.
 - **THEN** the worktree's remembered agent is restored from `worktrees.agent`
   and used for resurrection and attribution
 
+#### Scenario: Resume discovery matches the effective harness
+
+- **WHEN** a remembered agent resumes a worktree with transcripts from several
+  harnesses, or a recorded pipeline stage overrides the configured harness
+- **THEN** resurrection selects the newest matching session from the effective
+  harness used to render the resume command
+
 ### Requirement: Agent logins sync into sandboxes
 
 When a worktree's interactive process runs in a provider sandbox, thegn SHALL

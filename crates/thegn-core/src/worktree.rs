@@ -1055,7 +1055,7 @@ pub fn purge_worktree_files(loc: &crate::remote::GitLoc) -> Result<(), String> {
 /// lost; absence of a `.git` marker is not proof of ownership. An already
 /// absent path still counts as removed.
 pub fn remove(root: &Path, path: &Path, branch: &str, delete_branch: bool) -> bool {
-    remove_detailed(root, path, branch, delete_branch).is_ok()
+    remove_detailed(root, path, branch, delete_branch, false).is_ok()
 }
 
 /// Whether git's stderr says the command lost a lock race (transient) rather
@@ -1126,12 +1126,14 @@ fn git_destructive(root: &Path, args: &[&str]) -> Result<(), DestructiveError> {
 /// [`remove`], but a failure says why (git's own stderr or the ownership
 /// reason) so a multi-target delete can report each target that did not go.
 /// A failed branch delete after a successful removal is a warning, not an
-/// error: the worktree is gone.
+/// error: the worktree is gone. `discard_local_changes` is explicit
+/// authorization to pass `--force`; without it Git's refusal preserves edits.
 pub fn remove_detailed(
     root: &Path,
     path: &Path,
     branch: &str,
     delete_branch: bool,
+    discard_local_changes: bool,
 ) -> Result<(), String> {
     let _lock = acquire_mutation_lock(root).map_err(|error| {
         format!(
@@ -1143,26 +1145,14 @@ pub fn remove_detailed(
     let path_s = path.to_string_lossy();
     let mut failure = None;
     let mut removed = true;
-    if let Err(first) = git_destructive(root, &["worktree", "remove", &path_s]) {
-        match first {
-            DestructiveError::Refused(first) => {
-                match git_destructive(root, &["worktree", "remove", "--force", &path_s]) {
-                    Ok(()) => {}
-                    Err(forced) => {
-                        removed = false;
-                        failure = Some(if forced.to_string().is_empty() {
-                            first
-                        } else {
-                            forced.to_string()
-                        });
-                    }
-                }
-            }
-            DestructiveError::Failed(error) => {
-                removed = false;
-                failure = Some(error);
-            }
-        }
+    let mut remove_args = vec!["worktree", "remove"];
+    if discard_local_changes {
+        remove_args.push("--force");
+    }
+    remove_args.push(path_s.as_ref());
+    if let Err(error) = git_destructive(root, &remove_args) {
+        removed = false;
+        failure = Some(error.to_string());
     }
     if !removed {
         let why = failure
@@ -1740,7 +1730,7 @@ mod tests {
         let lock_path = util::git_common_dir(&repo).join("thegn-git.lock");
         std::fs::create_dir(&lock_path).unwrap();
 
-        let error = remove_detailed(&repo, &path, "locked", true).unwrap_err();
+        let error = remove_detailed(&repo, &path, "locked", true, true).unwrap_err();
         assert!(error.contains("mutation lock"), "{error}");
         assert!(
             error.contains(&lock_path.to_string_lossy().to_string()),
@@ -1748,6 +1738,27 @@ mod tests {
         );
         assert!(path.exists(), "the worktree must remain untouched");
         assert!(branch_exists(&repo, "locked"), "the branch must remain");
+    }
+
+    #[test]
+    fn remove_detailed_preserves_edits_without_discard_authorization() {
+        let repo = temp_repo("dirty-no-discard");
+        let path = repo.join(".wt-dirty-no-discard");
+        assert!(util::git_ok(
+            &repo,
+            &["worktree", "add", "-q", "-b", "dirty-no-discard", &path.to_string_lossy()]
+        ));
+        let edit = path.join("local-edit.txt");
+        std::fs::write(&edit, "keep me").unwrap();
+
+        let error = remove_detailed(&repo, &path, "dirty-no-discard", false, false)
+            .expect_err("Git must refuse dirty removal without discard authorization");
+
+        assert!(error.contains("uncommitted changes"), "{error}");
+        assert_eq!(std::fs::read_to_string(&edit).unwrap(), "keep me");
+        assert!(path.exists());
+        assert!(branch_exists(&repo, "dirty-no-discard"));
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
@@ -1773,7 +1784,7 @@ mod tests {
         // remove would succeed, so this deterministically checks that a
         // supervision failure is not retried with --force.
         WORKTREE_NEXT_DESTRUCTIVE_TIMEOUT.set(true);
-        let result = remove_detailed(&repo, &path, "deadline", true);
+        let result = remove_detailed(&repo, &path, "deadline", true, true);
 
         let Err(error) = result else {
             panic!("timed-out remove unexpectedly succeeded");
@@ -2063,7 +2074,7 @@ mod tests {
                 wait.set(Some(Duration::from_millis(100)));
             });
             sender
-                .send(remove_detailed(&worker_repo, &worker_path, "timeout", true))
+                .send(remove_detailed(&worker_repo, &worker_path, "timeout", true, true))
                 .unwrap();
         });
 
@@ -2314,7 +2325,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(120));
             let _ = std::fs::remove_file(release); // best-effort: test helper
         });
-        assert!(remove_detailed(&repo, &path, "locked", true).is_ok());
+        assert!(remove_detailed(&repo, &path, "locked", true, true).is_ok());
         t.join().unwrap();
         assert!(
             !branch_exists(&repo, "locked"),
@@ -2365,7 +2376,7 @@ mod tests {
             .cloned()
             .map(|(path, branch)| {
                 let repo = repo.clone();
-                std::thread::spawn(move || remove_detailed(&repo, &path, &branch, true))
+                std::thread::spawn(move || remove_detailed(&repo, &path, &branch, true, true))
             })
             .collect();
         for h in handles {
@@ -2383,7 +2394,7 @@ mod tests {
         let repo = temp_repo("why");
         let path = repo.join(".wt-orphan2");
         std::fs::create_dir_all(&path).unwrap();
-        let err = remove_detailed(&repo, &path, "", false).unwrap_err();
+        let err = remove_detailed(&repo, &path, "", false, false).unwrap_err();
         assert!(err.contains("Git-unregistered"), "{err}");
         let _ = std::fs::remove_dir_all(&repo);
     }

@@ -134,7 +134,7 @@ fn wt_remove_dirty_requires_force() {
         "Git must refuse dirty removal without force"
     );
     assert!(path.exists());
-    worktree::remove_detailed(&repo, &path, "dirty", false)
+    worktree::remove_detailed(&repo, &path, "dirty", false, true)
         .expect("the lifecycle remover retries with --force");
     assert!(!path.exists());
 }

@@ -1154,6 +1154,7 @@ fn destroy_one_checked_with_loss(
             worktree,
             if delete_branch { branch } else { "" },
             delete_branch,
+            mode == HookExecutionMode::Force,
         ) {
             Ok(()) => {
                 if let Err(error) = thegn_core::worktree::purge_worktree_files(&location) {
