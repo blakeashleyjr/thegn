@@ -704,6 +704,7 @@ fn refresh_repo_inner(
         .unwrap_or_default()
         .into_iter()
         .collect();
+    let linked_refs = db.linked_issue_refs(&repo_key).unwrap_or_default();
     let mut changed = false;
     let shared = shared_issue_ids(&per_provider);
     for (account, ProviderListResult { provider, outcome }) in per_provider {
@@ -809,7 +810,7 @@ fn refresh_repo_inner(
         // Overdue is re-derived (not diffed) each refresh; the store-side
         // emit-once (`put_notification_once`) keeps it to one row per
         // (issue, due date).
-        for (source_ref, msg) in overdue_notifications_now(&issues, &linked) {
+        for (source_ref, msg) in overdue_notifications_now(&issues, &linked_refs) {
             let msg = account_qualified(msg, &source_ref, &shared, &account);
             // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
             if matches!(
@@ -1030,13 +1031,21 @@ pub(crate) fn tracker_diff_notifications(
 /// due date) — moving the date re-arms, a rerun with the same date doesn't.
 pub(crate) fn overdue_notifications(
     issues: &[thegn_core::issue::Issue],
-    linked: &std::collections::HashSet<String>,
+    linked: &[(String, Option<thegn_core::issue::IssueRef>)],
     now_ms: i64,
 ) -> Vec<(String, String)> {
     use thegn_core::issue::IssueStatus;
     issues
         .iter()
-        .filter(|i| linked.contains(&i.id))
+        .filter(|issue| {
+            linked.iter().any(|(id, issue_ref)| {
+                id == &issue.id
+                    && issue_ref.as_ref().is_none_or(|issue_ref| {
+                        issue.account.as_deref() == Some(issue_ref.account.as_str())
+                            && issue.provider == issue_ref.provider
+                    })
+            })
+        })
         .filter(|i| !matches!(i.status, IssueStatus::Done | IssueStatus::Cancelled))
         .filter_map(|i| {
             let due = i.due_at_ms?;
@@ -1060,7 +1069,7 @@ pub(crate) fn overdue_notifications(
 /// overdue notices never fired.
 fn overdue_notifications_now(
     issues: &[thegn_core::issue::Issue],
-    linked: &std::collections::HashSet<String>,
+    linked: &[(String, Option<thegn_core::issue::IssueRef>)],
 ) -> Vec<(String, String)> {
     overdue_notifications(issues, linked, thegn_core::util::now_ms())
 }
@@ -1570,12 +1579,27 @@ mod tests {
     fn two_accounts_overdue_rows_stay_distinct() {
         use thegn_core::issue::Issue;
 
-        let linked = std::collections::HashSet::from(["linear:ENG-1".to_owned()]);
-        let shared = linked.clone();
+        let linked = ["work", "home"]
+            .map(|account| {
+                (
+                    "linear:ENG-1".to_owned(),
+                    Some(
+                        thegn_core::issue::IssueRef::new(
+                            "linear",
+                            account,
+                            "linear:ENG-1",
+                        )
+                        .unwrap(),
+                    ),
+                )
+            })
+            .to_vec();
+        let shared = std::collections::HashSet::from(["linear:ENG-1".to_owned()]);
         let messages = ["work", "home"].map(|account| {
             let issues = [Issue {
                 id: "linear:ENG-1".into(),
                 number: "ENG-1".into(),
+                provider: "linear".into(),
                 account: Some(account.into()),
                 due_at_ms: Some(0),
                 ..Default::default()
@@ -1588,6 +1612,31 @@ mod tests {
         });
 
         assert_ne!(messages[0], messages[1]);
+    }
+
+    #[test]
+    fn overdue_matches_the_linked_account_and_keeps_legacy_links() {
+        use thegn_core::issue::{Issue, IssueRef};
+
+        let linked = vec![(
+            "linear:ENG-9".to_owned(),
+            Some(IssueRef::new("linear", "work", "linear:ENG-9").unwrap()),
+        )];
+        let issues = ["work", "home"].map(|account| Issue {
+            id: "linear:ENG-9".into(),
+            number: "ENG-9".into(),
+            provider: "linear".into(),
+            account: Some(account.into()),
+            due_at_ms: Some(0),
+            ..Default::default()
+        });
+
+        let overdue = overdue_notifications(&issues, &linked, 1);
+        assert_eq!(overdue.len(), 1);
+        assert_eq!(overdue[0].0, "linear:ENG-9");
+
+        let legacy = vec![("linear:ENG-9".to_owned(), None)];
+        assert_eq!(overdue_notifications(&issues, &legacy, 1).len(), 2);
     }
 
     #[test]

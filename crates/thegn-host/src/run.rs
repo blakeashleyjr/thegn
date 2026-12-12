@@ -16159,31 +16159,16 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 RefreshKind::Weather(snap, key) => {
-                    // Only a CHANGED reading repaints. A cached redelivery
-                    // (every restart, and every poll inside the interval) is
-                    // byte-identical, and a half-hourly datum must not become a
-                    // half-hourly repaint source.
-                    // A poll in flight across a reload that moved the cache row
-                    // delivers the old place: drop it (THE-2006). Compared
-                    // against `current_config`, which the WeatherPoll arm also
-                    // polls with (model.weather_cfg is re-applied after model
-                    // swaps, so it is not used here).
-                    let live = crate::hydrate_weather::live_key(
+                    let (changed, popup_changed) = apply_weather_result(
+                        &mut model,
+                        &mut bar_detail,
                         &current_config.weather,
                         crate::calendar_docs::CalendarDocs::env_locale().as_deref(),
+                        &key,
+                        *snap,
                     );
-                    if key == live && model.weather.as_ref() != Some(&*snap) {
-                        model.weather = Some(*snap);
-                        // `bars_dirty`, never `dirty`: this is the clock tick's
-                        // damage class — two 1-row rects — not a full-chrome
-                        // recompose. `render_plan`'s tests are the gate.
-                        bars_dirty = true;
-                        // An open calendar popup carries the same reading —
-                        // handed the model's field, so the block and the bar
-                        // can never disagree.
-                        dirty |=
-                            crate::detail::retick_open(&mut bar_detail, model.weather.as_ref());
-                    }
+                    bars_dirty |= changed;
+                    dirty |= popup_changed;
                 }
                 // Consider a fleet read for the `fleet` burn badge. The slot
                 // exists only while the widget is placed and a provider env is
@@ -32357,6 +32342,30 @@ async fn event_loop<T: Terminal>(
             Ok(_) => {}
         }
     }
+}
+
+pub(crate) fn apply_weather_result(
+    model: &mut crate::chrome::FrameModel,
+    bar_detail: &mut Option<crate::detail::DetailOverlay>,
+    cfg: &thegn_core::config_weather::WeatherConfig,
+    locale: Option<&str>,
+    key: &str,
+    snap: thegn_core::weather::WeatherSnapshot,
+) -> (bool, bool) {
+    // Only a CHANGED reading repaints. A cached redelivery (every restart, and
+    // every poll inside the interval) is byte-identical, and a half-hourly datum
+    // must not become a half-hourly repaint source.
+    // Compare against the live config: a one-shot location poll can outlive a
+    // reload that disables weather without changing its cache key.
+    if !cfg.is_active()
+        || key != crate::hydrate_weather::live_key(cfg, locale)
+        || model.weather.as_ref() == Some(&snap)
+    {
+        return (false, false);
+    }
+    model.weather = Some(snap);
+    let popup_changed = crate::detail::retick_open(bar_detail, model.weather.as_ref());
+    (true, popup_changed)
 }
 
 /// Compose the only content allowed on a terminal below the supported frame size.
