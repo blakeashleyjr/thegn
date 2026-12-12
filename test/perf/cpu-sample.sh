@@ -71,6 +71,8 @@ esac
 source "$HERE/lib/env.sh"
 # shellcheck source=test/perf/lib/rss.sh disable=SC1091
 source "$HERE/lib/rss.sh"
+# shellcheck source=test/perf/lib/idle-cpu.sh disable=SC1091
+source "$HERE/lib/idle-cpu.sh"
 # shellcheck source=test/perf/lib/fixture.sh disable=SC1091
 source "$HERE/lib/fixture.sh"
 # Portable `script`/`timeout` wrapping — the util-linux vs BSD split.
@@ -87,7 +89,7 @@ WINDOW_MS=8000 # long enough to average the dashboard's 4s sysinfo cadence
 # on the 14-worktree fixture (release) is ~0.056 cores, dominated by the
 # pre-warmed dashboard collector; a true event-loop spin regression would be
 # 0.5-1.5 cores, far past this. Tighten once the dashboard poll is visibility-gated.
-CEILING=0.12
+CEILING="$PERF_IDLE_CPU_CEILING"
 WAKE_CEILING=""
 CONTEXT_SWITCH_CEILING=""
 DB_WRITE_CEILING=""
@@ -257,6 +259,20 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [[ ! $WORKTREES =~ ^(0|[1-9][0-9]*)$ ]]; then
+  echo 'cpu-sample: --worktrees must be a non-negative decimal count' >&2
+  exit 1
+fi
+
+case "$RSS_CEILING" in
+'' | *[!0-9]*)
+  if [ -n "$RSS_CEILING" ]; then
+    echo 'cpu-sample: --rss-ceiling must be a non-negative integer in KiB' >&2
+    exit 1
+  fi
+  ;;
+esac
+
 # A Tokio worker can be created lazily for each available CPU. Use the host's
 # online CPU count as the daemon growth ceiling unless a caller explicitly
 # supplies one. This is intentionally scoped to the daemon gate below.
@@ -347,7 +363,7 @@ SETTLE_MAX_MS=$((SETTLE_MS > 20000 ? SETTLE_MS : 20000))
 # Includes the paced input phase (~1.7 s for the seventeen-event steady file,
 # ~0.7 s for soak-daemon); the 30 s tail absorbs the difference.
 KEY_PHASE_MAX_MS=41000
-if [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
+if [ "$SCENARIO" = idle ] || [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
   RUN_MS=$((SETTLE_MAX_MS + 1000 + WINDOW_MS + KEY_PHASE_MAX_MS + 30000))
 else
   RUN_MS=$((SETTLE_MAX_MS + 1000 + WINDOW_MS + 30000))
@@ -378,7 +394,7 @@ else
   NO_DAEMON="THEGN_NO_DAEMON=1"
 fi
 WORKLOAD=0
-if [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
+if [ "$SCENARIO" = idle ] || [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
   WORKLOAD=1
   FIFO="$PERF_TMP/input.fifo"
   mkfifo "$FIFO"
@@ -600,12 +616,6 @@ if [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
   exit 1
 fi
 
-# /proc/<pid>/stat fields 14,15 = utime,stime (in CLK_TCK). The comm field (2)
-# may contain spaces/parens, so split on the LAST ')'.
-proc_jiffies() { # $1 = pid -> utime+stime
-  awk '{ s=$0; sub(/^.*\) /,"",s); split(s,a," "); print a[12]+a[13] }' "/proc/$1/stat" 2>/dev/null || echo 0
-}
-
 proc_running() { # true only for a live, non-zombie process
   local state
   kill -0 "$1" 2>/dev/null || return 1
@@ -705,17 +715,7 @@ res_sample() { # $1 = pid -> "children zombies fdtotal fddb fdproc fdsock fdpipe
 # exactly the shape it exists to catch. The loop is bounded by the sample count,
 # so a killed run cannot leave it spinning, and it forks (costing the harness
 # CPU, never thegn's) rather than touching the target.
-rss_peak_sampler() { # $1 = pid, $2 = 1s samples, $3 = file to receive the peak
-  local pid="$1" samples="$2" out="$3" peak=0 v i
-  for ((i = 0; i < samples; i++)); do
-    v="$(proc_rss_kb "$pid")"
-    if [ "$v" -gt "$peak" ]; then peak="$v"; fi
-    sleep 1
-  done
-  printf '%s\n' "$peak" >"$out"
-}
-
-if [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
+if [ "$SCENARIO" = idle ] || [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
   # Allow a first frame, then dismiss onboarding before counting dispatcher
   # output: onboarding-consumed keys do not reach the keymap logger.
   KEYS="$HERE/scenarios/steady-workload.keys"
@@ -795,7 +795,7 @@ if [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" 
     fi
     exit 1
   fi
-  if [ "$EXPECTED_CHARS" -gt 0 ] && { [ "$CHAR_FORWARDED" -lt "$EXPECTED_CHARS" ] || [ "$CHAR_OTHER" -gt 0 ]; }; then
+  if [ "$EXPECTED_CHARS" -gt 0 ] && { ! perf_live_pane_input_ready "$EXPECTED_CHARS" "$CHAR_FORWARDED" || [ "$CHAR_OTHER" -gt 0 ]; }; then
     echo "FAIL: echo keys did not reach the pane ($CHAR_FORWARDED of $EXPECTED_CHARS forwarded, $CHAR_OTHER consumed by a keymap)" >&2
     if [ "$JSON_ONLY" = 1 ]; then
       printf '{"input":{"status":"failed","keys_bytes":%s,"dispatch_lines":%s,"matched":%s,"sessions":null,"forwarded_chars":%s}}\n' "$KEYS_BYTES" "$DISPATCH_LINES" "$MATCHED_LINES" "$CHAR_FORWARDED"
@@ -857,6 +857,7 @@ RES_JSON="null"
 RSS_HOST_JSON="null"
 RSS_DAEMON_JSON="null"
 PERF_LOG_LINE_START=0
+SAMPLE_ERROR=""
 
 if [ "$SAMPLER" = proc ]; then
   # Settle, then capture the process + per-thread baseline at the SAME instant
@@ -882,14 +883,13 @@ if [ "$SAMPLER" = proc ]; then
   QUIESCENT_CORES="$(awk "BEGIN{print $CEILING/2}")"
   SETTLE_USED_MS="$SETTLE_MS"
   while [ "$SETTLE_USED_MS" -lt "$SETTLE_CAP_MS" ]; do
-    Q0="$(proc_jiffies "$PID")"
+    Q0="$(perf_proc_jiffies "$PID")"
     sleep 1
-    Q1="$(proc_jiffies "$PID")"
+    Q1="$(perf_proc_jiffies "$PID")"
     SETTLE_USED_MS=$((SETTLE_USED_MS + 1000))
     awk "BEGIN{exit !(($Q1-$Q0)/$CLK_TCK <= $QUIESCENT_CORES)}" && break
   done
 
-  J0="$(proc_jiffies "$PID")"
   PERF_LOG_LINE_START=0
   if [ -n "$WAKE_CEILING" ] && [ -f "$LOG_FILE" ]; then
     PERF_LOG_LINE_START="$(wc -l <"$LOG_FILE")"
@@ -897,9 +897,6 @@ if [ "$SAMPLER" = proc ]; then
   # Resources at window start — AFTER the settle, so hydration and the lazy opens
   # it triggers are already accounted and any growth from here is accumulation.
   read -r C0 Z0 FD0 FDDB0 FDPR0 FDSK0 FDPI0 TH0 SR0 <<<"$(res_sample "$PID")"
-  # Resident memory at the same window start. Sampled through the lib helper
-  # (procfs VmRSS; `ps -o rss=` on a platform without procfs).
-  RSS0="$(proc_rss_kb "$PID")"
   # The daemon, when this scenario started one. Sampled on the SAME axes: it is
   # the longest-lived process thegn runs, so it is the one where a per-event
   # leak compounds — and the one every other scenario is blind to.
@@ -928,7 +925,6 @@ if [ "$SAMPLER" = proc ]; then
       echo 'note: daemon thread count did not stabilize within 20s; measuring growth from the latest count' >&2
     fi
     read -r DC0 DZ0 DFD0 _ _ _ _ DTH0 _ <<<"$(res_sample "$DPID")"
-    DRSS0="$(proc_rss_kb "$DPID")"
   fi
   # Per-thread CPU **and** per-thread reads. Both, because they answer different
   # questions and the second one is what settled this investigation: the
@@ -958,14 +954,23 @@ if [ "$SAMPLER" = proc ]; then
     fi
     SPAWN_START_EPOCH="$(date +%s.%N)"
   fi
-  # One in-window RSS sampler per process, in the background so the CPU window
-  # stays exactly WINDOW_S long. Each writes its high-water to a file the end of
-  # the window reads; the jobs are bounded by the sample count and waited for.
-  RSS_SAMPLES="$(awk "BEGIN{ n = int(($WINDOW_MS + 999) / 1000); print (n < 1 ? 1 : n) }")"
-  rss_peak_sampler "$PID" "$RSS_SAMPLES" "$PERF_TMP/rss.host.peak" &
+  # Start the measured interval only after setup. Both CPU and RSS use the same
+  # monotonic end deadline, so reader latency cannot extend the RSS window.
+  J0="$(perf_proc_jiffies "$PID")" || {
+    echo 'FAIL: could not read thegn CPU counter at the sample start' >&2
+    SAMPLE_ERROR="linux_cpu_start_sample_missing"
+  }
+  # Boundary RSS is read alongside the CPU start, after resource and thread setup.
+  RSS0="$(proc_rss_kb "$PID")"
+  if [ -n "${DPID:-}" ]; then
+    DRSS0="$(proc_rss_kb "$DPID")"
+  fi
+  MEASURE_START="$(perf_monotonic_seconds)"
+  MEASURE_END="$(awk -v start="$MEASURE_START" -v seconds="$WINDOW_S" 'BEGIN { printf "%.9f", start+seconds }')"
+  perf_rss_sample_until "$PID" "$MEASURE_END" "$PERF_TMP/rss.host.peak" &
   RSS_HOST_JOB=$!
   if [ -n "${DPID:-}" ]; then
-    rss_peak_sampler "$DPID" "$RSS_SAMPLES" "$PERF_TMP/rss.daemon.peak" &
+    perf_rss_sample_until "$DPID" "$MEASURE_END" "$PERF_TMP/rss.daemon.peak" &
     RSS_DAEMON_JOB=$!
   fi
   IDLE_IO_JSON='null'
@@ -975,6 +980,15 @@ if [ "$SAMPLER" = proc ]; then
     IDLE_IO_JOB=$!
   fi
   sleep "$WINDOW_S"
+  J1="$(perf_proc_jiffies "$PID")" || {
+    echo 'FAIL: could not read thegn CPU counter at the sample end' >&2
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}linux_cpu_end_sample_missing"
+  }
+  MEASURE_STOP="$(perf_monotonic_seconds)"
+  RSS1="$(proc_rss_kb "$PID")"
+  if [ -n "${DPID:-}" ] && [ -d "/proc/$DPID" ]; then
+    DRSS1="$(proc_rss_kb "$DPID")"
+  fi
   if [ -n "${IDLE_IO_JOB:-}" ]; then
     wait "$IDLE_IO_JOB"
     IDLE_IO_JSON="$(cat "$PERF_TMP/idle-io.json")"
@@ -1003,15 +1017,17 @@ if [ "$SAMPLER" = proc ]; then
       SPAWN_FAIL=1
     fi
   fi
-  J1="$(proc_jiffies "$PID")"
   read -r C1 Z1 FD1 FDDB1 FDPR1 FDSK1 FDPI1 TH1 SR1 <<<"$(res_sample "$PID")"
-  RSS1="$(proc_rss_kb "$PID")"
   if [ -n "${DPID:-}" ] && [ -d "/proc/$DPID" ]; then
     read -r DC1 DZ1 DFD1 _ _ _ _ DTH1 _ <<<"$(res_sample "$DPID")"
-    DRSS1="$(proc_rss_kb "$DPID")"
   fi
-  CORES_TOTAL="$(awk "BEGIN{printf \"%.4f\", ($J1-$J0)/($CLK_TCK*$WINDOW_S)}")"
-  SYSCR_RATE="$(awk "BEGIN{printf \"%.1f\", ($SR1-$SR0)/$WINDOW_S}")"
+  MEASURED_SECONDS="$(awk -v start="$MEASURE_START" -v stop="$MEASURE_STOP" 'BEGIN { printf "%.9f", stop-start }')"
+  if [ -n "$J0" ] && [ -n "$J1" ]; then
+    CORES_TOTAL="$(perf_proc_cores "$J0" "$J1" "$CLK_TCK" "$MEASURED_SECONDS")"
+  else
+    CORES_TOTAL="null"
+  fi
+  SYSCR_RATE="$(awk "BEGIN{printf \"%.1f\", ($SR1-$SR0)/$MEASURED_SECONDS}")"
   # High-water, not end-of-window: a child reaped just before the second sample
   # still happened, and the peak is what sizes the process table.
   CHILD_PEAK=$((C1 > C0 ? C1 : C0))
@@ -1059,36 +1075,30 @@ if [ "$SAMPLER" = proc ]; then
   # Collect the in-window RSS peaks only now: `wait` costs up to one sample, and
   # doing it before the per-thread loop would push that loop's window past the
   # process-level one, inflating every per-thread `cores` it reports. A sampler
-  # that could not write (the process vanished, the temp dir went away) leaves
-  # the file empty; the peak then rests on the two boundary samples, which is
-  # what an unmeasured window deserves.
-  wait "$RSS_HOST_JOB" 2>/dev/null || true
-  RSS_HOST_SAMPLED="$(cat "$PERF_TMP/rss.host.peak" 2>/dev/null || true)"
-  if [ -n "${DPID:-}" ]; then
-    wait "${RSS_DAEMON_JOB:-}" 2>/dev/null || true
-    RSS_DAEMON_SAMPLED="$(cat "$PERF_TMP/rss.daemon.peak" 2>/dev/null || true)"
+  # that cannot write (the process vanished, the temp dir went away) leaves the
+  # file empty, and a missing in-window peak fails the run instead of hiding in
+  # the boundary readings.
+  if ! wait "$RSS_HOST_JOB" || [ ! -s "$PERF_TMP/rss.host.peak" ]; then
+    echo 'FAIL: host RSS sampler did not produce an in-window sample' >&2
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}host_rss_window_sample_missing"
+    RSS_HOST_SAMPLED=""
+  else
+    RSS_HOST_SAMPLED="$(cat "$PERF_TMP/rss.host.peak")"
   fi
-  RSS_PEAK="$RSS0"
-  if [ "$RSS1" -gt "$RSS_PEAK" ]; then RSS_PEAK="$RSS1"; fi
-  case "${RSS_HOST_SAMPLED:-}" in
-  '' | *[!0-9]*) : ;;
-  *)
-    if [ "$RSS_HOST_SAMPLED" -gt "$RSS_PEAK" ]; then RSS_PEAK="$RSS_HOST_SAMPLED"; fi
-    ;;
-  esac
+  if [ -n "${DPID:-}" ]; then
+    if ! wait "$RSS_DAEMON_JOB" || [ ! -s "$PERF_TMP/rss.daemon.peak" ]; then
+      echo 'FAIL: daemon RSS sampler did not produce an in-window sample' >&2
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}daemon_rss_window_sample_missing"
+      RSS_DAEMON_SAMPLED=""
+    else
+      RSS_DAEMON_SAMPLED="$(cat "$PERF_TMP/rss.daemon.peak")"
+    fi
+  fi
+  RSS_HOST_JSON="$(perf_rss_peak_kb "$RSS0" "$RSS1" "${RSS_HOST_SAMPLED:-}")"
   # Same for the daemon, when one was sampled.
   if [ -n "${DRSS0:-}" ]; then
-    DRSS_PEAK="$DRSS0"
-    if [ "${DRSS1:-0}" -gt "$DRSS_PEAK" ]; then DRSS_PEAK="$DRSS1"; fi
-    case "${RSS_DAEMON_SAMPLED:-}" in
-    '' | *[!0-9]*) : ;;
-    *)
-      if [ "$RSS_DAEMON_SAMPLED" -gt "$DRSS_PEAK" ]; then DRSS_PEAK="$RSS_DAEMON_SAMPLED"; fi
-      ;;
-    esac
+    RSS_DAEMON_JSON="$(perf_rss_peak_kb "$DRSS0" "${DRSS1:-}" "${RSS_DAEMON_SAMPLED:-}")"
   fi
-  RSS_HOST_JSON="${RSS_PEAK:-null}"
-  RSS_DAEMON_JSON="${DRSS_PEAK:-null}"
 else
   # darwin: `top -l 2 -s <window>` prints two samples; the SECOND is CPU%
   # averaged over the interval between them, which is the windowed measurement
@@ -1105,31 +1115,46 @@ else
   # Sample RSS across the same settled window. proc_rss_kb uses `ps -o rss=`
   # when procfs is unavailable, preserving the harness's peak-over-window
   # semantics on macOS too.
-  RSS_SAMPLES="$(awk "BEGIN{ n = int(($WINDOW_MS + 999) / 1000); print (n < 1 ? 1 : n) }")"
-  rss_peak_sampler "$PID" "$RSS_SAMPLES" "$PERF_TMP/rss.host.peak" &
+  TOP_INTERVAL="$(awk -v seconds="$WINDOW_S" 'BEGIN { n = int(seconds + 0.5); print (n < 1 ? 1 : n) }')"
+  RSS0="$(proc_rss_kb "$PID")"
+  MEASURE_START="$(perf_monotonic_seconds)"
+  MEASURE_END="$(awk -v start="$MEASURE_START" -v seconds="$WINDOW_S" 'BEGIN { printf "%.9f", start+seconds }')"
+  perf_rss_sample_until "$PID" "$MEASURE_END" "$PERF_TMP/rss.host.peak" &
   RSS_HOST_JOB=$!
   if [ "$SCENARIO" = soak-daemon ] && [ -n "${DAEMON_LAUNCHER:-}" ]; then
     DPID="$DAEMON_LAUNCHER"
-    rss_peak_sampler "$DPID" "$RSS_SAMPLES" "$PERF_TMP/rss.daemon.peak" &
+    DRSS0="$(proc_rss_kb "$DPID")"
+    perf_rss_sample_until "$DPID" "$MEASURE_END" "$PERF_TMP/rss.daemon.peak" &
     RSS_DAEMON_JOB=$!
   fi
-  PCT="$(/usr/bin/top -l 2 -s "$(awk "BEGIN{printf \"%d\", ($WINDOW_S + 0.5)}")" \
-    -pid "$PID" -stats cpu 2>/dev/null |
-    awk '/^%CPU/ { seen = 1; next } seen && NF { last = $1 } END { print last }')"
-  wait "$RSS_HOST_JOB" 2>/dev/null || true
-  RSS_HOST_JSON="$(cat "$PERF_TMP/rss.host.peak" 2>/dev/null || echo null)"
+  CORES_TOTAL="$(perf_darwin_cores "$PID" "$TOP_INTERVAL")" || CORES_TOTAL=""
+  RSS1="$(proc_rss_kb "$PID")"
   if [ -n "${RSS_DAEMON_JOB:-}" ]; then
-    wait "$RSS_DAEMON_JOB" 2>/dev/null || true
-    RSS_DAEMON_JSON="$(cat "$PERF_TMP/rss.daemon.peak" 2>/dev/null || echo null)"
+    DRSS1="$(proc_rss_kb "$DPID")"
   fi
-  [ -n "$PCT" ] || PCT=0
-  # Same rule as the /proc path: a process that died inside the window measured
-  # nothing (top prints a stale/zero sample), so fail rather than report it.
-  if ! proc_running "$PID"; then
-    echo 'FAIL: thegn exited before the sample window ended — the numbers below are not a measurement' >&2
-    SPAWN_FAIL=1
+  if [ -z "$CORES_TOTAL" ] || ! proc_running "$PID"; then
+    echo 'FAIL: Darwin CPU sampler did not observe thegn through the end of the sample window' >&2
+    CORES_TOTAL="null"
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_cpu_end_sample_missing"
   fi
-  CORES_TOTAL="$(awk "BEGIN{printf \"%.4f\", $PCT/100}")"
+  if ! wait "$RSS_HOST_JOB" || [ ! -s "$PERF_TMP/rss.host.peak" ]; then
+    echo 'FAIL: host RSS sampler did not produce an in-window sample' >&2
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}host_rss_window_sample_missing"
+    RSS_HOST_SAMPLED=""
+  else
+    RSS_HOST_SAMPLED="$(cat "$PERF_TMP/rss.host.peak")"
+  fi
+  RSS_HOST_JSON="$(perf_rss_peak_kb "$RSS0" "$RSS1" "$RSS_HOST_SAMPLED")"
+  if [ -n "${RSS_DAEMON_JOB:-}" ]; then
+    if ! wait "$RSS_DAEMON_JOB" || [ ! -s "$PERF_TMP/rss.daemon.peak" ]; then
+      echo 'FAIL: daemon RSS sampler did not produce an in-window sample' >&2
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}daemon_rss_window_sample_missing"
+      RSS_DAEMON_SAMPLED=""
+    else
+      RSS_DAEMON_SAMPLED="$(cat "$PERF_TMP/rss.daemon.peak")"
+    fi
+    RSS_DAEMON_JSON="$(perf_rss_peak_kb "$DRSS0" "$DRSS1" "$RSS_DAEMON_SAMPLED")"
+  fi
 fi
 
 WAKE_RATE_MAX="null"
@@ -1225,6 +1250,7 @@ fi
 INPUT_JSON="${INPUT_JSON:-null}"
 perf_check_systemd_calls
 RESULT="{\"scenario\":\"$SCENARIO\",\"build\":\"$BUILD\",\"worktrees\":$WORKTREES,\"worktrees_collected\":$WORKTREES_COLLECTED,\"window_ms\":$WINDOW_MS,\"settle_used_ms\":${SETTLE_USED_MS:-$SETTLE_MS},\"cores_total\":$CORES_TOTAL,\"rss_host_kb\":$RSS_HOST_JSON,\"rss_daemon_kb\":$RSS_DAEMON_JSON,\"threads\":$THREAD_JSON,\"resources\":$RES_JSON,\"spawn_rate\":$SPAWN_JSON,\"input\":$INPUT_JSON,\"git_sha\":\"$GIT_SHA\",\"host_tag\":\"$HOST_TAG\"}"
+RESULT="$(perf_result_with_sample_error "$RESULT" "$SAMPLE_ERROR")"
 if [ -n "$WAKE_CEILING" ]; then
   RESULT="${RESULT%\}} ,\"wakes_per_s_max\":$WAKE_RATE_MAX,\"wake_rollups\":$WAKE_ROLLUPS,\"wake_ceiling\":$WAKE_CEILING}"
 fi
@@ -1239,7 +1265,7 @@ if [ "$RECORD" = 1 ]; then
 fi
 
 if [ "$JSON_ONLY" = 1 ]; then
-  printf '%s\n' "$RESULT"
+  perf_emit_result "$RESULT"
 else
   echo "scenario=$SCENARIO build=$BUILD worktrees=$WORKTREES window=${WINDOW_MS}ms settle=${SETTLE_USED_MS:-$SETTLE_MS}ms"
   echo "input: $INPUT_JSON"
@@ -1268,7 +1294,7 @@ else
     echo "  fds=$FD0 -> $FD1 (peak $FD_PEAK)"
     echo "    db=$FDDB0 -> $FDDB1   procfs=$FDPR0 -> $FDPR1   sock=$FDSK0 -> $FDSK1   pipe=$FDPI0 -> $FDPI1"
     echo "  threads=$TH0 -> $TH1 (peak $THREAD_PEAK)"
-    echo "  rss: host peak=${RSS_PEAK:-?} KiB   daemon peak=${DRSS_PEAK:-n/a} KiB"
+    echo "  rss: host peak=${RSS_HOST_JSON} KiB   daemon peak=${RSS_DAEMON_JSON} KiB"
     echo "  ceilings: db fd=$DB_FD_CEILING  thread peak=$THREAD_PEAK_CEILING  rss=${RSS_CEILING:-unset}  lfs fixture=$LFS_FIXTURE"
     echo "  read syscalls=${SYSCR_RATE}/s"
     if [ -n "${DPID:-}" ]; then
@@ -1296,10 +1322,18 @@ fi
 # The idle scenario encodes the 0%-idle invariant against a FIXED ceiling so a
 # regressed baseline can never silently raise the bar.
 if [ "$SCENARIO" = idle ] && [ "$BUILD" != debug ]; then
-  if awk "BEGIN{exit !($CORES_TOTAL > $CEILING)}"; then
-    echo "FAIL: idle cores_total=$CORES_TOTAL exceeds ceiling=$CEILING cores" >&2
-    exit 2
+  if [ "$CORES_TOTAL" != null ]; then
+    perf_check_idle_cpu "$CORES_TOTAL" "$CEILING"
   fi
+fi
+if [ -n "$RSS_CEILING" ] && [ "$BUILD" != debug ]; then
+  perf_check_rss_ceiling rss_host_kb "$RSS_HOST_JSON" "$RSS_CEILING"
+  if [ "$SCENARIO" = soak-daemon ]; then
+    perf_check_rss_ceiling rss_daemon_kb "$RSS_DAEMON_JSON" "$RSS_CEILING"
+  fi
+fi
+if [ -n "$SAMPLE_ERROR" ]; then
+  exit 1
 fi
 if [ -n "$WAKE_CEILING" ] && [ "$BUILD" != debug ]; then
   if awk "BEGIN{exit !($WAKE_RATE_MAX > $WAKE_CEILING)}"; then
@@ -1342,17 +1376,6 @@ if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
     "thegn.db descriptors (main + WAL + shm) over the absolute ceiling (THE-700: 74 in the incident)"
   res_check thread_peak "$THREAD_PEAK" "$THREAD_PEAK_CEILING" \
     "thread high-water over the absolute ceiling (THE-700)"
-  # Memory is gated only once a real number fixes the ceiling: `RSS_CEILING` is
-  # empty by default because inventing one would either fail a healthy run or
-  # pass a leak. `--rss-ceiling KB` enforces it on both processes independently.
-  if [ -n "$RSS_CEILING" ]; then
-    res_check rss_host_kb "${RSS_PEAK:-0}" "$RSS_CEILING" \
-      "host resident memory over the fixed ceiling (THE-2664; fix the ceiling from a measured run, never from a failing one)"
-    if [ -n "${DRSS_PEAK:-}" ]; then
-      res_check rss_daemon_kb "$DRSS_PEAK" "$RSS_CEILING" \
-        "pane daemon resident memory over the fixed ceiling (THE-2664)"
-    fi
-  fi
   if awk "BEGIN{exit !($SYSCR_RATE > $SYSCR_RATE_CEILING)}"; then
     echo "FAIL: syscr_per_s=$SYSCR_RATE exceeds ceiling=$SYSCR_RATE_CEILING — a scan lane is probably saturated" >&2
     RES_FAIL=1
