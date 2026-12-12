@@ -166,8 +166,8 @@ cmp -s "$tmp/bundled-profile" "$batteries_home/Library/Application Support/Thegn
 grep -Fxq 'pre-existing terminal profile' "$batteries_home/.config/alacritty/alacritty.toml" || fail "launcher changed the user's existing Alacritty profile"
 grep -Fq "$batteries_home/Library/Application Support/Thegn/fontconfig.conf" "$tmp/batteries-launch.log" || fail "launcher did not pass generated Fontconfig path"
 grep -Fq "$batteries_bundle/Contents/Resources/fonts" "$tmp/batteries-launch.log" || fail "launcher did not expose bundled font directory"
-grep -Fxq "$batteries_bundle/Contents/MacOS/thegn-bin" "$batteries-runtime.path" || fail "launcher did not execute the physical bundled Thegn binary"
-grep -Fxq "$batteries_home/Library/Application Support/Thegn/alacritty.toml" "$batteries-runtime.config" || fail "Thegn did not receive its selected user-local Alacritty config"
+grep -Fxq "$batteries_bundle/Contents/MacOS/thegn-bin" "$tmp/batteries-runtime.path" || fail "launcher did not execute the physical bundled Thegn binary"
+grep -Fxq "$batteries_home/Library/Application Support/Thegn/alacritty.toml" "$tmp/batteries-runtime.config" || fail "Thegn did not receive its selected user-local Alacritty config"
 if ! python3 - "$batteries_home/Library/Application Support/Thegn/fontconfig.conf" "$batteries_bundle/Contents/Resources/fonts" "$batteries_home/Library/Application Support/Thegn/font-cache" <<'PY'
 import pathlib
 import sys
