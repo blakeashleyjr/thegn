@@ -372,6 +372,17 @@ mark rather than a numeric zero.
 - **THEN** the power panel is not placed
 - **AND** the power-supply collector is not demanded by Overview
 
+### Requirement: Power tab visibility
+
+The standalone Power tab SHALL be available when static power discovery finds
+a qualifying source, including a USB-C or USB-PD supply without a battery.
+
+#### Scenario: USB-C or USB-PD is the only qualifying power source
+
+- **WHEN** a USB-C or USB-PD supply is present and no battery or other
+  qualifying power source is present
+- **THEN** the standalone Power tab is visible
+
 ### Requirement: Frozen Overview frame
 
 The monitor SHALL copy a sampled frame into overlay-owned Overview state before

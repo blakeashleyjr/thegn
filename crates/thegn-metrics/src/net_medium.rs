@@ -75,9 +75,16 @@ pub fn select_medium(facts: &[IfaceFact]) -> NetMedium {
 
 /// Choose the path medium and retain its interface and selection rationale.
 pub fn select_medium_explained(facts: &[IfaceFact]) -> MediumSelection {
+    select_medium_explained_by(facts, |fact| is_loopback(&fact.name))
+}
+
+pub(crate) fn select_medium_explained_by(
+    facts: &[IfaceFact],
+    is_loopback: impl Fn(&IfaceFact) -> bool,
+) -> MediumSelection {
     let defaults: Vec<_> = facts
         .iter()
-        .filter(|fact| !is_loopback(&fact.name) && fact.default_route)
+        .filter(|fact| !is_loopback(fact) && fact.default_route)
         .collect();
     if !defaults.is_empty() {
         if defaults.len() > 1 {
@@ -105,14 +112,14 @@ pub fn select_medium_explained(facts: &[IfaceFact]) -> MediumSelection {
 
     let active_unknown = facts
         .iter()
-        .any(|fact| !is_loopback(&fact.name) && fact.up && fact.medium == NetMedium::Unknown);
+        .any(|fact| !is_loopback(fact) && fact.up && fact.medium == NetMedium::Unknown);
     if active_unknown {
         return selection(NetMedium::Unknown, None, MediumReason::ActiveUnknownLink);
     }
 
     let active: Vec<_> = facts
         .iter()
-        .filter(|fact| !is_loopback(&fact.name) && fact.up && is_physical(fact.medium))
+        .filter(|fact| !is_loopback(fact) && fact.up && is_physical(fact.medium))
         .collect();
     if active.len() == 1 {
         selection(
