@@ -6753,6 +6753,7 @@ pub const BWRAP_SUBSTRATE: &[&str] = &[
 // mounts) lives in `crate::ssh_creds`; re-exported here for existing callers.
 pub use crate::ssh_creds::prepare_ssh_config;
 pub use crate::ssh_creds::prepare_ssh_dir;
+pub use crate::ssh_creds::prepare_ssh_dir_for_mounts;
 
 #[derive(Debug, Default, Clone)]
 pub struct SandboxStats {

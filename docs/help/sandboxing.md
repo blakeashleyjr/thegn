@@ -49,11 +49,14 @@ In plain terms:
   `~/.aws` and other cloud CLI logins, the `gh` token, `~/.netrc` and similar)
   and the repositories beside the worktree, and keeps agent settings read-only.
   The rest of home stays readable, the agent's own login stays usable, and the
-  network is open. On local bwrap launches, `~/.ssh/config` and
-  `~/.ssh/known_hosts` are staged with SSH-safe ownership and modes; private
-  keys stay hidden and SSH authentication uses the forwarded agent socket. It
-  stops accidental writes outside the worktree; it does not stop a hostile
-  agent from reading or sending anything else it can see.
+  network is open. On local bwrap launches, `~/.ssh/config`,
+  `~/.ssh/known_hosts` and public identity files are staged with SSH-safe
+  ownership and modes; private keys stay hidden. When `SSH_AUTH_SOCK` is
+  admitted by the sandbox environment policy and its socket is live, bwrap
+  binds that socket at its existing path so SSH can use the forwarded agent
+  without exposing the rest of `/tmp` or `/run/user`. It stops accidental
+  writes outside the worktree; it does not stop a hostile agent from reading
+  or sending anything else it can see.
 - `sealed` hides `$HOME` and the network. It shares the host's toolchain and
   package caches (cargo, rustup, npm and similar) read-only, so code in the
   sandbox cannot plant something the host later runs. Hook and compiler caches

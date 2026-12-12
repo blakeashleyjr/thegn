@@ -482,9 +482,17 @@ attach SHALL be refused before provider sync or remote worktree transfer.
 #### Scenario: Standard bwrap agent can use the user's SSH config
 
 - **WHEN** a standard local bwrap agent has a readable `~/.ssh/config` and
-  `~/.ssh/known_hosts`
-- **THEN** the sandbox mounts user-owned copies at `~/.ssh` with modes accepted
-  by OpenSSH, leaves private keys out, and retains SSH-agent forwarding
+  `~/.ssh/known_hosts`, including a configured public identity or certificate
+- **THEN** the sandbox mounts a complete user-owned snapshot at `~/.ssh` with
+  `0600` client files accepted by OpenSSH, leaves private keys out, and retains
+  SSH-agent forwarding when `SSH_AUTH_SOCK` is admitted and live
+
+#### Scenario: Standard bwrap agent forwards only the admitted SSH socket
+
+- **WHEN** a standard local bwrap agent has a live admitted `SSH_AUTH_SOCK`
+  under `/tmp` or `/run/user`
+- **THEN** bwrap binds that socket at its configured path without exposing the
+  containing temporary or runtime directory
 
 ### Requirement: Per-worktree tunnel via a sidecar leaves the host untouched
 

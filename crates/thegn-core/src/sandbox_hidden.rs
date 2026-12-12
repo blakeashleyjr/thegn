@@ -335,7 +335,44 @@ pub(crate) fn host_hidden_masks(
         .zip(mounts)
         .map(|(host, (_, dest))| (host.as_path(), *dest))
         .collect();
-    crate::sandbox_runtime_escape::plan_escape_masks(&paths, &canonical_refs, explicit_dests)
+    let mut masks = Vec::new();
+    for (path, kind) in &paths {
+        for (index, (host, dest)) in canonical_refs.iter().enumerate() {
+            let Ok(relative) = path.strip_prefix(host) else {
+                continue;
+            };
+            let translated = if relative.as_os_str().is_empty() {
+                dest.to_path_buf()
+            } else {
+                dest.join(relative)
+            };
+            // A later directory bind can completely cover this translation.
+            // Skip only this route; another bind that exposes the same host
+            // credential still gets its own mask below.
+            if canonical_refs
+                .iter()
+                .skip(index + 1)
+                .any(|(_, later_dest)| {
+                    later_dest != dest
+                        && translated.starts_with(later_dest)
+                        && later_dest.starts_with(dest)
+                })
+            {
+                continue;
+            }
+            let route = [(*host, *dest)];
+            for mask in crate::sandbox_runtime_escape::plan_escape_masks(
+                &[(path.clone(), *kind)],
+                &route,
+                explicit_dests,
+            ) {
+                if !masks.contains(&mask) {
+                    masks.push(mask);
+                }
+            }
+        }
+    }
+    masks
 }
 
 /// The `systemd-run` properties hiding `hidden`: one `InaccessiblePaths=` per
