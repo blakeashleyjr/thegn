@@ -36,6 +36,11 @@ fs-watcher: on a file change it MUST re-parse only files whose stored
 `source_hash` differs from the file's current contents, and rewrite only the
 edges touching those files' entities. A file whose hash is unchanged MUST NOT be
 re-parsed, and entities that vanished from a re-parsed file MUST be removed.
+The graph builder's skip MUST key on the hash at which it last resolved that
+file's edges to completion, not on the stored entity hash alone: the worktree
+index writes the same entity hash without edges, and a file whose language
+server pass failed (overloaded, timed out, not started) MUST stay due so a
+later pass resolves its edges.
 
 #### Scenario: Only changed files are re-parsed
 

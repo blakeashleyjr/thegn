@@ -7,7 +7,10 @@
 //! `textDocument/references`, resolves each caller location back to the entity
 //! that encloses it (tree-sitter spans), and writes `caller → callee` edges.
 //! The footer and the `blast_radius` MCP tool only ever *read* the persisted
-//! graph. Incremental: a file whose `source_hash` is unchanged is skipped.
+//! graph. Incremental: a file whose edges were already resolved at its current
+//! `source_hash` is skipped (the builder's own record — the worktree index
+//! writes the same entity hash without any edges, so the stored hash alone does
+//! not prove the edges are current).
 //!
 //! Strictly additive: with `[lsp]` off / no server / an unserved language, no
 //! edges are written and every reader falls back — see the module tests and the
@@ -65,6 +68,37 @@ static BUILT: crate::diff_watch::Seen = crate::diff_watch::Seen::new();
 static BUILD_CANCEL: std::sync::Mutex<Option<(std::path::PathBuf, CancelToken)>> =
     std::sync::Mutex::new(None);
 static BUILD_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Absolute file → the `source_hash` at which this builder last resolved the
+/// file's caller edges to completion. The incremental skip reads this, NOT the
+/// `sem_entity.source_hash` column: the worktree index (`repo_index`) writes
+/// that column with the same hash but never any edges, so a dirty file it
+/// crawled first used to be skipped here forever and never got callers. A file
+/// whose LSP pass failed transiently (overloaded, timed out, server not up) is
+/// not recorded, so a later pass retries it. Process-local and bounded: a
+/// restart re-resolves each changed file once.
+static EDGES_BUILT: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+const EDGES_BUILT_CAP: usize = 4096;
+
+fn edges_current(file: &str, hash: &str) -> bool {
+    EDGES_BUILT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|built| built.get(file))
+        .is_some_and(|built| built == hash)
+}
+
+fn mark_edges_built(file: &str, hash: &str) {
+    let mut built = EDGES_BUILT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let built = built.get_or_insert_with(HashMap::new);
+    if built.len() >= EDGES_BUILT_CAP && !built.contains_key(file) {
+        built.clear(); // a cache, not a ledger: worst case is one re-resolve
+    }
+    built.insert(file.to_string(), hash.to_string());
+}
 
 fn supersede_build(root: &Path) -> Option<(CancelToken, u64)> {
     let mut current = BUILD_CANCEL
@@ -221,8 +255,10 @@ fn build_graph_with_file_persist_hook(
             continue;
         };
         let hash = source_hash(&src);
-        // Incremental skip: unchanged source ⇒ its edges are already current.
-        if db.file_source_hash(&abs_s).ok().flatten().as_deref() == Some(hash.as_str()) {
+        // Incremental skip: this builder already resolved this file's edges at
+        // this exact source. (The stored entity hash is not enough: the
+        // worktree index writes it too, without edges.)
+        if edges_current(&abs_s, &hash) {
             continue;
         }
 
@@ -246,6 +282,7 @@ fn build_graph_with_file_persist_hook(
         );
 
         if changed.is_empty() {
+            mark_edges_built(&abs_s, &hash);
             continue;
         }
 
@@ -254,6 +291,7 @@ fn build_graph_with_file_persist_hook(
         // semantic graph is tree-sitter-tier (the `Lang::from_path` guard above),
         // so the registry key here always maps to a grammar too.
         let Some(key) = lsp.resolve_key(&f.new_path) else {
+            mark_edges_built(&abs_s, &hash);
             continue;
         };
         let client = match lsp.client_with_cancel(root, &key, Some(cancel)) {
@@ -288,6 +326,7 @@ fn build_graph_with_file_persist_hook(
         let mut edges: Vec<SemEdgeRow> = Vec::new();
         let mut caller_upserts: Vec<SemEntityRow> = Vec::new();
         let mut file_overloaded = false;
+        let mut file_incomplete = false;
 
         for ch in &changed {
             // The full-span entity for this change (same (name, start_line) key).
@@ -318,7 +357,10 @@ fn build_graph_with_file_persist_hook(
                     file_overloaded = true;
                     continue;
                 }
-                Err(_) => continue,
+                Err(_) => {
+                    file_incomplete = true;
+                    continue;
+                }
             };
             for l in locs {
                 if l.scope == thegn_svc::lsp::LocationScope::Outside {
@@ -365,7 +407,10 @@ fn build_graph_with_file_persist_hook(
         for c in &caller_upserts {
             let _ = db.upsert_entity(c); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
         }
-        let _ = db.replace_edges_for_dsts(&callee_ids, &edges); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
+        let edges_written = db.replace_edges_for_dsts(&callee_ids, &edges).is_ok(); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
+        if edges_written && !file_overloaded && !file_incomplete {
+            mark_edges_built(&abs_s, &hash);
+        }
         changed_any = true;
     }
 
@@ -645,6 +690,89 @@ mod tests {
 
         let live = CancelToken::new();
         assert!(build_graph(repo.path(), &lsp, &db, &live).is_some());
+    }
+
+    #[test]
+    fn a_file_the_worktree_index_hashed_still_gets_its_edges_resolved() {
+        fn git(root: &Path, args: &[&str]) {
+            let mut command = thegn_core::util::git_cmd(root);
+            command
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null");
+            crate::bounded_git_probe::capture(command, None, "blast-radius index fixture")
+                .unwrap_or_else(|error| panic!("git {args:?} failed: {error}"));
+        }
+
+        let repo = tempfile::Builder::new()
+            .prefix("thegn-blast-index-")
+            .tempdir()
+            .unwrap();
+        git(repo.path(), &["init", "-q"]);
+        git(repo.path(), &["config", "user.name", "Test"]);
+        git(
+            repo.path(),
+            &["config", "user.email", "test@example.invalid"],
+        );
+        let source = repo.path().join("src/lib.rs");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "pub fn target() {}\n").unwrap();
+        git(repo.path(), &["add", "src/lib.rs"]);
+        git(
+            repo.path(),
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "seed"],
+        );
+        std::fs::write(&source, "pub fn target() { let _x = 1; }\n").unwrap();
+
+        // The worktree index crawls the dirty file first: same entity hash,
+        // no edges.
+        let db = Db::open_memory().unwrap();
+        crate::repo_index::crawl_worktree(repo.path(), 100, &db);
+        let abs_source = source.to_string_lossy().into_owned();
+        let current_hash = source_hash(&std::fs::read_to_string(&source).unwrap());
+        assert_eq!(
+            db.file_source_hash(&abs_source).unwrap().as_deref(),
+            Some(current_hash.as_str()),
+            "fixture: the index recorded the current hash"
+        );
+
+        // A rust server that cannot start: the LSP pass fails transiently.
+        let config = thegn_core::config::Config {
+            lsp: thegn_core::config::LspConfig {
+                enabled: true,
+                servers: vec![thegn_core::config::LspServerConfig {
+                    lang: "rust".into(),
+                    command: repo
+                        .path()
+                        .join("missing-language-server")
+                        .to_string_lossy()
+                        .into_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let supervisor = crate::lsp::LspSupervisor::from_config(&config);
+        let lsp = supervisor.handle();
+        let live = CancelToken::new();
+
+        let mut processed = 0;
+        assert!(
+            build_graph_with_file_persist_hook(repo.path(), &lsp, &db, &live, || processed += 1)
+                .is_some()
+        );
+        assert_eq!(
+            processed, 1,
+            "a file indexed without edges must not be skipped as edge-current"
+        );
+
+        // Its edges were never resolved, so the next pass retries it.
+        assert!(
+            build_graph_with_file_persist_hook(repo.path(), &lsp, &db, &live, || processed += 1)
+                .is_some()
+        );
+        assert_eq!(processed, 2, "a failed LSP pass must stay retryable");
     }
 
     #[test]

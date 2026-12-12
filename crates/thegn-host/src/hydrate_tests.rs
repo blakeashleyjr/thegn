@@ -1734,9 +1734,27 @@ fn db_worktree_list_marks_missing_local_rows_but_never_marks_remote_rows() {
     assert!(rows.iter().any(|row| row.worktree == ssh));
     assert!(rows.iter().any(|row| row.worktree == kubernetes));
     assert!(rows.iter().any(|row| row.worktree == dormant_local));
-    assert!(listed.iter().find(|row| row.path == dormant_local).unwrap().folder_gone);
-    assert!(!listed.iter().find(|row| row.path == ssh).unwrap().folder_gone);
-    assert!(!listed.iter().find(|row| row.path == kubernetes).unwrap().folder_gone);
+    assert!(
+        listed
+            .iter()
+            .find(|row| row.path == dormant_local)
+            .unwrap()
+            .folder_gone
+    );
+    assert!(
+        !listed
+            .iter()
+            .find(|row| row.path == ssh)
+            .unwrap()
+            .folder_gone
+    );
+    assert!(
+        !listed
+            .iter()
+            .find(|row| row.path == kubernetes)
+            .unwrap()
+            .folder_gone
+    );
 }
 
 #[test]
@@ -2194,7 +2212,11 @@ fn prune_reaps_a_branch_group_whose_dir_is_a_dot_git_less_remnant() {
         1
     );
     assert!(session.worktrees.is_empty());
-    assert_eq!(db.worktrees().unwrap().len(), 1, "the gone registry row remains available for explicit Forget");
+    assert_eq!(
+        db.worktrees().unwrap().len(),
+        1,
+        "the gone registry row remains available for explicit Forget"
+    );
 
     let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
 }
@@ -2281,7 +2303,10 @@ fn db_worktree_list_keeps_a_remnant_row_git_still_lists() {
     let listed = db_worktree_list(&db, &thegn_core::config::Config::default());
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].path, far_s);
-    assert!(listed[0].folder_gone, "a .git-less remnant is not a live checkout");
+    assert!(
+        listed[0].folder_gone,
+        "a .git-less remnant is not a live checkout"
+    );
     assert_eq!(db.worktrees().unwrap().len(), 1);
 }
 
@@ -2370,15 +2395,32 @@ fn test_branch(name: &str) -> thegn_core::gitrefs::BranchInfo {
 #[test]
 fn failed_branch_fetch_preserves_cached_observation() {
     let good = vec![test_branch("main")];
-    let branches =
-        apply_branch_refresh(None, true, Some(Err("failure".into())), Some(good.clone()));
+    let branches = apply_branch_refresh(
+        None,
+        true,
+        Some(Err("failure".into())),
+        Some(good.clone()),
+        crate::branch_cache::epoch(),
+    );
     assert_eq!(branches, good);
 
-    let branches = apply_branch_refresh(None, true, Some(Err("failure".into())), None);
+    let branches = apply_branch_refresh(
+        None,
+        true,
+        Some(Err("failure".into())),
+        None,
+        crate::branch_cache::epoch(),
+    );
     assert!(branches.is_empty(), "cold failure has no fabricated data");
 
     let fresh = vec![test_branch("feature")];
-    let branches = apply_branch_refresh(None, true, Some(Ok(fresh.clone())), None);
+    let branches = apply_branch_refresh(
+        None,
+        true,
+        Some(Ok(fresh.clone())),
+        None,
+        crate::branch_cache::epoch(),
+    );
     assert_eq!(branches, fresh);
 }
 
@@ -2387,12 +2429,13 @@ fn failed_branch_fetch_does_not_poison_shared_cache() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let good = vec![test_branch("main")];
-    crate::branch_cache::put(root, good.clone());
+    crate::branch_cache::put(root, good.clone(), crate::branch_cache::epoch());
     let branches = apply_branch_refresh(
         Some(root),
         true,
         Some(Err("malformed branch row".into())),
         crate::branch_cache::get(root).map(|(branches, _)| branches),
+        crate::branch_cache::epoch(),
     );
     assert_eq!(branches, good);
     assert!(branch_failure_age(root, std::time::Instant::now()).is_some());
@@ -2400,7 +2443,13 @@ fn failed_branch_fetch_does_not_poison_shared_cache() {
     assert_eq!(cached, good);
 
     let fresh = vec![test_branch("feature")];
-    let branches = apply_branch_refresh(Some(root), true, Some(Ok(fresh.clone())), None);
+    let branches = apply_branch_refresh(
+        Some(root),
+        true,
+        Some(Ok(fresh.clone())),
+        None,
+        crate::branch_cache::epoch(),
+    );
     assert_eq!(branches, fresh);
     assert!(branch_failure_age(root, std::time::Instant::now()).is_none());
     let (cached, _) = crate::branch_cache::get(root).expect("successful refresh updates cache");
@@ -3926,6 +3975,9 @@ fn workspace_list_gives_the_sessions_own_fallback_its_root() {
 #[test]
 fn my_work_branch_evidence_requires_a_matching_tracker_issue_key() {
     assert!(super::branch_names_issue("the-3036-fix", "THE-3036"));
-    assert!(!super::branch_names_issue("release-2026.12", "RELEASE-2026"));
+    assert!(!super::branch_names_issue(
+        "release-2026.12",
+        "RELEASE-2026"
+    ));
     assert!(!super::branch_names_issue("the-3036-fix", "THE-3037"));
 }

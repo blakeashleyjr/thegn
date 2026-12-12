@@ -29,6 +29,22 @@ use thegn_core::gitrefs::BranchInfo;
 pub(crate) const BRANCH_CACHE_TTL: Duration = Duration::from_secs(5);
 const CACHE_CAPACITY: usize = 64;
 
+/// Bumped by [`invalidate_all`] (under the cache lock). A fetch captures it
+/// with [`epoch`] BEFORE running git and hands it to [`put`] / [`put_holders`],
+/// which drop the result when an invalidation landed in between: otherwise a
+/// list read before a ref moved would be re-inserted with a fresh timestamp
+/// right after the invalidation and served as current for a whole TTL.
+static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The invalidation epoch to capture before fetching (see [`put`]).
+pub(crate) fn epoch() -> u64 {
+    EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn epoch_is_current(fetched_at: u64) -> bool {
+    epoch() == fetched_at
+}
+
 fn make_room<T>(cache: &mut HashMap<PathBuf, (T, Instant)>, path: &Path) {
     if !cache.contains_key(path)
         && cache.len() >= CACHE_CAPACITY
@@ -64,8 +80,11 @@ pub(crate) fn get_holders(repo_root: &Path) -> Option<(Holders, Duration)> {
         .map(|(holders, at)| (holders.clone(), at.elapsed()))
 }
 
-pub(crate) fn put_holders(repo_root: &Path, holders: Holders) {
+pub(crate) fn put_holders(repo_root: &Path, holders: Holders, fetched_at: u64) {
     let mut map = holders_cache().lock().unwrap();
+    if !epoch_is_current(fetched_at) {
+        return;
+    }
     make_room(&mut map, repo_root);
     map.insert(repo_root.to_path_buf(), (holders, Instant::now()));
 }
@@ -77,9 +96,14 @@ pub(crate) fn get(repo_root: &Path) -> Option<(Vec<BranchInfo>, Duration)> {
         .map(|(branches, at)| (branches.clone(), at.elapsed()))
 }
 
-/// Store a freshly-fetched branch list for `repo_root`.
-pub(crate) fn put(repo_root: &Path, branches: Vec<BranchInfo>) {
+/// Store a freshly-fetched branch list for `repo_root`. `fetched_at` is the
+/// [`epoch`] read before the fetch started; a list fetched across an
+/// [`invalidate_all`] is stale and is dropped instead of cached.
+pub(crate) fn put(repo_root: &Path, branches: Vec<BranchInfo>, fetched_at: u64) {
     let mut map = cache().lock().unwrap();
+    if !epoch_is_current(fetched_at) {
+        return;
+    }
     make_room(&mut map, repo_root);
     map.insert(repo_root.to_path_buf(), (branches, Instant::now()));
 }
@@ -90,8 +114,13 @@ pub(crate) fn put(repo_root: &Path, branches: Vec<BranchInfo>) {
 /// `git` subprocess, which must never run on the loop, so we clear the whole
 /// (tiny, in-memory) map instead. Cheap — no I/O.
 pub(crate) fn invalidate_all() {
-    cache().lock().unwrap().clear();
-    holders_cache().lock().unwrap().clear();
+    {
+        let mut branches = cache().lock().unwrap();
+        let mut holders = holders_cache().lock().unwrap();
+        EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        branches.clear();
+        holders.clear();
+    }
     // The memoised in-process HEAD reads share the same ref-move signal.
     crate::worktree_snapshot::invalidate_head_reads();
 }
@@ -380,11 +409,43 @@ mod tests {
             date: 0,
             subject: "init".into(),
         }];
-        put(&root, branches.clone());
+        put(&root, branches.clone(), epoch());
         let (got, _age) = get(&root).expect("entry present after put");
         assert_eq!(got, branches);
 
         invalidate_all();
         assert!(get(&root).is_none());
+    }
+
+    #[test]
+    fn a_fetch_that_straddles_an_invalidation_is_not_cached() {
+        let root = PathBuf::from("/tmp/thegn-branch-cache-straddle-repo");
+        let stale = vec![BranchInfo {
+            name: "main".into(),
+            is_head: true,
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            upstream_gone: false,
+            sha: "old".into(),
+            date: 0,
+            subject: "before the ref moved".into(),
+        }];
+        // A hydration reads the epoch, starts `git for-each-ref`...
+        let fetched_at = epoch();
+        // ...a ref moves meanwhile and the loop invalidates...
+        invalidate_all();
+        // ...then the stale result lands: it must not be cached as fresh.
+        put(&root, stale.clone(), fetched_at);
+        assert!(
+            get(&root).is_none(),
+            "stale list re-cached after invalidation"
+        );
+        put_holders(&root, vec![("main".into(), "/wt/a".into())], fetched_at);
+        assert!(get_holders(&root).is_none(), "stale holders re-cached");
+
+        // A fetch started after the invalidation is cached normally.
+        put(&root, stale.clone(), epoch());
+        assert_eq!(get(&root).map(|(b, _)| b), Some(stale));
     }
 }

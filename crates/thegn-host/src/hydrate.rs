@@ -2797,12 +2797,13 @@ fn apply_branch_refresh(
     need_fetch: bool,
     fetched: Option<std::result::Result<Vec<thegn_core::gitrefs::BranchInfo>, String>>,
     cached: Option<Vec<thegn_core::gitrefs::BranchInfo>>,
+    fetched_at: u64,
 ) -> Vec<thegn_core::gitrefs::BranchInfo> {
     if need_fetch {
         match fetched {
             Some(Ok(branches)) => {
                 if let Some(root) = root {
-                    crate::branch_cache::put(root, branches.clone());
+                    crate::branch_cache::put(root, branches.clone(), fetched_at);
                     clear_branch_failure(root);
                 }
                 branches
@@ -3613,6 +3614,9 @@ fn build_panel_with_loc(
     // field, `is_head`, is recomputed below from this worktree's `branch`.
     let repo_root = want_branches
         .then(|| thegn_core::repo::main_worktree(cwd).unwrap_or_else(|| cwd.to_path_buf()));
+    // Read before the fetch below: a ref move that invalidates the cache while
+    // `branches_full` runs makes its result stale, so it is not cached.
+    let branch_epoch = crate::branch_cache::epoch();
     let cached_branches = repo_root.as_deref().and_then(crate::branch_cache::get);
     let failure_age = repo_root
         .as_deref()
@@ -3852,6 +3856,7 @@ fn build_panel_with_loc(
         need_branch_fetch,
         fetched_branches,
         cached_branches.map(|(branches, _)| branches),
+        branch_epoch,
     );
 
     // Per-worktree cache key: the HOST path, never `loc.path()` (which
@@ -4167,6 +4172,7 @@ fn build_panel_with_loc(
             match repo_root.as_deref().filter(|_| branches_open) {
                 None => Vec::new(),
                 Some(root) => {
+                    let holders_epoch = crate::branch_cache::epoch();
                     let cached = crate::branch_cache::get_holders(root);
                     if crate::branch_cache::should_refetch(
                         cached.as_ref().map(|(_, age)| *age),
@@ -4186,7 +4192,7 @@ fn build_panel_with_loc(
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                        crate::branch_cache::put_holders(root, fresh.clone());
+                        crate::branch_cache::put_holders(root, fresh.clone(), holders_epoch);
                         fresh
                     } else {
                         cached.map(|(h, _)| h).unwrap_or_default()
