@@ -314,9 +314,10 @@ impl Api for client::VercelClient {
 static CREATE_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// Sandboxes already warned about reaching the plan's extension ceiling (one
-/// `warn` per process per sandbox).
-static CEILING_WARNED: LazyLock<Mutex<HashSet<String>>> =
+/// `(sandbox name, session id)` pairs already warned about reaching the plan's
+/// extension ceiling (one `warn` per process per session). The plan ceiling
+/// bounds one session, so a resumed sandbox (a new session) extends again.
+static CEILING_WARNED: LazyLock<Mutex<HashSet<(String, String)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// Removes a freshly reserved intent unless creation reached the POST (the
@@ -852,9 +853,6 @@ impl VercelProvider {
     /// creation time, or at the plan ceiling (warned once per sandbox).
     pub async fn extend_if_due(&self, name: &str) -> Result<Option<u64>> {
         checked_name(name)?;
-        if CEILING_WARNED.lock().unwrap().contains(name) {
-            return Ok(None);
-        }
         let Some(view) = self.api().get(name, false).await? else {
             return Ok(None);
         };
@@ -862,6 +860,10 @@ impl VercelProvider {
         else {
             return Ok(None);
         };
+        let ceiling_key = (name.to_string(), session.to_string());
+        if CEILING_WARNED.lock().unwrap().contains(&ceiling_key) {
+            return Ok(None);
+        }
         // Without a creation time the lifetime ceiling cannot bound us.
         let Some(created_at_ms) = view.created_at_ms.filter(|ms| *ms > 0) else {
             return Ok(None);
@@ -895,7 +897,7 @@ impl VercelProvider {
                 Ok(Some(ms))
             }
             client::ExtendOutcome::AtCeiling => {
-                if CEILING_WARNED.lock().unwrap().insert(name.to_string()) {
+                if CEILING_WARNED.lock().unwrap().insert(ceiling_key) {
                     tracing::warn!(
                         sandbox = %name,
                         "vercel: session timeout is at the plan ceiling; no further extensions"

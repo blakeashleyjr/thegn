@@ -46,6 +46,8 @@ pub(super) struct FakeApi {
     pub(super) get_fails: bool,
     /// Make every extend answer "session gone".
     pub(super) extend_gone: bool,
+    /// Make every extend answer "at the plan ceiling".
+    pub(super) extend_at_ceiling: bool,
     /// Name-keyed answers for `get` and (when no page is scripted) `list`.
     pub(super) by_name: Mutex<BTreeMap<String, SandboxView>>,
     /// Set by the conformance suite: the ledger file whose existence `create`
@@ -196,6 +198,9 @@ impl Api for FakeApi {
             self.record(format!("extend {session} {ms}"));
             if self.extend_gone {
                 return Err(client::SessionGone { status: 404 }.into());
+            }
+            if self.extend_at_ceiling {
+                return Ok(client::ExtendOutcome::AtCeiling);
             }
             Ok(client::ExtendOutcome::Extended)
         })
@@ -881,6 +886,52 @@ async fn run_exec_extends_the_session_during_a_long_command() {
     let (code, _) = task.await.unwrap().unwrap();
     assert_eq!(code, 0);
     assert!(fake.count("extend") >= 1, "{:?}", fake.calls());
+}
+
+/// The plan ceiling bounds one session: after a resume (a new session id) the
+/// sandbox extends again instead of staying latched for the process lifetime.
+#[tokio::test]
+async fn extension_ceiling_is_per_session_not_per_sandbox() {
+    // CEILING_WARNED is process-global: use a name no other test touches.
+    const CEILING_NAME: &str = "tg-vercel-ceiling-session";
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi {
+        extend_at_ceiling: true,
+        ..FakeApi::default()
+    });
+    fake.by_name.lock().unwrap().insert(
+        CEILING_NAME.into(),
+        view(CEILING_NAME, SessionStatus::Running, Some("sess_1")),
+    );
+    let mut test_spec = spec(2);
+    test_spec.max_lifetime_secs = 10 * 365 * 24 * 60 * 60;
+    let api: Arc<dyn Api> = fake.clone();
+    let p = VercelProvider::with_client_for_test(test_spec, api, ledger.path().into())
+        .expect("test provider admits its spec");
+
+    assert_eq!(p.extend_if_due(CEILING_NAME).await.unwrap(), None);
+    assert_eq!(p.extend_if_due(CEILING_NAME).await.unwrap(), None);
+    assert_eq!(
+        fake.count("extend"),
+        1,
+        "latched for sess_1: {:?}",
+        fake.calls()
+    );
+
+    // The sandbox stopped and resumed: a fresh session with its own ceiling.
+    fake.by_name.lock().unwrap().insert(
+        CEILING_NAME.into(),
+        view(CEILING_NAME, SessionStatus::Running, Some("sess_2")),
+    );
+    assert_eq!(p.extend_if_due(CEILING_NAME).await.unwrap(), None);
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|call| call.starts_with("extend sess_2 ")),
+        "the new session is extended again: {:?}",
+        fake.calls()
+    );
 }
 
 #[tokio::test(start_paused = true)]

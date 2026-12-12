@@ -243,9 +243,12 @@ impl CommandVoiceProvider {
         let wav = wav.to_vec();
         let write_thread = thegn_core::thread_name::spawn_named("thegn-stt-wav", move || {
             let result = match stdin {
-                Some(mut stdin) if !file_input => {
-                    stdin.write_all(&wav).map_err(|e| format!("write WAV: {e}"))
-                }
+                Some(mut stdin) if !file_input => match stdin.write_all(&wav) {
+                    // The transcriber closed stdin (usually by exiting): its
+                    // exit status and stderr report the outcome, not EPIPE.
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+                    result => result.map_err(|e| format!("write WAV: {e}")),
+                },
                 _ => Ok(()),
             };
             let _ = write_tx.send(result);
@@ -636,6 +639,20 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn failing_transcriber_that_skips_stdin_reports_its_stderr_not_epipe() {
+        let provider =
+            CommandVoiceProvider::new(cfg(&["sh", "-c", "echo 'model not found' >&2; exit 3"]));
+        // Larger than a pipe buffer, so the writer hits EPIPE once sh exits.
+        let mut wav = b"RIFF0000WAVE".to_vec();
+        wav.resize(1024 * 1024, 0);
+        let err = provider.transcribe_push_to_talk(&wav).unwrap_err();
+        assert!(
+            matches!(&err, VoiceError::Failed(detail) if detail == "model not found"),
+            "{err:?}"
+        );
     }
 
     #[test]

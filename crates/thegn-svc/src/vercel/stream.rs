@@ -159,7 +159,8 @@ async fn send_exit(frames_tx: &tokio::sync::mpsc::Sender<ExecFrame>, code: i32) 
 /// Pump one detached command: log lines → frames, stdin → `POST …/stdin`,
 /// resize ignored, close → SIGTERM then SIGKILL. A log stream that ends
 /// cleanly asks [`StreamOps::wait_exit`] for the code; an errored log stream
-/// closes the frames without an exit (the bridge decides).
+/// SIGKILLs the still-running command and closes the frames without an exit
+/// (the bridge reports the stream lost).
 pub(super) async fn drive_stream<O: StreamOps>(
     ops: O,
     mut logs: LogStream,
@@ -180,7 +181,14 @@ pub(super) async fn drive_stream<O: StreamOps>(
                     send_exit(&frames_tx, code).await;
                     return;
                 }
-                Some(LogStep::Lost) => return,
+                Some(LogStep::Lost) => {
+                    // The detached command is still running and nothing can
+                    // read it again (no reattach): don't leave it running.
+                    if let Err(e) = ops.kill(SIGKILL).await {
+                        tracing::debug!(target: "thegn::provider", error = %e, "vercel stream orphan kill failed");
+                    }
+                    return;
+                }
                 Some(LogStep::Ignore) => {}
                 None => {
                     let code = match ops.wait_exit().await {
@@ -367,6 +375,26 @@ mod tests {
             .await
             .expect("log");
         assert_eq!(drain(&mut sess).await, (Vec::new(), None));
+    }
+
+    #[tokio::test]
+    async fn a_lost_log_stream_kills_the_orphaned_command() {
+        let fake = Fake::default();
+        let (log_tx, log_rx) = tokio::sync::mpsc::channel(8);
+        let mut sess = spawn_stream(fake.clone(), LogStream::from_receiver(log_rx), "s".into());
+        log_tx
+            .send(LogLine::Error {
+                code: "thegn_stream".into(),
+                message: "log stream transport failed".into(),
+            })
+            .await
+            .expect("log");
+        assert_eq!(drain(&mut sess).await, (Vec::new(), None));
+        assert_eq!(
+            fake.calls(),
+            vec![Call::Kill(9)],
+            "the detached command must not outlive its only reader"
+        );
     }
 
     #[tokio::test]
