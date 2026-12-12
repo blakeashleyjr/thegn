@@ -16,6 +16,12 @@ Panels are the visualization units of an Observe dashboard. Observe ships a core
 - **THEN** lines append with level coloring and label display without unbounded
   memory growth
 
+#### Scenario: Stat panel displays the last finite sample
+
+- **WHEN** a nonempty Float64 series ends with one or more non-finite samples
+- **THEN** the stat panel displays its last finite sample to two decimal places,
+  or `-` when the series contains no finite samples
+
 ### Requirement: Per-panel field config and interactive legend
 
 [M] A panel SHALL be `(query refs) + (transform pipeline) + (viz type) + (field config) + (grid position)`, with field config covering units, decimals, thresholds, color mode, min/max, legend placement, and null handling; the legend MUST show per-series values (last/min/max/mean) and support key-to-toggle a series.

@@ -152,13 +152,22 @@ mod tests {
         let name = "h".repeat(1 << 20);
         let frame = Frame::new(vec![Field::new(&name, FieldType::Float64, vec![1.0])]);
         let t = TableRenderer::render(&frame, "T", 3, 20, &crate::RenderColors::default());
-        // The widget holds the header text; unclipped it would carry all 1 MiB.
-        let dump = format!("{t:?}");
-        assert!(
-            dump.len() < 64 * 1024,
-            "header not clipped: {} bytes",
-            dump.len()
+        let colors = crate::RenderColors::default();
+        let expected = Table::new(
+            vec![Row::new(vec!["1"])],
+            vec![ratatui::layout::Constraint::Ratio(1, 1)],
+        )
+        .header(
+            Row::new(vec!["h".repeat(crate::clip_budget(20))])
+                .style(Style::default().fg(colors.header)),
+        )
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(colors.border))
+                .title_style(Style::default().fg(colors.title))
+                .title("T".to_string()),
         );
-        assert!(dump.contains(&"h".repeat(crate::clip_budget(20))));
+        assert_eq!(t, expected);
     }
 }
