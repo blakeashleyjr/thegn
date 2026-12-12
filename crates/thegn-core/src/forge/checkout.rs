@@ -155,8 +155,16 @@ fn remote_identity(
         out(loc, &["remote", "get-url", "--push", remote], transient)
     } else {
         out(loc, &["remote", "get-url", remote], transient)
-    }
-    .ok_or(ForgeError::NotConfigured(what.into()))?;
+    };
+    // Like git, a `branch.*.remote` / `pushRemote` / `remote.pushDefault` value
+    // that names no configured remote is itself a URL (`gh pr checkout` writes
+    // the fork's URL as `pushRemote`). Only a value that parses as a supported
+    // remote URL is accepted; anything else stays an explicit error.
+    let url = match url {
+        Some(url) => url,
+        None if repo_identity_from_remote_url(remote).is_some() => remote.to_string(),
+        None => return Err(ForgeError::NotConfigured(what.into())),
+    };
     repo_identity_from_remote_url(url.trim()).ok_or(ForgeError::NotConfigured(what.into()))
 }
 
@@ -273,6 +281,41 @@ mod tests {
             Err(crate::forge::ForgeError::NotConfigured(message))
                 if message.as_ref() == "push repository"
         ));
+    }
+
+    /// `gh pr checkout` of a fork PR that allows maintainer edits records the
+    /// fork's URL (not a remote name) as `branch.<b>.pushRemote`; git pushes
+    /// there, so it is the head identity rather than a configuration error.
+    #[test]
+    fn push_remote_configured_as_url_is_the_head_identity() {
+        let dir = fixture();
+        git(dir.path(), &["branch", "-M", "pr-7"]);
+        git(
+            dir.path(),
+            &["remote", "add", "origin", "https://github.com/org/base.git"],
+        );
+        git(dir.path(), &["config", "branch.pr-7.remote", "origin"]);
+        git(
+            dir.path(),
+            &[
+                "config",
+                "branch.pr-7.pushRemote",
+                "https://github.com/user/fork.git",
+            ],
+        );
+        let scope = checkout_scope(&GitLoc::Local(dir.path().to_path_buf())).unwrap();
+        assert_eq!(scope.base.path, "org/base");
+        assert_eq!(scope.head.path, "user/fork");
+        // A URL on another host is still refused by the same-host check.
+        git(
+            dir.path(),
+            &[
+                "config",
+                "branch.pr-7.pushRemote",
+                "git@gitlab.example:user/fork.git",
+            ],
+        );
+        assert!(checkout_scope(&GitLoc::Local(dir.path().to_path_buf())).is_err());
     }
 
     #[test]
