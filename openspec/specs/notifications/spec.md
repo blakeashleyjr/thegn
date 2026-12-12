@@ -514,6 +514,10 @@ completion slot, capability-catalog row, or SQLite state.
 
 An approval request SHALL be stored as an `agent_attention` notification row
 without a schema change. The Lead MUST NOT be able to resolve it.
+For a lane approval request, the full requested commit SHALL match the exact
+`HEAD` of at least one readable dispatch checkout for that issue and stage; a
+missing or otherwise unreadable checkout SHALL not veto a match at another
+readable checkout.
 
 #### Scenario: Lead requests approval
 

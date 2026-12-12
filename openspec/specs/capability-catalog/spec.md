@@ -200,6 +200,32 @@ and `merge.drain`. Reads SHALL require Read scope, writes Write scope,
 `approvals.resolve` Admin scope and `merge.drain` MergeAdd scope. All HTTP routes
 SHALL be `POST` with a JSON body.
 
+`notifications.list` SHALL compute `unread_total` independently of the request's
+filters and row limit, from the same database snapshot as its returned rows.
+`overview.get` SHALL evaluate pending approvals with the configured
+`pipeline.supervisor.approval_ttl_secs`. When validating a lane approval request,
+an unreadable dispatch checkout SHALL not prevent an exact full-commit match at
+another readable lane for the same issue and stage.
+
+#### Scenario: Notification filters do not change the unread total
+
+- **WHEN** `notifications.list` requests one kind with a limit of one while
+  other unread notifications exist
+- **THEN** `unread_total` counts every unread notification, regardless of kind,
+  worktree, date and row limit
+
+#### Scenario: Overview uses the configured approval age bound
+
+- **WHEN** `overview.get` finds an unread request with a matching approval and
+  `pipeline.supervisor.approval_ttl_secs` is zero
+- **THEN** it omits that request as live under the configured no-age-bound TTL
+
+#### Scenario: A missing dispatch checkout does not block a matching lane
+
+- **WHEN** a lane approval request matches a readable checkout's exact full
+  `HEAD`, and another matching dispatch refers to a missing checkout
+- **THEN** the request succeeds
+
 #### Scenario: Resolving an approval needs Admin
 
 - **WHEN** a Write-scoped caller invokes `approvals.resolve`

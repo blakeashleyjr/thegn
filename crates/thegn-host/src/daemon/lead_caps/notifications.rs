@@ -4,23 +4,26 @@ use super::{JsonResult, decode, encode, feed};
 use crate::daemon::service::DaemonService;
 use thegn_core::db::Db;
 use thegn_core::notification_query::{
-    AckTarget, NotificationsAckRequest, NotificationsListRequest, ack_target, filter,
+    AckTarget, NotificationsAckRequest, NotificationsListRequest, ack_target,
 };
 use thegn_core::store::NotificationStore;
 use thegn_svc::control::ControlError;
 
 fn list_sync(db: &Db, req: &NotificationsListRequest) -> anyhow::Result<serde_json::Value> {
-    // `unread_total` counts every unread row, and an `unread` query reads the
-    // unread set itself: a window over the newest rows (read and unread) would
-    // miss older unread rows once enough read history sits above them.
-    let unread = db.get_unread_notifications()?;
-    let unread_total = unread.len();
-    let rows = if req.unread == Some(true) {
-        unread
-    } else {
-        db.get_all_notifications((req.effective_limit() * 4).max(500))?
-    };
-    let notifications = filter(rows, req);
+    let (rows, unread_total) = db.list_notifications(
+        req.kind.as_deref(),
+        req.unread == Some(true),
+        req.since,
+        req.worktree.as_deref(),
+        req.effective_limit(),
+    )?;
+    let notifications = rows
+        .into_iter()
+        .map(|mut n| {
+            n.message = thegn_core::notification_query::clip_message(&n.message);
+            n
+        })
+        .collect::<Vec<_>>();
     Ok(serde_json::json!({ "notifications": notifications, "unread_total": unread_total }))
 }
 
@@ -115,5 +118,27 @@ mod tests {
         // An unfiltered list still reports the true unread total.
         let all = list_sync(&db, &NotificationsListRequest::default()).unwrap();
         assert_eq!(all["unread_total"], 1);
+    }
+
+    #[test]
+    fn filtered_request_without_unread_returns_matching_rows_beyond_old_window() {
+        let db = Db::open_memory().unwrap();
+        db.put_notification("inbox_item", "old", "matching", "/a")
+            .unwrap();
+        for n in 0..600 {
+            db.put_notification("agent_done", &format!("new-{n}"), "other", "/b")
+                .unwrap();
+        }
+        let req = NotificationsListRequest {
+            kind: Some("inbox_item".into()),
+            limit: Some(1),
+            ..Default::default()
+        };
+
+        let out = list_sync(&db, &req).unwrap();
+        assert_eq!(out["unread_total"], 601);
+        let rows = out["notifications"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["issue_id"], "old");
     }
 }
