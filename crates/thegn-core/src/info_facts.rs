@@ -42,6 +42,11 @@ fn contains_path(root: &Path, path: &Path) -> bool {
     }
 }
 
+fn path_depth(path: &Path) -> usize {
+    path.canonicalize()
+        .map_or_else(|_| path.components().count(), |path| path.components().count())
+}
+
 fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
@@ -152,13 +157,21 @@ pub fn resolve_target(
     }
     if let Some(row) = worktrees
         .iter()
-        .find(|row| contains_path(Path::new(&row.worktree), here))
+        .filter(|row| contains_path(Path::new(&row.worktree), here))
+        .max_by_key(|row| {
+            let root = Path::new(&row.worktree);
+            (same_path(root, here), path_depth(root))
+        })
     {
         return Ok(target_for_worktree(row));
     }
     if let Some(row) = workspaces
         .iter()
-        .find(|row| contains_path(Path::new(&row.repo_path), here))
+        .filter(|row| contains_path(Path::new(&row.repo_path), here))
+        .max_by_key(|row| {
+            let root = Path::new(&row.repo_path);
+            (same_path(root, here), path_depth(root))
+        })
     {
         return Ok(target_for_workspace(row));
     }
@@ -231,7 +244,7 @@ pub fn workspace_identity(cfg: &Config, db: &crate::db::Db, repo_root: &Path) ->
         Some(origin) => fields.push(Field::value(
             keys::WORKSPACE_ORIGIN,
             "Origin",
-            scrub_url(&origin),
+            redacted_text(&origin, 512),
             Source::Git,
         )),
         None => fields.push(Field::unset(keys::WORKSPACE_ORIGIN, "Origin", Source::Git)),
@@ -1052,25 +1065,50 @@ mod tests {
         assert_eq!(target.worktree.as_deref(), Some("/other/a"));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn resolve_target_finds_worktree_from_subdir_under_symlinked_parent() {
-        let temp = tempfile::tempdir().unwrap();
-        let real = temp.path().join("real");
-        let worktree = real.join("wt");
+    fn resolve_target_prefers_exact_nested_worktree_over_earlier_alias() {
+        let temp = crate::testenv::symlinked_tempdir();
+        let outer = temp.path().join("outer");
+        let worktree = outer.join("inner");
         std::fs::create_dir_all(worktree.join("src")).unwrap();
-        let link = temp.path().join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let recorded = link.join("wt").to_string_lossy().into_owned();
+        let real_outer = temp.real_path().join("outer");
+        let real_worktree = real_outer.join("inner");
+        let recorded_outer = outer.to_string_lossy().into_owned();
+        let recorded_inner = real_worktree.to_string_lossy().into_owned();
 
         let db = crate::db::Db::open_memory().unwrap();
         db.put_workspace("/repo", "Repo", "repo").unwrap();
-        db.put_worktree("repo/wt", "/repo", &recorded, "wt", None, None)
+        // The outer alias is inserted first and also contains the cwd.
+        db.put_worktree("repo/outer", "/repo", &recorded_outer, "outer", None, None)
             .unwrap();
-        // The cwd is canonical; the recorded row goes through the symlink.
-        let here = worktree.join("src").canonicalize().unwrap();
+        db.put_worktree("repo/inner", "/repo", &recorded_inner, "inner", None, None)
+            .unwrap();
+        let here = real_worktree.clone();
         let target = resolve_target(&db, None, None, &here).unwrap();
-        assert_eq!(target.worktree.as_deref(), Some(recorded.as_str()));
+        assert_eq!(target.worktree.as_deref(), Some(recorded_inner.as_str()));
+        let subdir_target = resolve_target(&db, None, None, &here.join("src")).unwrap();
+        assert_eq!(
+            subdir_target.worktree.as_deref(),
+            Some(recorded_inner.as_str())
+        );
+    }
+
+    #[test]
+    fn resolve_target_prefers_deepest_workspace_containing_here() {
+        let temp = crate::testenv::symlinked_tempdir();
+        let outer = temp.path().join("outer");
+        let inner = temp.real_path().join("outer").join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let recorded_outer = outer.to_string_lossy().into_owned();
+        let recorded_inner = inner.to_string_lossy().into_owned();
+
+        let db = crate::db::Db::open_memory().unwrap();
+        db.put_workspace(&recorded_outer, "Outer", "repo").unwrap();
+        db.put_workspace(&recorded_inner, "Inner", "repo").unwrap();
+        let target = resolve_target(&db, None, None, &inner).unwrap();
+
+        assert_eq!(target.repo_root, recorded_inner);
+        assert!(target.worktree.is_none());
     }
 
     #[test]
@@ -1202,7 +1240,12 @@ mod tests {
         git(dir.path(), &["init", "-q", "-b", "main"]);
         git(
             dir.path(),
-            &["remote", "add", "origin", "https://u:t@github.com/a/b"],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://u:t@example.invalid/repo?access_token=fixture-secret",
+            ],
         );
         let db = crate::db::Db::open_memory().unwrap();
         let path = dir.path().to_string_lossy().into_owned();
@@ -1214,7 +1257,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             origin.shown,
-            crate::info_model::Shown::Value("https://github.com/a/b".to_string())
+            crate::info_model::Shown::Value(
+                "https://example.invalid/repo?access_token=***redacted***".to_string()
+            )
         );
     }
 

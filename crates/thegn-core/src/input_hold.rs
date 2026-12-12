@@ -86,9 +86,9 @@ impl DraftTracker {
         if !self.draft_open {
             return None;
         }
-        // The delays come from user config: clamp the cap to its documented
-        // maximum and add with `checked_add`, so an oversized quiet period
-        // cannot overflow `Instant` and panic the daemon.
+        // Admission bounds user config. Keep this defensive for HoldConfig
+        // values supplied directly: clamp the cap and avoid overflowing
+        // `Instant` when adding either delay.
         let cap = cfg.cap.min(Duration::from_secs(MAX_CAP_SECS));
         let cap_at = held_since.checked_add(cap)?;
         let quiet_at = self
@@ -196,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_configured_delays_do_not_panic_and_cap_is_clamped() {
+    fn oversized_direct_hold_config_delays_do_not_panic_and_cap_is_clamped() {
         let base = Instant::now();
         let cfg = HoldConfig {
             quiet: Duration::from_secs(u64::MAX),
@@ -204,7 +204,8 @@ mod tests {
         };
         let mut tracker = DraftTracker::default();
         tracker.note_keys(b"a", base);
-        // Bounded by the clamped cap, not the configured (overflowing) values.
+        // A directly supplied value is bounded by the cap even though normal
+        // daemon config admission rejects values beyond its documented range.
         assert_eq!(
             tracker.hold_remaining(base, base, &cfg),
             Some(Duration::from_secs(MAX_CAP_SECS))
