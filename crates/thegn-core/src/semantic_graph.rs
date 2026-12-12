@@ -49,8 +49,8 @@ pub struct ResolvedRef {
 }
 
 /// Resolve each caller location to the entity that encloses it, using
-/// [`Entity::contains`]. When spans nest, the innermost (last-by-start, mirroring
-/// [`crate::semantic::entities_for_diff`]'s `owner`) wins. Locations that fall in
+/// [`Entity::contains`]. When spans nest, the innermost (narrowest span, the same
+/// rule [`crate::semantic::entities_for_diff`] uses) wins. Locations that fall in
 /// no entity (module-level, comments) or in an unknown file are dropped.
 pub fn map_reference_to_entity(
     refs: &[RefLoc],
@@ -61,10 +61,10 @@ pub fn map_reference_to_entity(
         let Some(entities) = entities_by_file.get(&r.file) else {
             continue;
         };
-        if let Some(e) = entities.iter().rev().find(|e| e.contains(r.line)) {
+        if let Some(i) = crate::semantic::innermost_containing(entities, r.line) {
             out.push(ResolvedRef {
                 file: r.file.clone(),
-                entity: e.clone(),
+                entity: entities[i].clone(),
             });
         }
     }
@@ -468,6 +468,27 @@ mod tests {
         let got = map_reference_to_entity(&refs, &by_file);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].entity.name, "bar");
+    }
+
+    #[test]
+    fn nested_spans_sharing_a_start_line_pick_innermost() {
+        // parse_entities sorts by (start, end), so a method opened on its
+        // class's first line sorts before the class.
+        let mut by_file = BTreeMap::new();
+        by_file.insert(
+            "app/w.js".to_string(),
+            vec![
+                ent(EntityKind::Method, "render", 1, 3),
+                ent(EntityKind::Class, "Widget", 1, 9),
+            ],
+        );
+        let refs = vec![RefLoc {
+            file: "app/w.js".to_string(),
+            line: 2,
+        }];
+        let got = map_reference_to_entity(&refs, &by_file);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].entity.name, "render");
     }
 
     // ─── is_test_entity ───────────────────────────────────────────────────────

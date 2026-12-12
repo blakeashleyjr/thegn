@@ -33,7 +33,11 @@ pub enum Lang {
 impl Lang {
     /// Infer the language from a file path's extension (`None` = unsupported).
     pub fn from_path(path: &str) -> Option<Lang> {
-        let ext = path.rsplit('.').next()?.to_ascii_lowercase();
+        // Only the final path component can carry an extension, and it needs a
+        // dot: an extensionless file named `go` or `rs` is not source.
+        let base = path.rsplit(['/', '\\']).next()?;
+        let (_, ext) = base.rsplit_once('.')?;
+        let ext = ext.to_ascii_lowercase();
         Some(match ext.as_str() {
             "rs" => Lang::Rust,
             "ts" | "mts" | "cts" => Lang::TypeScript,
@@ -187,6 +191,20 @@ impl Entity {
     pub fn contains(&self, line: u32) -> bool {
         line >= self.start_line && line <= self.end_line
     }
+}
+
+/// The index of the innermost entity containing a 1-based `line`: the one with
+/// the narrowest span. Spans that start on the same line (a method opened on
+/// its class's first line) sort the *outer* entity last, so "last by start"
+/// alone would pick the enclosing class; ties on width keep the later entity.
+pub(crate) fn innermost_containing(entities: &[Entity], line: u32) -> Option<usize> {
+    entities
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, e)| e.contains(line))
+        .min_by_key(|(_, e)| e.end_line - e.start_line)
+        .map(|(i, _)| i)
 }
 
 // ─── tree-sitter grammars + entity queries ──────────────────────────────────
@@ -373,14 +391,8 @@ pub fn entities_for_diff(new_source: &str, lang: Lang, hunks: &[PatchHunk]) -> V
     }
     // Accumulate (added, deleted) per entity index.
     let mut acc: Vec<(u32, u32)> = vec![(0, 0); entities.len()];
-    // Find the entity owning a 1-based new-file line (innermost = last by start).
-    let owner = |line: u32| -> Option<usize> {
-        entities
-            .iter()
-            .enumerate()
-            .rfind(|(_, e)| e.contains(line))
-            .map(|(i, _)| i)
-    };
+    // Find the entity owning a 1-based new-file line (innermost = narrowest).
+    let owner = |line: u32| innermost_containing(&entities, line);
 
     for h in hunks {
         // Walk the hunk body tracking the new-file line number. Context and Add
@@ -640,6 +652,43 @@ mod tests {
         assert_eq!(Lang::from_path("x.go"), Some(Lang::Go));
         assert_eq!(Lang::from_path("README.md"), None);
         assert_eq!(Lang::from_path("noext"), None);
+    }
+
+    #[test]
+    fn lang_from_path_ignores_extensionless_names_that_spell_an_extension() {
+        // A root-level `go` wrapper script or a file named `rs` is not source.
+        for path in ["go", "rs", "py", "ts", "dir/go", "a.d/go", "a.d\\rs"] {
+            assert_eq!(Lang::from_path(path), None, "{path}");
+        }
+        assert_eq!(Lang::from_path("a.d/main.go"), Some(Lang::Go));
+        assert_eq!(Lang::from_path("SRC/LIB.RS"), Some(Lang::Rust));
+    }
+
+    #[test]
+    fn entities_for_diff_attributes_to_method_opened_on_class_line() {
+        // `render` starts on the class's own first line, so both spans begin at
+        // line 1; an edit inside `render` belongs to it, not to `Widget`.
+        let new_source = "\
+class Widget { render() {
+    return 2;
+  }
+}
+";
+        let diff = "\
+diff --git a/x.js b/x.js
+--- a/x.js
++++ b/x.js
+@@ -1,3 +1,3 @@
+ class Widget { render() {
+-    return 1;
++    return 2;
+   }
+";
+        let files = parse_patch(diff);
+        let changes = entities_for_diff(new_source, Lang::JavaScript, &files[0].hunks);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].name, "render");
+        assert_eq!((changes[0].added, changes[0].deleted), (1, 1));
     }
 
     #[test]
