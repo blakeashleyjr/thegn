@@ -47,8 +47,9 @@ Membership is recorded explicitly — never guessed from a filesystem path.
 | `thegn program assign <name> [repo]` | Assign a repo to a program (repo defaults to the current directory's repo root)                |
 | `thegn program assign none [repo]`   | Unassign a repo from its program                                                               |
 
-`assign` refuses a path that is not inside a git repository and assigns
-nothing. `assign none` still accepts the path a repo was stored under, so a
+`assign` refuses an explicitly empty path or a path that is not inside a git
+repository and assigns nothing. Omitting `[repo]` uses the current directory's
+repo root. `assign none` still accepts the path a repo was stored under, so a
 repo deleted since it was assigned can be unassigned.
 
 The equivalent `thegn project …` forms still execute the same multi-repo
