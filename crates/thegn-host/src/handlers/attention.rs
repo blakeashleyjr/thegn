@@ -227,20 +227,55 @@ enum NotificationClearScope {
 /// has no active worktree sidebar row, but hydration has already resolved the
 /// current repo into `repo_scope`; if that also failed, clear only the rows
 /// actually shown instead of widening to every repo in the database.
-fn notification_clear_scope(model: &FrameModel, scope_all: bool) -> NotificationClearScope {
+fn notification_clear_scope(
+    session: &crate::session::Session,
+    scope_all: bool,
+) -> NotificationClearScope {
     if scope_all {
         return NotificationClearScope::All;
     }
-    if let Some(path) = active_worktree_path(model) {
-        return NotificationClearScope::Repo(std::path::PathBuf::from(path));
+    // Hydration uses this same active path before resolving its repo root.
+    // For a pathless terminal this is the process cwd, not the sidebar's first
+    // session worktree.
+    NotificationClearScope::Repo(crate::hydrate::active_tab_path(session))
+}
+
+fn clear_notifications(
+    db: &thegn_core::db::Db,
+    scope: &NotificationClearScope,
+    visible_ids: &[i64],
+) {
+    match scope {
+        NotificationClearScope::Repo(wt) => {
+            let repo_root = thegn_core::repo::main_worktree(wt).unwrap_or_else(|| wt.clone());
+            let paths: Vec<String> = crate::hydrate::repo_worktree_paths(db, &repo_root)
+                .into_iter()
+                .collect();
+            let all_known: Vec<String> = db
+                .worktrees()
+                .map(|wts| {
+                    thegn_core::notification_scope::registry_known_paths(
+                        wts.iter().map(|w| (w.worktree.as_str(), w.repo_root.as_str())),
+                    )
+                    .into_iter()
+                    .collect()
+                })
+                .unwrap_or_default();
+            let _ = db.mark_notifications_read_scoped(&paths, &all_known);
+            for p in &paths {
+                let _ = db.clear_session_attention_for_worktree(p);
+            }
+        }
+        NotificationClearScope::All => {
+            let _ = db.mark_all_notifications_read();
+            let _ = db.clear_all_session_attention();
+        }
+        NotificationClearScope::VisibleRows => {
+            for id in visible_ids {
+                let _ = db.mark_notification_read(*id);
+            }
+        }
     }
-    model
-        .sidebar_status
-        .repo_scope
-        .as_ref()
-        .and_then(|paths| paths.iter().next())
-        .map(|path| NotificationClearScope::Repo(std::path::PathBuf::from(path.as_str())))
-        .unwrap_or(NotificationClearScope::VisibleRows)
 }
 
 /// Resolve the jump: the next needs-you worktree after the active one, as the
@@ -299,6 +334,7 @@ pub(crate) fn next_target(
 /// then pulses a model refresh.
 pub(crate) fn mark_all_read(
     model: &mut FrameModel,
+    session: &crate::session::Session,
     tx: &UnboundedSender<RefreshKind>,
     waker: &TerminalWaker,
 ) {
@@ -316,63 +352,16 @@ pub(crate) fn mark_all_read(
     // view. The unscoped clear silently marked other repos' never-seen
     // notifications read. The active repo root is resolved off-loop.
     let scope_all = crate::panel::scope::system_all();
-    let clear_scope = notification_clear_scope(model, scope_all);
+    let clear_scope = notification_clear_scope(session, scope_all);
     let read_ids: Vec<i64> = model.panel.notifications.iter().map(|row| row.id).collect();
+    let optimistic_read_ids = read_ids.clone();
     let epoch = crate::hydrate_feed::issue_notification_write();
     let tx = tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
         if let Ok(db) = thegn_core::db::Db::open() {
             // best-effort: DB is a cache
-            match &clear_scope {
-                NotificationClearScope::Repo(wt) => {
-                    let repo_root =
-                        thegn_core::repo::main_worktree(wt).unwrap_or_else(|| wt.clone());
-                    let paths: Vec<String> = crate::hydrate::repo_worktree_paths(&db, &repo_root)
-                        .into_iter()
-                        .collect();
-                    // The clear must cover exactly what the inbox SHOWS,
-                    // including the fail-open arm (rows tagged with a path the
-                    // registry doesn't know — the main checkout, an external
-                    // worktree). Without `all_known` those rows were displayed
-                    // and never cleared: `a` looked like a no-op on them
-                    // (THE-68).
-                    let all_known: Vec<String> = db
-                        .worktrees()
-                        .map(|wts| {
-                            thegn_core::notification_scope::registry_known_paths(
-                                wts.iter()
-                                    .map(|w| (w.worktree.as_str(), w.repo_root.as_str())),
-                            )
-                            .into_iter()
-                            .collect()
-                        })
-                        .unwrap_or_default();
-                    let _ = db.mark_notifications_read_scoped(&paths, &all_known); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                    // A live raised hand (OSC 9 / OSC 777) is the SAME demand
-                    // as the inbox rows just cleared, only held as state
-                    // instead of a row — clearing one and not the other is
-                    // exactly the class of bug THE-68 reported, and would make
-                    // the new state a new un-clearable nag.
-                    for p in &paths {
-                        let _ = db.clear_session_attention_for_worktree(p); // best-effort: cache write: the ack state drives the next hydration only
-                    }
-                }
-                NotificationClearScope::All => {
-                    let _ = db.mark_all_notifications_read(); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                    // Unscoped clear (the `g` all-worktrees view): every hand
-                    // down, for the same reason as above.
-                    let _ = db.clear_all_session_attention(); // best-effort: cache write: the ack state drives the next hydration only
-                }
-                NotificationClearScope::VisibleRows => {
-                    // Hydration could not resolve a repo root. The current
-                    // model is the authoritative visible set; never turn that
-                    // uncertainty into a database-wide clear.
-                    for id in &read_ids {
-                        let _ = db.mark_notification_read(*id); // best-effort: cache write: the DB is a cache
-                    }
-                }
-            }
+            clear_notifications(&db, &clear_scope, &read_ids);
             for (p, r, since, episode) in acks {
                 let _ = db.put_attention_ack(&p, &r, since, episode); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
                 // The acked set is what the user just quieted; a hand raised in
@@ -392,7 +381,7 @@ pub(crate) fn mark_all_read(
     // set in the model now — the chip and the popup must drop on the next
     // frame, not seconds later when the rehydrate lands (that lag is what
     // made `a` read as a no-op).
-    model.panel.mark_read_ids_at(epoch, read_ids);
+    model.panel.mark_read_ids_at(epoch, optimistic_read_ids);
     for (p, _) in needs_user_for_ack(model) {
         model.sidebar_status.acked.insert(p);
     }
@@ -801,26 +790,88 @@ mod tests {
     }
 
     #[test]
-    fn clear_scope_uses_hydrated_repo_on_a_terminal_tab() {
-        let model = two_repo_model();
-        assert_eq!(
-            notification_clear_scope(&model, false),
-            NotificationClearScope::Repo("/wt/mine".into())
+    fn terminal_clear_matches_hydration_and_preserves_sibling_unread() {
+        use thegn_core::store::{NotificationStore, WorkspaceStore};
+
+        let previous_all = crate::panel::scope::system_all();
+        crate::panel::scope::set_system_all(false);
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let repo_root = thegn_core::repo::main_worktree(&cwd).unwrap_or(cwd);
+        let repo = repo_root.to_string_lossy().into_owned();
+        db.put_worktree("app/a", &repo, "/wt/a", "a", None, None)
+            .unwrap();
+        db.put_worktree("sibling/b", "/sibling/repo", "/wt/sibling", "b", None, None)
+            .unwrap();
+        db.put_notification("assigned", "repo-row", "repo row", "/wt/a")
+            .unwrap();
+        db.put_notification(
+            "assigned",
+            "sibling-row",
+            "sibling row",
+            "/wt/sibling",
+        )
+        .unwrap();
+
+        let mut session = crate::session::Session::default();
+        session.worktrees.push(crate::session::WorktreeGroup::terminal("prod"));
+        let mut model = FrameModel::default();
+        let clear_scope = notification_clear_scope(&session, false);
+        assert_eq!(clear_scope, NotificationClearScope::Repo(cwd));
+
+        let mut hydrated = crate::panel::PanelData::default();
+        crate::hydrate_feed::populate_notifications(
+            &db,
+            &repo_root,
+            &thegn_core::config::Config::default(),
+            &mut hydrated,
         );
+        assert_eq!(hydrated.notifications.len(), 1);
+        let visible_ids: Vec<i64> = hydrated.notifications.iter().map(|row| row.id).collect();
+        clear_notifications(&db, &clear_scope, &visible_ids);
+
+        let mut rehydrated = crate::panel::PanelData::default();
+        crate::hydrate_feed::populate_notifications(
+            &db,
+            &repo_root,
+            &thegn_core::config::Config::default(),
+            &mut rehydrated,
+        );
+        assert!(rehydrated.notifications[0].read, "repo row stays read after hydration");
+        assert_eq!(
+            db.get_unread_notifications()
+                .unwrap()
+                .iter()
+                .map(|row| row.worktree_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/wt/sibling"],
+            "registered sibling repo row stays unread"
+        );
+        crate::panel::scope::set_system_all(previous_all);
     }
 
     #[test]
-    fn unresolved_clear_scope_does_not_widen_to_all_repos() {
-        let mut model = two_repo_model();
-        model.sidebar_status.repo_scope = None;
+    fn unresolved_and_widened_clear_scopes_persist_at_the_db_boundary() {
+        use thegn_core::store::NotificationStore;
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let visible = db
+            .put_notification("assigned", "visible", "visible", "/wt/a")
+            .unwrap();
+        db.put_notification("assigned", "other", "other", "/wt/b")
+            .unwrap();
+        clear_notifications(&db, &NotificationClearScope::VisibleRows, &[visible]);
         assert_eq!(
-            notification_clear_scope(&model, false),
-            NotificationClearScope::VisibleRows
+            db.get_unread_notifications()
+                .unwrap()
+                .iter()
+                .map(|row| row.worktree_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/wt/b"]
         );
-        assert_eq!(
-            notification_clear_scope(&model, true),
-            NotificationClearScope::All
-        );
+
+        clear_notifications(&db, &NotificationClearScope::All, &[]);
+        assert!(db.get_unread_notifications().unwrap().is_empty());
     }
 
     #[test]

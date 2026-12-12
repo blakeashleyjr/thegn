@@ -23118,6 +23118,7 @@ async fn event_loop<T: Terminal>(
                             {
                                 crate::handlers::attention::mark_all_read(
                                     &mut model,
+                                    &session,
                                     &refresh_tx,
                                     &waker,
                                 );
@@ -31992,6 +31993,7 @@ async fn event_loop<T: Terminal>(
                             Action::MarkAllRead => {
                                 crate::handlers::attention::mark_all_read(
                                     &mut model,
+                                    &session,
                                     &refresh_tx,
                                     &waker,
                                 );

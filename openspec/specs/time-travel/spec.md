@@ -140,6 +140,12 @@ an empty file.
 - **THEN** a `.cast` file is written under the recordings directory and a
   toast reports its path and the timespan it covers
 
+#### Scenario: Failed export leaves no partial recording
+
+- **WHEN** writing or flushing the exported recording fails
+- **THEN** the action reports failure and removes the partial `.cast` file
+  from the directory where it was created
+
 #### Scenario: Replay disabled
 
 - **WHEN** `[replay] enabled` is false and the user invokes the export action

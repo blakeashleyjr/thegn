@@ -404,6 +404,13 @@ next hydration.
   different repo and the user clears all in the repo-scoped inbox
 - **THEN** the row is not displayed and is left unread
 
+#### Scenario: A pathless terminal clears the repo used to hydrate its inbox
+
+- **WHEN** a pathless terminal tab hydrates notifications from its session repo
+  and the user clears the inbox
+- **THEN** the displayed session-repo rows stay read after rehydration and a
+  registered sibling repo's rows remain unread
+
 #### Scenario: An untagged row is displayed and cleared
 
 - **WHEN** a host-global notification carrying no worktree tag is in the inbox
