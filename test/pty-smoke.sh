@@ -10,8 +10,8 @@ source "$HERE/lib/pty.sh"
 # shellcheck source=test/lib/podman_pause.sh disable=SC1091
 source "$HERE/lib/podman_pause.sh"
 
-TG="${1:-$(cd "$HERE/.." && pwd)/target/debug/thegn}"
-TG="$(cd "$(dirname "$TG")" && pwd)/$(basename "$TG")"
+TG="${1:-${CARGO_TARGET_DIR:-$(cd -P "$HERE/.." && pwd -P)/target}/debug/thegn}"
+TG="$(cd -P "$(dirname "$TG")" && pwd -P)/$(basename "$TG")"
 [[ -x $TG ]] || {
   echo "not executable: $TG (run: cargo build)" >&2
   exit 1

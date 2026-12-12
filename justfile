@@ -4,9 +4,10 @@
 # The native compositor host (crate `thegn-host`); the shipped `thegn`.
 # Follows CARGO_TARGET_DIR the way `cargo build` does (THE-3101): a hardcoded
 # `target/debug/thegn` let `just smoke` build into one place and test a stale
-# binary left in the other. Absolute, so recipes that `cd` can still run it.
+# binary left in the other. Joining to the justfile directory preserves `..`
+# and symlink traversal the same way Cargo resolves a relative target dir.
 target_dir := env("CARGO_TARGET_DIR", "")
-bin := absolute_path(if target_dir == "" { "target" } else { target_dir }) / "debug" / "thegn"
+bin := justfile_directory() / (if target_dir == "" { "target" } else { target_dir }) / "debug" / "thegn"
 
 # Detach a long-running GUI process from this shell, portably. `setsid` is
 # util-linux and absent on macOS; `nohup … &` is the POSIX equivalent that
@@ -1181,8 +1182,8 @@ smoke: build
     ./test/make-app.sh
     ./test/dev-tui-plan.sh
     ./test/instance-lifecycle.sh
-    ./test/smoke.sh "{{bin}}"
-    ./test/pty-smoke.sh "{{bin}}"
+    ./test/smoke.sh {{quote(bin)}}
+    ./test/pty-smoke.sh {{quote(bin)}}
 
 # Sandbox integration tests: require podman (or docker) to be available.
 # Set PODMAN_E2E_FORCE=1 to assert it must pass (CI with podman).
