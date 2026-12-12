@@ -40,7 +40,7 @@ an explicit `[forward] browser` remains final.
 #### Scenario: Malformed environment browser falls through
 
 - **WHEN** `$BROWSER` contains an unusable command template
-- **THEN** the malformed value is logged and the OS opener is tried
+- **THEN** the parse error is logged under a static label and the OS opener is tried
 
 #### Scenario: Remote loopback is not presented as client loopback
 

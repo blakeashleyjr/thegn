@@ -570,6 +570,7 @@ mod tests {
                 incomplete: None,
                 detail_error: None,
                 log_tail: Vec::new(),
+                log_summary: None,
                 log_entries: Vec::new(),
             }))
         };

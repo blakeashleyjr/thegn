@@ -686,6 +686,7 @@ struct DrillLogParams<'a> {
 #[derive(Default)]
 struct DrillLogs {
     log_tail: Vec<String>,
+    log_summary: Option<String>,
     log_entries: Vec<thegn_core::ci_log::CiLogEntry>,
     /// The flight token was cancelled between jobs; deliver nothing.
     cancelled: bool,
@@ -743,7 +744,7 @@ fn collect_drill_logs(params: &DrillLogParams<'_>) -> DrillLogs {
             (false, true) => "job limit",
             (false, false) => "unavailable logs",
         };
-        out.log_tail.push(format!(
+        out.log_summary = Some(format!(
             "\u{2500}\u{2500} served logs for {served} of {total} failed jobs ({reason}) \u{2500}\u{2500}"
         ));
     }
@@ -864,6 +865,7 @@ fn run_ci_detail_request(request: &CiDetailRequest) {
             incomplete,
             detail_error,
             log_tail: Vec::new(),
+            log_summary: None,
             log_entries: Vec::new(),
         };
         if let Some(result) = crate::hydrate_schedule::scheduled_delivery(
@@ -930,6 +932,7 @@ fn run_ci_detail_request(request: &CiDetailRequest) {
     };
     let DrillLogs {
         log_tail,
+        log_summary,
         log_entries,
         cancelled,
     } = collect_drill_logs(&DrillLogParams {
@@ -954,6 +957,7 @@ fn run_ci_detail_request(request: &CiDetailRequest) {
         incomplete,
         detail_error,
         log_tail,
+        log_summary,
         log_entries,
     };
     if let Some(result) = crate::hydrate_schedule::scheduled_delivery(
@@ -1189,12 +1193,12 @@ fn spawn_usage_rollup(
     let tx = refresh_tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
+        let mut reservation = UsageRollupReservation::new(usage_rollup_schedule());
         let started = std::time::Instant::now();
         let Some(r) = thegn_svc::usage::token_rollup(&cfg) else {
-            usage_rollup_failed();
             return;
         };
-        usage_rollup_succeeded();
+        reservation.succeed();
         tracing::debug!(
             target: "thegn::usage",
             records = r.rollup.records,
@@ -1282,15 +1286,29 @@ fn usage_rollup_finish_at(
 }
 
 /// Record the interval only after the transcript scan returned a rollup.
-fn usage_rollup_succeeded() {
-    if let Ok(mut schedule) = usage_rollup_schedule().lock() {
-        usage_rollup_finish_at(&mut schedule, std::time::Instant::now(), true);
+struct UsageRollupReservation<'a> {
+    schedule: &'a std::sync::Mutex<UsageRollupSchedule>,
+    succeeded: bool,
+}
+
+impl<'a> UsageRollupReservation<'a> {
+    fn new(schedule: &'a std::sync::Mutex<UsageRollupSchedule>) -> Self {
+        Self {
+            schedule,
+            succeeded: false,
+        }
+    }
+
+    fn succeed(&mut self) {
+        self.succeeded = true;
     }
 }
 
-fn usage_rollup_failed() {
-    if let Ok(mut schedule) = usage_rollup_schedule().lock() {
-        usage_rollup_finish_at(&mut schedule, std::time::Instant::now(), false);
+impl Drop for UsageRollupReservation<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut schedule) = self.schedule.lock() {
+            usage_rollup_finish_at(&mut schedule, std::time::Instant::now(), self.succeeded);
+        }
     }
 }
 
@@ -3053,6 +3071,19 @@ mod tests {
     }
 
     #[test]
+    fn unwound_usage_token_rollup_releases_reservation_for_next_gather() {
+        let started = std::time::Instant::now();
+        let first = started + ROLLUP_STARTUP_DELAY;
+        let schedule = std::sync::Mutex::new(UsageRollupSchedule::default());
+        assert!(usage_rollup_begin_at(&mut schedule.lock().unwrap(), started, first));
+        let _ = std::panic::catch_unwind(|| {
+            let _reservation = UsageRollupReservation::new(&schedule);
+            panic!("simulate a token rollup panic");
+        });
+        assert!(usage_rollup_begin_at(&mut schedule.lock().unwrap(), started, first));
+    }
+
+    #[test]
     fn ci_lower_r_reruns_failed_upper_r_reruns_all() {
         assert!(matches!(
             ci_key_action('r', Some("run".into())),
@@ -3813,10 +3844,8 @@ mod tests {
         );
         assert!(logs.log_tail.iter().any(|line| line == "cached tail"));
         assert_eq!(
-            logs.log_tail.last().map(String::as_str),
-            Some(
-                "\u{2500}\u{2500} served logs for 1 of 2 failed jobs (time limit) \u{2500}\u{2500}"
-            )
+            logs.log_summary.as_deref(),
+            Some("\u{2500}\u{2500} served logs for 1 of 2 failed jobs (time limit) \u{2500}\u{2500}")
         );
     }
 
@@ -3852,7 +3881,7 @@ mod tests {
         ));
         assert_eq!(logs.log_entries.len(), CI_DETAIL_MAX_LOG_JOBS);
         assert_eq!(
-            logs.log_tail.last().map(String::as_str),
+            logs.log_summary.as_deref(),
             Some("\u{2500}\u{2500} served logs for 16 of 18 failed jobs (job limit) \u{2500}\u{2500}")
         );
     }
