@@ -2345,6 +2345,16 @@ pub(crate) fn apply_diff_view_delivery(view: Option<&mut DiffView>, data: DiffVi
     false
 }
 
+/// Shell command that pages `path` with `$PAGER` (else `less`) scrolled to the
+/// end. The path is single-quoted so `"`, `$`, backticks or `'` in
+/// `XDG_STATE_HOME` cannot be interpreted by the shell.
+fn log_pager_command(path: &std::path::Path) -> String {
+    format!(
+        "${{PAGER:-less}} +G {}",
+        thegn_core::util::sh_quote(&path.to_string_lossy())
+    )
+}
+
 /// A transient status line for a CI mutation about to be spawned.
 fn status_for(action: &DetailAction) -> &'static str {
     match action {
@@ -2676,7 +2686,7 @@ impl CiActionCtx<'_> {
     /// to the end — fuller scrollback than the modal's bounded tail.
     fn open_log_pager(&mut self) {
         let path = thegn_core::util::xdg_state_home().join("thegn/logs/thegn.log");
-        let cmd = format!("${{PAGER:-less}} +G \"{}\"", path.display());
+        let cmd = log_pager_command(&path);
         let focused = self
             .session
             .active_tab()
@@ -2811,6 +2821,15 @@ pub(crate) fn ci_cancel_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_pager_command_quotes_hostile_state_paths() {
+        let path = std::path::Path::new("/tmp/a\"; touch /tmp/pwn; $(id) `id`/it's/thegn.log");
+        let cmd = log_pager_command(path);
+        assert!(cmd.starts_with("${PAGER:-less} +G '"), "{cmd}");
+        assert!(!cmd.contains("G \"/"), "{cmd}");
+        assert!(cmd.contains("it'\\''s"), "{cmd}");
+    }
 
     #[test]
     fn explicit_argv_split_target_is_preserved_when_another_pane_is_focused() {

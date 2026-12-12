@@ -88,7 +88,8 @@ pub fn build_registry(cfg: &thegn_core::config::Config) -> (HelpRegistry, Vec<Va
         .map(|s| super::gen_pages::expand_keys_directives(s))
         .collect();
     sources.push(super::gen_pages::keybindings_page(cfg));
-    let config_example = if crate::channel_state::current() == thegn_core::channel::Channel::Stable {
+    let config_example = if crate::channel_state::current() == thegn_core::channel::Channel::Stable
+    {
         stable_config_example()
     } else {
         EXAMPLE_CONFIG.to_string()
