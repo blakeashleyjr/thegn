@@ -325,9 +325,15 @@ impl PushInboxConfig {
         expand_env_ref(&self.inbox_secret)
     }
 
-    /// The scope ceiling as a [`crate::control::ScopeSet`].
+    /// The scope ceiling as a [`crate::control::ScopeSet`]. Scope words are
+    /// case-insensitive, matching [`Self::validate_errors`].
     pub fn ceiling(&self) -> crate::control::ScopeSet {
-        crate::control::ScopeSet::parse(&self.scopes.join(","))
+        let words: Vec<String> = self
+            .scopes
+            .iter()
+            .map(|word| word.trim().to_ascii_lowercase())
+            .collect();
+        crate::control::ScopeSet::parse(&words.join(","))
     }
 
     /// The allow list as a set of capability ids.
@@ -626,6 +632,29 @@ mod tests {
         assert!(!c.allows(Scope::Write));
         let set = inbox.allow_set();
         assert_eq!(set.len(), 2, "blank entry dropped: {set:?}");
+    }
+
+    #[test]
+    fn ceiling_honours_scope_words_that_validation_accepts() {
+        // Validation lower-cases scope words, so `"Read"`/`"GIT"` pass `thegn
+        // config validate`; the ceiling must grant the same scopes rather than
+        // silently refusing every inbox command.
+        let inbox = PushInboxConfig {
+            enabled: true,
+            topic: "cmd".into(),
+            inbox_secret: "env:X".into(),
+            allow: vec!["git.status".into()],
+            scopes: vec!["Read".into(), " GIT ".into()],
+            ..Default::default()
+        };
+        assert!(
+            inbox.validate_errors().is_empty(),
+            "{:?}",
+            inbox.validate_errors()
+        );
+        let c = inbox.ceiling();
+        assert!(c.allows(Scope::Read) && c.allows(Scope::Git));
+        assert!(!c.allows(Scope::Write));
     }
 
     #[test]

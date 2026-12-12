@@ -215,7 +215,7 @@ pub fn discover_repo_overlay(repo_root: &Path) -> RepoOverlayDiscovery {
             continue;
         }
         if selected {
-            match std::fs::File::open(&path) {
+            match crate::fsperm::open_regular_file_nofollow(&path) {
                 Ok(_) => candidates.push(RepoOverlayCandidate {
                     path,
                     format,
@@ -228,7 +228,7 @@ pub fn discover_repo_overlay(repo_root: &Path) -> RepoOverlayDiscovery {
             }
             continue;
         }
-        match std::fs::read_to_string(&path) {
+        match read_overlay_body(&path) {
             Ok(body) => {
                 selected = true;
                 candidates.push(RepoOverlayCandidate { path, format, body });
@@ -243,6 +243,34 @@ pub fn discover_repo_overlay(repo_root: &Path) -> RepoOverlayDiscovery {
         candidates,
         unreadable,
     }
+}
+
+/// Largest repo overlay body discovery will read. Overlays are untrusted repo
+/// content, so an oversized file is reported unreadable instead of being
+/// buffered whole on every config load.
+const MAX_REPO_OVERLAY_BYTES: u64 = 1024 * 1024;
+
+/// Read a candidate without following a final-component symlink (the
+/// `symlink_metadata` check above can race a swap) and without reading more
+/// than `MAX_REPO_OVERLAY_BYTES`.
+fn read_overlay_body(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = crate::fsperm::open_regular_file_nofollow(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_REPO_OVERLAY_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_REPO_OVERLAY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("repo overlay exceeds the {MAX_REPO_OVERLAY_BYTES}-byte limit"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
 }
 
 /// Parse a repo overlay into the format-neutral JSON value used by the schema
@@ -414,17 +442,41 @@ pub fn repo_overlay_parse_error(repo_root: &Path) -> Option<RepoOverlayParseErro
 
 /// Best-effort extraction of a top-level `env = "VALUE"` or `env: VALUE`
 /// selector from malformed overlay text.
+///
+/// Only top-level keys count: a TOML `env =` after the first `[table]`
+/// header, or an indented YAML `env:`, belongs to a nested table and is not
+/// the repo's env selector. A trailing `# comment` is not part of the value.
 pub(crate) fn lenient_env_selector(text: &str) -> String {
+    let mut in_toml_table = false;
     for line in text.lines() {
         let t = line.trim();
+        if t.starts_with('[') {
+            in_toml_table = true;
+            continue;
+        }
         let Some(rest) = t.strip_prefix("env") else {
             continue;
         };
         let rest = rest.trim_start();
-        let Some(rest) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':')) else {
+        let rest = if let Some(rest) = rest.strip_prefix('=') {
+            if in_toml_table {
+                continue;
+            }
+            rest
+        } else if let Some(rest) = rest.strip_prefix(':') {
+            if line.starts_with(char::is_whitespace) {
+                continue;
+            }
+            rest
+        } else {
             continue;
         };
-        let value = rest.trim().trim_matches('"').trim_matches('\'').trim();
+        let rest = rest.trim();
+        let value = match rest.chars().next() {
+            Some(quote @ ('"' | '\'')) => rest[1..].split(quote).next().unwrap_or(""),
+            _ => rest.split(" #").next().unwrap_or(""),
+        }
+        .trim();
         if !value.is_empty() && !value.starts_with('{') && !value.starts_with('[') {
             return value.to_string();
         }
@@ -643,6 +695,51 @@ mod tests {
             discovery.unreadable_candidates()[0].error,
             "candidate is not a regular file"
         );
+    }
+
+    #[test]
+    fn lenient_env_selector_ignores_trailing_comments() {
+        assert_eq!(
+            lenient_env_selector("env = \"sprites\" # remote box\n"),
+            "sprites"
+        );
+        assert_eq!(lenient_env_selector("env = 'sprites'  # x\n"), "sprites");
+        assert_eq!(lenient_env_selector("env: bigbox # remote\n"), "bigbox");
+    }
+
+    #[test]
+    fn lenient_env_selector_ignores_nested_env_keys() {
+        // A TOML `env =` under a table header is not the top-level selector.
+        assert_eq!(
+            lenient_env_selector("[hooks.post_create]\nenv = \"nested\"\n"),
+            ""
+        );
+        // An indented YAML `env:` is nested too.
+        assert_eq!(lenient_env_selector("sandbox:\n  env: nested\n"), "");
+        // The top-level selector is still found before any table.
+        assert_eq!(
+            lenient_env_selector("env = \"sprites\"\n[sandbox]\nenv = \"other\"\n"),
+            "sprites"
+        );
+    }
+
+    #[test]
+    fn discovery_refuses_oversized_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".thegn.toml");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_REPO_OVERLAY_BYTES + 1).unwrap();
+        drop(file);
+        std::fs::write(dir.path().join(".thegn.json"), "{}").unwrap();
+
+        let discovery = discover_repo_overlay(dir.path());
+        assert_eq!(
+            discovery.selected().unwrap().path,
+            dir.path().join(".thegn.json")
+        );
+        assert_eq!(discovery.unreadable_candidates().len(), 1);
+        assert_eq!(discovery.unreadable_candidates()[0].path, path);
+        assert!(discovery.unreadable_candidates()[0].error.contains("limit"));
     }
 
     #[test]
