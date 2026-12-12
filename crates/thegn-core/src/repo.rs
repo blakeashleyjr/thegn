@@ -53,10 +53,16 @@ pub fn repository_id(root: &Path) -> Result<RepositoryId, IdentityError> {
 }
 
 fn trim_git_line(output: &[u8]) -> Option<&[u8]> {
-    let end = output
+    let mut end = output
         .len()
         .checked_sub(1)
         .filter(|&end| output[end] == b'\n')?;
+    // Windows Git may write a CRLF record terminator through the text-mode
+    // stdout stream. On Unix, CR can be part of the native filename.
+    #[cfg(windows)]
+    if end > 0 && output[end - 1] == b'\r' {
+        end -= 1;
+    }
     (end > 0).then_some(&output[..end])
 }
 
@@ -96,25 +102,39 @@ pub fn toplevel_checked(dir: &Path) -> Result<PathBuf, String> {
             ));
         }
     };
-    git_path_line(&bytes).ok_or_else(|| {
+    let path_bytes = trim_git_line(&bytes).ok_or_else(|| {
         format!(
             "could not read git toplevel in {}: Git returned empty output",
             dir.display()
         )
-    })
+    })?;
+    #[cfg(unix)]
+    {
+        util::path_from_git_bytes(path_bytes).ok_or_else(|| {
+            format!(
+                "could not read git toplevel in {}: Git returned empty output",
+                dir.display()
+            )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(path_bytes.to_vec())
+            .map(PathBuf::from)
+            .map_err(|_| {
+                format!(
+                    "could not read git toplevel in {}: Git output is not valid UTF-8",
+                    dir.display()
+                )
+            })
+    }
 }
 
 /// One path Git printed on a line of its own, kept byte-exact: only the line
 /// terminator is removed, so a non-UTF-8 name or one with trailing spaces
 /// survives. `None` for an empty line.
 fn git_path_line(output: &[u8]) -> Option<PathBuf> {
-    let mut end = output.len();
-    while end > 0 && matches!(output[end - 1], b'\n' | b'\r') {
-        end -= 1;
-    }
-    (end > 0)
-        .then(|| util::path_from_git_bytes(&output[..end]))
-        .flatten()
+    trim_git_line(output).and_then(util::path_from_git_bytes)
 }
 
 /// The worktree root owning `cwd` — the "connect to root" resolver: from any
@@ -741,11 +761,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn repo_probes_keep_non_utf8_and_trailing_space_paths_exact() {
+    fn repo_probes_keep_utf8_whitespace_and_record_terminators_exact() {
         use std::os::unix::ffi::OsStrExt;
         let scratch = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(scratch.path()).unwrap();
-        for name in [&b"repo-\xff"[..], b"repo "] {
+        for name in [b"repo " as &[u8], b"repo\n", b"repo\r"] {
             let repo = base.join(std::ffi::OsStr::from_bytes(name));
             std::fs::create_dir(&repo).unwrap();
             git_ok(&repo, &["init", "-q"]);
@@ -757,9 +777,44 @@ mod tests {
                 Some(repo.clone()),
                 "{name:?}"
             );
+
+            let mut bare_name = b"bare".to_vec();
+            bare_name.extend_from_slice(name);
+            let bare = base.join(std::ffi::OsStr::from_bytes(&bare_name));
+            std::fs::create_dir(&bare).unwrap();
+            git_ok(&bare, &["init", "--bare", "-q"]);
+            assert_eq!(
+                canonical_common_dir(&bare).unwrap().as_path(),
+                bare.as_path(),
+                "{name:?}"
+            );
         }
         assert_eq!(git_path_line(b"\n"), None);
-        assert_eq!(git_path_line(b"/a b \r\n"), Some(PathBuf::from("/a b ")));
+        assert_eq!(git_path_line(b"/a b \r\n"), Some(PathBuf::from("/a b \r")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_probes_keep_non_utf8_paths_exact_when_supported() {
+        use std::os::unix::ffi::OsStrExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(scratch.path()).unwrap();
+        let name = b"repo-\xff";
+        let repo = base.join(std::ffi::OsStr::from_bytes(name));
+        assert_eq!(
+            git_path_line(b"/repo-\xff\n").unwrap().as_os_str().as_bytes(),
+            b"/repo-\xff"
+        );
+        match std::fs::create_dir(&repo) {
+            Ok(()) => {}
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return,
+            Err(error) => panic!("unexpected scratch collision: {error}"),
+        }
+        git_ok(&repo, &["init", "-q"]);
+        let nested = repo.join("sub");
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(toplevel_checked(&nested).unwrap(), repo);
+        assert_eq!(main_worktree_uncached(&nested), Some(repo));
     }
 
     #[test]

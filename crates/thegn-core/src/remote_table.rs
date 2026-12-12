@@ -874,18 +874,21 @@ mod tests {
     #[test]
     fn huge_disk_free_figure_from_a_probe_renders_without_overflow() {
         // The mount columns come verbatim from the sandbox's `df`: a value
-        // whose bytes overflow u64 must not panic the table.
+        // whose bytes overflow u64 must saturate before formatting.
         let t = Thresholds::default();
         let mut s = sample(0.1, 10, 10);
         s.mounts = vec![DiskMount {
             mount: "/".into(),
             total_kib: u64::MAX,
             used_kib: 0,
-            avail_kib: u64::MAX,
+            avail_kib: u64::MAX / 1024 + 1,
         }];
         let rows = vec![row("a", RowState::Run, Some(s))];
-        let text = render_text(&rows, 400, &t, NOW);
-        assert!(text.contains("0% "), "{text}");
+        let disk = body_cell(Column::Disk, &rows[0], &t, NOW, Severity::Ok).0;
+        assert_eq!(
+            disk,
+            format!("0% {}", remote_health::gb(u64::MAX).replace(" GB", "G"))
+        );
     }
 
     #[test]

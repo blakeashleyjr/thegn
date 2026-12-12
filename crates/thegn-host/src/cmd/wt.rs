@@ -1004,6 +1004,17 @@ fn not_worktree(target: &std::path::Path) -> anyhow::Error {
     )))
 }
 
+/// Folder persistence uses SQLite string keys, so reject native paths that
+/// cannot round-trip through that key format before any database access.
+fn folder_key(path: &std::path::Path) -> Result<String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        anyhow::anyhow!(
+            "worktree path cannot be represented by the folder database key: {}",
+            path.display()
+        )
+    })
+}
+
 /// Resolve a path to its worktree root (git subprocesses; never call while
 /// holding the daemon DB lock).
 pub(crate) fn resolve_worktree_root(target: &std::path::Path) -> Result<std::path::PathBuf> {
@@ -1019,8 +1030,8 @@ pub(crate) fn resolve_folder_target(target: &std::path::Path) -> Result<FolderTa
     let branch = resolve_folder_branch(&worktree_root)
         .with_context(|| format!("resolving worktree identity in {}", worktree_root.display()))?;
     Ok(FolderTarget {
-        repo_path: repo_root.to_string_lossy().into_owned(),
-        worktree_path: worktree_root.to_string_lossy().into_owned(),
+        repo_path: folder_key(&repo_root)?,
+        worktree_path: folder_key(&worktree_root)?,
         branch,
     })
 }
@@ -1101,9 +1112,7 @@ fn folder(target: &str, name: Option<&str>, clear: bool) -> Result<()> {
         let worktree_path = file_folder_target(&db, &resolved, &folder_name)?;
         outln!("Filed {worktree_path} into folder \"{folder_name}\"");
     } else {
-        let worktree_path = resolve_worktree_root(&target)?
-            .to_string_lossy()
-            .into_owned();
+        let worktree_path = folder_key(&resolve_worktree_root(&target)?)?;
         let db = Db::open()?;
         // Never register on --clear: an unregistered worktree has no folder.
         if clear_folder_if_registered(&db, &worktree_path)? {
@@ -2515,7 +2524,7 @@ mod folder_tests {
     use super::{
         FolderSource, NewOptions, WorktreeCreateOptions, check_folder_fileable,
         clear_folder_if_registered, create_and_register, effective_folder, exact_branch_name,
-        file_registered_worktree, new_core, register_and_file_worktree,
+        file_registered_worktree, folder_key, new_core, register_and_file_worktree,
         retry_creation_folder_filing, validate_folder_name,
     };
     use thegn_core::config::Config;
@@ -2529,6 +2538,43 @@ mod folder_tests {
 
     fn db() -> Db {
         Db::open_memory().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_worktree_path_cannot_clear_a_lossy_database_key_collision() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let base = tempfile::tempdir().unwrap();
+        let raw = base.path().join(std::ffi::OsString::from_vec(b"wt-\xff".to_vec()));
+        let replacement = base.path().join("wt-\u{fffd}");
+        let raw_key = raw.to_string_lossy().into_owned();
+        let replacement_key = folder_key(&replacement).unwrap();
+        assert_eq!(raw_key, replacement_key);
+        assert!(folder_key(&raw).is_err());
+
+        let db = db();
+        db.put_workspace("/repo", "repo", "dir").unwrap();
+        let folder_id = db.ensure_folder("/repo", "Review", "repo", "dir").unwrap();
+        db.put_worktree(
+            "repo/wt",
+            "/repo",
+            &replacement_key,
+            "main",
+            None,
+            Some(folder_id),
+        )
+        .unwrap();
+
+        // The raw path is rejected before a caller can reach the string-keyed
+        // clear operation, leaving the other registered worktree filed.
+        assert_eq!(
+            db.worktree_record(&replacement_key)
+                .unwrap()
+                .unwrap()
+                .folder_id,
+            Some(folder_id)
+        );
     }
 
     fn temp_repo(parent: &std::path::Path, name: &str) -> std::path::PathBuf {
