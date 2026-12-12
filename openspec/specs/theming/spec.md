@@ -21,8 +21,11 @@ Theming SHALL provide named presets (e.g. storm / light / abyss / ember / aurora
 #### Scenario: Override on top of a preset
 
 - **WHEN** `[theme.colors]` sets a specific color
-- **THEN** that value overrides the preset's color while the rest of the preset
-  stands
+- **THEN** that value overrides the preset's color, and each unset dependent
+  slot is derived from its resolved base (for example, `panel_alt` from the
+  resolved `bg0` and `panel`)
+- **AND** a valid explicit override for a dependent slot takes precedence over
+  its derived value
 
 #### Scenario: A user theme is selectable like a preset
 
@@ -30,6 +33,8 @@ Theming SHALL provide named presets (e.g. storm / light / abyss / ember / aurora
   directory
 - **THEN** the resolved palette is built from that file, with any
   `[theme.colors]` / `[theme.hues]` overrides applied on top
+- **AND** unset dependent slots are derived from the resolved user-theme bases
+  after those overrides, while valid explicit dependent-slot overrides win
 
 #### Scenario: A user theme colliding with a built-in name is shadowed
 

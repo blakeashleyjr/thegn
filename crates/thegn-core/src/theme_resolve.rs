@@ -41,7 +41,7 @@ pub fn palette_with_catalog(
             if candidates.next().is_some() {
                 return None;
             }
-            palette_from_user_theme(theme).ok()
+            palette_from_user_theme_base(theme).ok()
         })
         .unwrap_or_default();
     apply_config_overrides(&mut palette, colors, hues, accent, focus);
@@ -99,10 +99,9 @@ pub fn apply_config_overrides(
     // `panel_alt` from panel/bg0, `chip_fg` from bg0, the activity dots from
     // text / red / amber) must follow an overridden base. Legacy presets leave
     // them empty, so `extend_palette` derives them after this; but the prism
-    // default and an already-extended user theme carry them pre-filled with the
-    // derivation of their *own* bases, which would pin the stale value. Clear
-    // such a token when its base was overridden and it was not, so the caller's
-    // `extend_palette` re-derives it.
+    // default carries them pre-filled with the derivation of its *own* bases,
+    // which would pin the stale value. Clear such a token when its base was
+    // overridden and it was not, so the caller's `extend_palette` re-derives it.
     let given = |v: &Option<String>| v.as_deref().and_then(parse_hex_rgb).is_some();
     for (slot, explicit, base_overridden) in [
         (
@@ -150,6 +149,14 @@ pub fn apply_config_overrides(
 pub fn palette_from_user_theme(
     theme: &UserTheme,
 ) -> Result<Palette, crate::theme_user::UserThemeError> {
+    let mut palette = palette_from_user_theme_base(theme)?;
+    extend_palette(&mut palette);
+    Ok(palette)
+}
+
+fn palette_from_user_theme_base(
+    theme: &UserTheme,
+) -> Result<Palette, crate::theme_user::UserThemeError> {
     theme.validate()?;
     let c = &theme.colors;
     let mut palette = Palette {
@@ -186,7 +193,6 @@ pub fn palette_from_user_theme(
         },
         heat: Default::default(),
     };
-    extend_palette(&mut palette);
     Ok(palette)
 }
 
@@ -198,7 +204,7 @@ pub fn palette_with_user_theme(
     accent: &str,
     focus: &str,
 ) -> Result<Palette, crate::theme_user::UserThemeError> {
-    let mut palette = palette_from_user_theme(theme)?;
+    let mut palette = palette_from_user_theme_base(theme)?;
     apply_config_overrides(&mut palette, colors, hues, accent, focus);
     extend_palette(&mut palette);
     Ok(palette)
@@ -329,6 +335,65 @@ mod tests {
             )
             .bg0,
             "18;52;86"
+        );
+    }
+
+    #[test]
+    fn named_user_theme_derives_extensions_after_config_overrides() {
+        let mut base = Palette::default();
+        extend_palette(&mut base);
+        let user = UserTheme::from_palette("local-paper", &base);
+        let colors = ThemeColors {
+            bg0: Some("#ffffff".into()),
+            panel: Some("#808080".into()),
+            ..ThemeColors::default()
+        };
+        let resolved = palette_with_catalog(
+            "local-paper",
+            std::slice::from_ref(&user),
+            &colors,
+            &ThemeHues::default(),
+            "#6ee7d8",
+            "#6ee7d8",
+        );
+
+        assert_eq!(resolved.bg0, "255;255;255");
+        assert_eq!(resolved.panel, "128;128;128");
+        let mut expected = resolved.clone();
+        expected.panel_alt.clear();
+        expected.ghost2.clear();
+        expected.ghost3.clear();
+        expected.shadow_bg.clear();
+        expected.shadow_fg.clear();
+        expected.chip_fg.clear();
+        expected.activity_active.clear();
+        expected.activity_waiting.clear();
+        expected.activity_done.clear();
+        expected.heat = Default::default();
+        extend_palette(&mut expected);
+        assert_eq!(resolved.panel_alt, expected.panel_alt);
+        assert_eq!(resolved.ghost2, expected.ghost2);
+        assert_eq!(resolved.ghost3, expected.ghost3);
+        assert_eq!(resolved.shadow_bg, expected.shadow_bg);
+        assert_eq!(resolved.shadow_fg, expected.shadow_fg);
+        assert_eq!(resolved.heat, expected.heat);
+
+        let explicit = ThemeColors {
+            shadow_bg: Some("#010203".into()),
+            ..colors
+        };
+        let resolved = palette_with_catalog(
+            "local-paper",
+            std::slice::from_ref(&user),
+            &explicit,
+            &ThemeHues::default(),
+            "#6ee7d8",
+            "#6ee7d8",
+        );
+        assert_eq!(resolved.shadow_bg, "1;2;3");
+        assert_eq!(
+            resolved.shadow_fg,
+            crate::theme::blend_over(&resolved.dim, "1;2;3", 0.22)
         );
     }
 
