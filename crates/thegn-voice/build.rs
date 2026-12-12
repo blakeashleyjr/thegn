@@ -13,6 +13,9 @@
 )]
 
 use std::path::PathBuf;
+#[path = "src/build_support.rs"]
+mod build_support;
+use build_support::resource_dir_output;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -22,18 +25,13 @@ fn main() {
         return;
     }
     let cc = std::env::var("CC").unwrap_or_else(|_| "clang".to_owned());
-    let Ok(output) = std::process::Command::new(&cc)
-        .arg("--print-resource-dir")
-        .output()
-    else {
-        println!(
-            "cargo:warning=thegn-voice: could not run {cc} --print-resource-dir; not linking clang_rt.osx"
-        );
-        return;
+    let output = match resource_dir_output(&cc) {
+        Ok(output) => output,
+        Err(error) => {
+            println!("cargo:warning=thegn-voice: {error}; not linking clang_rt.osx");
+            return;
+        }
     };
-    if !output.status.success() {
-        return;
-    }
     let resource_dir = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let darwin = PathBuf::from(resource_dir).join("lib").join("darwin");
     if darwin.join("libclang_rt.osx.a").is_file() {
