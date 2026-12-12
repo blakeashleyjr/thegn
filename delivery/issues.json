@@ -883,6 +883,13 @@
       ]
     },
     {
+      "issue": "THE-2314",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "the-2314-evaluate-jcode-cloud"
+      ]
+    },
+    {
       "issue": "THE-2317",
       "project": "Runtime Security & Host Architecture",
       "changes": [

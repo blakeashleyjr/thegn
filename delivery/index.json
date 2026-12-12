@@ -3092,6 +3092,19 @@
       "summary": "Terminal history overlay searches rendered emulator text so cursor movement and overwrites do not create false hits."
     },
     {
+      "change": "the-2314-evaluate-jcode-cloud",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-2314",
+          "project": "Cross-Platform Support & Verification"
+        }
+      ],
+      "summary": "Jcode Cloud is catalogued as a harness-linked cloud-session candidate; defer a native provider until external VM lifecycle, authentication, and overage billing are documented.",
+      "delivered_at": "2026-12-12"
+    },
+    {
       "change": "the-2481",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
