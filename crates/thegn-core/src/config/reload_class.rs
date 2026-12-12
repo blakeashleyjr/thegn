@@ -506,7 +506,7 @@ pub fn plan(old: &Config, new: &Config) -> ReloadPlan {
     plan_keys(changed_keys(old, new))
 }
 
-/// The status line width [`summary`] stays within.
+/// The status line width `summary` stays within.
 pub const SUMMARY_COLS: usize = 120;
 
 /// Append `label: a, b +N more` to `out` while it fits in `budget` columns.
@@ -522,12 +522,12 @@ fn push_section(out: &mut String, label: &str, items: &[String], budget: usize) 
         let tail = if rest == 0 {
             0
         } else {
-            format!(" +{rest} more").chars().count()
+            crate::ui_text::text_cells(&format!(" +{rest} more"))
         };
-        let need = out.chars().count()
-            + section.chars().count()
-            + sep.chars().count()
-            + item.chars().count()
+        let need = crate::ui_text::text_cells(out)
+            + crate::ui_text::text_cells(&section)
+            + crate::ui_text::text_cells(sep)
+            + crate::ui_text::text_cells(item)
             + tail;
         if need > budget {
             break;
@@ -543,7 +543,7 @@ fn push_section(out: &mut String, label: &str, items: &[String], budget: usize) 
             // The collapsed count is the last resort; when even that does not
             // fit after the earlier sections, drop the section rather than
             // overrun the bound the status line promises.
-            if out.chars().count() + section.chars().count() > budget {
+            if crate::ui_text::text_cells(out) + crate::ui_text::text_cells(&section) > budget {
                 return;
             }
         } else {
@@ -563,7 +563,24 @@ pub fn summary(plan: &ReloadPlan) -> Option<String> {
     let mut out = String::from("Config reloaded");
     let mut live: Vec<String> = plan.live.keys().map(|h| h.label().to_string()).collect();
     live.sort();
-    push_section(&mut out, "live", &live, SUMMARY_COLS);
+    let live_budget = if plan.restart.is_empty() {
+        SUMMARY_COLS
+    } else {
+        let restart_prefix = " · restart required: ";
+        let restart_item = plan.restart.first().map(String::as_str).unwrap_or("");
+        let restart_detail = if crate::ui_text::text_cells(restart_prefix)
+            + crate::ui_text::text_cells(restart_item)
+            <= SUMMARY_COLS - crate::ui_text::text_cells(&out)
+        {
+            restart_item.to_string()
+        } else {
+            format!("{} keys", plan.restart.len())
+        };
+        let restart_reserve = crate::ui_text::text_cells(restart_prefix)
+            + crate::ui_text::text_cells(&restart_detail);
+        SUMMARY_COLS.saturating_sub(restart_reserve)
+    };
+    push_section(&mut out, "live", &live, live_budget);
     push_section(&mut out, "restart required", &plan.restart, SUMMARY_COLS);
     push_section(&mut out, "next use", &plan.next_use, SUMMARY_COLS);
     Some(out)
@@ -926,5 +943,44 @@ mod tests {
             text.chars().count()
         );
         assert!(text.contains("restart required: daemon.key_00"), "{text}");
+    }
+
+    #[test]
+    fn summary_reserves_restart_notice_after_many_live_hooks() {
+        let live = [
+            H::AppHost,
+            H::Automation,
+            H::Bars,
+            H::Calendar,
+            H::Keymap,
+            H::Layout,
+            H::Lsp,
+            H::Media,
+            H::Metrics,
+            H::Monitor,
+            H::Notifications,
+        ]
+        .into_iter()
+        .map(|hook| (hook, vec!["changed".to_string()]))
+        .collect();
+        let plan = ReloadPlan {
+            live,
+            restart: vec!["daemon.enabled".to_string()],
+            ..ReloadPlan::default()
+        };
+        let text = summary(&plan).unwrap();
+        assert!(text.contains("restart required: daemon.enabled"), "{text}");
+        assert!(crate::ui_text::text_cells(&text) <= SUMMARY_COLS, "{text}");
+    }
+
+    #[test]
+    fn summary_measures_wide_next_use_keys_in_display_cells() {
+        let plan = ReloadPlan {
+            next_use: vec![format!("env.{}.host", "界".repeat(60))],
+            ..ReloadPlan::default()
+        };
+        let text = summary(&plan).unwrap();
+        assert!(text.ends_with("next use: 1 keys"), "{text}");
+        assert!(crate::ui_text::text_cells(&text) <= SUMMARY_COLS, "{text}");
     }
 }

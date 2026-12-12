@@ -1109,6 +1109,43 @@ fn out_of_range_usage_percent_is_admitted_with_a_warning() {
     );
 }
 
+#[test]
+fn activity_nan_thresholds_are_admitted_with_warnings_and_default_effective_values() {
+    let env = TestEnv::default();
+    for (key, expected) in [("cpu_percent", 3.0), ("runaway_core_fraction", 0.9)] {
+        let body = format!("[activity]\n{key} = nan\n");
+        let admitted = admit_layers(LayerInputs {
+            defaults: Config::default(),
+            base: SourceInput::bytes("base", false, body.as_bytes()),
+            profile: None,
+            env: &env,
+            overrides: &[],
+            paths: &path_context(),
+        })
+        .unwrap_or_else(|error| panic!("activity.{key} = nan must be admitted: {error}"));
+        let activity = &admitted.config().activity;
+        match key {
+            "cpu_percent" => {
+                assert!(activity.cpu_percent.is_nan());
+                assert_eq!(activity.active_jiffies_per_sec(), expected);
+            }
+            "runaway_core_fraction" => {
+                assert!(activity.runaway_core_fraction.is_nan());
+                assert_eq!(activity.runaway_core_fraction(), expected);
+            }
+            _ => unreachable!("test key is fixed"),
+        }
+        assert!(
+            admitted.trace().diagnostics().iter().any(|diagnostic| {
+                diagnostic.severity == DiagnosticSeverity::Warning
+                    && diagnostic.message.starts_with(&format!("activity.{key} = NaN"))
+            }),
+            "activity.{key} should warn: {:?}",
+            admitted.trace().diagnostics()
+        );
+    }
+}
+
 /// A selected profile whose overlay file does not exist is an empty layer
 /// (nothing creates one); an explicit missing source stays an error.
 #[test]
