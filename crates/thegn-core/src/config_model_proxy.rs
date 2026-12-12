@@ -444,8 +444,8 @@ impl ModelProxyConfig {
                 }
             }
         }
-        // Provider and route names are lookup keys: a repeated name would
-        // silently shadow an earlier entry at runtime.
+        // Provider lookup keeps the last declaration, while route lookup uses
+        // the first match; duplicate names would make lookup order-dependent.
         let mut known: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for p in &self.providers {
             if !known.insert(p.name.as_str()) {

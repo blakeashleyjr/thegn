@@ -176,6 +176,11 @@ implemented-or-reserved diagnostic for anything else. Upstream dispatch SHALL
 be an object-safe seam trait with capability bits, and vendor-specific request
 shaping MUST live only inside the adapter implementation files.
 
+Recognized reserved provider kinds SHALL remain available through config
+admission so the proxy can omit their lanes while routing implemented providers.
+Unknown provider kinds SHALL still fail admission, and strict config validation
+SHALL retain the named reserved-kind diagnostic.
+
 #### Scenario: A reserved kind is diagnosed, not crashed on
 
 - **WHEN** a provider entry declares `kind = "gemini"` and `gemini` is reserved
@@ -257,7 +262,7 @@ the daemon by reference, resolving SecretRefs inside the proxy process.
 
 ### Requirement: Requests route through named tiers with aliasing and a deterministic auto tier
 
-`[[model_proxy.routes]]` SHALL define named tiers, each a priority list of
+`[[model_proxy.routes]]` SHALL define uniquely named tiers, each a priority list of
 (provider, model) backends; the client's requested model id selects a route
 directly (`model-proxy/<route>`) or through the `[model_proxy.aliases]` map. A
 reserved `auto` target SHALL select a tier via a pure, deterministic classifier
@@ -266,7 +271,8 @@ flag, optional client mode header) — it MUST NOT issue model calls, and an
 explicit route or alias match MUST take precedence over `auto`. The routing
 strategy SHALL be configurable: `sequential` (declared order), `load_balanced`
 (rotating first choice), or `cost_aware` (cheapest lane first by the price
-table).
+table). Duplicate route names SHALL fail validation because route lookup would
+otherwise depend on declaration order.
 
 #### Scenario: Alias beats auto
 

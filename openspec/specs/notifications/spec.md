@@ -433,8 +433,9 @@ per-kind map. `off`/`none` SHALL silence the kind; bell aliases and
 `builtin:bell` SHALL select the terminal bell; `pack:<name>` SHALL select a
 trusted pack entry; and an absolute or `~`-expanded path SHALL select a user
 file. Bare pack names, relative paths, and commands SHALL be rejected for
-per-kind values. Unknown kind names and malformed references SHALL be
-reported by core validation with a did-you-mean suggestion when applicable.
+per-kind values. `always_kinds` and `per_kind` selectors SHALL exactly match
+catalog names; padded, unknown, or otherwise invalid names SHALL fail
+validation, with a did-you-mean suggestion for unknown names when applicable.
 
 #### Scenario: Two kinds, two sounds
 

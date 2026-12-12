@@ -1297,6 +1297,41 @@ pub(crate) fn validate_config_layer_schema_value(
     )
 }
 
+/// Validate an admitted config layer while preserving recognized reserved
+/// model-proxy providers for the daemon to exclude from routing. Strict user
+/// validation continues to report those kinds by name through
+/// `validate_config_layer_schema_value`. Unknown kinds remain schema errors.
+pub(crate) fn validate_config_layer_schema_value_for_admission(
+    value: &serde_json::Value,
+) -> (Vec<String>, Vec<String>) {
+    let mut schema_value = value.clone();
+    if let Some(providers) = schema_value
+        .get_mut("model_proxy")
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|model_proxy| model_proxy.get_mut("providers"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for provider in providers {
+            let Some(kind) = provider
+                .as_object_mut()
+                .and_then(|provider| provider.get_mut("kind"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(crate::config_model_proxy::ModelProviderKind::from_str_any)
+            else {
+                continue;
+            };
+            if crate::seam::Kind::is_reserved(kind)
+                && let Some(kind_value) = provider
+                    .as_object_mut()
+                    .and_then(|provider| provider.get_mut("kind"))
+            {
+                *kind_value = serde_json::Value::String("openai".to_string());
+            }
+        }
+    }
+    validate_config_layer_schema_value(&schema_value)
+}
+
 #[cfg(test)]
 pub(crate) mod semantic_observation {
     use std::cell::RefCell;
@@ -2619,6 +2654,14 @@ template = "image:registry.example/dev:1"
             ("[search]\nstructural = \"gritql\"\n", true),
             ("[search]\nstructural = \"ast-grep\"\n", false),
             ("[search]\nstructural = \"none\"\n", false),
+            (
+                "[[model_proxy.providers]]\nname = \"g\"\nkind = \"gemini\"\n",
+                true,
+            ),
+            (
+                "[[model_proxy.providers]]\nname = \"g\"\nkind = \"openai\"\n",
+                false,
+            ),
             // A reserved kind lenient-loads as the default `command` kind, so
             // the fixture carries an argv: the reserved error must be the
             // only (and first) one.
