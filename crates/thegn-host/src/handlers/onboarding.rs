@@ -789,11 +789,15 @@ fn probe_sandbox(chain: &[String]) -> Vec<thegn_core::sandbox_support::BackendSu
 /// Reachability of `user@box[:port]` via the control-plane `remote_home` probe
 /// (BatchMode ssh; a password prompt fails fast instead of hanging).
 fn probe_host(name: String, ssh: &str) -> ProbeResult {
-    let (host, port) = match ssh.rsplit_once(':') {
-        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => {
-            (h.to_string(), p.parse::<u16>().unwrap_or(22))
+    let (host, port) = match probe_target(ssh) {
+        Ok(target) => target,
+        Err(detail) => {
+            return ProbeResult::Host {
+                name,
+                ok: false,
+                detail,
+            };
         }
-        _ => (ssh.to_string(), 22),
     };
     let target = thegn_core::remote::SshTarget::plain(host, port, false);
     match thegn_core::remote::remote_home(&target) {
@@ -810,9 +814,47 @@ fn probe_host(name: String, ssh: &str) -> ProbeResult {
     }
 }
 
+/// Split `user@box[:port]` the way the host writer (`config_write::upsert_host`)
+/// does: a digit suffix is a port, and one that is out of range or zero is an
+/// error, never a silent fall back to 22. Probing port 22 for `box:99999`
+/// reported the host reachable while the save of that same value failed.
+fn probe_target(ssh: &str) -> Result<(String, u16), String> {
+    let ssh = ssh.trim();
+    match ssh.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            match p.parse::<u16>() {
+                Ok(port) if port != 0 && !h.is_empty() => Ok((h.to_string(), port)),
+                _ => Err(format!(
+                    "invalid ssh target {ssh:?} (want user@host[:port])"
+                )),
+            }
+        }
+        _ => Ok((ssh.to_string(), 22)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_target_rejects_a_port_the_writer_rejects() {
+        assert_eq!(probe_target("me@box"), Ok(("me@box".into(), 22)));
+        assert_eq!(probe_target(" me@box:2222 "), Ok(("me@box".into(), 2222)));
+        for bad in ["me@box:99999", "me@box:0", ":22"] {
+            assert!(probe_target(bad).is_err(), "{bad}");
+            // Refused before any ssh runs: the detail names the bad target
+            // rather than a failed (or, worse, successful) probe of port 22.
+            assert!(
+                matches!(
+                    probe_host("h".into(), bad),
+                    ProbeResult::Host { ok: false, ref detail, .. }
+                        if detail.contains("invalid ssh target")
+                ),
+                "{bad} must not be probed on a fallback port"
+            );
+        }
+    }
 
     #[test]
     fn dismissed_onboarding_restores_a_loaded_user_theme() {
