@@ -157,7 +157,8 @@ pub enum Action {
     Create {
         /// The env name (e.g. `fly-dev`).
         name: String,
-        /// Kind: local | ssh | fly | digitalocean | hetzner | daytona | sprites.
+        /// Kind: local | ssh | fly | digitalocean | hetzner | vultr | daytona | sprites |
+        /// machine0 | vercel.
         #[arg(long)]
         provider: String,
         #[arg(long)]
@@ -369,8 +370,14 @@ pub(crate) struct CreateArgs {
 /// Create/upsert `[env.<name>]` in the global config, storing any entered token
 /// via the secret backend and recording only a SecretRef in config. Shared by the
 /// `env create` CLI and the TUI wizard.
-pub(crate) fn create_env(a: CreateArgs) -> Result<()> {
+pub(crate) fn create_env(mut a: CreateArgs) -> Result<()> {
     use thegn_core::config_write::{EnvSpec, upsert_env};
+    // The same name rule `env set` enforces, checked before a token is stored:
+    // otherwise an env `env set` can never select is written (and its token
+    // already sits in the secret backend when the config write refuses).
+    a.name = a.name.trim().to_string();
+    thegn_core::identity::validate_path_identity_name(&a.name, "execution env name", false)
+        .map_err(anyhow::Error::new)?;
     let kind = a.provider.trim().to_lowercase();
     let placement = match kind.as_str() {
         "local" => "local",
@@ -379,7 +386,7 @@ pub(crate) fn create_env(a: CreateArgs) -> Result<()> {
         | "vercel" => "provider",
         other => anyhow::bail!(
             "unknown --provider {other:?} \
-             (local|ssh|fly|digitalocean|hetzner|daytona|sprites|machine0|vercel)"
+             (local|ssh|fly|digitalocean|hetzner|vultr|daytona|sprites|machine0|vercel)"
         ),
     };
 
@@ -879,7 +886,7 @@ fn api_provider(cfg: &Config, worktree: Option<String>) -> Result<thegn_svc::pro
         }
         other => anyhow::bail!(
             "API provisioning supports 'daytona', 'sprites', 'fly', 'machine0', 'vercel', and VPS kinds \
-             (hetzner, digitalocean); env {} uses {:?}",
+             (hetzner, digitalocean, vultr); env {} uses {:?}",
             env.name,
             other
         ),
@@ -1309,13 +1316,6 @@ fn down_provider(
     if opts.mode == DownMode::Stop && !provider_has_stop(&kind) {
         anyhow::bail!(no_stop_message(&kind));
     }
-    if opts.mode == DownMode::Destroy
-        && let Err(error) = thegn_core::provision_journal::cancel(id)
-    {
-        msg::warn(&format!(
-            "could not mark deferred provider setup cancelled for {id}: {error}"
-        ));
-    }
     let provider_config = cfg
         .env
         .get(env_name)
@@ -1324,6 +1324,16 @@ fn down_provider(
         .clone();
     let provider = api_provider(cfg, Some(wt.to_string()))?;
     let provider = &provider;
+    // Cancel deferred setup only once nothing before the destroy path can bail:
+    // an early `?` above would skip `resume_cancelled` below and leave the
+    // journal cancelled for a sandbox that was never touched.
+    if opts.mode == DownMode::Destroy
+        && let Err(error) = thegn_core::provision_journal::cancel(id)
+    {
+        msg::warn(&format!(
+            "could not mark deferred provider setup cancelled for {id}: {error}"
+        ));
+    }
     let mut pull = || crate::provider_git::pull_back_counted(cfg, wt, env_name);
     let mut teardown = || {
         env.placement
@@ -4357,6 +4367,111 @@ mod b162_cli_tests {
                 }) => assert_eq!(release_sandbox, want, "{args:?}"),
                 _ => panic!("expected land"),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod hunt_host_26_tests {
+    use super::*;
+    use thegn_core::placement::{Placement, ProviderPlacement};
+    use thegn_core::provision_journal::{self, DeferredState, Journal};
+
+    #[test]
+    fn env_down_failing_before_the_destroy_path_keeps_deferred_setup_pending() {
+        let _state = crate::testenv::IsolatedState::new();
+        let id = "sbx-journal-1";
+        provision_journal::write(id, &Journal::pending("/wt", "ghost")).expect("seed journal");
+        let env = thegn_core::env::Environment {
+            name: "ghost".into(),
+            placement: Placement::Provider(ProviderPlacement {
+                provider: "sprites".into(),
+                id: id.into(),
+                interactive_prefix: Vec::new(),
+                control_prefix: Vec::new(),
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+            sandbox: Default::default(),
+            data: thegn_core::config::DataMode::InEnv,
+            unresolved_selection: false,
+        };
+        // No `[env.ghost]`: `env down` refuses before touching the sandbox.
+        let error = down_provider(
+            &Config::default(),
+            &env,
+            id,
+            "/wt",
+            DownOpts {
+                mode: DownMode::Destroy,
+                force: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no [env.ghost] defined"),
+            "{error:#}"
+        );
+        let journal = provision_journal::read(id).expect("journal kept");
+        assert_eq!(journal.state, DeferredState::Pending);
+    }
+
+    #[test]
+    fn env_create_refuses_a_name_env_set_would_refuse() {
+        let _state = crate::testenv::IsolatedState::new();
+        for name in ["../build", "-evil", " ", "a/b"] {
+            let error = create_env(CreateArgs {
+                name: name.into(),
+                provider: "fly".into(),
+                token_env: Some("FLY_API_TOKEN".into()),
+                ..Default::default()
+            })
+            .expect_err(name);
+            assert!(
+                error.to_string().contains("execution env name"),
+                "{name:?}: {error:#}"
+            );
+        }
+        assert!(!Config::path().exists(), "nothing was written");
+    }
+
+    #[test]
+    fn env_create_trims_the_name_like_env_set() {
+        let _state = crate::testenv::IsolatedState::new();
+        create_env(CreateArgs {
+            name: " fly-dev ".into(),
+            provider: "fly".into(),
+            token_env: Some("FLY_API_TOKEN".into()),
+            ..Default::default()
+        })
+        .expect("create");
+        let text = std::fs::read_to_string(Config::path()).unwrap();
+        assert!(text.contains("[env.fly-dev]"), "{text}");
+    }
+
+    #[test]
+    fn env_create_names_every_accepted_provider_kind_when_refusing() {
+        let _state = crate::testenv::IsolatedState::new();
+        let error = create_env(CreateArgs {
+            name: "x".into(),
+            provider: "bogus".into(),
+            ..Default::default()
+        })
+        .unwrap_err()
+        .to_string();
+        for kind in [
+            "local",
+            "ssh",
+            "fly",
+            "digitalocean",
+            "hetzner",
+            "vultr",
+            "daytona",
+            "sprites",
+            "machine0",
+            "vercel",
+        ] {
+            assert!(error.contains(kind), "{kind} missing from {error}");
         }
     }
 }

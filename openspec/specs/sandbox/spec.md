@@ -883,6 +883,13 @@ headlessly.
 - **THEN** the env is written to global config, the token is stored via the
   secret writer, and no secret is printed
 
+#### Scenario: `env create` refuses a name `env set` would refuse
+
+- **WHEN** `thegn env create <name>` runs with an empty name, a name starting
+  with `-`, or one containing `..`, `/`, `\` or a control character
+- **THEN** it refuses before storing any token or writing config; surrounding
+  whitespace is trimmed, as `env set` trims it
+
 #### Scenario: A repo file cannot define an env
 
 - **WHEN** the write path is asked to define `[env.<name>]` in a repo
