@@ -1466,13 +1466,14 @@ fn redact_snapshot_credentials(text: String, ansi: Vec<u8>) -> (String, Vec<u8>)
                     index += 1;
                 }
             }
-            let key = key
-                .iter()
-                .copied()
-                .skip_while(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
-                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-                .collect::<Vec<_>>();
-            let sensitive = std::str::from_utf8(&key)
+            // Trim the key exactly as the text scrub does (both ends only), so
+            // `x-auth-token=` or `db.password=` is judged on the same key in
+            // `ansi_b64` as in `text`.
+            let keep = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+            let first = key.iter().position(keep).unwrap_or(key.len());
+            let last = key.iter().rposition(keep).map_or(first, |i| i + 1);
+            let key = &key[first..last];
+            let sensitive = std::str::from_utf8(key)
                 .ok()
                 .is_some_and(thegn_core::redact::is_sensitive);
             if sensitive {
@@ -1605,14 +1606,20 @@ fn open_spec_from_args(args: &serde_json::Value) -> Result<thegn_svc::control::O
         _ => Vec::new(),
     };
 
-    let rows = args
-        .get("rows")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(24) as u16;
-    let cols = args
-        .get("cols")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(80) as u16;
+    // Bound the geometry before narrowing to u16: a bare `as u16` wrapped
+    // 65560 to 24 (and 65536 to 0), slipping past the daemon's size check.
+    let dim = |key: &str, default: u16, max: u16| -> Result<u16, String> {
+        match args.get(key) {
+            None => Ok(default),
+            Some(v) => v
+                .as_u64()
+                .filter(|n| *n <= u64::from(max))
+                .and_then(|n| u16::try_from(n).ok())
+                .ok_or_else(|| format!("`{key}` must be an integer from 0 to {max}")),
+        }
+    };
+    let rows = dim("rows", 24, thegn_svc::control::MAX_PTY_ROWS)?;
+    let cols = dim("cols", 80, thegn_svc::control::MAX_PTY_COLS)?;
 
     let agent = str_arg(args, "agent").map(|agent| AgentLaunch {
         agent: agent.to_string(),
@@ -1766,6 +1773,7 @@ mod tests {
     use super::host_install_choice;
     use super::input_payload;
     use super::issue_write_call;
+    use super::open_spec_from_args;
     use super::redact_snapshot_credentials;
     use super::routed_params;
     use super::sessions_for_worktree;
@@ -2608,5 +2616,45 @@ api_key = "mcp-token-sentinel-9e0"
         assert!(!token.contains(&"agent.dispatch"));
         assert!(!token.contains(&"agents.run"));
         assert!(token.contains(&"sessions.open"));
+    }
+
+    #[test]
+    fn mcp_snapshot_redacts_punctuated_keys_in_ansi_like_text() {
+        // The text scrub trims only the key's ends; the ANSI scrub used to stop
+        // at the first `-`/`.`, so `x-auth-token` was judged as `x` and the
+        // secret stayed in `ansi_b64` while `text` was masked.
+        let original = "x-auth-token=hunter2 db.password=pw-two".to_string();
+        let ansi = b"\x1b[1mx-auth-token\x1b[0m=hunter2 db.password=pw-two".to_vec();
+        let (text, ansi) = redact_snapshot_credentials(original, ansi);
+        let ansi = String::from_utf8(ansi).unwrap();
+        for secret in ["hunter2", "pw-two"] {
+            assert!(!text.contains(secret), "text leaked {secret}: {text}");
+            assert!(!ansi.contains(secret), "ansi leaked {secret}: {ansi:?}");
+        }
+        // Non-secret keys stay as they were in both.
+        let (text, ansi) =
+            redact_snapshot_credentials("x-mode=fast".to_string(), b"x-mode=fast".to_vec());
+        assert_eq!(text, "x-mode=fast");
+        assert_eq!(ansi, b"x-mode=fast");
+    }
+
+    #[test]
+    fn sessions_open_refuses_geometry_that_does_not_fit_instead_of_wrapping() {
+        use thegn_svc::control::{MAX_PTY_COLS, MAX_PTY_ROWS};
+        let spec = open_spec_from_args(&serde_json::json!({})).unwrap();
+        assert_eq!((spec.rows, spec.cols), (24, 80));
+        let spec =
+            open_spec_from_args(&serde_json::json!({ "rows": MAX_PTY_ROWS, "cols": MAX_PTY_COLS }))
+                .unwrap();
+        assert_eq!((spec.rows, spec.cols), (MAX_PTY_ROWS, MAX_PTY_COLS));
+        // 65560 used to wrap to 24 and 65536 to 0, passing the daemon's bound.
+        for bad in [
+            serde_json::json!({ "rows": 65_560 }),
+            serde_json::json!({ "cols": 65_536 }),
+            serde_json::json!({ "rows": u64::from(MAX_PTY_ROWS) + 1 }),
+            serde_json::json!({ "cols": -1 }),
+        ] {
+            assert!(open_spec_from_args(&bad).is_err(), "{bad}");
+        }
     }
 }

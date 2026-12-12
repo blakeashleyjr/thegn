@@ -53,41 +53,65 @@ pub fn run(cfg: &Config, a: Action) -> Result<()> {
 }
 
 fn call_daemon(path: &'static str, body: serde_json::Value) -> Result<serde_json::Value> {
+    call_daemon_split(path, body).and_then(|reply| reply)
+}
+
+/// Like [`call_daemon`], but keeps "no daemon to talk to" (outer `Err`) apart
+/// from "the daemon answered with an error" (inner `Err`).
+fn call_daemon_split(
+    path: &'static str,
+    body: serde_json::Value,
+) -> Result<Result<serde_json::Value>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(async {
-        crate::automation_executor::client()
-            .await?
-            .call_raw("POST", path, Some(body))
-            .await
+        let client = crate::automation_executor::client().await?;
+        Ok(client.call_raw("POST", path, Some(body)).await)
     })
 }
 
+/// What `pause` prints after setting the flag itself because
+/// `automations.halt` did not succeed. A daemon that was reached but refused or
+/// failed the halt may have stopped some sessions, so it must not be reported
+/// as unreachable.
+fn halt_fallback_message(reached: bool, error: &anyhow::Error) -> String {
+    if reached {
+        format!(
+            "automations paused (automations.halt failed: {error:#}; sessions may still be running, \
+             check `thegn lead status` and run again)"
+        )
+    } else {
+        "automations paused (daemon unreachable: no sessions were stopped; run again once it is up)"
+            .to_string()
+    }
+}
+
 fn pause(keep_sessions: bool) -> Result<()> {
-    let reply = match call_daemon(
+    let outcome = call_daemon_split(
         "/v1/automations/halt",
         serde_json::json!({ "keep_sessions": keep_sessions }),
-    ) {
-        Ok(reply) => reply,
-        Err(error) => {
-            // No live daemon: still set the flag so the UI-process runtime
-            // and every executor refuse from here on.
-            tracing::warn!(
-                target: "thegn::automation",
-                error = %format!("{error:#}"),
-                "automations.halt unreachable; setting the pause flag directly"
-            );
-            thegn_core::automation_control::set_paused(&thegn_core::db::Db::open()?, true)?;
-            thegn_core::outln!(
-                "automations paused (daemon unreachable: no sessions were stopped; run again once it is up)"
-            );
+    );
+    let (reached, error) = match outcome {
+        Ok(Ok(reply)) => {
+            for line in format_halt(&reply) {
+                thegn_core::outln!("{line}");
+            }
             return Ok(());
         }
+        Ok(Err(error)) => (true, error),
+        Err(error) => (false, error),
     };
-    for line in format_halt(&reply) {
-        thegn_core::outln!("{line}");
-    }
+    // Still set the flag so the UI-process runtime and every executor
+    // refuse from here on.
+    tracing::warn!(
+        target: "thegn::automation",
+        error = %format!("{error:#}"),
+        reached,
+        "automations.halt did not succeed; setting the pause flag directly"
+    );
+    thegn_core::automation_control::set_paused(&thegn_core::db::Db::open()?, true)?;
+    thegn_core::outln!("{}", halt_fallback_message(reached, &error));
     Ok(())
 }
 
@@ -415,6 +439,17 @@ mod tests {
             "paused": true, "killed": [], "validations_cancelled": 0, "kept_sessions": false,
         }));
         assert!(none.iter().any(|l| l.starts_with("no automation")));
+    }
+
+    #[test]
+    fn halt_fallback_does_not_call_a_failing_daemon_unreachable() {
+        let refused = anyhow::anyhow!("403 admin scope required");
+        let reached = halt_fallback_message(true, &refused);
+        assert!(!reached.contains("unreachable"), "{reached}");
+        assert!(!reached.contains("no sessions were stopped"), "{reached}");
+        assert!(reached.contains("403 admin scope required"), "{reached}");
+        let down = halt_fallback_message(false, &anyhow::anyhow!("no live daemon"));
+        assert!(down.contains("daemon unreachable"), "{down}");
     }
 
     fn view() -> StatusView {

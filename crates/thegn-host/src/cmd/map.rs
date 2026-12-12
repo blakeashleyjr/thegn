@@ -11,6 +11,7 @@
 //! store, and prints.
 
 use anyhow::Result;
+use std::path::{Path, PathBuf};
 use thegn_core::config::Config;
 use thegn_core::outln;
 
@@ -24,7 +25,8 @@ pub fn run(
     file: Option<String>,
     json: bool,
 ) -> Result<()> {
-    let root = resolve_worktree(worktree);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let root = index_root(resolve_worktree(worktree), &cwd);
     let budget = budget.unwrap_or_else(|| cfg.semantic.budget()).max(1);
     let cap = cfg.semantic.file_cap();
 
@@ -59,4 +61,49 @@ pub fn run(
     }
     outln!("{}", load.map.render(budget));
     Ok(())
+}
+
+/// The worktree key the entity index is stored under: absolute, with `.`
+/// segments, repeated separators and a trailing `/` dropped (lexically; no
+/// symlink resolution, so it still matches the registered worktree path).
+/// `--worktree ~/wt/foo/` (shell completion) or `--worktree .` otherwise built
+/// a `<root>//%` or `./%` index prefix that never matched the stored rows, so
+/// the map came back empty and every run re-crawled.
+fn index_root(root: PathBuf, cwd: &Path) -> PathBuf {
+    let absolute = if root.is_absolute() {
+        root
+    } else {
+        cwd.join(root)
+    };
+    absolute.components().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::index_root;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn index_root_matches_the_stored_worktree_key() {
+        let cwd = Path::new("/home/build-host-1/wt/foo");
+        for (arg, want) in [
+            ("/home/build-host-1/wt/foo/", "/home/build-host-1/wt/foo"),
+            ("/home/build-host-1/wt//foo", "/home/build-host-1/wt/foo"),
+            (".", "/home/build-host-1/wt/foo"),
+            ("./", "/home/build-host-1/wt/foo"),
+            ("sub/", "/home/build-host-1/wt/foo/sub"),
+            ("/home/build-host-1/wt/foo", "/home/build-host-1/wt/foo"),
+        ] {
+            assert_eq!(
+                index_root(PathBuf::from(arg), cwd),
+                Path::new(want),
+                "{arg}"
+            );
+            assert!(
+                !index_root(PathBuf::from(arg), cwd)
+                    .to_string_lossy()
+                    .ends_with('/')
+            );
+        }
+    }
 }
