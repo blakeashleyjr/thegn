@@ -3,6 +3,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=test/perf/lib/idle-cpu.sh disable=SC1091
 source "$HERE/lib/idle-cpu.sh"
+# shellcheck source=test/perf/lib/darwin-resources.sh disable=SC1091
+source "$HERE/lib/darwin-resources.sh"
 
 darwin_top_uses_second_target_sample() {
   local cores
@@ -57,6 +59,36 @@ TOP
     echo 'idle-cpu-selftest: accepted target without a first-sample reading' >&2
     return 1
   fi
+}
+
+darwin_resource_parsers_read_captured_healthy_samples() {
+  local fixtures thread_count fd_count peaks
+  fixtures="$HERE/lib/fixtures"
+  thread_count="$(perf_darwin_thread_count_from_output 1234 <"$fixtures/darwin-threads-healthy.txt")"
+  fd_count="$(perf_darwin_fd_count_from_output 1234 <"$fixtures/darwin-lsof-healthy.txt")"
+  peaks="$(perf_darwin_resource_peaks "$fixtures/darwin-resources-window.txt")"
+  [ "$thread_count" = 3 ] && [ "$fd_count" = 3 ] && [ "$peaks" = '5 120' ]
+}
+
+darwin_resource_parsers_reject_disappearance_and_malformed_data() {
+  local fixtures status=0
+  fixtures="$HERE/lib/fixtures"
+  perf_darwin_thread_count_from_output 1234 <"$fixtures/darwin-threads-malformed.txt" >/dev/null 2>&1 || status=$?
+  [ "$status" != 0 ] || return 1
+  status=0
+  perf_darwin_fd_count_from_output 1234 <"$fixtures/darwin-lsof-disappeared.txt" >/dev/null 2>&1 || status=$?
+  [ "$status" != 0 ] || return 1
+  status=0
+  perf_darwin_thread_count_from_output 1234 </dev/null >/dev/null 2>&1 || status=$?
+  [ "$status" != 0 ]
+}
+
+darwin_resource_peak_overrun_exits_2() {
+  local status=0 peaks threads fds
+  peaks="$(perf_darwin_resource_peaks "$HERE/lib/fixtures/darwin-resources-overrun.txt")"
+  read -r threads fds <<<"$peaks"
+  perf_check_darwin_resource_ceilings host "$threads" 120 129 "$fds" 64 8 256 2>/dev/null || status=$?
+  [ "$status" = 2 ]
 }
 
 linux_cpu_counter_rejects_missing_endpoint() {
@@ -144,14 +176,14 @@ set -euo pipefail
 source "$(dirname "$0")/idle-cpu.sh"
 [ "$#" = 13 ]
 [[ "$1" == --bin && "$2" == target/release/thegn ]]
-[[ "$3" == --scenario && "$4" == idle ]]
+[[ "$3" == --scenario && "$4" == soak-daemon ]]
 [[ "$5" == --settle-ms && "$6" == 8000 ]]
 [[ "$7" == --window-ms && "$8" == 300000 ]]
 [ "$9" = --json ]
 [[ "${10}" == --worktrees && "${11}" == 8 ]]
 [[ "${12}" == --rss-ceiling && "${13}" == 131072 ]]
 cpu="${CPU_RESULT:-0.04}"
-result="{\"worktrees\":8,\"window_ms\":300000,\"cores_total\":$cpu,\"rss_host_kb\":123456,\"rss_daemon_kb\":null}"
+result="{\"worktrees\":8,\"window_ms\":300000,\"cores_total\":$cpu,\"rss_host_kb\":123456,\"rss_daemon_kb\":12345,\"darwin_resources\":{\"host\":{\"threads\":{\"peak\":42},\"fds\":{\"peak\":120}},\"daemon\":{\"threads\":{\"peak\":20},\"fds\":{\"peak\":80}},\"ceilings\":{\"thread_peak\":64,\"fd_growth\":8,\"fd_peak\":256}}}"
 perf_emit_result "$result"
 status=0
 perf_check_idle_cpu "$cpu" 0.12 || status=$?
@@ -162,12 +194,12 @@ STUB
   grep -q 'profile=release' "$tmp/guard.log"
   # Exercise the recipe body with the stub and skip the release build.
   json="$(just --justfile "$root/justfile" --working-directory "$tmp" --no-deps bench-idle-5m 8 131072)"
-  printf '%s\n' "$json" | python3 -c 'import json,sys; lines=sys.stdin.read().splitlines(); assert len(lines)==1; d=json.loads(lines[0]); assert (d["worktrees"],d["window_ms"],d["cores_total"],d["rss_host_kb"],d["rss_daemon_kb"]) == (8,300000,0.04,123456,None)'
+  printf '%s\n' "$json" | python3 -c 'import json,sys; lines=sys.stdin.read().splitlines(); assert len(lines)==1; d=json.loads(lines[0]); r=d["darwin_resources"]; assert (d["worktrees"],d["window_ms"],d["cores_total"],d["rss_host_kb"],d["rss_daemon_kb"]) == (8,300000,0.04,123456,12345); assert (r["host"]["threads"]["peak"],r["host"]["fds"]["peak"],r["daemon"]["threads"]["peak"],r["daemon"]["fds"]["peak"],r["ceilings"]["thread_peak"],r["ceilings"]["fd_peak"]) == (42,120,20,80,64,256)'
   status=0
   json="$(CPU_RESULT=0.2 just --justfile "$root/justfile" --working-directory "$tmp" \
     --no-deps bench-idle-5m 8 131072 2>"$tmp/ceiling.log")" || status=$?
   [ "$status" = 2 ]
-  printf '%s\n' "$json" | python3 -c 'import json,sys; lines=sys.stdin.read().splitlines(); assert len(lines)==1; d=json.loads(lines[0]); assert (d["worktrees"],d["window_ms"],d["cores_total"],d["rss_host_kb"],d["rss_daemon_kb"]) == (8,300000,0.2,123456,None)'
+  printf '%s\n' "$json" | python3 -c 'import json,sys; lines=sys.stdin.read().splitlines(); assert len(lines)==1; d=json.loads(lines[0]); assert (d["worktrees"],d["window_ms"],d["cores_total"],d["rss_host_kb"],d["rss_daemon_kb"]) == (8,300000,0.2,123456,12345)'
 )
 
 idle_fixture_checks_a_live_pane_after_sidebar_adoption() {
@@ -196,6 +228,9 @@ idle_recipe_keeps_release_window_and_stdout
 idle_fixture_checks_a_live_pane_after_sidebar_adoption
 darwin_top_accepts_pid_suffixes
 darwin_top_rejects_target_missing_from_first_sample
+darwin_resource_parsers_read_captured_healthy_samples
+darwin_resource_parsers_reject_disappearance_and_malformed_data
+darwin_resource_peak_overrun_exits_2
 linux_cpu_counter_rejects_missing_endpoint
 rss_window_does_not_take_delayed_samples_past_deadline
 darwin_missing_end_sample_reaps_isolated_daemon

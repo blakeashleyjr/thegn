@@ -71,6 +71,8 @@ esac
 source "$HERE/lib/env.sh"
 # shellcheck source=test/perf/lib/rss.sh disable=SC1091
 source "$HERE/lib/rss.sh"
+# shellcheck source=test/perf/lib/darwin-resources.sh disable=SC1091
+source "$HERE/lib/darwin-resources.sh"
 # shellcheck source=test/perf/lib/idle-cpu.sh disable=SC1091
 source "$HERE/lib/idle-cpu.sh"
 # shellcheck source=test/perf/lib/fixture.sh disable=SC1091
@@ -121,6 +123,7 @@ THREAD_GROWTH_CEILING=2
 # The thread ceiling sits under the incident's 71 so it would have caught it.
 DB_FD_CEILING=16
 THREAD_PEAK_CEILING=64
+DARWIN_FD_PEAK_CEILING=256
 # Resident-memory ceiling, in KiB, applied to the host and to the daemon
 # independently. DELIBERATELY EMPTY: every other ceiling here was fixed from a
 # measured number, and there is no recorded RSS value yet (THE-2664 reports it
@@ -852,6 +855,7 @@ THREAD_TABLE=""
 # Absent on darwin: none of these counters has a procfs-free equivalent, and
 # reporting an invented zero would read as "no leak" rather than "not measured".
 RES_JSON="null"
+DARWIN_RES_JSON="null"
 # RSS is sampled on both platforms. The Linux path uses procfs and the Darwin
 # path uses `ps -o rss=` through `proc_rss_kb` below.
 RSS_HOST_JSON="null"
@@ -1117,20 +1121,42 @@ else
   # semantics on macOS too.
   TOP_INTERVAL="$(awk -v seconds="$WINDOW_S" 'BEGIN { n = int(seconds + 0.5); print (n < 1 ? 1 : n) }')"
   RSS0="$(proc_rss_kb "$PID")"
+  DARWIN_HOST0="$(perf_darwin_process_resources "$PID" || true)"
+  if [ -z "$DARWIN_HOST0" ]; then
+    echo 'FAIL: Darwin host thread/descriptor boundary sample missing' >&2
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_host_resource_start_sample_missing"
+  fi
+  DARWIN_DAEMON0=""
+  if [ "$SCENARIO" = soak-daemon ] && [ -n "${DAEMON_LAUNCHER:-}" ]; then
+    DPID="$DAEMON_LAUNCHER"
+    DARWIN_DAEMON0="$(perf_darwin_process_resources "$DPID" || true)"
+    if [ -z "$DARWIN_DAEMON0" ]; then
+      echo 'FAIL: Darwin daemon thread/descriptor boundary sample missing' >&2
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_daemon_resource_start_sample_missing"
+    fi
+  fi
   MEASURE_START="$(perf_monotonic_seconds)"
   MEASURE_END="$(awk -v start="$MEASURE_START" -v seconds="$WINDOW_S" 'BEGIN { printf "%.9f", start+seconds }')"
   perf_rss_sample_until "$PID" "$MEASURE_END" "$PERF_TMP/rss.host.peak" &
   RSS_HOST_JOB=$!
+  perf_darwin_resource_sample_until "$PID" "$MEASURE_END" "$PERF_TMP/darwin.host.samples" &
+  DARWIN_HOST_JOB=$!
   if [ "$SCENARIO" = soak-daemon ] && [ -n "${DAEMON_LAUNCHER:-}" ]; then
-    DPID="$DAEMON_LAUNCHER"
     DRSS0="$(proc_rss_kb "$DPID")"
     perf_rss_sample_until "$DPID" "$MEASURE_END" "$PERF_TMP/rss.daemon.peak" &
     RSS_DAEMON_JOB=$!
+    perf_darwin_resource_sample_until "$DPID" "$MEASURE_END" "$PERF_TMP/darwin.daemon.samples" &
+    DARWIN_DAEMON_JOB=$!
   fi
   CORES_TOTAL="$(perf_darwin_cores "$PID" "$TOP_INTERVAL")" || CORES_TOTAL=""
   RSS1="$(proc_rss_kb "$PID")"
   if [ -n "${RSS_DAEMON_JOB:-}" ]; then
     DRSS1="$(proc_rss_kb "$DPID")"
+  fi
+  DARWIN_HOST1="$(perf_darwin_process_resources "$PID" || true)"
+  DARWIN_DAEMON1=""
+  if [ -n "${DARWIN_DAEMON_JOB:-}" ]; then
+    DARWIN_DAEMON1="$(perf_darwin_process_resources "$DPID" || true)"
   fi
   if [ -z "$CORES_TOTAL" ] || ! proc_running "$PID"; then
     echo 'FAIL: Darwin CPU sampler did not observe thegn through the end of the sample window' >&2
@@ -1145,6 +1171,51 @@ else
     RSS_HOST_SAMPLED="$(cat "$PERF_TMP/rss.host.peak")"
   fi
   RSS_HOST_JSON="$(perf_rss_peak_kb "$RSS0" "$RSS1" "$RSS_HOST_SAMPLED")"
+  if [ -z "$DARWIN_HOST1" ] || ! wait "$DARWIN_HOST_JOB" ||
+    [ ! -s "$PERF_TMP/darwin.host.samples" ] ||
+    ! DARWIN_HOST_PEAKS="$(perf_darwin_resource_peaks "$PERF_TMP/darwin.host.samples")"; then
+    echo 'FAIL: Darwin host thread/descriptor window sample missing or malformed' >&2
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_host_resource_window_sample_missing"
+    DARWIN_HOST_PEAKS="0 0"
+  fi
+  read -r DARWIN_HOST_THREADS0 DARWIN_HOST_FDS0 <<<"$DARWIN_HOST0"
+  read -r DARWIN_HOST_THREADS1 DARWIN_HOST_FDS1 <<<"$DARWIN_HOST1"
+  DARWIN_HOST_THREADS0="${DARWIN_HOST_THREADS0:-0}"
+  DARWIN_HOST_FDS0="${DARWIN_HOST_FDS0:-0}"
+  DARWIN_HOST_THREADS1="${DARWIN_HOST_THREADS1:-0}"
+  DARWIN_HOST_FDS1="${DARWIN_HOST_FDS1:-0}"
+  DARWIN_HOST_THREADS_PEAK="${DARWIN_HOST_THREADS_PEAK:-0}"
+  DARWIN_HOST_FDS_PEAK="${DARWIN_HOST_FDS_PEAK:-0}"
+  read -r DARWIN_HOST_THREADS_PEAK DARWIN_HOST_FDS_PEAK <<<"$DARWIN_HOST_PEAKS"
+  DARWIN_HOST_THREADS_PEAK=$((DARWIN_HOST_THREADS_PEAK > DARWIN_HOST_THREADS0 ? DARWIN_HOST_THREADS_PEAK : DARWIN_HOST_THREADS0))
+  DARWIN_HOST_THREADS_PEAK=$((DARWIN_HOST_THREADS_PEAK > DARWIN_HOST_THREADS1 ? DARWIN_HOST_THREADS_PEAK : DARWIN_HOST_THREADS1))
+  DARWIN_HOST_FDS_PEAK=$((DARWIN_HOST_FDS_PEAK > DARWIN_HOST_FDS0 ? DARWIN_HOST_FDS_PEAK : DARWIN_HOST_FDS0))
+  DARWIN_HOST_FDS_PEAK=$((DARWIN_HOST_FDS_PEAK > DARWIN_HOST_FDS1 ? DARWIN_HOST_FDS_PEAK : DARWIN_HOST_FDS1))
+  DARWIN_RES_JSON="{\"host\":{\"threads\":{\"start\":$DARWIN_HOST_THREADS0,\"end\":$DARWIN_HOST_THREADS1,\"peak\":$DARWIN_HOST_THREADS_PEAK},\"fds\":{\"start\":$DARWIN_HOST_FDS0,\"end\":$DARWIN_HOST_FDS1,\"peak\":$DARWIN_HOST_FDS_PEAK}}"
+  if [ -n "${DARWIN_DAEMON_JOB:-}" ]; then
+    if [ -z "$DARWIN_DAEMON1" ] || ! wait "$DARWIN_DAEMON_JOB" ||
+      [ ! -s "$PERF_TMP/darwin.daemon.samples" ] ||
+      ! DARWIN_DAEMON_PEAKS="$(perf_darwin_resource_peaks "$PERF_TMP/darwin.daemon.samples")"; then
+      echo 'FAIL: Darwin daemon thread/descriptor window sample missing or malformed' >&2
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_daemon_resource_window_sample_missing"
+      DARWIN_DAEMON_PEAKS="0 0"
+    fi
+    read -r DARWIN_DAEMON_THREADS0 DARWIN_DAEMON_FDS0 <<<"$DARWIN_DAEMON0"
+    read -r DARWIN_DAEMON_THREADS1 DARWIN_DAEMON_FDS1 <<<"$DARWIN_DAEMON1"
+    DARWIN_DAEMON_THREADS0="${DARWIN_DAEMON_THREADS0:-0}"
+    DARWIN_DAEMON_FDS0="${DARWIN_DAEMON_FDS0:-0}"
+    DARWIN_DAEMON_THREADS1="${DARWIN_DAEMON_THREADS1:-0}"
+    DARWIN_DAEMON_FDS1="${DARWIN_DAEMON_FDS1:-0}"
+    DARWIN_DAEMON_THREADS_PEAK="${DARWIN_DAEMON_THREADS_PEAK:-0}"
+    DARWIN_DAEMON_FDS_PEAK="${DARWIN_DAEMON_FDS_PEAK:-0}"
+    read -r DARWIN_DAEMON_THREADS_PEAK DARWIN_DAEMON_FDS_PEAK <<<"$DARWIN_DAEMON_PEAKS"
+    DARWIN_DAEMON_THREADS_PEAK=$((DARWIN_DAEMON_THREADS_PEAK > DARWIN_DAEMON_THREADS0 ? DARWIN_DAEMON_THREADS_PEAK : DARWIN_DAEMON_THREADS0))
+    DARWIN_DAEMON_THREADS_PEAK=$((DARWIN_DAEMON_THREADS_PEAK > DARWIN_DAEMON_THREADS1 ? DARWIN_DAEMON_THREADS_PEAK : DARWIN_DAEMON_THREADS1))
+    DARWIN_DAEMON_FDS_PEAK=$((DARWIN_DAEMON_FDS_PEAK > DARWIN_DAEMON_FDS0 ? DARWIN_DAEMON_FDS_PEAK : DARWIN_DAEMON_FDS0))
+    DARWIN_DAEMON_FDS_PEAK=$((DARWIN_DAEMON_FDS_PEAK > DARWIN_DAEMON_FDS1 ? DARWIN_DAEMON_FDS_PEAK : DARWIN_DAEMON_FDS1))
+    DARWIN_RES_JSON="$DARWIN_RES_JSON,\"daemon\":{\"threads\":{\"start\":$DARWIN_DAEMON_THREADS0,\"end\":$DARWIN_DAEMON_THREADS1,\"peak\":$DARWIN_DAEMON_THREADS_PEAK},\"fds\":{\"start\":$DARWIN_DAEMON_FDS0,\"end\":$DARWIN_DAEMON_FDS1,\"peak\":$DARWIN_DAEMON_FDS_PEAK}}"
+  fi
+  DARWIN_RES_JSON="$DARWIN_RES_JSON,\"ceilings\":{\"thread_peak\":$THREAD_PEAK_CEILING,\"fd_growth\":$FD_GROWTH_CEILING,\"fd_peak\":$DARWIN_FD_PEAK_CEILING}}"
   if [ -n "${RSS_DAEMON_JOB:-}" ]; then
     if ! wait "$RSS_DAEMON_JOB" || [ ! -s "$PERF_TMP/rss.daemon.peak" ]; then
       echo 'FAIL: daemon RSS sampler did not produce an in-window sample' >&2
@@ -1249,7 +1320,7 @@ fi
 
 INPUT_JSON="${INPUT_JSON:-null}"
 perf_check_systemd_calls
-RESULT="{\"scenario\":\"$SCENARIO\",\"build\":\"$BUILD\",\"worktrees\":$WORKTREES,\"worktrees_collected\":$WORKTREES_COLLECTED,\"window_ms\":$WINDOW_MS,\"settle_used_ms\":${SETTLE_USED_MS:-$SETTLE_MS},\"cores_total\":$CORES_TOTAL,\"rss_host_kb\":$RSS_HOST_JSON,\"rss_daemon_kb\":$RSS_DAEMON_JSON,\"threads\":$THREAD_JSON,\"resources\":$RES_JSON,\"spawn_rate\":$SPAWN_JSON,\"input\":$INPUT_JSON,\"git_sha\":\"$GIT_SHA\",\"host_tag\":\"$HOST_TAG\"}"
+RESULT="{\"scenario\":\"$SCENARIO\",\"build\":\"$BUILD\",\"worktrees\":$WORKTREES,\"worktrees_collected\":$WORKTREES_COLLECTED,\"window_ms\":$WINDOW_MS,\"settle_used_ms\":${SETTLE_USED_MS:-$SETTLE_MS},\"cores_total\":$CORES_TOTAL,\"rss_host_kb\":$RSS_HOST_JSON,\"rss_daemon_kb\":$RSS_DAEMON_JSON,\"threads\":$THREAD_JSON,\"resources\":$RES_JSON,\"darwin_resources\":$DARWIN_RES_JSON,\"spawn_rate\":$SPAWN_JSON,\"input\":$INPUT_JSON,\"git_sha\":\"$GIT_SHA\",\"host_tag\":\"$HOST_TAG\"}"
 RESULT="$(perf_result_with_sample_error "$RESULT" "$SAMPLE_ERROR")"
 if [ -n "$WAKE_CEILING" ]; then
   RESULT="${RESULT%\}} ,\"wakes_per_s_max\":$WAKE_RATE_MAX,\"wake_rollups\":$WAKE_ROLLUPS,\"wake_ceiling\":$WAKE_CEILING}"
@@ -1402,6 +1473,28 @@ if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
   [ "$SPAWN_FAIL" = 0 ] || RES_FAIL=1
   [ "${DAEMON_WRONG_PID:-0}" = 0 ] || RES_FAIL=1
   [ "$RES_FAIL" = 0 ] || exit 2
+fi
+
+if [ "$DARWIN_RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
+  DARWIN_RES_FAIL=0
+  for owner in host daemon; do
+    if [ "$owner" = daemon ]; then
+      [ -n "${DARWIN_DAEMON_JOB:-}" ] || continue
+      thread_peak="${DARWIN_DAEMON_THREADS_PEAK:-0}"
+      fd_start="${DARWIN_DAEMON_FDS0:-0}"
+      fd_end="${DARWIN_DAEMON_FDS1:-0}"
+      fd_peak="${DARWIN_DAEMON_FDS_PEAK:-0}"
+    else
+      thread_peak="${DARWIN_HOST_THREADS_PEAK:-0}"
+      fd_start="${DARWIN_HOST_FDS0:-0}"
+      fd_end="${DARWIN_HOST_FDS1:-0}"
+      fd_peak="${DARWIN_HOST_FDS_PEAK:-0}"
+    fi
+    perf_check_darwin_resource_ceilings "$owner" "$thread_peak" "$fd_start" "$fd_end" \
+      "$fd_peak" "$THREAD_PEAK_CEILING" "$FD_GROWTH_CEILING" \
+      "$DARWIN_FD_PEAK_CEILING" || DARWIN_RES_FAIL=1
+  done
+  [ "$DARWIN_RES_FAIL" = 0 ] || exit 2
 fi
 
 if [ "$SPAWN_FAIL" != 0 ]; then
