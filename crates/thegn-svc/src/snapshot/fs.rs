@@ -27,8 +27,10 @@ impl FsSnapshotStore {
                 .join("thegn")
                 .join("snapshots")
         } else {
-            // Config values may carry a literal `~`, like every other path key.
-            PathBuf::from(thegn_core::util::expand_tilde(dir))
+            // Keep the historical relative-path behavior: hibernation rows
+            // store only the snapshot id, so changing this root breaks restores
+            // of snapshots captured before the config path was reinterpreted.
+            PathBuf::from(dir)
         };
         FsSnapshotStore { root }
     }
@@ -560,16 +562,16 @@ mod tests {
     }
 
     #[test]
-    fn configured_dir_expands_a_leading_tilde() {
-        // Without expansion `~/snaps` resolves against the host's cwd, so a
-        // later restore from another cwd cannot find the snapshot.
+    fn configured_dir_preserves_a_leading_tilde() {
+        // Snapshot rows retain only the id. Keep the pre-existing path
+        // interpretation so a restore after upgrade resolves the same store.
         let cfg = SnapshotStoreConfig {
             dir: " ~/snaps ".into(),
             ..SnapshotStoreConfig::default()
         };
         assert_eq!(
             FsSnapshotStore::new(&cfg).root,
-            thegn_core::util::home().join("snaps")
+            PathBuf::from("~/snaps")
         );
         let absolute = SnapshotStoreConfig {
             dir: "/srv/snaps".into(),
@@ -616,8 +618,8 @@ mod tests {
 
     #[test]
     fn list_concurrent_with_retention_delete_never_fails() {
-        // Restore listing races with retention pruning; a snapshot that
-        // disappears mid-listing is simply absent, never an error.
+        // Retention listing races with pruning; a snapshot that disappears
+        // mid-listing is simply absent, never an error.
         let tmp = tempfile::tempdir().unwrap();
         let s = store(tmp.path());
         let k = key();
