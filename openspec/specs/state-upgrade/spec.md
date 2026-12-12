@@ -22,9 +22,9 @@ When a schema migration is refused because another thegn process still holds the
 
 ### Requirement: Forward migrations are preceded by a rotated backup
 
-Before migrating an existing database to a newer schema, thegn SHALL write a verified copy named `thegn.db.pre-migrate-<UTC stamp>-v<old>.bak` beside it and SHALL keep only the newest three. A failed backup SHALL warn and SHALL NOT block the migration.
+Before migrating an existing database to a newer schema, thegn SHALL write a verified copy named `thegn.db.pre-migrate-<UTC stamp>-v<old>.bak` beside it. Automatic rotation SHALL keep the just-published copy plus the two newest remaining copies by stamp. A failed backup SHALL warn and SHALL NOT block the migration.
 
 #### Scenario: Rotation
 
 - **WHEN** a fourth backup is written
-- **THEN** the oldest is deleted and files that are not backups are untouched
+- **THEN** the just-published copy and the two newest remaining backups by stamp are kept, and files that are not backups are untouched

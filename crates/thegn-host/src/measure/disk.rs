@@ -111,12 +111,15 @@ fn should_walk(cached_at: i64, last_walk: i64, now: i64, quiet: bool, changed: b
     cached_at <= 0 || changed || !quiet || now.saturating_sub(last_walk) >= FORCE_WALK_AFTER_SECS
 }
 
-fn last_walk_at(path: &std::path::Path, cached_at: i64) -> i64 {
+fn last_walk_at(path: &std::path::Path) -> i64 {
     let mut last_walk = LAST_WALK
         .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *last_walk.entry(path.to_path_buf()).or_insert(cached_at)
+    // `fetched_at` also advances when a quiet row is re-stamped for scheduler
+    // freshness. After a restart there is no real-walk timestamp in memory, so
+    // force one walk instead of treating that scheduler stamp as a measurement.
+    *last_walk.entry(path.to_path_buf()).or_insert(0)
 }
 
 fn forget_last_walk(path: &std::path::Path) {
@@ -364,8 +367,8 @@ pub(crate) fn spawn_scan(
             // sentinels can miss a deep edit and a size must not be allowed to
             // drift indefinitely. Past the ceiling we always walk.
             let cached_at = stamps.get(path_s.as_str()).copied().unwrap_or(0);
-            let last_walk = last_walk_at(path, cached_at);
-            let quiet = thegn_core::disk::likely_unchanged_since(path, cached_at)
+            let last_walk = last_walk_at(path);
+            let quiet = thegn_core::disk::likely_unchanged_since(path, last_walk)
                 && cached_all.contains_key(path_s.as_str());
             let changed = trigger == RoundTrigger::Watch;
             let walk = if active.as_deref() == Some(path_s.as_str()) {
@@ -1721,6 +1724,32 @@ mod generation_tests {
             true,
         ));
         assert!(active_should_walk(0, 0, now, true, true));
+    }
+
+    #[test]
+    fn active_sentinel_change_survives_cache_restamp_until_next_pump() {
+        let root = tempfile::tempdir().unwrap();
+        let now = thegn_core::util::now();
+        let last_walk = now - 30;
+        let cached_at = now + 30;
+        std::fs::write(root.path().join("sentinel"), b"changed").unwrap();
+
+        // A restamp makes the scheduler time newer than the sentinel change,
+        // but sentinel comparison must continue from the actual walk baseline.
+        assert!(thegn_core::disk::likely_unchanged_since(
+            root.path(),
+            cached_at
+        ));
+        assert!(!thegn_core::disk::likely_unchanged_since(root.path(), last_walk));
+
+        let pump = last_walk + ACTIVE_WALK_FLOOR_SECS;
+        assert!(active_should_walk(
+            cached_at,
+            last_walk,
+            pump,
+            false,
+            false,
+        ));
     }
 
     #[test]

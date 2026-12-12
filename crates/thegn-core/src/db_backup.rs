@@ -3,7 +3,8 @@
 //! The migrator is forward-only: once `user_version` is stamped higher, an older
 //! build refuses the file. A timestamped `VACUUM INTO` copy next to the database
 //! makes a bad migration (or a rollback to the previous release) recoverable.
-//! The newest [`KEEP`] copies are retained. Restore steps live in
+//! Automatic rotation retains the just-published copy plus the two newest
+//! remaining copies by stamp. Restore steps live in
 //! `docs/help/upgrading-and-uninstalling.md`.
 
 use anyhow::{Context, Result};
@@ -41,7 +42,7 @@ pub fn rotate(dir: &Path, keep: usize) -> Result<Vec<PathBuf>> {
     rotate_sparing(dir, keep, None)
 }
 
-/// [`rotate`], but `spare` (a backup file name) is never deleted and counts
+/// `rotate`, but `spare` (a backup file name) is never deleted and counts
 /// toward `keep`. Names sort by their stamp, so a backup written after the
 /// clock stepped back would otherwise sort oldest and be removed at once.
 fn rotate_sparing(dir: &Path, keep: usize, spare: Option<&str>) -> Result<Vec<PathBuf>> {
@@ -79,14 +80,22 @@ pub fn backup_before_migration(
     from_version: i64,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<PathBuf> {
-    backup_before_migration_with(conn, db_file, from_version, now, |conn, temporary| {
-        let temporary_text = temporary
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("backup path {} is not UTF-8", temporary.display()))?;
-        conn.execute("VACUUM INTO ?1", [temporary_text])
-            .with_context(|| format!("write backup {}", temporary.display()))?;
-        Ok(())
-    })
+    backup_before_migration_with_housekeeping(
+        conn,
+        db_file,
+        from_version,
+        now,
+        |conn, temporary| {
+            let temporary_text = temporary.to_str().ok_or_else(|| {
+                anyhow::anyhow!("backup path {} is not UTF-8", temporary.display())
+            })?;
+            conn.execute("VACUUM INTO ?1", [temporary_text])
+                .with_context(|| format!("write backup {}", temporary.display()))?;
+            Ok(())
+        },
+        std::fs::remove_dir_all,
+        |dir, keep, spare| rotate_sparing(dir, keep, spare).map(|_| ()),
+    )
 }
 
 fn backup_before_migration_with(
@@ -95,6 +104,26 @@ fn backup_before_migration_with(
     from_version: i64,
     now: chrono::DateTime<chrono::Utc>,
     write: impl FnOnce(&Connection, &Path) -> Result<()>,
+) -> Result<PathBuf> {
+    backup_before_migration_with_housekeeping(
+        conn,
+        db_file,
+        from_version,
+        now,
+        write,
+        std::fs::remove_dir_all,
+        |dir, keep, spare| rotate_sparing(dir, keep, spare).map(|_| ()),
+    )
+}
+
+fn backup_before_migration_with_housekeeping(
+    conn: &Connection,
+    db_file: &Path,
+    from_version: i64,
+    now: chrono::DateTime<chrono::Utc>,
+    write: impl FnOnce(&Connection, &Path) -> Result<()>,
+    cleanup: impl Fn(&Path) -> std::io::Result<()>,
+    rotate: impl Fn(&Path, usize, Option<&str>) -> Result<()>,
 ) -> Result<PathBuf> {
     let dir = db_file
         .parent()
@@ -132,11 +161,11 @@ fn backup_before_migration_with(
     }
     // The verified backup is published: housekeeping failures below must not
     // turn it into a reported "could not back up".
-    if let Err(cleanup_error) = std::fs::remove_dir_all(&temporary_dir) {
+    if let Err(cleanup_error) = cleanup(&temporary_dir) {
         tracing::warn!(%cleanup_error, path = %temporary_dir.display(), "could not remove a temporary database backup directory");
     }
     let dest_name = backup_file_name(&stamp, from_version);
-    if let Err(error) = rotate_sparing(dir, KEEP, Some(&dest_name)) {
+    if let Err(error) = rotate(dir, KEEP, Some(&dest_name)) {
         tracing::warn!(%error, "could not rotate old state database backups");
     }
     Ok(dest)
@@ -318,11 +347,11 @@ mod tests {
     }
 
     #[test]
-    fn published_backup_is_reported_even_if_temporary_cleanup_fails() {
+    fn published_backup_removes_nonempty_temporary_directory() {
         let dir = tempfile::tempdir().unwrap();
         let db_file = dir.path().join("thegn.db");
         let conn = Connection::open(&db_file).unwrap();
-        conn.execute_batch("CREATE TABLE t(x); PRAGMA user_version = 6;")
+        conn.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (6); PRAGMA user_version = 6;")
             .unwrap();
         let now = chrono::Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
         let backup = backup_before_migration_with(&conn, &db_file, 6, now, |conn, temporary| {
@@ -366,7 +395,81 @@ mod tests {
             .unwrap()
             .filter_map(|e| e.unwrap().file_name().into_string().ok())
             .filter(|n| is_backup_name(n))
-            .count();
-        assert_eq!(present, KEEP);
+            .collect::<Vec<_>>();
+        assert_eq!(
+            present,
+            vec![
+                "20261101T000000Z",
+                "20300102T000000Z",
+                "20300103T000000Z",
+            ]
+            .into_iter()
+            .map(|stamp| backup_file_name(stamp, 4))
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn published_backup_is_returned_when_cleanup_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("thegn.db");
+        let conn = Connection::open(&db_file).unwrap();
+        conn.execute_batch("CREATE TABLE t(x); PRAGMA user_version = 6;")
+            .unwrap();
+        let now = chrono::Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+        let backup = backup_before_migration_with_housekeeping(
+            &conn,
+            &db_file,
+            6,
+            now,
+            |conn, temporary| {
+                let text = temporary.to_str().unwrap();
+                conn.execute("VACUUM INTO ?1", [text])?;
+                Ok(())
+            },
+            |_| Err(std::io::Error::other("injected cleanup failure")),
+            |dir, keep, spare| rotate_sparing(dir, keep, spare).map(|_| ()),
+        )
+        .unwrap();
+        verify(&backup, 6).unwrap();
+        let copy = Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+        assert_eq!(
+            copy.query_row("SELECT x FROM t", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            6
+        );
+    }
+
+    #[test]
+    fn published_backup_is_returned_when_rotation_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("thegn.db");
+        let conn = Connection::open(&db_file).unwrap();
+        conn.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (6); PRAGMA user_version = 6;")
+            .unwrap();
+        let now = chrono::Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+        let backup = backup_before_migration_with_housekeeping(
+            &conn,
+            &db_file,
+            6,
+            now,
+            |conn, temporary| {
+                let text = temporary.to_str().unwrap();
+                conn.execute("VACUUM INTO ?1", [text])?;
+                Ok(())
+            },
+            std::fs::remove_dir_all,
+            |_, _, _| anyhow::bail!("injected rotation failure"),
+        )
+        .unwrap();
+        verify(&backup, 6).unwrap();
+        let copy = Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+        assert_eq!(
+            copy.query_row("SELECT x FROM t", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            6
+        );
     }
 }
