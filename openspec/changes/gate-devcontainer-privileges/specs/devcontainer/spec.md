@@ -1,3 +1,28 @@
+## ADDED Requirements
+
+### Requirement: CLI startup is bound to one supported OCI endpoint
+
+Before using the devcontainer CLI, thegn SHALL resolve one unambiguous,
+supported local OCI executable from the configured backend chain. The resolved
+executable and endpoint context SHALL travel through startup inputs and the
+provider command contract so CLI startup and later inspection/removal address
+the same endpoint. An unavailable, ambiguous, or unsupported endpoint SHALL
+keep startup on the native OCI path.
+
+#### Scenario: A unique engine is carried through provider startup
+
+- **WHEN** exactly one supported local engine is available in the eligible
+  backend chain
+- **THEN** the provider receives that engine executable and its local context
+  and passes the executable to the devcontainer CLI
+
+#### Scenario: Ambiguous or unavailable engine falls back to native OCI
+
+- **WHEN** no supported engine is available, multiple supported engines are
+  available, or the configured chain requires an unsupported endpoint
+- **THEN** the devcontainer CLI provider is ineligible and native OCI startup
+  resolves the sandbox endpoint
+
 ## MODIFIED Requirements
 
 ### Requirement: Unsafe, reserved, editor-only, and unknown fields have distinct outcomes

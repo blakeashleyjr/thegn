@@ -743,6 +743,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
         && projection.is_none()
         && !unresolved_selection
         && crate::devcontainer_provider::can_honor_sandbox(&sb)
+        && let Some(endpoint) = crate::devcontainer_provider::resolve_oci_endpoint(&sb)
         && let Some(dc) = &devcontainer
         && dc.provider_eligible
     {
@@ -758,6 +759,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
         )?;
         if prepare_devcontainer(
             crate::devcontainer_provider::startup::StartInputs {
+                endpoint: &endpoint,
                 workspace: Path::new(worktree),
                 config_path: &dc.config_path,
                 config_identity: &dc.config_identity,

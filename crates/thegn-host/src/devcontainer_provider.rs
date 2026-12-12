@@ -29,6 +29,61 @@ pub(crate) struct PreparedStartup {
     handle: DevcontainerHandle,
 }
 
+/// A concrete local OCI endpoint that both the devcontainer CLI and later
+/// host-side inspection/removal can address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OciEndpoint {
+    pub executable: PathBuf,
+    pub context: OciEndpointContext,
+}
+
+/// Endpoint context carried with the selected executable. This lane supports
+/// only the local daemon; remote daemon contexts remain on native OCI startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OciEndpointContext {
+    Local,
+}
+
+fn resolve_oci_endpoint_with(
+    backend_chain: &[String],
+    mut which: impl FnMut(&str) -> Option<PathBuf>,
+) -> Option<OciEndpoint> {
+    let mut selected = None;
+    for backend in backend_chain {
+        let binary = match backend.as_str() {
+            "podman-rootless" => "podman",
+            "docker" => "docker",
+            "podman-rootful" if selected.is_none() => return None,
+            // Rootful podman requires a `sudo -n` argv prefix, which the CLI's
+            // `--docker-path` contract cannot represent as an executable path.
+            "podman-rootful" => continue,
+            _ => continue,
+        };
+        let Some(executable) = which(binary) else {
+            continue;
+        };
+        if selected.is_some() {
+            return None;
+        }
+        selected = Some(OciEndpoint {
+            executable,
+            context: OciEndpointContext::Local,
+        });
+    }
+    selected
+}
+
+pub(crate) fn resolve_oci_endpoint(
+    sb: &thegn_core::config::SandboxConfig,
+) -> Option<OciEndpoint> {
+    if !sb.oci_host.trim().is_empty() || !sb.oci_runtime.trim().is_empty() {
+        return None;
+    }
+    resolve_oci_endpoint_with(&sb.backend_chain, |binary| {
+        thegn_core::util::which_path(binary).map(PathBuf::from)
+    })
+}
+
 /// The provider's bounded capability result, suitable for doctor and status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProbeReport {
@@ -150,6 +205,7 @@ pub(crate) fn can_honor_sandbox(sb: &thegn_core::config::SandboxConfig) -> bool 
 #[derive(Clone)]
 pub(crate) struct DevcontainerHandle {
     executable: PathBuf,
+    endpoint: OciEndpoint,
     workspace_folder: PathBuf,
     config_path: PathBuf,
     config_identity: thegn_core::devcontainer_select::SelectedIdentity,
@@ -169,6 +225,7 @@ impl std::fmt::Debug for DevcontainerHandle {
         f.debug_struct("DevcontainerHandle")
             .field("workspace_folder", &self.workspace_folder)
             .field("config_path", &self.config_path)
+            .field("endpoint", &self.endpoint)
             .finish_non_exhaustive()
     }
 }
@@ -179,6 +236,7 @@ pub(crate) trait DevcontainerProvider: Send + Sync {
     fn probe(&self) -> ProbeReport;
     fn prepare_start(
         &self,
+        endpoint: &OciEndpoint,
         workspace_folder: &Path,
         config_path: &Path,
         config_identity: &thegn_core::devcontainer_select::SelectedIdentity,
@@ -295,6 +353,7 @@ pub(crate) fn install_failing_test_session(
 
         fn prepare_start(
             &self,
+            _endpoint: &OciEndpoint,
             _workspace_folder: &Path,
             _config_path: &Path,
             _config_identity: &thegn_core::devcontainer_select::SelectedIdentity,
@@ -319,6 +378,10 @@ pub(crate) fn install_failing_test_session(
     let snapshot = snapshot_config(config_path, &digest, &content)?;
     let handle = DevcontainerHandle {
         executable: "fake-devcontainer".into(),
+        endpoint: OciEndpoint {
+            executable: "fake-engine".into(),
+            context: OciEndpointContext::Local,
+        },
         workspace_folder: worktree.into(),
         config_path: config_path.to_path_buf(),
         config_identity: thegn_core::devcontainer_select::capture_selected_identity(
@@ -373,6 +436,26 @@ fn status_for_selected_with_probe(
     approvals: &thegn_core::config_resolve::Approvals,
     probe: impl FnOnce() -> ProbeReport,
 ) -> DevcontainerStatus {
+    status_for_selected_with_probe_and_endpoint(
+        config,
+        selection,
+        worktree,
+        sandbox,
+        approvals,
+        resolve_oci_endpoint(sandbox).is_some(),
+        probe,
+    )
+}
+
+fn status_for_selected_with_probe_and_endpoint(
+    config: &thegn_core::devcontainer::DevContainer,
+    selection: &thegn_core::devcontainer_select::SelectionResult,
+    worktree: &Path,
+    sandbox: &thegn_core::config::SandboxConfig,
+    approvals: &thegn_core::config_resolve::Approvals,
+    endpoint_available: bool,
+    probe: impl FnOnce() -> ProbeReport,
+) -> DevcontainerStatus {
     let variant = selection
         .selected
         .as_deref()
@@ -421,6 +504,7 @@ fn status_for_selected_with_probe(
         !sandbox.image.is_empty() || sandbox.build.is_some() || sandbox.compose.is_some();
     let provider_eligible = source_present
         && can_honor_sandbox(&folded)
+        && endpoint_available
         && !user_source_pinned
         && source_approved
         && outcome.substitution.blocked_local_env.is_empty()
@@ -564,6 +648,7 @@ impl DevcontainerProvider for CliProvider {
 
     fn prepare_start(
         &self,
+        endpoint: &OciEndpoint,
         workspace_folder: &Path,
         config_path: &Path,
         config_identity: &thegn_core::devcontainer_select::SelectedIdentity,
@@ -577,7 +662,9 @@ impl DevcontainerProvider for CliProvider {
         let provider_config_path = snapshot.path().to_path_buf();
         let mut command = Command::new(&executable);
         command
-            .args(["up", "--workspace-folder"])
+            .args(["up", "--docker-path"])
+            .arg(&endpoint.executable)
+            .args(["--workspace-folder"])
             .arg(workspace_folder)
             .args(["--config"])
             .arg(&provider_config_path)
@@ -607,6 +694,7 @@ impl DevcontainerProvider for CliProvider {
             command,
             handle: DevcontainerHandle {
                 executable,
+                endpoint: endpoint.clone(),
                 workspace_folder: workspace_folder.to_path_buf(),
                 config_path: config_path.to_path_buf(),
                 config_identity: config_identity.clone(),
@@ -631,6 +719,8 @@ impl DevcontainerProvider for CliProvider {
         Ok(vec![
             handle.executable.display().to_string(),
             "exec".into(),
+            "--docker-path".into(),
+            handle.endpoint.executable.display().to_string(),
             "--workspace-folder".into(),
             handle.workspace_folder.display().to_string(),
             "--config".into(),
@@ -987,6 +1077,39 @@ mod tests {
     use super::*;
     use std::fmt::Write as _;
 
+    fn endpoint() -> OciEndpoint {
+        OciEndpoint {
+            executable: "/fake/engine".into(),
+            context: OciEndpointContext::Local,
+        }
+    }
+
+    #[test]
+    fn endpoint_resolution_carries_the_selected_engine_and_local_context() {
+        let chain = vec!["podman-rootless".into(), "docker".into()];
+        let endpoint = resolve_oci_endpoint_with(&chain, |binary| match binary {
+            "podman" => Some(PathBuf::from("/fixtures/podman")),
+            _ => None,
+        })
+        .expect("one available supported engine is unambiguous");
+        assert_eq!(endpoint.executable, PathBuf::from("/fixtures/podman"));
+        assert_eq!(endpoint.context, OciEndpointContext::Local);
+    }
+
+    #[test]
+    fn endpoint_resolution_rejects_ambiguous_or_unavailable_engines() {
+        let chain = vec!["podman-rootless".into(), "docker".into()];
+        assert!(resolve_oci_endpoint_with(&chain, |binary| {
+            Some(PathBuf::from(format!("/fixtures/{binary}")))
+        })
+        .is_none());
+        assert!(resolve_oci_endpoint_with(&chain, |_| None).is_none());
+        let unsupported_chain = vec!["podman-rootful".into(), "docker".into()];
+        assert!(resolve_oci_endpoint_with(&unsupported_chain, |binary| {
+            Some(PathBuf::from(format!("/fixtures/{binary}")))
+        })
+        .is_none());
+    }
     fn identity(
         workspace: &Path,
         config: &Path,
@@ -1005,6 +1128,7 @@ mod tests {
         let provider = CliProvider::with_executable("/bin/devcontainer");
         let handle = DevcontainerHandle {
             executable: "/bin/devcontainer".into(),
+            endpoint: endpoint(),
             workspace_folder: dir.path().into(),
             config_path: config_path.clone(),
             config_identity: identity(dir.path(), &config_path),
@@ -1017,6 +1141,8 @@ mod tests {
             vec![
                 "/bin/devcontainer".into(),
                 "exec".into(),
+                "--docker-path".into(),
+                "/fake/engine".into(),
                 "--workspace-folder".into(),
                 dir.path().display().to_string(),
                 "--config".into(),
@@ -1041,6 +1167,7 @@ mod tests {
         let provider = CliProvider::with_executable("/bin/devcontainer");
         let error = provider
             .prepare_start(
+                &endpoint(),
                 dir.path(),
                 &config_path,
                 &config_identity,
@@ -1067,7 +1194,7 @@ mod tests {
         std::fs::write(&config_path, content).unwrap();
 
         let error = CliProvider::with_executable("/bin/devcontainer")
-            .prepare_start(dir.path(), &config_path, &identity, &digest, content, &[])
+            .prepare_start(&endpoint(), dir.path(), &config_path, &identity, &digest, content, &[])
             .expect_err("same-content replacement must not reach provider preparation");
         assert!(error.to_string().contains("identity changed"));
         assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| {
@@ -1098,7 +1225,7 @@ mod tests {
         symlink(&outside, ws.join(".devcontainer")).unwrap();
 
         let error = CliProvider::with_executable("/bin/devcontainer")
-            .prepare_start(&ws, &config_path, &config_identity, &digest, content, &[])
+            .prepare_start(&endpoint(), &ws, &config_path, &config_identity, &digest, content, &[])
             .expect_err("a replaced config directory must refuse provider use");
         assert!(error.to_string().contains("InvalidInput"));
         assert!(!std::fs::read_dir(&outside).unwrap().any(|entry| {
@@ -1123,6 +1250,7 @@ mod tests {
         let config_identity = identity(&ws, &config_path);
 
         let prepared = CliProvider::with_executable("/bin/devcontainer").prepare_start(
+            &endpoint(),
             &ws,
             &config_path,
             &config_identity,
@@ -1130,8 +1258,15 @@ mod tests {
             content,
             &[],
         );
-
-        assert!(prepared.is_ok());
+        let prepared = prepared.expect("an unchanged in-workspace config prepares");
+        let args: Vec<String> = prepared
+            .command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--docker-path" && pair[1] == "/fake/engine"));
     }
 
     #[test]
@@ -1144,6 +1279,7 @@ mod tests {
         let snapshot = snapshot_config(&config_path, &digest, content).unwrap();
         let handle = DevcontainerHandle {
             executable: "/bin/devcontainer".into(),
+            endpoint: endpoint(),
             workspace_folder: dir.path().into(),
             config_path: config_path.clone(),
             config_identity: identity(dir.path(), &config_path),
@@ -1174,6 +1310,7 @@ mod tests {
         let snapshot = snapshot_config(&config_path, &digest, content).unwrap();
         let handle = DevcontainerHandle {
             executable: "/bin/devcontainer".into(),
+            endpoint: endpoint(),
             workspace_folder: ws.clone(),
             config_path: config_path.clone(),
             config_identity: identity(&ws, &config_path),
@@ -1206,6 +1343,7 @@ mod tests {
         let snapshot = snapshot_config(&config_path, &digest, content).unwrap();
         let handle = DevcontainerHandle {
             executable: "/bin/devcontainer".into(),
+            endpoint: endpoint(),
             workspace_folder: ws.clone(),
             config_path: config_path.clone(),
             config_identity: identity(&ws, &config_path),
@@ -2032,12 +2170,13 @@ mod tests {
                 version: Some("1".into()),
                 reason: None,
             };
-            let actual = status_for_selected_with_probe(
+            let actual = status_for_selected_with_probe_and_endpoint(
                 config,
                 &selection,
                 dir.path(),
                 &sandbox,
                 &approvals,
+                true,
                 || {
                     calls.set(calls.get() + 1);
                     report.clone()
@@ -2051,13 +2190,14 @@ mod tests {
             );
             assert_eq!(
                 actual,
-                status_for_selected(
+                status_for_selected_with_probe_and_endpoint(
                     config,
                     &selection,
                     dir.path(),
                     &sandbox,
                     &approvals,
-                    &report
+                    true,
+                    || report.clone(),
                 )
             );
         }

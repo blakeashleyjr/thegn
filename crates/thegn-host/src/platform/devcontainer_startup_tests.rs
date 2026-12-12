@@ -117,6 +117,7 @@ impl DevcontainerProvider for ReadyCli {
     }
     fn prepare_start(
         &self,
+        endpoint: &crate::devcontainer_provider::OciEndpoint,
         workspace: &Path,
         path: &Path,
         identity: &thegn_core::devcontainer_select::SelectedIdentity,
@@ -125,7 +126,7 @@ impl DevcontainerProvider for ReadyCli {
         env: &[(String, String)],
     ) -> anyhow::Result<PreparedStartup> {
         self.0
-            .prepare_start(workspace, path, identity, digest, content, env)
+            .prepare_start(endpoint, workspace, path, identity, digest, content, env)
     }
     fn exec_argv(
         &self,
@@ -146,6 +147,7 @@ pub(crate) struct OwnedFixture {
     digest: [u8; 32],
     content: Vec<u8>,
     env: Vec<(String, String)>,
+    endpoint: crate::devcontainer_provider::OciEndpoint,
     releases: Vec<PathBuf>,
     cleanup_timeout: Duration,
 }
@@ -198,12 +200,17 @@ impl OwnedFixture {
             digest,
             content: content.to_vec(),
             env: env.to_vec(),
+            endpoint: crate::devcontainer_provider::OciEndpoint {
+                executable: "fake-engine".into(),
+                context: crate::devcontainer_provider::OciEndpointContext::Local,
+            },
             releases: Vec::new(),
             cleanup_timeout: Duration::from_secs(5),
         }
     }
     fn inputs(&self) -> StartInputs<'_> {
         StartInputs {
+            endpoint: &self.endpoint,
             workspace: &self.workspace,
             config_path: &self.config_path,
             config_identity: &self.config_identity,
@@ -476,6 +483,10 @@ fn zero_timeout_refuses_before_provider_factory() {
     }));
     let result = controller.start(
         StartInputs {
+            endpoint: &crate::devcontainer_provider::OciEndpoint {
+                executable: "fake-engine".into(),
+                context: crate::devcontainer_provider::OciEndpointContext::Local,
+            },
             workspace: Path::new("unused"),
             config_path: &config_path,
             config_identity: &identity,
@@ -538,7 +549,14 @@ mod unix {
         let content = b"{\"image\":\"fixture\"}";
         std::fs::write(&config, content).unwrap();
         let digest = super::super::super::config_digest(&config).unwrap();
-        std::fs::write(&script, format!("#!{}\nif [ \"$1\" = --version ]; then printf 'fixture 1\\n'; exit 0; fi\n[ \"$#\" = 5 ] && [ \"$1\" = up ] && [ \"$2\" = --workspace-folder ] && [ \"$4\" = --config ] || exit 91\n[ -f \"$5\" ] || exit 92\nprintf 'up\\n' >> \"$3/starts\"\n{body}\n", tool("sh").display())).unwrap();
+        std::fs::write(
+            &script,
+            format!(
+                "#!{}\nif [ \"$1\" = --version ]; then printf 'fixture 1\\n'; exit 0; fi\n[ \"$#\" = 7 ] && [ \"$1\" = up ] && [ \"$2\" = --docker-path ] && [ \"$3\" = fake-engine ] && [ \"$4\" = --workspace-folder ] && [ \"$6\" = --config ] || exit 91\n[ -f \"$7\" ] || exit 92\nprintf 'up\\n' >> \"$5/starts\"\n{body}\n",
+                tool("sh").display()
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         // Pay the first exec of the freshly written script (slow on macOS) before any
         // caller deadline starts.
@@ -592,6 +610,7 @@ mod unix {
         }
         fn prepare_start(
             &self,
+            endpoint: &crate::devcontainer_provider::OciEndpoint,
             workspace: &Path,
             path: &Path,
             identity: &thegn_core::devcontainer_select::SelectedIdentity,
@@ -600,7 +619,7 @@ mod unix {
             env: &[(String, String)],
         ) -> anyhow::Result<PreparedStartup> {
             self.inner
-                .prepare_start(workspace, path, identity, digest, content, env)
+                .prepare_start(endpoint, workspace, path, identity, digest, content, env)
         }
         fn exec_argv(
             &self,
@@ -676,6 +695,11 @@ mod unix {
             let session = h.fixture.start().unwrap();
             let argv = session.exec_argv("printf fixture").unwrap();
             assert!(argv.contains(&"exec".to_string()));
+            assert_eq!(session.handle.endpoint.executable, PathBuf::from("fake-engine"));
+            assert_eq!(
+                session.handle.endpoint.context,
+                crate::devcontainer_provider::OciEndpointContext::Local
+            );
             assert!(session.handle.config_snapshot.path().exists());
             assert_eq!(
                 std::fs::read_to_string(h.directory.path().join("starts")).unwrap(),
