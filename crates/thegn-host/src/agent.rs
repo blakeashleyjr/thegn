@@ -4129,7 +4129,15 @@ fn provision_provider_env_inner_run(
     // setup (install openssh + host key + authorize our managed key + config) to
     // the personal-layer setup so it's baked into the checkpoint. The daemon is
     // (re)started at connect time by the `sprite-proxy` ProxyCommand.
-    let mut setup = resolve_setup(&home);
+    let mut setup = match resolve_setup(&home) {
+        Ok(setup) => setup,
+        Err(error) => {
+            tracing::warn!(target: "thegn::host", %error, "personal setup script could not be read");
+            let mut setup = home.setup.clone();
+            setup.push("false".into());
+            setup
+        }
+    };
     let managed_ssh = (pc.connect == thegn_core::config::ProviderConnect::Ssh)
         .then(|| {
             let account = crate::provider_factory::managed_key_account(pc);
