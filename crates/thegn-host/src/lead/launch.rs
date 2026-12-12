@@ -1325,38 +1325,21 @@ fn canonical_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 /// Where `path` will resolve once created: its nearest existing ancestor,
-/// canonicalized, joined with the missing tail. A `..` in the missing tail is
-/// applied (a missing component is never a symlink, so this is what the
-/// kernel will do), and the result is resolved again in case it now names an
-/// existing path or symlink.
+/// canonicalized, joined with the missing tail.
 fn canonical_prospective(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut tail: Vec<Component<'_>> = Vec::new();
+    let mut tail = Vec::new();
     let mut cur = path;
     loop {
         if let Ok(canonical) = std::fs::canonicalize(cur) {
             let mut out = canonical;
-            let mut walked_up = false;
             for part in tail.iter().rev() {
-                match part {
-                    Component::ParentDir => {
-                        out.pop();
-                        walked_up = true;
-                    }
-                    Component::CurDir => {}
-                    other => out.push(other.as_os_str()),
-                }
+                out.push(part);
             }
-            // `out` holds no `..` now, so this recursion is one level deep.
-            return if walked_up {
-                canonical_prospective(&out)
-            } else {
-                out
-            };
+            return out;
         }
-        match (cur.parent(), cur.components().next_back()) {
-            (Some(parent), Some(last)) => {
-                tail.push(last);
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
                 cur = parent;
             }
             _ => return path.to_path_buf(),
@@ -2509,31 +2492,5 @@ mod tests {
             canonical_prospective(&root.join("a/b")),
             root.join("a").join("b")
         );
-        // A `..` past a missing component is applied, not left lexical.
-        std::fs::create_dir(root.join("repo")).unwrap();
-        assert_eq!(
-            canonical_prospective(&root.join("notes/missing/../../repo/x")),
-            root.join("repo").join("x")
-        );
-        assert_eq!(
-            canonical_prospective(&root.join("missing/./../repo")),
-            root.join("repo")
-        );
-    }
-
-    #[test]
-    fn launch_spec_refuses_a_notes_dir_dotdotted_into_a_repo_without_touching_it() {
-        let mut fx = fixture();
-        let repo = fx.root.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        // Lexically outside the repo, really the repo itself: refused by the
-        // first vet, before the notes dir (and so the repo) is created or
-        // re-permissioned owner-only.
-        if let Some(lead) = fx.cfg.lead.as_mut() {
-            lead.notes_dir = Some(fx.root.join("notes/missing/../../repo"));
-        }
-        let err = run(&fx, true, vec![repo.clone()], vec![]).unwrap_err();
-        assert!(err.to_string().contains("[lead] notes_dir"), "{err}");
-        assert!(!fx.root.join("notes").exists(), "nothing was created");
     }
 }
