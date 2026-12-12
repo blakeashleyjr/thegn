@@ -649,7 +649,7 @@ pub fn validate_calendar(cfg: &CalendarConfig) -> Vec<String> {
             // dropped there without a word, so it must be reported here.
             if crate::plugin_api::Capability::parse(c).is_none() {
                 out.push(format!(
-                    "calendar.accounts[{i}].capabilities: {c:?} must be \"kind:target\", e.g. \"run:khal\""
+                    "calendar.accounts[{i}].capabilities: invalid grant; expected \"kind:target\", e.g. \"run:khal\""
                 ));
             }
         }

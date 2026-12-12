@@ -508,7 +508,7 @@ fn validation_rejects_a_malformed_capability_grant() {
 fn validation_rejects_every_grant_the_command_backend_would_drop() {
     // The command backend keeps only grants `Capability::parse` accepts and
     // silently drops the rest, relying on validation to report them.
-    let malformed = ["run:", ":khal", ":", "run:kh\u{7}al"];
+    let malformed = ["run:", ":khal", ":", "run:dummy-secret\u{7}"];
     let cfg = CalendarConfig {
         accounts: vec![CalendarAccount {
             command: vec!["p".into()],
@@ -523,6 +523,14 @@ fn validation_rejects_every_grant_the_command_backend_would_drop() {
     let errs = validate_calendar(&cfg);
     assert_eq!(errs.len(), malformed.len(), "{errs:?}");
     assert!(errs.iter().all(|e| e.contains("kind:target")), "{errs:?}");
+    assert!(
+        errs.iter().all(|e| e.contains("calendar.accounts[0].capabilities")),
+        "{errs:?}"
+    );
+    assert!(
+        errs.iter().all(|e| !e.contains("dummy-secret")),
+        "configured capability values must not be reported: {errs:?}"
+    );
 }
 
 #[test]

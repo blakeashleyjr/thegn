@@ -449,18 +449,16 @@ fn validate_rule(rule: &AutomationRuleConfig, key: &str, errors: &mut Vec<String
             "{key}.then.cap: autopilot.run needs an issue; use when = \"issue_matched\""
         ));
     }
-    // Inbox item text is third-party content: it may not reach a spawn.
+    let spawns_with_message = validate_action(&rule.then, key, errors);
+    // Inbox item text is third-party content: it may not reach a spawn. The
+    // parsed reference comes from validate_action's length-bounded pass.
     if event.is_some_and(|kind| {
         crate::automation_autonomy::reads_inbox_items(kind, &compile_predicate(&rule.predicate))
     }) && matches!(
         rule.then.cap.trim(),
         "pipeline.start" | "sessions.open" | "lead.wake"
-    ) && rule.then.params().values().any(|value| {
-        // Ask the renderer's own parser: it trims placeholder names, so a
-        // `{ message }` spelling renders the message too.
-        crate::agent_task::template_vars(value)
-            .is_ok_and(|vars| vars.iter().any(|var| var == "message"))
-    }) {
+    ) && spawns_with_message
+    {
         errors.push(format!(
             "{key}.then: inbox_item rules may not put {{message}} into a spawn"
         ));
@@ -497,7 +495,6 @@ fn validate_rule(rule: &AutomationRuleConfig, key: &str, errors: &mut Vec<String
         1_000,
     );
     validate_predicate(&rule.predicate, key, errors);
-    validate_action(&rule.then, key, errors);
 }
 
 fn validate_predicate(predicate: &AutomationPredicateConfig, key: &str, errors: &mut Vec<String>) {
@@ -581,7 +578,7 @@ fn validate_glob(pattern: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate_action(action: &AutomationActionConfig, key: &str, errors: &mut Vec<String>) {
+fn validate_action(action: &AutomationActionConfig, key: &str, errors: &mut Vec<String>) -> bool {
     let cap = action.cap.trim();
     if !SUPPORTED_ACTION_CAPS.contains(&cap) {
         errors.push(format!(
@@ -589,7 +586,7 @@ fn validate_action(action: &AutomationActionConfig, key: &str, errors: &mut Vec<
             action.cap,
             SUPPORTED_ACTION_CAPS.join(", ")
         ));
-        return;
+        return false;
     }
     let params = action.params();
     if params.len() > MAX_PARAMS {
@@ -621,6 +618,7 @@ fn validate_action(action: &AutomationActionConfig, key: &str, errors: &mut Vec<
             errors.push(format!("{key}.then.{name}: required for {cap}"));
         }
     }
+    let mut has_message = false;
     for (name, value) in &params {
         if value.len() > MAX_TEMPLATE_LEN {
             errors.push(format!(
@@ -628,6 +626,10 @@ fn validate_action(action: &AutomationActionConfig, key: &str, errors: &mut Vec<
             ));
             continue;
         }
+        // Ask the renderer's parser only after the parameter passed the size
+        // limit; it trims placeholder names, so `{ message }` renders too.
+        has_message |= crate::agent_task::template_vars(value)
+            .is_ok_and(|vars| vars.iter().any(|var| var == "message"));
         let checked = match (cap, name.as_str()) {
             ("sessions.open", "agent")
             | ("tools.run", "name")
@@ -656,6 +658,7 @@ fn validate_action(action: &AutomationActionConfig, key: &str, errors: &mut Vec<
             "{key}.then.urgency: expected info, notice, or alert"
         ));
     }
+    has_message
 }
 
 fn valid_configured_name(value: &str) -> bool {
@@ -1242,6 +1245,17 @@ stage = "code"
                 "{padded:?}: {errors:?}"
             );
         }
+        let oversized = format!("{}{{message}}", "x".repeat(MAX_TEMPLATE_LEN));
+        let errors = rule_with("inbox_item", open(&oversized)).validate();
+        let diagnostics = errors.join("\n");
+        assert!(
+            diagnostics.contains(&format!("must be at most {MAX_TEMPLATE_LEN} bytes")),
+            "{diagnostics}"
+        );
+        assert!(
+            !diagnostics.contains("inbox_item rules may not put {message}"),
+            "oversized input should stop at the length check: {diagnostics}"
+        );
         // An escaped `{{message}}` is literal text, not a placeholder.
         assert!(
             rule_with("inbox_item", open("triage {{message}}"))

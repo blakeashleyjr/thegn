@@ -601,8 +601,8 @@ mod tests {
         let at_limit = String::from("a = 1\n") + &"\n".repeat(MAX_LINES - 1);
         assert_eq!(check_physical_bounds(at_limit.as_bytes()), Ok(()));
         assert_eq!(scan(at_limit.as_bytes()), Ok(()));
-        // The same without the final newline is also `MAX_LINES` lines.
-        let unterminated = &at_limit[..at_limit.len() - 1];
+        // A nonempty unterminated final line is also included in the limit.
+        let unterminated = String::from("a = 1\n") + &"\n".repeat(MAX_LINES - 2) + "x";
         assert_eq!(check_physical_bounds(unterminated.as_bytes()), Ok(()));
         // One more line, terminated or not, is over.
         let over = format!("{at_limit}x");

@@ -46,6 +46,9 @@ was given should still deliver what it can. An incompatible API version MUST be
 refused, since neither side can interpret the other.
 
 A plugin that declares no manifest MUST be treated as requesting nothing.
+Calendar account capability grants SHALL use the plugin capability syntax
+`kind:target`; malformed configured grants SHALL be rejected during config
+validation with the account index and without echoing the configured value.
 
 #### Scenario: A capability that was not granted
 

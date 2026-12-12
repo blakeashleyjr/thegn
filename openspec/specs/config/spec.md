@@ -52,6 +52,12 @@ degraded so it cannot authorize new launches; a later valid reload may recover.
 Byte and structure budgets SHALL be checked before TOML parsing. Final config
 file symlinks SHALL be refused by startup, reload and health validation.
 Diagnostics SHALL preserve source locations without echoing config values.
+The physical-line budget SHALL be inclusive: exactly 65,536 lines are
+accepted, including when the final line is unterminated. Whitespace-only
+`autopilot.trigger_label` values SHALL be rejected in both global and profile
+configuration. Calendar account capability grants SHALL be validated using the
+calendar plugin capability parser; malformed grants SHALL be rejected with an
+indexed, value-free diagnostic.
 
 #### Scenario: Malformed sandbox policy
 
