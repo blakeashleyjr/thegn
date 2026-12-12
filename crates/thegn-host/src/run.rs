@@ -18542,8 +18542,11 @@ async fn event_loop<T: Terminal>(
                             // Sit the caret AFTER any predicted (not-yet-echoed)
                             // text, so it tracks where you're typing during the
                             // round-trip.
-                            let col = (cur_col as usize + p.predicted().len())
-                                .min(rect.cols.saturating_sub(1));
+                            let col = crate::compositor::predicted_caret_col(
+                                cur_col,
+                                rect.cols,
+                                p.predicted(),
+                            );
                             // Clamp the row like the column: a pane whose emulator is
                             // momentarily taller than its rect (shrunk layout, PTY
                             // resize not yet applied) must not park the caret outside.

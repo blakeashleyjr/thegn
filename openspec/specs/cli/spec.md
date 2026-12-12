@@ -587,6 +587,14 @@ completion directory, for installs no packager owns.
 - **THEN** a single arch-independent completions asset is attached, covering
   both command names, rather than a copy inside each per-target archive
 
+#### Scenario: Doctor's repair command preserves the destination path
+
+- **WHEN** `thegn doctor` reports a stale or absent Fish completion beneath an
+  `XDG_CONFIG_HOME` containing consecutive backslashes
+- **THEN** its repair command redirects to that exact destination under Fish
+  quoting rules, and a non-UTF-8 destination is reported for manual repair
+  without substituting replacement characters into a command
+
 ### Requirement: A completion request is bounded and never mutates state
 
 Serving a completion is a process launch on a keypress. The completion path

@@ -577,11 +577,35 @@ pub fn overlay_selection(
                 continue;
             }
             let y = content.y + screen_row as usize;
-            for c in from..=to.min(last_col as u16) {
-                let x = content.x + c as usize;
-                if let Some(cell) = cells.get(y).and_then(|row| row.get(x)) {
-                    patches.push((x, y, cell.str().to_string()));
+            let mut c = from as usize;
+            let end = to.min(last_col as u16) as usize;
+            if c > 0
+                && cells
+                    .get(y)
+                    .and_then(|row| row.get(content.x + c - 1))
+                    .is_some_and(|cell| cell.width() > 1)
+            {
+                // A selection can begin on a wide grapheme's trailing cell.
+                // Expand left so that cell can be repainted only with its glyph.
+                c -= 1;
+            }
+            while c <= end {
+                let x = content.x + c;
+                if let Some(row) = cells.get(y) {
+                    if c > 0 && row.get(x - 1).is_some_and(|cell| cell.width() > 1) {
+                        // The previous selected cell already repainted this
+                        // wide grapheme as a unit.
+                        c += 1;
+                        continue;
+                    }
+                    if let Some(cell) = row.get(x) {
+                        let width = cell.width().max(1);
+                        patches.push((x, y, cell.str().to_string()));
+                        c += width;
+                        continue;
+                    }
                 }
+                c += 1;
             }
         }
     }
@@ -612,7 +636,12 @@ pub fn overlay_predicted(
     cur_col: u16,
     predicted: &[char],
 ) {
-    if predicted.is_empty() || cur_row as usize >= rect.rows {
+    if predicted.is_empty()
+        || rect.cols == 0
+        || rect.rows == 0
+        || cur_row as usize >= rect.rows
+        || cur_col as usize >= rect.cols
+    {
         return;
     }
     let y = rect.y + cur_row as usize;
@@ -627,12 +656,12 @@ pub fn overlay_predicted(
     surface.add_change(Change::Attribute(AttributeChange::Underline(
         Underline::Single,
     )));
-    // Clip to the pane's right edge — only as many predictions as fit, by
-    // display width: a double-width glyph (CJK typed through an IME) takes
-    // two cells, and counting it as one would overrun the border column.
+    // Clip to the pane's right edge using the width termwiz consumes for each
+    // separate Text change. A zero-width combining mark still advances one
+    // cell when written separately.
     let mut room = (rect.x + rect.cols).saturating_sub(x);
     for &c in predicted {
-        let width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        let width = predicted_char_cells(c);
         if room == 0 || width > room {
             break;
         }
@@ -645,6 +674,25 @@ pub fn overlay_predicted(
     surface.add_change(Change::Attribute(AttributeChange::Foreground(
         ColorAttribute::Default,
     )));
+}
+
+fn predicted_char_cells(c: char) -> usize {
+    let text = c.to_string();
+    termwiz::cell::Cell::new_grapheme(
+        &text,
+        termwiz::cell::CellAttributes::blank(),
+        None,
+    )
+    .width()
+    .max(1)
+}
+
+pub(crate) fn predicted_caret_col(cur_col: u16, cols: usize, predicted: &[char]) -> usize {
+    let painted = predicted
+        .iter()
+        .map(|&c| predicted_char_cells(c))
+        .fold(0usize, usize::saturating_add);
+    (cur_col as usize).saturating_add(painted).min(cols.saturating_sub(1))
 }
 
 #[cfg(test)]
@@ -918,6 +966,23 @@ mod tests {
         );
         // A wide glyph that can't fit the last cell is blanked, not half-drawn.
         assert_eq!(cells[0][4].str(), " ", "edge wide glyph blanked");
+
+        // Four cells remain from column 1. A wide glyph, a separately written
+        // combining mark and another wide glyph must share the actual paint
+        // budget so the last write cannot reach the border sentinel.
+        overlay_predicted(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 5,
+                rows: 1,
+            },
+            0,
+            1,
+            &['世', '\u{0301}', '界'],
+        );
+        assert_eq!(surface.screen_cells()[0][5].str(), "\u{2502}");
     }
 
     /// `"r;g;b"` for a resolved cell color, so palette contrast helpers apply.
@@ -1095,6 +1160,53 @@ mod tests {
     }
 
     #[test]
+    fn predicted_combining_marks_share_the_paint_budget_and_caret_width() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 4,
+            rows: 1,
+        };
+        let mut surface = Surface::new(5, 1);
+        surface.add_change(Change::CursorPosition {
+            x: Position::Absolute(4),
+            y: Position::Absolute(0),
+        });
+        surface.add_change(Change::Text("\u{2502}".into()));
+        overlay_predicted(&mut surface, rect, 0, 0, &['世', '\u{0301}', '界']);
+        assert_eq!(surface.screen_cells()[0][4].str(), "\u{2502}");
+
+        assert_eq!(predicted_caret_col(1, 8, &['世']), 3);
+        assert_eq!(predicted_caret_col(1, 8, &['世', '\u{0301}']), 4);
+    }
+
+    #[test]
+    fn selecting_both_cells_of_a_wide_glyph_repaints_it_once() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 4,
+            rows: 1,
+        };
+        let mut surface = Surface::new(4, 1);
+        surface.add_change(Change::Text("世x".into()));
+        let selection = crate::copymode::Selection {
+            anchor: (0, 0),
+            cursor: (0, 1),
+        };
+        let fg = ColorAttribute::PaletteIndex(0);
+        let bg = ColorAttribute::PaletteIndex(6);
+        overlay_selection(&mut surface, rect, &selection, 0, fg, bg);
+
+        let cells = surface.screen_cells();
+        assert_eq!(cells[0][0].str(), "世");
+        assert_eq!(cells[0][0].attrs().foreground(), fg);
+        assert_eq!(cells[0][0].attrs().background(), bg);
+        assert_eq!(cells[0][1].attrs().background(), bg);
+        assert_eq!(cells[0][2].str(), "x");
+    }
+
+    #[test]
     fn selection_overlay_on_an_empty_rect_paints_nothing() {
         // A collapsed pane (zero columns or rows) has no cell to highlight;
         // the overlay must not tint the cell at the rect's origin, which
@@ -1117,6 +1229,7 @@ mod tests {
                 cols,
                 rows,
             };
+            overlay_predicted(&mut surface, content, 0, 0, &['x']);
             overlay_selection(
                 &mut surface,
                 content,

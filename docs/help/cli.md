@@ -1051,7 +1051,9 @@ does not run this prune.
   already installed these for `thegn` and `tg`; run it yourself only for
   a `cargo install`ed or hand-copied binary — never as an `eval` in your
   shell rc, which would launch thegn again in every pane it opens.
-  `thegn doctor` says whether an installed file is stale. Worktrees,
+  `thegn doctor` says whether an installed file is stale and prints a repair
+  command with the destination quoted for that shell; paths that cannot be
+  represented as UTF-8 need manual repair. Worktrees,
   repos, sessions and config keys complete live; branches and PRs do
   not, deliberately.
 
