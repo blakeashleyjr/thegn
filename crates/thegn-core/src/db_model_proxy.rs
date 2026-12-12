@@ -200,7 +200,7 @@ impl ModelProxyStore for Db {
         let updated = ModelProxyBudgetStateRow {
             scope: scope.to_string(),
             window_start_ms: window_start,
-            spent_tokens: base_tokens + tokens,
+            spent_tokens: base_tokens.saturating_add(tokens),
             spent_cost: base_cost + cost,
             killed,
         };

@@ -35,7 +35,8 @@ pub struct Metrics {
 }
 
 fn bump(map: &Mutex<BTreeMap<String, u64>>, label: String, by: u64) {
-    *map.lock().unwrap().entry(label).or_insert(0) += by;
+    let counter = map.lock().unwrap().entry(label).or_insert(0);
+    *counter = counter.saturating_add(by);
 }
 
 impl Metrics {
@@ -202,5 +203,27 @@ fn render_counter(
             writeln!(out, "{name}{{{labels}}} {}", *v as f64 * scale)
                 .expect("writing to String cannot fail");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_metrics_saturate_instead_of_wrapping() {
+        let metrics = Metrics::new();
+        metrics.add_tokens("fixture", "prompt", u64::MAX);
+        metrics.add_tokens("fixture", "prompt", 1);
+
+        assert_eq!(
+            metrics
+                .tokens
+                .lock()
+                .unwrap()
+                .get("backend=\"fixture\",type=\"prompt\"")
+                .copied(),
+            Some(u64::MAX)
+        );
     }
 }

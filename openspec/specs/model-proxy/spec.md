@@ -218,6 +218,14 @@ accounting.
 - **THEN** lookup by the receipt's revision still returns the old immutable
   tariff and its estimate/local billed amount remain unchanged
 
+#### Scenario: Explicit zero usage does not require a tariff rate
+
+- **WHEN** a provider reports a usage category as zero and the tariff has no
+  rate for that category
+- **THEN** that category adds no cost and does not make the receipt estimate
+  unknown; absent required counters and nonzero usage without a rate still make
+  the estimate unknown
+
 #### Scenario: Unknown usage is not free
 
 - **WHEN** a rated counter is missing, a required rate is absent, counters
