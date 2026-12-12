@@ -62,10 +62,10 @@ pub fn emit_with_facts(
     facts: EventFacts,
 ) -> anyhow::Result<i64> {
     if let Some(state) = crate::notify::global() {
-        let (_, id) = crate::notify::record_with_facts(
+        let (_, id) = crate::notify::try_record_with_facts(
             db, &state, kind, source_ref, message, worktree, facts,
         );
-        return id.ok_or_else(|| anyhow::anyhow!("notification dropped by routing"));
+        return id?.ok_or_else(|| anyhow::anyhow!("notification dropped by routing"));
     }
     let decision = fallback_decision(kind, source_ref, message, worktree);
     insert_routed(
@@ -83,10 +83,10 @@ pub fn emit_once(
 ) -> anyhow::Result<bool> {
     let facts = EventFacts::default();
     if let Some(state) = crate::notify::global() {
-        let (_, inserted) = crate::notify::record_once_with_facts(
+        let (_, inserted) = crate::notify::try_record_once_with_facts(
             db, &state, kind, source_ref, message, worktree, facts,
         );
-        return Ok(inserted);
+        return inserted;
     }
     Ok(insert_routed(
         db,

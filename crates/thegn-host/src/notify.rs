@@ -481,33 +481,19 @@ pub(crate) fn record_with_facts(
     worktree: &str,
     facts: crate::automation_events::EventFacts,
 ) -> (RouteDecision, Option<i64>) {
-    // Burst suppression for repeat failure alerts: a crash-respawning pane on
-    // a flaky remote fires an identical process_failed every few seconds; one
-    // per window is signal, the rest are inbox noise.
-    if kind == "process_failed" {
-        // Identical repeats for the same worktree fold into the existing unread
-        // row ("×N", latest time) instead of adding rows, in or out of window.
-        if let Ok(Some(_)) = db.collapse_repeat_notification(kind, worktree, message) {
-            return (suppressed_decision(), None);
-        }
-        let now = chrono::Local::now().timestamp();
-        if !state.debounce.lock().unwrap().allow(worktree, kind, now) {
-            return (suppressed_decision(), None);
-        }
-    }
-    let decision = state.decide(kind, source_ref, message, worktree);
-    let id = crate::automation_events::insert_routed(
-        db, kind, source_ref, message, worktree, facts, &decision, false,
-    )
-    .unwrap_or_else(|error| {
+    let (decision, id) =
+        try_record_with_facts(db, state, kind, source_ref, message, worktree, facts);
+    let id = id.unwrap_or_else(|error| {
         tracing::debug!(target: "thegn::notify", %error, "notification cache write failed");
         None
     });
-    emit_channels(state, &decision, kind, source_ref, message, worktree);
     (decision, id)
 }
 
-pub(crate) fn record_once_with_facts(
+/// `record_with_facts` with the cache write's failure returned instead of
+/// logged, so `automation_events::emit` can report a failed write as a
+/// failure rather than as a routing drop. Transient channels still fire.
+pub(crate) fn try_record_with_facts(
     db: &thegn_core::db::Db,
     state: &NotifyState,
     kind: &str,
@@ -515,17 +501,49 @@ pub(crate) fn record_once_with_facts(
     message: &str,
     worktree: &str,
     facts: crate::automation_events::EventFacts,
-) -> (RouteDecision, bool) {
+) -> (RouteDecision, anyhow::Result<Option<i64>>) {
+    // Burst suppression for repeat failure alerts: a crash-respawning pane on
+    // a flaky remote fires an identical process_failed every few seconds; one
+    // per window is signal, the rest are inbox noise.
+    if kind == "process_failed" {
+        // Identical repeats for the same worktree fold into the existing unread
+        // row ("×N", latest time) instead of adding rows, in or out of window.
+        if let Ok(Some(_)) = db.collapse_repeat_notification(kind, worktree, message) {
+            return (suppressed_decision(), Ok(None));
+        }
+        let now = chrono::Local::now().timestamp();
+        if !state.debounce.lock().unwrap().allow(worktree, kind, now) {
+            return (suppressed_decision(), Ok(None));
+        }
+    }
+    let decision = state.decide(kind, source_ref, message, worktree);
+    let id = crate::automation_events::insert_routed(
+        db, kind, source_ref, message, worktree, facts, &decision, false,
+    );
+    emit_channels(state, &decision, kind, source_ref, message, worktree);
+    (decision, id)
+}
+
+/// Record an emit-once notification: route once, insert only if no row for
+/// the same identity exists, and fire transient channels only on insert. The
+/// cache write's failure is returned, never folded into `Ok(false)`: a failed
+/// write is not "already recorded", and callers that advance a cursor on
+/// `Ok(false)` (the inbox producer) must see it to retry.
+pub(crate) fn try_record_once_with_facts(
+    db: &thegn_core::db::Db,
+    state: &NotifyState,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    facts: crate::automation_events::EventFacts,
+) -> (RouteDecision, anyhow::Result<bool>) {
     let decision = state.decide(kind, source_ref, message, worktree);
     let inserted = crate::automation_events::insert_routed(
         db, kind, source_ref, message, worktree, facts, &decision, true,
     )
-    .map(|id| id.is_some())
-    .unwrap_or_else(|error| {
-        tracing::debug!(target: "thegn::notify", %error, "emit-once notification cache write failed");
-        false
-    });
-    if inserted {
+    .map(|id| id.is_some());
+    if matches!(inserted, Ok(true)) {
         emit_channels(state, &decision, kind, source_ref, message, worktree);
     }
     (decision, inserted)
@@ -540,7 +558,7 @@ fn record_once(
     message: &str,
     worktree: &str,
 ) -> (RouteDecision, bool) {
-    record_once_with_facts(
+    let (decision, inserted) = try_record_once_with_facts(
         db,
         state,
         kind,
@@ -548,7 +566,8 @@ fn record_once(
         message,
         worktree,
         crate::automation_events::EventFacts::default(),
-    )
+    );
+    (decision, inserted.unwrap())
 }
 
 fn emit_channels(
@@ -733,6 +752,47 @@ mod tests {
         assert!(inserted);
         assert_eq!(decision.sound, None);
         assert!(!focused_state.take_bell());
+    }
+
+    /// With the in-process route live, a failed notification write must
+    /// surface as an error (`automation_events::emit_once` / `emit` return
+    /// it), not as "already recorded" (`false`) or "dropped by routing"
+    /// (`None`). Calls the route directly: the global route slot is shared by
+    /// every test in the process.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_is_an_error_not_a_dedupe_or_a_drop() {
+        let (state, _waker, _fixture) = test_state(NotificationsConfig::default());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify.sqlite");
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE notifications")
+            .unwrap();
+
+        let (decision, once) = try_record_once_with_facts(
+            &db,
+            &state,
+            "mentioned",
+            "ghn:1",
+            "hi",
+            "/wt",
+            Default::default(),
+        );
+        assert!(decision.record);
+        assert!(once.is_err(), "{once:?}");
+        let (decision, id) = try_record_with_facts(
+            &db,
+            &state,
+            "mentioned",
+            "ghn:2",
+            "hi",
+            "/wt",
+            Default::default(),
+        );
+        assert!(decision.record);
+        assert!(id.is_err(), "{id:?}");
     }
 
     #[cfg(unix)]
