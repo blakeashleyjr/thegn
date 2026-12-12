@@ -53,12 +53,13 @@ fn vtimezone_offset_and_yearly_rule_parsers_are_strict_and_bounded() {
             3,
             2,
             chrono::Weekday::Sun,
-            Some(
+            Some((
                 chrono::NaiveDate::from_ymd_opt(2030, 12, 31)
                     .unwrap()
                     .and_hms_opt(0, 0, 0)
-                    .unwrap()
-            )
+                    .unwrap(),
+                false,
+            ))
         ))
     );
     for invalid in [
@@ -143,7 +144,7 @@ fn old_one_shot_onset_does_not_override_preferred_zone_history() {
 /// with `UNTIL=20070324T160000Z` / `20071027T160000Z`, which are exactly the
 /// final 2007 onsets (03:00 AEDT / 02:00 AEST) expressed in UTC. Comparing the
 /// *local* onset against that UTC bound dropped both final onsets for any zone
-/// east of UTC, so 2007 kept summer time all year and matched no real zone.
+/// east of UTC, so the old result missed Sydney.
 #[test]
 fn utc_until_keeps_the_final_onset_of_a_zone_east_of_utc() {
     let rules = VtzRules::new(vec![
@@ -156,7 +157,7 @@ fn utc_until_keeps_the_final_onset_of_a_zone_east_of_utc() {
         )
         .unwrap(),
         VtzRules::observance(
-            "20010128T020000",
+            "20011028T020000",
             "+1000",
             "+1100",
             Some("FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU;UNTIL=20071027T160000Z"),
@@ -219,5 +220,38 @@ fn fifth_weekday_rule_skips_years_without_one_instead_of_failing() {
         .and_hms_opt(12, 0, 0)
         .unwrap()
         .and_utc();
-    assert_eq!(rules.offset_at(july), 3600);
+    assert_eq!(rules.offset_at(july), Some(3600));
+}
+
+#[test]
+fn vtimezone_rejects_out_of_range_dates_without_panicking() {
+    assert!(VtzRules::observance(
+        "-262143 01 01T003000",
+        "+0100",
+        "+0200",
+        Some("FREQ=YEARLY;BYMONTH=1;BYDAY=1TH;UNTIL=-262143 01 01T000000Z"),
+        false,
+    )
+    .is_none());
+}
+
+#[test]
+fn floating_until_remains_an_inclusive_local_boundary() {
+    let rules = VtzRules::new(vec![
+        VtzRules::observance(
+            "20061029T020000",
+            "-0400",
+            "-0500",
+            Some("FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU;UNTIL=20061029T020000"),
+            false,
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let probe = chrono::NaiveDate::from_ymd_opt(2006, 11, 1)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_utc();
+    assert_eq!(rules.offset_at(probe), Some(-18_000));
 }

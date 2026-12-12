@@ -206,6 +206,67 @@ fn custom_daylight_rules_match_event_year_and_default_zone_is_preferred() {
 }
 
 #[test]
+fn sparse_vtimezone_rules_carry_the_last_transition_across_missing_years() {
+    let definition = "BEGIN:VTIMEZONE\nTZID:Vendor/Sparse\nBEGIN:DAYLIGHT\nDTSTART:20260329T020000\nTZOFFSETFROM:+0100\nTZOFFSETTO:+0200\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=5SU\nEND:DAYLIGHT\nEND:VTIMEZONE\n";
+    let input = format!(
+        "BEGIN:VCALENDAR\n{}{}END:VCALENDAR",
+        event("sparse", "TZID=Vendor/Sparse:20280915T090000"),
+        definition
+    );
+    let (events, report) = parse_reported(&input);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        start_instant(&events[0]),
+        Utc.with_ymd_and_hms(2028, 9, 15, 7, 0, 0).unwrap()
+    );
+    assert!(
+        !report
+            .diagnostics()
+            .contains(&IcsDiagnostic::UnknownTimeZone)
+    );
+}
+
+#[test]
+fn out_of_range_vtimezone_is_rejected_without_dropping_neighboring_events() {
+    let definition = "BEGIN:VTIMEZONE\nTZID:Vendor/Overflow\nBEGIN:DAYLIGHT\nDTSTART:-262143 01 01T003000\nTZOFFSETFROM:+0100\nTZOFFSETTO:+0200\nRRULE:FREQ=YEARLY;BYMONTH=1;BYDAY=1TH;UNTIL=-262143 01 01T000000Z\nEND:DAYLIGHT\nEND:VTIMEZONE\n";
+    let input = format!(
+        "BEGIN:VCALENDAR\n{}{}{}END:VCALENDAR",
+        event("bad-zone", "TZID=Vendor/Overflow:20260115T090000"),
+        event("neighbor", "TZID=Europe/London:20260115T090000"),
+        definition
+    );
+    let (events, report) = parse_reported(&input);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].uid, "neighbor");
+    assert!(
+        report
+            .diagnostics()
+            .contains(&IcsDiagnostic::UnknownTimeZone)
+    );
+}
+
+#[test]
+fn floating_until_in_western_zone_keeps_the_inclusive_transition() {
+    let definition = "BEGIN:VTIMEZONE\nTZID:Vendor/Fall\nBEGIN:STANDARD\nDTSTART:20061029T020000\nTZOFFSETFROM:-0400\nTZOFFSETTO:-0500\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU;UNTIL=20061029T020000\nEND:STANDARD\nEND:VTIMEZONE\n";
+    let input = format!(
+        "BEGIN:VCALENDAR\n{}{}END:VCALENDAR",
+        event("fall", "TZID=Vendor/Fall:20061101T090000"),
+        definition
+    );
+    let (events, report) = parse_reported(&input);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        start_instant(&events[0]),
+        Utc.with_ymd_and_hms(2006, 11, 1, 14, 0, 0).unwrap()
+    );
+    assert!(
+        !report
+            .diagnostics()
+            .contains(&IcsDiagnostic::UnknownTimeZone)
+    );
+}
+
+#[test]
 fn fixed_half_hour_observance_resolves_and_unknown_rule_quarantines_locally() {
     let fixed = "BEGIN:VTIMEZONE\nTZID:Vendor/Half\nBEGIN:STANDARD\nDTSTART:20250101T000000\nTZOFFSETFROM:+0530\nTZOFFSETTO:+0530\nEND:STANDARD\nEND:VTIMEZONE\n";
     let input = format!(

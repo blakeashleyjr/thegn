@@ -455,7 +455,7 @@ pub(crate) struct VtzObservance {
     onset_local: NaiveDateTime,
     offset_from: i32,
     offset_to: i32,
-    yearly: Option<(u32, i8, Weekday, Option<NaiveDateTime>)>,
+    yearly: Option<(u32, i8, Weekday, Option<(NaiveDateTime, bool)>)>,
 }
 
 /// The small, deliberately conservative subset of VTIMEZONE rules we can
@@ -482,7 +482,7 @@ impl VtzRules {
         if has_rdate {
             return None;
         }
-        let onset_local = super::recur::parse_ics_datetime(dtstart)?;
+        let onset_local = parse_vtz_datetime(dtstart, false)?.0;
         let offset_from = parse_vtz_offset(offset_from)?;
         let offset_to = parse_vtz_offset(offset_to)?;
         let yearly = match rrule {
@@ -505,11 +505,8 @@ impl VtzRules {
         if let Some(zone) = preferred {
             candidates.push(zone);
         }
-        let offsets: std::collections::BTreeSet<i32> = self
-            .observances
-            .iter()
-            .flat_map(|o| [o.offset_from, o.offset_to])
-            .collect();
+        let offsets: std::collections::BTreeSet<i32> =
+            probes.iter().map(|(_, offset)| *offset).collect();
         if offsets.len() == 1
             && let Some(offset) = offsets.first()
             && offset % 3600 == 0
@@ -545,7 +542,7 @@ impl VtzRules {
             }
         }
         for onset in self.onsets_for_year(year)? {
-            let instant = onset.instant();
+            let instant = onset.instant()?;
             if instant.year() == year {
                 instants.push(instant - chrono::Duration::seconds(1));
                 instants.push(instant);
@@ -553,12 +550,10 @@ impl VtzRules {
         }
         instants.sort();
         instants.dedup();
-        Some(
-            instants
-                .into_iter()
-                .map(|at| (at, self.offset_at(at)))
-                .collect(),
-        )
+        instants
+            .into_iter()
+            .map(|at| Some((at, self.offset_at(at)?)))
+            .collect()
     }
 
     fn onsets_for_year(&self, year: i32) -> Option<Vec<Onset>> {
@@ -572,7 +567,11 @@ impl VtzRules {
                     offset_to: observance.offset_to,
                 });
             } else {
-                for y in [year.checked_sub(1)?, year] {
+                // Sparse yearly rules (such as the fifth Sunday of March) can
+                // have several years with no occurrence. Include enough history
+                // to carry the last real transition across those gaps.
+                let first_year = year.checked_sub(8)?;
+                for y in first_year..=year {
                     if y < observance.onset_local.year() {
                         continue;
                     }
@@ -590,9 +589,17 @@ impl VtzRules {
                         offset_from: observance.offset_from,
                         offset_to: observance.offset_to,
                     };
-                    // VTIMEZONE `UNTIL` is a UTC instant (RFC 5545 §3.6.5), so
-                    // bound the onset's instant, not its local wall time.
-                    if until.is_none_or(|bound| onset.instant().naive_utc() <= bound) {
+                    // UTC `UNTIL` bounds the transition instant; accepted
+                    // floating `UNTIL` values retain their wall-time meaning.
+                    let instant = onset.instant()?;
+                    let within_until = until.is_none_or(|(bound, is_utc)| {
+                        if is_utc {
+                            instant.naive_utc() <= bound
+                        } else {
+                            onset.local <= bound
+                        }
+                    });
+                    if within_until {
                         onsets.push(onset);
                     }
                 }
@@ -601,22 +608,29 @@ impl VtzRules {
         Some(onsets)
     }
 
-    fn offset_at(&self, at: DateTime<Utc>) -> i32 {
-        let onsets = self.onsets_for_year(at.year()).unwrap_or_default();
-        onsets
-            .iter()
-            .copied()
-            .filter(|onset| onset.instant() <= at)
-            .max_by_key(|onset| onset.instant())
-            .map(|onset| onset.offset_to)
-            .or_else(|| {
-                onsets
-                    .iter()
-                    .copied()
-                    .min_by_key(|onset| onset.instant())
-                    .map(|onset| onset.offset_from)
-            })
-            .unwrap_or(0)
+    fn offset_at(&self, at: DateTime<Utc>) -> Option<i32> {
+        let onsets = self.onsets_for_year(at.year())?;
+        let mut latest_before: Option<(DateTime<Utc>, i32)> = None;
+        let mut earliest_after: Option<(DateTime<Utc>, i32)> = None;
+        for onset in onsets {
+            let instant = onset.instant()?;
+            if instant <= at {
+                if latest_before
+                    .as_ref()
+                    .is_none_or(|(previous, _)| instant.cmp(previous).is_gt())
+                {
+                    latest_before = Some((instant, onset.offset_to));
+                }
+            } else if earliest_after
+                .as_ref()
+                .is_none_or(|(next, _)| instant.cmp(next).is_lt())
+            {
+                earliest_after = Some((instant, onset.offset_from));
+            }
+        }
+        latest_before
+            .or(earliest_after)
+            .map(|(_, offset)| offset)
     }
 }
 
@@ -628,8 +642,10 @@ struct Onset {
 }
 
 impl Onset {
-    fn instant(self) -> DateTime<Utc> {
-        (self.local - chrono::Duration::seconds(i64::from(self.offset_from))).and_utc()
+    fn instant(self) -> Option<DateTime<Utc>> {
+        self.local
+            .checked_sub_signed(chrono::Duration::seconds(i64::from(self.offset_from)))
+            .map(|local| local.and_utc())
     }
 }
 
@@ -650,7 +666,9 @@ fn parse_vtz_offset(value: &str) -> Option<i32> {
     Some(sign * (hours * 3600 + minutes * 60))
 }
 
-fn parse_vtz_yearly_rule(value: &str) -> Option<(u32, i8, Weekday, Option<NaiveDateTime>)> {
+fn parse_vtz_yearly_rule(
+    value: &str,
+) -> Option<(u32, i8, Weekday, Option<(NaiveDateTime, bool)>)> {
     let mut freq = None;
     let mut month = None;
     let mut byday = None;
@@ -666,7 +684,7 @@ fn parse_vtz_yearly_rule(value: &str) -> Option<(u32, i8, Weekday, Option<NaiveD
             "FREQ" if freq.is_none() => freq = Some(val.to_ascii_uppercase()),
             "BYMONTH" if month.is_none() => month = Some(val.parse::<u32>().ok()?),
             "BYDAY" if byday.is_none() => byday = Some(parse_vtz_byday(val)?),
-            "UNTIL" if until.is_none() => until = Some(super::recur::parse_ics_datetime(val)?),
+            "UNTIL" if until.is_none() => until = Some(parse_vtz_datetime(val, true)?),
             _ => return None,
         }
     }
@@ -678,6 +696,29 @@ fn parse_vtz_yearly_rule(value: &str) -> Option<(u32, i8, Weekday, Option<NaiveD
     (1..=12)
         .contains(&month)
         .then_some((month, nth, weekday, until))
+}
+
+/// Parse the fixed-width DATE-TIME form admitted for VTIMEZONE observances.
+/// Keeping the UTC suffix matters because floating UNTIL values remain local.
+fn parse_vtz_datetime(value: &str, allow_utc: bool) -> Option<(NaiveDateTime, bool)> {
+    let (value, is_utc) = value
+        .strip_suffix('Z')
+        .map_or((value, false), |value| (value, true));
+    if (is_utc && !allow_utc)
+        || value.len() != 15
+        || value.as_bytes()[8] != b'T'
+        || !value
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 8 || byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let datetime = super::recur::parse_ics_datetime(value)?;
+    (0..=9999)
+        .contains(&datetime.year())
+        .then_some((datetime, is_utc))
 }
 
 fn parse_vtz_byday(value: &str) -> Option<(i8, Weekday)> {
