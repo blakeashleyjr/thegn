@@ -174,7 +174,7 @@
       "owners": [
         {
           "issue": "THE-2874",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         }
       ],
       "summary": "Substrate-free agent-only worker model, routing limits, and transport refusal contract."
@@ -295,7 +295,7 @@
         },
         {
           "issue": "THE-2575",
-          "project": "Thegn hosted execution — pools and recovery"
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         }
       ],
       "summary": "Shared job contracts and durable, verified CAS pins are specified; durable queue and executor conformance remain open."
@@ -3263,6 +3263,18 @@
         }
       ],
       "summary": "Make crowded tab strips fully reachable through aligned overflow controls, wheel navigation and full-title hover; centralized compile and test evidence remain."
+    },
+    {
+      "change": "the-527-s1-s1-version-warm-spares",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-527",
+          "project": "Thegn hosted execution \u2014 pools and recovery"
+        }
+      ],
+      "summary": "Durable warm-spare ownership uses canonical scope and attempt identity with versioned mutations."
     },
     {
       "change": "the-536d-macos-sandbox-exec",

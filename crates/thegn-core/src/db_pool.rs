@@ -11,6 +11,17 @@ use crate::db::{Db, PoolSpare};
 use crate::store::PoolStore;
 use crate::util;
 
+fn canonical_provider_scope(scope: &str) -> bool {
+    let mut parts = scope.split(':');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(provider), Some(owner), Some(resource), None)
+            if [provider, owner, resource].iter().all(|part| {
+                !part.is_empty() && part.trim() == *part && !part.chars().any(char::is_whitespace)
+            })
+    )
+}
+
 fn pick_ready_spare(
     tx: &rusqlite::Transaction<'_>,
     repo: &str,
@@ -94,10 +105,13 @@ impl PoolStore for Db {
         resource_generation: i64,
     ) -> Result<()> {
         anyhow::ensure!(
-            !provider_scope.trim().is_empty(),
-            "warm pool: provider scope is empty"
+            canonical_provider_scope(provider_scope),
+            "warm pool: provider scope must be provider:owner:resource"
         );
-        anyhow::ensure!(!attempt_id.trim().is_empty(), "warm pool: attempt id is empty");
+        anyhow::ensure!(
+            !attempt_id.trim().is_empty(),
+            "warm pool: attempt id is empty"
+        );
         anyhow::ensure!(
             resource_generation >= 0,
             "warm pool: resource generation is negative"
@@ -109,7 +123,15 @@ impl PoolStore for Db {
                    (sandbox_name,repo_path,env_name,state,checkpoint_id,lock_hash,
                     created_at,updated_at,provider_scope,attempt_id,resource_generation,row_version)
                  VALUES(?1,?2,?3,'provisioning',NULL,NULL,?4,?4,?5,?6,?7,0)",
-                params![name, repo, env, now, provider_scope, attempt_id, resource_generation],
+                params![
+                    name,
+                    repo,
+                    env,
+                    now,
+                    provider_scope,
+                    attempt_id,
+                    resource_generation
+                ],
             )
             .with_context(|| format!("warm pool: owned spare {name} already has a ledger row"))?;
         Ok(())
@@ -134,13 +156,18 @@ impl PoolStore for Db {
                     updated_at=?7, row_version=row_version+1
               WHERE sandbox_name=?1 AND attempt_id=?2 AND resource_generation=?3
                 AND row_version=?4 AND state='provisioning'",
-            params![name, attempt_id, resource_generation, expected_version,
-                    checkpoint_id, lock_hash, util::now()],
+            params![
+                name,
+                attempt_id,
+                resource_generation,
+                expected_version,
+                checkpoint_id,
+                lock_hash,
+                util::now()
+            ],
         )?;
         if changed != 1 {
-            anyhow::bail!(
-                "warm pool: owned spare {name} identity or version changed before ready"
-            );
+            anyhow::bail!("warm pool: owned spare {name} identity or version changed before ready");
         }
         Ok(expected_version + 1)
     }
@@ -201,13 +228,25 @@ impl PoolStore for Db {
             "UPDATE pool_spares SET state='deleting', updated_at=?5, row_version=row_version+1
               WHERE sandbox_name=?1 AND attempt_id=?2 AND resource_generation=?3
                 AND row_version=?4",
-            params![name, attempt_id, resource_generation, expected_version, util::now()],
+            params![
+                name,
+                attempt_id,
+                resource_generation,
+                expected_version,
+                util::now()
+            ],
         )?;
         if changed != 1 {
             anyhow::bail!(
                 "warm pool: owned spare {name} identity or version changed before delete"
             );
         }
+        tx.execute(
+            "INSERT INTO pool_spare_delete_authorizations
+               (sandbox_name,attempt_id,resource_generation,row_version)
+             VALUES(?1,?2,?3,?4)",
+            params![name, attempt_id, resource_generation, expected_version + 1],
+        )?;
         let deleted = tx.execute(
             "DELETE FROM pool_spares WHERE sandbox_name=?1 AND attempt_id=?2
                 AND resource_generation=?3 AND row_version=?4 AND state='deleting'",
@@ -240,10 +279,21 @@ impl PoolStore for Db {
     }
 
     fn delete_pool_spare(&self, name: &str) -> Result<()> {
-        self.conn().execute(
+        let changed = self.conn().execute(
             "DELETE FROM pool_spares WHERE sandbox_name=?1 AND attempt_id IS NULL",
             params![name],
         )?;
+        if changed == 0 {
+            let owned: bool = self.conn().query_row(
+                "SELECT EXISTS(SELECT 1 FROM pool_spares WHERE sandbox_name=?1 AND attempt_id IS NOT NULL)",
+                params![name],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                !owned,
+                "warm pool: spare {name} is owned and requires versioned delete"
+            );
+        }
         Ok(())
     }
 
@@ -517,6 +567,7 @@ mod tests {
 
         db.delete_pool_spare("repo-pool-1").unwrap();
         assert!(db.pool_spare_by_name("repo-pool-1").unwrap().is_none());
+        db.delete_pool_spare("absent-spare").unwrap();
     }
 
     #[test]
@@ -732,28 +783,32 @@ mod tests {
 
         // A writer using the legacy name-only methods cannot publish or remove
         // a generation-authoritative row.
-        assert!(db
-            .set_pool_spare_ready("owned", Some("cp-old"), "lock-old")
-            .is_err());
-        db.delete_pool_spare("owned").unwrap();
+        assert!(
+            db.set_pool_spare_ready("owned", Some("cp-old"), "lock-old")
+                .is_err()
+        );
+        assert!(db.delete_pool_spare("owned").is_err());
         assert_eq!(
             db.pool_spare_by_name("owned").unwrap().unwrap().state,
             "provisioning"
         );
-        assert!(db
-            .conn()
-            .execute(
-                "UPDATE pool_spares SET state='ready' WHERE sandbox_name='owned'",
-                [],
-            )
-            .is_err());
+        assert!(
+            db.conn()
+                .execute(
+                    "UPDATE pool_spares SET state='ready' WHERE sandbox_name='owned'",
+                    [],
+                )
+                .is_err()
+        );
 
-        assert!(db
-            .set_owned_pool_spare_ready("owned", "attempt-1", 7, 1, Some("cp"), "lock")
-            .is_err());
-        assert!(db
-            .set_owned_pool_spare_ready("owned", "attempt-1", 8, 0, Some("cp"), "lock")
-            .is_err());
+        assert!(
+            db.set_owned_pool_spare_ready("owned", "attempt-1", 7, 1, Some("cp"), "lock")
+                .is_err()
+        );
+        assert!(
+            db.set_owned_pool_spare_ready("owned", "attempt-1", 8, 0, Some("cp"), "lock")
+                .is_err()
+        );
         assert_eq!(
             db.set_owned_pool_spare_ready("owned", "attempt-1", 7, 0, Some("cp"), "lock")
                 .unwrap(),
@@ -767,31 +822,136 @@ mod tests {
         assert_eq!(row.attempt_id.as_deref(), Some("attempt-1"));
         assert_eq!(row.resource_generation, Some(7));
         assert_eq!(row.row_version, 1);
-        assert!(db
-            .transition_owned_pool_spare("owned", "attempt-1", 7, 0, "ready", "claiming")
-            .is_err());
-        assert!(db
-            .transition_owned_pool_spare("owned", "attempt-1", 8, 1, "ready", "claiming")
-            .is_err());
+        assert!(
+            db.transition_owned_pool_spare("owned", "attempt-1", 7, 0, "ready", "claiming")
+                .is_err()
+        );
+        assert!(
+            db.transition_owned_pool_spare("owned", "attempt-1", 8, 1, "ready", "claiming")
+                .is_err()
+        );
         assert_eq!(
             db.transition_owned_pool_spare("owned", "attempt-1", 7, 1, "ready", "claiming")
                 .unwrap(),
             2
         );
-        assert!(db.delete_owned_pool_spare("owned", "attempt-1", 7, 1).is_err());
-        assert!(db.delete_owned_pool_spare("owned", "attempt-1", 8, 2).is_err());
-        db.delete_owned_pool_spare("owned", "attempt-1", 7, 2).unwrap();
+        assert!(
+            db.delete_owned_pool_spare("owned", "attempt-1", 7, 1)
+                .is_err()
+        );
+        assert!(
+            db.delete_owned_pool_spare("owned", "attempt-1", 8, 2)
+                .is_err()
+        );
+        db.delete_owned_pool_spare("owned", "attempt-1", 7, 2)
+            .unwrap();
         assert!(db.pool_spare_by_name("owned").unwrap().is_none());
     }
 
     #[test]
     fn owned_spare_attempt_ids_are_unique() {
         let db = Db::open_memory().unwrap();
-        db.insert_owned_pool_spare("one", "/repo", "sprites", "scope", "attempt", 1)
+        db.insert_owned_pool_spare(
+            "one",
+            "/repo",
+            "sprites",
+            "sprites:account:resource",
+            "attempt",
+            1,
+        )
+        .unwrap();
+        assert!(
+            db.insert_owned_pool_spare(
+                "two",
+                "/repo",
+                "sprites",
+                "sprites:account:resource",
+                "attempt",
+                2,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn owned_spare_scope_round_trips_and_rejects_arbitrary_labels() {
+        let db = Db::open_memory().unwrap();
+        db.insert_owned_pool_spare(
+            "owned",
+            "/repo",
+            "sprites",
+            "sprites:account-fp:identity-template",
+            "attempt",
+            4,
+        )
+        .unwrap();
+        let row = db.pool_spare_by_name("owned").unwrap().unwrap();
+        assert_eq!(
+            row.provider_scope.as_deref(),
+            Some("sprites:account-fp:identity-template")
+        );
+        assert!(
+            db.insert_owned_pool_spare(
+                "arbitrary",
+                "/repo",
+                "sprites",
+                "scope",
+                "attempt-arbitrary",
+                4,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn deleted_owned_attempt_cannot_be_reused_or_mutated_stale() {
+        let db = Db::open_memory().unwrap();
+        db.insert_owned_pool_spare(
+            "reused",
+            "/repo",
+            "sprites",
+            "sprites:account:resource",
+            "attempt-old",
+            7,
+        )
+        .unwrap();
+        db.delete_owned_pool_spare("reused", "attempt-old", 7, 0)
             .unwrap();
-        assert!(db
-            .insert_owned_pool_spare("two", "/repo", "sprites", "scope", "attempt", 2)
-            .is_err());
+        assert!(
+            db.insert_owned_pool_spare(
+                "reused",
+                "/repo",
+                "sprites",
+                "sprites:account:resource",
+                "attempt-old",
+                7,
+            )
+            .is_err()
+        );
+        db.insert_owned_pool_spare(
+            "reused",
+            "/repo",
+            "sprites",
+            "sprites:account:resource",
+            "attempt-new",
+            7,
+        )
+        .unwrap();
+        assert!(
+            db.set_owned_pool_spare_ready(
+                "reused",
+                "attempt-old",
+                7,
+                0,
+                Some("stale-cp"),
+                "stale-lock",
+            )
+            .is_err()
+        );
+        let row = db.pool_spare_by_name("reused").unwrap().unwrap();
+        assert_eq!(row.attempt_id.as_deref(), Some("attempt-new"));
+        assert_eq!(row.row_version, 0);
+        assert_eq!(row.checkpoint_id, None);
     }
 
     #[test]

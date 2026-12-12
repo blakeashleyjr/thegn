@@ -3044,10 +3044,10 @@ pub(crate) fn verify_v124_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v125: add attempt, provider generation and row version to warm-pool rows.
+/// Add attempt, provider generation and row version to warm-pool rows.
 /// Existing rows remain readable for reconciliation, but NULL identity fields
 /// ensure they cannot be treated as generation-authoritative ownership.
-pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_vNEXT(conn: &Connection) -> Result<()> {
     for (column, definition) in [
         ("provider_scope", "TEXT"),
         ("attempt_id", "TEXT"),
@@ -3062,14 +3062,64 @@ pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
         }
     }
     conn.execute_batch(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_pool_spares_attempt_id
-           ON pool_spares(attempt_id) WHERE attempt_id IS NOT NULL;
+        "DROP TRIGGER IF EXISTS pool_spares_validate_owner_insert;
+         DROP TRIGGER IF EXISTS pool_spares_preserve_legacy_authority;
+         DROP TRIGGER IF EXISTS pool_spares_require_versioned_update;
+         DROP TRIGGER IF EXISTS pool_spares_require_versioned_delete;
+         DROP TRIGGER IF EXISTS pool_spares_prevent_replacement;
+         DROP TRIGGER IF EXISTS pool_spares_reject_reused_attempt;
+         DROP TRIGGER IF EXISTS pool_spares_record_attempt;
+         DROP TRIGGER IF EXISTS pool_spares_validate_delete_authorization;
+         DROP TRIGGER IF EXISTS pool_spares_clear_delete_authorization;",
+    )?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pool_spare_attempt_history (
+             attempt_id TEXT PRIMARY KEY
+           );
+         CREATE TABLE IF NOT EXISTS pool_spare_delete_authorizations (
+             sandbox_name TEXT PRIMARY KEY, attempt_id TEXT NOT NULL,
+             resource_generation INTEGER NOT NULL, row_version INTEGER NOT NULL
+         );
+         INSERT OR IGNORE INTO pool_spare_attempt_history(attempt_id)
+           SELECT attempt_id FROM pool_spares WHERE attempt_id IS NOT NULL;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_prevent_replacement
+           BEFORE INSERT ON pool_spares
+           WHEN EXISTS (SELECT 1 FROM pool_spares WHERE sandbox_name=NEW.sandbox_name)
+           BEGIN SELECT RAISE(ABORT, 'warm pool: existing spare row cannot be replaced'); END;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_record_attempt
+           AFTER INSERT ON pool_spares
+           WHEN NEW.attempt_id IS NOT NULL
+           BEGIN
+             INSERT INTO pool_spare_attempt_history(attempt_id) VALUES(NEW.attempt_id);
+           END;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_reject_reused_attempt
+           BEFORE INSERT ON pool_spares
+           WHEN NEW.attempt_id IS NOT NULL AND EXISTS (
+             SELECT 1 FROM pool_spare_attempt_history WHERE attempt_id=NEW.attempt_id
+           )
+           BEGIN SELECT RAISE(ABORT, 'warm pool: attempt ID was already used'); END;
          CREATE TRIGGER IF NOT EXISTS pool_spares_validate_owner_insert
            BEFORE INSERT ON pool_spares
            WHEN NOT (
              (NEW.provider_scope IS NULL AND NEW.attempt_id IS NULL
                 AND NEW.resource_generation IS NULL AND NEW.row_version=0) OR
-             (typeof(NEW.provider_scope)='text' AND length(trim(NEW.provider_scope)) > 0
+             (typeof(NEW.provider_scope)='text'
+                AND NEW.provider_scope=trim(NEW.provider_scope)
+                AND NEW.provider_scope=replace(replace(replace(replace(
+                    NEW.provider_scope,' ',''),char(9),''),char(10),''),char(13),'')
+                AND instr(NEW.provider_scope, ':') > 1
+                AND instr(substr(NEW.provider_scope, instr(NEW.provider_scope, ':') + 1), ':') > 1
+                AND instr(substr(NEW.provider_scope,
+                    instr(NEW.provider_scope, ':') +
+                    instr(substr(NEW.provider_scope, instr(NEW.provider_scope, ':') + 1), ':') + 1), ':') = 0
+                AND length(trim(substr(NEW.provider_scope, 1,
+                    instr(NEW.provider_scope, ':') - 1))) > 0
+                AND length(trim(substr(NEW.provider_scope,
+                    instr(NEW.provider_scope, ':') + 1,
+                    instr(substr(NEW.provider_scope, instr(NEW.provider_scope, ':') + 1), ':') - 1))) > 0
+                AND length(trim(substr(NEW.provider_scope,
+                    instr(NEW.provider_scope, ':') +
+                    instr(substr(NEW.provider_scope, instr(NEW.provider_scope, ':') + 1), ':') + 1))) > 0
                 AND typeof(NEW.attempt_id)='text' AND length(trim(NEW.attempt_id)) > 0
                 AND typeof(NEW.resource_generation)='integer' AND NEW.resource_generation >= 0
                 AND NEW.row_version=0)
@@ -3090,35 +3140,56 @@ pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
            BEGIN SELECT RAISE(ABORT, 'warm pool: owned spare requires exact versioned mutation'); END;
          CREATE TRIGGER IF NOT EXISTS pool_spares_require_versioned_delete
            BEFORE DELETE ON pool_spares
-           WHEN OLD.attempt_id IS NOT NULL AND OLD.state != 'deleting'
-           BEGIN SELECT RAISE(ABORT, 'warm pool: owned spare requires versioned delete'); END;",
+           WHEN OLD.attempt_id IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM pool_spare_delete_authorizations
+              WHERE sandbox_name=OLD.sandbox_name AND attempt_id=OLD.attempt_id
+                AND resource_generation=OLD.resource_generation AND row_version=OLD.row_version
+           )
+           BEGIN SELECT RAISE(ABORT, 'warm pool: owned spare requires versioned delete'); END;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_validate_delete_authorization
+           BEFORE INSERT ON pool_spare_delete_authorizations
+           WHEN NOT EXISTS (
+             SELECT 1 FROM pool_spares
+              WHERE sandbox_name=NEW.sandbox_name AND attempt_id=NEW.attempt_id
+                AND resource_generation=NEW.resource_generation
+                AND row_version=NEW.row_version AND state='deleting'
+           )
+           BEGIN SELECT RAISE(ABORT, 'warm pool: delete authorization does not match deleting row'); END;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_clear_delete_authorization
+           AFTER DELETE ON pool_spares
+           WHEN OLD.attempt_id IS NOT NULL
+           BEGIN DELETE FROM pool_spare_delete_authorizations WHERE sandbox_name=OLD.sandbox_name; END;",
     )?;
     Ok(())
 }
 
-pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
+pub(crate) fn verify_vNEXT_schema(conn: &Connection) -> Result<()> {
     conn.prepare(
         "SELECT sandbox_name, repo_path, env_name, state, checkpoint_id, lock_hash,
                 created_at, updated_at, provider_scope, attempt_id,
                 resource_generation, row_version FROM pool_spares LIMIT 0",
     )
-    .map_err(|error| anyhow::anyhow!("schema v125 pool_spares is unusable ({error})"))?;
-    let unique_attempt_index: Option<i64> = conn
+    .map_err(|error| anyhow::anyhow!("warm-spare ownership schema is unusable ({error})"))?;
+    let history_table: Option<i64> = conn
         .query_row(
-            "SELECT \"unique\" FROM pragma_index_list('pool_spares')
-              WHERE name='idx_pool_spares_attempt_id'",
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pool_spare_attempt_history'",
             [],
             |row| row.get(0),
         )
         .optional()?;
-    if unique_attempt_index != Some(1) {
-        bail!("schema v125 did not add the unique attempt ID index");
+    if history_table.is_none() {
+        bail!("warm-spare migration did not add durable attempt history");
     }
     for trigger in [
         "pool_spares_validate_owner_insert",
         "pool_spares_preserve_legacy_authority",
         "pool_spares_require_versioned_update",
         "pool_spares_require_versioned_delete",
+        "pool_spares_prevent_replacement",
+        "pool_spares_reject_reused_attempt",
+        "pool_spares_record_attempt",
+        "pool_spares_validate_delete_authorization",
+        "pool_spares_clear_delete_authorization",
     ] {
         let present: Option<i64> = conn
             .query_row(
@@ -3128,7 +3199,7 @@ pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
             )
             .optional()?;
         if present.is_none() {
-            bail!("schema v125 did not add {trigger}");
+            bail!("warm-spare migration did not add {trigger}");
         }
     }
     Ok(())
@@ -3633,7 +3704,7 @@ mod tests {
     }
 
     #[test]
-    fn v125_preserves_legacy_spares_without_generation_authority() {
+    fn vNEXT_preserves_legacy_spares_without_generation_authority() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE pool_spares (
@@ -3647,16 +3718,24 @@ mod tests {
         )
         .unwrap();
 
-        super::migrate_v125(&conn).unwrap();
-        super::migrate_v125(&conn).unwrap();
-        super::verify_v125_schema(&conn).unwrap();
+        super::migrate_vNEXT(&conn).unwrap();
+        super::migrate_vNEXT(&conn).unwrap();
+        super::verify_vNEXT_schema(&conn).unwrap();
 
         let legacy: (String, Option<String>, Option<String>, Option<i64>, i64) = conn
             .query_row(
                 "SELECT state, provider_scope, attempt_id, resource_generation, row_version
                    FROM pool_spares WHERE sandbox_name='legacy-spare'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .unwrap();
         assert_eq!(legacy, ("ready".into(), None, None, None, 0));
@@ -3678,12 +3757,87 @@ mod tests {
             [],
         )
         .unwrap();
-        assert!(conn
-            .execute(
+        assert!(
+            conn.execute(
+                "INSERT INTO pool_spares
+               (sandbox_name,repo_path,env_name,state,created_at,updated_at,
+                provider_scope,attempt_id,resource_generation,row_version)
+             VALUES ('bad-scope','/repo','sprites','provisioning',30,30,'scope','attempt-bad',9,0)",
+                [],
+            )
+            .is_err(),
+            "the database rejects noncanonical scope labels"
+        );
+        assert!(
+            conn.execute(
+                "INSERT OR REPLACE INTO pool_spares
+               (sandbox_name,repo_path,env_name,state,created_at,updated_at)
+             VALUES ('owned-spare','/repo','sprites','ready',40,40)",
+                [],
+            )
+            .is_err(),
+            "the historical writer cannot replace an owned row"
+        );
+        let preserved: (String, Option<String>, Option<String>, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT state,provider_scope,attempt_id,resource_generation,row_version
+                   FROM pool_spares WHERE sandbox_name='owned-spare'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            preserved,
+            (
+                "provisioning".into(),
+                Some("sprites:account-fp:identity-template".into()),
+                Some("attempt-125".into()),
+                Some(9),
+                0,
+            )
+        );
+        assert!(
+            conn.execute(
+                "DELETE FROM pool_spares WHERE sandbox_name='owned-spare'",
+                [],
+            )
+            .is_err(),
+            "name-only delete is refused for an owned row"
+        );
+        let after_legacy_delete: (Option<String>, Option<String>, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT provider_scope,attempt_id,resource_generation,row_version
+                   FROM pool_spares WHERE sandbox_name='owned-spare'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            after_legacy_delete,
+            (
+                Some("sprites:account-fp:identity-template".into()),
+                Some("attempt-125".into()),
+                Some(9),
+                0,
+            ),
+            "a refused legacy delete preserves ownership identity"
+        );
+        assert!(
+            conn.execute(
                 "UPDATE pool_spares SET state='ready' WHERE sandbox_name='owned-spare'",
                 [],
             )
-            .is_err(), "a legacy name-only writer is fenced by the migrated schema");
+            .is_err(),
+            "a legacy name-only writer is fenced by the migrated schema"
+        );
         assert_eq!(
             conn.execute(
                 "UPDATE pool_spares SET state='ready',row_version=row_version+1
@@ -3716,6 +3870,52 @@ mod tests {
             .unwrap(),
             1,
             "the exact attempt, generation, state and version can transition"
+        );
+        conn.execute(
+            "UPDATE pool_spares SET state='deleting',row_version=row_version+1
+               WHERE sandbox_name='owned-spare' AND attempt_id='attempt-125'
+                 AND resource_generation=9 AND row_version=1 AND state='ready'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "DELETE FROM pool_spares WHERE sandbox_name='owned-spare'",
+                [],
+            )
+            .is_err(),
+            "name-only delete is refused even in deleting state"
+        );
+        let deleting_identity: (String, Option<String>, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT state,attempt_id,resource_generation,row_version
+                   FROM pool_spares WHERE sandbox_name='owned-spare'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            deleting_identity,
+            ("deleting".into(), Some("attempt-125".into()), Some(9), 2)
+        );
+        conn.execute(
+            "INSERT INTO pool_spare_delete_authorizations
+               (sandbox_name,attempt_id,resource_generation,row_version)
+             SELECT sandbox_name,attempt_id,resource_generation,row_version
+               FROM pool_spares WHERE sandbox_name='owned-spare'
+                 AND attempt_id='attempt-125' AND resource_generation=9 AND row_version=2",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            conn.execute(
+                "DELETE FROM pool_spares WHERE sandbox_name='owned-spare'
+                   AND attempt_id='attempt-125' AND resource_generation=9 AND row_version=2",
+                [],
+            )
+            .unwrap(),
+            1,
+            "the exact-match delete authorization removes the owned row"
         );
     }
 

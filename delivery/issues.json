@@ -490,6 +490,13 @@
       "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
     },
     {
+      "issue": "THE-527",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
+      "changes": [
+        "the-527-s1-s1-version-warm-spares"
+      ]
+    },
+    {
       "issue": "THE-530",
       "project": "Client API & Remote Access",
       "changes": [],
@@ -1046,7 +1053,7 @@
     },
     {
       "issue": "THE-2575",
-      "project": "Thegn hosted execution — pools and recovery",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
       "changes": [
         "add-job-contract-v0"
       ]
@@ -1357,10 +1364,10 @@
       ]
     },
     {
-      "issue": "THE-2945",
-      "project": "Agent & Workflow Platform",
+      "issue": "THE-2874",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
       "changes": [
-        "add-job-contract-v0"
+        "add-cloud-workers"
       ]
     },
     {
@@ -1368,6 +1375,13 @@
       "project": "Client API & Remote Access",
       "changes": [
         "mcp-state-output-scope"
+      ]
+    },
+    {
+      "issue": "THE-2945",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-job-contract-v0"
       ]
     },
     {
@@ -1529,13 +1543,6 @@
       "project": "Workspace Product & Observability",
       "changes": [
         "the-3072-tab-strip-overflow"
-      ]
-    },
-    {
-      "issue": "THE-2874",
-      "project": "Thegn hosted execution — pools and recovery",
-      "changes": [
-        "add-cloud-workers"
       ]
     }
   ]
