@@ -301,3 +301,41 @@ fn healthy_resumed_session_is_untouched() {
     assert_eq!(h.model.status, "");
     assert!(!h.dirty && !h.need_relayout);
 }
+
+/// A degraded pane whose fresh shell printed only its prompt — no trailing
+/// newline, so nothing reaches the completed-line history ring and the
+/// emulator has no scrollback yet — is NOT blank: it is a healthy shell
+/// waiting for input. Before the fix the watchdog swapped it for a clean
+/// rc-free shell past the deadline, and the drain never dropped its entry.
+#[cfg(unix)] // A wrongful fire spawns the POSIX clean shell.
+#[test]
+fn degraded_pane_showing_only_a_prompt_is_not_swapped() {
+    let mut h = Harness::new();
+    h.loading_remote.insert(("app/home".into(), 0), false);
+    h.degraded_at.insert(PANE, stamp_ago(9));
+    h.panes
+        .table
+        .get_mut(&PANE)
+        .unwrap()
+        .feed(b"user@build-host-1:~$ ");
+
+    h.tick();
+    assert_eq!(
+        h.session.worktrees[0].tabs[0].center.pane_ids(),
+        [PANE],
+        "a prompt on screen is output: no swap"
+    );
+    assert_eq!(h.model.status, "", "no status change");
+    assert!(!h.dirty && !h.need_relayout);
+
+    crate::pty_drain::prune_output_degraded(&mut h.degraded_at, &h.panes);
+    assert!(
+        !h.degraded_at.contains_key(&PANE),
+        "output since the degrade drops the entry"
+    );
+
+    h.panes.table.clear();
+    h.fixture
+        .close()
+        .expect("remove the owned watchdog fixture");
+}

@@ -833,14 +833,13 @@ pub(crate) fn prune_output_degraded(
         return;
     }
     let spoke: Vec<u32> = degraded_at
-        .keys()
-        .copied()
-        .filter(|id| {
-            panes
-                .table
-                .get(id)
-                .is_some_and(|p| !p.history_tail(1).trim().is_empty())
+        .iter()
+        .filter(|(id, t0)| {
+            panes.table.get(id).is_some_and(|p| {
+                !crate::handlers::startup_watchdog::pane_blank_since(p, Some(**t0))
+            })
         })
+        .map(|(id, _)| *id)
         .collect();
     for id in spoke {
         degraded_at.remove(&id);

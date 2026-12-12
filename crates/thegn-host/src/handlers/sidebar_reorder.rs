@@ -779,11 +779,18 @@ impl SidebarState {
                 if sel_slugs.is_empty() {
                     return false;
                 }
+                // The SAME list `move_workspace_by_slug` swaps within: only
+                // DB-backed headers (`worktree_path: Some`). Including the
+                // live-only fallbacks here made the "selected neighbour" guard
+                // look at a header the move then skips, so a selected block
+                // could leapfrog itself across one.
                 let display_order = |model: &FrameModel| -> Vec<String> {
                     model
                         .sidebar_rows
                         .iter()
-                        .filter(|r| r.visible && r.kind == RowKind::Workspace)
+                        .filter(|r| {
+                            r.visible && r.kind == RowKind::Workspace && r.worktree_path.is_some()
+                        })
                         .map(|r| r.workspace_slug.clone())
                         .collect::<Vec<_>>()
                 };
@@ -1238,6 +1245,35 @@ mod tests {
             order,
             vec!["zed", "app", "lib"],
             "the app+lib block moved down"
+        );
+    }
+
+    #[test]
+    fn marked_workspace_block_does_not_leapfrog_across_a_live_only_header() {
+        // `lib` has no DB row yet (empty repo path ⇒ a live-only header that
+        // `move_workspace_by_slug` skips). The marked {app, zed} block is
+        // already at the top of the reorderable list, so Shift+↑ must move
+        // nothing. Before the fix the neighbour guard saw `lib` above `zed`,
+        // let `zed` move, and `zed` swapped past the selected `app`.
+        let _db = DbGuard::new("ws-live-only");
+        let mut session = app_session(&["home"]);
+        let mut model = build_initial_model(&session, None);
+        model.sidebar_workspaces = vec![
+            ("app".into(), "app".into(), "repo".into(), "/tmp/app".into()),
+            ("lib".into(), "lib".into(), "repo".into(), String::new()),
+            ("zed".into(), "zed".into(), "repo".into(), "/tmp/zed".into()),
+        ];
+        let mut sb = focused(&mut model, &session);
+        sb.cursor = vidx(&model, "app");
+        sb.marked.insert("app".into());
+        sb.marked.insert("zed".into());
+        sb.sync(&mut model);
+
+        let before = model.sidebar_workspaces.clone();
+        assert!(!sb.reorder_selection(&mut model, &mut session, true));
+        assert_eq!(
+            model.sidebar_workspaces, before,
+            "the selected block must not swap past itself"
         );
     }
 

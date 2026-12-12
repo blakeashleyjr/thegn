@@ -29,6 +29,26 @@ const REMOTE_DEGRADED_SWAP_STATUS: &str = "Remote shell produced no output withi
 deadline — fell back to a plain shell. The VM may be slow to bring up, or your login \
 shell's startup files hang/error in this environment; your config was left untouched.";
 
+/// Whether `pane` still shows nothing — the "nothing on screen" precondition
+/// both candidate sets (and the drain's lazy degraded-entry sweep) share.
+///
+/// The history ring alone is not enough: it only holds COMPLETED lines, and a
+/// fresh pane's emulator has no scrollback yet, so a shell sitting at its
+/// prompt — which has no trailing newline — reads as blank forever. Any output
+/// since `since` (the degrade moment; `None` = since spawn) therefore counts as
+/// "spoke" too, or the watchdog would swap a healthy prompt for a clean shell.
+pub(crate) fn pane_blank_since(
+    pane: &crate::pane::PtyPane,
+    since: Option<std::time::Instant>,
+) -> bool {
+    let spoke = match (pane.output_stamps().0, since) {
+        (Some(at), Some(since)) => at >= since,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    !spoke && pane.history_tail(1).trim().is_empty()
+}
+
 /// The event-loop locals the watchdog tick reads/mutates, borrowed for one call.
 pub(crate) struct StartupWatchdogCtx<'a> {
     pub panes: &'a mut crate::panes::Panes,
@@ -122,7 +142,7 @@ fn tick_splash(ctx: &mut StartupWatchdogCtx<'_>) {
         ctx.panes
             .table
             .get(pid)
-            .is_some_and(|p| p.history_tail(1).trim().is_empty())
+            .is_some_and(|p| pane_blank_since(p, None))
             && ctx.panes.pane_age(*pid).is_some_and(|age| age > watchdog)
     }) else {
         return;
@@ -215,7 +235,7 @@ fn tick_degraded(ctx: &mut StartupWatchdogCtx<'_>) {
             .panes
             .table
             .get(pid)
-            .is_some_and(|p| p.history_tail(1).trim().is_empty())
+            .is_some_and(|p| pane_blank_since(p, Some(*t0)))
         {
             continue;
         }
