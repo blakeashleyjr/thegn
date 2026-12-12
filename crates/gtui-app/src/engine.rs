@@ -16,7 +16,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use tokio::time::{Duration, MissedTickBehavior, interval};
+use tokio::time::{Duration, Interval, MissedTickBehavior, interval, interval_at};
 
 use gtui_core::dashboard::Dashboard;
 use gtui_core::datasource::{DataSource, Query, QueryError, TimeRange};
@@ -159,8 +159,17 @@ pub struct QueryEngine {
     gate: Arc<WakeGate>,
 }
 
-/// Floor for the refresh period; `tokio::time::interval` rejects zero.
-const MIN_REFRESH: Duration = Duration::from_millis(1);
+/// Safe fallback for a zero refresh period; Observe dashboards use a one-second minimum.
+const ZERO_REFRESH_FALLBACK: Duration = Duration::from_secs(1);
+
+fn refresh_period(refresh: Duration) -> Duration {
+    if refresh.is_zero() {
+        ZERO_REFRESH_FALLBACK
+    } else {
+        refresh
+    }
+}
+
 /// Bound dashboard fan-out independently of dashboard size.
 const MAX_CONCURRENT_PANELS: usize = 4;
 /// Bound completed panel results waiting for the UI to drain them.
@@ -186,6 +195,13 @@ type PanelJobIds = HashMap<tokio::task::Id, (u32, Vec<TargetIdentity>)>;
 
 enum QueryOutcome {
     Complete(bool),
+    Refresh,
+    Hidden,
+    Disconnected,
+}
+
+enum DeliveryOutcome {
+    Sent(bool),
     Refresh,
     Hidden,
     Disconnected,
@@ -257,10 +273,12 @@ impl QueryEngine {
     async fn run(mut self, mut cmd_rx: mpsc::UnboundedReceiver<EngineCmd>) {
         // `interval` panics on a zero period, which would silently kill this
         // detached task and leave every panel `Loading` forever.
-        let mut ticker = interval(self.refresh.max(MIN_REFRESH));
+        let mut ticker = Some(interval(refresh_period(self.refresh)));
         // `interval` fires immediately on the first tick (initial load), then on
         // the cadence; skip catch-up bursts if the machine was asleep.
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        if let Some(ticker) = ticker.as_mut() {
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        }
         if self.hidden {
             self.set_sources_active(false);
         }
@@ -268,7 +286,12 @@ impl QueryEngine {
             tokio::select! {
                 // Disabled while hidden: the branch future is not polled, so a
                 // hidden tab holds no armed timer and takes no wakes.
-                _ = ticker.tick(), if !self.hidden => {
+                _ = async {
+                    match ticker.as_mut() {
+                        Some(ticker) => ticker.tick().await,
+                        None => std::future::pending().await,
+                    }
+                }, if !self.hidden && !self.paused => {
                     if !self.paused && !self.refresh_and_coalesce(&mut cmd_rx, &mut ticker).await {
                         break;
                     }
@@ -293,7 +316,7 @@ impl QueryEngine {
     async fn refresh_and_coalesce(
         &mut self,
         cmd_rx: &mut mpsc::UnboundedReceiver<EngineCmd>,
-        ticker: &mut tokio::time::Interval,
+        ticker: &mut Option<Interval>,
     ) -> bool {
         let mut outcome = self.query_all(cmd_rx, ticker).await;
         loop {
@@ -318,7 +341,7 @@ impl QueryEngine {
     }
 
     /// Apply one command; return whether it requests an immediate refresh.
-    fn apply_command(&mut self, cmd: EngineCmd, ticker: &mut tokio::time::Interval) -> bool {
+    fn apply_command(&mut self, cmd: EngineCmd, ticker: &mut Option<Interval>) -> bool {
         match cmd {
             EngineCmd::Requery => !self.hidden,
             EngineCmd::SetTimeRange(tr) => {
@@ -327,10 +350,18 @@ impl QueryEngine {
             }
             EngineCmd::Pause => {
                 self.paused = true;
+                *ticker = None;
                 false
             }
             EngineCmd::Resume => {
                 self.paused = false;
+                *ticker = Some(interval_at(
+                    tokio::time::Instant::now() + refresh_period(self.refresh),
+                    refresh_period(self.refresh),
+                ));
+                if let Some(ticker) = ticker.as_mut() {
+                    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                }
                 !self.hidden
             }
             EngineCmd::Visible(false) => {
@@ -344,7 +375,9 @@ impl QueryEngine {
                 if self.hidden {
                     self.hidden = false;
                     self.set_sources_active(true);
-                    ticker.reset();
+                    if let Some(ticker) = ticker.as_mut() {
+                        ticker.reset();
+                    }
                     true
                 } else {
                     false
@@ -359,12 +392,47 @@ impl QueryEngine {
         }
     }
 
+    async fn deliver_update(
+        &mut self,
+        update: PanelUpdate,
+        cmd_rx: &mut mpsc::UnboundedReceiver<EngineCmd>,
+        ticker: &mut Option<Interval>,
+    ) -> DeliveryOutcome {
+        let sender = self.frames_tx.clone();
+        let mut reserve = Box::pin(sender.reserve_owned());
+        let mut refresh = false;
+        loop {
+            tokio::select! {
+                permit = &mut reserve => match permit {
+                    Ok(permit) => {
+                        permit.send(update);
+                        self.gate.wake(&self.waker);
+                        return DeliveryOutcome::Sent(refresh);
+                    }
+                    Err(_) => return DeliveryOutcome::Disconnected,
+                },
+                command = cmd_rx.recv() => match command {
+                    None => return DeliveryOutcome::Disconnected,
+                    Some(EngineCmd::Visible(false)) => {
+                        self.apply_command(EngineCmd::Visible(false), ticker);
+                        return DeliveryOutcome::Hidden;
+                    }
+                    Some(command @ EngineCmd::SetTimeRange(_)) => {
+                        self.apply_command(command, ticker);
+                        return DeliveryOutcome::Refresh;
+                    }
+                    Some(command) => refresh |= self.apply_command(command, ticker),
+                }
+            }
+        }
+    }
+
     /// Query panels with a sliding concurrency window, emitting each result as it completes.
     /// The UI thread is never involved in the waits and fan-out is capped.
     async fn query_all(
         &mut self,
         cmd_rx: &mut mpsc::UnboundedReceiver<EngineCmd>,
-        ticker: &mut tokio::time::Interval,
+        ticker: &mut Option<Interval>,
     ) -> QueryOutcome {
         // Resolve once so every panel in a refresh sees an identical window.
         let time_range = self.resolve_window();
@@ -485,14 +553,21 @@ impl QueryEngine {
                         }),
                     };
                     if let Some(update) = update {
-                        // Backpressure here also delays command handling while the UI is not
-                        // draining (for example, while this tile is hidden). A queued hide,
-                        // close, or time-range change is handled after capacity returns.
-                        if self.frames_tx.send(update).await.is_err() {
-                            pending.abort_all();
-                            return QueryOutcome::Disconnected;
+                        match self.deliver_update(update, cmd_rx, ticker).await {
+                            DeliveryOutcome::Sent(again) => refresh |= again,
+                            DeliveryOutcome::Refresh => {
+                                pending.abort_all();
+                                return QueryOutcome::Refresh;
+                            }
+                            DeliveryOutcome::Hidden => {
+                                pending.abort_all();
+                                return QueryOutcome::Hidden;
+                            }
+                            DeliveryOutcome::Disconnected => {
+                                pending.abort_all();
+                                return QueryOutcome::Disconnected;
+                            }
                         }
-                        self.gate.wake(&self.waker);
                     }
                     if let Some(job) = jobs.next() {
                         spawn_job(&mut pending, &mut job_ids, job);
@@ -715,9 +790,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zero_refresh_period_does_not_kill_the_engine() {
-        let (cmd, mut updates, _, _, _) = spawn_counting(1, Duration::ZERO);
-        receive_updates(&mut updates, 1).await;
+    async fn zero_refresh_period_runs_immediately_then_uses_one_second_cadence() {
+        let (cmd, mut updates, queries, _, _) = spawn_counting(1, Duration::ZERO);
+        tokio::time::timeout(Duration::from_millis(200), updates.recv())
+            .await
+            .expect("initial zero-period refresh was not immediate")
+            .expect("query engine exited before its initial result");
+        assert_eq!(queries.lock().unwrap().len(), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), updates.recv())
+                .await
+                .is_err(),
+            "zero period refreshed faster than the one-second fallback"
+        );
+        tokio::time::timeout(Duration::from_millis(1200), updates.recv())
+            .await
+            .expect("zero period did not use the one-second fallback cadence")
+            .expect("query engine exited before its fallback refresh");
+        assert_eq!(queries.lock().unwrap().len(), 2);
         drop(cmd);
     }
 
@@ -758,6 +848,30 @@ mod tests {
         );
 
         receive_updates(&mut updates, 12).await;
+        drop(cmd);
+    }
+
+    #[tokio::test]
+    async fn hide_is_handled_while_result_queue_is_full() {
+        let panel_count = RESULT_CHANNEL_CAPACITY + MAX_CONCURRENT_PANELS + 2;
+        let (cmd, mut updates, queries, _, _) =
+            spawn_counting(panel_count, Duration::from_secs(3600));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while updates.len() < RESULT_CHANNEL_CAPACITY {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("engine did not fill the bounded result queue");
+
+        cmd.send(EngineCmd::Visible(false)).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while updates.try_recv().is_ok() {}
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(updates.len(), 0, "hidden engine sent a result after the queue drained");
+        let query_count = queries.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(queries.lock().unwrap().len(), query_count);
         drop(cmd);
     }
 
@@ -1333,6 +1447,50 @@ mod tests {
         assert_eq!(ranges[2].to, first);
         assert_eq!(ranges[4].to, second);
         drop(cmd_tx);
+    }
+
+    #[tokio::test]
+    async fn pause_parks_the_refresh_ticker_until_resume() {
+        let (cmd_tx, mut frames_rx, queries, _, _) =
+            spawn_counting(2, Duration::from_millis(10));
+        receive_updates(&mut frames_rx, 2).await;
+        cmd_tx.send(EngineCmd::Pause).unwrap();
+        cmd_tx.send(EngineCmd::Requery).unwrap();
+        receive_updates(&mut frames_rx, 2).await;
+
+        let paused_query_count = queries.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            queries.lock().unwrap().len(),
+            paused_query_count,
+            "paused engine kept waking on its refresh cadence"
+        );
+        drop(cmd_tx);
+    }
+
+    #[tokio::test]
+    async fn pause_removes_the_armed_ticker_and_resume_rearms_it() {
+        let (frames_tx, _frames_rx) = mpsc::channel::<PanelUpdate>(RESULT_CHANNEL_CAPACITY);
+        let mut engine = QueryEngine {
+            dashboard: dashboard(0),
+            sources: HashMap::new(),
+            window: RelativeWindow::new(Duration::from_secs(60)),
+            clock: Arc::new(Utc::now),
+            last_relative_to: None,
+            paused: false,
+            hidden: false,
+            refresh: Duration::from_millis(25),
+            frames_tx,
+            waker: Arc::new(|| {}),
+            gate: WakeGate::new(true),
+        };
+        let mut ticker = Some(interval(engine.refresh));
+
+        engine.apply_command(EngineCmd::Pause, &mut ticker);
+        assert!(ticker.is_none(), "Pause left an active refresh ticker");
+
+        engine.apply_command(EngineCmd::Resume, &mut ticker);
+        assert!(ticker.is_some(), "Resume did not rearm the refresh ticker");
     }
 
     #[tokio::test]
