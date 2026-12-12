@@ -728,6 +728,7 @@ fn rig(local_admin: bool) -> Rig {
         server_label: "test thegn".into(),
         cors_origins: Vec::new(),
         event_streams: Default::default(),
+        input_idempotency: Default::default(),
         lead_listener: false,
         lead_token_ttl_secs: 0,
     };
@@ -2554,6 +2555,7 @@ async fn pairing_lifecycle_publishes_feed_frames() {
         server_label: "test thegn".into(),
         cors_origins: Vec::new(),
         event_streams: Default::default(),
+        input_idempotency: Default::default(),
         lead_listener: false,
         lead_token_ttl_secs: 0,
     };
@@ -4412,6 +4414,168 @@ async fn a_normal_write_token_input_is_unaffected() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(r.api.calls(), ["send_input"]);
+}
+
+async fn post_input_keyed(
+    r: &Rig,
+    bearer: &str,
+    key: Option<&str>,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    post_input_keyed_path(r, bearer, key, "/v1/sessions/s1/input", body).await
+}
+
+async fn post_input_keyed_path(
+    r: &Rig,
+    bearer: &str,
+    key: Option<&str>,
+    path: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("content-type", "application/json")
+        .header("x-thegn-caller", "user");
+    if let Some(key) = key {
+        request = request.header("idempotency-key", key);
+    }
+    let request = request.body(Body::from(body.to_string())).unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, value)
+}
+
+#[tokio::test]
+async fn input_with_same_key_is_delivered_once() {
+    let r = rig(false);
+    let bearer = token(&r, "read,write");
+    let key = "k".repeat(20);
+    let body = serde_json::json!({"text":"ls","enter":true});
+    let first = post_input_keyed(&r, &bearer, Some(&key), body.clone()).await;
+    let replay = post_input_keyed(&r, &bearer, Some(&key), body).await;
+    assert_eq!(first, (StatusCode::OK, serde_json::json!({"sent":true})));
+    assert_eq!(replay, (StatusCode::OK, serde_json::json!({"sent":true})));
+    assert_eq!(r.api.calls(), ["send_input"]);
+}
+
+#[tokio::test]
+async fn input_with_same_key_and_different_body_is_409() {
+    let r = rig(false);
+    let bearer = token(&r, "read,write");
+    let key = "k".repeat(20);
+    assert_eq!(
+        post_input_keyed(&r, &bearer, Some(&key), serde_json::json!({"text":"a"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (status, body) =
+        post_input_keyed(&r, &bearer, Some(&key), serde_json::json!({"text":"b"})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "conflict");
+    assert_eq!(r.api.calls(), ["send_input"]);
+}
+
+#[tokio::test]
+async fn input_without_key_is_unchanged() {
+    let r = rig(false);
+    let bearer = token(&r, "read,write");
+    let body = serde_json::json!({"text":"ls","enter":true});
+    assert_eq!(
+        post_input_keyed(&r, &bearer, None, body.clone()).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_input_keyed(&r, &bearer, None, body).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(r.api.calls(), ["send_input", "send_input"]);
+}
+
+#[test]
+fn idempotency_cache_is_bounded() {
+    let cache = super::idempotency::InputIdempotency::default();
+    let hash = super::idempotency::body_hash(b"input");
+    for index in 0..=super::idempotency::INPUT_IDEMPOTENCY_CAP {
+        let key = format!("key-{index:012}");
+        assert_eq!(
+            cache.begin("p", "s", &key, hash),
+            super::idempotency::Begin::Fresh
+        );
+        cache.complete("p", "s", &key);
+    }
+    assert_eq!(cache.len(), super::idempotency::INPUT_IDEMPOTENCY_CAP);
+    assert_eq!(
+        cache.begin("p", "s", "key-000000000000", hash),
+        super::idempotency::Begin::Fresh
+    );
+    assert_eq!(
+        cache.begin("p", "s", "key-000000001000", hash),
+        super::idempotency::Begin::Replay
+    );
+}
+
+#[tokio::test]
+async fn key_is_scoped_to_the_pairing() {
+    let r = rig(false);
+    let first = token(&r, "read,write");
+    let second = token(&r, "read,write");
+    let key = "k".repeat(20);
+    let body = serde_json::json!({"text":"ls"});
+    assert_eq!(
+        post_input_keyed(&r, &first, Some(&key), body.clone())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_input_keyed(&r, &second, Some(&key), body).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(r.api.calls(), ["send_input", "send_input"]);
+}
+
+#[tokio::test]
+async fn invalid_idempotency_key_is_400() {
+    let r = rig(false);
+    let bearer = token(&r, "read,write");
+    for key in [
+        "k".repeat(15),
+        "k".repeat(65),
+        format!("{}x/y", "k".repeat(16)),
+        format!("{} x", "k".repeat(16)),
+    ] {
+        let (status, _) =
+            post_input_keyed(&r, &bearer, Some(&key), serde_json::json!({"text":"a"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "key {key:?}");
+    }
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn lead_input_replay_writes_once() {
+    let r = rig(false);
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let key = "k".repeat(20);
+    let body = serde_json::json!({"text":"ls"});
+    assert_eq!(
+        post_input_keyed_path(&r, &lead, Some(&key), "/v1/sessions/w1/input", body.clone())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_input_keyed_path(&r, &lead, Some(&key), "/v1/sessions/w1/input", body)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(r.api.calls().len(), 1);
+    assert!(r.api.calls()[0].starts_with("send_input_confined:"));
 }
 
 /// An API impl that does not record who opened a session types nothing for

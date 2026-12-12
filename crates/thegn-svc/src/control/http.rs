@@ -60,6 +60,8 @@ pub struct ControlState {
     pub cors_origins: Vec<String>,
     /// Per-listener WebSocket event-stream admission and lifecycle counters.
     pub event_streams: EventStreamMetrics,
+    /// Shared in-memory replay cache for HTTP session input keys.
+    pub input_idempotency: super::idempotency::InputIdempotency,
     /// This is the Lead's dedicated listener: every caller on it is
     /// Lead-confined ([`thegn_core::lead_confine`]), whatever its token's
     /// label. Set by the daemon when it builds that listener, never by a
@@ -1161,6 +1163,51 @@ pub struct InputBody {
     enter: bool,
 }
 
+enum InputIdempotencyGate {
+    Disabled,
+    Fresh(String),
+    Replay,
+}
+
+fn idempotency_gate(
+    state: &ControlState,
+    headers: &HeaderMap,
+    pairing_id: &str,
+    session: &str,
+    bytes: &[u8],
+) -> Result<InputIdempotencyGate, Response> {
+    let Some(value) = headers.headers.get("idempotency-key") else {
+        return Ok(InputIdempotencyGate::Disabled);
+    };
+    let key = match value.to_str() {
+        Ok(key) if super::idempotency::valid_key(key) => key,
+        _ => {
+            return Err(error_json(
+                StatusCode::BAD_REQUEST,
+                ControlErrorCode::BadRequest,
+                "Idempotency-Key must be 16-64 URL-safe characters",
+            ));
+        }
+    };
+    match state.input_idempotency.begin(
+        pairing_id,
+        session,
+        key,
+        super::idempotency::body_hash(bytes),
+    ) {
+        super::idempotency::Begin::Fresh => Ok(InputIdempotencyGate::Fresh(key.to_owned())),
+        super::idempotency::Begin::Replay => Ok(InputIdempotencyGate::Replay),
+        super::idempotency::Begin::Mismatch => Err(ControlError::Conflict(
+            "Idempotency-Key reused with a different body".into(),
+        )
+        .into_response()),
+        super::idempotency::Begin::InFlight => Err(ControlError::Conflict(
+            "a request with this Idempotency-Key is still in progress".into(),
+        )
+        .into_response()),
+    }
+}
+
 pub(super) async fn send_input(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -1203,6 +1250,15 @@ pub(super) async fn send_input(
             );
         }
     };
+    let pairing_id = ctx.pairing_id.clone();
+    let idempotency_key = match idempotency_gate(&state, &headers, &pairing_id, &s, &bytes) {
+        Ok(InputIdempotencyGate::Disabled) => None,
+        Ok(InputIdempotencyGate::Fresh(key)) => Some(key),
+        Ok(InputIdempotencyGate::Replay) => {
+            return axum::Json(json!({ "sent": true })).into_response();
+        }
+        Err(response) => return response,
+    };
     let sent = if ctx.lead_confined {
         // The bytes passed; the daemon still proves the session is a live
         // worker a Lead opened (and audits either way) before writing.
@@ -1215,8 +1271,18 @@ pub(super) async fn send_input(
         state.api.send_input(&s, bytes).await
     };
     match sent {
-        Ok(()) => axum::Json(json!({ "sent": true })).into_response(),
-        Err(e) => e.into_response(),
+        Ok(()) => {
+            if let Some(key) = idempotency_key.as_deref() {
+                state.input_idempotency.complete(&pairing_id, &s, key);
+            }
+            axum::Json(json!({ "sent": true })).into_response()
+        }
+        Err(e) => {
+            if let Some(key) = idempotency_key.as_deref() {
+                state.input_idempotency.abandon(&pairing_id, &s, key);
+            }
+            e.into_response()
+        }
     }
 }
 

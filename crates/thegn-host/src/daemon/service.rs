@@ -9148,6 +9148,7 @@ mod tests {
                 server_label: "test thegn".into(),
                 cors_origins: Vec::new(),
                 event_streams: Default::default(),
+                input_idempotency: Default::default(),
                 lead_listener: false,
                 lead_token_ttl_secs: 0,
             };
@@ -10717,6 +10718,7 @@ mod tests {
             server_label: "test thegn".into(),
             cors_origins: Vec::new(),
             event_streams: Default::default(),
+            input_idempotency: Default::default(),
             lead_listener: false,
             lead_token_ttl_secs: 0,
         }
@@ -11797,6 +11799,7 @@ mod tests {
             server_label: "test thegn".into(),
             cors_origins: Vec::new(),
             event_streams: Default::default(),
+            input_idempotency: Default::default(),
             lead_listener: false,
             lead_token_ttl_secs: 0,
         };
@@ -11934,6 +11937,7 @@ mod tests {
             server_label: "test thegn".into(),
             cors_origins: Vec::new(),
             event_streams: Default::default(),
+            input_idempotency: Default::default(),
             lead_listener: false,
             lead_token_ttl_secs: 0,
         };

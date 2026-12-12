@@ -33,6 +33,7 @@ pub mod grpc;
 pub mod http;
 pub mod http_ci;
 pub mod http_lead;
+pub mod idempotency;
 #[cfg(feature = "iroh")]
 pub mod iroh;
 pub mod open_fields;

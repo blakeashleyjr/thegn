@@ -1585,6 +1585,13 @@
       "changes": [
         "the-3072-tab-strip-overflow"
       ]
+    },
+    {
+      "issue": "THE-3192",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-session-input-idempotency"
+      ]
     }
   ]
 }

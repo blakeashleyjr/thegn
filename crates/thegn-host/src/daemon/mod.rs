@@ -1913,6 +1913,7 @@ async fn run(
     // feed so automation runs can publish without a service handle.
     lead_caps::feed::install_global(svc.events.clone());
 
+    let input_idempotency = thegn_svc::control::idempotency::InputIdempotency::default();
     let state = thegn_svc::control::http::ControlState {
         api: svc.clone(),
         store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
@@ -1924,6 +1925,7 @@ async fn run(
         // CORS is applied here (the allowlist rides the TCP listener below).
         cors_origins: Vec::new(),
         event_streams: Default::default(),
+        input_idempotency: input_idempotency.clone(),
         lead_listener: false,
         lead_token_ttl_secs: lead_token_ttl_secs(cfg),
     };
@@ -1986,6 +1988,7 @@ async fn run(
             // validation).
             cors_origins: cfg.serve.cors_origins.clone(),
             event_streams: Default::default(),
+            input_idempotency: input_idempotency.clone(),
             lead_listener: false,
             lead_token_ttl_secs: lead_token_ttl_secs(cfg),
         };
@@ -2105,6 +2108,7 @@ async fn run(
         server_label: format!("{} thegn {}", hostname(), env!("CARGO_PKG_VERSION")),
         cors_origins: Vec::new(),
         event_streams: Default::default(),
+        input_idempotency: input_idempotency.clone(),
         lead_listener: false,
         lead_token_ttl_secs: lead_token_ttl_secs(cfg),
     };

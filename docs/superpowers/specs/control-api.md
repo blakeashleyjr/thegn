@@ -186,6 +186,12 @@ and Surfaces are also test-checked against the capability catalog.
 
 <!-- END GENERATED ROUTES -->
 
+### Retrying sessions.input safely
+
+HTTP clients may send an `Idempotency-Key` header with `POST /v1/sessions/{s}/input`. The key must contain 16 to 64 URL-safe characters (`A-Z`, `a-z`, `0-9`, `_` or `-`); otherwise the request returns `400`. Keys are scoped to the pairing, session and key value. The daemon keeps at most 1,000 keys in memory for 10 minutes, dropping the oldest key when full; a daemon restart clears this cache. Local Unix peers share the `local` pairing key space.
+
+Repeating a key with the same decoded input bytes returns `{"sent":true}` without writing again. Reusing it with different bytes returns `409`, as does a duplicate while its first request is in progress. Failed sends are not remembered, so they can be retried. Requests without the header behave as before. This header is supported over HTTP only; gRPC, CLI and MCP clients do not send it.
+
 Browser automation is not part of v1: there is no browser provider or session
 lifecycle to navigate. Local preview discovery and the UI's external-browser
 open action remain product features, and `preview.fetch` remains the bounded
