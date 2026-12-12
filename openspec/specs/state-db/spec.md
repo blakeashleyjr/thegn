@@ -16,10 +16,15 @@ backend hints, keyed by host identity, effective sandbox config fingerprint,
 and runtime binary identity. Each hint SHALL contain only those identities,
 the backend label, a successful-proof timestamp, and a positive generation;
 it MUST NOT contain commands, environment values, or secrets. A hint SHALL
-expire after seven days. Reads SHALL treat absent, malformed, identity-mismatched,
-future-dated, and expired rows as cache misses. Writes SHALL use an atomic
-generation compare-and-update so an out-of-order writer cannot replace a newer
-proof. Database I/O for these records SHALL run off the host event loop.
+expire at seven days. Reads SHALL treat absent, malformed, identity-mismatched,
+future-dated, and expired rows as cache misses. A cache miss SHALL be
+refreshable with a compare-and-update that rejects a concurrent valid
+replacement. Proposed writes SHALL contain a proof newer than the expiry
+boundary and no later than the caller's current time. Generations SHALL remain
+unique across eviction and reinsertion within the database, and writes SHALL
+use an atomic generation compare-and-update so an out-of-order writer cannot
+replace a newer proof. Database I/O for these records SHALL run off the host
+event loop.
 
 #### Scenario: A valid hint survives a restart
 

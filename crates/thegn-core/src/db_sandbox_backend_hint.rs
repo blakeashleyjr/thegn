@@ -6,7 +6,7 @@
 //! from the host event loop.
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{OptionalExtension, params, types::Value};
+use rusqlite::{OptionalExtension, params, types::ValueRef};
 
 use crate::{db::Db, sandbox::Backend};
 
@@ -42,9 +42,12 @@ fn validate(hint: &SandboxBackendHint) -> Result<()> {
     Ok(())
 }
 
-fn text(value: Value, max_bytes: usize) -> Option<String> {
+fn text(value: ValueRef<'_>, max_bytes: usize) -> Option<String> {
     match value {
-        Value::Text(value) if valid_text(&value, max_bytes) => Some(value),
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .filter(|value| valid_text(value, max_bytes))
+            .map(str::to_owned),
         _ => None,
     }
 }
@@ -77,12 +80,18 @@ impl Db {
                 params![host_identity, config_fingerprint, binary_identity],
                 |row| {
                     Ok((
-                        row.get::<_, Value>(0)?,
-                        row.get::<_, Value>(1)?,
-                        row.get::<_, Value>(2)?,
-                        row.get::<_, Value>(3)?,
-                        row.get::<_, Value>(4)?,
-                        row.get::<_, Value>(5)?,
+                        text(row.get_ref(0)?, 256),
+                        text(row.get_ref(1)?, 128),
+                        text(row.get_ref(2)?, 256),
+                        text(row.get_ref(3)?, 32),
+                        match row.get_ref(4)? {
+                            ValueRef::Integer(value) => Some(value),
+                            _ => None,
+                        },
+                        match row.get_ref(5)? {
+                            ValueRef::Integer(value) => Some(value),
+                            _ => None,
+                        },
                     ))
                 },
             )
@@ -90,17 +99,12 @@ impl Db {
         let Some((host, config, binary, backend, succeeded_at, generation)) = raw else {
             return Ok(None);
         };
-        let (Some(host), Some(config), Some(binary), Some(backend)) = (
-            text(host, 256),
-            text(config, 128),
-            text(binary, 256),
-            text(backend, 32),
-        ) else {
+        let (Some(host), Some(config), Some(binary), Some(backend)) =
+            (host, config, binary, backend)
+        else {
             return Ok(None);
         };
-        let (Value::Integer(succeeded_at_ms), Value::Integer(generation)) =
-            (succeeded_at, generation)
-        else {
+        let (Some(succeeded_at_ms), Some(generation)) = (succeeded_at, generation) else {
             return Ok(None);
         };
         let Some(backend) = Backend::parse(&backend).filter(|parsed| parsed.label() == backend)
@@ -117,17 +121,29 @@ impl Db {
         };
         if validate(&hint).is_err()
             || hint.succeeded_at_ms > now_ms
-            || now_ms.saturating_sub(hint.succeeded_at_ms) > SANDBOX_BACKEND_HINT_TTL_MS
+            || hint.succeeded_at_ms <= now_ms.saturating_sub(SANDBOX_BACKEND_HINT_TTL_MS)
         {
             return Ok(None);
         }
         Ok(Some(hint))
     }
 
+    /// Return the next process-wide fence generation for a proposed hint.
+    /// The compare-and-update operation still arbitrates concurrent callers.
+    pub fn next_sandbox_backend_hint_generation(&self) -> Result<i64> {
+        self.conn()
+            .query_row(
+                "SELECT last_generation + 1 FROM sandbox_backend_hint_fence WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .context("read sandbox backend hint generation fence")
+    }
+
     /// Atomically publish a hint only if the matching row still has
-    /// expected_generation. For a missing or expired row, pass None; an
-    /// expired row can be replaced only by a higher generation. Out-of-order
-    /// writers therefore cannot overwrite a newer proof.
+    /// expected_generation. For a missing or cache-miss row, pass None; the
+    /// cache-miss row can be replaced only while it remains malformed, future,
+    /// or expired. Generations are globally fenced across row eviction.
     pub fn compare_and_update_sandbox_backend_hint(
         &self,
         expected_generation: Option<i64>,
@@ -136,6 +152,8 @@ impl Db {
     ) -> Result<bool> {
         validate(hint)?;
         if now_ms < 0
+            || hint.succeeded_at_ms > now_ms
+            || hint.succeeded_at_ms <= now_ms.saturating_sub(SANDBOX_BACKEND_HINT_TTL_MS)
             || expected_generation
                 .is_some_and(|generation| generation <= 0 || hint.generation <= generation)
         {
@@ -143,6 +161,14 @@ impl Db {
         }
         let changed = self
             .transaction_immediate(|db| {
+                let fence: i64 = db.conn().query_row(
+                    "SELECT last_generation FROM sandbox_backend_hint_fence WHERE id=1",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if hint.generation <= fence {
+                    return Ok(false);
+                }
                 let changed = if let Some(expected_generation) = expected_generation {
                     db.conn().execute(
                         "UPDATE sandbox_backend_hints
@@ -169,8 +195,14 @@ impl Db {
                      DO UPDATE SET backend=excluded.backend,
                        succeeded_at_ms=excluded.succeeded_at_ms,
                        generation=excluded.generation
-                     WHERE sandbox_backend_hints.succeeded_at_ms <= ?7
-                       AND excluded.generation > sandbox_backend_hints.generation",
+                     WHERE (typeof(sandbox_backend_hints.succeeded_at_ms) != 'integer'
+                         OR typeof(sandbox_backend_hints.generation) != 'integer'
+                         OR sandbox_backend_hints.generation <= 0
+                         OR sandbox_backend_hints.succeeded_at_ms <= ?7
+                         OR sandbox_backend_hints.succeeded_at_ms > ?8
+                         OR sandbox_backend_hints.backend NOT IN
+                           ('podman-rootless','podman-rootful','docker','smol','bwrap',
+                            'systemd','apple','wsl','appcontainer','jobobject','host'))",
                         params![
                             hint.host_identity,
                             hint.config_fingerprint,
@@ -179,10 +211,15 @@ impl Db {
                             hint.succeeded_at_ms,
                             hint.generation,
                             now_ms.saturating_sub(SANDBOX_BACKEND_HINT_TTL_MS),
+                            now_ms,
                         ],
                     )?
                 };
                 if changed == 1 {
+                    db.conn().execute(
+                        "UPDATE sandbox_backend_hint_fence SET last_generation=?1 WHERE id=1",
+                        [hint.generation],
+                    )?;
                     db.conn().execute(
                         "DELETE FROM sandbox_backend_hints WHERE rowid IN (
                        SELECT rowid FROM sandbox_backend_hints
@@ -227,8 +264,10 @@ mod tests {
         {
             let db = Db::open_at(&path).unwrap();
             assert!(put(&db, None, &expected));
+            assert_eq!(db.next_sandbox_backend_hint_generation().unwrap(), 2);
         }
         let db = Db::open_at(&path).unwrap();
+        assert_eq!(db.next_sandbox_backend_hint_generation().unwrap(), 2);
         assert_eq!(
             db.sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 10_001)
                 .unwrap(),
@@ -271,6 +310,24 @@ mod tests {
                 .unwrap(),
             None
         );
+        db.conn()
+            .execute(
+                "UPDATE sandbox_backend_hints SET backend=CAST(X'FF' AS TEXT)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            db.sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 10_001)
+                .unwrap(),
+            None
+        );
+        let refreshed = hint(Backend::Podman, 10_002, 2);
+        assert!(put(&db, None, &refreshed));
+        assert_eq!(
+            db.sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 10_003)
+                .unwrap(),
+            Some(refreshed)
+        );
     }
 
     #[test]
@@ -311,7 +368,7 @@ mod tests {
     fn the_hint_table_is_bounded() {
         let db = Db::open_memory().unwrap();
         for index in 0..(MAX_SANDBOX_BACKEND_HINTS + 3) {
-            let mut row = hint(Backend::Docker, 10_000 + index, 1);
+            let mut row = hint(Backend::Docker, 10_000 + index, index + 1);
             row.host_identity = format!("host-{index}");
             assert!(put(&db, None, &row));
         }
@@ -322,5 +379,121 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, MAX_SANDBOX_BACKEND_HINTS);
+    }
+
+    #[test]
+    fn misses_from_clock_rollback_and_expiry_can_be_refreshed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let row = hint(Backend::Docker, 10_000, 1);
+        {
+            let db = Db::open_at(&path).unwrap();
+            assert!(put(&db, None, &row));
+            assert_eq!(
+                db.sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 9_999)
+                    .unwrap(),
+                None
+            );
+            let rollback_refresh = hint(Backend::Podman, 9_999, 2);
+            assert!(put(&db, None, &rollback_refresh));
+        }
+        let db = Db::open_at(&path).unwrap();
+        let expired_refresh = hint(Backend::Bwrap, 10_000 + SANDBOX_BACKEND_HINT_TTL_MS, 3);
+        assert_eq!(
+            db.sandbox_backend_hint(
+                "host-id-a",
+                "config-fp-a",
+                "podman-id-a",
+                expired_refresh.succeeded_at_ms,
+            )
+            .unwrap(),
+            None
+        );
+        assert!(put(&db, None, &expired_refresh));
+        assert_eq!(
+            db.sandbox_backend_hint(
+                "host-id-a",
+                "config-fp-a",
+                "podman-id-a",
+                expired_refresh.succeeded_at_ms + 1,
+            )
+            .unwrap(),
+            Some(expired_refresh)
+        );
+    }
+
+    #[test]
+    fn exact_ttl_is_expired_and_rejected_proofs_preserve_the_incumbent() {
+        let db = Db::open_memory().unwrap();
+        let row = hint(Backend::Docker, 1_000, 1);
+        assert!(put(&db, None, &row));
+        assert_eq!(
+            db.sandbox_backend_hint(
+                "host-id-a",
+                "config-fp-a",
+                "podman-id-a",
+                1_000 + SANDBOX_BACKEND_HINT_TTL_MS,
+            )
+            .unwrap(),
+            None
+        );
+        let future = hint(Backend::Podman, 2_000, 2);
+        assert!(db
+            .compare_and_update_sandbox_backend_hint(Some(1), 1_999, &future)
+            .is_err());
+        assert_eq!(
+            db.sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 1_001)
+                .unwrap(),
+            Some(row)
+        );
+    }
+
+    #[test]
+    fn miss_refresh_does_not_replace_a_concurrent_valid_replacement() {
+        let db = Db::open_memory().unwrap();
+        let first = hint(Backend::Docker, 1_000, 1);
+        assert!(put(&db, None, &first));
+        db.conn()
+            .execute("UPDATE sandbox_backend_hints SET backend='unknown'", [])
+            .unwrap();
+        assert_eq!(
+            db.sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 1_001)
+                .unwrap(),
+            None
+        );
+        let replacement = hint(Backend::Podman, 1_002, 2);
+        assert!(put(&db, Some(1), &replacement));
+        let stale_refresh = hint(Backend::Bwrap, 1_003, 3);
+        assert!(!put(&db, None, &stale_refresh));
+        assert_eq!(
+            db.sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 1_004)
+                .unwrap(),
+            Some(replacement)
+        );
+    }
+
+    #[test]
+    fn generation_fence_survives_eviction_and_reinsertion() {
+        let db = Db::open_memory().unwrap();
+        let first = hint(Backend::Docker, 10_000, 1);
+        assert!(put(&db, None, &first));
+        let second = hint(Backend::Podman, 10_001, 2);
+        assert!(put(&db, Some(1), &second));
+        for generation in 3..=(MAX_SANDBOX_BACKEND_HINTS + 3) {
+            let mut other = hint(Backend::Docker, 10_000 + generation, generation);
+            other.host_identity = format!("other-{generation}");
+            assert!(put(&db, None, &other));
+        }
+        let stale = hint(Backend::Docker, 10_000, MAX_SANDBOX_BACKEND_HINTS + 5);
+        let reused_generation = hint(Backend::Bwrap, 20_000, 1);
+        assert!(!put(&db, None, &reused_generation));
+        let reinserted = hint(Backend::Bwrap, 20_000, MAX_SANDBOX_BACKEND_HINTS + 4);
+        assert!(put(&db, None, &reinserted));
+        assert!(!put(&db, Some(1), &stale));
+        assert_eq!(
+            db.sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 20_001)
+                .unwrap(),
+            Some(reinserted)
+        );
     }
 }

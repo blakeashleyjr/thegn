@@ -3079,6 +3079,69 @@ pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
         [],
         |_| Ok(()),
     )?;
+    let mut has_primary_key = false;
+    for (index_name, origin) in {
+        let mut statement = conn.prepare(
+            "SELECT name, origin FROM pragma_index_list('sandbox_backend_hints') ORDER BY seq",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    } {
+        if origin != "pk" {
+            continue;
+        }
+        let columns = {
+            let mut statement =
+                conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
+            let rows = statement.query_map([index_name], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if columns
+            == vec![
+                "host_identity".to_string(),
+                "config_fingerprint".to_string(),
+                "binary_identity".to_string(),
+            ]
+        {
+            has_primary_key = true;
+            break;
+        }
+    }
+    if !has_primary_key {
+        bail!("schema v125 sandbox_backend_hints is missing its composite primary key");
+    }
+    Ok(())
+}
+
+/// v126: retain the global sandbox hint generation fence after bounded-row
+/// eviction.
+pub(crate) fn migrate_v126(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sandbox_backend_hint_fence (
+           id INTEGER PRIMARY KEY CHECK(id=1),
+           last_generation INTEGER NOT NULL CHECK(last_generation >= 0)
+         );
+         INSERT OR IGNORE INTO sandbox_backend_hint_fence (id, last_generation)
+           SELECT 1, COALESCE(MAX(generation), 0) FROM sandbox_backend_hints;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v126_schema(conn: &Connection) -> Result<()> {
+    let generation: i64 = conn
+        .query_row(
+            "SELECT last_generation FROM sandbox_backend_hint_fence WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("schema v126 sandbox backend hint fence is unusable ({error})")
+        })?;
+    if generation < 0 {
+        bail!("schema v126 sandbox backend hint fence has a negative generation");
+    }
     Ok(())
 }
 
