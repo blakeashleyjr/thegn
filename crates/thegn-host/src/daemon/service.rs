@@ -3225,10 +3225,7 @@ impl ControlApi for DaemonService {
         })
     }
 
-    fn session_facts<'a>(
-        &'a self,
-        session: &'a str,
-    ) -> BoxFuture<'a, ControlResult<SessionFacts>> {
+    fn session_facts<'a>(&'a self, session: &'a str) -> BoxFuture<'a, ControlResult<SessionFacts>> {
         Box::pin(async move {
             // During teardown an id may briefly exist in both maps; the live
             // entry is the fresher answer.
@@ -3243,11 +3240,13 @@ impl ControlApi for DaemonService {
                 None => {
                     let tombs = self.tombs.lock().await;
                     match tombs.get(session, now_ms()) {
-                        Some(tomb) => (
-                            tomb.meta.worktree.clone(),
-                            tomb.meta.program.clone(),
-                            false,
-                        ),
+                        Some(tomb) => {
+                            (
+                                tomb.meta.worktree.clone(),
+                                tomb.meta.program.clone(),
+                                false,
+                            )
+                        }
                         None => return Err(Self::not_found(session)),
                     }
                 }

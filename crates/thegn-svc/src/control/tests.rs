@@ -4444,8 +4444,11 @@ async fn default_session_facts_fails_closed() {
         calls: std::sync::atomic::AtomicUsize::new(0),
     };
     let err = api.session_facts("s1").await.unwrap_err();
-    assert!(matches!(&err, super::ControlError::FailedPrecondition(_)));
-    assert!(err.to_string().contains("session facts unavailable"));
+    assert!(matches!(
+        &err,
+        super::ControlError::FailedPrecondition(message)
+            if message == "session facts unavailable"
+    ));
 }
 
 /// `dispatches.put` from the Lead may record a row but never bind a session.
