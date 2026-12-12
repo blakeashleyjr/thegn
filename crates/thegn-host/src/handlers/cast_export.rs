@@ -43,10 +43,28 @@ pub(crate) fn export_recording(
         Ok(file) => file,
         Err(e) => return format!("Export failed: {e}"),
     };
-    match rec.export_cast(BufWriter::new(file)) {
+    match write_or_remove(&path, file, |out| rec.export_cast(out)) {
         Ok(span_ms) => export_message(span_ms, rec.history_truncated(), &path),
         Err(e) => format!("Export failed: {e}"),
     }
+}
+
+/// Run `write` into the freshly created export file, deleting the file when the
+/// write fails: a failed export must not leave a truncated `.cast` behind that
+/// looks like a finished recording (and piles up on every retry, e.g. on a
+/// full disk).
+fn write_or_remove(
+    path: &Path,
+    file: std::fs::File,
+    write: impl FnOnce(BufWriter<std::fs::File>) -> std::io::Result<u64>,
+) -> std::io::Result<u64> {
+    let result = write(BufWriter::new(file));
+    if result.is_err()
+        && let Err(error) = std::fs::remove_file(path)
+    {
+        tracing::debug!(target: "thegn::replay", %error, path = %path.display(), "could not remove partial cast export");
+    }
+    result
 }
 
 fn export_message(span_ms: u64, truncated: bool, path: &Path) -> String {
@@ -113,7 +131,7 @@ fn fmt_span(ms: u64) -> String {
 mod tests {
     use std::time::Duration;
 
-    use super::{create_export_file, export_message, fmt_span};
+    use super::{create_export_file, export_message, fmt_span, write_or_remove};
     use crate::replay::Recording;
     use thegn_core::config::ReplayConfig;
 
@@ -157,6 +175,31 @@ mod tests {
             )
             .contains("partial history")
         );
+    }
+
+    /// Regression: a write error mid-export left a truncated `.cast` file in
+    /// the recordings dir that looked like a finished export.
+    #[test]
+    fn failed_export_removes_the_partial_file() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let (path, file) = create_export_file(dir.path(), 3).unwrap();
+        let result = write_or_remove(&path, file, |mut out| {
+            out.write_all(b"{\"version\": 2}\n")?;
+            out.flush()?;
+            Err(std::io::Error::other("disk full"))
+        });
+        assert!(result.is_err());
+        assert!(!path.exists(), "partial export must be removed");
+
+        let (path, file) = create_export_file(dir.path(), 3).unwrap();
+        let result = write_or_remove(&path, file, |mut out| {
+            out.write_all(b"ok\n")?;
+            out.flush()?;
+            Ok(5)
+        });
+        assert_eq!(result.unwrap(), 5);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ok\n");
     }
 
     #[test]

@@ -201,7 +201,8 @@ pub(crate) fn rollup(model: &FrameModel) -> AttentionRollup<'_> {
 /// other-repo rows are painted in the same popup that binds `a`, so a clear-all
 /// that skipped them reported success and left them on screen. Exclusion is a
 /// property of the display, not of the ack, and these are separate functions so
-/// the two can't be confused again. (`Alt a` cycles over this set too.)
+/// the two can't be confused again. (`Alt a` cycles over the in-scope part of
+/// this set.)
 pub(crate) fn needs_user_for_ack(model: &FrameModel) -> Vec<(String, AttentionScore)> {
     let status = &model.sidebar_status;
     ordered_by_rank(
@@ -230,8 +231,14 @@ pub(crate) fn next_target(
     // The ring must *include* the active worktree (when it needs you) so the
     // cursor has a position to advance from — `needs_user_ordered` hides the
     // active tab for display, and cycling over that list always restarted at
-    // its head (two worktrees ping-ponged; a third was unreachable).
-    let ring = needs_user_for_ack(model);
+    // its head (two worktrees ping-ponged; a third was unreachable). The ack
+    // set is unscoped (clear-all covers "Other repos" too), so narrow it back
+    // to the repo scope here: `Alt a` must not hop into a sibling repo.
+    let status = &model.sidebar_status;
+    let ring: Vec<_> = needs_user_for_ack(model)
+        .into_iter()
+        .filter(|(p, _)| in_scope(status, p))
+        .collect();
     let active_path = session.active_group().map(|g| g.path.clone());
     let start = attention::next_attention(&ring, active_path.as_deref())?.to_string();
     let start_ix = ring.iter().position(|(p, _)| p == &start)?;
@@ -705,6 +712,57 @@ mod tests {
             vec!["/wt/c", "/wt/d", "/wt/b"],
             "three jumps from b must visit c, d, then wrap to b"
         );
+    }
+
+    /// Regression: `Alt a` is scoped to the active repo (docs/help/bars.md
+    /// "Scope: this repo by default"). It used to cycle over the unscoped ack
+    /// set and jump straight into a sibling repo's worktree.
+    #[test]
+    fn next_target_stays_in_the_active_repo() {
+        use crate::session::{GroupKind, Session, WorktreeGroup};
+        use crate::sidebar::{RowKind, RowTarget, SidebarRow};
+
+        let mut model = two_repo_model();
+        // `/wt/mine2` is in scope and needs you; `/wt/theirs` (rank 1) is not.
+        model
+            .sidebar_status
+            .attention
+            .insert("/wt/mine2".into(), score(AttentionTier::Waiting));
+        model
+            .sidebar_status
+            .attention_ranks
+            .insert("/wt/mine2".into(), 2);
+        model
+            .sidebar_status
+            .repo_scope
+            .as_mut()
+            .unwrap()
+            .insert("/wt/mine2".into());
+        let mut session = Session::default();
+        for (i, p) in ["/wt/mine", "/wt/theirs", "/wt/mine2"].iter().enumerate() {
+            model.sidebar_rows.push(SidebarRow {
+                folder_gone: false,
+                worktree_path: Some((*p).into()),
+                tab_target: Some(RowTarget::Tab(i, 0)),
+                ..SidebarRow::base(RowKind::Worktree, 1, &p[4..], "app")
+            });
+            session
+                .worktrees
+                .push(WorktreeGroup::new(&p[4..], GroupKind::Branch, p));
+        }
+        session.active = 0;
+        let (target, _) = next_target(&model, &session).expect("an in-scope target");
+        assert_eq!(target, RowTarget::Tab(2, 0), "skips the sibling repo");
+
+        // Nothing in scope but the active worktree: no jump (the caller then
+        // reports the "elsewhere" count instead).
+        model.sidebar_status.attention.remove("/wt/mine2");
+        assert!(next_target(&model, &session).is_none());
+
+        // Widened (`repo_scope: None`): the sibling repo is reachable again.
+        model.sidebar_status.repo_scope = None;
+        let (target, _) = next_target(&model, &session).expect("widened target");
+        assert_eq!(target, RowTarget::Tab(1, 0));
     }
 
     #[test]
