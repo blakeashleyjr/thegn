@@ -774,6 +774,9 @@ than blind-cycling.
 
 - **WHEN** the user presses F2 on a non-home worktree row
 - **THEN** the rename prompt opens seeded with the current branch name
+- **AND** when a completed move arrives after the user switches workspaces,
+  the registry is re-keyed from the old path to the new path even though the
+  worktree is no longer in the live session
 
 ### Requirement: The sidebar documents itself
 

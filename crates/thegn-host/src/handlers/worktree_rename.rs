@@ -318,9 +318,14 @@ fn apply_with(
     // background reaps/prunes may have shifted indices while the modal was open.
     let Some(g) = session.worktrees.iter_mut().find(|g| g.path == old_path) else {
         // Git already moved the branch and checkout; leaving the registry row
-        // keyed at the old path would orphan it (and its position, folder and
-        // merge history) the next time the workspace is loaded.
-        if let Some((slug, _)) = crate::sidebar::split_tab(&old_tab) {
+        // keyed at the old path would orphan its position and folder when the
+        // workspace is loaded again.
+        // A same-name rename succeeds with the old path, so there is no move
+        // to persist. In particular, rename_worktree's cleanup would retire
+        // historical merge-queue events when this worktree has no queue row.
+        if old_path != new_path_s
+            && let Some((slug, _)) = crate::sidebar::split_tab(&old_tab)
+        {
             queue_rename(RegistryRename {
                 old_path,
                 new_path: new_path_s,
@@ -340,12 +345,14 @@ fn apply_with(
     if region_last_w.as_deref() == Some(old_name.as_str()) {
         *region_last_w = Some(tab.clone());
     }
-    queue_rename(RegistryRename {
-        old_path,
-        new_path: new_path_s,
-        tab,
-        want: want.clone(),
-    });
+    if old_path != new_path_s {
+        queue_rename(RegistryRename {
+            old_path,
+            new_path: new_path_s,
+            tab,
+            want: want.clone(),
+        });
+    }
     format!("Renamed to {want}")
 }
 
@@ -596,6 +603,25 @@ mod tests {
         assert_eq!(request.tab, "repo/x");
         assert_eq!(request.want, "x");
         assert_eq!(session.worktrees[0].name, "repo/main", "session untouched");
+    }
+
+    #[test]
+    fn apply_skips_registry_write_for_same_path_when_group_gone() {
+        let mut session = Session {
+            worktrees: vec![group("repo/main", "/wt/main")],
+            ..Default::default()
+        };
+        let done = RenameDone {
+            old_path: "/wt/vanished".into(),
+            old_tab: "repo/vanished".into(),
+            want: "vanished".into(),
+            result: Ok(std::path::PathBuf::from("/wt/vanished")),
+        };
+        let mut bookmark = None;
+        let mut queued = false;
+        let status = apply_with(&mut session, &mut bookmark, done, |_| queued = true);
+        assert!(status.contains("no longer in session"), "got: {status}");
+        assert!(!queued, "same-path completion must not queue a registry write");
     }
 
     #[test]
