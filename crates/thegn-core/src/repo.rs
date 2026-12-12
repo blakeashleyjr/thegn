@@ -87,17 +87,34 @@ pub fn toplevel_checked(dir: &Path) -> Result<PathBuf, String> {
         &crate::git_run::GitPolicy::read(Duration::from_secs(60)),
         &cancel,
     );
-    let text = output
-        .into_text()
-        .map_err(|error| format!("could not read git toplevel in {}: {error}", dir.display()))?;
-    let text = text.trim();
-    if text.is_empty() {
-        return Err(format!(
+    let bytes = match output {
+        crate::git_run::GitOutcome::Ok(bytes) => bytes,
+        other => {
+            return Err(format!(
+                "could not read git toplevel in {}: {other}",
+                dir.display()
+            ));
+        }
+    };
+    git_path_line(&bytes).ok_or_else(|| {
+        format!(
             "could not read git toplevel in {}: Git returned empty output",
             dir.display()
-        ));
+        )
+    })
+}
+
+/// One path Git printed on a line of its own, kept byte-exact: only the line
+/// terminator is removed, so a non-UTF-8 name or one with trailing spaces
+/// survives. `None` for an empty line.
+fn git_path_line(output: &[u8]) -> Option<PathBuf> {
+    let mut end = output.len();
+    while end > 0 && matches!(output[end - 1], b'\n' | b'\r') {
+        end -= 1;
     }
-    Ok(PathBuf::from(text))
+    (end > 0)
+        .then(|| util::path_from_git_bytes(&output[..end]))
+        .flatten()
 }
 
 /// The worktree root owning `cwd` — the "connect to root" resolver: from any
@@ -148,11 +165,9 @@ fn main_worktree_checked(dir: &Path) -> (Option<PathBuf>, bool) {
     if !out.status.success() {
         return (None, true);
     }
-    let common = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if common.is_empty() {
+    let Some(common) = git_path_line(&out.stdout) else {
         return (None, true);
-    }
-    let common = PathBuf::from(common);
+    };
     // Normal repo: ".../.git" -> parent is the main worktree.
     // Bare repo: the common dir is the repo itself.
     let root = if common.file_name().map(|n| n == ".git").unwrap_or(false) {
@@ -722,6 +737,29 @@ mod tests {
                 .success(),
             "git {args:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_probes_keep_non_utf8_and_trailing_space_paths_exact() {
+        use std::os::unix::ffi::OsStrExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(scratch.path()).unwrap();
+        for name in [&b"repo-\xff"[..], b"repo "] {
+            let repo = base.join(std::ffi::OsStr::from_bytes(name));
+            std::fs::create_dir(&repo).unwrap();
+            git_ok(&repo, &["init", "-q"]);
+            let nested = repo.join("sub");
+            std::fs::create_dir(&nested).unwrap();
+            assert_eq!(toplevel_checked(&nested).unwrap(), repo, "{name:?}");
+            assert_eq!(
+                main_worktree_uncached(&nested),
+                Some(repo.clone()),
+                "{name:?}"
+            );
+        }
+        assert_eq!(git_path_line(b"\n"), None);
+        assert_eq!(git_path_line(b"/a b \r\n"), Some(PathBuf::from("/a b ")));
     }
 
     #[test]
