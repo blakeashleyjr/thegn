@@ -175,9 +175,13 @@
         {
           "issue": "THE-2874",
           "project": "Thegn hosted execution — pools and recovery"
+        },
+        {
+          "issue": "THE-2876",
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
-      "summary": "Substrate-free agent-only worker model, routing limits, and transport refusal contract."
+      "summary": "Substrate-free worker contract, routing and placement, plus THE-2876's untrusted output, credential, egress, and approval security boundaries."
     },
     {
       "change": "add-command-authority",

@@ -1740,8 +1740,14 @@ mod tests {
     #[test]
     fn workers_approve_never_reaches_mcp_or_plugin() {
         if let Some(approval) = lookup("workers.approve") {
-            assert!(!approval.surfaces.contains(Surface::Mcp));
-            assert!(!approval.surfaces.contains(Surface::Plugin));
+            assert_eq!(scope_of(approval), Scope::Admin);
+            for surface in approval.surfaces.iter() {
+                assert!(
+                    matches!(surface, Surface::Http | Surface::Grpc | Surface::Cli),
+                    "workers.approve has non-operator surface {}",
+                    surface.as_str()
+                );
+            }
             assert!(
                 approval.surfaces.contains(Surface::Http)
                     || approval.surfaces.contains(Surface::Cli)
