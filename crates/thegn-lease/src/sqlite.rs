@@ -848,7 +848,7 @@ mod tests {
 
     #[test]
     fn commit_fail_and_reap_read_clock_after_writer_lock() {
-        for op in 0..2 {
+        for op in 0..3 {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("queue.db");
             let now = Arc::new(AtomicU64::new(1));
@@ -858,37 +858,47 @@ mod tests {
             drop(seeded);
 
             let blocker = Connection::open(&path).unwrap();
-            blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
-            let (clock_tx, clock_rx) = mpsc::channel();
-            let barrier = Arc::new(std::sync::Barrier::new(2));
-            let worker = {
-                let path = path.clone();
+            let mut worker_store = {
                 let now = now.clone();
-                let barrier = barrier.clone();
+                CommandQueue::open_with_clock(&path, move || now.load(Ordering::SeqCst)).unwrap()
+            };
+            let (busy_tx, busy_rx) = mpsc::channel();
+            worker_store
+                .conn
+                .busy_handler(Some(move |_| {
+                    busy_tx.send(()).unwrap();
+                    true
+                }))
+                .unwrap();
+            blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            let worker = {
                 thread::spawn(move || {
-                    let mut store = CommandQueue::open_with_clock(&path, move || {
-                        let value = now.load(Ordering::SeqCst);
-                        clock_tx.send(()).unwrap();
-                        value
-                    })
-                    .unwrap();
-                    barrier.wait();
                     if op == 0 {
-                        store.commit(&attempt, "fp", "receipt").map(|_| ())
+                        worker_store.commit(&attempt, "fp", "receipt").map(|_| 0)
+                    } else if op == 1 {
+                        worker_store.fail(&attempt, "boom", false).map(|_| 0)
                     } else {
-                        store.fail(&attempt, "boom", false)
+                        worker_store.reap_expired()
                     }
                 })
             };
-            barrier.wait();
-            assert!(
-                clock_rx
-                    .recv_timeout(std::time::Duration::from_millis(50))
-                    .is_err()
-            );
+            busy_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("worker must reach SQLite's busy handler before the clock advances");
             now.store(11, Ordering::SeqCst);
             blocker.execute_batch("COMMIT;").unwrap();
-            assert!(matches!(worker.join().unwrap(), Err(QueueError::Fenced)));
+            let result = worker.join().unwrap();
+            if op == 2 {
+                assert_eq!(result.unwrap(), 1);
+                let queue = queue(&path, now.clone());
+                let events = queue.pending_outbox(10).unwrap();
+                assert_eq!(events.len(), 1);
+                let event = &events[0];
+                assert_eq!(event.kind, "expired");
+                assert_eq!(event.run_id, "run");
+            } else {
+                assert!(matches!(result, Err(QueueError::Fenced)));
+            }
         }
     }
 
