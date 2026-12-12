@@ -527,6 +527,7 @@ fn track_runaways(
 /// here (the elapsed window, the CPU threshold, the `/proc` scan); the decision
 /// lives in `activity_step::step`.
 fn poll(snap: &mut Snapshot, managed: &[ManagedWorktree], inputs: &PollInputs, now: f64) {
+    let clock_rolled_back = now < snap.polled_at;
     // Longest-prefix targets so a worktree nested under its repo root
     // (worktree_mode = "in_repo") wins over the home tab.
     let mut targets: Vec<(PathBuf, String)> = managed
@@ -568,6 +569,11 @@ fn poll(snap: &mut Snapshot, managed: &[ManagedWorktree], inputs: &PollInputs, n
             busy_since: None,
         });
         e.tab = w.tab.clone(); // tab renames follow the caller
+        if clock_rolled_back && e.state == "active" {
+            // A pending quiet grace belongs to the old wall-clock timeline.
+            // Reopen it on this poll so the old timestamp cannot delay red.
+            e.quiet_since = None;
+        }
 
         // A first sighting (or first-ever poll) records a baseline; deltas only
         // mean something from the second reading on.
@@ -1104,28 +1110,42 @@ mod tests {
             tab: "t".into(),
         }];
         poll_and_save_at(&path, &wt, 5000.0);
-        // Clock stepped back an hour: the poll must still run and persist.
+        // Seed an active worktree whose quiet streak began just before its last
+        // poll, then move the clock behind that streak's start.
+        let mut snap = load(&path);
+        let entry = snap.worktrees.get_mut("/wt/clockback").unwrap();
+        entry.state = "active".into();
+        entry.quiet_since = Some(4999.0);
+        save(&path, &snap);
+
+        // Clock stepped back an hour: polling runs and starts a new grace.
         poll_and_save_at(&path, &wt, 1400.0);
-        assert_eq!(load(&path).polled_at, 1400.0);
+        let snap = load(&path);
+        assert_eq!(snap.polled_at, 1400.0);
+        assert_eq!(snap.worktrees["/wt/clockback"].state, "active");
+        assert_eq!(snap.worktrees["/wt/clockback"].quiet_since, Some(1400.0));
+
+        // The confirming quiet poll reaches waiting after the new grace elapses.
+        poll_and_save_at(&path, &wt, 1408.0);
+        assert_eq!(load(&path).worktrees["/wt/clockback"].state, "waiting");
         let _ = std::fs::remove_file(&path); // best-effort: test cleanup
     }
 
     #[test]
     fn failed_rename_does_not_leak_the_tmp_file() {
-        let dir = std::env::temp_dir().join(format!("tg-act-leak-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         // A non-empty directory at the target makes rename fail.
-        let target = dir.join("activity.json");
+        let target = dir.path().join("activity.json");
         std::fs::create_dir_all(target.join("x")).unwrap();
         save(&target, &Snapshot::default());
-        let leaked: Vec<_> = std::fs::read_dir(&dir)
+        let leaked: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
-            .flatten()
+            .collect::<std::io::Result<Vec<_>>>()
+            .unwrap()
+            .into_iter()
             .filter(|e| e.file_name() != "activity.json")
             .collect();
         assert!(leaked.is_empty(), "tmp leaked: {leaked:?}");
-        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup
     }
 
     #[test]

@@ -85,9 +85,9 @@ pub struct Marks {
     /// `"none" | "active" | "waiting" | "read"` (plus legacy/unknown strings,
     /// which are treated as `"none"`).
     pub state: String,
-    /// When the current *quiet* streak began; `None` while busy.
+    /// When quiet began, or the waiting-since stamp retained by a red state.
     pub quiet_since: Option<f64>,
-    /// When the current *busy* streak began; `None` while quiet.
+    /// When a possible resume's current busy streak began; `None` while quiet.
     pub busy_since: Option<f64>,
     /// Last step at which this worktree was observed busy.
     pub last_active_at: Option<f64>,
