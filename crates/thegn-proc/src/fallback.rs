@@ -208,6 +208,13 @@ fn resume_initial_thread(pid: u32) -> io::Result<()> {
 enum Message {
     Bytes(Which, Vec<u8>),
     Eof(Which),
+    ReadError(Which),
+}
+
+#[derive(Default)]
+struct ReaderCompletion {
+    stdout_failed: bool,
+    stderr_failed: bool,
 }
 
 fn reader<R: Read + Send + 'static>(mut pipe: R, which: Which, tx: SyncSender<Message>) {
@@ -230,9 +237,7 @@ fn reader<R: Read + Send + 'static>(mut pipe: R, which: Which, tx: SyncSender<Me
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => {
-                if tx.send(Message::Eof(which)).is_err() {
-                    break;
-                }
+                drop(tx.send(Message::ReadError(which)));
                 break;
             }
         }
@@ -293,6 +298,7 @@ fn append(capture: &mut Capture, stream: Stream, bytes: &[u8]) -> bool {
 fn drain(
     rx: &Receiver<Message>,
     run: &mut Run,
+    completion: &mut ReaderCompletion,
     limits: &Limits,
     consume: &mut dyn FnMut(Which, &[u8]),
 ) -> Option<Which> {
@@ -314,16 +320,20 @@ fn drain(
                 Which::Stdout => run.stdout.eof = true,
                 Which::Stderr => run.stderr.eof = true,
             },
+            Ok(Message::ReadError(which)) => match which {
+                Which::Stdout => completion.stdout_failed = true,
+                Which::Stderr => completion.stderr_failed = true,
+            },
             Err(mpsc::TryRecvError::Empty) => return None,
             Err(mpsc::TryRecvError::Disconnected) => return None,
         }
     }
 }
 
-/// Whether both piped streams are finished (EOF seen, or never piped).
-fn streams_done(run: &Run, limits: &Limits) -> bool {
-    (run.stdout.eof || matches!(limits.stdout, Stream::Null))
-        && (run.stderr.eof || matches!(limits.stderr, Stream::Null))
+/// Whether both piped streams reached EOF or a terminal read error, or were never piped.
+fn streams_done(run: &Run, completion: &ReaderCompletion, limits: &Limits) -> bool {
+    (run.stdout.eof || completion.stdout_failed || matches!(limits.stdout, Stream::Null))
+        && (run.stderr.eof || completion.stderr_failed || matches!(limits.stderr, Stream::Null))
 }
 
 /// The group state a `LeaderExit::Detach` run reports once the leader exited on its own and the
@@ -546,13 +556,14 @@ fn run_inner(
         containment: active_containment(),
         idle_expired: false,
     };
+    let mut completion = ReaderCompletion::default();
     let mut status = None;
     let mut leader_exit_at: Option<Instant> = None;
     // Idle-output clock: starts at spawn, reset by every chunk read before the leader exits.
     let mut last_output = start;
     loop {
         let before = run.stdout.total.saturating_add(run.stderr.total);
-        if let Some(which) = drain(&rx, &mut run, limits, consume) {
+        if let Some(which) = drain(&rx, &mut run, &mut completion, limits, consume) {
             run.end = End::OutputLimit(which);
             break;
         }
@@ -564,7 +575,7 @@ fn run_inner(
             run.end = End::LeaderExited;
             if limits.leader_exit == LeaderExit::Detach {
                 // Detach: the leader's exit ends the run; the reader grace below bounds the wait
-                // for EOF and nothing is signalled.
+                // for stream completion and nothing is signalled.
                 let detached = group.detach();
                 run.group = if group.is_empty() {
                     GroupState::Drained
@@ -586,7 +597,7 @@ fn run_inner(
             {
                 break;
             }
-            if streams_done(&run, limits) && group.is_empty() {
+            if streams_done(&run, &completion, limits) && group.is_empty() {
                 break;
             }
         } else if cancel.load(Ordering::Acquire) {
@@ -691,20 +702,20 @@ fn run_inner(
         };
     }
     let grace = Instant::now();
-    while !streams_done(&run, limits) && grace.elapsed() < limits.reader_grace {
-        if let Some(which) = drain(&rx, &mut run, limits, consume) {
+    while !streams_done(&run, &completion, limits) && grace.elapsed() < limits.reader_grace {
+        if let Some(which) = drain(&rx, &mut run, &mut completion, limits, consume) {
             run.end = End::OutputLimit(which);
         }
         thread::sleep(POLL_INTERVAL);
     }
-    if let Some(which) = drain(&rx, &mut run, limits, consume) {
+    if let Some(which) = drain(&rx, &mut run, &mut completion, limits, consume) {
         run.end = End::OutputLimit(which);
     }
     if limits.leader_exit == LeaderExit::Detach
         && run.leader_exited_first
         && matches!(run.group, GroupState::Drained)
     {
-        run.group = detached_group(streams_done(&run, limits));
+        run.group = detached_group(streams_done(&run, &completion, limits));
     }
     // A reader-grace OutputLimit overrides the end; the flag only ever accompanies TimedOut.
     run.idle_expired = run.idle_expired && matches!(&run.end, End::TimedOut);
@@ -871,19 +882,59 @@ mod tests {
     }
 
     #[test]
-    fn reader_reports_terminal_message_after_non_interrupted_read_error() {
-        struct FailingReader;
+    fn reader_error_finishes_stream_without_marking_eof() {
+        struct FailingReader {
+            reads: usize,
+        }
 
         impl Read for FailingReader {
-            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::other("injected read failure"))
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                if self.reads == 1 {
+                    buf[0] = b'x';
+                    Ok(1)
+                } else {
+                    Err(io::Error::other("injected read failure"))
+                }
             }
         }
 
-        let (tx, rx) = mpsc::sync_channel(1);
-        reader(FailingReader, Which::Stdout, tx);
+        let (tx, rx) = mpsc::sync_channel(3);
+        reader(FailingReader { reads: 0 }, Which::Stdout, tx.clone());
 
-        assert!(matches!(rx.try_recv(), Ok(Message::Eof(Which::Stdout))));
+        let limits = Limits {
+            stdout: Stream::Tail { cap: 8 },
+            stderr: Stream::Tail { cap: 8 },
+            ..Limits::silent(Duration::from_secs(1))
+        };
+        let mut run = Run {
+            end: End::LeaderExited,
+            group: GroupState::Drained,
+            leader: Leader::NotSpawned,
+            leader_exited_first: false,
+            stdout: Capture::default(),
+            stderr: Capture::default(),
+            containment: Containment::DirectChildOnly,
+            idle_expired: false,
+        };
+        let mut completion = ReaderCompletion::default();
+        let mut consume = |_, _| {};
+        assert_eq!(
+            drain(&rx, &mut run, &mut completion, &limits, &mut consume),
+            None
+        );
+
+        assert_eq!(run.stdout.bytes, b"x");
+        assert!(!run.stdout.eof);
+        assert!(completion.stdout_failed);
+        assert!(!streams_done(&run, &completion, &limits));
+
+        assert!(tx.send(Message::Eof(Which::Stderr)).is_ok());
+        assert_eq!(
+            drain(&rx, &mut run, &mut completion, &limits, &mut consume),
+            None
+        );
+        assert!(streams_done(&run, &completion, &limits));
     }
 
     #[test]
