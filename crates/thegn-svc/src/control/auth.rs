@@ -163,6 +163,12 @@ pub fn verify(store: &dyn ControlStore, token: &str, now_ms: i64) -> Option<Auth
         return None; // a pairing code is not a bearer credential
     }
     let row = store.pairing_for_auth(&parts.id, now_ms).ok()??;
+    // Older redeemed rows may predate the redeem-time reserved-label check.
+    // Host-minted credentials have no pairing parent, so preserve their
+    // reserved labels while refusing labels claimed through pairing codes.
+    if row.parent_id.is_some() && is_host_reserved_label(&row.label) {
+        return None;
+    }
     if !ct_eq(&row.token_hash, &hash_secret(&parts.secret)) {
         return None;
     }
@@ -172,6 +178,11 @@ pub fn verify(store: &dyn ControlStore, token: &str, now_ms: i64) -> Option<Auth
         label: row.label,
         scopes: ScopeSet::parse(&row.scope),
     })
+}
+
+pub(super) fn is_host_reserved_label(label: &str) -> bool {
+    thegn_core::lead_confine::is_lead_label(label)
+        || label.starts_with(thegn_core::control::ROUTE_TO_HOST_TOKEN_LABEL_PREFIX)
 }
 
 /// The Lead token's sliding refresh (b155): when a Lead-confined token is
@@ -516,6 +527,61 @@ mod tests {
         assert!(verified("phone").on_listener(true).lead_confined);
         assert!(verified("lead:g/0").on_listener(false).lead_confined);
         assert!(!AuthCtx::local_admin().lead_confined);
+    }
+
+    #[test]
+    fn verify_rejects_legacy_paired_reserved_labels_only() {
+        let db = Db::open_memory().unwrap();
+        let parent_id = "old-pairing-code";
+
+        for label in ["lead", "route-to-host:{\"worktree\":\"/w\"}"] {
+            let legacy = mint(
+                TokenKind::Control,
+                ScopeSet::parse("read"),
+                label,
+                Some(parent_id),
+                None,
+                1_000,
+            );
+            db.put_pairing(&legacy.row).unwrap();
+            assert!(verify(&db, &legacy.token, 2_000).is_none(), "{label}");
+        }
+
+        let host_lead = mint(
+            TokenKind::Control,
+            ScopeSet::parse("read"),
+            "lead:host-minted",
+            None,
+            None,
+            1_000,
+        );
+        db.put_pairing(&host_lead.row).unwrap();
+        assert!(verify(&db, &host_lead.token, 2_000).unwrap().lead_confined);
+
+        let host_route = mint(
+            TokenKind::Control,
+            ScopeSet::parse("merge_add"),
+            "route-to-host:{\"worktree\":\"/w\"}",
+            None,
+            None,
+            1_000,
+        );
+        db.put_pairing(&host_route.row).unwrap();
+        assert!(verify(&db, &host_route.token, 2_000).is_some());
+
+        let code = mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            Some(60_000),
+            1_000,
+        );
+        db.put_pairing(&code.row).unwrap();
+        let ordinary_paired = redeem(&db, &code.token, "phone", false, 2_000)
+            .unwrap()
+            .expect("ordinary paired credential is minted");
+        assert!(verify(&db, &ordinary_paired.token, 3_000).is_some());
     }
 
     #[test]

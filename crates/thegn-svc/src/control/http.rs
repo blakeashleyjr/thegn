@@ -703,9 +703,7 @@ const MAX_PAIR_LABEL_BYTES: usize = 128;
 /// verbatim in audit lines, so control characters and unbounded length are
 /// refused too.
 fn validate_pair_label(label: &str) -> Result<(), &'static str> {
-    if thegn_core::lead_confine::is_lead_label(label)
-        || label.starts_with(thegn_core::control::ROUTE_TO_HOST_TOKEN_LABEL_PREFIX)
-    {
+    if auth::is_host_reserved_label(label) {
         return Err("pairing label is reserved for host-minted credentials");
     }
     if label.len() > MAX_PAIR_LABEL_BYTES || label.chars().any(char::is_control) {

@@ -3210,6 +3210,14 @@ mod audit_capture {
         pub fn records(&self) -> Vec<BTreeMap<String, String>> {
             self.0.lock().unwrap().clone()
         }
+
+        pub fn install(&self) -> tracing::dispatcher::DefaultGuard {
+            let guard = tracing::subscriber::set_default(AuditSubscriber(self.clone()));
+            // A callsite may first register from a worker with no thread-local
+            // subscriber. Refresh interest after installing the capturing one.
+            tracing::callsite::rebuild_interest_cache();
+            guard
+        }
     }
 
     struct FieldVisitor(BTreeMap<String, String>);
@@ -3225,6 +3233,16 @@ mod audit_capture {
 
     pub struct AuditSubscriber(pub Captured);
     impl Subscriber for AuditSubscriber {
+        fn register_callsite(
+            &self,
+            metadata: &'static Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            if metadata.target() == "thegn::control::audit" {
+                tracing::subscriber::Interest::always()
+            } else {
+                tracing::subscriber::Interest::never()
+            }
+        }
         fn enabled(&self, meta: &Metadata<'_>) -> bool {
             meta.target() == "thegn::control::audit"
         }
@@ -3253,7 +3271,7 @@ mod audit_capture {
 #[tokio::test]
 async fn mutating_calls_and_rejections_emit_audit_records() {
     let captured = audit_capture::Captured::default();
-    let _guard = tracing::subscriber::set_default(audit_capture::AuditSubscriber(captured.clone()));
+    let _guard = captured.install();
 
     let r = rig(false);
     let git = token(&r, "git");
@@ -4153,7 +4171,7 @@ fn agent_open_body() -> serde_json::Value {
 #[tokio::test]
 async fn lead_confined_raw_open_is_refused_audited_and_never_dispatched() {
     let captured = audit_capture::Captured::default();
-    let _guard = tracing::subscriber::set_default(audit_capture::AuditSubscriber(captured.clone()));
+    let _guard = captured.install();
     let r = rig(false);
     let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
 
@@ -4357,7 +4375,7 @@ async fn lead_input_goes_through_the_confined_path() {
 async fn lead_input_with_control_bytes_is_refused_audited_and_never_dispatched() {
     use base64::Engine as _;
     let captured = audit_capture::Captured::default();
-    let _guard = tracing::subscriber::set_default(audit_capture::AuditSubscriber(captured.clone()));
+    let _guard = captured.install();
     let r = rig(false);
     let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
     let bodies = [
@@ -4581,7 +4599,7 @@ async fn bearer_scheme_is_case_insensitive() {
 #[tokio::test]
 async fn path_targeted_mutations_name_their_resource_in_the_audit_record() {
     let captured = audit_capture::Captured::default();
-    let _guard = tracing::subscriber::set_default(audit_capture::AuditSubscriber(captured.clone()));
+    let _guard = captured.install();
     let r = rig(false);
     let admin = token(&r, "admin");
     let cases = [
@@ -4624,7 +4642,10 @@ async fn path_targeted_mutations_name_their_resource_in_the_audit_record() {
     for (_, _, capability, target) in cases {
         let rec = recs
             .iter()
-            .find(|m| m.get("capability").map(String::as_str) == Some(capability))
+            .find(|m| {
+                m.get("capability").map(String::as_str) == Some(capability)
+                    && m.get("outcome").map(String::as_str) == Some("ok")
+            })
             .unwrap_or_else(|| panic!("{capability} audit record: {recs:?}"));
         assert_eq!(
             rec.get("resource").map(String::as_str),

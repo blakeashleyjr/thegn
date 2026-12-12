@@ -192,7 +192,7 @@ remain discoverable through the catalog or generated schemas.
   `route-to-host:…`), or with a label over 128 bytes or carrying a control
   character
 - **THEN** the redeem is refused as a bad request before the code is
-  consumed, and no token with that label exists
+  consumed, and the rejected redemption mints no token
 
 ### Requirement: Persistent relay keeps remote sessions alive across disconnect
 
