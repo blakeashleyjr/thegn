@@ -318,6 +318,7 @@ impl Machine0Provider {
     /// seam lets local provider fakes exercise lifecycle behavior without an
     /// SSH daemon or machine0 account.
     #[doc(hidden)]
+    #[must_use]
     pub fn with_readiness_check<F>(mut self, check: F) -> Self
     where
         F: Fn(String, String, String) -> BoxFuture<'static, Result<()>> + Send + Sync + 'static,

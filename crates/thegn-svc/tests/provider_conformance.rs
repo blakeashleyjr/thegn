@@ -7,7 +7,7 @@
 //! WS08-P1-08 slice 2 (fly, vps): minimal fakes copied from `fly_mock.rs` and
 //! `vps_mock.rs` run the same suite below. Slice 3: record kept until proven
 //! gone. Slice 4: unfinished listings, missing exit status, stopped retry,
-//! egress.
+//! egress. Machine0 also runs the shared suite against a local MCP fake.
 //!
 //! Run: `cargo test -p thegn-svc --test provider_conformance`.
 
@@ -819,11 +819,13 @@ fn machine0_fake_tool(
                 .get("name")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            state
-                .vms
-                .get(name)
-                .cloned()
-                .ok_or_else(|| "not_found: VM not found".into())
+            match state.vms.get(name).cloned() {
+                Some(vm) => Ok(vm),
+                None => Ok(serde_json::json!({
+                        "error": "not_found",
+                        "message": "VM not found"
+                    })),
+            }
         }
         "vm_list" => {
             Ok(serde_json::json!({"vms": state.vms.values().cloned().collect::<Vec<_>>()}))
@@ -895,7 +897,10 @@ async fn machine0_passes_the_conformance_suite() {
     };
     fake.script(
         "vm_get_by_name",
-        ScriptedMcpResponse::Error("not found".into()),
+        ScriptedMcpResponse::Result(serde_json::json!({
+            "error": "not_found",
+            "message": "VM not found"
+        })),
     );
     let report = suite(&p, &fx).await;
     report.assert_green();
@@ -916,9 +921,6 @@ async fn machine0_passes_the_conformance_suite() {
         ],
         "{report:?}"
     );
-    p.destroy("tg-machine0-1")
-        .await
-        .expect("machine0 fake destroy");
     let tools: Vec<String> = fake
         .state
         .lock()
@@ -949,7 +951,11 @@ async fn machine0_failed_readiness_keeps_the_created_vm_visible() {
             _ => unreachable!(),
         };
     let result = provider.create().await;
-    assert!(result.is_err(), "failed readiness must fail create");
+    let error = result.err().expect("failed readiness must fail create");
+    assert!(
+        format!("{error:#}").contains("scripted readiness failure"),
+        "create must report the injected readiness failure, got: {error:#}"
+    );
     assert_eq!(
         provider.list().await.unwrap(),
         vec!["tg-machine0-failed".to_string()]
