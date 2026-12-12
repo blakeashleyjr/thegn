@@ -66,12 +66,10 @@ impl MediaRemote {
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
         } else {
-            Err(MediaError::Backend(
-                helper::backend_failure_message(
-                    &out.stderr,
-                    format!("mediaremote adapter exited with {}", out.status),
-                ),
-            ))
+            Err(MediaError::Backend(helper::backend_failure_message(
+                &out.stderr,
+                format!("mediaremote adapter exited with {}", out.status),
+            )))
         }
     }
 

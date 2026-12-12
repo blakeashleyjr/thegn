@@ -127,13 +127,10 @@ pub(crate) struct Captured {
 }
 
 /// Use stderr when a helper supplied it, and a status-based message otherwise.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn backend_failure_message(stderr: &[u8], fallback: String) -> String {
     let stderr = String::from_utf8_lossy(stderr).trim().to_string();
-    if stderr.is_empty() {
-        fallback
-    } else {
-        stderr
-    }
+    if stderr.is_empty() { fallback } else { stderr }
 }
 
 /// Owns the child for the duration of a run. If the owning future is dropped
