@@ -29,6 +29,13 @@ A pane SHALL support a stream transport whose bytes come from a provider exec se
 - **WHEN** a worktree's env selects native provider exec
 - **THEN** opening its shell pane streams the sandbox shell over the API, forwards keystrokes and resizes, and ends the pane on the remote shell's exit — with no vendor CLI process spawned
 
+#### Scenario: Native shell applies a configured workdir literally
+
+- **WHEN** a native shell is opened with a workdir containing spaces or shell
+  metacharacters
+- **THEN** the shell changes to that exact directory before running the shell
+  command, without interpreting the workdir as shell syntax
+
 ### Requirement: A per-env exec mode selects native vs CLI
 
 An env's provider config SHALL accept an `exec` mode of `auto`, `api`, or `cli` defaulting to `auto`, where `auto` uses native exec when the provider supports it (else the CLI), `api` forces native exec, and `cli` always uses the vendor CLI bridge.

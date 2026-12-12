@@ -4349,9 +4349,8 @@ fn provision_provider_env_inner_run(
         && let Err(e) = push_home_closure(pc.binary_cache_url.trim(), &opts.home_store_roots)
     {
         thegn_core::msg::warn(&format!(
-            "host-parity: pushing the home closure to {} failed: {e}; the sandbox will \
-             substitute what it can from its default caches (e.g. cache.nixos.org).",
-            pc.binary_cache_url.trim(),
+            "host-parity: pushing the home closure to the configured binary cache failed: {e}; \
+             the sandbox will substitute what it can from its default caches (e.g. cache.nixos.org)."
         ));
     }
 
@@ -4954,52 +4953,91 @@ fn nix_copy_argv(cache_url: &str, roots: &[String]) -> Vec<String> {
 /// store). Best-effort — returns the error for the caller to warn on. `nix copy`
 /// closes over each root's full runtime closure automatically.
 // off-loop: provisioning path — reached only via spawn_blocking / the pool thread / CLI.
-#[expect(clippy::disallowed_methods)]
-fn push_home_closure(cache_url: &str, roots: &[String]) -> anyhow::Result<()> {
-    // Bounded like the p2p push: an unreachable cache would otherwise hang the
-    // provisioning loading screen with no way out.
-    let argv = bounded_nix_argv(&nix_copy_argv(cache_url, roots));
-    let out = std::process::Command::new(timeout_bin()?)
-        .args(&argv)
-        .output()
-        .map_err(nix_spawn_error)?;
-    if out.status.success() {
-        Ok(())
-    } else if out.status.code() == Some(124) {
-        Err(anyhow::anyhow!(
-            "nix copy timed out after {HOME_CLOSURE_PUSH_TIMEOUT_SECS}s (cache unreachable, or closure too large)"
-        ))
-    } else {
-        Err(anyhow::anyhow!(
-            "nix copy exit {}: {}",
-            out.status.code().unwrap_or(-1),
-            tail_lines(&String::from_utf8_lossy(&out.stderr), 4)
-        ))
+fn push_home_closure(cache_url: &str, roots: &[String]) -> Result<(), HomeClosurePushError> {
+    push_home_closure_with(
+        cache_url,
+        roots,
+        Path::new("nix"),
+        std::time::Duration::from_secs(u64::from(HOME_CLOSURE_PUSH_TIMEOUT_SECS)),
+    )
+}
+
+fn push_home_closure_with(
+    cache_url: &str,
+    roots: &[String],
+    nix: &Path,
+    timeout: std::time::Duration,
+) -> Result<(), HomeClosurePushError> {
+    let argv = nix_copy_argv(cache_url, roots);
+    let mut command = std::process::Command::new(nix);
+    command.args(&argv);
+    let limits = thegn_proc::Limits {
+        quiesce_after_leader: Some(std::time::Duration::ZERO),
+        stdout: thegn_proc::Stream::Null,
+        stderr: thegn_proc::Stream::Null,
+        ..thegn_proc::Limits::silent(timeout)
+    };
+    let run = thegn_proc::run(
+        &mut command,
+        &limits,
+        &std::sync::atomic::AtomicBool::new(false),
+    );
+    match run.end {
+        thegn_proc::End::TimedOut => Err(HomeClosurePushError::TimedOut),
+        thegn_proc::End::Spawn(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(HomeClosurePushError::NixMissing)
+        }
+        thegn_proc::End::Spawn(error) => Err(HomeClosurePushError::Spawn(error)),
+        thegn_proc::End::LeaderExited => match run.leader {
+            thegn_proc::Leader::Reaped(status) if status.success() => Ok(()),
+            thegn_proc::Leader::Reaped(status) => {
+                Err(HomeClosurePushError::CopyFailed(status.code().unwrap_or(-1)))
+            }
+            thegn_proc::Leader::ReapFailed(error) => {
+                Err(HomeClosurePushError::Supervise(error.to_string()))
+            }
+            thegn_proc::Leader::Detached | thegn_proc::Leader::NotSpawned => {
+                Err(HomeClosurePushError::Supervise("could not reap nix copy".into()))
+            }
+        },
+        thegn_proc::End::Supervise(error) => {
+            Err(HomeClosurePushError::Supervise(error.to_string()))
+        }
+        thegn_proc::End::Cancelled | thegn_proc::End::OutputLimit(_) => Err(
+            HomeClosurePushError::Supervise("unexpected supervised process result".into()),
+        ),
     }
 }
 
-/// Pure: the argv handed to coreutils `timeout` so a `nix <args>` run is killed
-/// after [`HOME_CLOSURE_PUSH_TIMEOUT_SECS`] (and force-killed 5s later).
-fn bounded_nix_argv(nix_args: &[String]) -> Vec<String> {
-    let mut argv = vec![
-        "--kill-after=5".to_string(),
-        HOME_CLOSURE_PUSH_TIMEOUT_SECS.to_string(),
-        "nix".to_string(),
-    ];
-    argv.extend(nix_args.iter().cloned());
-    argv
+#[derive(Debug)]
+enum HomeClosurePushError {
+    TimedOut,
+    NixMissing,
+    Spawn(std::io::Error),
+    CopyFailed(i32),
+    Supervise(String),
 }
 
-fn nix_spawn_error(error: std::io::Error) -> anyhow::Error {
-    if error.kind() == std::io::ErrorKind::NotFound {
-        anyhow::anyhow!(
-            "spawn `nix copy`: `nix` is missing; install Nix to enable \
-             host-parity cache pushes"
-        )
-    } else {
-        anyhow::anyhow!("spawn `nix copy`: {error}")
+impl std::fmt::Display for HomeClosurePushError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimedOut => write!(
+                formatter,
+                "nix copy timed out after {HOME_CLOSURE_PUSH_TIMEOUT_SECS}s"
+            ),
+            Self::NixMissing => formatter.write_str(
+                "nix is missing; install Nix to enable host-parity cache pushes",
+            ),
+            Self::Spawn(error) => write!(formatter, "could not start nix copy: {error}"),
+            Self::CopyFailed(code) => write!(formatter, "nix copy exited with status {code}"),
+            Self::Supervise(message) => {
+                write!(formatter, "could not supervise nix copy: {message}")
+            }
+        }
     }
 }
+
+impl std::error::Error for HomeClosurePushError {}
 
 /// Pure: the `nix copy` argv for a **p2p** push straight into the sandbox's own
 /// store over the WSS ssh tunnel (no hosted cache — the host store is the source).
@@ -5079,23 +5117,53 @@ fn host_shell_store_roots() -> Vec<String> {
 mod shell_path_probe_tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn hosted_cache_push_is_bounded_by_timeout() {
-        // Regression: the hosted-cache `nix copy` had no deadline (only the p2p
-        // push did), so an unreachable cache hung provisioning forever.
-        let argv = bounded_nix_argv(&nix_copy_argv("s3://c", &["/nix/store/a-b".into()]));
-        assert_eq!(
-            argv,
-            [
-                "--kill-after=5",
-                "75",
-                "nix",
-                "copy",
-                "--to",
-                "s3://c",
-                "/nix/store/a-b"
-            ]
+        // Exercise the production runner with a fake nix process and a short deadline.
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temporary nix directory");
+        let nix = dir.path().join("nix");
+        let child_pid = dir.path().join("child.pid");
+        let script = format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > {}\nwait\necho finished > {}\n",
+            thegn_core::util::sh_quote(&child_pid.to_string_lossy()),
+            thegn_core::util::sh_quote(&dir.path().join("finished").to_string_lossy()),
         );
+        std::fs::write(&nix, script).expect("write fake nix");
+        std::fs::set_permissions(&nix, std::fs::Permissions::from_mode(0o700))
+            .expect("make fake nix executable");
+
+        let result = push_home_closure_with(
+            "s3://cache",
+            &["/nix/store/a-b".into()],
+            &nix,
+            std::time::Duration::from_secs(1),
+        );
+        assert!(matches!(result, Err(HomeClosurePushError::TimedOut)));
+        let pid = std::fs::read_to_string(&child_pid)
+            .expect("fake nix started its child")
+            .trim()
+            .to_string();
+        let child_stopped = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let still_running = std::process::Command::new("kill")
+                .args(["-0", &pid])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("check child process");
+            if !still_running.success() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < child_stopped,
+                "timed-out child {pid} survived"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!dir.path().join("finished").exists());
     }
 
     #[test]
@@ -5314,7 +5382,7 @@ fn sign_home_closure_p2p(
     Ok(())
 }
 
-/// Hard ceiling for the host-side p2p closure push, in seconds. Past this the
+/// Hard ceiling for host-side home-closure pushes, in seconds. Past this the
 /// step is abandoned (best-effort) so the first shell is never held hostage to a
 /// slow/unreachable transfer.
 const HOME_CLOSURE_PUSH_TIMEOUT_SECS: u32 = 75;
