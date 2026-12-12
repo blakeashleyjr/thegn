@@ -180,6 +180,11 @@ fn linux_descendants_subtree_walk(
             let children = match proc_read_to_string(&children_path) {
                 Ok(children) => children,
                 Err(_) if parent != root => continue,
+                // A non-main thread of the root that exited after the task
+                // listing: the kernel hands its children to a live sibling
+                // thread, so skipping it loses nothing. Only the main thread's
+                // `children` file proves the walk itself works.
+                Err(_) if tid != root => continue,
                 Err(_) => return Err(()),
             };
             for child in children.split_whitespace() {
@@ -1104,6 +1109,34 @@ mod tests {
                 .len(),
             MAX_TRACKED_DESCENDANTS
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_descendants_tolerates_a_vanished_non_main_root_thread() {
+        // A multi-threaded leader whose worker thread exited between the task
+        // listing and its `children` read: the main thread still answers, so
+        // the snapshot must not be thrown away (periodic refresh) nor degrade
+        // into a full /proc scan (terminate).
+        let root = tempfile::tempdir().unwrap();
+        let leader = 661;
+        fake_proc_process(root.path(), leader, &fake_proc_stat(leader, 1, 10), "662");
+        fs::create_dir_all(
+            root.path()
+                .join(leader.to_string())
+                .join("task")
+                .join("663"),
+        )
+        .unwrap();
+        fake_proc_process(root.path(), 662, &fake_proc_stat(662, leader, 11), "");
+        GLOBAL_PROC_SCANS.with(|scans| scans.set(0));
+
+        assert_eq!(
+            linux_descendants_subtree_only_in(root.path(), leader),
+            vec![(662, 11)]
+        );
+        assert_eq!(linux_descendants_in(root.path(), leader), vec![(662, 11)]);
+        GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 0));
     }
 
     #[cfg(target_os = "linux")]
