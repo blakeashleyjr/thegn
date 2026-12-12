@@ -344,7 +344,7 @@ fn prune_host(cfg: &Config, name: &str, kinds: PruneKinds, yes: bool, dry_run: b
     print_removed(name, &done);
     if !failed.is_empty() {
         for failure in &failed {
-            outln!("  failed     {failure}");
+            eprintln!("  failed     {}", terminal_safe_diagnostic(failure));
         }
         anyhow::bail!(
             "sandbox prune ({name}): {} resource(s) could not be removed",
@@ -483,7 +483,7 @@ fn host_execute(
         }
     };
     for c in &plan.containers {
-        if remove("container", c, format!("{bin} rm -f {}", sh_quote(c))) {
+        if remove("container", c, format!("{bin} rm {}", sh_quote(c))) {
             done.containers.push(c.clone());
         }
     }
@@ -501,6 +501,20 @@ fn host_execute(
         done.bytes = plan.bytes;
     }
     (done, failed)
+}
+
+/// Keep remote failure text on one bounded, terminal-safe stderr line.
+fn terminal_safe_diagnostic(message: &str) -> String {
+    const MAX_CHARS: usize = 512;
+    let mut safe = String::new();
+    let mut chars = message.chars();
+    for ch in chars.by_ref().take(MAX_CHARS) {
+        safe.push(if ch.is_control() { ' ' } else { ch });
+    }
+    if chars.next().is_some() {
+        safe.push('…');
+    }
+    safe
 }
 
 /// Single-quote a shell argument (for the `sh -lc` host exec). Container names,
@@ -575,6 +589,40 @@ mod tests {
                 "volume thegn-cache: control channel closed",
             ]
         );
+    }
+
+    #[test]
+    fn host_prune_failed_removal_diagnostic_is_bounded_and_terminal_safe() {
+        let plan = PruneReport {
+            images: vec!["localhost/thegn-managed:bad".into()],
+            ..Default::default()
+        };
+        let (_, failed) = host_execute(Backend::Podman, &plan, |_| {
+            Ok((
+                false,
+                String::new(),
+                "image failed\u{1b}[31m\nremoved 999 containers\u{1b}[0m".into(),
+            ))
+        });
+        let shown = format!("  failed     {}", terminal_safe_diagnostic(&failed[0]));
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
+        assert!(!shown.contains('\n'), "{shown:?}");
+        assert!(shown.contains("removed 999 containers"), "{shown:?}");
+        assert!(terminal_safe_diagnostic(&"x".repeat(600)).chars().count() <= 513);
+    }
+
+    #[test]
+    fn host_prune_does_not_force_remove_a_container_that_started() {
+        let plan = PruneReport {
+            containers: vec!["thegn-wt".into()],
+            ..Default::default()
+        };
+        let (done, failed) = host_execute(Backend::Podman, &plan, |cmd| {
+            assert_eq!(cmd, "podman rm 'thegn-wt'");
+            Ok((false, String::new(), "container is running".into()))
+        });
+        assert!(done.containers.is_empty());
+        assert_eq!(failed, ["container thegn-wt: container is running"]);
     }
 
     #[test]

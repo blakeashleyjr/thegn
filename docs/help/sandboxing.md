@@ -613,7 +613,8 @@ through the CLI:
   stable JSON array.
 - `thegn sandbox ctl stop|start|restart <name>` operates only on a
   `thegn-` owned container. It asks for confirmation unless `--yes` is given;
-  foreign names fail without invoking a runtime.
+  without a TTY, including when stdin is a pipe, it requires `--yes`; foreign
+  names fail without invoking a runtime.
 - `thegn sandbox logs <name> [--tail N]` prints a bounded, non-following tail
   (up to 10,000 lines).
 
@@ -662,7 +663,8 @@ Cleanup is always explicit — thegn never prunes on a schedule.
   and named in the listing.
 - `thegn sandbox prune --host <name>` runs the same owned-only prune on a
   provisioned host over its control channel — the way to reclaim the on-host
-  images and volumes that `thegn host rm`/`rm-cache` leave behind.
+  images and volumes that `thegn host rm`/`rm-cache` leave behind. A partial
+  prune reports confirmed removals and exits nonzero if any removal fails.
 
 `thegn doctor` lists, per detected backend, which management operations it
 supports.

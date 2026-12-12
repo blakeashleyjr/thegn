@@ -95,18 +95,38 @@ pub fn list(json: bool, stats: bool) -> Result<()> {
 /// Control an owned container. The ownership claim happens before the
 /// confirmation or any runtime command, so a foreign name is a hard error.
 pub fn ctl(op: Control, name: &str, yes: bool) -> Result<()> {
-    let plans = control_plan(op, name)?;
+    ctl_with(
+        op,
+        name,
+        yes,
+        std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        || control_plan(op, name),
+        super::confirm,
+        |argv| run_argv(argv, CONTROL_TIMEOUT, 0),
+    )
+}
+
+fn ctl_with(
+    op: Control,
+    name: &str,
+    yes: bool,
+    has_tty: bool,
+    plan: impl FnOnce() -> Result<Vec<(Backend, Vec<String>)>>,
+    confirm: impl FnOnce(&str) -> bool,
+    execute: impl FnMut(&[String]) -> CommandResult,
+) -> Result<()> {
     if !yes {
-        require_confirmation_tty(std::io::IsTerminal::is_terminal(&std::io::stdin()))?;
-        if !super::confirm(&format!("{} {}?", op.core().label(), name)) {
+        require_confirmation_tty(has_tty)?;
+        if !confirm(&format!("{} {}?", op.core().label(), name)) {
             thegn_core::outln!("aborted");
             return Ok(());
         }
     }
+    let plans = plan()?;
     execute_plans(
         plans,
         &format!("could not {} {name}", op.core().label()),
-        |argv| run_argv(argv, CONTROL_TIMEOUT, 0),
+        execute,
     )?;
     thegn_core::outln!("{} {}", op.core().label(), name);
     Ok(())
@@ -117,7 +137,9 @@ pub fn ctl(op: Control, name: &str, yes: bool) -> Result<()> {
 /// restart was skipped. Refuse instead, like `sandbox prune`.
 fn require_confirmation_tty(has_tty: bool) -> Result<()> {
     if !has_tty {
-        bail!("refusing to control a container without a TTY — pass --yes to confirm");
+        return Err(crate::public_refusal(
+            "refusing to control a container without a TTY — pass --yes to confirm",
+        ));
     }
     Ok(())
 }
@@ -396,16 +418,37 @@ mod tests {
     }
 
     #[test]
-    fn ctl_without_yes_fails_when_stdin_is_not_a_tty() {
-        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            return; // only meaningful under a non-interactive test runner
-        }
-        // Ownership passes ("thegn-" prefix); the TTY refusal must come before
-        // any prompt or runtime command and must surface as an error.
-        let error = ctl(Control::Stop, "thegn-wt", false)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("without a TTY"), "{error}");
+    fn ctl_without_yes_on_non_tty_renders_hint_without_running_runtime() {
+        let mut planned = false;
+        let mut invoked = false;
+        let error = ctl_with(
+            Control::Stop,
+            "thegn-wt",
+            false,
+            false,
+            || {
+                planned = true;
+                Ok(vec![(
+                    Backend::Podman,
+                    vec!["fake-runtime".into(), "stop".into()],
+                )])
+            },
+            |_| panic!("non-TTY refusal must happen before prompting"),
+            |_| {
+                invoked = true;
+                CommandResult {
+                    success: true,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    message: String::new(),
+                }
+            },
+        )
+        .unwrap_err();
+        let rendered = crate::user_error_message(&error);
+        assert!(rendered.contains("pass --yes"), "{rendered}");
+        assert!(!planned);
+        assert!(!invoked);
     }
 
     #[test]

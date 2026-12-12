@@ -119,7 +119,9 @@ flags, a dry-run mode, and — on a TTY — a listing plus confirmation before
 executing (`--yes` for non-interactive use); volumes whose role labels mark
 persistent user state SHALL be skipped and named in the listing. With
 `--host <name>`, the same ownership-filtered prune SHALL execute on the
-provisioned host over its existing control channel with bounded timeouts.
+provisioned host over its existing control channel with bounded timeouts. A
+partial host prune SHALL report the resources confirmed removed and exit
+nonzero when any planned removal fails.
 Cleanup MUST only ever run when explicitly invoked (or the specced startup
 sweep) — never on a background schedule.
 
@@ -140,6 +142,12 @@ sweep) — never on a background schedule.
 - **WHEN** the user runs `thegn sandbox prune --host build1 --yes`
 - **THEN** only `thegn.managed`-labelled resources on that host are removed,
   via the host control channel
+
+#### Scenario: Partial host prune reports confirmed removals
+
+- **WHEN** a host prune removes some planned resources but the runtime refuses
+  another removal
+- **THEN** it reports the confirmed removals and exits nonzero
 
 ### Requirement: Container management projects three scoped catalog rows
 
