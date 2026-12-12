@@ -548,6 +548,20 @@ fn duration(v: f64, width: usize) -> String {
             return short_minutes;
         }
     }
+    // Hours and days degrade to their leading unit the same way minutes do,
+    // rather than overflowing while a truthful reading would fit.
+    if days == 0 && n >= 3_600 {
+        let short_hours = format!("{}h", n / 3_600);
+        if cells(&short_hours) <= width {
+            return short_hours;
+        }
+    }
+    if (1..7).contains(&days) {
+        let short_days = format!("{days}d");
+        if cells(&short_days) <= width {
+            return short_days;
+        }
+    }
     if days >= 7 {
         let weeks = format!("{}w", days / 7);
         if cells(&weeks) <= width {
@@ -838,6 +852,20 @@ mod tests {
             ".."
         );
         assert_eq!(Marks::from_glyphs(&termcaps::ASCII, "LOCK").denied, "LOCK");
+    }
+
+    /// Narrow columns degrade hours and days to their leading unit, as minutes
+    /// already do, instead of overflowing to `###`.
+    #[test]
+    fn narrow_durations_degrade_hours_and_days_like_minutes() {
+        assert_eq!(fmt(43_500.0, Unit::Duration, 4), " 12h");
+        assert_eq!(fmt(43_500.0, Unit::Duration, 3), "12h");
+        assert_eq!(fmt(7_200.0, Unit::Duration, 2), "2h");
+        assert_eq!(fmt(86_400.0 * 3.0 + 14_400.0, Unit::Duration, 3), " 3d");
+        assert_eq!(fmt(86_400.0 * 3.0 + 14_400.0, Unit::Duration, 2), "3d");
+        // Existing forms are unchanged where they fit.
+        assert_eq!(fmt(43_500.0, Unit::Duration, 5), "12h05");
+        assert_eq!(fmt(86_400.0 * 98.0, Unit::Duration, 3), "14w");
     }
 
     #[test]
