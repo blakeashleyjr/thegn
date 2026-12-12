@@ -148,28 +148,52 @@ pub(crate) fn process_exit_code(status: WaitStatus) -> i32 {
 ///
 /// [`PANE_REFUSED_PREFIX`]: thegn_core::placement::PANE_REFUSED_PREFIX
 /// [`PANE_REFUSED_EXIT`]: thegn_core::placement::PANE_REFUSED_EXIT
-fn pane_refusal(status: WaitStatus, tail: &str) -> Option<String> {
-    if !matches!(status, WaitStatus::Exited(_)) {
+fn pane_refusal(status: WaitStatus, launch_output: &str, ssh_launch: bool) -> Option<String> {
+    if !ssh_launch || !matches!(status, WaitStatus::Exited(_)) {
         return None;
     }
     let is_ssh_close_notice = |line: &str| {
         (line.starts_with("Connection to ") || line.starts_with("Shared connection to "))
             && line.ends_with(" closed.")
     };
-    tail.lines()
-        .map(str::trim)
-        .rev()
-        .find(|line| !line.is_empty() && !is_ssh_close_notice(line))
-        .filter(|line| line.starts_with(thegn_core::placement::PANE_REFUSED_PREFIX))
-        .map(str::to_string)
+    let lines: Vec<String> = launch_output.lines().map(|line| line.trim().to_string()).collect();
+    let refusal_index = lines
+        .iter()
+        .position(|line| line.starts_with(thegn_core::placement::PANE_REFUSED_PREFIX))?;
+    // The launch warning is emitted before the remote command starts. Any
+    // subsequent non-close output means the agent ran and owns that text.
+    if lines[refusal_index + 1..]
+        .iter()
+        .any(|line| !line.is_empty() && !is_ssh_close_notice(line))
+    {
+        return None;
+    }
+    Some(lines[refusal_index].clone())
+}
+
+/// Pull the chronological history prefix out of a warm ANSI repaint snapshot.
+/// The cursor-positioned screen rows are presentation data, not logical lines.
+fn snapshot_history(bytes: &[u8]) -> Option<&[u8]> {
+    let repaint = b"\x1b[2J\x1b[H";
+    let end = bytes.windows(repaint.len()).position(|window| window == repaint)?;
+    Some(&bytes[..end])
+}
+
+/// Refusal evidence comes from retained launch history when available. The
+/// displayed tail still uses the full repaint, but classification sees rows
+/// before the snapshot's clear-and-home sequence in their original order.
+fn refusal_evidence(raw: &[u8]) -> String {
+    snapshot_history(raw).map_or_else(|| strip_ansi(raw), strip_ansi)
 }
 
 /// The `--wait` outcome to report, and the refusal line when the pane refused
-/// (`pane_refusal`). A refused pane is a failed exit: a non-zero code the
-/// transport did carry is kept, and a lost (`None`) or clean (`0`) one becomes
-/// the launch script's refusal code.
-pub(crate) fn pane_refused_outcome(status: WaitStatus, tail: &str) -> (WaitStatus, Option<String>) {
-    let Some(refusal) = pane_refusal(status, tail) else {
+/// (`pane_refusal`).
+pub(crate) fn pane_refused_outcome(
+    status: WaitStatus,
+    launch_output: &str,
+    ssh_launch: bool,
+) -> (WaitStatus, Option<String>) {
+    let Some(refusal) = pane_refusal(status, launch_output, ssh_launch) else {
         return (status, None);
     };
     let status = match status {
@@ -591,7 +615,7 @@ fn pin_env_blocking(cfg: &Config, wt: &str, explicit: Option<&str>) -> Result<Op
     pin_env_for_run(cfg, &db, wt, &repo_root, explicit)
 }
 
-/// Pin `wt`'s env for `agent run` per [`env_choice`]. Returns the env pinned
+/// Pin `wt`'s env for `agent run` per `env_choice`. Returns the env pinned
 /// by this run (`None` when the existing resolution is kept). Notes go to
 /// stderr; stdout belongs to `--json`. Never calls `cmd::env::set` (it prints
 /// to stdout and reconciles provider locations): a worktree carrying a
@@ -803,6 +827,11 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     if let Some(w) = warn {
         thegn_core::msg::warn(&w);
     }
+    let launch_env = pinned.as_deref().unwrap_or(&selected_env);
+    let ssh_launch = cfg
+        .env
+        .get(launch_env)
+        .is_some_and(|env| env.placement == thegn_core::config::PlacementMode::Ssh);
     let started = Instant::now();
     let open = crate::cmd::session::open_plain(
         cfg,
@@ -967,7 +996,8 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     let tail = output_tail(&raw);
     // A refused pane never ran the agent: report it as a failed run even when
     // the transport lost the refusal's exit code (THE-3121).
-    let (status, pane_refused) = pane_refused_outcome(status, &tail);
+    let launch_output = refusal_evidence(&raw);
+    let (status, pane_refused) = pane_refused_outcome(status, &launch_output, ssh_launch);
     let hint = exit_hint(status.exit_code());
     if let (Some(row), Some(backend)) = (row, backend.as_deref()) {
         // Dispatch status and lane history already surface progress notes; use
@@ -1050,10 +1080,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         if let (Some(hint), Some(map)) = (hint, obj.as_object_mut()) {
             map.insert("exit_hint".to_string(), serde_json::json!(hint));
         }
-        if let (Some(refusal), Some(map)) = (&pane_refused, obj.as_object_mut()) {
-            map.insert("error".to_string(), serde_json::json!("pane_refused"));
-            map.insert("message".to_string(), serde_json::json!(refusal));
-        }
+        add_pane_refusal_json(&mut obj, pane_refused.as_deref());
         if let (Some(p), Some(map)) = (&pull_outcome, obj.as_object_mut()) {
             map.insert("pull".to_string(), p.json());
         }
@@ -1104,6 +1131,13 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     Ok(process_exit_code(status))
 }
 
+fn add_pane_refusal_json(obj: &mut serde_json::Value, refusal: Option<&str>) {
+    if let (Some(refusal), Some(map)) = (refusal, obj.as_object_mut()) {
+        map.insert("error".to_string(), serde_json::json!("pane_refused"));
+        map.insert("message".to_string(), serde_json::json!(refusal));
+    }
+}
+
 /// What `--pull` did after the agent exited.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PullOutcome {
@@ -1130,7 +1164,7 @@ impl PullOutcome {
     }
 }
 
-/// Fold a pull result (`Ok(None)` = not provider-bound) into a [`PullOutcome`].
+/// Fold a pull result (`Ok(None)` = not provider-bound) into a `PullOutcome`.
 pub(crate) fn pull_result(res: Result<Option<String>>) -> PullOutcome {
     match res {
         Ok(Some(summary)) => PullOutcome {
@@ -1233,7 +1267,7 @@ pub(crate) enum TrackedClose {
 
 /// The terminal status a tracked run's observed exit closes its row with:
 /// `done` only when the agent exited 0, `failed` for any other exit — the
-/// same line [`process_exit_code`] draws for the process itself.
+/// same line `process_exit_code` draws for the process itself.
 pub(crate) fn tracked_exit_status(code: Option<i32>) -> AgentDispatchStatus {
     if code == Some(0) {
         AgentDispatchStatus::Done
@@ -1468,7 +1502,7 @@ async fn stop_after_run(
     Some(stop_result(name, res))
 }
 
-/// Fold a stop result into a [`StopOutcome`].
+/// Fold a stop result into a `StopOutcome`.
 pub(crate) fn stop_result(name: String, res: Result<()>) -> StopOutcome {
     match res {
         Ok(()) => StopOutcome {
@@ -1632,7 +1666,7 @@ pub(crate) fn result(cfg: &Config, args: ResultArgs) -> Result<()> {
     Ok(())
 }
 
-/// One attach, the first output frame within [`RESULT_TAIL_WAIT`], detach.
+/// One attach, the first output frame within `RESULT_TAIL_WAIT`, detach.
 /// Never waits for exit. `Err` carries the `tail_note`.
 async fn first_output(client: &ControlClient, session: &str) -> Result<Vec<u8>, String> {
     use thegn_core::control_wire::EventFrame;
@@ -1724,7 +1758,7 @@ async fn detach(control: &tokio::sync::mpsc::Sender<AttachControl>) {
 }
 
 /// Observe `session` (an observer attach: never resizes, never types) until
-/// it exits or `timeout` elapses, keeping the last [`TAIL_BYTES`] of output.
+/// it exits or `timeout` elapses, keeping the last `TAIL_BYTES` of output.
 /// On timeout the observer detaches and the session keeps running.
 async fn observe_until_exit(
     client: &ControlClient,
@@ -1738,7 +1772,15 @@ async fn observe_until_exit(
     let mut next_note = observed + PROGRESS_EVERY;
     let mut ring = TailRing::new(TAIL_BYTES);
     let client_id = format!("agent-run-{}", std::process::id());
-    let mut stream = client.attach(session, &client_id, 0, 0, true).await?;
+    let mut stream = match client.attach(session, &client_id, 0, 0, true).await {
+        Ok(stream) => stream,
+        Err(attach_error) => {
+            if let Some(observed) = recover_exited_session(client, session, ring.bytes()).await? {
+                return Ok(observed);
+            }
+            return Err(attach_error);
+        }
+    };
     loop {
         let wait_until = deadline.min(next_note);
         match tokio::time::timeout_at(wait_until, stream.frames.recv()).await {
@@ -1769,14 +1811,48 @@ async fn observe_until_exit(
     // The stream ended without an exit frame (the session exited between the
     // open and the attach, or the transport dropped): ask the daemon's
     // listing, which keeps tombstones, how it ended.
-    let sessions = client.sessions().await?;
-    match sessions.iter().find(|s| s.id == session) {
-        Some(s) if s.exited_at_ms.is_some() => Ok((WaitStatus::Exited(s.exit_code), ring.bytes())),
-        _ => anyhow::bail!(
-            "lost the attach stream to session {} before it exited; it may still be running",
-            display_cell(session)
-        ),
+    if let Some(observed) = recover_exited_session(client, session, ring.bytes()).await? {
+        return Ok(observed);
     }
+    anyhow::bail!(
+        "lost the attach stream to session {} before it exited; it may still be running",
+        display_cell(session)
+    )
+}
+
+/// Recover a session that exited before observer attach completed. Tombstones
+/// keep the final screen, so read its snapshot as well as the recorded status.
+async fn recover_exited_session(
+    client: &ControlClient,
+    session: &str,
+    fallback_output: Vec<u8>,
+) -> Result<Option<(WaitStatus, Vec<u8>)>> {
+    let sessions = client.sessions().await?;
+    if !sessions
+        .iter()
+        .any(|candidate| candidate.id == session && candidate.exited_at_ms.is_some())
+    {
+        return Ok(None);
+    }
+    let output = match client.snapshot(session).await {
+        Ok((_, _, _, bytes)) => bytes,
+        Err(error) => {
+            tracing::debug!(%error, session, "could not read exited agent session snapshot");
+            fallback_output
+        }
+    };
+    Ok(exited_session_observation(&sessions, session, output))
+}
+
+fn exited_session_observation(
+    sessions: &[thegn_svc::control::SessionInfo],
+    session: &str,
+    output: Vec<u8>,
+) -> Option<(WaitStatus, Vec<u8>)> {
+    let exited = sessions
+        .iter()
+        .find(|candidate| candidate.id == session && candidate.exited_at_ms.is_some())?;
+    Some((WaitStatus::Exited(exited.exit_code), output))
 }
 
 #[cfg(test)]
@@ -1786,8 +1862,9 @@ mod tests {
         TAIL_LINES, TailRing, TrackedClose, WaitStatus, agent_program, cli_check_argv,
         cli_check_outcome, cli_missing_warning, close_result, close_tracked_row, env_choice,
         exit_hint, fallback_json, local_fallback_env, model_credentials_required,
-        other_live_sessions, output_tail, pin_env_for_run, process_exit_code, progress_line,
-        pull_result, should_stop_after_run, stop_result, strip_ansi, tail_lines,
+        add_pane_refusal_json, exited_session_observation, other_live_sessions, output_tail,
+        pane_refused_outcome, pin_env_for_run, process_exit_code, progress_line, pull_result,
+        refusal_evidence, should_stop_after_run, stop_result, strip_ansi, tail_lines,
         tracked_exit_status,
     };
     use std::time::Duration;
@@ -2245,8 +2322,8 @@ mod tests {
     }
 
     /// THE-3121: a pane that refused to start is a failed run, even when the
-    /// transport reported a clean (or no) exit code. Needs no SSH: the tail is
-    /// what the observer captured from the refused pane.
+    /// transport reported a clean (or no) exit code. The refusal must be from
+    /// an SSH launch and precede any output owned by the agent.
     #[test]
     fn refused_pane_is_a_failed_run() {
         use super::pane_refused_outcome;
@@ -2258,7 +2335,8 @@ mod tests {
         let tail = output_tail(raw.as_bytes());
         // The reported bug: the transport said exit 0. A lost code is the same.
         for observed in [Some(0), None] {
-            let (status, refusal) = pane_refused_outcome(WaitStatus::Exited(observed), &tail);
+            let (status, refusal) =
+                pane_refused_outcome(WaitStatus::Exited(observed), &tail, true);
             assert_eq!(refusal.as_deref(), Some(dtach_missing_warning()));
             assert_eq!(status.exit_code(), Some(PANE_REFUSED_EXIT));
             assert_eq!(process_exit_code(status), crate::cmd::EXIT_ERROR);
@@ -2268,11 +2346,12 @@ mod tests {
             );
         }
         // A code the transport did carry is kept.
-        let (status, refusal) = pane_refused_outcome(WaitStatus::Exited(Some(255)), &tail);
+        let (status, refusal) =
+            pane_refused_outcome(WaitStatus::Exited(Some(255)), &tail, true);
         assert_eq!((status.exit_code(), refusal.is_some()), (Some(255), true));
         // A timed-out session is still running, so it is not a refusal.
         assert_eq!(
-            pane_refused_outcome(WaitStatus::Timeout, &tail),
+            pane_refused_outcome(WaitStatus::Timeout, &tail, true),
             (WaitStatus::Timeout, None)
         );
         // An agent that printed the text mid-run and went on is not a refusal.
@@ -2281,10 +2360,94 @@ mod tests {
             "hello".into(),
         ] {
             assert_eq!(
-                pane_refused_outcome(WaitStatus::Exited(Some(0)), &tail),
+                pane_refused_outcome(WaitStatus::Exited(Some(0)), &tail, true),
                 (WaitStatus::Exited(Some(0)), None)
             );
         }
+        let (local_status, local_refusal) =
+            pane_refused_outcome(WaitStatus::Exited(Some(0)), dtach_missing_warning(), false);
+        assert_eq!(local_status, WaitStatus::Exited(Some(0)));
+        assert_eq!(local_refusal, None);
+        let (refusal_status, refusal) =
+            pane_refused_outcome(WaitStatus::Exited(Some(0)), &tail, true);
+        let mut json = serde_json::json!({
+            "status": refusal_status.label(),
+            "exit_code": refusal_status.exit_code(),
+        });
+        add_pane_refusal_json(&mut json, refusal.as_deref());
+        assert_eq!(process_exit_code(refusal_status), crate::cmd::EXIT_ERROR);
+        assert_eq!(json["exit_code"], PANE_REFUSED_EXIT);
+        assert_eq!(json["error"], "pane_refused");
+        assert_eq!(json["message"], dtach_missing_warning());
+    }
+
+    #[test]
+    fn already_exited_pane_wait_result_is_failed_json() {
+        use thegn_core::placement::{PANE_REFUSED_EXIT, dtach_missing_warning};
+        use thegn_core::term_snapshot::{ScreenSnapshot, SnapCell, encode_ansi};
+
+        let rows = [
+            "SSH login banner",
+            "thegn: refusing to start this ssh pane: no usable",
+            "dtach on this host. Install dtach",
+            "Connection to build-host-1 closed.",
+        ];
+        let mut cells = vec![SnapCell::default(); rows.len() * 80];
+        for (row, text) in rows.iter().enumerate() {
+            for (col, ch) in text.chars().enumerate() {
+                cells[row * 80 + col].text = ch.to_string();
+            }
+        }
+        let snapshot = ScreenSnapshot {
+            rows: rows.len() as u16,
+            cols: 80,
+            cursor: (0, 0),
+            cursor_visible: true,
+            alt_screen: false,
+            app_cursor: false,
+            bracketed_paste: false,
+            mouse: 0,
+            sgr_mouse: false,
+            title: String::new(),
+            history_tail: format!(
+                "SSH login banner\n{}\nConnection to build-host-1 closed.",
+                dtach_missing_warning()
+            ),
+            cells,
+            seq: 1,
+        };
+        let encoded = encode_ansi(&snapshot);
+        let exited_session = thegn_svc::control::SessionInfo {
+            id: "already-exited".into(),
+            exited_at_ms: Some(1),
+            exit_code: Some(0),
+            ..Default::default()
+        };
+        let sessions = vec![exited_session];
+        let (status, raw) = exited_session_observation(&sessions, "already-exited", encoded)
+            .expect("an already-exited session is recovered from its tombstone");
+        let evidence = refusal_evidence(&raw);
+        let (status, refusal) = pane_refused_outcome(status, &evidence, true);
+        let mut json = serde_json::json!({
+            "status": status.label(),
+            "exit_code": status.exit_code(),
+        });
+        add_pane_refusal_json(&mut json, refusal.as_deref());
+        assert_eq!(process_exit_code(status), crate::cmd::EXIT_ERROR);
+        assert_eq!(json["exit_code"], PANE_REFUSED_EXIT);
+        assert_eq!(json["error"], "pane_refused");
+        assert_eq!(json["message"], dtach_missing_warning());
+        assert_eq!(refusal.as_deref(), Some(dtach_missing_warning()));
+    }
+
+    #[test]
+    fn successful_ssh_agent_output_ending_in_refusal_text_stays_successful() {
+        use thegn_core::placement::dtach_missing_warning;
+
+        let quoted = format!("Agent completed successfully.\n{dtach_missing_warning()}");
+        let (status, refusal) = pane_refused_outcome(WaitStatus::Exited(Some(0)), &quoted, true);
+        assert_eq!(status, WaitStatus::Exited(Some(0)));
+        assert_eq!(refusal, None);
     }
 
     fn parse(args: &[&str]) -> Result<crate::cmd::agent::Action, clap::Error> {
