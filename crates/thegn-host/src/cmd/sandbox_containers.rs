@@ -96,9 +96,12 @@ pub fn list(json: bool, stats: bool) -> Result<()> {
 /// confirmation or any runtime command, so a foreign name is a hard error.
 pub fn ctl(op: Control, name: &str, yes: bool) -> Result<()> {
     let plans = control_plan(op, name)?;
-    if !yes && !super::confirm(&format!("{} {}?", op.core().label(), name)) {
-        thegn_core::outln!("aborted");
-        return Ok(());
+    if !yes {
+        require_confirmation_tty(std::io::IsTerminal::is_terminal(&std::io::stdin()))?;
+        if !super::confirm(&format!("{} {}?", op.core().label(), name)) {
+            thegn_core::outln!("aborted");
+            return Ok(());
+        }
     }
     execute_plans(
         plans,
@@ -106,6 +109,16 @@ pub fn ctl(op: Control, name: &str, yes: bool) -> Result<()> {
         |argv| run_argv(argv, CONTROL_TIMEOUT, 0),
     )?;
     thegn_core::outln!("{} {}", op.core().label(), name);
+    Ok(())
+}
+
+/// Without a TTY the prompt would read EOF as "no" and exit 0 having done
+/// nothing, so a script that forgot `--yes` would never learn its stop or
+/// restart was skipped. Refuse instead, like `sandbox prune`.
+fn require_confirmation_tty(has_tty: bool) -> Result<()> {
+    if !has_tty {
+        bail!("refusing to control a container without a TTY — pass --yes to confirm");
+    }
     Ok(())
 }
 
@@ -373,6 +386,26 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("foreign container"));
+    }
+
+    #[test]
+    fn ctl_without_yes_or_tty_is_an_error_not_a_silent_abort() {
+        let error = require_confirmation_tty(false).unwrap_err().to_string();
+        assert!(error.contains("pass --yes"), "{error}");
+        assert!(require_confirmation_tty(true).is_ok());
+    }
+
+    #[test]
+    fn ctl_without_yes_fails_when_stdin_is_not_a_tty() {
+        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            return; // only meaningful under a non-interactive test runner
+        }
+        // Ownership passes ("thegn-" prefix); the TTY refusal must come before
+        // any prompt or runtime command and must surface as an error.
+        let error = ctl(Control::Stop, "thegn-wt", false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("without a TTY"), "{error}");
     }
 
     #[test]

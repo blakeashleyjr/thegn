@@ -53,7 +53,7 @@ pub struct Args {
     pub replace: Option<String>,
     /// Actually write the replacement (through the guarded path). Requires
     /// `--replace`.
-    #[arg(long)]
+    #[arg(long, requires = "replace")]
     pub apply: bool,
     /// Machine-readable JSON output (query mode).
     #[arg(long)]
@@ -298,4 +298,28 @@ fn print_plan_textual(
         files.len(),
         if truncated { " (truncated)" } else { "" }
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    #[test]
+    fn apply_without_replace_is_rejected_not_run_as_a_query() {
+        // `--apply` alone used to fall through to query mode and exit 0, so a
+        // script that forgot `--replace` believed it had written something.
+        let error = match crate::Cli::try_parse_from(["thegn", "search", "foo", "--apply"]) {
+            Ok(_) => panic!("--apply without --replace must not parse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(
+            crate::Cli::try_parse_from(["thegn", "search", "foo", "--replace", "bar", "--apply"])
+                .is_ok()
+        );
+        assert!(crate::Cli::try_parse_from(["thegn", "search", "foo"]).is_ok());
+    }
 }

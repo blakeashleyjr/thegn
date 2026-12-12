@@ -340,8 +340,17 @@ fn prune_host(cfg: &Config, name: &str, kinds: PruneKinds, yes: bool, dry_run: b
         outln!("aborted");
         return Ok(());
     }
-    let done = host_execute(&runner, backend, &plan)?;
+    let (done, failed) = host_execute(backend, &plan, |cmd| runner.host_exec(cmd, HOST_TIMEOUT));
     print_removed(name, &done);
+    if !failed.is_empty() {
+        for failure in &failed {
+            outln!("  failed     {failure}");
+        }
+        anyhow::bail!(
+            "sandbox prune ({name}): {} resource(s) could not be removed",
+            failed.len()
+        );
+    }
     Ok(())
 }
 
@@ -440,37 +449,58 @@ fn host_plan(
 
 /// Execute the host prune plan (rm each planned resource over the control
 /// channel). Every name came from an ownership-filtered listing, so nothing
-/// foreign can be targeted.
+/// foreign can be targeted. A resource counts as removed only when the remote
+/// command ran AND exited zero; the rest come back as `failed` descriptions.
+/// Reclaimed bytes are reported only when every planned resource went, since
+/// the plan's total cannot be split per resource.
 fn host_execute(
-    runner: &thegn_svc::host::OciRunner,
     backend: Backend,
     plan: &PruneReport,
-) -> Result<PruneReport> {
+    mut exec: impl FnMut(&str) -> Result<(bool, String, String), String>,
+) -> (PruneReport, Vec<String>) {
     let bin = host_bin(backend);
     let mut done = PruneReport {
         kept_volumes: plan.kept_volumes.clone(),
         ..Default::default()
     };
+    let mut failed = Vec::new();
+    let mut remove = |kind: &str, name: &str, cmd: String| -> bool {
+        match exec(&cmd) {
+            Ok((true, _, _)) => true,
+            Ok((false, _, err)) => {
+                let err = err.trim();
+                failed.push(if err.is_empty() {
+                    format!("{kind} {name}: removal command failed")
+                } else {
+                    format!("{kind} {name}: {err}")
+                });
+                false
+            }
+            Err(error) => {
+                failed.push(format!("{kind} {name}: {error}"));
+                false
+            }
+        }
+    };
     for c in &plan.containers {
-        let cmd = format!("{bin} rm -f {}", sh_quote(c));
-        if runner.host_exec(&cmd, HOST_TIMEOUT).is_ok() {
+        if remove("container", c, format!("{bin} rm -f {}", sh_quote(c))) {
             done.containers.push(c.clone());
         }
     }
     for i in &plan.images {
-        let cmd = format!("{bin} image rm {}", sh_quote(i));
-        if runner.host_exec(&cmd, HOST_TIMEOUT).is_ok() {
+        if remove("image", i, format!("{bin} image rm {}", sh_quote(i))) {
             done.images.push(i.clone());
         }
     }
     for v in &plan.volumes {
-        let cmd = format!("{bin} volume rm {}", sh_quote(v));
-        if runner.host_exec(&cmd, HOST_TIMEOUT).is_ok() {
+        if remove("volume", v, format!("{bin} volume rm {}", sh_quote(v))) {
             done.volumes.push(v.clone());
         }
     }
-    done.bytes = plan.bytes;
-    Ok(done)
+    if failed.is_empty() {
+        done.bytes = plan.bytes;
+    }
+    (done, failed)
 }
 
 /// Single-quote a shell argument (for the `sh -lc` host exec). Container names,
@@ -502,5 +532,64 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let error = warm_devshell_at(dir.path(), false).unwrap_err();
         assert!(error.to_string().contains("no flake.nix here"), "{error:#}");
+    }
+
+    #[test]
+    fn host_prune_counts_only_commands_that_exit_zero() {
+        let plan = PruneReport {
+            containers: vec!["thegn-gone".into()],
+            images: vec!["localhost/thegn-managed:busy".into()],
+            volumes: vec!["thegn-cache".into()],
+            kept_volumes: vec!["thegn-home".into()],
+            bytes: 4096,
+        };
+        let mut seen = Vec::new();
+        let (done, failed) = host_execute(Backend::Podman, &plan, |cmd| {
+            seen.push(cmd.to_string());
+            if cmd.contains("image rm") {
+                // The transport worked but podman refused: image in use.
+                Ok((
+                    false,
+                    String::new(),
+                    "image is in use by a container\n".into(),
+                ))
+            } else if cmd.contains("volume rm") {
+                Err("control channel closed".into())
+            } else {
+                Ok((true, String::new(), String::new()))
+            }
+        });
+        assert_eq!(seen.len(), 3);
+        assert_eq!(done.containers, ["thegn-gone"]);
+        assert!(done.images.is_empty(), "{:?}", done.images);
+        assert!(done.volumes.is_empty(), "{:?}", done.volumes);
+        assert_eq!(done.kept_volumes, ["thegn-home"]);
+        assert_eq!(
+            done.bytes, 0,
+            "partial prune must not claim the plan's bytes"
+        );
+        assert_eq!(
+            failed,
+            [
+                "image localhost/thegn-managed:busy: image is in use by a container",
+                "volume thegn-cache: control channel closed",
+            ]
+        );
+    }
+
+    #[test]
+    fn host_prune_reports_plan_bytes_when_everything_went() {
+        let plan = PruneReport {
+            images: vec!["localhost/thegn-managed:old".into()],
+            bytes: 4096,
+            ..Default::default()
+        };
+        let (done, failed) = host_execute(Backend::Docker, &plan, |cmd| {
+            assert!(cmd.starts_with("docker image rm "), "{cmd}");
+            Ok((true, String::new(), String::new()))
+        });
+        assert!(failed.is_empty());
+        assert_eq!(done.images, ["localhost/thegn-managed:old"]);
+        assert_eq!(done.bytes, 4096);
     }
 }
