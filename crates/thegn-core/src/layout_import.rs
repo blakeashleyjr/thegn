@@ -153,17 +153,21 @@ pub const MAX_LAYOUT_FILE_BYTES: u64 = 1024 * 1024;
 /// for a writer) or read without bound, on the thread that opened the picker.
 fn read_layout_file(path: &Path) -> Option<String> {
     use std::io::Read;
-    let meta = std::fs::metadata(path).ok()?;
+    let file = open_layout_file(path)?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_LAYOUT_FILE_BYTES {
         return None;
     }
     let mut src = String::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(MAX_LAYOUT_FILE_BYTES + 1)
+    file.take(MAX_LAYOUT_FILE_BYTES + 1)
         .read_to_string(&mut src)
         .ok()?;
     (src.len() as u64 <= MAX_LAYOUT_FILE_BYTES).then_some(src)
+}
+
+/// Open a discovery candidate with the regular-file check applied to its descriptor.
+fn open_layout_file(path: &Path) -> Option<std::fs::File> {
+    crate::fsperm::open_regular_file_following(path).ok()
 }
 
 /// Discover importable layouts under the conventional config locations:
@@ -396,37 +400,27 @@ name = "scratch"
         let _ = std::fs::remove_dir_all(&home); // best-effort: test cleanup: scratch removal must never fail the test
     }
 
+    #[cfg(unix)]
     #[test]
-    fn discover_layouts_does_not_block_on_a_fifo() {
-        let home = std::env::temp_dir().join(format!("tg-layouts-fifo-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home); // best-effort: test setup: fresh scratch dir
-        std::fs::create_dir_all(home.join("tmuxinator")).unwrap();
-        std::fs::write(home.join("tmuxinator/ok.yml"), "name: ok\n").unwrap();
-        let fifo = home.join("tmuxinator/pipe.yml");
-        // No mkfifo (e.g. Windows): nothing to prove on this platform.
-        let made = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .is_ok_and(|s| s.success());
-        if !made {
-            let _ = std::fs::remove_dir_all(&home); // best-effort: test cleanup
-            return;
-        }
+    fn layout_file_open_does_not_block_on_a_fifo() {
+        use nix::fcntl::{OFlag, open};
+        use nix::sys::stat::Mode;
+
+        let home = tempfile::tempdir().unwrap();
+        let fifo = home.path().join("pipe.yml");
+        nix::unistd::mkfifo(&fifo, Mode::from_bits_truncate(0o600)).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let scan = home.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(discover_layouts(&scan)); // best-effort: receiver may have timed out
+            tx.send(open_layout_file(&fifo)).unwrap();
         });
         let found = rx.recv_timeout(std::time::Duration::from_secs(5));
         if found.is_err() {
-            // Unblock the stuck reader so the thread can finish.
-            let _ = std::fs::write(&fifo, "name: x\n"); // best-effort: test cleanup
+            // Unblock a stuck FIFO reader without blocking if it has already exited.
+            if let Ok(fd) = open(&fifo, OFlag::O_WRONLY | OFlag::O_NONBLOCK, Mode::empty()) {
+                drop(fd);
+            }
         }
-        let found = found.expect("discover_layouts blocked opening a FIFO");
-        assert_eq!(
-            found.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
-            vec!["ok"]
-        );
-        let _ = std::fs::remove_dir_all(&home); // best-effort: test cleanup: scratch removal must never fail the test
+        let file = found.expect("opening a FIFO discovery candidate blocked");
+        assert!(file.is_none(), "FIFO candidates must be refused");
     }
 }

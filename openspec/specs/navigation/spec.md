@@ -130,7 +130,8 @@ raising a clear error on clone failure without blocking the loop.
 thegn SHALL parse a tmuxinator or sesh project file into a neutral layout
 description (name, root, and windows with cwd and command) offered as a
 worktree/layout source, and a malformed project file MUST produce an error rather
-than a panic. The import is read-only and MUST NOT modify the source file.
+than a panic. Automatic discovery MUST skip non-regular files and files larger
+than 1 MiB. The import is read-only and MUST NOT modify the source file.
 
 #### Scenario: A tmuxinator project imports as a layout
 
