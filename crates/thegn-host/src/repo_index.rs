@@ -149,7 +149,10 @@ pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
     }
     if succeeded {
         match db.prune_unlisted_semantic_files(&root_s, &whole_listing) {
-            Ok(pruned) if pruned > 0 => outcome.changed = true,
+            Ok(pruned) if pruned > 0 => {
+                outcome.changed = true;
+                crate::blast_radius::invalidate_edges_built();
+            }
             Ok(_) => {}
             Err(error) => tracing::debug!(
                 target: "thegn::semantic",

@@ -33,20 +33,31 @@ threads); the loop MUST NOT block on graph work.
 
 thegn SHALL update the graph incrementally by riding the existing diff
 fs-watcher: on a file change it MUST re-parse only files whose stored
-`source_hash` differs from the file's current contents, and rewrite only the
-edges touching those files' entities. A file whose hash is unchanged MUST NOT be
-re-parsed, and entities that vanished from a re-parsed file MUST be removed.
-The graph builder's skip MUST key on the hash at which it last resolved that
-file's edges to completion, not on the stored entity hash alone: the worktree
-index writes the same entity hash without edges, and a file whose language
-server pass failed (overloaded, timed out, not started) MUST stay due so a
-later pass resolves its edges.
+`source_hash` differs from the file's current contents, or whose edges are not
+known complete for that source hash, and rewrite only the edges touching those
+files' entities. A file whose hash is unchanged and whose edge pass is complete
+MUST NOT be re-parsed, and entities that vanished from a re-parsed file MUST be
+removed. The graph builder's skip MUST key on the hash at which it last
+resolved that file's edges to completion, not on the stored entity hash alone:
+the worktree index writes the same entity hash without edges. A matching entity
+hash with no completed edge pass MUST remain due. If the language-server pass
+fails (overloaded, timed out, or not started), the graph build MUST remain
+incomplete so a later watcher refresh can retry the file without another edit.
 
-#### Scenario: Only changed files are re-parsed
+#### Scenario: Only files with stale source or incomplete edges are re-parsed
 
 - **WHEN** the fs-watcher reports a batch of changed paths
-- **THEN** files whose `source_hash` matches the stored row are skipped and only
-  the files whose contents changed are re-parsed and have their edges rewritten
+- **THEN** files whose source hash matches and whose edge pass completed are
+  skipped, while files with changed source or no completed edge pass are
+  re-parsed and have their edges rewritten
+
+#### Scenario: A matching entity hash does not hide an incomplete edge pass
+
+- **WHEN** the worktree index has stored a file's current entity hash but the
+  graph builder has not completed its edge pass, or its language server returns
+  a transient failure
+- **THEN** the graph builder leaves the watcher generation due and retries the
+  file on a later refresh, including after the server recovers without a file edit
 
 #### Scenario: A removed entity drops its edges
 

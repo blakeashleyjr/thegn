@@ -100,6 +100,15 @@ fn mark_edges_built(file: &str, hash: &str) {
     built.insert(file.to_string(), hash.to_string());
 }
 
+/// Entity-index pruning can remove persisted edges without changing the source
+/// hash. Force the next graph pass to validate those files again.
+pub(crate) fn invalidate_edges_built() {
+    EDGES_BUILT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+}
+
 fn supersede_build(root: &Path) -> Option<(CancelToken, u64)> {
     let mut current = BUILD_CANCEL
         .lock()
@@ -176,9 +185,9 @@ pub(crate) fn spawn_graph_build(
         if let Ok(db) = Db::open() {
             // `None` = the diff could not be read: not a completed pass, so it is
             // not recorded and the next tick retries.
-            if let Some(changed) = build_graph(&root, &lsp, &db, &cancel) {
-                BUILT.mark(&root, print);
-                if changed {
+            if let Some(outcome) = build_graph(&root, &lsp, &db, &cancel) {
+                record_build_outcome(&BUILT, &root, print, outcome);
+                if outcome.changed {
                     let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
                 }
             }
@@ -216,9 +225,26 @@ struct FileParse {
 }
 
 /// Build (incrementally) the worktree's blast-radius graph from `git diff HEAD`.
-/// Returns `Some(true)` if any edges were (re)written, `Some(false)` for a
-/// completed pass that wrote none, and `None` when the diff could not be read.
-fn build_graph(root: &Path, lsp: &LspInner, db: &Db, cancel: &CancelToken) -> Option<bool> {
+/// Returns graph-change and pass-completion state separately. `None` means the
+/// diff could not be read or the pass was cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BuildOutcome {
+    changed: bool,
+    complete: bool,
+}
+
+fn record_build_outcome(
+    seen: &crate::diff_watch::Seen,
+    root: &Path,
+    print: Option<crate::diff_watch::WatchPrint>,
+    outcome: BuildOutcome,
+) {
+    if outcome.complete {
+        seen.mark(root, print);
+    }
+}
+
+fn build_graph(root: &Path, lsp: &LspInner, db: &Db, cancel: &CancelToken) -> Option<BuildOutcome> {
     build_graph_with_file_persist_hook(root, lsp, db, cancel, || {})
 }
 
@@ -228,19 +254,20 @@ fn build_graph_with_file_persist_hook(
     db: &Db,
     cancel: &CancelToken,
     mut after_file_persist: impl FnMut(),
-) -> Option<bool> {
+) -> Option<BuildOutcome> {
     let loc = GitLoc::for_worktree(root);
     let root_s = root.to_string_lossy().into_owned();
     let diff = head_diff_text(&loc)?;
     let files = thegn_core::patch::parse_patch(&diff);
     if files.is_empty() || files.len() > MAX_CHANGED_FILES {
-        return Some(false);
+        return Some(BuildOutcome { changed: false, complete: true });
     }
 
     // Per-file parse cache, keyed by absolute path (caller files are re-used
     // across changed callees).
     let mut cache: HashMap<String, FileParse> = HashMap::new();
     let mut changed_any = false;
+    let mut complete = true;
 
     for f in &files {
         if cancel.is_cancelled() {
@@ -267,7 +294,10 @@ fn build_graph_with_file_persist_hook(
 
         // Persist this file's entities (drops entities that vanished) + hash.
         let rows = entity_rows(&root_s, &abs_s, &file_entities, &hash);
-        let _ = db.replace_file_entities(&abs_s, &rows); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
+        let mut file_complete = db.replace_file_entities(&abs_s, &rows).is_ok();
+        if !file_complete {
+            complete = false;
+        }
         after_file_persist();
         if invalidate_cancelled_file(db, cancel, &root_s, &abs_s, &file_entities) {
             return None;
@@ -282,7 +312,9 @@ fn build_graph_with_file_persist_hook(
         );
 
         if changed.is_empty() {
-            mark_edges_built(&abs_s, &hash);
+            if file_complete {
+                mark_edges_built(&abs_s, &hash);
+            }
             continue;
         }
 
@@ -291,7 +323,9 @@ fn build_graph_with_file_persist_hook(
         // semantic graph is tree-sitter-tier (the `Lang::from_path` guard above),
         // so the registry key here always maps to a grammar too.
         let Some(key) = lsp.resolve_key(&f.new_path) else {
-            mark_edges_built(&abs_s, &hash);
+            if file_complete {
+                mark_edges_built(&abs_s, &hash);
+            }
             continue;
         };
         let client = match lsp.client_with_cancel(root, &key, Some(cancel)) {
@@ -301,10 +335,14 @@ fn build_graph_with_file_persist_hook(
                 return None;
             }
             Err(LspError::Overloaded) => {
+                complete = false;
                 tracing::debug!(target: "thegn::lsp", file = %f.new_path, "blast radius skipped an overloaded LSP file");
                 continue;
             }
-            Err(_) => continue,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
         };
         let uri = path_to_uri_os(&abs);
         let _ = client.did_open(&uri, &src); // best-effort: LSP did_open is advisory: a missed open just means the server discovers the file itself
@@ -316,10 +354,14 @@ fn build_graph_with_file_persist_hook(
                 return None;
             }
             Err(LspError::Overloaded) => {
+                complete = false;
                 tracing::debug!(target: "thegn::lsp", file = %f.new_path, "blast radius skipped an overloaded LSP file");
                 continue;
             }
-            Err(_) => continue,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
         };
 
         let mut callee_ids: Vec<String> = Vec::new();
@@ -405,16 +447,28 @@ fn build_graph_with_file_persist_hook(
         }
 
         for c in &caller_upserts {
-            let _ = db.upsert_entity(c); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
+            if db.upsert_entity(c).is_err() {
+                file_complete = false;
+                complete = false;
+            }
         }
         let edges_written = db.replace_edges_for_dsts(&callee_ids, &edges).is_ok(); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
-        if edges_written && !file_overloaded && !file_incomplete {
+        if !edges_written || file_overloaded || file_incomplete {
+            file_complete = false;
+        }
+        if !file_complete {
+            complete = false;
+        }
+        if file_complete {
             mark_edges_built(&abs_s, &hash);
         }
         changed_any = true;
     }
 
-    Some(changed_any)
+    Some(BuildOutcome {
+        changed: changed_any,
+        complete,
+    })
 }
 
 /// Read the semantic graph's diff. A failing diff is an empty completed pass
@@ -758,9 +812,17 @@ mod tests {
         let live = CancelToken::new();
 
         let mut processed = 0;
+        let first = build_graph_with_file_persist_hook(repo.path(), &lsp, &db, &live, || {
+            processed += 1
+        })
+        .expect("diff pass completes despite transient LSP failure");
+        assert!(!first.complete, "transient LSP failure keeps the pass incomplete");
+        let watcher = crate::diff_watch::Seen::new();
+        let print = crate::diff_watch::WatchPrint::for_test(1, 1);
+        record_build_outcome(&watcher, repo.path(), Some(print), first);
         assert!(
-            build_graph_with_file_persist_hook(repo.path(), &lsp, &db, &live, || processed += 1)
-                .is_some()
+            !watcher.matches(repo.path(), Some(print)),
+            "incomplete work must leave this watcher generation eligible for retry"
         );
         assert_eq!(
             processed, 1,
@@ -768,11 +830,110 @@ mod tests {
         );
 
         // Its edges were never resolved, so the next pass retries it.
-        assert!(
-            build_graph_with_file_persist_hook(repo.path(), &lsp, &db, &live, || processed += 1)
-                .is_some()
-        );
+        let retry = build_graph_with_file_persist_hook(repo.path(), &lsp, &db, &live, || {
+            processed += 1
+        })
+        .expect("same source remains retryable");
+        assert!(!retry.complete);
         assert_eq!(processed, 2, "a failed LSP pass must stay retryable");
+    }
+
+    #[test]
+    fn pruning_a_file_invalidates_its_edge_completion_hash() {
+        fn git(root: &Path, args: &[&str]) {
+            let mut command = thegn_core::util::git_cmd(root);
+            command
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null");
+            crate::bounded_git_probe::capture(command, None, "blast-radius prune fixture")
+                .unwrap_or_else(|error| panic!("git {args:?} failed: {error}"));
+        }
+
+        let repo = tempfile::Builder::new()
+            .prefix("thegn-blast-prune-")
+            .tempdir()
+            .unwrap();
+        git(repo.path(), &["init", "-q"]);
+        git(repo.path(), &["config", "user.name", "Test"]);
+        git(repo.path(), &["config", "user.email", "test@example.invalid"]);
+        let source = repo.path().join("src/lib.rs");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let caller_file = repo.path().join("src/caller.rs");
+        let caller_contents = "pub fn user() { target(); }\n";
+        std::fs::write(&caller_file, caller_contents).unwrap();
+        let contents = "pub fn target() { let _x = 1; }\n";
+        std::fs::write(&source, "pub fn target() {}\n").unwrap();
+        git(repo.path(), &["add", "src/lib.rs", "src/caller.rs"]);
+        git(
+            repo.path(),
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "seed"],
+        );
+        std::fs::write(&source, contents).unwrap();
+        let db = Db::open_memory().unwrap();
+        crate::repo_index::crawl_worktree(repo.path(), 100, &db);
+        let abs_source = source.to_string_lossy().into_owned();
+        let hash = source_hash(contents);
+        let indexed = db.entities_under(&repo.path().to_string_lossy()).unwrap();
+        let target = indexed
+            .iter()
+            .find(|entity| entity.file == abs_source && entity.name == "target")
+            .expect("indexed callee");
+        let caller_path = caller_file.to_string_lossy().into_owned();
+        let caller = indexed
+            .iter()
+            .find(|entity| entity.file == caller_path && entity.name == "user")
+            .expect("indexed caller");
+        db.replace_edges_for_dsts(
+            std::slice::from_ref(&target.id),
+            &[SemEdgeRow {
+                src_id: caller.id.clone(),
+                dst_id: target.id.clone(),
+                kind: "ref".to_string(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(db.callers_of(&target.id).unwrap().len(), 1);
+        mark_edges_built(&abs_source, &hash);
+        assert!(edges_current(&abs_source, &hash));
+
+        git(repo.path(), &["rm", "-f", "src/lib.rs"]);
+        crate::repo_index::crawl_worktree(repo.path(), 100, &db);
+        assert!(!edges_current(&abs_source, &hash));
+        assert!(db.callers_of(&target.id).unwrap().is_empty());
+
+        std::fs::write(&source, contents).unwrap();
+        git(repo.path(), &["add", "src/lib.rs"]);
+        let config = thegn_core::config::Config {
+            lsp: thegn_core::config::LspConfig {
+                enabled: true,
+                servers: vec![thegn_core::config::LspServerConfig {
+                    lang: "rust".into(),
+                    command: repo
+                        .path()
+                        .join("missing-language-server")
+                        .to_string_lossy()
+                        .into_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let supervisor = crate::lsp::LspSupervisor::from_config(&config);
+        let lsp = supervisor.handle();
+        let live = CancelToken::new();
+        let mut processed = 0;
+        let outcome = build_graph_with_file_persist_hook(
+            repo.path(),
+            &lsp,
+            &db,
+            &live,
+            || processed += 1,
+        )
+        .expect("restored source can be processed");
+        assert_eq!(processed, 1, "restored file must resolve its edges again");
+        assert!(!outcome.complete, "missing server leaves rebuilt edges due");
     }
 
     #[test]

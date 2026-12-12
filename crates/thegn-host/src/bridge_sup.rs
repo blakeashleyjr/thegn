@@ -50,13 +50,13 @@ struct Connecting {
 }
 
 /// One in-flight [`BridgeSupervisor::connect`] for a host path; released on drop.
-struct ConnectTicket<'a> {
-    inner: &'a Inner,
+pub(crate) struct ConnectTicket {
+    inner: Arc<Inner>,
     host_path: String,
     epoch: u64,
 }
 
-impl Drop for ConnectTicket<'_> {
+impl Drop for ConnectTicket {
     fn drop(&mut self) {
         let mut connecting = self
             .inner
@@ -96,10 +96,21 @@ impl BridgeSupervisor {
     /// Best-effort: a spawn failure is logged and leaves the per-op git path as
     /// the fallback (no panic, never blocks — call off the event loop).
     pub fn connect(&self, loc: &GitLoc, workdir: &str, host_path: &str, cmd: Command) {
+        let ticket = self.begin_connect(host_path);
+        self.connect_with_ticket(loc, workdir, host_path, cmd, ticket);
+    }
+
+    pub(crate) fn connect_with_ticket(
+        &self,
+        loc: &GitLoc,
+        workdir: &str,
+        host_path: &str,
+        cmd: Command,
+        ticket: ConnectTicket,
+    ) {
         if bridge::bridge_key(loc).is_none() || self.is_connected(loc) {
             return;
         }
-        let ticket = self.begin_connect(host_path);
         match BridgeClient::spawn(cmd) {
             Ok(client) => {
                 self.register_client(loc, workdir, host_path, Arc::new(client), Some(&ticket));
@@ -113,7 +124,7 @@ impl BridgeSupervisor {
     /// the resulting [`ExecSession`] channels. `rt` is the host runtime handle the
     /// session's driver task lives on. Best-effort: a failure leaves the per-op
     /// (CLI) git path as the fallback, same as [`connect`](Self::connect).
-    pub(crate) fn connect_native(&self, args: NativeBridgeArgs<'_>) {
+    pub(crate) fn connect_native(&self, args: NativeBridgeArgs<'_>, ticket: ConnectTicket) {
         let NativeBridgeArgs {
             loc,
             workdir,
@@ -126,7 +137,6 @@ impl BridgeSupervisor {
         if bridge::bridge_key(loc).is_none() || self.is_connected(loc) {
             return;
         }
-        let ticket = self.begin_connect(host_path);
         match open_bridge_native(&provider, &sandbox_id, bridge, &rt) {
             Ok(client) => {
                 self.register_client(loc, workdir, host_path, Arc::new(client), Some(&ticket));
@@ -149,7 +159,7 @@ impl BridgeSupervisor {
     }
 
     /// Mark a connect for `host_path` as in flight (see `Inner::connecting`).
-    fn begin_connect(&self, host_path: &str) -> ConnectTicket<'_> {
+    pub(crate) fn begin_connect(&self, host_path: &str) -> ConnectTicket {
         let mut connecting = self
             .inner
             .connecting
@@ -163,7 +173,7 @@ impl BridgeSupervisor {
             });
         entry.in_flight += 1;
         ConnectTicket {
-            inner: &self.inner,
+            inner: self.inner.clone(),
             host_path: host_path.to_string(),
             epoch: entry.epoch,
         }
@@ -179,7 +189,7 @@ impl BridgeSupervisor {
         workdir: &str,
         host_path: &str,
         client: Arc<BridgeClient>,
-        ticket: Option<&ConnectTicket<'_>>,
+        ticket: Option<&ConnectTicket>,
     ) {
         let Some(key) = bridge::bridge_key(loc) else {
             return;
@@ -1456,7 +1466,8 @@ mod tests {
             .into_owned();
         let loc = GitLoc::provider(vec!["sup-close-race".into(), d.clone()], d.clone());
 
-        // The connect has started spawning the agent...
+        // Location lookup has completed and the worker is paused during
+        // environment preparation, before either transport starts...
         let ticket = sup.begin_connect(&d);
         // ...the worktree is closed meanwhile (nothing is registered yet)...
         sup.disconnect_path(&d);
