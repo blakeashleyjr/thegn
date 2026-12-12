@@ -153,7 +153,7 @@ impl CompletionSource for DbSource {
         self.kind
     }
 
-    fn candidates(&self, _current: &str, deadline: &Deadline) -> Vec<Candidate> {
+    fn candidates(&self, current: &str, deadline: &Deadline) -> Vec<Candidate> {
         let sql = self.query();
         if sql.is_empty() || deadline.expired() {
             return Vec::new();
@@ -174,9 +174,19 @@ impl CompletionSource for DbSource {
                     ))
                 })
                 .ok()?;
+            // Prefix-filter BEFORE the row cap, or a match older than the
+            // newest few hundred rows is never offered. The description counts
+            // too: worktree rows also complete by branch, repo rows by path.
+            let matches = |c: &Candidate| {
+                c.value.starts_with(current)
+                    || c.description
+                        .as_deref()
+                        .is_some_and(|d| d.starts_with(current))
+            };
             Some(
                 mapped
                     .filter_map(Result::ok)
+                    .filter(matches)
                     .take(super::MAX_CANDIDATES * 4)
                     .collect(),
             )
@@ -588,6 +598,38 @@ mod tests {
         // The name-less row still completes by path, and never as "".
         assert!(all.contains(&"/code/beta".to_string()));
         assert!(!all.iter().any(String::is_empty));
+    }
+
+    #[test]
+    fn an_old_matching_row_survives_the_row_cap() {
+        // Regression: rows were capped at MAX_CANDIDATES * 4 BEFORE prefix
+        // filtering, so with enough newer worktrees an older one (or its
+        // branch) could never be completed, whatever the user typed.
+        let (_d, path) = seeded();
+        {
+            let db = Db::open_at(&path).expect("open");
+            let conn = db.conn();
+            conn.execute(
+                "INSERT INTO worktrees (worktree, session_name, tab_name, repo_path, branch, created_at) \
+                 VALUES ('/old/target', 's', 'target', '/code/t', 'tg/target', 0)",
+                [],
+            )
+            .unwrap();
+            let n = super::super::MAX_CANDIDATES * 4 + 10;
+            for i in 0..n {
+                conn.execute(
+                    "INSERT INTO worktrees (worktree, session_name, tab_name, repo_path, branch, created_at) \
+                     VALUES (?1, 's', 'x', '/code/x', NULL, ?2)",
+                    rusqlite::params![format!("/wt/new-{i:05}"), 1000 + i as i64],
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(
+            values(SourceKind::Worktree, &path, "/old/"),
+            ["/old/target"]
+        );
+        assert_eq!(values(SourceKind::Worktree, &path, "tg/tar"), ["tg/target"]);
     }
 
     #[test]

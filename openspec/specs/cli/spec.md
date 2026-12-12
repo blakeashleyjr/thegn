@@ -638,6 +638,13 @@ A completion request:
 - **THEN** the candidates come from that profile's state, not the default
   profile's
 
+#### Scenario: A half-typed profile name is not a profile
+
+- **WHEN** a completion is requested with the cursor on the value of
+  `--profile` (for example `thegn --profile wo<TAB>`)
+- **THEN** the partial word is not treated as the selected profile, and no
+  profile directory is created for it
+
 ### Requirement: Completion value sources are implemented or reserved
 
 Each value-taking slot in the CLI tree — identified by its command path and

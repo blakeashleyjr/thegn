@@ -43,13 +43,20 @@ pub use catalog::{CATALOG, Reserved, Slot, SourceKind};
 /// `--profile` that matters lives in the words *after* the `--`, not in our own
 /// argv. Falls back to scanning the whole thing, which is the shape a plain
 /// `COMPLETE=zsh thegn` registration request has.
-pub fn profile_from_completion_argv(argv: &[String]) -> Option<&str> {
+///
+/// `current` is the index, within the words after `--`, of the word the cursor
+/// is on (`_CLAP_COMPLETE_INDEX` for bash/zsh/elvish); `None` means the last
+/// word is the current one, which is the fish/PowerShell shape. That word is
+/// still being typed, so it is never read as a profile name: `thegn --profile
+/// wo<TAB>` must not reroot to (and `mkdir -p`) a profile called `wo`.
+pub fn profile_from_completion_argv(argv: &[String], current: Option<usize>) -> Option<&str> {
     let after = argv
         .iter()
         .position(|a| a == "--")
         .map(|i| &argv[i + 1..])
         .unwrap_or(&[]);
-    profile_from_argv(after).or_else(|| profile_from_argv(argv))
+    let current = current.or_else(|| after.len().checked_sub(1));
+    scan_profile(after, current).or_else(|| profile_from_argv(argv))
 }
 
 /// Scan one command line for `--profile <name>` / `--profile=<name>`.
@@ -60,16 +67,34 @@ pub fn profile_from_completion_argv(argv: &[String]) -> Option<&str> {
 /// `--profile` with no value, and treats an empty value as absent (which is what
 /// [`crate::profile::reroot`] does with one anyway).
 pub fn profile_from_argv(args: &[String]) -> Option<&str> {
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
+    scan_profile(args, None)
+}
+
+/// `profile_from_argv`, ignoring the word at index `skip` (the partial word
+/// under the cursor) both as a flag and as a flag's value.
+fn scan_profile(args: &[String], skip: Option<usize>) -> Option<&str> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if Some(i) == skip {
+            i += 1;
+            continue;
+        }
         if arg == "--" {
             return None;
         }
         let value = if let Some(v) = arg.strip_prefix("--profile=") {
             v
         } else if arg == "--profile" {
-            it.next()?.as_str()
+            i += 1;
+            if Some(i) == skip {
+                // `--profile <partial>`: the value is not chosen yet.
+                i += 1;
+                continue;
+            }
+            args.get(i)?.as_str()
         } else {
+            i += 1;
             continue;
         };
         return (!value.trim().is_empty()).then_some(value);
@@ -198,19 +223,44 @@ mod tests {
             "rm",
             "",
         ]);
-        assert_eq!(profile_from_completion_argv(&argv), Some("work"));
+        assert_eq!(profile_from_completion_argv(&argv, None), Some("work"));
+        assert_eq!(profile_from_completion_argv(&argv, Some(5)), Some("work"));
 
         // A registration request (no `--`) still honours our own argv.
         let argv = args(&["thegn", "--profile=work"]);
-        assert_eq!(profile_from_completion_argv(&argv), Some("work"));
+        assert_eq!(profile_from_completion_argv(&argv, None), Some("work"));
 
         // Neither side names one.
         let argv = args(&["thegn", "--", "thegn", "wt", "rm", ""]);
-        assert_eq!(profile_from_completion_argv(&argv), None);
+        assert_eq!(profile_from_completion_argv(&argv, None), None);
 
         // A `--` with nothing after it is not an out-of-bounds slice.
-        assert_eq!(profile_from_completion_argv(&args(&["thegn", "--"])), None);
-        assert_eq!(profile_from_completion_argv(&[]), None);
+        assert_eq!(
+            profile_from_completion_argv(&args(&["thegn", "--"]), None),
+            None
+        );
+        assert_eq!(profile_from_completion_argv(&[], None), None);
+        assert_eq!(profile_from_completion_argv(&[], Some(7)), None);
+    }
+
+    #[test]
+    fn profile_scan_ignores_the_partial_word_under_the_cursor() {
+        // Regression: `thegn --profile wo<TAB>` used to return `wo`, and the
+        // host rerooted to (and `mkdir -p`d) a profile named after a half-typed
+        // word on every keypress.
+        let argv = args(&["thegn", "--", "thegn", "--profile", "wo"]);
+        assert_eq!(profile_from_completion_argv(&argv, None), None);
+        assert_eq!(profile_from_completion_argv(&argv, Some(2)), None);
+        let argv = args(&["thegn", "--", "thegn", "--profile=wo"]);
+        assert_eq!(profile_from_completion_argv(&argv, None), None);
+
+        // bash/zsh hand over words after the cursor too; the index says which
+        // one is partial, and a finished `--profile` elsewhere still counts.
+        let argv = args(&["thegn", "--", "thegn", "--profile", "wo", "wt", "rm", "x"]);
+        assert_eq!(profile_from_completion_argv(&argv, Some(2)), None);
+        assert_eq!(profile_from_completion_argv(&argv, Some(5)), Some("wo"));
+        let argv = args(&["thegn", "--", "thegn", "wt", "--profile", "work", "rm"]);
+        assert_eq!(profile_from_completion_argv(&argv, Some(1)), Some("work"));
     }
 
     #[test]

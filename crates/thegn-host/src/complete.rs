@@ -142,7 +142,10 @@ pub fn maybe_complete() {
         // Reroot for `thegn --profile work …` BEFORE any source resolves a
         // path, so completing under a profile reads that profile's DB and
         // config overlay.
-        match thegn_core::profile::reroot(profile_from_completion_argv(&lossy_argv())) {
+        // The cursor word is excluded: a half-typed `--profile wo<TAB>` must
+        // not create a `wo` profile.
+        let argv = lossy_argv();
+        match thegn_core::profile::reroot(profile_from_completion_argv(&argv, completion_index())) {
             Ok(()) => serve(),
             // A completion request must stay an empty successful response on
             // selector refusal; it must never fall through into normal launch.
@@ -152,6 +155,14 @@ pub fn maybe_complete() {
         Ok(_served) => std::process::exit(0),
         Err(_panic) => std::process::exit(0),
     }
+}
+
+/// The index of the word under the cursor, as `clap_complete`'s bash, zsh and
+/// elvish shims export it. Absent (fish, PowerShell) means the last word.
+fn completion_index() -> Option<usize> {
+    std::env::var("_CLAP_COMPLETE_INDEX")
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
 }
 
 /// This process's argv as `String`s, lossily.
