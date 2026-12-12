@@ -17,7 +17,10 @@ pub fn mean_mhz(khz: &[u64]) -> Option<u64> {
     if khz.is_empty() {
         return None;
     }
-    Some(khz.iter().sum::<u64>() / khz.len() as u64 / 1000)
+    let sum = khz
+        .iter()
+        .fold(0_u64, |sum, value| sum.saturating_add(*value));
+    Some(sum / khz.len() as u64 / 1000)
 }
 impl CpuFreqPart {
     pub fn mean_cur_mhz(&self) -> Option<u64> {
@@ -26,7 +29,7 @@ impl CpuFreqPart {
             .iter()
             .filter_map(|policy| policy.cur_khz)
             .fold((0_u64, 0_u64), |(sum, count), value| {
-                (sum + value, count + 1)
+                (sum.saturating_add(value), count + 1)
             });
         (count > 0).then(|| sum / count / 1000)
     }
@@ -160,6 +163,19 @@ mod tests {
             part.class_mean_cur_mhz(CoreClass::Performance),
             Some(u64::MAX / 2 / 1000)
         );
+    }
+    #[test]
+    fn whole_part_and_slice_means_do_not_overflow_on_huge_values() {
+        let huge = CpuPolicy {
+            cur_khz: Some(u64::MAX),
+            ..CpuPolicy::default()
+        };
+        let part = CpuFreqPart {
+            policies: vec![huge, huge],
+            ..CpuFreqPart::default()
+        };
+        assert_eq!(part.mean_cur_mhz(), Some(u64::MAX / 2 / 1000));
+        assert_eq!(mean_mhz(&[u64::MAX, u64::MAX]), Some(u64::MAX / 2 / 1000));
     }
     #[test]
     fn part_clears_values_and_retains_policy_capacity() {
