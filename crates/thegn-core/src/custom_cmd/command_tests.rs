@@ -376,3 +376,13 @@ fn write_admission_checks_only_added_or_edited_definitions() {
     let edited = "[[git_commands]]\nkey='a'\ncommand='echo x {{.SelectedFile}}'\n";
     assert!(validate_write(a, edited).is_err());
 }
+
+#[test]
+fn write_admission_matches_retained_definitions_only_once() {
+    let legacy = "[[git_commands]]\nkey='x'\ncommand='echo {{.SelectedFile}}'\n";
+    let duplicated = format!("{legacy}{legacy}");
+
+    let error = validate_write(legacy, &duplicated).unwrap_err();
+
+    assert!(error.starts_with("git_commands[1]:"), "{error}");
+}

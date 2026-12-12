@@ -356,16 +356,19 @@ pub fn validate_write(before: &str, after: &str) -> Result<(), String> {
         .and_then(toml::Value::as_array)
         .map_or(&[][..], Vec::as_slice);
     let entries = value.as_array().map_or(&[][..], Vec::as_slice);
-    let errors: Vec<String> = commands
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| entries.get(*i).is_none_or(|entry| !prior.contains(entry)))
-        .filter_map(|(i, cmd)| {
-            validate(cmd)
-                .err()
-                .map(|e| format!("git_commands[{i}]: {e}"))
-        })
-        .collect();
+    let mut unmatched_prior = prior.to_vec();
+    let mut errors = Vec::new();
+    for (i, cmd) in commands.iter().enumerate() {
+        if let Some(entry) = entries.get(i)
+            && let Some(prior_index) = unmatched_prior.iter().position(|old| old == entry)
+        {
+            unmatched_prior.remove(prior_index);
+            continue;
+        }
+        if let Err(error) = validate(cmd) {
+            errors.push(format!("git_commands[{i}]: {error}"));
+        }
+    }
     if errors.is_empty() {
         Ok(())
     } else {

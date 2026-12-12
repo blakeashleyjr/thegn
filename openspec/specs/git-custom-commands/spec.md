@@ -10,6 +10,8 @@ Custom Git commands run user-configured argv or shell templates against the sele
 
 Custom Git commands SHALL compile into typed argument data or validated shell text before dispatch. Argument templates SHALL keep each value in its original argument. Shell templates with placeholders SHALL require explicit safe policy admission and SHALL reject unsupported or ambiguous contexts before execution. Missing values, invalid paths/filters and NUL SHALL fail closed.
 
+Config writes MAY retain existing legacy command definitions while validating every added or edited definition. In shell templates with placeholders, carriage return and form feed SHALL NOT delimit safe words.
+
 #### Scenario: Hostile commit subject
 
 - **WHEN** a selected subject contains quotes, newlines, backticks, redirections or command substitutions
@@ -19,6 +21,16 @@ Custom Git commands SHALL compile into typed argument data or validated shell te
 
 - **WHEN** a shell template omits its migration policy or embeds a placeholder in a quote, assignment or unsupported shell context
 - **THEN** validation identifies the command field and invocation refuses without discarding unrelated configuration
+
+#### Scenario: Retained legacy command during a config repair
+
+- **WHEN** a config write keeps an existing invalid legacy command while removing a sibling command
+- **THEN** the retained definition does not block the write, and every newly added or edited definition is still validated
+
+#### Scenario: CR or form feed beside a shell placeholder
+
+- **WHEN** a shell template uses carriage return or form feed between a command word and a placeholder
+- **THEN** validation rejects the template because those bytes do not safely delimit shell words
 
 ### Requirement: Execution preserves template admission
 

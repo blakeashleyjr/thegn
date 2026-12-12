@@ -74,10 +74,14 @@ pub fn run(
                     })
                     .err();
                 let diagnostics = thegn_core::config_validate::validate_diagnostics(written);
+                // The fenced writer has already applied custom_cmd::validate_write
+                // structurally. Do not re-admit those errors by their rendered index,
+                // which can change when a retained legacy command moves.
                 let enum_errs: Vec<String> = diagnostics
                     .iter()
                     .filter(|d| {
                         d.severity == thegn_core::config_validate::ValidationSeverity::Error
+                            && !d.message.starts_with("git_commands[")
                     })
                     .map(|d| d.message.clone())
                     .collect();
@@ -742,6 +746,33 @@ mod tests {
             errors[0].contains("unknown_policy: unknown key"),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn config_set_can_keep_a_legacy_custom_command_after_reordering() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[[git_commands]]\nkey='v'\nargv=['printf', 'ready']\n\n[[git_commands]]\nkey='l'\ncommand='echo {{.SelectedFile}}'\n",
+        )
+        .unwrap();
+
+        run(
+            &Config::default(),
+            Action::Set {
+                key: "git_commands".into(),
+                value: "[{ key = 'l', command = 'echo {{.SelectedFile}}' }]".into(),
+            },
+            path.clone(),
+            Some(dir.path().to_owned()),
+        )
+        .expect("a retained legacy command may move when its valid sibling is removed");
+
+        let written = std::fs::read_to_string(path).unwrap();
+        let parsed: toml::Value = toml::from_str(&written).unwrap();
+        assert_eq!(parsed["git_commands"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["git_commands"][0]["key"].as_str(), Some("l"));
     }
 
     #[test]
