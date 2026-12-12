@@ -119,10 +119,11 @@ pub(crate) fn seed_target(
     use thegn_core::sandbox::Backend as B;
     // Prefer a valid, non-`auto` per-worktree override over the global default;
     // an empty/`auto`/unparseable value falls back to config.
+    // The parser is case-insensitive, so `auto` is filtered AFTER parsing: a
+    // stored `AUTO` must fall back to config too, not mask it.
     let effective = override_backend
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "auto")
         .and_then(|s| thegn_core::config::SandboxBackend::from_str_validated(s).ok())
+        .filter(|b| *b != thegn_core::config::SandboxBackend::Auto)
         .unwrap_or(cfg.sandbox.backend);
     // `auto` (None) means the chain resolves off-thread — unknowable here.
     let b = B::from_config(effective)?;
@@ -482,6 +483,23 @@ mod tests {
         assert_eq!(seed_target(&cfg, false, Some("")), None);
         assert_eq!(seed_target(&cfg, false, Some("auto")), None);
         assert_eq!(seed_target(&cfg, false, Some("nonsense")), None);
+    }
+
+    #[test]
+    fn seed_target_auto_override_falls_back_to_config_in_any_case() {
+        // `from_str_validated` is case-insensitive; an `AUTO`/` Auto ` override
+        // must fall back to the global backend like `auto` does, not parse to
+        // `Auto` and mask a configured bwrap (which declines to the generic seed).
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.sandbox.enabled = true;
+        cfg.sandbox.backend = thegn_core::config::SandboxBackend::Bwrap;
+        for o in ["auto", "AUTO", " Auto "] {
+            assert_eq!(
+                seed_target(&cfg, false, Some(o)).map(|t| t.backend),
+                Some(BackendClass::HostToolchain("bwrap".into())),
+                "override {o:?} falls back to config"
+            );
+        }
     }
 
     #[test]
