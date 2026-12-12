@@ -621,3 +621,64 @@ fn a_runner_that_proves_nothing_was_dispatched_is_a_refusal_not_unproven() {
     let readback = selected_job_readback("job-never-sent", Err(failure));
     assert!(matches!(readback.status, JobStatus::Rejected { .. }));
 }
+
+#[test]
+fn timeout_and_shards_are_capped_by_policy() {
+    // THE-3267: an unbounded deadline or shard count passed validation and
+    // reached `Duration::from_millis` in the selected-runner route.
+    for invalid in [
+        format!("{MINIMAL}timeout: 99999999h"),
+        format!("{MINIMAL}timeout: 169h"),
+        MINIMAL.replace(
+            "argv: [cargo, build]",
+            "argv: [cargo, build], timeout: 99999999h",
+        ),
+        format!("{MINIMAL}shards: 4294967295"),
+        format!("{MINIMAL}shards: 1025"),
+    ] {
+        assert!(JobSpec::parse_yaml(&invalid).is_err(), "{invalid}");
+    }
+    for valid in [
+        format!("{MINIMAL}timeout: 168h"),
+        format!("{MINIMAL}shards: 1024"),
+    ] {
+        JobSpec::parse_yaml(&valid).unwrap();
+    }
+}
+
+#[test]
+fn blank_padded_and_dot_only_paths_are_rejected() {
+    // THE-3267: "  " and "." were accepted as confined guest paths, so a
+    // cache path `~/.` named the whole guest home.
+    for path in [
+        "'  '", "'.'", "'~/.'", "'./.'", "' dir'", "'dir '", "'a/./b'", "'a//b'",
+    ] {
+        for invalid in [
+            format!("{MINIMAL}artifacts: [{path}]"),
+            format!("{MINIMAL}source: {{exclude: [{path}]}}"),
+            format!("{MINIMAL}caches: [{{key: k, paths: [{path}]}}]"),
+        ] {
+            assert!(JobSpec::parse_yaml(&invalid).is_err(), "{invalid}");
+        }
+    }
+    for valid in [
+        format!("{MINIMAL}artifacts: [dir/report.xml, 'my report']"),
+        format!("{MINIMAL}caches: [{{key: k, paths: ['~/.cache', .cargo]}}]"),
+    ] {
+        JobSpec::parse_yaml(&valid).unwrap();
+    }
+}
+
+#[test]
+fn restore_keys_are_literal_prefixes() {
+    // THE-3267: restore keys are declared prefixes, so an interpolation there
+    // must not pass through unevaluated.
+    for key in ["'pw-${hash(package-lock.json)}'", "'pw-${'"] {
+        let invalid = format!("{MINIMAL}caches: [{{key: k, paths: [dir], restoreKeys: [{key}]}}]");
+        assert!(JobSpec::parse_yaml(&invalid).is_err(), "{invalid}");
+    }
+    JobSpec::parse_yaml(&format!(
+        "{MINIMAL}caches: [{{key: k, paths: [dir], restoreKeys: [pw-, pw-$]}}]"
+    ))
+    .unwrap();
+}
