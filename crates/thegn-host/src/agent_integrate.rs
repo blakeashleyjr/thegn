@@ -144,8 +144,17 @@ fn read_if_exists(provider: &Provider, id: &str, path: &str) -> anyhow::Result<O
     }
 }
 
+/// The directory to create before writing `path`; `None` when there is nothing
+/// to create (no directory part, or the parent is the filesystem root, which
+/// `rsplit_once` reports as the empty string).
+fn parent_dir(path: &str) -> Option<&str> {
+    path.rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .filter(|dir| !dir.is_empty())
+}
+
 fn mkdir_parent(provider: &Provider, id: &str, path: &str) -> anyhow::Result<()> {
-    let Some((dir, _)) = path.rsplit_once('/') else {
+    let Some(dir) = parent_dir(path) else {
         return Ok(());
     };
     let argv = ["/bin/sh", "-c", "mkdir -p \"$1\"", "sh", dir].map(String::from);
@@ -386,6 +395,14 @@ mod tests {
         assert_eq!(merged_hooks(HookKind::CodexNotify, &toml), Ok(None));
         assert!(merged_hooks(HookKind::CodexNotify, "notify = [\"mine\"]\n").is_err());
         assert!(layout("pi").unwrap().hooks.is_none());
+    }
+
+    #[test]
+    fn parent_dir_of_a_root_level_file_is_nothing_to_create() {
+        // `$HOME=/` yields `/.claude.json`; `mkdir -p ""` would fail the write.
+        assert_eq!(parent_dir("/.claude.json"), None);
+        assert_eq!(parent_dir("bare"), None);
+        assert_eq!(parent_dir("/home/u/.claude.json"), Some("/home/u"));
     }
 
     #[test]
