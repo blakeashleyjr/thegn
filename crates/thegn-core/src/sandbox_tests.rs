@@ -2,6 +2,41 @@ use super::*;
 use crate::sandbox_mounts::{host_toolchain_mounts, parse_mount};
 
 #[test]
+fn transportless_build_refuses_before_any_provisioning_runner_call() {
+    let placements = [
+        Placement::AgentOnly {
+            provider: "build-host-1".into(),
+            environment: "env".into(),
+        },
+        Placement::Provider(crate::placement::ProviderPlacement {
+            provider: "build-host-1".into(),
+            id: "thegn-test".into(),
+            interactive_prefix: vec![],
+            control_prefix: vec![],
+            up_command: vec![],
+            down_command: vec![],
+        }),
+    ];
+
+    for placement in placements {
+        let spec = SandboxSpec {
+            backend: Backend::Podman,
+            placement,
+            build: Some(crate::sandbox_build::SandboxBuild::default()),
+            ..SandboxSpec::default()
+        };
+        let mut runner_calls = 0;
+        let result = ensure_build_transport_before_provisioning(&spec, || {
+            runner_calls += 1;
+            Ok(())
+        });
+
+        assert!(result.is_err(), "transportless build must be refused");
+        assert_eq!(runner_calls, 0, "refusal must precede provisioning");
+    }
+}
+
+#[test]
 fn stable_mount_plan_is_reused_and_changed_inputs_rebuild_it() {
     let cache = std::sync::Mutex::new(StableMountPlanCache::default());
     let mut builds = 0;

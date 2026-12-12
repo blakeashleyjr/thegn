@@ -6,6 +6,25 @@ TBD - created by archiving change cache-demanded-devcontainer-probes. Update Pur
 
 ## Requirements
 
+### Requirement: OCI devcontainer builds require placement transport before provisioning
+
+When a devcontainer requests an OCI image build, thegn SHALL refuse a placement
+without control transport before inspecting, removing, or creating containers.
+The standalone image-build operation SHALL enforce the same transport
+requirement before spawning a runtime command.
+
+#### Scenario: Build requested for a transport-less placement
+
+- **WHEN** an OCI build is requested for an agent-only placement or a provider
+  placement without control transport
+- **THEN** provisioning is refused before any runner call or container change
+
+#### Scenario: Build requested for a placement with control transport
+
+- **WHEN** an OCI build is requested for a placement with control transport
+- **THEN** provisioning proceeds and the image build runs through that control
+  transport
+
 ### Requirement: Diagnostic CLI probes follow eligible demand
 
 Model hydration SHALL avoid discovering or executing the devcontainer CLI when its existing selected-config status classifier determines that no selected config is eligible for that provider. Trust and source precedence SHALL remain authoritative.

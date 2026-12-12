@@ -3966,12 +3966,26 @@ pub fn ensure_attested(
     spec: &SandboxSpec,
     guard: &crate::sandbox_compose::ComposeGuard,
 ) -> anyhow::Result<crate::sandbox_compose::EnsureReport> {
-    let launchable = &*launchable(spec).map_err(anyhow::Error::new)?;
-    if let Some(compose) = launchable.compose_spec() {
-        return crate::sandbox_compose::up_and_verify(launchable, &compose, guard);
+    ensure_build_transport_before_provisioning(spec, || {
+        let launchable = &*launchable(spec).map_err(anyhow::Error::new)?;
+        if let Some(compose) = launchable.compose_spec() {
+            return crate::sandbox_compose::up_and_verify(launchable, &compose, guard);
+        }
+        ensure_noncompose(launchable)?;
+        Ok(crate::sandbox_compose::EnsureReport::default())
+    })
+}
+
+fn ensure_build_transport_before_provisioning<T>(
+    spec: &SandboxSpec,
+    provision: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    if spec.build.is_some() && spec.backend.is_oci()
+        && let Some(reason) = spec.placement.transport_refusal()
+    {
+        anyhow::bail!("{} build refused before provisioning: {reason}", spec.backend.binary());
     }
-    ensure_noncompose(launchable)?;
-    Ok(crate::sandbox_compose::EnsureReport::default())
+    provision()
 }
 
 fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {

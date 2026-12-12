@@ -245,9 +245,9 @@ pub(crate) fn context_sha256_bounded(
     Ok(crate::util::hex_lower(state.hasher.finalize()))
 }
 
-/// Longest basename slug [`content_tag`] keeps, so `thegn-dc-<slug>` stays
-/// within the 255-character image-name limit OCI runtimes enforce.
-const CONTENT_TAG_SLUG_MAX: usize = 255 - "thegn-dc-".len();
+/// Longest basename slug [`content_tag`] keeps, reserving room for Docker's
+/// `docker.io/library/` normalization before the OCI name limit is checked.
+const CONTENT_TAG_SLUG_MAX: usize = 255 - "docker.io/library/thegn-dc-".len();
 
 /// A stable, local image tag for a build. The versioned SHA-256 covers the
 /// build declaration, Dockerfile bytes, and bounded build-context digest when
@@ -283,9 +283,9 @@ pub fn content_tag(
             }
         })
         .collect();
-    // An image reference's name is capped at 255 characters; a longer one makes
-    // `<runtime> build -t` fail outright. The slug is ASCII, so byte slicing is
-    // char-safe.
+    // Docker validates the normalized `docker.io/library/<name>` repository,
+    // so reserve room for that prefix as well as our own. The slug is ASCII,
+    // making byte slicing char-safe.
     let slug = slug.trim_matches('-');
     let slug = slug[..slug.len().min(CONTENT_TAG_SLUG_MAX)].trim_end_matches('-');
     let slug = if slug.is_empty() { "img" } else { slug };
@@ -502,20 +502,26 @@ mod tests {
 
     #[test]
     fn tag_name_stays_within_the_image_name_limit_for_a_long_basename() {
-        // A worktree directory name can be up to 255 bytes; `thegn-dc-` plus
-        // that exceeded the 255-character image-name limit, so the build failed.
+        // Docker normalizes an unqualified repository with `docker.io/library/`
+        // before applying its 255-character limit.
         let long = "a".repeat(255);
         let tag = content_tag(&long, &build(), Some("dockerfile-digest"), None);
         let (name, digest) = tag.split_once(':').unwrap();
-        assert!(name.len() <= 255, "image name is {} chars", name.len());
+        let normalized_name = format!("docker.io/library/{name}");
+        assert!(
+            normalized_name.len() <= 255,
+            "normalized image name is {} chars",
+            normalized_name.len()
+        );
+        assert_eq!(normalized_name.len(), 255);
         assert!(name.starts_with("thegn-dc-aaaa"));
         assert_eq!(digest.len(), 64);
-        // Truncation never leaves a trailing separator.
-        let dashed = format!("{}-b", "a".repeat(245));
+        // A separator exactly at the truncation boundary is trimmed.
+        let dashed = format!("{}-b", "a".repeat(CONTENT_TAG_SLUG_MAX - 1));
         let name = content_tag(&dashed, &build(), None, None);
         let name = name.split_once(':').unwrap().0;
         assert!(!name.ends_with('-'), "{name}");
-        assert!(name.len() <= 255);
+        assert!(format!("docker.io/library/{name}").len() <= 255);
         // Short basenames are unchanged.
         assert!(content_tag("repo", &build(), None, None).starts_with("thegn-dc-repo:"));
     }
