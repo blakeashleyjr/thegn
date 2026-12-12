@@ -903,7 +903,13 @@ impl ControlClient {
             #[cfg(feature = "iroh")]
             ControlAddr::Iroh { endpoint, .. } => {
                 let stream = iroh_control_stream(endpoint, connect).await?;
-                send_request(stream, method, path, self.token(), body, connect, max).await
+                // Like the unix socket: the peer is authenticated by its iroh
+                // endpoint id, not by Host, so any fixed name will do.
+                let peer = RequestPeer {
+                    host: "thegn-daemon",
+                    token: self.token(),
+                };
+                send_request(stream, method, path, peer, body, connect, max).await
             }
         }
     }
