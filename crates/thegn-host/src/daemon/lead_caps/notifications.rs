@@ -10,8 +10,16 @@ use thegn_core::store::NotificationStore;
 use thegn_svc::control::ControlError;
 
 fn list_sync(db: &Db, req: &NotificationsListRequest) -> anyhow::Result<serde_json::Value> {
-    let rows = db.get_all_notifications((req.effective_limit() * 4).max(500))?;
-    let unread_total = rows.iter().filter(|n| !n.read).count();
+    // `unread_total` counts every unread row, and an `unread` query reads the
+    // unread set itself: a window over the newest rows (read and unread) would
+    // miss older unread rows once enough read history sits above them.
+    let unread = db.get_unread_notifications()?;
+    let unread_total = unread.len();
+    let rows = if req.unread == Some(true) {
+        unread
+    } else {
+        db.get_all_notifications((req.effective_limit() * 4).max(500))?
+    };
     let notifications = filter(rows, req);
     Ok(serde_json::json!({ "notifications": notifications, "unread_total": unread_total }))
 }
@@ -80,5 +88,32 @@ mod tests {
         assert_eq!(out["unread_total"], 0);
         assert!(out["notifications"].as_array().unwrap().is_empty());
         assert_eq!(ack_sync(&db, &AckTarget::All).unwrap(), 0);
+    }
+
+    #[test]
+    fn unread_rows_below_a_deep_read_history_are_listed_and_counted() {
+        let db = Db::open_memory().unwrap();
+        let old = db
+            .put_notification("agent_attention", "i", "old but unread", "/a")
+            .unwrap();
+        // More read history above it than any list window reads.
+        for n in 0..600 {
+            let id = db
+                .put_notification("agent_done", &format!("r{n}"), "seen", "/b")
+                .unwrap();
+            db.mark_notification_read(id).unwrap();
+        }
+        let req = NotificationsListRequest {
+            unread: Some(true),
+            ..Default::default()
+        };
+        let out = list_sync(&db, &req).unwrap();
+        assert_eq!(out["unread_total"], 1);
+        let listed = out["notifications"].as_array().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["id"], old);
+        // An unfiltered list still reports the true unread total.
+        let all = list_sync(&db, &NotificationsListRequest::default()).unwrap();
+        assert_eq!(all["unread_total"], 1);
     }
 }

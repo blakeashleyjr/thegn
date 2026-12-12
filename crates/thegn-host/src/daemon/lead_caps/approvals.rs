@@ -145,17 +145,26 @@ async fn require_current_lane_head(
                     .map(|s| s.trim().to_owned())
                     .map_err(|_| ())
             })
-            .collect::<Result<Vec<String>, ()>>()
+            .collect::<Vec<Result<String, ()>>>()
     })
     .await
-    .map_err(|_| refuse())?
     .map_err(|_| refuse())?;
-    let want = request.commit_sha.trim();
-    if heads.iter().any(|h| h.eq_ignore_ascii_case(want)) {
+    if any_head_matches(&heads, &request.commit_sha) {
         Ok(())
     } else {
         Err(refuse())
     }
+}
+
+/// Does any readable lane head equal `want` exactly (case-insensitive hex)?
+/// An unreadable head (an older dispatch row whose worktree is gone) only
+/// fails to match: it must not refuse a request a live lane's head satisfies.
+fn any_head_matches(heads: &[Result<String, ()>], want: &str) -> bool {
+    let want = want.trim();
+    heads
+        .iter()
+        .flatten()
+        .any(|head| head.eq_ignore_ascii_case(want))
 }
 
 /// Raise an approval from inside the daemon (the stage executor's land ask,
@@ -358,17 +367,6 @@ pub(super) fn resolve_in(db: &Db, request: &ApprovalResolve, now_ms: i64) -> any
     Ok(())
 }
 
-/// The outstanding approval requests, newest first, for the overview, under
-/// the DEFAULT approval TTL. Callers holding the config should prefer
-/// [`pending_with_ttl`] with `cfg.pipeline.supervisor.approval_ttl_secs`.
-#[allow(dead_code, reason = "the overview (b152 lane 3) calls this")]
-pub(crate) fn pending(db: &Db, now_ms: i64, limit: usize) -> anyhow::Result<Vec<PendingApproval>> {
-    let ttl = thegn_core::config::Pipeline::default()
-        .supervisor
-        .approval_ttl_secs;
-    pending_with_ttl(db, now_ms, ttl, limit)
-}
-
 /// The outstanding approval requests, newest first, at most `limit`: unread
 /// request rows whose lane/stage has no approval that is Live for the
 /// requested commit under `ttl_secs` (a Superseded, Expired or Revoked one
@@ -427,6 +425,18 @@ mod tests {
         assert!(!full_commit_id(&"g".repeat(40)));
         assert!(full_commit_id(SHA));
         assert!(full_commit_id(&"a1".repeat(32)));
+    }
+
+    #[test]
+    fn an_unreadable_stale_lane_does_not_refuse_a_matching_live_head() {
+        // Newest dispatch first: a stale row whose worktree is gone, then the
+        // live lane at the requested head.
+        let heads = vec![Err(()), Ok(SHA.to_uppercase())];
+        assert!(any_head_matches(&heads, SHA));
+        assert!(any_head_matches(&heads, &format!(" {SHA} ")));
+        assert!(!any_head_matches(&heads, OTHER));
+        assert!(!any_head_matches(&[Err(())], SHA));
+        assert!(!any_head_matches(&[], SHA));
     }
 
     fn ask(db: &Db, sha: &str) -> (bool, i64) {
