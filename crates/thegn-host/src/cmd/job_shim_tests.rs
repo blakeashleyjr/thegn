@@ -265,11 +265,54 @@ fn the_real_tool_is_found_outside_the_shim_directory() {
 
 #[test]
 fn the_wrapper_execs_the_shim_with_a_quoted_binary_path() {
-    let script = wrapper_script(Path::new("/opt/it's/thegn"), "cargo");
+    let script = wrapper_script(Path::new("/opt/it's/thegn"), Path::new("/s"), "cargo");
     assert!(script.starts_with("#!/bin/sh\n"));
     assert!(
         script.contains("exec '/opt/it'\\''s/thegn' job shim -- cargo \"$@\"\n"),
         "{script}"
+    );
+}
+
+/// The wrapper records its own directory, so the passthrough drops it from
+/// PATH even when the caller's `THEGN_JOB_SHIM_DIR` is missing or names a
+/// different shim directory. Without this, the real-tool lookup found the
+/// wrapper itself and `exec`ed it in an endless loop.
+#[test]
+fn the_wrapper_names_its_own_directory_before_the_exec() {
+    let script = wrapper_script(
+        Path::new("/opt/thegn"),
+        Path::new("/home/build-host-1/it's shims"),
+        "cargo",
+    );
+    let set =
+        format!("{SHIM_DIR_ENV}='/home/build-host-1/it'\\''s shims'\nexport {SHIM_DIR_ENV}\n");
+    let at = script.find(&set).unwrap_or_else(|| panic!("{script}"));
+    assert!(at < script.find("exec ").unwrap(), "{script}");
+}
+
+/// End to end through `sh`: a wrapper run with no shim variable in its
+/// environment still hands the shim its own directory.
+#[test]
+fn an_installed_wrapper_exports_its_directory_to_the_shim() {
+    if !crate::platform::JOB_SHIM_SUPPORTED {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("fake-thegn");
+    std::fs::write(&fake, "#!/bin/sh\nprintf '%s' \"$THEGN_JOB_SHIM_DIR\"\n").unwrap();
+    crate::platform::make_shim_executable(&fake).unwrap();
+    let wrapper = dir.path().join("cargo");
+    std::fs::write(&wrapper, wrapper_script(&fake, dir.path(), "cargo")).unwrap();
+    #[expect(clippy::disallowed_methods, reason = "runs a test fixture script")]
+    let out = std::process::Command::new("sh")
+        .arg(&wrapper)
+        .env_remove(SHIM_DIR_ENV)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        dir.path().display().to_string()
     );
 }
 

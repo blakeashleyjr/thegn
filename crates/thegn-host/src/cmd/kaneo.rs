@@ -154,11 +154,9 @@ fn projects(cfg: &Config, json: bool) -> Result<()> {
                     .map(|p| serde_json::json!({ "id": p.id, "name": p.name, "slug": p.slug }))
                     .collect();
                 outln!("{}", serde_json::to_string(&rows)?);
-            } else if projects.is_empty() {
-                outln!("No projects");
             } else {
-                for p in &projects {
-                    outln!("{}  {} ({})", p.id, p.name, p.slug);
+                for line in project_lines(&projects) {
+                    outln!("{line}");
                 }
             }
             Ok(())
@@ -190,17 +188,52 @@ fn board(cfg: &Config, project: Option<String>, json: bool) -> Result<()> {
             if json {
                 outln!("{}", serde_json::to_string(&board_json(&cols))?);
             } else {
-                for c in &cols {
-                    outln!("\n▌ {} ({} task(s))", c.name, c.issues.len());
-                    for i in &c.issues {
-                        outln!("  {} #{}  {}", i.status.glyph(), i.number, i.title);
-                    }
+                for line in board_lines(&cols) {
+                    outln!("{line}");
                 }
             }
             Ok(())
         }
         Err(e) => msg::die(&format!("kaneo board failed: {e}")),
     }
+}
+
+/// Provider text made inert for the terminal: a project, column or task name
+/// is server-controlled and must not carry escape sequences to the tty.
+fn safe(value: &str) -> String {
+    msg::terminal_safe(value).into_owned()
+}
+
+/// The text rows of `thegn kaneo projects`.
+fn project_lines(projects: &[thegn_svc::issue::kaneo::KaneoProjectInfo]) -> Vec<String> {
+    if projects.is_empty() {
+        return vec!["No projects".to_owned()];
+    }
+    projects
+        .iter()
+        .map(|p| format!("{}  {} ({})", safe(&p.id), safe(&p.name), safe(&p.slug)))
+        .collect()
+}
+
+/// The text rows of `thegn kaneo board`.
+fn board_lines(cols: &[thegn_svc::issue::kaneo::KaneoColumnInfo]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for c in cols {
+        lines.push(format!(
+            "\n▌ {} ({} task(s))",
+            safe(&c.name),
+            c.issues.len()
+        ));
+        for i in &c.issues {
+            lines.push(format!(
+                "  {} #{}  {}",
+                i.status.glyph(),
+                safe(&i.number),
+                safe(&i.title)
+            ));
+        }
+    }
+    lines
 }
 
 fn board_json(cols: &[thegn_svc::issue::kaneo::KaneoColumnInfo]) -> serde_json::Value {
@@ -239,7 +272,7 @@ fn create(
         &draft,
     )) {
         Ok(issue) => {
-            outln!("✓ Created {} — {}", issue.number, issue.title);
+            outln!("✓ Created {} — {}", safe(&issue.number), safe(&issue.title));
             Ok(())
         }
         Err(e) => msg::die(&format!("kaneo create failed: {e}")),
@@ -380,7 +413,7 @@ fn persist_kaneo_token_with(
     token: &str,
     store: impl Fn(&str, &str) -> Result<String>,
 ) -> Result<()> {
-    let account = format!("kaneo-{base}");
+    let account = token_account(base);
     let secret_ref = store(&account, token)?;
     // Defensive: the broker must return a REF, never echo the raw value.
     anyhow::ensure!(
@@ -391,17 +424,31 @@ fn persist_kaneo_token_with(
     Ok(())
 }
 
+/// The broker account a device-flow token for `base` is stored under.
+fn token_account(base: &str) -> String {
+    format!("kaneo-{base}")
+}
+
 fn logout(cfg: &Config, base_url: Option<String>) -> Result<()> {
     let base = resolve_base(cfg, base_url)?;
     let db = thegn_core::db::Db::open()?;
-    let had = db.get_kaneo_token(&base)?.is_some();
-    db.delete_kaneo_token(&base)?;
+    let had = logout_with(&db, &base, crate::secret::forget)?;
     if had {
         outln!("✓ Logged out of {base}");
     } else {
         outln!("No stored token for {base}");
     }
     Ok(())
+}
+
+/// Drop the DB ref AND the raw token the broker holds for it. Removing only
+/// the row left the bearer token on disk (or in the keyring) after "Logged
+/// out". Returns whether a ref was stored.
+fn logout_with(db: &thegn_core::db::Db, base: &str, forget: impl Fn(&str)) -> Result<bool> {
+    let had = db.get_kaneo_token(base)?.is_some();
+    db.delete_kaneo_token(base)?;
+    forget(&token_account(base));
+    Ok(had)
 }
 
 fn status(cfg: &Config, base_url: Option<String>) -> Result<()> {
@@ -426,8 +473,10 @@ fn status(cfg: &Config, base_url: Option<String>) -> Result<()> {
     Ok(())
 }
 
-fn age_secs(fetched_at_ms: i64) -> i64 {
-    (thegn_core::util::now() - fetched_at_ms).max(0) / 1000
+/// Seconds since `fetched_at`, which `put_kaneo_token` stamps with
+/// `util::now()` (unix seconds, not milliseconds).
+fn age_secs(fetched_at: i64) -> i64 {
+    (thegn_core::util::now() - fetched_at).max(0)
 }
 
 #[cfg(test)]
@@ -483,6 +532,68 @@ mod tests {
             !stored.contains(raw),
             "raw bearer token leaked into the DB row: {stored}"
         );
+    }
+
+    /// `fetched_at` is unix seconds; the age used to be divided by 1000 as if
+    /// it were milliseconds, so an hour-old token read "updated 3s ago".
+    #[test]
+    fn token_age_is_reported_in_seconds() {
+        let an_hour_ago = thegn_core::util::now() - 3600;
+        let age = age_secs(an_hour_ago);
+        assert!((3600..3700).contains(&age), "age {age}");
+        assert_eq!(age_secs(thegn_core::util::now() + 60), 0);
+    }
+
+    /// Logout must remove the broker's copy of the raw token, not only the DB
+    /// ref that points at it.
+    #[test]
+    fn logout_forgets_the_broker_token_too() {
+        let db = Db::open_memory().unwrap();
+        let base = "https://kaneo.example";
+        db.put_kaneo_token(base, "file:/state/thegn/secrets/kaneo-x.token")
+            .unwrap();
+        let forgotten = std::cell::RefCell::new(Vec::new());
+        let had = logout_with(&db, base, |account| {
+            forgotten.borrow_mut().push(account.to_owned());
+        })
+        .unwrap();
+        assert!(had);
+        assert!(db.get_kaneo_token(base).unwrap().is_none());
+        assert_eq!(*forgotten.borrow(), ["kaneo-https://kaneo.example"]);
+    }
+
+    /// Server-controlled names reach the terminal only after escape sequences
+    /// are made inert.
+    #[test]
+    fn board_and_project_rows_sanitise_provider_text() {
+        use thegn_svc::issue::kaneo::{KaneoColumnInfo, KaneoProjectInfo};
+        let projects = [KaneoProjectInfo {
+            id: "p1".into(),
+            name: "\x1b]0;pwned\x07name".into(),
+            slug: "s\x1b[2J".into(),
+        }];
+        let cols = [KaneoColumnInfo {
+            name: "To do\x1b[31m".into(),
+            slug: "todo".into(),
+            is_final: false,
+            issues: vec![thegn_core::issue::Issue {
+                number: "7\x1b[K".into(),
+                title: "\x1b[2Jtitle\u{202e}".into(),
+                ..Default::default()
+            }],
+        }];
+        let lines: Vec<String> = project_lines(&projects)
+            .into_iter()
+            .chain(board_lines(&cols))
+            .collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        for line in &lines {
+            assert!(
+                !line.contains('\x1b') && !line.contains('\x07') && !line.contains('\u{202e}'),
+                "{line:?}"
+            );
+        }
+        assert!(lines[2].contains("title"), "{lines:?}");
     }
 
     /// A broker that echoes the raw value back (a misbehaving store) is refused,

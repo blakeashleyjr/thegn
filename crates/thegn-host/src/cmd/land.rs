@@ -287,7 +287,7 @@ pub fn run(
     let wt = super::resolve_worktree(worktree);
     let root = integrate::main_checkout(&wt).context("not inside a git repository")?;
     let mq = cfg.repo_merge_queue(&root);
-    let non_root = Path::new(&wt) != root;
+    let non_root = !is_main_checkout(&wt, &root);
     let lifecycle_required = non_root
         && !matches!(
             decide(&mq, LifecycleEvent::LandedInPlace),
@@ -506,6 +506,17 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+/// Whether `worktree` names the main checkout `root`. `--worktree .`, a
+/// symlinked path or a non-canonical `$THEGN_WORKTREE` spells the main checkout
+/// differently from `git worktree list`; a raw path comparison treated such a
+/// root land as a linked worktree (pulling, writing a landed queue row for the
+/// main checkout and filing it into the Merged folder). Compared canonically,
+/// as `land_branch_pinned_with_options` already does for the trust gate.
+fn is_main_checkout(worktree: &Path, root: &Path) -> bool {
+    let canon = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    worktree == root || canon(worktree) == canon(root)
 }
 
 /// Print the pre-land pull and decide how to land. `None` = not a provider
@@ -1191,6 +1202,27 @@ mod landed_row_tests {
         assert_eq!(class, crate::integrate::GateErrorClass::SetupFailed);
         assert!(reason.contains("merge gate is disabled"), "{reason}");
         assert_eq!(git(&repo, &["rev-parse", "main"]), root_head);
+    }
+
+    /// A main checkout reached through a symlink is still the root: it must
+    /// not take the linked-worktree bookkeeping path.
+    #[test]
+    fn a_symlinked_main_checkout_is_still_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let other = temp.path().join("other");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let root = repo.canonicalize().unwrap();
+        assert!(super::is_main_checkout(&root, &root));
+        assert!(super::is_main_checkout(&repo.join("."), &root));
+        assert!(!super::is_main_checkout(&other, &root));
+        let link = temp.path().join("link");
+        let target = repo.to_str().unwrap();
+        if crate::platform::private_fs::symlink_for_test(target, &link).unwrap() {
+            assert_ne!(link, root, "the fixture spells the root differently");
+            assert!(super::is_main_checkout(&link, &root));
+        }
     }
 
     #[test]

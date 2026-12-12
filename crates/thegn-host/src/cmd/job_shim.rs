@@ -458,11 +458,19 @@ fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// The wrapper script for `tool`.
-pub(crate) fn wrapper_script(exe: &Path, tool: &str) -> String {
+/// The wrapper script for `tool`, installed in `dir`.
+///
+/// The wrapper names its own directory in [`SHIM_DIR_ENV`] before handing off,
+/// so the passthrough always drops the directory it was actually called from.
+/// Relying on the caller's environment instead looped forever (each `exec`
+/// finding the same wrapper again as "the real tool") whenever the variable was
+/// missing (an env-scrubbing build tool) or named a different directory (a
+/// second `shim-install --dir` while the first was still on `PATH`).
+pub(crate) fn wrapper_script(exe: &Path, dir: &Path, tool: &str) -> String {
     format!(
         "#!/bin/sh\n# Written by `thegn job shim-install`: routes a qualified `{tool}` recipe to the \
-         project's runner.\nexec {} job shim -- {tool} \"$@\"\n",
+         project's runner.\n{SHIM_DIR_ENV}={}\nexport {SHIM_DIR_ENV}\nexec {} job shim -- {tool} \"$@\"\n",
+        sh_quote(&dir.display().to_string()),
         sh_quote(&exe.display().to_string())
     )
 }
@@ -477,7 +485,7 @@ pub(crate) fn write_wrappers(dir: &Path) -> Result<PathBuf> {
         .with_context(|| format!("cannot resolve {}", dir.display()))?;
     for tool in SHIM_TOOLS {
         let path = dir.join(tool);
-        std::fs::write(&path, wrapper_script(&exe, tool))
+        std::fs::write(&path, wrapper_script(&exe, &dir, tool))
             .with_context(|| format!("cannot write {}", path.display()))?;
         crate::platform::make_shim_executable(&path)
             .with_context(|| format!("cannot make {} executable", path.display()))?;
