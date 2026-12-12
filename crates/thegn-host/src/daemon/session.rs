@@ -338,11 +338,9 @@ impl SessionActor {
         daemon_id: String,
     ) -> Self {
         let has_agent = is_agent_program(&meta.program, &cfg);
-        if has_agent {
-            if let Ok(mut live) = live.lock() {
-                live.agent = true;
-                live.agent_state = Some(PaneAgentState::Idle);
-            }
+        if has_agent && let Ok(mut live) = live.lock() {
+            live.agent = true;
+            live.agent_state = Some(PaneAgentState::Idle);
         }
         let error_signatures = AgentErrorSignatures {
             signatures: cfg.notifications.agent_error_signatures.clone(),
@@ -987,10 +985,8 @@ impl SessionActor {
             return;
         }
         self.last_state = state;
-        if self.has_agent {
-            if let Ok(mut live) = self.live.lock() {
-                live.agent_state = Some(state);
-            }
+        if self.has_agent && let Ok(mut live) = self.live.lock() {
+            live.agent_state = Some(state);
         }
         self.last_published_error_active = self.error_state.error_active;
         let ev = SessionActivityEvent {
@@ -1512,8 +1508,8 @@ fn classify_error_history(
 }
 
 /// Whether a session's launched program can be an agent, by the same rules the
-/// sidebar applies: a real (non-placeholder) name, or one of the recognized
-/// `[activity] agent_programs` / configured `[[agents]]` commands.
+/// sidebar applies: a recognized `[activity] agent_programs` or configured
+/// `[[agents]]` command.
 fn is_agent_program(program: &str, cfg: &Config) -> bool {
     if program.is_empty() || cfg.tool_command(program).is_some() {
         return false;
@@ -1523,8 +1519,6 @@ fn is_agent_program(program: &str, cfg: &Config) -> bool {
             .agents
             .iter()
             .any(|a| crate::pane::agent_program_name(&a.command, &a.name) == program)
-        || (thegn_core::activity::is_real_agent(program)
-            && !crate::pane::is_interactive_shell(program))
 }
 
 pub(crate) fn state_str(s: PaneAgentState) -> &'static str {

@@ -9308,16 +9308,51 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn list_sessions_reports_live_blocked_state() {
-        let (svc, _rx) = service(0);
-        insert_stub_session(&svc, "a1").await;
-        {
-            let sessions = svc.sessions.lock().await;
-            let entry = sessions.get("a1").expect("stub session");
-            let mut live = entry.live.lock().unwrap();
-            live.agent = true;
-            live.agent_state = Some(PaneAgentState::Blocked);
-        }
+        let (svc, mut events) = service(0);
+        crate::daemon::fork::spawn_session(
+            &svc,
+            crate::daemon::fork::SpawnRequest {
+                id: "a1".into(),
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf '\\033]9;pick a branch\\007'; exec cat".into(),
+                ],
+                cwd: None,
+                env: Vec::new(),
+                rows: 24,
+                cols: 80,
+                worktree: None,
+                program: "claude".into(),
+                recipe: None,
+                forked_from: None,
+                handoff: None,
+            },
+        )
+        .await
+        .expect("spawn agent session");
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(frame) => {
+                        if let EventFrame::Activity { json } = &*frame
+                            && let Ok(event) = serde_json::from_str::<SessionActivityEvent>(json)
+                            && event.session == "a1"
+                            && event.state == "blocked"
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => panic!("activity feed closed"),
+                }
+            }
+        })
+        .await
+        .expect("actor publishes blocked activity");
 
         let rows = svc.list_sessions().await.expect("roster");
         let row = rows.iter().find(|row| row.id == "a1").expect("live row");
@@ -9327,6 +9362,40 @@ mod tests {
         let json = serde_json::to_value(row).expect("serialize row");
         assert_eq!(json["state"], "blocked");
         assert_eq!(json["agent"], true);
+        svc.shutdown_sessions().await;
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn list_sessions_omits_agent_fields_for_ordinary_command() {
+        let (svc, _events) = service(0);
+        crate::daemon::fork::spawn_session(
+            &svc,
+            crate::daemon::fork::SpawnRequest {
+                id: "cat1".into(),
+                argv: vec!["/bin/cat".into()],
+                cwd: None,
+                env: Vec::new(),
+                rows: 24,
+                cols: 80,
+                worktree: None,
+                program: "/bin/cat".into(),
+                recipe: None,
+                forked_from: None,
+                handoff: None,
+            },
+        )
+        .await
+        .expect("spawn ordinary command");
+
+        let rows = svc.list_sessions().await.expect("roster");
+        let row = rows.iter().find(|row| row.id == "cat1").expect("live row");
+        assert!(!row.agent);
+        assert!(row.state.is_none());
+        let json = serde_json::to_value(row).expect("serialize row");
+        assert!(json.get("agent").is_none());
+        assert!(json.get("state").is_none());
+        svc.shutdown_sessions().await;
     }
 
     #[tokio::test]
@@ -9356,7 +9425,10 @@ mod tests {
         );
 
         let rows = svc.list_sessions().await.expect("roster");
-        let row = rows.iter().find(|row| row.id == "dead1").expect("corpse row");
+        let row = rows
+            .iter()
+            .find(|row| row.id == "dead1")
+            .expect("corpse row");
         assert_eq!(row.final_state.as_deref(), Some("done"));
         assert!(row.state.is_none());
         assert!(!row.agent);

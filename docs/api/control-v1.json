@@ -883,8 +883,7 @@
         },
         "agent": {
           "type": "boolean",
-          "description": "True when the live pane runs an agent program (same rule the sidebar\nuses). Omitted when false. Finished rows report `false`.",
-          "default": false
+          "description": "True when the live pane runs an agent program (same rule the sidebar\nuses). Omitted when false. Finished rows report `false`."
         },
         "recording": {
           "type": [
