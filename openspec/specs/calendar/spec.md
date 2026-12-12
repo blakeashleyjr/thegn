@@ -263,6 +263,11 @@ no more than one with an end.
   not have
 - **THEN** no occurrence is produced for that month
 
+#### Scenario: Additional dates without a rule
+
+- **WHEN** an event has additional dates but no recurrence rule
+- **THEN** its own start is an occurrence alongside every additional date
+
 #### Scenario: A rule with no end date
 
 - **WHEN** an unbounded recurrence is expanded over a one-month window

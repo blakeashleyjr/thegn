@@ -795,8 +795,10 @@ pub(crate) fn expand_local_with_gap(
             out.insert(dt);
         }
     }
-    // A rule-less event is its own single occurrence.
-    if rec.rules.is_empty() && rec.rdates.is_empty() && start.date() >= from && start.date() <= to {
+    // Without a rule, DTSTART is itself an instance: a rule-less event is its
+    // own single occurrence, and RDATEs add to it rather than replacing it
+    // (RFC 5545 §3.8.5.2). With rules, DTSTART comes from the rule walk.
+    if rec.rules.is_empty() && start.date() >= from && start.date() <= to {
         out.insert(start);
     }
     // EXDATE matches the recurrence-id — the LOCAL value — not the instant.
@@ -910,13 +912,15 @@ impl RuleCost {
             Freq::Secondly | Freq::Minutely | Freq::Hourly | Freq::Daily => 1,
             Freq::Weekly => by_day.max(1).checked_mul(7)?,
             Freq::Monthly => per_month,
-            Freq::Yearly => r
-                .by_month
-                .len()
-                .max(1)
-                .checked_mul(per_month)?
-                .checked_add(r.by_year_day.len())?
-                .checked_add(r.by_week_no.len().checked_mul(by_day.max(1))?)?,
+            // BYDAY or BYMONTHDAY with no BYMONTH walks all twelve months.
+            Freq::Yearly => (if r.by_month.is_empty() && (by_day > 0 || month_day > 0) {
+                12
+            } else {
+                r.by_month.len().max(1)
+            })
+            .checked_mul(per_month)?
+            .checked_add(r.by_year_day.len())?
+            .checked_add(r.by_week_no.len().checked_mul(by_day.max(1))?)?,
         };
         // Plus sorting the time lists and selecting BYSETPOS once per period.
         let period = dates
@@ -1433,13 +1437,42 @@ fn year_dates(r: &RRule, start: NaiveDateTime, period: NaiveDate) -> Vec<NaiveDa
         }
     }
 
-    if out.is_empty() && !ordinal_form {
+    if ordinal_form {
+        // BYMONTH, BYMONTHDAY and (beside BYYEARDAY, where it does not expand)
+        // BYDAY limit the ordinal forms (RFC 5545 §3.3.10, note 2).
+        if !r.by_month.is_empty() {
+            out.retain(|d| r.by_month.contains(&d.month()));
+        }
+        if !r.by_month_day.is_empty() {
+            out.retain(|d| month_day_matches(&r.by_month_day, *d));
+        }
+        if r.by_week_no.is_empty() && !r.by_day.is_empty() {
+            out.retain(|d| r.by_day.iter().any(|bd| bd.weekday == d.weekday()));
+        }
+    } else if r.by_month.is_empty() && !r.by_day.is_empty() {
+        // BYDAY with no BYMONTH is scoped to the whole year: `20MO` is the
+        // 20th Monday of the year, `MO` every Monday in it.
+        for bd in &r.by_day {
+            let all: Vec<NaiveDate> = (1..=12)
+                .flat_map(|m| all_weekdays_in_month(y, m, bd.weekday))
+                .collect();
+            match bd.nth {
+                None => out.extend(all),
+                Some(n) => out.extend(nth_of(&all, n)),
+            }
+        }
+        if !r.by_month_day.is_empty() {
+            out.retain(|d| month_day_matches(&r.by_month_day, *d));
+        }
+    } else {
         // The common shapes: BYMONTH (+ BYMONTHDAY / BYDAY), else DTSTART's
-        // month and day.
-        let months: Vec<u32> = if r.by_month.is_empty() {
-            vec![start.month()]
-        } else {
+        // month and day. BYMONTHDAY alone expands across every month.
+        let months: Vec<u32> = if !r.by_month.is_empty() {
             r.by_month.clone()
+        } else if !r.by_month_day.is_empty() {
+            (1..=12).collect()
+        } else {
+            vec![start.month()]
         };
         for m in months {
             if !r.by_day.is_empty() {
@@ -1494,7 +1527,11 @@ fn all_weekdays_in_month(y: i32, m: u32, wd: Weekday) -> Vec<NaiveDate> {
 }
 
 fn nth_weekday_in_month(y: i32, m: u32, wd: Weekday, n: i8) -> Option<NaiveDate> {
-    let all = all_weekdays_in_month(y, m, wd);
+    nth_of(&all_weekdays_in_month(y, m, wd), n)
+}
+
+/// The `n`th (1-based; negative counts from the end) entry of `all`.
+fn nth_of(all: &[NaiveDate], n: i8) -> Option<NaiveDate> {
     if n > 0 {
         all.get((n - 1) as usize).copied()
     } else if n < 0 {
