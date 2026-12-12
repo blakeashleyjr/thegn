@@ -1985,6 +1985,21 @@ pairs whose values are absent from the host environment (for example
 - **WHEN** `thegn env up` runs without a terminal or with `--wait`
 - **THEN** it returns only after every step finished
 
+### Requirement: Eager provisioning failures release the tab splash owner
+
+When eager worktree provisioning fails, thegn SHALL keep a visible failure on
+the tab's splash and make every unfinished step terminal. The failed splash
+MUST NOT continue to own the tab, so shell output can retire it and a focused
+retry can seed a fresh provisioning splash. Error details shown in the splash
+SHALL be sanitized and bounded.
+
+#### Scenario: Host connection fails before queued setup steps run
+
+- **WHEN** eager host provisioning fails while runtime, image, or volume steps
+  remain pending
+- **THEN** the failure remains visible, skipped steps are marked failed, the
+  splash no longer owns the tab, and a focused retry can seed new progress
+
 ### Requirement: Warm-pool claims publish only after setup succeeds
 
 Before publishing a claimed warm-pool spare to a worktree, thegn SHALL require

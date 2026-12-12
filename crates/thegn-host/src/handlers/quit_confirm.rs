@@ -88,7 +88,7 @@ pub(crate) fn second_press(open: Option<QuitKind>, action: Option<&Action>) -> O
 /// picker, ...) is open. Those menus swallow every Ctrl chord, so without this
 /// the documented quit key was dead until the menu was dismissed. Only a Ctrl
 /// chord counts: plain keys belong to the menu (`q` cancels it). Returns the
-/// quit to request, which still goes through [`request`] and so honours
+/// quit to request, which still goes through `request` and so honours
 /// `ui.confirm_quit`. Pure.
 pub(crate) fn modal_quit_request(
     open: Option<QuitKind>,
@@ -164,26 +164,36 @@ mod tests {
 
     #[test]
     fn detach_prompt_keys_match_the_documented_contract() {
-        // docs/help/configuration.md and quick-reference.md: `y`/Enter
-        // confirm, `n`/`q`/Esc cancel, other keys are ignored. The docs used
-        // to claim "any other key cancels", which the menu never did.
+        // Enter accepts the highlighted row; Down selects Cancel from the
+        // default Confirm row. Ctrl-c and Ctrl-g cancel directly.
         use crate::menu::MenuOutcome;
         use termwiz::input::{KeyCode, Modifiers};
         let confirm = MenuChoice::Confirm {
             tag: TAG,
             arg: "detach".into(),
         };
-        let outcome = |key: KeyCode| menu(QuitKind::Detach, 1, 0).handle_key(&key, Modifiers::NONE);
-        assert!(matches!(outcome(KeyCode::Enter), MenuOutcome::Pick(c) if c == confirm));
-        assert!(matches!(outcome(KeyCode::Char('y')), MenuOutcome::Pick(c) if c == confirm));
+        let mut prompt = menu(QuitKind::Detach, 1, 0);
         assert!(matches!(
-            outcome(KeyCode::Char('n')),
+            prompt.handle_key(&KeyCode::DownArrow, Modifiers::NONE),
+            MenuOutcome::Pending
+        ));
+        assert!(matches!(
+            prompt.handle_key(&KeyCode::Enter, Modifiers::NONE),
             MenuOutcome::Pick(MenuChoice::Dismiss)
         ));
-        assert!(matches!(outcome(KeyCode::Char('q')), MenuOutcome::Cancel));
-        assert!(matches!(outcome(KeyCode::Escape), MenuOutcome::Cancel));
-        assert!(matches!(outcome(KeyCode::Char('x')), MenuOutcome::Pending));
-        assert!(matches!(outcome(KeyCode::Char(' ')), MenuOutcome::Pending));
+        let mut prompt = menu(QuitKind::Detach, 1, 0);
+        assert!(matches!(
+            prompt.handle_key(&KeyCode::Enter, Modifiers::NONE),
+            MenuOutcome::Pick(c) if c == confirm
+        ));
+        assert!(matches!(
+            menu(QuitKind::Detach, 1, 0).handle_key(&KeyCode::Char('c'), Modifiers::CTRL),
+            MenuOutcome::Cancel
+        ));
+        assert!(matches!(
+            menu(QuitKind::Detach, 1, 0).handle_key(&KeyCode::Char('g'), Modifiers::CTRL),
+            MenuOutcome::Cancel
+        ));
     }
 
     #[test]

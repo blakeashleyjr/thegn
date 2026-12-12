@@ -1,7 +1,7 @@
 //! Loop-side drains for the off-thread provisioning channels: live
 //! env-provisioning progress (`ProvisionProgress`) and resolved launch specs
 //! (`SpecBatch`). Extracted verbatim from the `run.rs` event loop; the drains
-//! mutate loop state through [`SpecDrainCtx`] and never do I/O.
+//! mutate loop state through `SpecDrainCtx` and never do I/O.
 
 use crate::chrome::LoadStep;
 use crate::compositor::Rect;
@@ -34,31 +34,31 @@ pub(crate) struct SpecBatch {
     /// from `specs: Ok`: the shell fallback remains a valid batch result, while
     /// the worker's refusal is retained for downstream bookkeeping.
     pub relaunch: RelaunchOutcome,
-    /// Live daemon agent sessions for [`SpecBatch::worktree`], newest first
-    /// ([`worktree_attach::live_for_worktree`]). Empty when the worker didn't
+    /// Live daemon agent sessions for `SpecBatch::worktree`, newest first
+    /// (`worktree_attach::live_for_worktree`). Empty when the worker didn't
     /// probe (terminal groups, daemon route off, probe failure).
     pub attach: Vec<AttachTarget>,
-    /// Whether [`SpecBatch::worktree`] lives on a non-local placement, read
-    /// off-thread beside the specs ([`worktree_is_remote`]). Seeds
+    /// Whether `SpecBatch::worktree` lives on a non-local placement, read
+    /// off-thread beside the specs (`worktree_is_remote`). Seeds
     /// `loading_remote` (the startup-shell watchdog's 8s/300s window) so the
     /// drain never opens SQLite on the compositor loop to find out.
     pub remote: bool,
     /// The worktree's `worktrees.agent` row, read off-thread beside the specs
-    /// ([`remembered_agent_row`]). The provider native-exec/ssh restore
+    /// (`remembered_agent_row`). The provider native-exec/ssh restore
     /// relaunches it; absent/unreadable ⇒ the plain shell it has always fallen
     /// back to. Carried because the spawn used to open the DB once PER LEAF.
     pub remembered_agent: Option<String>,
 }
 
 /// Whether `worktree` is on a non-local placement, for a spec worker to carry
-/// in [`SpecBatch::remote`]. Opens the state DB, so it belongs on the worker
+/// in `SpecBatch::remote`. Opens the state DB, so it belongs on the worker
 /// thread — never the compositor loop.
 pub(crate) fn worktree_is_remote(worktree: &str) -> bool {
     thegn_core::remote::GitLoc::for_worktree(std::path::Path::new(worktree)).is_remote()
 }
 
 /// The worktree's remembered agent (`worktrees.agent`), for a spec worker to
-/// carry in [`SpecBatch::remembered_agent`]. Opens the state DB, so it belongs
+/// carry in `SpecBatch::remembered_agent`. Opens the state DB, so it belongs
 /// on the worker thread — never the compositor loop.
 ///
 /// Only a provider-configured host can take the native-exec/ssh restore branch
@@ -86,10 +86,11 @@ pub(crate) type ProvisionProgress = (String, usize, Vec<LoadStep>);
 /// THE-661: most distinct `(group, tab)` keys the provisioning slot holds
 /// between two loop drains. At the cap a new key evicts the oldest-first-seen
 /// non-empty entry (counted as a drop); the slot never grows past it except
-/// as documented on [`ProvisionTx::send`] for clear messages.
+/// as documented on `ProvisionTx::send` for clear messages. Non-empty
+/// progress can be rejected when its byte ceiling would be exceeded.
 pub(crate) const MAX_PROVISION_KEYS: usize = 64;
 
-/// THE-661: byte ceiling (measured by [`provision_entry_bytes`]) for all
+/// THE-661: byte ceiling (measured by `provision_entry_bytes`) for all
 /// pending provisioning entries. A non-empty entry larger than this on its
 /// own is refused; otherwise the oldest other non-empty entries are evicted
 /// until the slot fits again.
@@ -199,7 +200,7 @@ impl ProvisionTx {
     /// it replaces its key's entry, and at the key cap it evicts the oldest
     /// non-empty entry. Only when every pending entry is itself a clear does a
     /// new clear evict the oldest clear, which needs more than
-    /// [`MAX_PROVISION_KEYS`] tabs finishing within one loop iteration.
+    /// `MAX_PROVISION_KEYS` tabs finishing within one loop iteration.
     pub(crate) fn send(&self, msg: ProvisionProgress) -> bool {
         let bytes = provision_entry_bytes(&msg);
         let is_clear = msg.2.is_empty();
@@ -269,7 +270,7 @@ impl ProvisionInbox {
     }
 }
 
-/// Where [`drain_provision`] takes pending progress from: the bounded slot in
+/// Where `drain_provision` takes pending progress from: the bounded slot in
 /// production; an unbounded channel in older tests that build one directly.
 pub(crate) trait ProvisionSource {
     fn take_pending(&mut self) -> Vec<ProvisionProgress>;
@@ -293,7 +294,7 @@ impl ProvisionSource for tokio::sync::mpsc::UnboundedReceiver<ProvisionProgress>
 }
 
 /// Error carried over the off-thread spec-resolution channel. Preserves a
-/// [`SandboxHalt`](crate::agent::SandboxHalt) (so the receiver can raise the
+/// `SandboxHalt` (so the receiver can raise the
 /// warning modal) and stringifies everything else.
 #[derive(Debug)]
 pub(crate) enum SpecError {
@@ -310,7 +311,7 @@ pub(crate) enum SpecError {
     PrewarmSkipped,
 }
 
-/// Lower an `anyhow::Error` from `launch_spec` into a channel-safe [`SpecError`],
+/// Lower an `anyhow::Error` from `launch_spec` into a channel-safe `SpecError`,
 /// keeping the typed halt or credential prompt when present.
 pub(crate) fn spec_err(e: anyhow::Error) -> SpecError {
     if let Some(h) = sandbox_halt_in(&e) {
@@ -322,7 +323,7 @@ pub(crate) fn spec_err(e: anyhow::Error) -> SpecError {
     SpecError::Other(e.to_string())
 }
 
-/// Find a [`ModelCredentialConsentRequired`](crate::agent::ModelCredentialConsentRequired)
+/// Find a `ModelCredentialConsentRequired`
 /// anywhere in an error's source chain (robust to `.context()` wrapping).
 pub(crate) fn model_credential_consent_in(
     e: &anyhow::Error,
@@ -331,7 +332,7 @@ pub(crate) fn model_credential_consent_in(
         .find_map(|src| src.downcast_ref::<crate::agent::ModelCredentialConsentRequired>())
 }
 
-/// Find a [`SandboxHalt`](crate::agent::SandboxHalt) anywhere in an error's
+/// Find a `SandboxHalt` anywhere in an error's
 /// source chain (robust to `.context()` wrapping). `Some` ⇒ surface the modal
 /// instead of a plain status line.
 pub(crate) fn sandbox_halt_in(e: &anyhow::Error) -> Option<&crate::agent::SandboxHalt> {
@@ -672,7 +673,7 @@ pub(crate) fn kick_eager(
                 // never catch a half-ready shell — the splash wins while
                 // `loading_state` is non-empty.
                 let mut last_steps = vec![LoadStep::active("provisioning")];
-                let _ = ptx.send((gname.clone(), ti, last_steps.clone())); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                let _ = ptx.send((gname.clone(), ti, last_steps.clone())); // best-effort: the bounded progress slot may reject this entry
                 let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
                 let prov = crate::host_flow::provision_worktree(
                     &cfg,
@@ -680,7 +681,7 @@ pub(crate) fn kick_eager(
                     crate::host_flow::ConsentPolicy::BackgroundSkip,
                     |views| {
                         last_steps = crate::loading::provision_load_steps(views);
-                        // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                        // best-effort: the bounded progress slot may reject this entry
                         let _ = ptx.send((gname.clone(), ti, last_steps.clone()));
                         let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
                     },
@@ -688,23 +689,25 @@ pub(crate) fn kick_eager(
                 );
                 // On success, clear the lock so a now-ready worktree shows no
                 // stale splash (materialize takes over on open). On failure,
-                // leave the failed steps visible — and when the error came
-                // before any step reported failure, mark the running step
-                // failed so the lock never stays a live spinner.
+                // publish a terminal board so the error stays visible while a
+                // focused retry can seed a fresh splash.
                 let deferred = match prov {
                     Ok(outcome) => {
-                        let _ = ptx.send((gname.clone(), ti, Vec::new())); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                        let _ = ptx.send((gname.clone(), ti, Vec::new())); // best-effort: clear entries are accepted by the progress slot
                         outcome.deferred
                     }
                     Err(error) => {
                         tracing::warn!(
                             target: "thegn::agent",
                             worktree = %wt,
-                            "eager provisioning failed: {error:#}"
+                            "eager provisioning failed"
                         );
-                        if let Some(steps) = eager_failure_steps(&last_steps, &format!("{error:#}"))
-                        {
-                            let _ = ptx.send((gname.clone(), ti, steps)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                        let detail = crate::provision_recover::sanitize_detail(&format!("{error:#}"));
+                        let steps = eager_failure_steps(&last_steps, &detail);
+                        if !ptx.send((gname.clone(), ti, steps)) {
+                            // A rejected bounded update must not leave the
+                            // previously published spinner in the slot.
+                            let _ = ptx.send((gname.clone(), ti, Vec::new()));
                         }
                         None
                     }
@@ -718,29 +721,34 @@ pub(crate) fn kick_eager(
     }
 }
 
-/// The splash steps to publish when eager provisioning returned `Err` after
-/// last publishing `last`. `None` when `last` already shows a failed step (the
-/// pipeline reported its own failure). Otherwise the running step (or the
-/// first pending one, or the last) turns failed with `err` as its sub-line, so
-/// the "provisioning" lock never stays a live spinner that blocks pre-warm and
-/// the materialize seed for the rest of the session.
-fn eager_failure_steps(last: &[LoadStep], err: &str) -> Option<Vec<LoadStep>> {
+/// The terminal splash steps to publish when eager provisioning returned
+/// `Err` after last publishing `last`. Pending and active rows fail because
+/// they were skipped; the error is attached to the first failed row without a
+/// useful detail, preserving a more specific pipeline diagnostic.
+fn eager_failure_steps(last: &[LoadStep], err: &str) -> Vec<LoadStep> {
     use crate::chrome::StepState;
-    if last.iter().any(|s| s.state == StepState::Failed) {
-        return None;
-    }
     if last.is_empty() {
-        return Some(vec![LoadStep::failed("provisioning").with_detail(err)]);
+        return vec![LoadStep::failed("provisioning").with_detail(err)];
     }
-    let at = last
-        .iter()
-        .position(|s| s.state == StepState::Active)
-        .or_else(|| last.iter().position(|s| s.state == StepState::Pending))
-        .unwrap_or(last.len() - 1);
     let mut steps = last.to_vec();
-    steps[at].state = StepState::Failed;
-    steps[at] = steps[at].clone().with_detail(err);
-    Some(steps)
+    let diagnostic = steps.iter().position(|step| {
+        step.state == StepState::Failed && step.detail.as_deref().is_none_or(str::is_empty)
+    });
+    let first_skipped = steps
+        .iter()
+        .position(|step| matches!(step.state, StepState::Active | StepState::Pending));
+    for step in &mut steps {
+        if matches!(step.state, StepState::Active | StepState::Pending) {
+            step.state = StepState::Failed;
+            step.detail = Some("not run after provisioning failed".into());
+        }
+    }
+    if let Some(at) = diagnostic.or(first_skipped) {
+        steps[at] = steps[at].clone().with_detail(err);
+    } else {
+        steps.push(LoadStep::failed("provisioning").with_detail(err));
+    }
+    steps
 }
 
 /// Whether the eager provisioner may front-run `provider`'s sandbox. The
@@ -3204,10 +3212,21 @@ mod tests {
             placement: "local".into(),
             reason: "podman-rootless is installed but not running".into(),
             ask: false,
-            dormant: None,
+            dormant: Some(thegn_core::sandbox_dormant::DormantRuntime {
+                backend: thegn_core::sandbox::Backend::Podman,
+                name: "podman-rootless".into(),
+                remedy: "start podman".into(),
+                start_argv: Some(vec![
+                    "systemctl".into(),
+                    "--user".into(),
+                    "start".into(),
+                    "podman.socket".into(),
+                ]),
+            }),
             sealed_home: false,
         };
-        let body = dormant_halt_body(&halt);
+        let overlay = sandbox_halt_overlay(&halt);
+        let body = overlay.body().unwrap_or_default();
         assert!(!body.contains("  "), "{body:?}");
         assert!(body.contains("no kernel boundary. Start it"), "{body}");
         assert!(body.contains("(the pane will say so)"), "{body}");
@@ -3226,7 +3245,7 @@ mod tests {
         // first shell output may never clear.
         assert!(!crate::loading::should_clear_splash_on_output(&stuck, &key));
 
-        let steps = eager_failure_steps(&lock, "state db: locked").expect("lock is not failed");
+        let steps = eager_failure_steps(&lock, "state db: locked");
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].state, StepState::Failed);
         assert_eq!(steps[0].detail.as_deref(), Some("state db: locked"));
@@ -3234,23 +3253,89 @@ mod tests {
         failed.insert(key.clone(), steps);
         assert!(crate::loading::should_clear_splash_on_output(&failed, &key));
 
-        // A pipeline that already reported its own failure is left alone.
+        // Host/connect failures leave later queued work pending. Keep the
+        // failures visible and make skipped rows terminal without success.
         let reported = vec![
-            ls("clone", StepState::Done),
-            ls("nix", StepState::Failed),
-            ls("setup", StepState::Pending),
+            ls("host", StepState::Failed),
+            ls("connect", StepState::Failed),
+            ls("runtime", StepState::Pending),
+            ls("image", StepState::Pending),
+            ls("volume", StepState::Pending),
         ];
-        assert!(eager_failure_steps(&reported, "boom").is_none());
+        let out = eager_failure_steps(&reported, "boom");
+        assert!(out.iter().all(|step| step.state == StepState::Failed));
+        assert_eq!(out[0].detail.as_deref(), Some("boom"));
+        assert_eq!(out[2].detail.as_deref(), Some("not run after provisioning failed"));
         // Mid-plan error: the running step fails, earlier rows are kept.
         let running = vec![ls("clone", StepState::Done), ls("nix", StepState::Active)];
-        let out = eager_failure_steps(&running, "boom").unwrap();
+        let out = eager_failure_steps(&running, "boom");
         assert_eq!(out[0].state, StepState::Done);
         assert_eq!(out[1].state, StepState::Failed);
         assert_eq!(out[1].detail.as_deref(), Some("boom"));
         // No active row: the first pending one carries the failure.
         let pending = vec![ls("clone", StepState::Done), ls("nix", StepState::Pending)];
-        let out = eager_failure_steps(&pending, "boom").unwrap();
+        let out = eager_failure_steps(&pending, "boom");
         assert_eq!(out[1].state, StepState::Failed);
+    }
+
+    #[test]
+    fn eager_failure_completion_drains_terminal_and_allows_retry_seed() {
+        use crate::chrome::StepState;
+        let session = Session {
+            id: "s1".into(),
+            worktrees: vec![
+                WorktreeGroup::new("app/home", GroupKind::Home, ""),
+                WorktreeGroup::new("app/other", GroupKind::Home, ""),
+            ],
+            active: 0,
+        };
+        let key = ("app/home".to_string(), 0usize);
+        let queued_key = ("app/other".to_string(), 0usize);
+        let (tx, mut inbox) = ProvisionTx::with_wake(|| {});
+        let lock = vec![LoadStep::active("provisioning")];
+        assert!(tx.send((key.0.clone(), key.1, lock.clone())));
+        let mut connect = ls("connect", StepState::Failed);
+        connect.detail = Some("RPC: denied".into());
+        let queued = vec![
+            ls("host", StepState::Failed),
+            connect,
+            ls("runtime", StepState::Pending),
+            ls("image", StepState::Pending),
+            ls("volume", StepState::Pending),
+        ];
+        assert!(tx.send((queued_key.0.clone(), queued_key.1, queued.clone())));
+        let oversized = format!("{}\u{1b}[31m\u{7}\n", "remote error ".repeat(50_000));
+        let detail = crate::provision_recover::sanitize_detail(&oversized);
+        assert!(detail.chars().count() <= 201);
+        assert!(!detail.chars().any(char::is_control));
+        let terminal = eager_failure_steps(&lock, &detail);
+        assert!(tx.send((key.0.clone(), key.1, terminal)));
+        let terminal = eager_failure_steps(&queued, "host connect failed");
+        assert!(tx.send((queued_key.0.clone(), queued_key.1, terminal)));
+
+        let mut tracker = crate::loading::track::LoadingTracker::default();
+        let mut remote = std::collections::HashMap::new();
+        let retired = std::collections::HashSet::new();
+        let mut perf = crate::perf::LoopPerf::new();
+        assert!(drain_provision(
+            &mut inbox,
+            &session,
+            &mut tracker,
+            &mut remote,
+            &retired,
+            &mut perf,
+        ));
+        let steps = tracker.get(&key).unwrap();
+        assert!(steps.iter().all(|step| step.state == StepState::Failed));
+        assert!(!crate::loading::provision_owns_tab(false, Some(steps)));
+        assert!(crate::loading::seed_materialize_steps(Some(steps)));
+        assert_eq!(steps[0].detail.as_deref(), Some(detail.as_str()));
+        let queued = tracker.get(&queued_key).unwrap();
+        assert!(queued.iter().all(|step| step.state == StepState::Failed));
+        assert_eq!(queued[0].detail.as_deref(), Some("host connect failed"));
+        assert_eq!(queued[1].detail.as_deref(), Some("RPC: denied"));
+        assert_eq!(queued[2].detail.as_deref(), Some("not run after provisioning failed"));
+        assert!(!crate::loading::provision_owns_tab(false, Some(queued)));
     }
 
     #[test]

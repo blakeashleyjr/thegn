@@ -311,10 +311,11 @@ overlay, so code in a worktree cannot grant itself authority.
 ## Quit confirmation: `[ui] confirm_quit`
 
 `[ui] confirm_quit = true` (default) makes `Ctrl-q` ask before the UI closes.
-Press `Ctrl-q` again (or `y`/`Enter`) to confirm; `n`, `q` or `Esc` cancels
-and other keys are ignored. Daemon-backed panes survive a quit either way. Set
-it to `false` to quit at once. A change applies the next time you press
-`Ctrl-q` (no restart needed).
+The prompt defaults to Confirm. Press `Ctrl-q` again or `y` to confirm; `Down`
+or `j` selects Cancel, and `Enter` accepts the highlighted row. `n`, `q`,
+`Esc`, `Ctrl-c` or `Ctrl-g` cancels. Daemon-backed panes survive a quit either
+way. Set it to `false` to quit at once. A change applies the next time you
+press `Ctrl-q` (no restart needed).
 
 ## Background measurement: `[loc]` and `[disk]`
 
