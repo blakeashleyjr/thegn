@@ -3044,6 +3044,96 @@ pub(crate) fn verify_v124_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v125: add attempt, provider generation and row version to warm-pool rows.
+/// Existing rows remain readable for reconciliation, but NULL identity fields
+/// ensure they cannot be treated as generation-authoritative ownership.
+pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
+    for (column, definition) in [
+        ("provider_scope", "TEXT"),
+        ("attempt_id", "TEXT"),
+        ("resource_generation", "INTEGER"),
+        ("row_version", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !has_column(conn, "pool_spares", column) {
+            conn.execute(
+                &format!("ALTER TABLE pool_spares ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_pool_spares_attempt_id
+           ON pool_spares(attempt_id) WHERE attempt_id IS NOT NULL;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_validate_owner_insert
+           BEFORE INSERT ON pool_spares
+           WHEN NOT (
+             (NEW.provider_scope IS NULL AND NEW.attempt_id IS NULL
+                AND NEW.resource_generation IS NULL AND NEW.row_version=0) OR
+             (typeof(NEW.provider_scope)='text' AND length(trim(NEW.provider_scope)) > 0
+                AND typeof(NEW.attempt_id)='text' AND length(trim(NEW.attempt_id)) > 0
+                AND typeof(NEW.resource_generation)='integer' AND NEW.resource_generation >= 0
+                AND NEW.row_version=0)
+           )
+           BEGIN SELECT RAISE(ABORT, 'warm pool: incomplete ownership identity'); END;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_preserve_legacy_authority
+           BEFORE UPDATE ON pool_spares
+           WHEN OLD.attempt_id IS NULL AND NEW.attempt_id IS NOT NULL
+           BEGIN SELECT RAISE(ABORT, 'warm pool: legacy row cannot gain generation authority'); END;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_require_versioned_update
+           BEFORE UPDATE ON pool_spares
+           WHEN OLD.attempt_id IS NOT NULL AND (
+             NEW.attempt_id IS NOT OLD.attempt_id OR
+             NEW.provider_scope IS NOT OLD.provider_scope OR
+             NEW.resource_generation IS NOT OLD.resource_generation OR
+             NEW.row_version != OLD.row_version + 1
+           )
+           BEGIN SELECT RAISE(ABORT, 'warm pool: owned spare requires exact versioned mutation'); END;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_require_versioned_delete
+           BEFORE DELETE ON pool_spares
+           WHEN OLD.attempt_id IS NOT NULL AND OLD.state != 'deleting'
+           BEGIN SELECT RAISE(ABORT, 'warm pool: owned spare requires versioned delete'); END;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT sandbox_name, repo_path, env_name, state, checkpoint_id, lock_hash,
+                created_at, updated_at, provider_scope, attempt_id,
+                resource_generation, row_version FROM pool_spares LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v125 pool_spares is unusable ({error})"))?;
+    let unique_attempt_index: Option<i64> = conn
+        .query_row(
+            "SELECT \"unique\" FROM pragma_index_list('pool_spares')
+              WHERE name='idx_pool_spares_attempt_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if unique_attempt_index != Some(1) {
+        bail!("schema v125 did not add the unique attempt ID index");
+    }
+    for trigger in [
+        "pool_spares_validate_owner_insert",
+        "pool_spares_preserve_legacy_authority",
+        "pool_spares_require_versioned_update",
+        "pool_spares_require_versioned_delete",
+    ] {
+        let present: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?1",
+                [trigger],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if present.is_none() {
+            bail!("schema v125 did not add {trigger}");
+        }
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -3540,6 +3630,93 @@ mod tests {
         assert_eq!(status, "running");
         assert_eq!(run_gen, 0);
         assert_eq!(exited, None, "no exit fact is manufactured");
+    }
+
+    #[test]
+    fn v125_preserves_legacy_spares_without_generation_authority() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pool_spares (
+               sandbox_name TEXT PRIMARY KEY, repo_path TEXT NOT NULL,
+               env_name TEXT NOT NULL, state TEXT NOT NULL, checkpoint_id TEXT,
+               lock_hash TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+             );
+             INSERT INTO pool_spares
+               VALUES ('legacy-spare', '/repo', 'sprites', 'ready', 'cp-legacy',
+                       'lock-legacy', 10, 20);",
+        )
+        .unwrap();
+
+        super::migrate_v125(&conn).unwrap();
+        super::migrate_v125(&conn).unwrap();
+        super::verify_v125_schema(&conn).unwrap();
+
+        let legacy: (String, Option<String>, Option<String>, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT state, provider_scope, attempt_id, resource_generation, row_version
+                   FROM pool_spares WHERE sandbox_name='legacy-spare'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(legacy, ("ready".into(), None, None, None, 0));
+        let checkpoint: Option<String> = conn
+            .query_row(
+                "SELECT checkpoint_id FROM pool_spares WHERE sandbox_name='legacy-spare'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(checkpoint.as_deref(), Some("cp-legacy"));
+
+        conn.execute(
+            "INSERT INTO pool_spares
+               (sandbox_name,repo_path,env_name,state,created_at,updated_at,
+                provider_scope,attempt_id,resource_generation,row_version)
+             VALUES ('owned-spare','/repo','sprites','provisioning',30,30,
+                     'sprites:account-fp:identity-template','attempt-125',9,0)",
+            [],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "UPDATE pool_spares SET state='ready' WHERE sandbox_name='owned-spare'",
+                [],
+            )
+            .is_err(), "a legacy name-only writer is fenced by the migrated schema");
+        assert_eq!(
+            conn.execute(
+                "UPDATE pool_spares SET state='ready',row_version=row_version+1
+                   WHERE sandbox_name='owned-spare' AND attempt_id='attempt-125'
+                     AND resource_generation=10 AND row_version=0 AND state='provisioning'",
+                [],
+            )
+            .unwrap(),
+            0,
+            "wrong provider generation cannot transition the row"
+        );
+        assert_eq!(
+            conn.execute(
+                "UPDATE pool_spares SET state='ready',row_version=row_version+1
+                   WHERE sandbox_name='owned-spare' AND attempt_id='attempt-125'
+                     AND resource_generation=9 AND row_version=1 AND state='provisioning'",
+                [],
+            )
+            .unwrap(),
+            0,
+            "stale row version cannot transition the row"
+        );
+        assert_eq!(
+            conn.execute(
+                "UPDATE pool_spares SET state='ready',row_version=row_version+1
+                   WHERE sandbox_name='owned-spare' AND attempt_id='attempt-125'
+                     AND resource_generation=9 AND row_version=0 AND state='provisioning'",
+                [],
+            )
+            .unwrap(),
+            1,
+            "the exact attempt, generation, state and version can transition"
+        );
     }
 
     #[test]

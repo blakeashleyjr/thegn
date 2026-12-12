@@ -1674,6 +1674,10 @@ mod tests {
             lock_hash: lock.map(str::to_string),
             created_at: 0,
             updated_at: 0,
+            provider_scope: None,
+            attempt_id: None,
+            resource_generation: None,
+            row_version: 0,
         };
         assert!(!has_fresh_ready_spare(&[], "abc"));
         assert!(has_fresh_ready_spare(&[spare("ready", Some("abc"))], "abc"));

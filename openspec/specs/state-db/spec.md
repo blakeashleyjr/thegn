@@ -72,6 +72,29 @@ The database SHALL function as a cache and resurrection layer, and git MUST rema
 - **THEN** it restores the prior workspace/worktree/tab/pane context (including
   pane working directories) from the DB, reconciled against git's actual state
 
+### Requirement: Warm-spare ownership rows are generation and version fenced
+
+New warm-spare ownership rows SHALL persist canonical provider scope, a unique
+provisioning attempt ID, provider resource generation, and a monotonically
+increasing row version. Existing rows SHALL remain available to reconciliation
+but SHALL have no generation authority. Mutations of new rows SHALL match the
+attempt ID, resource generation, expected state where applicable, and expected
+row version; name-only writers SHALL NOT publish, transition, or remove them.
+
+#### Scenario: A legacy spare is retained without generation authority
+
+- **WHEN** schema v125 migrates a database containing warm-spare rows
+- **THEN** it preserves their reconciliation fields and leaves their provider
+  scope, attempt ID, and resource generation unset
+
+#### Scenario: An owned spare transition uses the exact current identity
+
+- **WHEN** a writer transitions an owned spare with its matching attempt ID,
+  resource generation, state, and row version
+- **THEN** the database applies the transition and increments the row version
+- **WHEN** any identity or expected version is stale
+- **THEN** the database rejects the mutation without changing the row
+
 ### Requirement: Unchanged glyph cache rows do not write
 
 The warm-start glyph cache SHALL skip an upsert when a worktree's serialized

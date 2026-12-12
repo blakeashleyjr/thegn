@@ -9008,6 +9008,10 @@ mod tests {
                 lock_hash: Some("lock".into()),
                 created_at: 1_000,
                 updated_at: 1_000,
+                provider_scope: None,
+                attempt_id: None,
+                resource_generation: None,
+                row_version: 0,
             },
             thegn_core::db::PoolSpare {
                 sandbox_name: "quarantined-one".into(),
@@ -9018,6 +9022,10 @@ mod tests {
                 lock_hash: None,
                 created_at: 2_000,
                 updated_at: 2_000,
+                provider_scope: None,
+                attempt_id: None,
+                resource_generation: None,
+                row_version: 0,
             },
         ];
 
