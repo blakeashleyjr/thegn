@@ -267,12 +267,19 @@ async fn bridge_conn(mut sock: tokio::net::TcpStream, argv: &[String]) -> std::i
     let (mut rd, mut wr) = sock.split();
     let to_child = tokio::io::copy(&mut rd, &mut cin);
     let to_sock = tokio::io::copy(&mut cout, &mut wr);
-    // Whichever half closes first ends the connection; shut the child stdin so a
-    // half-close (client EOF) propagates, then reap.
+    tokio::pin!(to_sock);
+    // A client half-close (EOF on its write side) is propagated by shutting the
+    // child's stdin, but the response may still be in flight: keep relaying the
+    // child's stdout until it closes. The child closing stdout ends the
+    // connection outright.
     tokio::select! {
-        // best-effort: teardown: the child may already have exited or been reaped
-        _ = to_child => { let _ = cin.shutdown().await; }
-        _ = to_sock => {}
+        _ = to_child => {
+            // best-effort: teardown: the child may already have exited
+            let _ = cin.shutdown().await;
+            drop(cin);
+            let _ = (&mut to_sock).await; // best-effort: relay errors end the connection
+        }
+        _ = &mut to_sock => {}
     }
     let _ = child.kill().await; // best-effort: teardown: the child may already have exited or been reaped
     Ok(())
@@ -696,6 +703,45 @@ mod tests {
             assert_ne!(started.host_port, port, "must avoid the occupied port");
             assert!(started.remapped);
             sup.stop("/wt", port);
+        });
+    }
+
+    #[cfg(unix)] // the bridge child is a POSIX shell
+    #[test]
+    fn bridge_relays_the_response_after_a_client_half_close() {
+        // A client that sends its request and then shuts its write half
+        // (HTTP/1.0-style, `nc -N`) must still receive the reply. The child
+        // here answers only after its stdin reaches EOF, so killing it on the
+        // client's EOF drops the response entirely.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            use tokio::io::AsyncReadExt as _;
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let argv: Vec<String> = vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "cat >/dev/null; printf reply".into(),
+            ];
+            let server = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                bridge_conn(sock, &argv).await
+            });
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client.write_all(b"request").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut reply = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut reply))
+                .await
+                .expect("bridge must close the connection once the child exits")
+                .unwrap();
+            assert_eq!(reply, b"reply");
+            server.await.unwrap().unwrap();
         });
     }
 
