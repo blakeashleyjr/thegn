@@ -48,6 +48,9 @@ co-tenancy, and dedicated exclusivity, so that two concurrent spawns racing
 for the last slot resolve to exactly one winner; the loser MUST re-rank and
 retry bounded times before falling to the exhaustion policy. A reservation
 whose driver dies MUST be swept after a TTL.
+Memory floors and optional memory ceilings MUST be persisted exactly; values
+outside SQLite's signed integer range MUST be rejected before the ledger is
+modified, including for forced pinned reservations.
 
 #### Scenario: Two spawns race for the last slot
 
@@ -55,6 +58,13 @@ whose driver dies MUST be swept after a TTL.
   concurrently
 - **THEN** exactly one reservation succeeds and the other walks its ranked
   alternates (or provisions/queues per policy)
+
+#### Scenario: Unrepresentable memory request leaves the ledger unchanged
+
+- **WHEN** a reservation or forced pin requests a memory floor or optional
+  ceiling greater than `i64::MAX`
+- **THEN** the request is rejected without inserting or replacing a tenancy
+  row, and existing reserved totals remain intact
 
 ### Requirement: Hosts with unknown specs never pack
 

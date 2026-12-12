@@ -82,12 +82,15 @@ pub(crate) fn migrate_v34(conn: &Connection) -> Result<()> {
 /// Live-tenant filter reused by every sum/list ("live" = holds capacity).
 const LIVE: &str = "state != 'released'";
 
-/// A `u64` amount as a SQLite integer, saturating at `i64::MAX`. A plain
-/// `as i64` wraps `u64::MAX` (the "no ceiling" a spec-less dedicated
-/// placement passes) to -1, which refuses every reservation, and wraps a
-/// huge floor negative, which slips it under any ceiling.
+/// A capacity ceiling as a SQLite integer, saturating at `i64::MAX`. The
+/// request floors and optional ceilings use `checked_sql_amount` so they are
+/// never silently changed when persisted.
 fn sql_amount(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn checked_sql_amount(v: u64) -> Result<i64> {
+    Ok(i64::try_from(v)?)
 }
 
 fn capacity_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, HostCapacityRow)> {
@@ -251,6 +254,11 @@ impl PlacementStore for Db {
         ceilings: (u64, u64),
         now: i64,
     ) -> Result<ReserveOutcome> {
+        // SQLite INTEGER is signed. Preserve each requested amount exactly or
+        // reject it before even removing a released row with the same name.
+        let mem_floor_mb = checked_sql_amount(t.req.mem_floor_mb)?;
+        let mem_ceiling_mb = t.req.mem_ceiling_mb.map(checked_sql_amount).transpose()?;
+        let unbounded_mem_ceiling = ceilings.1 == u64::MAX;
         // A released husk under the same sandbox name never blocks a re-reserve.
         self.conn().execute(
             "DELETE FROM host_tenancy WHERE sandbox=?1 AND state='released'",
@@ -272,8 +280,8 @@ impl PlacementStore for Db {
                             AND (zone != ?4 OR mode='dedicated' OR ?5='dedicated'))
                    AND COALESCE((SELECT SUM(cpu_floor_milli) FROM host_tenancy
                                   WHERE host_id=?2 AND {LIVE}), 0) + ?6 <= ?11
-                   AND COALESCE((SELECT SUM(mem_floor_mb) FROM host_tenancy
-                                  WHERE host_id=?2 AND {LIVE}), 0) + ?7 <= ?12
+                   AND (?13 OR COALESCE((SELECT SUM(mem_floor_mb) FROM host_tenancy
+                                          WHERE host_id=?2 AND {LIVE}), 0) + ?7 <= ?12)
                  ON CONFLICT(sandbox) DO NOTHING"
             ),
             params![
@@ -283,12 +291,13 @@ impl PlacementStore for Db {
                 t.zone,
                 t.mode.as_str(),
                 t.req.cpu_floor_milli as i64,
-                sql_amount(t.req.mem_floor_mb),
+                mem_floor_mb,
                 t.req.cpu_ceiling_milli.map(|v| v as i64),
-                t.req.mem_ceiling_mb.map(sql_amount),
+                mem_ceiling_mb,
                 now,
                 sql_amount(ceilings.0),
                 sql_amount(ceilings.1),
+                unbounded_mem_ceiling,
             ],
         )?;
         if inserted == 1 {
@@ -315,6 +324,10 @@ impl PlacementStore for Db {
     }
 
     fn tenancy_force(&self, t: &TenancyRow, now: i64) -> Result<()> {
+        // Validate before INSERT OR REPLACE so an unsupported request cannot
+        // delete an existing row or corrupt subsequent SUM queries.
+        let mem_floor_mb = checked_sql_amount(t.req.mem_floor_mb)?;
+        let mem_ceiling_mb = t.req.mem_ceiling_mb.map(checked_sql_amount).transpose()?;
         self.conn().execute(
             "INSERT OR REPLACE INTO host_tenancy
                (sandbox, host_id, worktree, zone, mode, cpu_floor_milli, mem_floor_mb,
@@ -327,9 +340,9 @@ impl PlacementStore for Db {
                 t.zone,
                 t.mode.as_str(),
                 t.req.cpu_floor_milli as i64,
-                sql_amount(t.req.mem_floor_mb),
+                mem_floor_mb,
                 t.req.cpu_ceiling_milli.map(|v| v as i64),
-                t.req.mem_ceiling_mb.map(sql_amount),
+                mem_ceiling_mb,
                 now,
             ],
         )?;
@@ -690,8 +703,6 @@ mod tests {
     fn reserve_dedicated_on_spec_less_host_uses_unbounded_ceiling() {
         // `placement_flow::try_reserve` passes `(u64::MAX, u64::MAX)` for a
         // host with no spec (a dedicated placement is still allowed there).
-        // Cast with `as i64` that is -1, and `0 + floor <= -1` refused every
-        // such reservation as NoCapacity.
         let db = db();
         let host = HostId::named("spec-less");
         assert_eq!(
@@ -706,20 +717,56 @@ mod tests {
     }
 
     #[test]
-    fn reserve_huge_floor_does_not_wrap_past_the_ceiling() {
-        // A floor above i64::MAX must not wrap negative and slip under the
-        // ceiling.
+    fn reserve_rejects_unrepresentable_floor_with_finite_and_unbounded_ceilings() {
+        let db = db();
+        let finite_host = HostId::named("finite");
+        let above_sqlite_max = i64::MAX as u64 + 1;
+        assert!(db
+            .tenancy_reserve(
+                &ten(
+                    "too-large",
+                    &finite_host,
+                    "",
+                    TenancyMode::Packed,
+                    1,
+                    above_sqlite_max,
+                ),
+                (u64::MAX, i64::MAX as u64),
+                1,
+            )
+            .is_err());
+        assert!(db.tenancy_for("too-large").unwrap().is_none());
+        assert_eq!(db.reserved_totals(&finite_host).unwrap().tenants, 0);
+
+        let spec_less_host = HostId::named("spec-less-large-floor");
+        assert!(db
+            .tenancy_reserve(
+                &ten(
+                    "too-large-unbounded",
+                    &spec_less_host,
+                    "",
+                    TenancyMode::Dedicated,
+                    1,
+                    above_sqlite_max,
+                ),
+                (u64::MAX, u64::MAX),
+                2,
+            )
+            .is_err());
+        assert_eq!(db.reserved_totals(&spec_less_host).unwrap().tenants, 0);
+    }
+
+    #[test]
+    fn reserve_huge_floor_is_rejected_without_writing() {
         let db = db();
         let host = HostId::named("box");
-        assert_eq!(
-            db.tenancy_reserve(
+        assert!(db
+            .tenancy_reserve(
                 &ten("big", &host, "", TenancyMode::Packed, 100, u64::MAX),
                 (4000, 8192),
-                1
+                1,
             )
-            .unwrap(),
-            ReserveOutcome::NoCapacity
-        );
+            .is_err());
         assert_eq!(db.reserved_totals(&host).unwrap().tenants, 0);
     }
 
@@ -875,6 +922,53 @@ mod tests {
             db.tenancy_for("pinned").unwrap().unwrap().mode,
             TenancyMode::Pinned
         );
+    }
+
+    #[test]
+    fn force_rejects_unrepresentable_amounts_without_changing_live_totals() {
+        let db = db();
+        let host = HostId::named("box");
+        db.tenancy_reserve(
+            &ten("live", &host, "", TenancyMode::Packed, 100, 1024),
+            (4000, 4096),
+            1,
+        )
+        .unwrap();
+        db.tenancy_force(
+            &ten("pinned-floor", &host, "", TenancyMode::Pinned, 1, 16),
+            2,
+        )
+        .unwrap();
+
+        assert!(db
+            .tenancy_force(
+                &ten("pinned-floor", &host, "", TenancyMode::Pinned, 1, u64::MAX),
+                3,
+            )
+            .is_err());
+        assert_eq!(
+            db.tenancy_for("pinned-floor").unwrap().unwrap().req.mem_floor_mb,
+            16,
+            "failed replacement leaves the previous reservation intact"
+        );
+
+        let mut oversized_ceiling = ten("pinned-ceiling", &host, "", TenancyMode::Pinned, 1, 1);
+        oversized_ceiling.req.mem_ceiling_mb = Some(i64::MAX as u64 + 1);
+        assert!(db.tenancy_force(&oversized_ceiling, 4).is_err());
+        assert!(db.tenancy_for("pinned-ceiling").unwrap().is_none());
+
+        assert_eq!(db.reserved_totals(&host).unwrap().mem_mb, 1040);
+        assert_eq!(db.reserved_totals(&host).unwrap().tenants, 2);
+    }
+
+    #[test]
+    fn reserve_rejects_unrepresentable_optional_memory_ceiling() {
+        let db = db();
+        let host = HostId::named("box");
+        let mut request = ten("oversized-ceiling", &host, "", TenancyMode::Packed, 1, 1);
+        request.req.mem_ceiling_mb = Some(i64::MAX as u64 + 1);
+        assert!(db.tenancy_reserve(&request, (100, 100), 1).is_err());
+        assert_eq!(db.reserved_totals(&host).unwrap().tenants, 0);
     }
 
     #[test]
