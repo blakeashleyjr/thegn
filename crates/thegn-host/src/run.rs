@@ -20221,6 +20221,22 @@ async fn event_loop<T: Terminal>(
                             std::time::Instant::now(),
                         ) {
                             crate::handlers::sidebar_mouse::PressOut::Consumed => {}
+                            crate::handlers::sidebar_mouse::PressOut::CycleMode => {
+                                // The header mode chip / rail glyph: the same
+                                // full → rail → hidden cycle as
+                                // `Action::ToggleSidebar`.
+                                sb.mode = sb.mode.cycle();
+                                want_sidebar = sb.mode != crate::layout::SidebarMode::Hidden;
+                                sidebar_cols = sb.effective_cols(cols);
+                                sb.persist("sidebar_mode", sb.mode.as_key());
+                                chrome = recompute_chrome!();
+                                if !want_sidebar && focus.sidebar() {
+                                    focus.zone = crate::focus::Zone::Center;
+                                    sb.focused = false;
+                                }
+                                sb.sync(&mut model);
+                                need_relayout = true;
+                            }
                             crate::handlers::sidebar_mouse::PressOut::Activate {
                                 target,
                                 force_center,

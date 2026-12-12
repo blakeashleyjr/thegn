@@ -197,7 +197,15 @@ impl SidebarState {
                     let _ = db.set_ui_state(scope, "sort_mode", self.view.sort.as_str());
                 }
             } else if key == "sidebar_cols" {
-                self.width = value.parse().ok(); // best-effort: optional input: an unparseable persisted width means 'no override'
+                // best-effort: optional input: an unparseable persisted width
+                // means 'no override'. Floor it at the nudge minimum: a value
+                // `adjust_width` can never store (a hand edit, an old build)
+                // at or below `RAIL_COLS` made the layout treat the FULL tree
+                // as the slim rail.
+                self.width = value
+                    .parse::<usize>()
+                    .ok()
+                    .map(|w| w.max(crate::layout::SIDEBAR_MIN_WIDTH));
             } else if key == "sidebar_expanded" {
                 self.expanded = value == "1";
             } else if key == "sidebar_flat" {
@@ -476,6 +484,25 @@ mod tests {
         let mut sb2 = SidebarState::default();
         sb2.load(&db2, SIDEBAR_SCOPE);
         assert!(!sb2.view.flat);
+    }
+
+    /// A persisted width below the nudge minimum (never written by
+    /// `adjust_width`) is floored on load; at or below `RAIL_COLS` it made the
+    /// layout treat the full tree as the slim rail.
+    #[test]
+    fn load_floors_a_too_narrow_sidebar_width() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.set_ui_state(SIDEBAR_SCOPE, "sidebar_cols", "3").unwrap();
+        let mut sb = SidebarState::default();
+        sb.load(&db, SIDEBAR_SCOPE);
+        assert_eq!(sb.width, Some(crate::layout::SIDEBAR_MIN_WIDTH));
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.set_ui_state(SIDEBAR_SCOPE, "sidebar_cols", "30")
+            .unwrap();
+        let mut sb = SidebarState::default();
+        sb.load(&db, SIDEBAR_SCOPE);
+        assert_eq!(sb.width, Some(30), "a valid width is kept as stored");
     }
 
     /// The "Other" group's per-project open state round-trips through

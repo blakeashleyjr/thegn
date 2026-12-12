@@ -184,6 +184,12 @@ pub(crate) enum PressOut {
     },
     /// The hinted action of an EmptyHint row (Enter-equivalent).
     Outcome(SidebarOutcome),
+    /// Cycle the sidebar mode full → rail → hidden, exactly like
+    /// `Action::ToggleSidebar` (the header mode chip and the rail's top
+    /// glyph). A variant of its own rather than a `Synthetic` outcome: the
+    /// mouse arm handles only a few synthesized actions and silently dropped
+    /// this one, so the documented click did nothing.
+    CycleMode,
 }
 
 /// Left press over the sidebar: set the cursor, resolve caret clicks and
@@ -215,12 +221,9 @@ pub(crate) fn on_left_press(
             return PressOut::Outcome(SidebarOutcome::SortMenu);
         }
         // The mode chip cycles the sidebar full → rail → hidden, exactly
-        // like the `ToggleSidebar` binding (the same synthesis as the
-        // EmptyHint's `NewTerminal` below).
+        // like the `ToggleSidebar` binding (see `PressOut::CycleMode`).
         if over(chips.mode.as_ref()) {
-            return PressOut::Outcome(SidebarOutcome::Synthetic(
-                crate::keymap::Action::ToggleSidebar,
-            ));
+            return PressOut::CycleMode;
         }
         if over(chips.layout.as_ref()) {
             return match sb.toggle_flat(model, session) {
@@ -233,9 +236,7 @@ pub(crate) fn on_left_press(
     // start below it, so `row_at` never resolves it. A click there cycles the
     // mode like the full sidebar's header chip.
     if model.sidebar_rail && my == rect.y {
-        return PressOut::Outcome(SidebarOutcome::Synthetic(
-            crate::keymap::Action::ToggleSidebar,
-        ));
+        return PressOut::CycleMode;
     }
     let hits = hit_rows(model, rect);
     let Some(hit) = row_at(&hits, my).cloned() else {
@@ -302,7 +303,10 @@ pub(crate) fn on_left_press(
     let double = ui.last_click.as_ref().is_some_and(|(k, at)| {
         *k == hit.pin_key && now.duration_since(*at).as_millis() <= DOUBLE_CLICK_MS
     });
-    ui.last_click = Some((hit.pin_key.clone(), now));
+    // A completed double-click consumes the pair: the next press starts a new
+    // count, so a third quick click is a single click again rather than a
+    // second double that folds the header straight back open.
+    ui.last_click = (!double).then(|| (hit.pin_key.clone(), now));
 
     // Arm a potential drag on draggable rows (live non-home worktrees and
     // DB-backed workspaces). The press still activates below — a drag that
@@ -738,7 +742,10 @@ pub(crate) fn spot_for_hover(
                         RowKind::Folder => r.folder_id,
                         // The "Other" group's and a batch row's rows belong
                         // to no folder.
-                        RowKind::OtherGroup | RowKind::BatchGroup => None,
+                        // The derived Pipelines group (at the workspace's
+                        // tail, after the last folder) and its lanes/leaves
+                        // belong to no folder either.
+                        RowKind::OtherGroup | RowKind::BatchGroup | RowKind::PipelineGroup => None,
                         RowKind::Worktree if r.depth < 2 => None,
                         _ => acc,
                     })
@@ -2357,8 +2364,81 @@ mod tests {
         );
     }
 
+    /// A completed double-click consumes the click pair: a third quick press
+    /// on a header is a single click again, so the header the double folded
+    /// stays folded instead of being toggled straight back open.
+    #[test]
+    fn a_triple_click_does_not_fold_a_header_twice() {
+        let (model, rect) = fixture();
+        let _state = crate::testenv::IsolatedState::new();
+        let session = crate::session::Session::default();
+        let mut ui = MouseUi::default();
+        let mut sb = SidebarState::default();
+        let y = y_of(&model, rect, "app/folder:1");
+        // Off the caret cell, so only the double-click rule can fold.
+        let mx = rect.cols - 1;
+        let t0 = Instant::now();
+        let press = |ui: &mut MouseUi, sb: &mut SidebarState, at: Instant| {
+            // A fresh copy of the rows each time: the fold rebuilds the model
+            // from data carriers this fixture does not have.
+            let mut m = model.clone();
+            on_left_press(ui, sb, &mut m, &session, rect, mx, y, false, at);
+        };
+        press(&mut ui, &mut sb, t0);
+        assert!(
+            !sb.view.collapsed.contains("app/folder:1"),
+            "single click selects"
+        );
+        press(&mut ui, &mut sb, t0 + std::time::Duration::from_millis(100));
+        assert!(
+            sb.view.collapsed.contains("app/folder:1"),
+            "double-click folds"
+        );
+        press(&mut ui, &mut sb, t0 + std::time::Duration::from_millis(200));
+        assert!(
+            sb.view.collapsed.contains("app/folder:1"),
+            "the third click starts a new count and must not unfold"
+        );
+    }
+
+    /// Folders reorder among folders only: the derived Pipelines group sits
+    /// after the last folder but inside no folder, so hovering it (or its
+    /// rows) is not a drop spot — it used to resolve to the last folder.
+    #[test]
+    fn folder_drag_over_the_pipelines_group_is_invalid() {
+        let mut pipelines = SidebarRow {
+            folder_gone: false,
+            pin_key: "pipeline/group:app".into(),
+            ..SidebarRow::base(RowKind::PipelineGroup, 1, "Pipelines", "app")
+        };
+        pipelines.child_count = 1;
+        let rows = vec![
+            ws_row("app"),
+            folder_row("app", 1, "Backend"),
+            folder_row("app", 2, "Frontend"),
+            SidebarRow {
+                depth: 2,
+                ..wt_row("app", "ui", 1)
+            },
+            pipelines,
+            pipeline_wt_row("app", "lane", 2),
+        ];
+        let src = DragSrc::Folder {
+            pin_key: "app/folder:1".into(),
+            slug: "app".into(),
+            folder_id: 1,
+        };
+        // Sanity: a row filed in Frontend still resolves to Frontend.
+        assert!(matches!(
+            spot_for_hover(&rows, 3, &src),
+            Spot::Reorder { ref slot_pin_key, .. } if slot_pin_key == "app/folder:2"
+        ));
+        assert_eq!(spot_for_hover(&rows, 4, &src), Spot::Invalid);
+        assert_eq!(spot_for_hover(&rows, 5, &src), Spot::Invalid);
+    }
+
     /// The header's mode chip cycles the sidebar mode: a click on any of its
-    /// painted cells synthesizes `ToggleSidebar` (full → rail → hidden), from
+    /// painted cells returns `PressOut::CycleMode` (full → rail → hidden), from
     /// the same `header_chips` geometry the painter uses.
     #[test]
     fn clicking_the_header_mode_chip_toggles_the_sidebar() {
@@ -2402,12 +2482,7 @@ mod tests {
                 Instant::now(),
             );
             assert!(
-                matches!(
-                    out,
-                    PressOut::Outcome(SidebarOutcome::Synthetic(
-                        crate::keymap::Action::ToggleSidebar
-                    ))
-                ),
+                matches!(out, PressOut::CycleMode),
                 "column {x} is on the mode chip"
             );
         }
@@ -2443,12 +2518,7 @@ mod tests {
             false,
             Instant::now(),
         );
-        assert!(matches!(
-            out,
-            PressOut::Outcome(SidebarOutcome::Synthetic(
-                crate::keymap::Action::ToggleSidebar
-            ))
-        ));
+        assert!(matches!(out, PressOut::CycleMode));
 
         sb.cursor = 3;
         let out = on_left_press(
@@ -2462,12 +2532,7 @@ mod tests {
             false,
             Instant::now(),
         );
-        assert!(!matches!(
-            out,
-            PressOut::Outcome(SidebarOutcome::Synthetic(
-                crate::keymap::Action::ToggleSidebar
-            ))
-        ));
+        assert!(!matches!(out, PressOut::CycleMode));
         assert_eq!(sb.cursor, 0, "row 1 is the first rail entry (app)");
     }
 
