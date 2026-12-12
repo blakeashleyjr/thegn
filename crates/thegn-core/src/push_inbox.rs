@@ -260,6 +260,12 @@ impl ReplayGuard {
                 break;
             }
         }
+    }
+
+    /// Makes room for one more id by evicting the oldest entries over capacity.
+    /// Runs only when an id is about to be recorded, never before the replay
+    /// check, so a duplicate can't evict its own still-fresh record.
+    fn make_room(&mut self) {
         while self.seen.len() >= self.capacity {
             if let Some((id, _)) = self.seen.pop_front() {
                 self.ids.remove(&id);
@@ -283,6 +289,7 @@ impl ReplayGuard {
         if self.ids.contains(id) {
             return Freshness::Replay;
         }
+        self.make_room();
         self.ids.insert(id.to_string());
         self.seen.push_back((id.to_string(), ts));
         Freshness::Fresh
@@ -749,6 +756,17 @@ mod tests {
         );
         // Age-based prune: far-future now drops old entries.
         assert_eq!(g.admit("d", 1000, 1000), Freshness::Fresh);
+    }
+
+    #[test]
+    fn replay_of_oldest_id_is_rejected_when_cache_is_full() {
+        // A full cache must not evict an id before checking whether the
+        // incoming message replays it: the oldest fresh id stays protected.
+        let mut g = ReplayGuard::new(100, 2);
+        assert_eq!(g.admit("a", 0, 0), Freshness::Fresh);
+        assert_eq!(g.admit("b", 0, 0), Freshness::Fresh);
+        assert_eq!(g.admit("a", 0, 1), Freshness::Replay);
+        assert_eq!(g.admit("b", 0, 1), Freshness::Replay);
     }
 
     #[test]

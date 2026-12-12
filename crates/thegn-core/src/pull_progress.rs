@@ -144,9 +144,11 @@ impl PullParser {
         let mut total = 0u64;
         let mut any_total = false;
         for l in self.layers.values() {
-            snap.bytes_done += l.done;
+            // Sizes come from runtime text, and an absurd unit-scaled value
+            // saturates to `u64::MAX` in `parse_size`; never overflow the sum.
+            snap.bytes_done = snap.bytes_done.saturating_add(l.done);
             if let Some(t) = l.total {
-                total += t;
+                total = total.saturating_add(t);
                 any_total = true;
             }
             if l.complete {
@@ -341,6 +343,20 @@ mod tests {
         let before = p.aggregate();
         assert!(p.feed_line("bbbb22: Extracting [>]  1MB/50MB").is_none());
         assert_eq!(p.aggregate(), before, "progress never walks backwards");
+    }
+
+    #[test]
+    fn absurd_sizes_across_layers_saturate_instead_of_overflowing() {
+        let mut p = PullParser::new();
+        let s = p
+            .feed_line("aaaaaa: Downloading [>] 99999999999TB/99999999999TB")
+            .unwrap();
+        assert_eq!(s.bytes_total, Some(u64::MAX));
+        let s = p
+            .feed_line("bbbbbb: Downloading [>] 99999999999TB/99999999999TB")
+            .unwrap();
+        assert_eq!(s.bytes_done, u64::MAX);
+        assert_eq!(s.bytes_total, Some(u64::MAX));
     }
 
     #[test]
