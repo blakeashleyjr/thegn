@@ -76,6 +76,13 @@ impl HealState {
     fn due_hosts(&mut self, hosts: &[HostSnapshot], now: i64) -> Vec<String> {
         let mut due = Vec::new();
         for h in hosts {
+            if h.state != "failed" && !h.provisioning && !self.inflight.contains_key(&h.id) {
+                // Recovered outside our healing (a manual `[r]`/provision):
+                // forget the old backoff so a LATER failure is a fresh first
+                // sighting, not an instant re-drive on a stale escalated step.
+                self.attempts.remove(&h.id);
+                continue;
+            }
             if h.state != "failed" || !h.retryable || h.provisioning {
                 continue;
             }
@@ -274,6 +281,25 @@ mod tests {
         // Next attempt honors the LONGER step (30s at attempt 1), not 15s.
         assert!(st.due_hosts(&snaps, 1040).is_empty());
         assert_eq!(st.due_hosts(&snaps, 1051).len(), 1);
+    }
+
+    #[test]
+    fn recovery_outside_healing_resets_the_backoff() {
+        let mut st = test_state();
+        let failed = [failed_snap("a", true)];
+        let _ = st.due_hosts(&failed, 1000); // best-effort: test: stamps attempt 0
+        assert_eq!(st.due_hosts(&failed, 1016).len(), 1); // attempt 1 spawned
+        // The heal drive's mark expires; the user then recovers the host by hand.
+        let _ = st.reconcile(&empty_rt(), 1016 + INFLIGHT_TTL_SECS + 1); // best-effort: test: clears the inflight mark
+        let ready = HostSnapshot {
+            state: "ready".into(),
+            ..failed_snap("a", true)
+        };
+        assert!(st.due_hosts(&[ready], 5000).is_empty());
+        assert!(st.attempts.is_empty(), "recovered host forgets its backoff");
+        // Much later it fails again: a fresh first sighting, not an instant drive.
+        assert!(st.due_hosts(&failed, 90_000).is_empty());
+        assert_eq!(st.due_hosts(&failed, 90_016).len(), 1);
     }
 
     #[test]
