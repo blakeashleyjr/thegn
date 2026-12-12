@@ -82,23 +82,92 @@ fn is_decoration(w: &str) -> bool {
 fn script_command_words(script: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in split_commands(script) {
-        for tok in part.split_whitespace() {
+        let words = shell_words(part);
+        let mut index = 0;
+        while index < words.len() {
+            let tok = &words[index];
             if is_decoration(tok) {
+                index += 1;
                 continue;
             }
             let w = command_word(tok);
             if w.is_empty() {
+                index += 1;
                 continue;
             }
             let passthrough = PASSTHROUGH.contains(&w.as_str());
             out.push(w);
             if !passthrough {
+                if is_shell_command(tok) {
+                    if let Some(body) = shell_command_body(&words[index + 1..]) {
+                        out.extend(script_command_words(body));
+                    }
+                }
                 // The command for this part is named; the rest are its arguments.
                 break;
             }
+            index += 1;
         }
     }
     out
+}
+
+/// Split one shell command into words, removing quoting and honoring escaped
+/// characters. Operators inside a quoted word remain data for a nested shell.
+fn shell_words(command: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut started = false;
+    for ch in command.chars() {
+        if escaped {
+            word.push(ch);
+            escaped = false;
+            started = true;
+            continue;
+        }
+        match (quote, ch) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => word.push(ch),
+            (_, '\\') => escaped = true,
+            (Some('"'), _) => word.push(ch),
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                started = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            (None, _) => {
+                word.push(ch);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    words
+}
+
+fn is_shell_command(command: &str) -> bool {
+    matches!(
+        command_word(command).as_str(),
+        "sh" | "bash" | "dash" | "ksh" | "zsh"
+    )
+}
+
+fn shell_command_body(args: &[String]) -> Option<&str> {
+    for (index, arg) in args.iter().enumerate() {
+        if arg == "--command" || (arg.starts_with('-') && arg[1..].contains('c')) {
+            return args.get(index + 1).map(String::as_str);
+        }
+    }
+    None
 }
 
 /// Split a script body into its list/pipeline commands at `;`, newline, `&&`,
@@ -110,8 +179,17 @@ fn split_commands(script: &str) -> Vec<&str> {
     let mut start = 0;
     let mut quote: Option<char> = None;
     let mut escaped = false;
+    let mut comment = false;
     let mut chars = script.char_indices().peekable();
     while let Some((index, ch)) = chars.next() {
+        if comment {
+            if ch == '\n' {
+                parts.push(&script[start..index]);
+                start = index + 1;
+                comment = false;
+            }
+            continue;
+        }
         if escaped {
             escaped = false;
             continue;
@@ -123,6 +201,17 @@ fn split_commands(script: &str) -> Vec<&str> {
             (Some('"'), '"') => quote = None,
             (Some(_), _) => {}
             (None, '\'' | '"') => quote = Some(ch),
+            (None, '#')
+                if index == 0
+                    || script[..index]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|prev| {
+                            prev.is_whitespace() || matches!(prev, ';' | '|' | '&')
+                        }) =>
+            {
+                comment = true;
+            }
             (None, ';' | '\n' | '|' | '&') => {
                 let doubled = chars.peek().map(|(_, next)| *next) == Some(ch);
                 if ch == '&' && !doubled {

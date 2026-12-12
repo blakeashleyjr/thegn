@@ -46,18 +46,6 @@ pub(crate) fn canonical_or_normalized(path: &Path) -> PathBuf {
 }
 
 fn canonical_or_normalized_inner(path: &Path, depth: usize) -> PathBuf {
-    if depth < 40
-        && let Ok(metadata) = std::fs::symlink_metadata(path)
-        && metadata.file_type().is_symlink()
-        && let Ok(target) = std::fs::read_link(path)
-    {
-        let target = if target.is_absolute() {
-            target
-        } else {
-            path.parent().unwrap_or_else(|| Path::new("/")).join(target)
-        };
-        return canonical_or_normalized_inner(&target, depth + 1);
-    }
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -65,44 +53,48 @@ fn canonical_or_normalized_inner(path: &Path, depth: usize) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(path)
     };
-    if let Ok(path) = std::fs::canonicalize(&absolute) {
-        return path;
-    }
-    let mut missing = Vec::new();
-    let mut ancestor = absolute.as_path();
-    while !ancestor.exists() {
-        let Some(name) = ancestor.file_name() else {
-            break;
-        };
-        missing.push(name.to_os_string());
-        let Some(parent) = ancestor.parent() else {
-            break;
-        };
-        ancestor = parent;
-    }
-    let mut resolved =
-        std::fs::canonicalize(ancestor).unwrap_or_else(|_| lexical_normalize(&absolute));
-    if resolved != lexical_normalize(&absolute) {
-        for component in missing.iter().rev() {
-            resolved.push(component);
-        }
-    }
-    lexical_normalize(&resolved)
-}
-
-fn lexical_normalize(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
+    let mut resolved = PathBuf::new();
+    let mut missing = false;
+    for component in absolute.components() {
         match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                resolved.push(component.as_os_str());
             }
-            other => normalized.push(other.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if missing {
+                    resolved.pop();
+                } else if let Ok(parent) = std::fs::canonicalize(resolved.join("..")) {
+                    resolved = parent;
+                } else {
+                    resolved.pop();
+                }
+            }
+            std::path::Component::Normal(name) => {
+                let candidate = resolved.join(name);
+                if missing {
+                    resolved.push(name);
+                } else if let Ok(canonical) = std::fs::canonicalize(&candidate) {
+                    resolved = canonical;
+                } else if depth < 40
+                    && let Ok(metadata) = std::fs::symlink_metadata(&candidate)
+                    && metadata.file_type().is_symlink()
+                    && let Ok(target) = std::fs::read_link(&candidate)
+                {
+                    let target = if target.is_absolute() {
+                        target
+                    } else {
+                        resolved.join(target)
+                    };
+                    resolved = canonical_or_normalized_inner(&target, depth + 1);
+                } else {
+                    resolved.push(name);
+                    missing = true;
+                }
+            }
         }
     }
-    normalized
+    resolved
 }
 
 /// Whether a canonicalized source equals, or contains, one of the protected paths.
@@ -332,7 +324,8 @@ fn covers_a_uid_runtime_dir(host: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ESCAPE_ENTRIES, EscapeKind, EscapeMask, exposure_warnings, host_escape_paths,
+        ESCAPE_ENTRIES, EscapeKind, EscapeMask, canonical_or_normalized, exposure_warnings,
+        host_escape_paths,
         host_runtime_escape_masks, kind_from_metadata, mounts_expose, oci_mask_args,
         plan_escape_masks, runtime_escape_masks,
     };
@@ -402,6 +395,28 @@ mod tests {
             Some(EscapeKind::Socket)
         );
         assert_eq!(kind_from_metadata(None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unresolved_path_fallback_resolves_symlinks_before_parent_components() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path().join("work");
+        let target = temp.path().join("data/subdir");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        symlink(&target, work.join("link")).unwrap();
+
+        assert_eq!(
+            canonical_or_normalized(&work.join("link/../new")),
+            temp.path().join("data/new")
+        );
+        assert_eq!(
+            canonical_or_normalized(&work.join("link/missing/../new")),
+            temp.path().join("data/subdir/new")
+        );
     }
 
     #[test]

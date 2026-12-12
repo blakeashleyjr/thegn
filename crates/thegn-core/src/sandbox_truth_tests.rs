@@ -287,6 +287,21 @@ fn a_quoted_path_holding_shell_separators_is_not_containment() {
 }
 
 #[test]
+fn shell_comments_do_not_hide_runtime_commands_or_change_quoted_hashes() {
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-lc".into(),
+        "# user's setup\nexec docker exec c zsh".into(),
+    ];
+    assert_eq!(observed(&argv), Backend::Docker);
+
+    for script in ["echo foo#docker && exec zsh", "printf '#' && exec zsh"] {
+        let argv = vec!["/bin/sh".to_string(), "-lc".into(), script.into()];
+        assert_eq!(observed(&argv), Backend::None, "{script}");
+    }
+}
+
+#[test]
 fn rootful_podman_is_distinguished_from_rootless() {
     let rootless = enter_argv(&spec(Backend::Podman), "zsh").expect("valid volume names");
     let rootful = enter_argv(&spec(Backend::PodmanRootful), "zsh").expect("valid volume names");
@@ -306,6 +321,17 @@ fn remote_placement_still_reports_the_runtime() {
         "podman exec -it thegn-repo-feat /bin/sh -lc 'exec zsh'".into(),
     ];
     assert_eq!(observed(&argv), Backend::Podman);
+}
+
+#[test]
+fn remote_placement_decodes_a_quoted_shell_handoff() {
+    let argv = vec![
+        "ssh".to_string(),
+        "-t".into(),
+        "build-host-1".into(),
+        "/bin/sh -lc 'cd /wt && exec docker exec c zsh'".into(),
+    ];
+    assert_eq!(observed(&argv), Backend::Docker);
 }
 
 #[test]
