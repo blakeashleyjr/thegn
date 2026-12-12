@@ -403,6 +403,14 @@ fn custom_program_launch(
     let prof = program_profile(prog_word);
     let target_path = target.path();
     let path = target_path.to_string_lossy();
+    let path = if target_path.is_relative() && path.starts_with('-') {
+        Path::new(".")
+            .join(&target_path)
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        path.into_owned()
+    };
     let quoted = util::sh_quote(&path);
     let located = |sep: &str| match (target.line, target.col) {
         (Some(line), Some(col)) if prof.column => {
@@ -724,6 +732,20 @@ mod tests {
     }
 
     #[test]
+    fn legacy_launch_keeps_option_like_filename_as_path_operand() {
+        let request = OpenRequest {
+            path: "-dangerous name",
+            line: None,
+            col: None,
+        };
+        let normalized = Path::new(".").join(request.path);
+        assert_eq!(
+            launch_line("vim", &request).command,
+            format!("vim {}", util::sh_quote(&normalized.to_string_lossy()))
+        );
+    }
+
+    #[test]
     fn precedence_is_template_workspace_global_then_auto_ladder() {
         let mut cfg = Config::default();
         cfg.editor.provider = EditorProvider::Vscode;
@@ -817,14 +839,23 @@ mod tests {
     fn template_does_not_reexpand_placeholders_inside_the_path() {
         let mut cfg = Config::default();
         cfg.editor.command = "myed {path} +{line}:{col} {unknown} {".into();
-        let target =
-            EditorTarget::file("/work/tree", "gen/{line}-{col}.rs", Some(7), Some(3)).unwrap();
+        let worktree = std::env::temp_dir().join("thegn-editor-template-test");
+        let target = EditorTarget::file(
+            worktree.clone(),
+            "gen/{line}-{col}.rs",
+            Some(7),
+            Some(3),
+        )
+        .unwrap();
         let launch = editor_with_env(&cfg, |_| None)
             .open_target(&target)
             .unwrap();
         assert_eq!(
             launch.command,
-            "myed '/work/tree/gen/{line}-{col}.rs' +7:3 {unknown} {"
+            format!(
+                "myed {} +7:3 {{unknown}} {{",
+                util::sh_quote(&target.path().to_string_lossy())
+            )
         );
     }
 
