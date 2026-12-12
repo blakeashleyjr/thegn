@@ -48,24 +48,33 @@ fn deep_symbol_result() -> Value {
     json!([symbol])
 }
 
-/// Pull the next complete message body out of `buf`, draining it.
+/// Pull the next complete message body out of `buf`, draining it. A header
+/// block with no usable `Content-Length` is dropped (not left at the head of
+/// the buffer, where it would wedge every later message).
 fn next_message(buf: &mut Vec<u8>) -> Option<String> {
-    let sep = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let header = std::str::from_utf8(&buf[..sep]).ok()?;
-    let len: usize = header.split("\r\n").find_map(|line| {
-        let (k, v) = line.split_once(':')?;
-        k.trim()
-            .eq_ignore_ascii_case("content-length")
-            .then(|| v.trim().parse().ok())
-            .flatten()
-    })?;
-    let start = sep + 4;
-    if buf.len() < start + len {
-        return None;
+    loop {
+        let sep = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let len: Option<usize> = std::str::from_utf8(&buf[..sep]).ok().and_then(|header| {
+            header.split("\r\n").find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())
+                    .flatten()
+            })
+        });
+        let start = sep + 4;
+        let Some(len) = len else {
+            buf.drain(..start);
+            continue;
+        };
+        if buf.len() < start + len {
+            return None;
+        }
+        let body = String::from_utf8_lossy(&buf[start..start + len]).into_owned();
+        buf.drain(..start + len);
+        return Some(body);
     }
-    let body = String::from_utf8_lossy(&buf[start..start + len]).into_owned();
-    buf.drain(..start + len);
-    Some(body)
 }
 
 fn main() {
@@ -74,7 +83,7 @@ fn main() {
     let mut out = stdout().lock();
     let mut chunk = [0u8; 4096];
 
-    loop {
+    'serve: loop {
         let n = match input.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
@@ -237,7 +246,7 @@ fn main() {
                     );
                 }
                 "shutdown" => reply(&mut out, &id.unwrap_or(Value::Null), Value::Null),
-                "exit" => break,
+                "exit" => break 'serve,
                 _ => {
                     if let Some(id) = id {
                         reply(&mut out, &id, Value::Null);
@@ -245,5 +254,17 @@ fn main() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_message;
+
+    #[test]
+    fn headerless_frame_does_not_wedge_later_messages() {
+        let mut buf = b"X-Junk: 1\r\n\r\nContent-Length: 2\r\n\r\n{}".to_vec();
+        assert_eq!(next_message(&mut buf).as_deref(), Some("{}"));
+        assert!(buf.is_empty());
     }
 }
