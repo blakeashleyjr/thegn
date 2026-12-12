@@ -86,8 +86,26 @@ pub enum Wire {
     Exit(i32),
 }
 
-/// Serialize a frame to its wire bytes.
+/// Serialize a frame to its wire bytes. A `Stdin`/`Stdout` payload larger than
+/// [`MAX_WIRE_PAYLOAD`] is split into several frames of the same kind (the
+/// byte stream is unchanged), since the decoder rejects an oversized frame as
+/// fatal.
 pub fn encode(w: &Wire) -> Vec<u8> {
+    match w {
+        Wire::Stdin(b) | Wire::Stdout(b) if b.len() > MAX_WIRE_PAYLOAD => {
+            let tag = if matches!(w, Wire::Stdin(_)) {
+                T_STDIN
+            } else {
+                T_STDOUT
+            };
+            let mut out = Vec::with_capacity(b.len() + 5 * b.len().div_ceil(MAX_WIRE_PAYLOAD));
+            for chunk in b.chunks(MAX_WIRE_PAYLOAD) {
+                push_frame(&mut out, tag, chunk);
+            }
+            return out;
+        }
+        _ => {}
+    }
     let (tag, payload): (u8, Vec<u8>) = match w {
         // JSON of these small structs is infallible.
         Wire::Hello(h) => (T_HELLO, serde_json::to_vec(h).expect("hello json")),
@@ -104,10 +122,14 @@ pub fn encode(w: &Wire) -> Vec<u8> {
         Wire::Exit(c) => (T_EXIT, c.to_be_bytes().to_vec()),
     };
     let mut out = Vec::with_capacity(5 + payload.len());
+    push_frame(&mut out, tag, &payload);
+    out
+}
+
+fn push_frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
     out.push(tag);
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(&payload);
-    out
+    out.extend_from_slice(payload);
 }
 
 /// Split raw output into `Stdout` frames no larger than [`MAX_WIRE_PAYLOAD`].
@@ -311,6 +333,27 @@ mod tests {
         // A RESIZE frame with a 3-byte payload.
         d.push(&[T_RESIZE, 0, 0, 0, 3, 1, 2, 3]);
         assert_eq!(d.next_frame(), Err(WireError::BadPayload(T_RESIZE)));
+    }
+
+    #[test]
+    fn oversized_stdin_encodes_as_decodable_frames() {
+        // A paste larger than one frame must not produce a frame the peer's
+        // decoder rejects as PayloadTooLarge (which tears the shell down).
+        let big: Vec<u8> = (0..MAX_WIRE_PAYLOAD * 2 + 7)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut d = WireDecoder::new();
+        d.push(&encode(&Wire::Stdin(big.clone())));
+        let frames = d.drain().unwrap();
+        assert_eq!(frames.len(), 3);
+        let mut reassembled = Vec::new();
+        for f in frames {
+            match f {
+                Wire::Stdin(b) => reassembled.extend(b),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(reassembled, big);
     }
 
     #[test]

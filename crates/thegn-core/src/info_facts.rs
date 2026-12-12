@@ -31,7 +31,15 @@ fn redacted_text(text: &str, max: usize) -> String {
 }
 
 fn contains_path(root: &Path, path: &Path) -> bool {
-    same_path(root, path) || path.starts_with(root)
+    if same_path(root, path) || path.starts_with(root) {
+        return true;
+    }
+    // A recorded path under a symlinked parent (`/tmp` → `/private/tmp`,
+    // `/home` → `/var/home`) never prefixes the canonical cwd textually.
+    match (root.canonicalize(), path.canonicalize()) {
+        (Ok(root), Ok(path)) => path.starts_with(root),
+        _ => false,
+    }
 }
 
 fn path_string(path: &Path) -> String {
@@ -97,9 +105,15 @@ pub fn resolve_target(
         }) {
             Some(row)
         } else {
+            // `--workspace` narrows a branch name that several repos share.
             let matches: Vec<_> = worktrees
                 .iter()
                 .filter(|row| row.branch == selector)
+                .filter(|row| {
+                    selected_workspace.as_ref().is_none_or(|workspace| {
+                        same_path(Path::new(&workspace.repo_path), Path::new(&row.repo_root))
+                    })
+                })
                 .collect();
             match matches.as_slice() {
                 [row] => Some(*row),
@@ -1023,6 +1037,40 @@ mod tests {
             .unwrap();
         assert!(resolve_target(&db, None, Some("same"), Path::new("/tmp")).is_err());
         assert!(resolve_target(&db, Some("/repo"), Some("/other/a"), Path::new("/tmp")).is_err());
+    }
+
+    #[test]
+    fn resolve_target_branch_shared_across_repos_is_narrowed_by_workspace() {
+        let db = crate::db::Db::open_memory().unwrap();
+        db.put_workspace("/repo", "Repo", "repo").unwrap();
+        db.put_workspace("/other", "Other", "repo").unwrap();
+        db.put_worktree("repo/a", "/repo", "/repo/a", "same", None, None)
+            .unwrap();
+        db.put_worktree("other/a", "/other", "/other/a", "same", None, None)
+            .unwrap();
+        let target = resolve_target(&db, Some("/other"), Some("same"), Path::new("/tmp")).unwrap();
+        assert_eq!(target.worktree.as_deref(), Some("/other/a"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_target_finds_worktree_from_subdir_under_symlinked_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        let worktree = real.join("wt");
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let recorded = link.join("wt").to_string_lossy().into_owned();
+
+        let db = crate::db::Db::open_memory().unwrap();
+        db.put_workspace("/repo", "Repo", "repo").unwrap();
+        db.put_worktree("repo/wt", "/repo", &recorded, "wt", None, None)
+            .unwrap();
+        // The cwd is canonical; the recorded row goes through the symlink.
+        let here = worktree.join("src").canonicalize().unwrap();
+        let target = resolve_target(&db, None, None, &here).unwrap();
+        assert_eq!(target.worktree.as_deref(), Some(recorded.as_str()));
     }
 
     #[test]
