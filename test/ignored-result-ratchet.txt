@@ -71,7 +71,6 @@ crates/thegn-core/src/config_tests.rs
 crates/thegn-core/src/connectivity.rs
 crates/thegn-core/src/control_wire.rs
 crates/thegn-core/src/db_cache.rs
-crates/thegn-core/src/db_calendar.rs
 crates/thegn-core/src/db_iroh.rs
 crates/thegn-core/src/db_migrate.rs
 crates/thegn-core/src/db_model_proxy.rs

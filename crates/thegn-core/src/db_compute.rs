@@ -90,6 +90,20 @@ pub fn check_compute_budget<S: ComputeLedgerStore>(
     zone: Option<&str>,
     queue_on_breach: bool,
 ) -> ComputeVerdict {
+    check_compute_budget_at(db, zone, queue_on_breach, crate::util::now_ms())
+}
+
+/// [`check_compute_budget`] at an explicit clock. Spend recorded in a window
+/// whose `reset_ms` has already elapsed belongs to the previous period and
+/// does not count: the stored total only rolls on the next charge, and a cap
+/// breach stops the paid lanes that would make that charge, so reading it as
+/// current would keep the cap breached forever.
+pub fn check_compute_budget_at<S: ComputeLedgerStore>(
+    db: &S,
+    zone: Option<&str>,
+    queue_on_breach: bool,
+    now_ms: i64,
+) -> ComputeVerdict {
     let mut scopes = vec!["global".to_string()];
     if let Some(z) = zone.filter(|z| !z.is_empty()) {
         scopes.push(format!("zone:{z}"));
@@ -101,8 +115,10 @@ pub fn check_compute_budget<S: ComputeLedgerStore>(
         if b.killed {
             return ComputeVerdict::Refuse(format!("compute kill-switch on ({scope})"));
         }
+        let window_lapsed = b.reset_ms > 0 && now_ms >= b.reset_ms;
         if let Some(limit) = b.limit_cost
             && limit > 0.0
+            && !window_lapsed
             && b.spent_cost >= limit
         {
             let why = format!(
@@ -224,7 +240,10 @@ impl ComputeLedgerStore for Db {
     }
 
     fn add_compute_spend(&self, scope: &str, cost: f64, now_ms: i64) -> Result<(f64, bool)> {
-        // Window roll: elapsed reset ⇒ spend restarts at this charge.
+        // Window roll: elapsed reset ⇒ spend restarts at this charge. A row
+        // with no window yet (`reset_ms <= 0`: created by a cap or kill-switch
+        // write before any spend) anchors one at this charge, keeping its
+        // spend — otherwise its "monthly" cap would never roll.
         self.conn().execute(
             "INSERT INTO compute_budgets (scope, spent_cost, reset_ms)
              VALUES (?1, ?2, ?3 + ?4)
@@ -233,8 +252,8 @@ impl ComputeLedgerStore for Db {
                                   AND ?3 >= compute_budgets.reset_ms
                              THEN excluded.spent_cost
                              ELSE compute_budgets.spent_cost + excluded.spent_cost END,
-               reset_ms = CASE WHEN compute_budgets.reset_ms > 0
-                                AND ?3 >= compute_budgets.reset_ms
+               reset_ms = CASE WHEN compute_budgets.reset_ms <= 0
+                                 OR ?3 >= compute_budgets.reset_ms
                            THEN ?3 + ?4
                            ELSE compute_budgets.reset_ms END",
             params![scope, cost, now_ms, MONTH_MS],
@@ -333,6 +352,58 @@ mod tests {
         assert_eq!(s, 1.5, "window rolled");
     }
 
+    /// A cap written before any spend (config sync at startup, `thegn
+    /// placement budget --set`) stores `reset_ms = 0`; the first charge must
+    /// anchor the monthly window so the cap rolls instead of becoming a
+    /// lifetime cap.
+    #[test]
+    fn a_cap_set_before_any_spend_still_gets_a_monthly_window() {
+        let db = db();
+        db.set_compute_budget_limits("global", "monthly", Some(10.0), 0)
+            .unwrap();
+        db.add_compute_spend("global", 4.0, 1_000).unwrap();
+        let b = db.compute_budget("global").unwrap().unwrap();
+        assert_eq!(b.spent_cost, 4.0, "first charge keeps prior spend");
+        assert_eq!(b.reset_ms, 1_000 + MONTH_MS, "window anchored");
+        let (s, _) = db.add_compute_spend("global", 1.0, b.reset_ms + 1).unwrap();
+        assert_eq!(s, 1.0, "window rolled a month later");
+
+        // Same for a row first created by the kill-switch.
+        db.set_compute_kill_switch("zone:z", true).unwrap();
+        db.add_compute_spend("zone:z", 2.0, 5_000).unwrap();
+        assert_eq!(
+            db.compute_budget("zone:z").unwrap().unwrap().reset_ms,
+            5_000 + MONTH_MS
+        );
+    }
+
+    /// Last period's spend must not keep the cap breached: with no paid lane
+    /// allowed, no charge arrives to roll the stored total.
+    #[test]
+    fn a_lapsed_window_no_longer_breaches_the_cap() {
+        let db = db();
+        db.set_compute_budget_limits("global", "monthly", Some(10.0), 0)
+            .unwrap();
+        db.add_compute_spend("global", 12.0, 1_000).unwrap();
+        let reset = db.compute_budget("global").unwrap().unwrap().reset_ms;
+        assert_eq!(
+            check_compute_budget_at(&db, None, true, reset - 1),
+            ComputeVerdict::Queue,
+            "still breached inside the window"
+        );
+        assert_eq!(
+            check_compute_budget_at(&db, None, true, reset),
+            ComputeVerdict::Allow,
+            "a new period starts with no spend"
+        );
+        // The kill-switch is not windowed.
+        db.set_compute_kill_switch("global", true).unwrap();
+        assert!(matches!(
+            check_compute_budget_at(&db, None, true, reset),
+            ComputeVerdict::Refuse(_)
+        ));
+    }
+
     fn meter(resource: &str, rate: f64, zone: &str) -> ComputeMeterRow {
         ComputeMeterRow {
             resource: resource.into(),
@@ -390,24 +461,30 @@ mod tests {
     #[test]
     fn verdict_ladder_walks_global_then_zone() {
         let db = db();
-        assert_eq!(check_compute_budget(&db, None, true), ComputeVerdict::Allow);
+        assert_eq!(
+            check_compute_budget_at(&db, None, true, 2),
+            ComputeVerdict::Allow
+        );
         db.set_compute_budget_limits("zone:clientA", "monthly", Some(10.0), 0)
             .unwrap();
         db.add_compute_spend("zone:clientA", 10.0, 1).unwrap();
         // Zone cap hits members only.
-        assert_eq!(check_compute_budget(&db, None, true), ComputeVerdict::Allow);
         assert_eq!(
-            check_compute_budget(&db, Some("clientA"), true),
+            check_compute_budget_at(&db, None, true, 2),
+            ComputeVerdict::Allow
+        );
+        assert_eq!(
+            check_compute_budget_at(&db, Some("clientA"), true, 2),
             ComputeVerdict::Queue
         );
         assert!(matches!(
-            check_compute_budget(&db, Some("clientA"), false),
+            check_compute_budget_at(&db, Some("clientA"), false, 2),
             ComputeVerdict::Refuse(_)
         ));
         // Kill-switch always refuses, queue or not.
         db.set_compute_kill_switch("global", true).unwrap();
         assert!(matches!(
-            check_compute_budget(&db, None, true),
+            check_compute_budget_at(&db, None, true, 2),
             ComputeVerdict::Refuse(_)
         ));
     }
