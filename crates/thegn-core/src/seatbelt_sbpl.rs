@@ -325,7 +325,11 @@ pub fn render(profile: &Profile) -> Result<String, SbplError> {
         if rule.ops.is_empty() {
             return Err(SbplError::EmptyOperations);
         }
-        if rule.ops.contains(&Op::NetworkOutbound) && rule.filters.is_empty() {
+        // `network*` covers `network-outbound`, so an unfiltered allow of it is
+        // the same blanket egress grant under another spelling.
+        let outbound = rule.ops.contains(&Op::NetworkOutbound)
+            || (rule.action == Action::Allow && rule.ops.contains(&Op::NetworkAll));
+        if outbound && rule.filters.is_empty() {
             return Err(SbplError::UnfilteredOutbound);
         }
         out.push('(');
@@ -577,6 +581,26 @@ mod tests {
             }],
         };
         assert_eq!(render(&profile), Err(SbplError::UnfilteredOutbound));
+    }
+
+    #[test]
+    fn unfiltered_network_wildcard_allow_rejected() {
+        let rule = |action| Rule {
+            action,
+            ops: vec![Op::NetworkAll],
+            filters: Vec::new(),
+            tagged: false,
+        };
+        // `allow network*` includes outbound: the same blanket egress grant.
+        assert_eq!(
+            render_rule(&rule(Action::Allow)),
+            Err(SbplError::UnfilteredOutbound)
+        );
+        // A blanket deny stays expressible (the lead sandbox relies on it).
+        assert_eq!(
+            render_rule(&rule(Action::Deny)).unwrap(),
+            "(deny network*\n)\n"
+        );
     }
 
     #[test]

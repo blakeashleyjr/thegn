@@ -35,6 +35,7 @@ fn validate_form(form: &Expr) -> Result<(), String> {
     if !matches!(head, "allow" | "deny") || items.len() < 2 {
         return Err("expected allow or deny rule".to_owned());
     }
+    let mut found_op = false;
     let mut found_outbound = false;
     let mut found_filter = false;
     for item in &items[1..] {
@@ -43,14 +44,22 @@ fn validate_form(form: &Expr) -> Result<(), String> {
                 if !Op::ALL.iter().any(|op| op.as_str() == name) {
                     return Err(format!("unknown operation {name:?}"));
                 }
-                found_outbound |= name == "network-outbound";
+                found_op = true;
+                // `network*` includes outbound, so an unfiltered allow of it is
+                // a blanket egress grant too.
+                found_outbound |=
+                    name == "network-outbound" || (head == "allow" && name == "network*");
             }
             Expr::List(filter) => {
-                found_filter = true;
                 validate_filter(filter)?;
+                // A `(with message ...)` tag restricts nothing.
+                found_filter |= atom(filter.first()) != Some("with");
             }
             Expr::String(_) => return Err("bare string in rule".to_owned()),
         }
+    }
+    if !found_op {
+        return Err("rule has no operations".to_owned());
     }
     if !found_filter && found_outbound {
         return Err("bare network-outbound is forbidden".to_owned());
@@ -354,6 +363,13 @@ mod tests {
             "(allow network-outbound)",
             "(allow network-outbound (remote ip \"example:443\"))",
             "(allow network-outbound (remote ip \"localhost:999999\"))",
+            // A message tag is not a destination filter.
+            "(allow network-outbound (with message \"thegn:run-1\"))",
+            // `network*` includes outbound.
+            "(allow network*)",
+            "(allow network* (with message \"thegn:run-1\"))",
+            // A rule must name at least one operation.
+            "(allow (subpath \"/tmp\"))",
         ] {
             assert!(lint(&format!("(version 1)\n{rule}")).is_err(), "{rule}");
         }
@@ -363,6 +379,8 @@ mod tests {
     fn lint_accepts_ip_filters_and_balanced_ordered_rules() {
         let input = "(version 1)\n(deny default)\n(allow file-read* (subpath \"/a\"))\n(allow network-outbound (remote ip \"localhost:443\"))\n";
         assert!(lint(input).is_ok());
+        // A blanket deny of the network wildcard is still fine.
+        assert!(lint("(version 1)\n(deny network* (with message \"t\"))\n").is_ok());
         let read = input.find("(allow file-read*").unwrap();
         let outbound = input.find("(allow network-outbound").unwrap();
         assert!(read < outbound);
