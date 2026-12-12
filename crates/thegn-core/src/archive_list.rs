@@ -411,6 +411,12 @@ pub fn tar_listing<R: Read>(
                 continue;
             }
             b'x' | b'g' | b'K' => {
+                // The declared size is attacker-controlled: never read past the
+                // scan budget to skip a metadata record.
+                if pad512(size) > max_scan_bytes.saturating_sub(scanned) {
+                    listing.truncated = Some(Truncation::ScanLimit);
+                    return Ok(listing);
+                }
                 match skip_bytes(r, pad512(size), cancel)
                     .map_err(|e| format!("tar read failed: {e}"))?
                 {
@@ -727,6 +733,38 @@ mod tests {
         let l = tar_listing(&mut Cursor::new(&t), 100, 1 << 20, &cancel).unwrap();
         assert_eq!(l.truncated, Some(Truncation::Cancelled));
         assert!(l.entries.is_empty());
+    }
+
+    /// Counts bytes pulled from an endless stream after a fixed prefix.
+    struct Endless<'a> {
+        head: Cursor<Vec<u8>>,
+        read: &'a std::cell::Cell<u64>,
+    }
+    impl Read for Endless<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.head.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            buf.fill(0);
+            self.read.set(self.read.get() + buf.len() as u64);
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn tar_metadata_record_skip_respects_scan_limit() {
+        // A pax header declaring ~1 GiB must not be read to completion when
+        // the scan budget is 64 KiB.
+        let h = tar_header("p", b"10000000000\0", b'x', "", "").to_vec();
+        let read = std::cell::Cell::new(0);
+        let mut r = Endless {
+            head: Cursor::new(h),
+            read: &read,
+        };
+        let l = tar_listing(&mut r, 100, 64 * 1024, &AtomicBool::new(false)).unwrap();
+        assert_eq!(l.truncated, Some(Truncation::ScanLimit));
+        assert!(read.get() < 1024 * 1024, "read {} bytes", read.get());
     }
 
     #[test]
