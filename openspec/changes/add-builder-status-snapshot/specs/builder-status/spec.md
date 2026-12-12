@@ -53,3 +53,26 @@ rejected rather than read as an empty queue.
 
 - **WHEN** the probe output contains `RUNNING=` but no `QUEUED=`
 - **THEN** the job-count parser returns an error
+
+### Requirement: Builder image state follows its desired key and bake record
+
+Each builder image record SHALL be keyed by builder, workspace and platform.
+The record SHALL preserve the last successfully baked key independently from
+the in-flight or failed key. Image state SHALL be derived from the desired key
+and record as `unsupported`, `current`, `stale`, `baking`, `unbuilt` or
+`failed`. A completion or failure SHALL affect a record only when it belongs to
+the current bake attempt for that target. No desired key SHALL yield
+`unsupported`; an in-flight desired key SHALL yield `baking`; a matching baked
+key SHALL yield `current`; a matching failed key SHALL yield `failed` unless a
+matching baked key exists; a different baked key SHALL yield `stale`; otherwise
+the state SHALL be `unbuilt`.
+
+#### Scenario: A desired image key changes after a successful bake
+
+- **WHEN** the successfully baked key differs from the desired key
+- **THEN** the image state is `stale`
+
+#### Scenario: An older bake completes after a newer attempt starts
+
+- **WHEN** a completion arrives for a superseded bake attempt
+- **THEN** it does not replace the current attempt or successfully baked key

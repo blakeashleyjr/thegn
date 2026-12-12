@@ -14,8 +14,11 @@
 //! The snapshot ([`BuilderSnapshot`]) is schema version [`SNAPSHOT_SCHEMA`].
 //! A builder that was never polled successfully is `unknown`, not `down`.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
+use crate::builder_image::BuilderImageTarget;
 use crate::host_probe::{Headroom, JobCounts};
 
 /// Snapshot JSON schema version. Bump it on any incompatible field change.
@@ -26,6 +29,169 @@ pub const STALE_AFTER_MS: u64 = 15_000;
 
 /// A heartbeat older than this is `down` (strictly greater than).
 pub const DOWN_AFTER_MS: u64 = 60_000;
+
+/// The derived state of a builder image for the current desired image key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuilderImageState {
+    /// No desired image can be derived for this workspace and platform.
+    Unsupported,
+    /// The builder has a successfully baked image matching the desired key.
+    Current,
+    /// A bake of the desired key is in progress.
+    Baking,
+    /// A bake of the desired key failed and has not been restarted.
+    Failed,
+    /// A successful image exists, but its key differs from the desired key.
+    Stale,
+    /// No successful, in-flight or failed image matches the desired key.
+    Unbuilt,
+}
+
+/// A token identifying one bake attempt for a builder image target.
+///
+/// Tokens are issued by [`BuilderImageRecords::begin_bake`] and must be passed
+/// back to complete or fail that exact attempt. A superseded token has no effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuilderImageBakeId {
+    target: BuilderImageTarget,
+    generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BuilderImageBake {
+    id: BuilderImageBakeId,
+    image_key: String,
+}
+
+/// Lifecycle information for one keyed builder image target.
+///
+/// The last successful key is kept separately from a pending or failed key so
+/// that a failed refresh does not erase a usable older image.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuilderImageRecord {
+    baked_key: Option<String>,
+    in_flight: Option<BuilderImageBake>,
+    failed_key: Option<String>,
+}
+
+impl BuilderImageRecord {
+    /// Last successfully baked image key, if any.
+    pub fn baked_key(&self) -> Option<&str> {
+        self.baked_key.as_deref()
+    }
+
+    /// Image key for the active bake, if any.
+    pub fn in_flight_key(&self) -> Option<&str> {
+        self.in_flight.as_ref().map(|bake| bake.image_key.as_str())
+    }
+
+    /// Image key whose most recent bake failed, if any.
+    pub fn failed_key(&self) -> Option<&str> {
+        self.failed_key.as_deref()
+    }
+}
+
+/// In-memory image lifecycle records keyed by builder, workspace and platform.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuilderImageRecords {
+    records: BTreeMap<BuilderImageTarget, BuilderImageRecord>,
+    next_generation: u64,
+}
+
+impl BuilderImageRecords {
+    /// Begin a bake and return its completion token.
+    ///
+    /// Starting a new attempt supersedes any previous in-flight attempt for the
+    /// same target and clears that target's failed key. `None` indicates that
+    /// the generation counter is exhausted; no record is changed in that case.
+    pub fn begin_bake(
+        &mut self,
+        target: BuilderImageTarget,
+        image_key: impl Into<String>,
+    ) -> Option<BuilderImageBakeId> {
+        let generation = self.next_generation.checked_add(1)?;
+        let id = BuilderImageBakeId {
+            target: target.clone(),
+            generation,
+        };
+        let record = self.records.entry(target).or_default();
+        record.failed_key = None;
+        record.in_flight = Some(BuilderImageBake {
+            id: id.clone(),
+            image_key: image_key.into(),
+        });
+        self.next_generation = generation;
+        Some(id)
+    }
+
+    /// Record success only if `id` still identifies the current bake attempt.
+    pub fn complete_bake(&mut self, id: &BuilderImageBakeId) -> bool {
+        let Some(record) = self.records.get_mut(&id.target) else {
+            return false;
+        };
+        let Some(bake) = record.in_flight.as_ref() else {
+            return false;
+        };
+        if bake.id.generation != id.generation {
+            return false;
+        }
+        let image_key = bake.image_key.clone();
+        record.baked_key = Some(image_key);
+        record.failed_key = None;
+        record.in_flight = None;
+        true
+    }
+
+    /// Record failure only if `id` still identifies the current bake attempt.
+    pub fn fail_bake(&mut self, id: &BuilderImageBakeId) -> bool {
+        let Some(record) = self.records.get_mut(&id.target) else {
+            return false;
+        };
+        let Some(bake) = record.in_flight.as_ref() else {
+            return false;
+        };
+        if bake.id.generation != id.generation {
+            return false;
+        }
+        let image_key = bake.image_key.clone();
+        record.failed_key = Some(image_key);
+        record.in_flight = None;
+        true
+    }
+
+    /// The record for one target, if a bake has been started for it.
+    pub fn record(&self, target: &BuilderImageTarget) -> Option<&BuilderImageRecord> {
+        self.records.get(target)
+    }
+
+    /// Derive lifecycle state from the record and the current desired key.
+    pub fn state(
+        &self,
+        target: &BuilderImageTarget,
+        desired_key: Option<&str>,
+    ) -> BuilderImageState {
+        let Some(desired_key) = desired_key else {
+            return BuilderImageState::Unsupported;
+        };
+        let Some(record) = self.records.get(target) else {
+            return BuilderImageState::Unbuilt;
+        };
+        if record.in_flight_key() == Some(desired_key) {
+            return BuilderImageState::Baking;
+        }
+        if record.baked_key() == Some(desired_key) {
+            return BuilderImageState::Current;
+        }
+        if record.failed_key() == Some(desired_key) {
+            return BuilderImageState::Failed;
+        }
+        if record.baked_key().is_some() {
+            return BuilderImageState::Stale;
+        }
+        BuilderImageState::Unbuilt
+    }
+}
 
 /// What a builder's heartbeat says about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -159,6 +325,10 @@ mod tests {
         }
     }
 
+    fn image_target() -> BuilderImageTarget {
+        BuilderImageTarget::new("build-host-1", "/work/example", "linux/amd64")
+    }
+
     #[test]
     fn thresholds_are_strictly_greater_than() {
         assert_eq!(state_at(None), BuilderState::Unknown);
@@ -237,5 +407,148 @@ mod tests {
         let snap = snapshot(0, &[b, a]);
         let envs: Vec<&str> = snap.builders.iter().map(|r| r.env.as_str()).collect();
         assert_eq!(envs, ["b", "a"]);
+    }
+
+    #[test]
+    fn builder_image_states_cover_all_six_lifecycle_states() {
+        let target = image_target();
+
+        let unsupported = BuilderImageRecords::default();
+        assert_eq!(
+            unsupported.state(&target, None),
+            BuilderImageState::Unsupported
+        );
+
+        let unbuilt = BuilderImageRecords::default();
+        assert_eq!(
+            unbuilt.state(&target, Some("desired")),
+            BuilderImageState::Unbuilt
+        );
+
+        let mut baking = BuilderImageRecords::default();
+        let baking_id = baking
+            .begin_bake(target.clone(), "desired")
+            .expect("generation is available");
+        assert_eq!(
+            baking.state(&target, Some("desired")),
+            BuilderImageState::Baking
+        );
+        assert!(baking.fail_bake(&baking_id));
+        assert_eq!(
+            baking.state(&target, Some("desired")),
+            BuilderImageState::Failed
+        );
+
+        let mut current = BuilderImageRecords::default();
+        let current_id = current
+            .begin_bake(target.clone(), "desired")
+            .expect("generation is available");
+        assert!(current.complete_bake(&current_id));
+        assert_eq!(
+            current.state(&target, Some("desired")),
+            BuilderImageState::Current
+        );
+
+        assert_eq!(
+            current.state(&target, Some("changed")),
+            BuilderImageState::Stale
+        );
+    }
+
+    #[test]
+    fn a_stale_completed_bake_keeps_its_successful_key() {
+        let target = image_target();
+        let mut records = BuilderImageRecords::default();
+        let bake = records
+            .begin_bake(target.clone(), "old")
+            .expect("generation is available");
+
+        assert!(records.complete_bake(&bake));
+        let record = records.record(&target).expect("bake creates a record");
+        assert_eq!(record.baked_key(), Some("old"));
+        assert_eq!(record.in_flight_key(), None);
+        assert_eq!(record.failed_key(), None);
+        assert_eq!(records.state(&target, Some("new")), BuilderImageState::Stale);
+    }
+
+    #[test]
+    fn a_failed_bake_can_be_restarted_for_the_same_key() {
+        let target = image_target();
+        let mut records = BuilderImageRecords::default();
+        let previous = records
+            .begin_bake(target.clone(), "previous")
+            .expect("generation is available");
+        assert!(records.complete_bake(&previous));
+
+        let failed = records
+            .begin_bake(target.clone(), "desired")
+            .expect("generation is available");
+        assert!(records.fail_bake(&failed));
+        assert_eq!(
+            records.state(&target, Some("desired")),
+            BuilderImageState::Failed
+        );
+        assert_eq!(
+            records
+                .record(&target)
+                .expect("bake creates a record")
+                .baked_key(),
+            Some("previous")
+        );
+
+        let restarted = records
+            .begin_bake(target.clone(), "desired")
+            .expect("generation is available");
+        assert_ne!(failed, restarted);
+        assert_eq!(
+            records.state(&target, Some("desired")),
+            BuilderImageState::Baking
+        );
+        let record = records.record(&target).expect("bake creates a record");
+        assert_eq!(record.failed_key(), None);
+        assert_eq!(record.in_flight_key(), Some("desired"));
+    }
+
+    #[test]
+    fn late_completion_cannot_replace_a_newer_bake() {
+        let target = image_target();
+        let mut records = BuilderImageRecords::default();
+        let older = records
+            .begin_bake(target.clone(), "old")
+            .expect("generation is available");
+        let newer = records
+            .begin_bake(target.clone(), "new")
+            .expect("generation is available");
+
+        assert!(!records.complete_bake(&older));
+        assert_eq!(
+            records.state(&target, Some("new")),
+            BuilderImageState::Baking
+        );
+        assert!(records.complete_bake(&newer));
+        let record = records.record(&target).expect("bake creates a record");
+        assert_eq!(record.baked_key(), Some("new"));
+        assert_eq!(records.state(&target, Some("old")), BuilderImageState::Stale);
+    }
+
+    #[test]
+    fn image_records_are_isolated_by_builder_workspace_and_platform() {
+        let target = image_target();
+        let mut records = BuilderImageRecords::default();
+        let bake = records
+            .begin_bake(target.clone(), "desired")
+            .expect("generation is available");
+        assert!(records.complete_bake(&bake));
+
+        for other in [
+            BuilderImageTarget::new("build-host-2", "/work/example", "linux/amd64"),
+            BuilderImageTarget::new("build-host-1", "/work/other", "linux/amd64"),
+            BuilderImageTarget::new("build-host-1", "/work/example", "linux/arm64"),
+        ] {
+            assert_eq!(
+                records.state(&other, Some("desired")),
+                BuilderImageState::Unbuilt
+            );
+        }
     }
 }

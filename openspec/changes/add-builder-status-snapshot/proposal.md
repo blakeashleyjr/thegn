@@ -19,6 +19,9 @@ same way everywhere.
   cannot fake freshness.
 - Add `BuilderSnapshot`, JSON schema version 1, one row per builder with the
   state, heartbeat age, and the last headroom sample and job counts.
+- Track builder image lifecycle per builder, workspace and platform. Keep the
+  last successful key separate from active and failed bake attempts, and derive
+  drift state from the desired image key.
 - Extend the existing headroom probe script (already run over the ControlMaster
   for every reachable host) to emit `RUNNING=` and `QUEUED=` from the SSH job
   runner's queue files. `thegn_core::host_probe::parse_job_counts` requires
