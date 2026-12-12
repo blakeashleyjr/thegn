@@ -3,7 +3,7 @@
 //! block (via the `conn()` accessor) so `db.rs` only carries the schema DDL.
 
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{OptionalExtension as _, params};
 
 use crate::db::Db;
 use crate::store::{HibernationRow, HibernationStore};
@@ -68,23 +68,17 @@ impl HibernationStore for Db {
     }
 
     fn hibernation_for(&self, worktree_path: &str) -> Result<Option<HibernationRow>> {
-        let res = self.conn().query_row(
-            &format!("SELECT {COLS} FROM worktree_hibernations WHERE worktree_path=?1"),
-            params![worktree_path],
-            row_from,
-        );
-        // best-effort read: no rows is the None case; a real DB error is
-        // surfaced but still degrades to a miss (the worktree just isn't
-        // known-hibernated).
-        let r = match res {
-            Ok(v) => Some(v),
-            Err(rusqlite::Error::QueryReturnedNoRows) => None,
-            Err(e) => {
-                tracing::warn!(target: "thegn::db", error = %e, "hibernation_for read failed; treating as a miss");
-                None
-            }
-        };
-        Ok(r)
+        // No row is the `None` case. A real DB error is returned, not folded
+        // into a miss: callers skip hibernation or refuse a restore on an
+        // unreadable record instead of treating a hibernated worktree as live.
+        Ok(self
+            .conn()
+            .query_row(
+                &format!("SELECT {COLS} FROM worktree_hibernations WHERE worktree_path=?1"),
+                params![worktree_path],
+                row_from,
+            )
+            .optional()?)
     }
 
     fn hibernations(&self) -> Result<Vec<HibernationRow>> {
@@ -152,6 +146,21 @@ mod tests {
         assert!(db.hibernation_for("/wt").unwrap().is_none());
         // Idempotent delete.
         db.delete_hibernation("/wt").unwrap();
+    }
+
+    #[test]
+    fn hibernation_for_surfaces_an_unreadable_record() {
+        let db = Db::open_memory().unwrap();
+        db.put_hibernation(&row("/wt")).unwrap();
+        // A row whose timestamps cannot decode is a read failure, not a miss.
+        db.conn()
+            .execute(
+                "UPDATE worktree_hibernations SET created_at='not-a-time' WHERE worktree_path='/wt'",
+                [],
+            )
+            .unwrap();
+        assert!(db.hibernation_for("/wt").is_err());
+        assert!(db.hibernation_for("/absent").unwrap().is_none());
     }
 
     #[test]

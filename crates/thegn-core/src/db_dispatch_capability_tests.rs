@@ -359,3 +359,45 @@ fn capability_secret_is_never_stored() {
             .all(|value| value != &plaintext)
     );
 }
+
+#[test]
+fn capability_mint_joins_an_enclosing_transaction() {
+    let db = Db::open_memory().unwrap();
+    let id = row(&db, "linear:CAP-13", "session-a");
+    let secret = [0x47; 32];
+    // A raw nested `BEGIN IMMEDIATE` fails with "cannot start a transaction
+    // within a transaction"; minting must compose with the caller's write.
+    db.transaction_immediate(|db| {
+        mint(db, id, &secret, &REPORT);
+        Ok(())
+    })
+    .unwrap();
+    assert!(db.conn().is_autocommit());
+    assert!(
+        db.verify_dispatch_capability(&secret, id, Verb::Report, 101)
+            .unwrap()
+            .is_ok()
+    );
+}
+
+#[test]
+fn capability_mint_failure_leaves_no_open_transaction() {
+    let db = Db::open_memory().unwrap();
+    let id = row(&db, "linear:CAP-14", "session-a");
+    let secret = [0x48; 32];
+    mint(&db, id, &secret, &REPORT);
+    // Re-minting the same secret violates the digest key: an error, rolled back.
+    assert!(
+        db.mint_dispatch_capability(
+            &secret,
+            &CapabilityMint {
+                dispatch_id: id,
+                verbs: &REPORT,
+                ttl_ms: 500,
+                now_ms: 100,
+            },
+        )
+        .is_err()
+    );
+    assert!(db.conn().is_autocommit());
+}

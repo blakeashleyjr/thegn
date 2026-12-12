@@ -18,27 +18,33 @@ impl IntentStore for Db {
     }
 
     fn take_intents(&self, kind: &str) -> Result<Vec<IntentRow>> {
-        // Claim-and-delete in one transaction so two consumers can't both
-        // apply the same intent.
-        let tx = self.conn().unchecked_transaction()?;
-        let rows: Vec<IntentRow> = {
-            let mut stmt = tx.prepare(
-                "SELECT id, kind, payload, created_at FROM intents
-                 WHERE kind = ?1 ORDER BY id ASC",
-            )?;
-            let mapped = stmt.query_map(params![kind], |r| {
-                Ok(IntentRow {
-                    id: r.get(0)?,
-                    kind: r.get(1)?,
-                    payload: r.get(2)?,
-                    created_at: r.get(3)?,
-                })
-            })?;
-            mapped.filter_map(|r| r.ok()).collect()
-        };
-        tx.execute("DELETE FROM intents WHERE kind = ?1", params![kind])?;
-        tx.commit()?;
-        Ok(rows)
+        // Claim-and-delete in one write transaction so two consumers can't
+        // both apply the same intent. Only the rows actually returned are
+        // deleted, and a row that fails to decode aborts the take (rolled
+        // back) rather than being dropped unseen.
+        self.transaction_immediate(|db| {
+            let conn = db.conn();
+            let rows: Vec<IntentRow> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, kind, payload, created_at FROM intents
+                     WHERE kind = ?1 ORDER BY id ASC",
+                )?;
+                let mapped = stmt.query_map(params![kind], |r| {
+                    Ok(IntentRow {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        payload: r.get(2)?,
+                        created_at: r.get(3)?,
+                    })
+                })?;
+                mapped.collect::<rusqlite::Result<_>>()?
+            };
+            let mut delete = conn.prepare("DELETE FROM intents WHERE id = ?1")?;
+            for row in &rows {
+                delete.execute(params![row.id])?;
+            }
+            Ok(rows)
+        })
     }
 }
 
@@ -63,6 +69,32 @@ mod tests {
         assert!(rows.iter().all(|r| r.created_at > 0));
         // Taking consumed everything.
         assert!(db.take_intents("focus_workspace").unwrap().is_empty());
+    }
+
+    #[test]
+    fn take_keeps_an_undecodable_intent_instead_of_deleting_it() {
+        let db = Db::open_memory().unwrap();
+        db.put_intent("focus_workspace", r#"{"repo":"/a"}"#)
+            .unwrap();
+        // A BLOB payload cannot decode as text: the old take skipped it and
+        // then deleted every row of the kind, losing it silently.
+        db.conn()
+            .execute(
+                "INSERT INTO intents(kind, payload, created_at) VALUES('focus_workspace', x'ff00', 1)",
+                [],
+            )
+            .unwrap();
+        assert!(db.take_intents("focus_workspace").is_err());
+        let left: i64 = db
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM intents WHERE kind='focus_workspace'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 2);
+        assert!(db.conn().is_autocommit());
     }
 
     #[test]
