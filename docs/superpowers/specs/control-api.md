@@ -190,7 +190,7 @@ and Surfaces are also test-checked against the capability catalog.
 
 HTTP clients may send an `Idempotency-Key` header with `POST /v1/sessions/{s}/input`. The key must contain 16 to 64 URL-safe characters (`A-Z`, `a-z`, `0-9`, `_` or `-`); otherwise the request returns `400`. Keys are scoped to the pairing, session and key value. The daemon keeps at most 1,000 keys in memory for 10 minutes, dropping the oldest key when full; a daemon restart clears this cache. Local Unix peers share the `local` pairing key space.
 
-Repeating a key with the same decoded input bytes returns `{"sent":true}` without writing again. Reusing it with different bytes returns `409`, as does a duplicate while its first request is in progress. Failed sends are not remembered, so they can be retried. Requests without the header behave as before. This header is supported over HTTP only; gRPC, CLI and MCP clients do not send it.
+Repeating a key with the same HTTP request body returns the first response without dispatching again, including when that response is an API error. Reusing it with a different HTTP request body returns `409`. A concurrent retry waits for the first request and receives its response. A cancelled request releases its reservation so a later retry can dispatch. Requests without the header behave as before. The dedicated Lead listener performs a non-writing session authorization check before returning a cached response. This header is supported over HTTP only; gRPC, CLI and MCP clients do not send it. Browser preflight allows `Idempotency-Key` when the request origin is configured.
 
 Browser automation is not part of v1: there is no browser provider or session
 lifecycle to navigate. Local preview discovery and the UI's external-browser

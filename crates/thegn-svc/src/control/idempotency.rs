@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
+use tokio::sync::watch;
 
 /// How long a completed input key remains available for replay.
 pub const INPUT_IDEMPOTENCY_TTL: Duration = Duration::from_secs(600);
@@ -13,6 +14,13 @@ pub const INPUT_IDEMPOTENCY_CAP: usize = 1_000;
 
 type Key = (String, String, String);
 
+/// Response retained for a completed request and shared with concurrent retries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayResponse {
+    pub status: u16,
+    pub body: serde_json::Value,
+}
+
 /// Shared, bounded replay cache for HTTP session input requests.
 #[derive(Clone, Default)]
 pub struct InputIdempotency(Arc<Mutex<Cache>>);
@@ -20,22 +28,72 @@ pub struct InputIdempotency(Arc<Mutex<Cache>>);
 #[derive(Default)]
 struct Cache {
     entries: HashMap<Key, Entry>,
-    order: VecDeque<(Key, Instant)>,
+    order: VecDeque<(Key, u64, Instant)>,
+    next_id: u64,
 }
 
 struct Entry {
     body: [u8; 32],
-    at: Instant,
-    done: bool,
+    id: u64,
+    result: Option<ReplayResponse>,
+    notify: watch::Sender<Option<ReplayResponse>>,
 }
 
-/// Result of starting an idempotent input request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Result of starting or joining an idempotent input request.
 pub enum Begin {
-    Fresh,
-    Replay,
+    Fresh(Reservation),
+    Replay(ReplayResponse),
+    Wait(watch::Receiver<Option<ReplayResponse>>),
     Mismatch,
-    InFlight,
+    Full,
+}
+
+/// Owns one pending cache reservation. Dropping it releases only that reservation.
+pub struct Reservation {
+    cache: InputIdempotency,
+    key: Key,
+    id: u64,
+    settled: bool,
+}
+
+impl Reservation {
+    /// Retain the first response and wake retries waiting on this reservation.
+    pub fn finish(mut self, response: ReplayResponse) {
+        let mut cache = lock(&self.cache.0);
+        if let Some(entry) = cache.entries.get_mut(&self.key)
+            && entry.id == self.id
+        {
+            entry.result = Some(response.clone());
+            let at = Instant::now();
+            drop(entry.notify.send_replace(Some(response)));
+            cache.order.push_back((self.key.clone(), self.id, at));
+            evict_expired(&mut cache, at);
+        }
+        self.settled = true;
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if !self.settled {
+            let mut cache = lock(&self.cache.0);
+            if cache
+                .entries
+                .get(&self.key)
+                .is_some_and(|entry| entry.id == self.id)
+            {
+                if let Some(entry) = cache.entries.remove(&self.key) {
+                    drop(entry.notify.send_replace(Some(ReplayResponse {
+                        status: 503,
+                        body: serde_json::json!({"error":"request was cancelled","code":"unavailable"}),
+                    })));
+                }
+            }
+            cache
+                .order
+                .retain(|(key, id, _)| key != &self.key || *id != self.id);
+        }
+    }
 }
 
 /// Check that a key has the accepted length and URL-safe character set.
@@ -47,72 +105,47 @@ pub fn valid_key(key: &str) -> bool {
 }
 
 impl InputIdempotency {
-    /// Start or inspect a request, hashing the decoded input bytes separately.
+    /// Start or inspect a request, hashing the request body without retaining it.
     pub fn begin(&self, pairing: &str, session: &str, key: &str, body: [u8; 32]) -> Begin {
-        self.begin_at(pairing, session, key, body, Instant::now())
-    }
-
-    fn begin_at(
-        &self,
-        pairing: &str,
-        session: &str,
-        key: &str,
-        body: [u8; 32],
-        now: Instant,
-    ) -> Begin {
+        let now = Instant::now();
         let mut cache = lock(&self.0);
-        while let Some((_, at)) = cache.order.front()
-            && now.saturating_duration_since(*at) >= INPUT_IDEMPOTENCY_TTL
-        {
-            let (old_key, at) = cache.order.pop_front().expect("front was present");
-            remove_if_current(&mut cache, &old_key, at);
-        }
-
+        evict_expired(&mut cache, now);
         let cache_key = (pairing.to_owned(), session.to_owned(), key.to_owned());
         if let Some(entry) = cache.entries.get(&cache_key) {
             return if entry.body != body {
                 Begin::Mismatch
-            } else if entry.done {
-                Begin::Replay
+            } else if let Some(response) = &entry.result {
+                Begin::Replay(response.clone())
             } else {
-                Begin::InFlight
+                Begin::Wait(entry.notify.subscribe())
             };
         }
 
         while cache.entries.len() >= INPUT_IDEMPOTENCY_CAP {
-            let Some((old_key, at)) = cache.order.pop_front() else {
-                break;
+            let Some((old_key, id, _)) = cache.order.pop_front() else {
+                return Begin::Full;
             };
-            remove_if_current(&mut cache, &old_key, at);
+            remove_if_current(&mut cache, &old_key, id);
         }
+
+        cache.next_id = cache.next_id.wrapping_add(1);
+        let id = cache.next_id;
+        let (notify, _) = watch::channel(None);
         cache.entries.insert(
             cache_key.clone(),
             Entry {
                 body,
-                at: now,
-                done: false,
+                id,
+                result: None,
+                notify,
             },
         );
-        cache.order.push_back((cache_key, now));
-        Begin::Fresh
-    }
-
-    /// Mark a successful send eligible for replay.
-    pub fn complete(&self, pairing: &str, session: &str, key: &str) {
-        if let Some(entry) =
-            lock(&self.0)
-                .entries
-                .get_mut(&(pairing.to_owned(), session.to_owned(), key.to_owned()))
-        {
-            entry.done = true;
-        }
-    }
-
-    /// Forget a failed send so a retry can attempt it again.
-    pub fn abandon(&self, pairing: &str, session: &str, key: &str) {
-        lock(&self.0)
-            .entries
-            .remove(&(pairing.to_owned(), session.to_owned(), key.to_owned()));
+        Begin::Fresh(Reservation {
+            cache: self.clone(),
+            key: cache_key,
+            id,
+            settled: false,
+        })
     }
 
     /// Number of keys currently retained.
@@ -126,7 +159,7 @@ impl InputIdempotency {
     }
 }
 
-/// Hash decoded bytes so raw input is never retained in the cache.
+/// Hash request bytes so the HTTP body is never retained in the cache.
 pub fn body_hash(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
@@ -135,8 +168,21 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn remove_if_current(cache: &mut Cache, key: &Key, at: Instant) {
-    if cache.entries.get(key).is_some_and(|entry| entry.at == at) {
+fn evict_expired(cache: &mut Cache, now: Instant) {
+    while let Some((_, _, at)) = cache.order.front()
+        && now.saturating_duration_since(*at) >= INPUT_IDEMPOTENCY_TTL
+    {
+        let (old_key, id, _) = cache.order.pop_front().expect("front was present");
+        remove_if_current(cache, &old_key, id);
+    }
+}
+
+fn remove_if_current(cache: &mut Cache, key: &Key, id: u64) {
+    if cache
+        .entries
+        .get(key)
+        .is_some_and(|entry| entry.id == id && entry.result.is_some())
+    {
         cache.entries.remove(key);
     }
 }
@@ -157,84 +203,140 @@ mod tests {
     }
 
     #[test]
-    fn expired_key_is_forgotten() {
-        let cache = InputIdempotency::default();
-        let t0 = Instant::now();
-        let hash = body_hash(b"input");
-        assert_eq!(
-            cache.begin_at("p", "s", "key-123456789012", hash, t0),
-            Begin::Fresh
-        );
-        cache.complete("p", "s", "key-123456789012");
-        assert_eq!(
-            cache.begin_at(
-                "p",
-                "s",
-                "key-123456789012",
-                hash,
-                t0 + INPUT_IDEMPOTENCY_TTL
-            ),
-            Begin::Fresh
-        );
-    }
-
-    #[test]
-    fn abandoned_key_is_retryable() {
+    fn pending_entry_survives_eviction_pressure_and_replays_to_waiter() {
         let cache = InputIdempotency::default();
         let hash = body_hash(b"input");
-        assert_eq!(
-            cache.begin("p", "s", "key-123456789012", hash),
-            Begin::Fresh
-        );
-        cache.abandon("p", "s", "key-123456789012");
-        assert_eq!(
-            cache.begin("p", "s", "key-123456789012", hash),
-            Begin::Fresh
-        );
-    }
-
-    #[test]
-    fn in_flight_duplicate_is_reported() {
-        let cache = InputIdempotency::default();
-        let hash = body_hash(b"input");
-        assert_eq!(
-            cache.begin("p", "s", "key-123456789012", hash),
-            Begin::Fresh
-        );
-        assert_eq!(
-            cache.begin("p", "s", "key-123456789012", hash),
-            Begin::InFlight
-        );
-    }
-
-    #[test]
-    fn stale_order_slot_does_not_evict_newer_entry() {
-        let cache = InputIdempotency::default();
-        let hash = body_hash(b"input");
-        let t0 = Instant::now();
-        assert_eq!(
-            cache.begin_at("p", "s", "key-123456789012", hash, t0),
-            Begin::Fresh
-        );
-        cache.abandon("p", "s", "key-123456789012");
-        let t1 = t0 + Duration::from_nanos(1);
-        assert_eq!(
-            cache.begin_at("p", "s", "key-123456789012", hash, t1),
-            Begin::Fresh
-        );
-        for index in 0..INPUT_IDEMPOTENCY_CAP - 1 {
+        let reservation = match cache.begin("p", "s", "key-123456789012", hash) {
+            Begin::Fresh(reservation) => reservation,
+            _ => panic!("expected reservation"),
+        };
+        for index in 0..INPUT_IDEMPOTENCY_CAP {
             let key = format!("other-{index:012}");
-            assert_eq!(cache.begin_at("p", "s", &key, hash, t1), Begin::Fresh);
+            let Begin::Fresh(reservation) = cache.begin("p", "s", &key, hash) else {
+                panic!("expected reservation")
+            };
+            reservation.finish(ReplayResponse {
+                status: 200,
+                body: serde_json::json!({"sent":true}),
+            });
         }
-        assert_eq!(
-            cache.begin_at("p", "s", "key-123456789012", hash, t1),
-            Begin::Replay
-        );
-        let last = format!("other-{:012}", INPUT_IDEMPOTENCY_CAP - 1);
-        assert_eq!(cache.begin_at("p", "s", &last, hash, t1), Begin::Fresh);
-        assert_eq!(
-            cache.begin_at("p", "s", "key-123456789012", hash, t1),
-            Begin::Fresh
-        );
+        let Begin::Wait(mut waiter) = cache.begin("p", "s", "key-123456789012", hash) else {
+            panic!("pending reservation was evicted under pressure")
+        };
+        let response = ReplayResponse {
+            status: 200,
+            body: serde_json::json!({"sent":true}),
+        };
+        reservation.finish(response.clone());
+        assert!(waiter.has_changed().unwrap());
+        assert_eq!(waiter.borrow().as_ref(), Some(&response));
+        assert!(matches!(
+            cache.begin("p", "s", "key-123456789012", hash),
+            Begin::Replay(_)
+        ));
+    }
+
+    #[test]
+    fn stale_reservation_cannot_complete_or_remove_replacement() {
+        let cache = InputIdempotency::default();
+        let hash = body_hash(b"input");
+        let key = "key-123456789012";
+        let Begin::Fresh(stale) = cache.begin("p", "s", key, hash) else {
+            panic!("fresh")
+        };
+        let old_id = stale.id;
+        lock(&cache.0).entries.remove(&stale.key);
+        let Begin::Fresh(replacement) = cache.begin("p", "s", key, hash) else {
+            panic!("replacement")
+        };
+        assert_ne!(old_id, replacement.id);
+        stale.finish(ReplayResponse {
+            status: 200,
+            body: serde_json::json!({"sent":true}),
+        });
+        assert!(matches!(cache.begin("p", "s", key, hash), Begin::Wait(_)));
+        drop(replacement);
+        assert!(matches!(cache.begin("p", "s", key, hash), Begin::Fresh(_)));
+    }
+
+    #[test]
+    fn abandoned_failures_do_not_grow_eviction_queue() {
+        let cache = InputIdempotency::default();
+        let hash = body_hash(b"input");
+        for _ in 0..1_100 {
+            let Begin::Fresh(reservation) = cache.begin("p", "s", "key-123456789012", hash) else {
+                panic!("expected fresh reservation")
+            };
+            drop(reservation);
+        }
+        assert!(cache.is_empty());
+        assert!(lock(&cache.0).order.is_empty());
+    }
+
+    #[test]
+    fn completed_api_failures_keep_map_and_order_bounded() {
+        let cache = InputIdempotency::default();
+        let hash = body_hash(b"missing-session");
+        for index in 0..INPUT_IDEMPOTENCY_CAP + 100 {
+            let key = format!("missing-{index:012}");
+            let Begin::Fresh(reservation) = cache.begin("p", "missing", &key, hash) else {
+                panic!("expected fresh reservation")
+            };
+            reservation.finish(ReplayResponse {
+                status: 404,
+                body: serde_json::json!({"error":"not found","code":"not_found"}),
+            });
+            let state = lock(&cache.0);
+            assert!(state.entries.len() <= INPUT_IDEMPOTENCY_CAP);
+            assert!(state.order.len() <= INPUT_IDEMPOTENCY_CAP);
+        }
+        assert_eq!(cache.len(), INPUT_IDEMPOTENCY_CAP);
+    }
+
+    #[test]
+    fn oldest_completed_entry_is_evicted_and_replacement_survives() {
+        let cache = InputIdempotency::default();
+        let hash = body_hash(b"input");
+        let key = "key-123456789012";
+        let Begin::Fresh(old) = cache.begin("p", "s", key, hash) else {
+            panic!("fresh")
+        };
+        drop(old);
+        let Begin::Fresh(older_live) = cache.begin("p", "s", "middle-12345678", hash) else {
+            panic!("fresh")
+        };
+        older_live.finish(ReplayResponse {
+            status: 200,
+            body: serde_json::json!({"sent":true}),
+        });
+        let Begin::Fresh(replacement) = cache.begin("p", "s", key, hash) else {
+            panic!("fresh")
+        };
+        replacement.finish(ReplayResponse {
+            status: 200,
+            body: serde_json::json!({"sent":true}),
+        });
+        for index in 0..INPUT_IDEMPOTENCY_CAP - 2 {
+            let next = format!("next-{index:012}");
+            let Begin::Fresh(reservation) = cache.begin("p", "s", &next, hash) else {
+                panic!("fresh")
+            };
+            reservation.finish(ReplayResponse {
+                status: 200,
+                body: serde_json::json!({"sent":true}),
+            });
+        }
+        let Begin::Fresh(last) = cache.begin("p", "s", "overflow-1234567", hash) else {
+            panic!("fresh")
+        };
+        last.finish(ReplayResponse {
+            status: 200,
+            body: serde_json::json!({"sent":true}),
+        });
+        assert!(matches!(cache.begin("p", "s", key, hash), Begin::Replay(_)));
+        assert!(matches!(
+            cache.begin("p", "s", "middle-12345678", hash),
+            Begin::Fresh(_)
+        ));
     }
 }

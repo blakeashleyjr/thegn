@@ -3189,6 +3189,23 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn lead_input_precheck<'a>(
+        &'a self,
+        session: &'a str,
+        caller: LeadCaller,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(async move {
+            let _mailbox = self.lead_input_precheck(session, b"x\r", &caller).await?;
+            thegn_svc::control::http::audit_lead_allowed(
+                &caller.pairing_id,
+                &caller.label,
+                thegn_core::control::Verb::SendInput,
+                session,
+            );
+            Ok(())
+        })
+    }
+
     fn send_input_confined<'a>(
         &'a self,
         session: &'a str,
@@ -6734,6 +6751,26 @@ mod tests {
             recs[0].values().all(|v| !v.contains("option 2")),
             "the audit never carries the input: {recs:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn lead_input_precheck_authorizes_and_audits_without_writing() {
+        let captured = lead_audit_capture::Captured::default();
+        let _guard =
+            tracing::subscriber::set_default(lead_audit_capture::AuditSubscriber(captured.clone()));
+        let (svc, _rx) = service(0);
+        let written = insert_input_probe(&svc, "w1").await;
+        svc.mark_lead_opened("w1", "lead:g/0").await;
+        ControlApi::lead_input_precheck(&svc, "w1", lead_caller())
+            .await
+            .expect("a Lead may validate its own worker");
+        settle().await;
+        assert!(written.lock().unwrap().is_empty());
+        let recs = input_audits(&captured);
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].get("outcome").map(String::as_str), Some("ok"));
+        assert_eq!(recs[0].get("label").map(String::as_str), Some("lead:g/0"));
+        assert_eq!(recs[0].get("resource").map(String::as_str), Some("w1"));
     }
 
     #[tokio::test]

@@ -1444,6 +1444,24 @@ pub trait ControlApi: Send + Sync + 'static {
         bytes: Vec<u8>,
     ) -> BoxFuture<'a, ControlResult<()>>;
 
+    /// Validate a Lead's ownership of a session without writing input.
+    /// Cached HTTP replays use this to preserve listener confinement while
+    /// still returning the original response without dispatching again.
+    /// Implementations must audit both authorized and refused checks. The
+    /// default refuses so an API without Lead ownership tracking fails closed.
+    fn lead_input_precheck<'a>(
+        &'a self,
+        session: &'a str,
+        _caller: LeadCaller,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(async move {
+            Err(ControlError::FailedPrecondition(format!(
+                "{}this daemon does not record who opened {session}",
+                thegn_core::lead_confine::REFUSAL_PREFIX
+            )))
+        })
+    }
+
     /// `sessions.input` for a Lead-confined caller ([`thegn_core::lead_confine`]).
     /// The transport has already checked the bytes are plain text and Enter
     /// ([`thegn_core::lead_input::check`]); the impl must also prove, before

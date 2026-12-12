@@ -274,7 +274,11 @@ fn cors_layer(origins: &[String]) -> Option<tower_http::cors::CorsLayer> {
         CorsLayer::new()
             .allow_origin(AllowOrigin::list(allowed))
             .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]),
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                header::HeaderName::from_static("idempotency-key"),
+            ]),
     )
 }
 
@@ -1165,8 +1169,9 @@ pub struct InputBody {
 
 enum InputIdempotencyGate {
     Disabled,
-    Fresh(String),
-    Replay,
+    Fresh(super::idempotency::Reservation),
+    Replay(super::idempotency::ReplayResponse),
+    Wait(tokio::sync::watch::Receiver<Option<super::idempotency::ReplayResponse>>),
 }
 
 fn idempotency_gate(
@@ -1174,7 +1179,7 @@ fn idempotency_gate(
     headers: &HeaderMap,
     pairing_id: &str,
     session: &str,
-    bytes: &[u8],
+    request_body: &[u8],
 ) -> Result<InputIdempotencyGate, Response> {
     let Some(value) = headers.headers.get("idempotency-key") else {
         return Ok(InputIdempotencyGate::Disabled);
@@ -1193,27 +1198,51 @@ fn idempotency_gate(
         pairing_id,
         session,
         key,
-        super::idempotency::body_hash(bytes),
+        super::idempotency::body_hash(request_body),
     ) {
-        super::idempotency::Begin::Fresh => Ok(InputIdempotencyGate::Fresh(key.to_owned())),
-        super::idempotency::Begin::Replay => Ok(InputIdempotencyGate::Replay),
+        super::idempotency::Begin::Fresh(reservation) => {
+            Ok(InputIdempotencyGate::Fresh(reservation))
+        }
+        super::idempotency::Begin::Replay(response) => Ok(InputIdempotencyGate::Replay(response)),
+        super::idempotency::Begin::Wait(receiver) => Ok(InputIdempotencyGate::Wait(receiver)),
         super::idempotency::Begin::Mismatch => Err(ControlError::Conflict(
             "Idempotency-Key reused with a different body".into(),
         )
         .into_response()),
-        super::idempotency::Begin::InFlight => Err(ControlError::Conflict(
-            "a request with this Idempotency-Key is still in progress".into(),
+        super::idempotency::Begin::Full => Err(ControlError::Unavailable(
+            "the idempotency cache is full of pending requests".into(),
         )
         .into_response()),
     }
+}
+
+async fn lead_input_precheck(
+    state: &ControlState,
+    ctx: &AuthCtx,
+    session: &str,
+) -> Result<(), Response> {
+    let caller = super::LeadCaller {
+        pairing_id: ctx.pairing_id.clone(),
+        label: ctx.label.clone(),
+    };
+    state
+        .api
+        .lead_input_precheck(session, caller)
+        .await
+        .map_err(|error| error.into_response())
 }
 
 pub(super) async fn send_input(
     State(state): State<ControlState>,
     headers: HeaderMap,
     Path(s): Path<String>,
-    body: axum::Json<InputBody>,
+    body: axum::body::Bytes,
 ) -> Response {
+    let request_body = body;
+    let body: InputBody = match serde_json::from_slice(&request_body) {
+        Ok(body) => body,
+        Err(_) => return bad_request("invalid input body"),
+    };
     // Decode before the auth check so a Lead-confined caller's exact PTY
     // bytes (Enter included) are the shape `lead_confine::check` judges; a
     // malformed body still answers only after authentication.
@@ -1251,11 +1280,32 @@ pub(super) async fn send_input(
         }
     };
     let pairing_id = ctx.pairing_id.clone();
-    let idempotency_key = match idempotency_gate(&state, &headers, &pairing_id, &s, &bytes) {
+    if ctx.lead_confined
+        && headers.headers.contains_key("idempotency-key")
+        && let Err(response) = lead_input_precheck(&state, &ctx, &s).await
+    {
+        return response;
+    }
+    let idempotency_key = match idempotency_gate(&state, &headers, &pairing_id, &s, &request_body) {
         Ok(InputIdempotencyGate::Disabled) => None,
-        Ok(InputIdempotencyGate::Fresh(key)) => Some(key),
-        Ok(InputIdempotencyGate::Replay) => {
-            return axum::Json(json!({ "sent": true })).into_response();
+        Ok(InputIdempotencyGate::Fresh(reservation)) => Some(reservation),
+        Ok(InputIdempotencyGate::Replay(response)) => return replay_response(response),
+        Ok(InputIdempotencyGate::Wait(mut receiver)) => {
+            let response = receiver
+                .changed()
+                .await
+                .ok()
+                .and_then(|_| receiver.borrow().clone());
+            if let Some(response) = response {
+                if ctx.lead_confined
+                    && let Err(response) = lead_input_precheck(&state, &ctx, &s).await
+                {
+                    return response;
+                }
+                return replay_response(response);
+            }
+            return ControlError::Unavailable("the original input request was cancelled".into())
+                .into_response();
         }
         Err(response) => return response,
     };
@@ -1270,20 +1320,55 @@ pub(super) async fn send_input(
     } else {
         state.api.send_input(&s, bytes).await
     };
-    match sent {
+    let (response, replay) = match sent {
         Ok(()) => {
-            if let Some(key) = idempotency_key.as_deref() {
-                state.input_idempotency.complete(&pairing_id, &s, key);
-            }
-            axum::Json(json!({ "sent": true })).into_response()
+            let body = json!({ "sent": true });
+            (
+                axum::Json(body.clone()).into_response(),
+                super::idempotency::ReplayResponse {
+                    status: StatusCode::OK.as_u16(),
+                    body,
+                },
+            )
         }
-        Err(e) => {
-            if let Some(key) = idempotency_key.as_deref() {
-                state.input_idempotency.abandon(&pairing_id, &s, key);
-            }
-            e.into_response()
+        Err(error) => {
+            let status = control_error_status(&error);
+            let code = error.code();
+            let message = error.to_string();
+            (
+                error_json(status, code, &message),
+                super::idempotency::ReplayResponse {
+                    status: status.as_u16(),
+                    body: json!({ "error": message, "code": code }),
+                },
+            )
         }
+    };
+    if let Some(reservation) = idempotency_key {
+        reservation.finish(replay.clone());
+        replay_response(replay)
+    } else {
+        response
     }
+}
+
+fn control_error_status(error: &ControlError) -> StatusCode {
+    match error {
+        ControlError::NotFound(_) => StatusCode::NOT_FOUND,
+        ControlError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
+        ControlError::NoScope { .. } => StatusCode::FORBIDDEN,
+        ControlError::Conflict(_) => StatusCode::CONFLICT,
+        ControlError::FailedPrecondition(_) => StatusCode::PRECONDITION_FAILED,
+        ControlError::ResourceExhausted(_) => StatusCode::PAYLOAD_TOO_LARGE,
+        ControlError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        ControlError::Unimplemented(_) => StatusCode::NOT_IMPLEMENTED,
+        ControlError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn replay_response(response: super::idempotency::ReplayResponse) -> Response {
+    let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, axum::Json(response.body)).into_response()
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
