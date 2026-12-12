@@ -1,0 +1,7 @@
+- [ ] 1.1 Complete structured decoders and per-harness signature configuration.
+- [ ] 1.2 Wire engine deadlines, tool activity, and explicit failover triggers.
+- [ ] 1.3 Bind pipeline retry categories to trusted session and run-generation evidence.
+- [ ] 1.4 Add real redacted fixtures, fixture provenance, and doctor reporting.
+- [ ] 1.5 Add a test/dev fake harness through stage and agent launch paths.
+- [ ] 1.6 Parse reset timestamps and usage-window fallback values.
+- [ ] 1.7 Run centralized Rust verification and record delivery evidence.

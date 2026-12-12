@@ -127,17 +127,45 @@ pub fn classify_attempt(evidence: AttemptEvidence<'_>) -> FailureClassification 
         };
     }
 
+    // Engine deadline is authoritative over structured events and screen text.
+    if evidence.timed_out {
+        return FailureClassification {
+            class: FailureClass::Timeout,
+            reset_at: None,
+        };
+    }
+
+    let mut structured = Vec::new();
+    let mut confirmed_success = false;
     for line in evidence.structured_output.lines() {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
-            if let Some(class) = classify_structured(&value) {
-                let reset_at = value
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        confirmed_success |= structured_success(&harness, &value);
+        if let Some((class, reset)) = classify_structured(&harness, &value) {
+            let reset = reset.or_else(|| {
+                value
                     .get("reset_at")
                     .or_else(|| value.get("resets_at"))
                     .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned);
-                return FailureClassification { class, reset_at };
-            }
+                    .map(str::to_owned)
+            });
+            structured.push((class, reset));
         }
+    }
+    // A terminal limit signal must not be hidden by an earlier transport
+    // event. Limit/auth/model evidence is more actionable than transport.
+    if let Some((class, reset_at)) = strongest_class(structured.into_iter()) {
+        return FailureClassification {
+            class,
+            reset_at,
+        };
+    }
+    if confirmed_success {
+        return FailureClassification {
+            class: FailureClass::None,
+            reset_at: None,
+        };
     }
 
     let tail = evidence
@@ -150,15 +178,16 @@ pub fn classify_attempt(evidence: AttemptEvidence<'_>) -> FailureClassification 
         .rev()
         .collect::<Vec<_>>()
         .join("\n");
-    if let Some(class) = classify_text(&tail) {
+    if let Some(class) = classify_text_for_harness(&harness, &tail) {
         let reset_at = find_reset_marker(&tail);
         return FailureClassification { class, reset_at };
     }
-    let class = if evidence.timed_out {
-        FailureClass::Timeout
-    } else if evidence.tool_error_storm {
+    let class = if evidence.tool_error_storm {
         FailureClass::ToolErrorStorm
     } else if evidence.exit_code.is_some_and(|code| code != 0) {
+        FailureClass::Crash
+    } else if evidence.exit_code.is_none() {
+        // Missing process status is not evidence of success.
         FailureClass::Crash
     } else {
         FailureClass::None
@@ -169,24 +198,96 @@ pub fn classify_attempt(evidence: AttemptEvidence<'_>) -> FailureClassification 
     }
 }
 
-fn classify_structured(value: &serde_json::Value) -> Option<FailureClass> {
-    // Harness JSON varies, so inspect the known error-bearing fields while
-    // keeping this parser tolerant of unrelated event records.
-    let error = value.get("error").unwrap_or(value);
-    if value.get("is_error").and_then(serde_json::Value::as_bool) == Some(false) {
-        return None;
+fn structured_success(harness: &str, value: &serde_json::Value) -> bool {
+    let kind = value.get("type").and_then(serde_json::Value::as_str);
+    match harness {
+        "codex" => kind == Some("turn.completed"),
+        "claude" => {
+            kind == Some("result")
+                && value.get("is_error").and_then(serde_json::Value::as_bool) == Some(false)
+                && value.get("subtype").and_then(serde_json::Value::as_str) != Some("error")
+        }
+        _ => false,
     }
+}
+
+fn classify_structured(
+    harness: &str,
+    value: &serde_json::Value,
+) -> Option<(FailureClass, Option<String>)> {
+    let kind = value.get("type").and_then(serde_json::Value::as_str)?;
+    let error = match harness {
+        "codex" if kind == "error" || kind == "turn.failed" => value.get("error").unwrap_or(value),
+        "claude"
+            if kind == "result"
+                && (value.get("subtype").and_then(serde_json::Value::as_str) == Some("error")
+                    || value.get("is_error").and_then(serde_json::Value::as_bool) == Some(true)) =>
+        {
+            value.get("error").unwrap_or(value)
+        }
+        // Pi emits error-bearing response/message events. Ignore ordinary
+        // assistant text and tool records even when their content mentions a
+        // failure phrase.
+        "pi" if matches!(kind, "error" | "response.error" | "message_error") => {
+            value.get("error").unwrap_or(value)
+        }
+        _ => return None,
+    };
     let mut text = String::new();
-    for key in ["type", "subtype", "code", "message", "error_type", "name"] {
+    for key in ["type", "subtype", "code", "error_type", "name"] {
         if let Some(field) = error.get(key).and_then(serde_json::Value::as_str) {
             text.push_str(field);
             text.push('\n');
         }
     }
-    if let Some(result) = value.get("result").and_then(serde_json::Value::as_str) {
-        text.push_str(result);
+    if let Some(field) = error.get("message").and_then(serde_json::Value::as_str) {
+        text.push_str(field);
     }
-    classify_text(&text)
+    let code = error
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| error.get("type").and_then(serde_json::Value::as_str));
+    let class = code
+        .and_then(classify_api_code)
+        .or_else(|| classify_text(&text))?;
+    let reset = ["reset_at", "resets_at", "resetAt", "resetsAt"]
+        .iter()
+        .find_map(|key| error.get(key).and_then(serde_json::Value::as_str))
+        .map(str::to_owned);
+    Some((class, reset))
+}
+
+fn classify_api_code(code: &str) -> Option<FailureClass> {
+    match code.to_ascii_lowercase().as_str() {
+        "authentication_error" | "invalid_api_key" | "token_expired" => {
+            Some(FailureClass::AuthExpired)
+        }
+        "rate_limit_error" | "rate_limit_exceeded" => Some(FailureClass::RateLimit),
+        "insufficient_quota" | "quota_exceeded" => Some(FailureClass::Quota),
+        "model_not_found" | "model_unavailable" => Some(FailureClass::ModelUnavailable),
+        "overloaded_error" | "api_connection_error" => Some(FailureClass::Transport),
+        _ => None,
+    }
+}
+
+fn strongest_class(
+    evidence: impl Iterator<Item = (FailureClass, Option<String>)>,
+) -> Option<(FailureClass, Option<String>)> {
+    const PRECEDENCE: &[FailureClass] = &[
+        FailureClass::Quota,
+        FailureClass::RateLimit,
+        FailureClass::AuthExpired,
+        FailureClass::ModelUnavailable,
+        FailureClass::ContextOverflow,
+        FailureClass::Transport,
+    ];
+    let evidence = evidence.collect::<Vec<_>>();
+    PRECEDENCE.iter().find_map(|class| {
+        evidence
+            .iter()
+            .find(|(candidate, _)| candidate == class)
+            .cloned()
+    })
 }
 
 fn classify_text(text: &str) -> Option<FailureClass> {
@@ -199,25 +300,12 @@ fn classify_text(text: &str) -> Option<FailureClass> {
     })
 }
 
-fn find_reset_marker(text: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    let start = lower
-        .find("resets at ")
-        .map(|i| i + 10)
-        .or_else(|| lower.find("resets ").map(|i| i + 7))?;
-    let marker = text.get(start..)?.lines().next()?.trim();
-    (!marker.is_empty()).then(|| {
-        marker
-            .trim_end_matches(|character: char| matches!(character, '.' | ',' | ';'))
-            .to_string()
-    })
-}
-
-/// Recognize a quota response emitted by a supported coding-agent harness.
-/// This deliberately matches only provider quota/limit language: connection,
-/// authentication, and ordinary tool errors must not trigger another paid run.
-pub fn is_quota_error(harness: &str, output: &str) -> bool {
-    let signatures: &[&str] = match harness.trim().to_ascii_lowercase().as_str() {
+fn classify_text_for_harness(harness: &str, text: &str) -> Option<FailureClass> {
+    let class = classify_text(text)?;
+    if !matches!(class, FailureClass::Quota | FailureClass::RateLimit) {
+        return Some(class);
+    }
+    let signatures: &[&str] = match harness {
         "claude" => &[
             "you've hit your weekly limit",
             "you've hit your limit",
@@ -239,18 +327,48 @@ pub fn is_quota_error(harness: &str, output: &str) -> bool {
             "insufficient_quota",
             "out of credits",
         ],
-        _ => return false,
+        _ => return None,
     };
-    let haystack = output.to_ascii_lowercase();
-    let Some(signature) = signatures
+    let haystack = text.to_ascii_lowercase();
+    signatures
         .iter()
-        .find(|signature| haystack.contains(**signature))
-    else {
+        .any(|signature| haystack.contains(*signature))
+        .then_some(class)
+}
+
+fn find_reset_marker(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let start = lower
+        .find("resets at ")
+        .map(|i| i + 10)
+        .or_else(|| lower.find("resets ").map(|i| i + 7))?;
+    let marker = text.get(start..)?.lines().next()?.trim();
+    (!marker.is_empty()).then(|| {
+        marker
+            .trim_end_matches(|character: char| matches!(character, '.' | ',' | ';'))
+            .to_string()
+    })
+}
+
+/// Recognize a quota response emitted by a supported coding-agent harness.
+/// This deliberately matches only provider quota/limit language: connection,
+/// authentication, and ordinary tool errors must not trigger another paid run.
+pub fn is_quota_error(harness: &str, output: &str) -> bool {
+    if !matches!(harness.trim().to_ascii_lowercase().as_str(), "claude" | "codex" | "pi") {
         return false;
-    };
+    }
     matches!(
-        classify_text(signature),
-        Some(FailureClass::Quota | FailureClass::RateLimit)
+        classify_attempt(AttemptEvidence {
+            harness,
+            structured_output: "",
+            output_tail: output,
+            exit_code: Some(1),
+            timed_out: false,
+            tool_error_storm: false,
+            tail_lines: usize::MAX,
+        })
+        .class,
+        FailureClass::Quota | FailureClass::RateLimit
     )
 }
 
@@ -377,6 +495,30 @@ mod tests {
         assert!(!is_quota_error("unknown", "quota exceeded"));
     }
 
+    #[test]
+    fn quota_compatibility_preserves_harness_specific_phrases() {
+        for (harness, accepted, rejected) in [
+            (
+                "claude",
+                "You've hit your weekly limit",
+                "insufficient_quota",
+            ),
+            (
+                "codex",
+                "insufficient_quota",
+                "out of extra usage",
+            ),
+            (
+                "pi",
+                "provider error: out of credits",
+                "You've hit your weekly limit",
+            ),
+        ] {
+            assert!(is_quota_error(harness, accepted), "{harness}: {accepted}");
+            assert!(!is_quota_error(harness, rejected), "{harness}: {rejected}");
+        }
+    }
+
     fn evidence<'a>(
         harness: &'a str,
         output_tail: &'a str,
@@ -437,9 +579,87 @@ mod tests {
     }
 
     #[test]
+    fn structured_limit_in_later_record_wins_over_earlier_transport() {
+        let result = classify_attempt(AttemptEvidence {
+            harness: "codex",
+            structured_output: concat!(
+                r#"{"type":"error","error":{"message":"connection refused"}}"#,
+                "\n",
+                r#"{"type":"turn.failed","error":{"code":"insufficient_quota","message":"weekly limit"}}"#,
+            ),
+            output_tail: "",
+            exit_code: Some(1),
+            timed_out: false,
+            tool_error_storm: false,
+            tail_lines: 8,
+        });
+        assert_eq!(result.class, FailureClass::Quota);
+    }
+
+    #[test]
+    fn success_and_tool_events_do_not_become_failures_from_rendered_words() {
+        for (harness, stream, exit_code) in [
+            (
+                "claude",
+                r#"{"type":"result","subtype":"success","is_error":false,"result":"weekly limit"}"#,
+                Some(0),
+            ),
+            (
+                "codex",
+                r#"{"type":"item.completed","item":{"type":"tool_call","result":"connection refused"}}"#,
+                Some(0),
+            ),
+        ] {
+            assert_eq!(
+                classify_attempt(AttemptEvidence {
+                    harness,
+                    structured_output: stream,
+                    output_tail: "weekly limit connection refused",
+                    exit_code,
+                    timed_out: false,
+                    tool_error_storm: false,
+                    tail_lines: 8,
+                })
+                .class,
+                FailureClass::None
+            );
+        }
+    }
+
+    #[test]
+    fn structured_api_error_codes_classify_without_text_signatures() {
+        let result = classify_attempt(AttemptEvidence {
+            harness: "claude",
+            structured_output: r#"{"type":"result","subtype":"error","is_error":true,"error":{"type":"authentication_error","message":"request rejected"}}"#,
+            output_tail: "",
+            exit_code: Some(1),
+            timed_out: false,
+            tool_error_storm: false,
+            tail_lines: 8,
+        });
+        assert_eq!(result.class, FailureClass::AuthExpired);
+    }
+
+    #[test]
+    fn deadline_overrides_tail_signature_and_unknown_exit_fails_closed() {
+        let mut timed_out = evidence("codex", "connection refused", Some(1));
+        timed_out.timed_out = true;
+        assert_eq!(classify_attempt(timed_out).class, FailureClass::Timeout);
+
+        assert_ne!(
+            classify_attempt(evidence("codex", "timed out after waiting", Some(1))).class,
+            FailureClass::Timeout
+        );
+        assert_eq!(
+            classify_attempt(evidence("codex", "", None)).class,
+            FailureClass::Crash
+        );
+    }
+
+    #[test]
     fn generic_tool_noise_does_not_become_crash_without_nonzero_exit() {
         assert_eq!(
-            classify_attempt(evidence("codex", "tool call failed", None)).class,
+            classify_attempt(evidence("codex", "tool call failed", Some(0))).class,
             FailureClass::None
         );
     }
