@@ -92,7 +92,7 @@ fn remedy_for_on(os: HostOs, backend: Backend, state: BackendState) -> Option<St
         // macOS has no `dockerd` to start — the runtime is whichever VM is
         // installed, and colima is the common one. Naming systemd there sent Mac
         // users looking for a service that does not exist.
-        (Backend::Docker, BackendState::NotRunning) => Some(match host_os() {
+        (Backend::Docker, BackendState::NotRunning) => Some(match os {
             HostOs::MacOs => "start it with `colima start`, or open Docker Desktop".into(),
             HostOs::Windows => "start Docker Desktop".into(),
             _ => "start Docker (`systemctl start docker`, or Docker Desktop)".to_string(),
@@ -251,6 +251,22 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn docker_not_running_remedy_follows_the_given_os() {
+        // Regression: the Docker arm read `host_os()` instead of the `os`
+        // argument, so the per-OS wording ignored the caller's OS.
+        let mac = remedy_for_on(HostOs::MacOs, Backend::Docker, BackendState::NotRunning)
+            .expect("macOS remedy");
+        assert!(mac.contains("colima start"), "{mac}");
+        assert!(!mac.contains("systemctl"), "{mac}");
+        let windows = remedy_for_on(HostOs::Windows, Backend::Docker, BackendState::NotRunning)
+            .expect("Windows remedy");
+        assert_eq!(windows, "start Docker Desktop");
+        let linux = remedy_for_on(HostOs::Linux, Backend::Docker, BackendState::NotRunning)
+            .expect("Linux remedy");
+        assert!(linux.contains("systemctl start docker"), "{linux}");
     }
 
     #[test]

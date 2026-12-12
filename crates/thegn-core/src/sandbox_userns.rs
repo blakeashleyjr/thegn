@@ -119,11 +119,25 @@ fn cache() -> &'static Mutex<Option<Cached>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-fn cache_fresh(status: &UsernsStatus, age: Duration) -> bool {
-    *status == UsernsStatus::Available || age < NEGATIVE_TTL
+/// Whether a probe outcome proves bwrap can sandbox here. A setuid bwrap that
+/// ran the probe works without unprivileged user namespaces, so it is as usable
+/// as the plain binary (the backend resolver treats both as `Present`).
+fn proves_usable(status: &UsernsStatus) -> bool {
+    matches!(status, UsernsStatus::Available | UsernsStatus::SetuidBwrap)
 }
 
-/// Run the shared probe and memoize Present indefinitely and negative answers for 30 seconds.
+fn cache_fresh(status: &UsernsStatus, age: Duration) -> bool {
+    proves_usable(status) || age < NEGATIVE_TTL
+}
+
+fn usable_cached_path(cached: Option<&Cached>) -> Option<PathBuf> {
+    cached
+        .filter(|cached| proves_usable(&cached.status))
+        .and_then(|cached| cached.path.clone())
+}
+
+/// Run the shared probe and memoize usable answers (`Available`, `SetuidBwrap`)
+/// indefinitely and negative answers for 30 seconds.
 pub fn status() -> UsernsStatus {
     match cache().try_lock() {
         Ok(slot) => {
@@ -167,12 +181,12 @@ pub(crate) fn clear_status_cache() {
 pub fn usable_path() -> Option<PathBuf> {
     // Runs (or reuses) the live probe so the memo below is populated.
     status();
-    cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .filter(|cached| cached.status == UsernsStatus::Available)
-        .and_then(|cached| cached.path.clone())
+    usable_cached_path(
+        cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref(),
+    )
 }
 
 /// Resolve the executable path used by the next uncached probe.
@@ -318,6 +332,38 @@ mod tests {
             classify(&facts, Some((true, String::new()))),
             UsernsStatus::SetuidBwrap
         );
+    }
+
+    #[test]
+    fn setuid_bwrap_is_memoized_and_reported_as_usable() {
+        // Regression: a setuid bwrap that passed the probe was re-probed every
+        // 30 seconds and `usable_path` returned `None`, so callers such as the
+        // managed-tool installer refused a bwrap the backend resolver selects.
+        assert!(cache_fresh(
+            &UsernsStatus::SetuidBwrap,
+            Duration::from_secs(86_400)
+        ));
+        let path = PathBuf::from("/usr/bin/bwrap");
+        let cached = |status| Cached {
+            status,
+            path: Some(path.clone()),
+            at: Instant::now(),
+        };
+        assert_eq!(
+            usable_cached_path(Some(&cached(UsernsStatus::SetuidBwrap))),
+            Some(path.clone())
+        );
+        assert_eq!(
+            usable_cached_path(Some(&cached(UsernsStatus::Available))),
+            Some(path.clone())
+        );
+        assert_eq!(
+            usable_cached_path(Some(&cached(UsernsStatus::Denied(
+                BwrapFailure::NoPermissionNs
+            )))),
+            None
+        );
+        assert_eq!(usable_cached_path(None), None);
     }
 
     #[test]

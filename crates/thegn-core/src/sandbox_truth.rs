@@ -81,12 +81,7 @@ fn is_decoration(w: &str) -> bool {
 /// command, so it can never be read as "this pane is in Docker".
 fn script_command_words(script: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for part in script
-        .split([';', '\n'])
-        .flat_map(|p| p.split("&&"))
-        .flat_map(|p| p.split("||"))
-        .flat_map(|p| p.split('|'))
-    {
+    for part in split_commands(script) {
         for tok in part.split_whitespace() {
             if is_decoration(tok) {
                 continue;
@@ -104,6 +99,48 @@ fn script_command_words(script: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Split a script body into its list/pipeline commands at `;`, newline, `&&`,
+/// `||` and `|` — but only outside shell quotes. A quoted worktree path such
+/// as `cd '/srv/a;docker' && exec zsh` stays one command, so its tail can never
+/// be read as a runtime in command position.
+fn split_commands(script: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut chars = script.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, ch) {
+            (Some('\''), '\'') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => escaped = true,
+            (Some('"'), '"') => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, ';' | '\n' | '|' | '&') => {
+                let doubled = chars.peek().map(|(_, next)| *next) == Some(ch);
+                if ch == '&' && !doubled {
+                    continue;
+                }
+                parts.push(&script[start..index]);
+                if doubled {
+                    chars.next();
+                    start = index + 2;
+                } else {
+                    start = index + 1;
+                }
+            }
+            (None, _) => {}
+        }
+    }
+    parts.push(&script[start..]);
+    parts
 }
 
 /// Every word of `argv` that sits in command position — `argv[0]`, whatever a

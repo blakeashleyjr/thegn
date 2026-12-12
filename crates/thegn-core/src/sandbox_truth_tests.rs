@@ -248,6 +248,45 @@ fn a_path_named_after_a_runtime_is_not_containment() {
 }
 
 #[test]
+fn a_quoted_path_holding_shell_separators_is_not_containment() {
+    // Regression: the script splitter cut at `;`, `|` and `&&` inside single
+    // quotes, so the tail of a quoted worktree path landed in command position
+    // and a host shell was labelled as a container.
+    for path in [
+        "/home/me/a;docker",
+        "/srv/R&D|podman",
+        "/srv/x&&bwrap",
+        "/srv/y||systemd-run",
+    ] {
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-lc".into(),
+            format!("cd '{path}' && exec zsh"),
+        ];
+        assert_eq!(observed(&argv), Backend::None, "path {path}");
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-lc".into(),
+            format!("cd \"{path}\" && exec zsh"),
+        ];
+        assert_eq!(observed(&argv), Backend::None, "double-quoted path {path}");
+    }
+    // Unquoted separators still split, so a real runtime after one is seen.
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-lc".into(),
+        "cd '/wt/a b' && exec podman exec -it c zsh".into(),
+    ];
+    assert_eq!(observed(&argv), Backend::Podman);
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-lc".into(),
+        "true; docker exec c zsh".into(),
+    ];
+    assert_eq!(observed(&argv), Backend::Docker);
+}
+
+#[test]
 fn rootful_podman_is_distinguished_from_rootless() {
     let rootless = enter_argv(&spec(Backend::Podman), "zsh").expect("valid volume names");
     let rootful = enter_argv(&spec(Backend::PodmanRootful), "zsh").expect("valid volume names");
