@@ -84,7 +84,15 @@ pub fn parse_log(line: &str) -> ParsedLog {
         // level; parts[2..] (target + message) becomes the message body.
         let ts = normalize_text_timestamp(parts[0]).unwrap_or_else(|| Local::now().to_rfc3339());
         let lvl = LogLevel::parse(parts[1]);
-        (ts, lvl, parts[2..].join(" "))
+        // Only a Brand-shaped line has ts + level columns to drop; any other
+        // text (a continuation line of a multi-line event, foreign output)
+        // keeps every word of its body.
+        let body = if is_brand {
+            parts[2..].join(" ")
+        } else {
+            parts.join(" ")
+        };
+        (ts, lvl, body)
     } else {
         (Local::now().to_rfc3339(), LogLevel::Info, original.clone())
     };
@@ -94,7 +102,7 @@ pub fn parse_log(line: &str) -> ParsedLog {
     // message, so it filters/displays as structure, not free text. Only lines
     // with the three-part formatter shape are trusted; `wt=` text further into
     // the message is quoted content and must neither re-attribute nor vanish.
-    let (worktree, message) = if parts.len() >= 3 {
+    let (worktree, message) = if is_brand {
         match message.split_once(' ') {
             Some((head, rest)) => {
                 let (worktree, rest) = strip_wt_token(rest);
@@ -290,6 +298,19 @@ mod spec {
         assert_eq!(p.level, LogLevel::Warn);
         // now() in local tz — current year, not the token.
         assert!(!p.timestamp.starts_with("nonts"), "{}", p.timestamp);
+    }
+
+    #[test]
+    fn non_brand_text_line_keeps_its_whole_message() {
+        // A continuation line of a multi-line event (a panic payload, say) is
+        // not Brand-shaped; its first two words are content, not ts + level.
+        let p = parse_log("called `Option::unwrap()` on a `None` value");
+        assert_eq!(p.message, "called `Option::unwrap()` on a `None` value");
+        assert_eq!(p.worktree, None);
+        // And a leading `wt=` there is quoted content, not attribution.
+        let p = parse_log("copied from wt=other-tab yesterday");
+        assert_eq!(p.message, "copied from wt=other-tab yesterday");
+        assert_eq!(p.worktree, None);
     }
 
     #[test]
