@@ -409,12 +409,10 @@ impl MpdConn {
             let consumed = nl.map_or(take, |i| i + 1);
             self.io.consume(consumed);
             if nl.is_some() {
-                // Decode lossily: one badly-encoded tag must not fail the whole
-                // command. The greeting keeps strict decoding in `read_bounded_line`.
                 let parsed = if self.line_too_long {
                     None
                 } else {
-                    Some(String::from_utf8_lossy(&self.line_buffer).into_owned())
+                    Some(decode_response_line(&self.line_buffer)?)
                 };
                 let line_bytes = self.line_wire_bytes + 1;
                 self.line_buffer.clear();
@@ -460,6 +458,28 @@ impl MpdConn {
                     "mpd ACK{}",
                     sanitize_diag(err)
                 )));
+            }
+        }
+    }
+}
+
+/// Decode MPD display tags lossily while keeping protocol and identity fields strict.
+fn decode_response_line(bytes: &[u8]) -> Result<String, String> {
+    match std::str::from_utf8(bytes) {
+        Ok(line) => Ok(line.to_string()),
+        Err(_) => {
+            let key_end = bytes.iter().position(|byte| *byte == b':');
+            let is_display_tag = key_end.is_some_and(|end| {
+                let key = &bytes[..end];
+                key == b"Title"
+                    || key == b"Artist"
+                    || key == b"Album"
+                    || key == b"AlbumArtist"
+            });
+            if is_display_tag {
+                Ok(String::from_utf8_lossy(bytes).into_owned())
+            } else {
+                Err("line is not valid UTF-8".to_string())
             }
         }
     }
@@ -1154,6 +1174,14 @@ mod tests {
         let rows = c.command("currentsong").await.unwrap();
         assert_eq!(mpd_parse::field(&rows, "Title"), Some("caf\u{fffd}"));
         assert_eq!(mpd_parse::field(&rows, "Artist"), Some("visible"));
+    }
+
+    #[tokio::test]
+    async fn non_utf8_identity_line_is_rejected() {
+        let reply = b"songid: 1\xff\nOK\n".to_vec();
+        let ep = fake_server(b"OK MPD 0.23.0\n".to_vec(), reply).await;
+        let mut c = MpdConn::dial(&ep).await.unwrap();
+        assert!(c.command("status").await.is_err());
     }
 
     #[tokio::test]

@@ -221,7 +221,11 @@ pub fn display_text(value: &str) -> String {
 /// The trimmed field, or `""` when nothing in it survives display filtering.
 fn visible_field(value: &str) -> &str {
     let value = value.trim();
-    if display_text(value).trim().is_empty() {
+    if !value
+        .chars()
+        .filter_map(normalize_display_char)
+        .any(|ch| !ch.is_whitespace())
+    {
         ""
     } else {
         value
@@ -721,6 +725,16 @@ mod tests {
         s.artist = "\u{feff}\u{e0041}".into();
         s.title = "Get Lucky".into();
         assert_eq!(s.now_playing(), "Get Lucky");
+    }
+
+    #[test]
+    fn whitespace_surrounded_by_invisible_title_falls_back_to_player() {
+        let s = MediaState {
+            title: format!("\u{200b}{}\u{200b}", " ".repeat(MAX_LABEL_CHARS + 1)),
+            player: "mpd".into(),
+            ..Default::default()
+        };
+        assert_eq!(s.now_playing(), "mpd");
     }
 
     #[test]
