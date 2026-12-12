@@ -178,6 +178,11 @@ fn required_rgb(value: &str) -> String {
 /// Parse `#rgb` or `#rrggbb` into the palette's truecolor fragment.
 pub(crate) fn parse_hex_rgb(hex: &str) -> Option<String> {
     let h = hex.trim().strip_prefix('#')?;
+    // `from_str_radix` accepts a leading `+`, so "#+12345" would otherwise
+    // pass as a six-digit color; only hex digits are part of the grammar.
+    if !h.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
     let h = match h.len() {
         3 => h.chars().flat_map(|c| [c, c]).collect::<String>(),
         6 => h.to_string(),
@@ -397,5 +402,19 @@ mod tests {
         assert_eq!(normalize_hex("#ABC"), Some("#aabbcc".into()));
         assert!(parse_hex_rgb("#12zz00").is_none());
         assert!(parse_hex_rgb("12ff00").is_none());
+    }
+
+    #[test]
+    fn hex_helpers_reject_sign_prefixed_digits() {
+        assert!(parse_hex_rgb("#+12345").is_none());
+        assert!(normalize_hex("#+fffff").is_none());
+        let mut palette = Palette::default();
+        extend_palette(&mut palette);
+        let mut theme = UserTheme::from_palette("signed", &palette);
+        theme.colors.bg0 = "#+12345".into();
+        assert!(matches!(
+            theme.validate(),
+            Err(crate::theme_user::UserThemeError::InvalidHex { .. })
+        ));
     }
 }

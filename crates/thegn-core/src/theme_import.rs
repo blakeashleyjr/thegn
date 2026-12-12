@@ -317,17 +317,47 @@ fn parse_yaml_scalar(value: &str, line: usize) -> Result<String, ThemeImportErro
     {
         return Err(yaml_error(line, "collections and code are not accepted"));
     }
+    if value.starts_with('"') || value.starts_with('\'') {
+        // A quoted scalar owns every `#` inside its quotes; only text after
+        // the closing quote can be a comment.
+        let (quoted, rest) =
+            split_quoted_scalar(value).ok_or_else(|| yaml_error(line, "invalid quoted scalar"))?;
+        if !(rest.is_empty()
+            || (rest.starts_with([' ', '\t']) && rest.trim_start().starts_with('#')))
+        {
+            return Err(yaml_error(line, "unexpected text after quoted scalar"));
+        }
+        if quoted.starts_with('"') {
+            return serde_json::from_str(quoted)
+                .map_err(|_| yaml_error(line, "invalid quoted scalar"));
+        }
+        return Ok(quoted[1..quoted.len() - 1].replace("''", "'"));
+    }
     let value = strip_yaml_comment(value);
-    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-        return serde_json::from_str(value).map_err(|_| yaml_error(line, "invalid quoted scalar"));
-    }
-    if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
-        return Ok(value[1..value.len() - 1].replace("''", "'"));
-    }
     if value.contains('\n') || value.contains('\r') {
         return Err(yaml_error(line, "multiline scalar is not accepted"));
     }
     Ok(value.to_owned())
+}
+
+/// Split a leading quoted scalar (quotes included) from the text after it.
+/// Double quotes use backslash escapes; single quotes escape as `''`.
+fn split_quoted_scalar(value: &str) -> Option<(&str, &str)> {
+    let quote = value.chars().next()?;
+    let mut chars = value.char_indices().skip(1).peekable();
+    while let Some((index, ch)) = chars.next() {
+        if quote == '"' && ch == '\\' {
+            chars.next();
+        } else if ch == quote {
+            if quote == '\'' && chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                chars.next();
+                continue;
+            }
+            let end = index + ch.len_utf8();
+            return Some((&value[..end], &value[end..]));
+        }
+    }
+    None
 }
 
 fn strip_yaml_comment(value: &str) -> &str {
@@ -580,6 +610,30 @@ mod tests {
             import_gogh(input.as_bytes()),
             Err(ThemeImportError::MissingField(field)) if field == "name"
         ));
+    }
+
+    #[test]
+    fn quoted_yaml_scalars_keep_hash_text_and_strip_trailing_comments() {
+        let input = yaml()
+            .replacen("name: \"Test Gogh\"", "name: \"Solarized #2\" # comment", 1)
+            .replacen("cursor: \"#00ffcc\"", "cursor: '#00ffcc' # caret", 1);
+        let scheme = parse_gogh(input.as_bytes()).unwrap();
+        assert_eq!(scheme.name, "Solarized #2");
+        assert_eq!(scheme.cursor, "#00ffcc");
+
+        let single = yaml().replacen("name: \"Test Gogh\"", "name: 'It''s #1'", 1);
+        assert_eq!(parse_gogh(single.as_bytes()).unwrap().name, "It's #1");
+
+        for bad in ["name: \"open #1", "name: \"a\" junk", "name: 'a'#x"] {
+            let input = yaml().replacen("name: \"Test Gogh\"", bad, 1);
+            assert!(
+                matches!(
+                    parse_gogh(input.as_bytes()),
+                    Err(ThemeImportError::InvalidYaml { .. })
+                ),
+                "{bad}"
+            );
+        }
     }
 
     fn luma(rgb: &str) -> u32 {

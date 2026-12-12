@@ -1450,6 +1450,13 @@ diagnostics.
 - **THEN** both local and remote detection classify it as mise-managed and
   include that relative path in the identity
 
+#### Scenario: A comma-separated MISE_ENV selects several profiles
+
+- **WHEN** `MISE_ENV` is `ci,staging` and the worktree contains
+  `mise.ci.toml` and `mise.staging.toml`
+- **THEN** both local and remote detection include both files in the identity,
+  so editing either one invalidates an earlier approval
+
 ### Requirement: Launch activation never waits for mise
 
 Mise detection/resolution and target probes SHALL run off the event loop and

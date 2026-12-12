@@ -132,10 +132,14 @@ if [ -d conf.d ] && [ ! -L conf.d ]; then
     emit_toolchain_file CONFIG "$file"
   done
 fi
-case "${MISE_ENV:-}" in
-  ''|*[!A-Za-z0-9_-]*) ;;
-  *) emit_toolchain_file CONFIG "mise.${MISE_ENV}.toml" ;;
-esac
+thegn_ifs=$IFS; IFS=', '; set -f
+for env in ${MISE_ENV:-}; do
+  case "$env" in
+    ''|*[!A-Za-z0-9_-]*) ;;
+    *) emit_toolchain_file CONFIG "mise.${env}.toml" ;;
+  esac
+done
+set +f; IFS=$thegn_ifs
 for file in .tool-versions .nvmrc .node-version .python-version .ruby-version .go-version .java-version; do
   emit_toolchain_file PIN "$file"
 done
@@ -1911,6 +1915,33 @@ mod tests {
         let classic = detect_from_probe("NIX_CLASSIC=1\n");
         assert!(classic.nix_classic);
         assert_eq!(classic.tier(), Tier::Nix);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_script_detects_every_comma_separated_mise_env_like_local_detection() {
+        let d = tmp("toolchain_mise_env_list");
+        for name in ["mise.ci.toml", "mise.staging.toml", "mise.other.toml"] {
+            write(&d, name, "declared");
+        }
+        let envs = "ci, staging,,../x";
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(DETECT_PROBE_SCRIPT)
+            .current_dir(&d)
+            .env("MISE_ENV", envs)
+            .output()
+            .expect("run probe");
+        assert!(output.status.success());
+        let remote = detect_from_probe(&String::from_utf8_lossy(&output.stdout));
+        let local = detect_with_mise_env(&d, Some(envs));
+        assert_eq!(
+            remote.toolchain_files.config_files(),
+            &["mise.ci.toml", "mise.staging.toml"]
+        );
+        assert_eq!(local.toolchain_files, remote.toolchain_files);
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

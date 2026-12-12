@@ -99,7 +99,14 @@ impl DetectedToolchainFiles {
             }
         }
 
-        if let Some(env) = mise_env.filter(|env| safe_env_name(env)) {
+        // mise accepts a comma-separated MISE_ENV list and loads one
+        // `mise.<env>.toml` per entry, so every entry joins the identity.
+        for env in mise_env
+            .into_iter()
+            .flat_map(|envs| envs.split(','))
+            .map(str::trim)
+            .filter(|env| safe_env_name(env))
+        {
             let relative = format!("mise.{env}.toml");
             if readable_regular_file(worktree, &relative).is_some() {
                 config_files.push(relative);
@@ -673,6 +680,21 @@ mod tests {
             DetectedToolchainFiles::detect(dir.path(), Some("ci")).config_files(),
             &["mise.ci.toml"]
         );
+    }
+
+    #[test]
+    fn comma_separated_mise_env_detects_every_profile_file() {
+        let dir = temp("env-list");
+        write(dir.path(), "mise.ci.toml", "ci");
+        write(dir.path(), "mise.staging.toml", "staging");
+        write(dir.path(), "mise.other.toml", "other");
+        let got = DetectedToolchainFiles::detect(dir.path(), Some("ci, staging,,../x"));
+        assert_eq!(got.config_files(), &["mise.ci.toml", "mise.staging.toml"]);
+
+        let identity = config_set_identity("repo/worktree", dir.path(), &got).unwrap();
+        write(dir.path(), "mise.staging.toml", "edited");
+        let edited = config_set_identity("repo/worktree", dir.path(), &got).unwrap();
+        assert_ne!(identity.hash, edited.hash);
     }
 
     #[test]
