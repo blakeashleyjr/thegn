@@ -197,8 +197,8 @@ third-party code.
 
 Inside a plugin app, your configured quit, detach, palette, and help chords
 remain available, as do the Alt tab-switch chords. Other input goes to the app.
-Text widgets stop scrolling when their content ends, table sort direction
-restarts for each selected column, and CRLF form values are normalized to LF.
+Text widgets stop scrolling when their content ends, and table sort direction
+restarts when you change the selected column.
 F2 (`plugin-app-drafts`) opens draft recovery and F3
 (`plugin-app-requests`) opens request recovery for submissions whose outcome is
 unknown. Both actions are rebindable. F2 and F3 pass through to terminal

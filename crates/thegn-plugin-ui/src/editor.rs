@@ -30,7 +30,6 @@ pub struct Editor {
 }
 impl Editor {
     pub fn new(text: String) -> Self {
-        let text = text.replace("\r\n", "\n");
         let cursor = text.len();
         Self {
             text,

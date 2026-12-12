@@ -3,7 +3,12 @@ mod editor;
 mod paint;
 pub use editor::{Editor, FIELD_BYTES};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use tg_kit::ratatui::{buffer::Buffer, layout::Rect};
+use tg_kit::ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    text::Line,
+    widgets::{Paragraph, Wrap},
+};
 use tg_kit::{InputEvent, InputResult, Key, Modifiers, Theme};
 use thegn_core::plugin_app::{
     Action, AppEvent, AppEventResult, AppView, Field, FieldKind, FormEdit, FormIdentity,
@@ -498,13 +503,21 @@ impl UiEngine {
         let mut next = BTreeMap::new();
         for w in &widgets {
             if let Widget::Text { id, text, .. } = w {
-                let viewport = self.layout.get(id).copied().unwrap_or_default();
-                let height = inner(viewport).height as usize;
-                let width = inner(viewport).width as usize;
-                let line_count = wrapped_line_count(text, width);
-                let max_scroll = line_count.saturating_sub(height);
-                let scroll = self.scroll.entry(id.clone()).or_default();
-                *scroll = (*scroll as usize).min(max_scroll) as u16;
+                if let Some(viewport) = self.layout.get(id).copied() {
+                    let viewport = inner(viewport);
+                    if viewport.width > 0 && viewport.height > 0 {
+                        let lines = text
+                            .lines()
+                            .map(|line| Line::raw(line.to_string()))
+                            .collect::<Vec<_>>();
+                        let line_count = Paragraph::new(lines)
+                            .wrap(Wrap { trim: false })
+                            .line_count(viewport.width);
+                        let max_scroll = line_count.saturating_sub(viewport.height as usize);
+                        let scroll = self.scroll.entry(id.clone()).or_default();
+                        *scroll = (*scroll as usize).min(max_scroll) as u16;
+                    }
+                }
             }
             if let Widget::Grid { id, .. } = w {
                 let rect = self.layout.get(id).copied().unwrap_or_default();
@@ -1283,34 +1296,6 @@ fn inner(area: Rect) -> Rect {
         area.width.saturating_sub(2),
         area.height.saturating_sub(2),
     )
-}
-fn wrapped_line_count(text: &str, width: usize) -> usize {
-    if width == 0 {
-        return 0;
-    }
-    text.lines()
-        .map(|line| {
-            let mut rows = 1;
-            let mut used = 0;
-            for word in line.split_inclusive(char::is_whitespace) {
-                let word_width = unicode_width::UnicodeWidthStr::width(word);
-                if word_width > width {
-                    if used > 0 {
-                        rows += 1;
-                        used = 0;
-                    }
-                    rows += (word_width - 1) / width;
-                    used = word_width % width;
-                } else if used + word_width > width {
-                    rows += 1;
-                    used = word_width;
-                } else {
-                    used += word_width;
-                }
-            }
-            rows
-        })
-        .sum()
 }
 fn field_height(f: &Field) -> u16 {
     (if f.multiline { 4 } else { 1 })

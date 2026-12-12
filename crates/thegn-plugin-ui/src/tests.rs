@@ -43,6 +43,69 @@ fn text_scroll_is_clamped_to_wrapped_content_and_can_return_to_top() {
 }
 
 #[test]
+fn text_scroll_uses_renderer_wrapping_and_never_paints_a_blank_tail() {
+    let view = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{"kind":"text","id":"text","title":"Text","text":"abcd efgh"}
+    }))
+    .unwrap();
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(view).unwrap();
+    ui.prepare(Rect::new(0, 0, 6, 3));
+    for _ in 0..20 {
+        ui.input(InputEvent::key(Key::Down));
+    }
+    ui.prepare(Rect::new(0, 0, 6, 3));
+    assert_eq!(ui.scroll.get("text"), Some(&1));
+
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    let rendered = buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains("efgh"));
+}
+
+#[test]
+fn text_scroll_survives_a_collapsed_split_hiding_the_widget() {
+    let view = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{
+            "kind":"split","id":"root","children":[
+                {"kind":"text","id":"text","title":"Text","text":"line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9"},
+                {"kind":"list","id":"other","title":"Other","items":[]}
+            ]
+        }
+    }))
+    .unwrap();
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(view).unwrap();
+    ui.prepare(Rect::new(0, 0, 40, 7));
+    ui.input(InputEvent::key(Key::PageDown));
+    ui.prepare(Rect::new(0, 0, 40, 7));
+    assert_eq!(ui.scroll.get("text"), Some(&5));
+
+    ui.input(InputEvent::key(Key::Tab));
+    ui.prepare(Rect::new(0, 0, 40, 7));
+    assert_eq!(ui.scroll.get("text"), Some(&5));
+    ui.input(InputEvent::key(Key::Tab));
+    ui.prepare(Rect::new(0, 0, 40, 7));
+
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    let rendered = buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains("line 5"));
+}
+
+#[test]
 fn table_sort_direction_resets_after_changing_columns() {
     let view = serde_json::from_value(json!({
         "state_scope":"a",
@@ -71,16 +134,6 @@ fn table_sort_direction_resets_after_changing_columns() {
         event,
         AppEvent::Sort { column, descending: true, .. } if column == "second"
     )));
-}
-
-#[test]
-fn editor_normalizes_crlf_on_construction_and_external_replacement() {
-    let mut editor = Editor::new("one\r\ntwo".into());
-    assert_eq!(editor.text(), "one\ntwo");
-    assert_eq!(editor.line_column(), (1, 3));
-    editor.replace_external("three\r\nfour".into());
-    assert_eq!(editor.text(), "three\nfour");
-    assert_eq!(editor.line_column(), (1, 4));
 }
 
 #[test]
