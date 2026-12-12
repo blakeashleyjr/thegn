@@ -917,3 +917,21 @@ a process exit.
   session
 - THEN the result reports `unknown` with a retryable exit code and does not
   claim that the process exited
+
+### Requirement: Pi lifecycle reporting extension is managed by MCP wire
+
+`thegn mcp wire` SHALL install or update a version-marked pi extension under
+the pi agent directory, including `$PI_CODING_AGENT_DIR` when set. `--remove`
+SHALL remove only an intact thegn-managed copy. A same-path user extension or
+a managed extension whose body was edited SHALL be preserved.
+
+#### Scenario: Pi extension is installed and updated
+
+- **WHEN** pi is selected by `thegn mcp wire` and its extension path is absent
+  or contains an intact older thegn-managed copy
+- **THEN** the extension is installed or updated at that path
+
+#### Scenario: A user-owned pi extension is preserved
+
+- **WHEN** the proposed extension path contains a user-owned or edited file
+- **THEN** wiring and removal leave that file unchanged

@@ -259,6 +259,7 @@ fn known_kinds() -> String {
     ADAPTERS
         .iter()
         .map(|a| a.kind)
+        .chain(std::iter::once("pi"))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -321,31 +322,150 @@ fn default_targets(
 pub fn wire(cfg: &Config, agent: Option<&str>, all: bool, remove: bool) -> Result<()> {
     let home = thegn_core::util::home();
     let env = |k: &str| -> Option<String> { std::env::var(k).ok() };
-    let targets: Vec<&Adapter> = if let Some(kind) = agent {
-        match adapter(kind) {
-            Some(a) => vec![a],
-            None => bail!("unknown agent `{kind}` — known: {}", known_kinds()),
+    let (targets, pi_target): (Vec<&Adapter>, bool) = if let Some(kind) = agent {
+        if kind.eq_ignore_ascii_case("pi") {
+            (Vec::new(), true)
+        } else {
+            match adapter(kind) {
+                Some(a) => (vec![a], false),
+                None => bail!("unknown agent `{kind}` — known: {}", known_kinds()),
+            }
         }
     } else if all {
-        ADAPTERS.iter().collect()
+        (ADAPTERS.iter().collect(), true)
     } else {
         let hits = default_targets(cfg, &home, &env);
-        if hits.is_empty() {
+        let pi_detected = cfg.agents.iter().any(|a| {
+            a.name.eq_ignore_ascii_case("pi")
+                || a.provider.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("pi"))
+        }) || home.join(".pi").is_dir()
+            || env("PI_CODING_AGENT_DIR")
+                .filter(|dir| std::path::Path::new(dir).is_absolute())
+                .is_some_and(|dir| std::path::Path::new(&dir).is_dir());
+        if hits.is_empty() && !pi_detected {
             bail!(
                 "no configured [[agents]] or installed agent matches a known adapter — \
                  pass --agent <kind> or --all (known: {})",
                 known_kinds()
             );
         }
-        hits
+        (hits, pi_detected)
     };
 
     let command = proxy_command();
+    if pi_target {
+        outln!(
+            "{}",
+            wire_pi_extension(&home, env("PI_CODING_AGENT_DIR").as_deref(), remove)
+        );
+    }
     for a in targets {
         for line in wire_target(a, &home, &env, &command, remove) {
             outln!("{line}");
         }
     }
+    Ok(())
+}
+
+const PI_EXTENSION_VERSION: &str = "1";
+const PI_EXTENSION_BODY: &str = include_str!("../../../../extensions/pi/thegn-agent-state.ts");
+const PI_EXTENSION_MARKER: &str = "// x-thegn-managed: version=";
+
+fn pi_extension_content() -> String {
+    use sha2::Digest as _;
+
+    let digest = sha2::Sha256::digest(PI_EXTENSION_BODY.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!(
+        "{PI_EXTENSION_MARKER}{PI_EXTENSION_VERSION} sha256={digest}\n{PI_EXTENSION_BODY}"
+    )
+}
+
+/// Install/update or remove the managed pi extension. A user edit invalidates
+/// the recorded body digest, so thegn leaves that file alone.
+fn wire_pi_extension(
+    home: &std::path::Path,
+    pi_home: Option<&str>,
+    remove: bool,
+) -> String {
+    use sha2::Digest as _;
+
+    let path = pi_home
+        .filter(|dir| std::path::Path::new(dir).is_absolute())
+        .map(|dir| std::path::Path::new(dir).join("agent/extensions/thegn-agent-state.ts"))
+        .unwrap_or_else(|| home.join(".pi/agent/extensions/thegn-agent-state.ts"));
+    let current = match std::fs::read_to_string(&path) {
+        Ok(body) => Some(body),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return format!(
+                "pi extension: skipped — cannot read {}: {error}",
+                path.display()
+            );
+        }
+    };
+    let Some(current) = current else {
+        if remove {
+            return format!("pi extension: nothing to remove ({})", path.display());
+        }
+        return match write_pi_extension(&path, &pi_extension_content()) {
+            Ok(()) => format!("pi extension: installed ({})", path.display()),
+            Err(error) => format!("pi extension: skipped — {error}"),
+        };
+    };
+
+    let Some((header, body)) = current.split_once('\n') else {
+        return format!(
+            "pi extension: skipped — user-owned file preserved ({})",
+            path.display()
+        );
+    };
+    let Some(recorded) = header.strip_prefix(PI_EXTENSION_MARKER) else {
+        return format!(
+            "pi extension: skipped — user-owned file preserved ({})",
+            path.display()
+        );
+    };
+    let Some((_, expected_digest)) = recorded.split_once(" sha256=") else {
+        return format!(
+            "pi extension: skipped — invalid thegn marker ({})",
+            path.display()
+        );
+    };
+    let actual_digest = sha2::Sha256::digest(body.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if actual_digest != expected_digest {
+        return format!("pi extension: skipped — edited file preserved ({})", path.display());
+    }
+    if remove {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => format!("pi extension: removed ({})", path.display()),
+            Err(error) => format!(
+                "pi extension: skipped — cannot remove {}: {error}",
+                path.display()
+            ),
+        };
+    }
+    let desired = pi_extension_content();
+    if current == desired {
+        format!("pi extension: unchanged ({})", path.display())
+    } else {
+        match write_pi_extension(&path, &desired) {
+            Ok(()) => format!("pi extension: updated ({})", path.display()),
+            Err(error) => format!("pi extension: skipped — {error}"),
+        }
+    }
+}
+
+fn write_pi_extension(path: &std::path::Path, contents: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, contents)?;
     Ok(())
 }
 
@@ -727,6 +847,38 @@ mod wire_tests {
             settings_path(claude, home, &relocated),
             PathBuf::from("/home/u/.claude.json")
         );
+    }
+
+    #[test]
+    fn pi_extension_install_update_remove_and_user_ownership() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".pi/agent/extensions/thegn-agent-state.ts");
+
+        assert!(wire_pi_extension(tmp.path(), None, false).contains("installed"));
+        let installed = std::fs::read_to_string(&path).unwrap();
+        assert!(installed.starts_with(PI_EXTENSION_MARKER));
+        assert!(wire_pi_extension(tmp.path(), None, false).contains("unchanged"));
+
+        // A prior version with an intact owned body is eligible for update.
+        let previous = installed.replacen(
+            &format!("{PI_EXTENSION_MARKER}{PI_EXTENSION_VERSION}"),
+            &format!("{PI_EXTENSION_MARKER}0"),
+            1,
+        );
+        std::fs::write(&path, previous).unwrap();
+        assert!(wire_pi_extension(tmp.path(), None, false).contains("updated"));
+
+        let edited = format!("{}\n// user edit\n", std::fs::read_to_string(&path).unwrap());
+        std::fs::write(&path, &edited).unwrap();
+        assert!(wire_pi_extension(tmp.path(), None, false).contains("edited file preserved"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        assert!(wire_pi_extension(tmp.path(), None, true).contains("edited file preserved"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+
+        std::fs::write(&path, installed).unwrap();
+        assert!(wire_pi_extension(tmp.path(), None, true).contains("removed"));
+        assert!(!path.exists());
+        assert!(wire_pi_extension(tmp.path(), None, true).contains("nothing to remove"));
     }
 
     #[test]
