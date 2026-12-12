@@ -497,6 +497,15 @@ impl UiEngine {
         let mut intents = Vec::new();
         let mut next = BTreeMap::new();
         for w in &widgets {
+            if let Widget::Text { id, text, .. } = w {
+                let viewport = self.layout.get(id).copied().unwrap_or_default();
+                let height = inner(viewport).height as usize;
+                let width = inner(viewport).width as usize;
+                let line_count = wrapped_line_count(text, width);
+                let max_scroll = line_count.saturating_sub(height);
+                let scroll = self.scroll.entry(id.clone()).or_default();
+                *scroll = (*scroll as usize).min(max_scroll) as u16;
+            }
             if let Widget::Grid { id, .. } = w {
                 let rect = self.layout.get(id).copied().unwrap_or_default();
                 let size = (rect.width, rect.height);
@@ -937,11 +946,15 @@ impl UiEngine {
                 } else if let Widget::Table { columns, .. } = &w
                     && !columns.is_empty()
                 {
-                    state.column = if key == Key::Right {
+                    let column = if key == Key::Right {
                         (state.column + 1) % columns.len()
                     } else {
                         (state.column + columns.len() - 1) % columns.len()
                     };
+                    if column != state.column {
+                        state.column = column;
+                        state.descending = false;
+                    }
                 }
             }
             Key::Char('s') => {
@@ -1270,6 +1283,34 @@ fn inner(area: Rect) -> Rect {
         area.width.saturating_sub(2),
         area.height.saturating_sub(2),
     )
+}
+fn wrapped_line_count(text: &str, width: usize) -> usize {
+    if width == 0 {
+        return 0;
+    }
+    text.lines()
+        .map(|line| {
+            let mut rows = 1;
+            let mut used = 0;
+            for word in line.split_inclusive(char::is_whitespace) {
+                let word_width = unicode_width::UnicodeWidthStr::width(word);
+                if word_width > width {
+                    if used > 0 {
+                        rows += 1;
+                        used = 0;
+                    }
+                    rows += (word_width - 1) / width;
+                    used = word_width % width;
+                } else if used + word_width > width {
+                    rows += 1;
+                    used = word_width;
+                } else {
+                    used += word_width;
+                }
+            }
+            rows
+        })
+        .sum()
 }
 fn field_height(f: &Field) -> u16 {
     (if f.multiline { 4 } else { 1 })

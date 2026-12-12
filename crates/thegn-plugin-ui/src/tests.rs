@@ -24,6 +24,66 @@ fn value(ui: &UiEngine, scope: &str, instance: &str) -> String {
 }
 
 #[test]
+fn text_scroll_is_clamped_to_wrapped_content_and_can_return_to_top() {
+    let view = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{"kind":"text","id":"text","title":"Text","text":"abcdefghijklmnopqrstuvwxyz123456"}
+    }))
+    .unwrap();
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(view).unwrap();
+    ui.prepare(Rect::new(0, 0, 10, 5));
+    for _ in 0..100 {
+        ui.input(InputEvent::key(Key::Down));
+    }
+    assert_eq!(ui.scroll.get("text"), Some(&1));
+    ui.input(InputEvent::key(Key::Up));
+    assert_eq!(ui.scroll.get("text"), Some(&0));
+}
+
+#[test]
+fn table_sort_direction_resets_after_changing_columns() {
+    let view = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{
+            "kind":"table","id":"table","title":"Table",
+            "columns":[
+                {"id":"first","label":"First","sortable":true},
+                {"id":"second","label":"Second","sortable":true}
+            ],
+            "rows":[{"id":"row","cells":["a","b"]}]
+        }
+    }))
+    .unwrap();
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(view).unwrap();
+    ui.prepare(Rect::new(0, 0, 30, 8));
+    let first_sort = ui.input(InputEvent::key(Key::Char('s')));
+    assert!(first_sort.intents.iter().any(|event| matches!(
+        event,
+        AppEvent::Sort { column, descending: true, .. } if column == "first"
+    )));
+    ui.input(InputEvent::key(Key::Right));
+    let second_sort = ui.input(InputEvent::key(Key::Char('s')));
+    assert!(second_sort.intents.iter().any(|event| matches!(
+        event,
+        AppEvent::Sort { column, descending: true, .. } if column == "second"
+    )));
+}
+
+#[test]
+fn editor_normalizes_crlf_on_construction_and_external_replacement() {
+    let mut editor = Editor::new("one\r\ntwo".into());
+    assert_eq!(editor.text(), "one\ntwo");
+    assert_eq!(editor.line_column(), (1, 3));
+    editor.replace_external("three\r\nfour".into());
+    assert_eq!(editor.text(), "three\nfour");
+    assert_eq!(editor.line_column(), (1, 4));
+}
+
+#[test]
 fn f2_is_not_interpreted_by_the_engine() {
     let mut ui = ui(form("a", "1", "base"));
     ui.input(InputEvent::key(Key::Function(2)));
