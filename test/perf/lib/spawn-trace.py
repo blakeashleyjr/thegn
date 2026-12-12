@@ -270,6 +270,10 @@ def parse_traces(
 ) -> dict:
     counted = Counter()
     excluded = Counter()
+    minute_counts: list[int] | None = None
+    minute_count = round((end - start) / 60)
+    if minute_count > 0 and abs((end - start) - minute_count * 60) < 1:
+        minute_counts = [0] * minute_count
     groups: dict[str, dict] = {}
     total_execs = 0
     for path in paths:
@@ -301,8 +305,11 @@ def parse_traces(
             if not skip and pane_shell is not None and argv[0] == pane_shell and parent.get(pid):
                 panes.add(pid)
                 skip = True
-            if start <= stamp <= end:
+            if start <= stamp < end:
                 (excluded if skip else counted)[label_of(argv)] += 1
+                if not skip and minute_counts is not None and stamp < end:
+                    minute = min(int((stamp - start) // 60), len(minute_counts) - 1)
+                    minute_counts[minute] += 1
                 if full_argv:
                     forker = parent.get(pid, 0)
                     owner = tgid.get(forker, forker)
@@ -339,7 +346,7 @@ def parse_traces(
                 for label, group in sorted(groups.items(), key=lambda item: (-item[1]["count"], item[0]))
             ],
         }
-    return {
+    result = {
         "status": "measured",
         "method": "strace",
         "count": sum(counted.values()),
@@ -347,6 +354,9 @@ def parse_traces(
         "offenders": listing(counted),
         "excluded": listing(excluded),
     }
+    if minute_counts is not None:
+        result["per_minute"] = minute_counts
+    return result
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -519,6 +529,14 @@ def self_test() -> None:
         # window boundary
         trace.write_text('90 19.999999 execve("/bin/true", ["true"], 0x1) = 0\n', encoding="utf-8")
         assert parse_traces([trace], 20.0, 30.0)["count"] == 0
+        cases += 1
+        trace.write_text(
+            '90 100.0 execve("/bin/true", ["true"], 0x1) = 0\n'
+            '90 160.0 execve("/bin/true", ["true"], 0x1) = 0\n'
+            '90 400.0 execve("/bin/true", ["true"], 0x1) = 0\n', encoding="utf-8"
+        )
+        minutes = parse_traces([trace], 100.0, 400.0)
+        assert minutes["per_minute"] == [1, 1, 0, 0, 0], minutes
         cases += 1
         # unclassifiable input fails closed
         for bad in ("", "not a strace event\n", '5 1.0 execve("/bin/a", ["a"\n',

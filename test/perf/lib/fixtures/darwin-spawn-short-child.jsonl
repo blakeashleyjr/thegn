@@ -1,0 +1,4 @@
+{"kind":"collector","status":"started","observed_at":99.0}
+{"observed_at":101.0,"event":{"process":{"audit_token":{"pid":11}},"event":{"exec":{"target":{"audit_token":{"pid":11},"parent_audit_token":{"pid":10}}}}}}
+{"observed_at":102.0,"event":{"process":{"audit_token":{"pid":12}},"event":{"exec":{"target":{"audit_token":{"pid":12},"parent_audit_token":{"pid":11}}}}}}
+{"kind":"collector","status":"stopped","observed_at":401.0}

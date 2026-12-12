@@ -205,7 +205,7 @@ final values; THE-667 must not silently turn a proposal into a claim of achievem
 | Soak: peak threads                        | ≤64                                                                                                         | Gate (`bench-soak`, `cpu-sample.sh`).                                                                                                                         |
 | Soak: resident memory                     | Unset until the first measured 1/8/32/64 sweep fixes it (see [Resident memory](#resident-memory-the-2664))  | Gate (`bench-soak`, `--rss-ceiling`); deliberately not invented before a measurement.                                                                         |
 | Soak: read syscalls                       | ≤5,000/sec                                                                                                  | Gate (`bench-soak`, `cpu-sample.sh`); fixed ceiling applies to procfs scenarios.                                                                              |
-| Soak: idle process starts                 | 0 during the idle window                                                                                    | Gate (`bench-soak`, Linux `strace` axis; macOS reports unsupported).                                                                                          |
+| Soak: idle process starts                 | 0 in every measured minute                                                                                  | Gate (`cpu-sample.sh`; Linux `strace`, Darwin Endpoint Security `eslogger`). Missing collector evidence fails closed.                                           |
 | Input cohort → frame submission           | p95 ≤16 ms; p99 ≤50 ms                                                                                      | Proposed. The p95 aligns with one frame budget; p99 allows scheduling and batching tail while remaining user-visible.                                         |
 | Input cohort → successful sink completion | p95 ≤50 ms; p99 ≤100 ms                                                                                     | Proposed. Allows writer/terminal buffering beyond submission while bounding a slow tail; physical paint remains excluded.                                     |
 | Tab-switch completion                     | p95 ≤100 ms; p99 ≤250 ms                                                                                    | Proposed. Keeps ordinary changes responsive and bounds contention tails; freshness must also pass correctness checks.                                         |
@@ -238,6 +238,31 @@ just bench-soak
 just bench-soak-daemon
 just bench-micro
 ```
+
+For the five-minute native idle receipt on either supported OS, build that
+commit's release binary and run:
+
+```sh
+TG_PERF_KEEP_TRACE=1 TG_PERF_KEEP_DIR="test/perf/results/<git-sha>/<os>-<arch>/trace" \
+  just bench-idle-5m 8 <rss-ceiling-kb> > idle.json 2> idle.log
+```
+
+Save stdout as the JSON receipt and stderr as the run log; keep the values
+together under `test/perf/results/<git-sha>/<os>-<arch>/`. On Linux the harness
+uses the existing `strace` exec trace and `TG_PERF_KEEP_TRACE` preserves it in
+the specified `trace` directory.
+On macOS it uses `/usr/bin/eslogger exec` and requires
+`sudo -v` to have cached authorization plus Full Disk Access for the terminal
+running the harness. If Endpoint Security is unavailable or denied, the recipe
+fails with `spawn_rate.status=failed`; it cannot report an unmeasured zero.
+
+Each receipt must match on `git_sha`, `os`, `worktrees`, `window_ms` (300000),
+and `settle_used_ms` before it supports launch copy. Preserve the full JSON,
+including `spawn_rate.method`, `spawn_rate.count`, `spawn_rate.per_minute`,
+`host_tag`, `rss_host_kb`, `rss_daemon_kb`, and `darwin_resources`. Linux's
+`per_minute` counts all traced benchmark process trees together; a zero in every
+minute therefore gates both host and daemon. Darwin reports host and daemon
+minute arrays separately. Both arrays must contain five zeroes.
 
 For the release first-frame comparison, `just bench` runs hyperfine with warmups and
 isolated `XDG_STATE_HOME`, including cold-state and warm-state launch recipes. Preserve

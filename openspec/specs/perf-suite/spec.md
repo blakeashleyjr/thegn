@@ -281,7 +281,13 @@ RSS sample is unavailable, enforce the fixed 0.12-core CPU ceiling and the
 caller-provided RSS ceiling, and emit exactly one JSON result on stdout even
 when a ceiling is exceeded. The existing shorter idle recipe SHALL remain
 available to its current callers. Darwin CPU output SHALL require the target in
-both `top` samples and use the second sample for the measured interval.
+both `top` samples and use the second sample for the measured interval. The
+five-minute recipe SHALL count host and daemon child execs in each of the five
+settled minutes. Linux SHALL retain the `strace` trace; Darwin SHALL use
+Endpoint Security exec events so short-lived children are observed. Every
+minute SHALL have zero launches across the measured process trees. Darwin SHALL
+report host and daemon minute arrays separately. Missing or unavailable
+collector evidence SHALL fail the run instead of passing as zero.
 
 #### Scenario: Five-minute idle result respects its configured fixture
 
@@ -292,6 +298,10 @@ both `top` samples and use the second sample for the measured interval.
 - **AND** stdout contains one JSON result for that window
 - **AND** missing required samples, a missing Darwin end sample, or an exceeded
   ceiling fails the recipe while preserving the one JSON result
+- **AND** spawn counts report zero launches in each of the five minutes
+- **AND** Darwin reports separate host and daemon minute arrays
+- **AND** missing spawn collector evidence fails the recipe while preserving
+  the one JSON result
 
 ### Requirement: Idle event-loop expiry uses the shared deadline
 
