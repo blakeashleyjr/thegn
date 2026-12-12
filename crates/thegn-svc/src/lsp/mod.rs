@@ -927,6 +927,9 @@ pub fn preflight_json(input: &[u8]) -> Result<(), &'static str> {
 pub struct Envelope {
     pub id: Option<i64>,
     pub publishes_diagnostics: bool,
+    /// Whether the body carries a top-level string `method`, i.e. it is a
+    /// server request or notification rather than a response to us.
+    pub has_method: bool,
     pub params_uri: Option<(usize, usize)>,
 }
 
@@ -982,6 +985,7 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
                     // (and, for some encoders, default) escape for `/`, so
                     // both comparisons tolerate it.
                     if key_is(key, 1, b"method") {
+                        env.has_method = true;
                         env.publishes_diagnostics |=
                             json_str_eq(&input[start..end], b"textDocument/publishDiagnostics");
                     } else if in_params
@@ -3048,7 +3052,10 @@ fn reader_loop(reader: Box<dyn Read + Send>, ctx: ReaderContext) {
 /// linear, allocation-free scan.
 fn reject_unparsed(ctx: &ReaderContext, body: &[u8], reason: &str) {
     let env = scan_envelope(body);
-    if let Some(id) = env.id
+    // A server request carries its own id space: an over-budget one must not
+    // fail our unrelated request that happens to share its integer id.
+    if !env.has_method
+        && let Some(id) = env.id
         && let Some(tx) = ctx.pending.lock().unwrap().remove(&id)
     {
         let _ = tx.send(Err(LspError::Bounded(format!(
@@ -3071,18 +3078,52 @@ fn reject_unparsed(ctx: &ReaderContext, body: &[u8], reason: &str) {
     }
 }
 
+/// Reply to a server→client request so the server doesn't stall.
+fn reply_to_server_request(ctx: &ReaderContext, id: &Value, method: &str, msg: &Value) {
+    let result = match method {
+        // `workspace/configuration` expects one entry per requested item.
+        "workspace/configuration" => {
+            let n = msg
+                .get("params")
+                .and_then(|p| p.get("items"))
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            Value::Array(vec![Value::Null; n])
+        }
+        _ => Value::Null,
+    };
+    let body = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+    if let Some(writer) = ctx.writer.upgrade() {
+        if let Err(error) = enqueue_body(&writer, &ctx.queued_bytes, &body, None) {
+            tracing::debug!(target: "thegn::lsp", %error, "dropping server request reply because outbound queue is full");
+        }
+    } else {
+        tracing::debug!(target: "thegn::lsp", "dropping server request reply because client writer is closed");
+    }
+}
+
 fn dispatch(msg: &Value, ctx: &ReaderContext) {
     let (pending, diag_tx, root) = (&ctx.pending, &ctx.diag_tx, &ctx.root);
     let (server_identity, generation, sequence) =
         (ctx.server_identity.as_str(), ctx.generation, &ctx.sequence);
-    let id = msg.get("id").and_then(Value::as_i64);
+    let raw_id = msg.get("id").filter(|id| id.is_number() || id.is_string());
+    let id = raw_id.and_then(Value::as_i64);
     let method = msg.get("method").and_then(Value::as_str);
+
+    // Server→client requests may use string ids (JSON-RPC 2.0): answer them
+    // with the id echoed verbatim so the server does not stall waiting.
+    if let (Some(request_id), Some(method)) = (raw_id, method) {
+        reply_to_server_request(ctx, request_id, method, msg);
+        return;
+    }
 
     match (id, method) {
         // Response to one of our requests.
         (Some(id), None) => {
             if let Some(tx) = pending.lock().unwrap().remove(&id) {
-                let payload = if let Some(err) = msg.get("error") {
+                // `"error": null` alongside a result is not an error.
+                let payload = if let Some(err) = msg.get("error").filter(|err| !err.is_null()) {
                     if err
                         .get("message")
                         .and_then(Value::as_str)
@@ -3098,30 +3139,6 @@ fn dispatch(msg: &Value, ctx: &ReaderContext) {
                     Ok(msg.get("result").cloned().unwrap_or(Value::Null))
                 };
                 let _ = tx.send(payload); // best-effort: requester may have timed out
-            }
-        }
-        // Server→client request: reply so the server doesn't stall.
-        (Some(id), Some(method)) => {
-            let result = match method {
-                // `workspace/configuration` expects one entry per requested item.
-                "workspace/configuration" => {
-                    let n = msg
-                        .get("params")
-                        .and_then(|p| p.get("items"))
-                        .and_then(Value::as_array)
-                        .map(|a| a.len())
-                        .unwrap_or(0);
-                    Value::Array(vec![Value::Null; n])
-                }
-                _ => Value::Null,
-            };
-            let body = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
-            if let Some(writer) = ctx.writer.upgrade() {
-                if let Err(error) = enqueue_body(&writer, &ctx.queued_bytes, &body, None) {
-                    tracing::debug!(target: "thegn::lsp", %error, "dropping server request reply because outbound queue is full");
-                }
-            } else {
-                tracing::debug!(target: "thegn::lsp", "dropping server request reply because client writer is closed");
             }
         }
         // Notification.
@@ -5777,5 +5794,82 @@ mod tests {
         ));
         assert!(client.pending.lock().unwrap().is_empty());
         drop(server_writer);
+    }
+
+    /// Run `wire` through a reader whose writer captures replies; returns the
+    /// captured outbound bytes once the writer thread has drained.
+    fn run_reader_capturing(pending: Pending, wire: Vec<u8>) -> Vec<u8> {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let stdin: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(CapturingWriter(captured.clone()))));
+        let (diag_tx, _diag_rx) = diagnostics_channel();
+        diag_tx.register(Path::new("/fixture"), "fixture").unwrap();
+        let ctx = fixture_ctx(pending, diag_tx, stdin);
+        let queued = ctx.queued_bytes.clone();
+        reader_loop(Box::new(std::io::Cursor::new(wire)), ctx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while queued.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        captured.lock().unwrap().clone()
+    }
+
+    fn decode_frames(mut bytes: &[u8]) -> Vec<Value> {
+        let mut out = Vec::new();
+        while !bytes.is_empty() {
+            let text = std::str::from_utf8(bytes).unwrap();
+            let header_end = text.find("\r\n\r\n").unwrap();
+            let len: usize = text[..header_end]
+                .strip_prefix("Content-Length: ")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let body = &bytes[header_end + 4..header_end + 4 + len];
+            out.push(serde_json::from_slice(body).unwrap());
+            bytes = &bytes[header_end + 4 + len..];
+        }
+        out
+    }
+
+    #[test]
+    fn server_request_with_string_id_is_answered_with_that_id() {
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let wire = framing::encode(
+            r#"{"jsonrpc":"2.0","id":"cfg-1","method":"workspace/configuration","params":{"items":[{},{}]}}"#,
+        );
+        let replies = decode_frames(&run_reader_capturing(pending, wire));
+        assert_eq!(
+            replies,
+            vec![json!({"jsonrpc": "2.0", "id": "cfg-1", "result": [null, null]})]
+        );
+    }
+
+    #[test]
+    fn response_with_null_error_member_resolves_its_result() {
+        let (tx, rx) = mpsc::channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(7, tx)])));
+        let wire = framing::encode(r#"{"jsonrpc":"2.0","id":7,"result":"ok","error":null}"#);
+        run_reader_capturing(pending, wire);
+        assert_eq!(rx.try_recv().unwrap(), Ok(json!("ok")));
+    }
+
+    #[test]
+    fn over_budget_server_request_does_not_fail_our_request_with_the_same_id() {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"workspace/configuration","params":{{"x":"{}"}}}}"#,
+            "x".repeat(limits::MAX_JSON_STRING_BYTES + 1)
+        );
+        assert!(preflight_json(body.as_bytes()).is_err());
+        let env = scan_envelope(body.as_bytes());
+        assert_eq!(env.id, Some(3));
+        assert!(env.has_method);
+        let (tx, rx) = mpsc::channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(3, tx)])));
+        let mut wire = framing::encode(&body);
+        wire.extend(framing::encode(
+            r#"{"jsonrpc":"2.0","id":3,"result":"real"}"#,
+        ));
+        run_reader_capturing(pending, wire);
+        assert_eq!(rx.try_recv().unwrap(), Ok(json!("real")));
     }
 }
