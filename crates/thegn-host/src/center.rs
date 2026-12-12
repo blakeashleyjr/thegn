@@ -571,6 +571,19 @@ impl CenterTree {
                                     i.checked_sub(1)
                                 };
                                 if let Some(j) = neighbour {
+                                    // A restored pane_tree row split with two
+                                    // zero-weight leaves can render 50/50 in 100
+                                    // columns (named layouts replace nonpositive
+                                    // weights on import). Seed equal weights before
+                                    // the first resize reaches that split.
+                                    if children
+                                        .iter()
+                                        .all(|branch| branch.weight.max(0.0) == 0.0)
+                                    {
+                                        for branch in children.iter_mut() {
+                                            branch.weight = 1.0;
+                                        }
+                                    }
                                     let changed = shift_pair(children, i, j, step);
                                     return WalkResize::Done { changed };
                                 }
@@ -1662,6 +1675,23 @@ mod tests {
         assert_eq!(l[0].1.cols, 50, "{l:?}");
         assert_eq!(l[1].1.cols, 50, "{l:?}");
         assert_eq!(l[1].1.x, 50);
+    }
+
+    #[test]
+    fn resizing_restored_zero_weight_split_initializes_equal_weights() {
+        // session::Tab::from_row restores persisted pane_tree values directly;
+        // named-layout import already replaces nonpositive weights.
+        let mut t: CenterTree = serde_json::from_str(
+            r#"{"Split":{"dir":"Row","children":[{"weight":0.0,"child":{"Leaf":1}},
+              {"weight":0.0,"child":{"Leaf":2}}]}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(t.resize(1, Move::Right, RESIZE_STEP), ResizeOutcome::Resized);
+        let l = t.layout(full());
+        assert_eq!(l[0].1.cols, 56, "{l:?}");
+        assert_eq!(l[1].1.cols, 44, "{l:?}");
+        assert_eq!(l[1].1.x, 56);
     }
 
     #[test]
