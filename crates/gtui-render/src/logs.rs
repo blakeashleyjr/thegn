@@ -7,8 +7,9 @@ pub struct LogsRenderer;
 
 impl LogsRenderer {
     /// Build the logs widget for a panel `rows` tall and `width` wide. Frames
-    /// carry log lines in ascending time order, so the panel shows the newest
-    /// lines that fit inside the border (oldest of them on top, like `tail`).
+    /// carry log lines sorted in ascending time order, so the panel shows the
+    /// newest lines that fit inside the border (oldest of them on top, like
+    /// `tail`).
     /// Only those lines can ever be visible (no scroll state), so only those
     /// are built; each borrows from `frame` and is clipped to the width budget.
     pub fn render<'a>(
@@ -110,7 +111,7 @@ mod tests {
     fn viewport_output_matches_full_materialisation() {
         let long = "x".repeat(5000);
         let mut vals: Vec<String> = (0..500).map(|i| format!("line {i} 日本語")).collect();
-        vals[3] = long;
+        vals[499] = long;
         let frame = Frame::new(vec![Field::new_str("l", vals)]);
         for (w, h) in [(40u16, 10u16), (7, 3), (80, 24), (2, 2)] {
             let area = Rect::new(0, 0, w, h);

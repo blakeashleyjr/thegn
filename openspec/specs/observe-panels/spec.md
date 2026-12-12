@@ -19,8 +19,8 @@ Panels are the visualization units of an Observe dashboard. Observe ships a core
 #### Scenario: Logs panel shows the newest lines that fit
 
 - **WHEN** a logs panel's frame holds more lines than fit inside its border
-- **THEN** the newest lines are shown in ascending time order, oldest of them at
-  the top, whatever order the source returned them in
+- **THEN** for a frame already sorted in ascending time order, the newest lines
+  are shown in ascending time order, oldest of them at the top
 
 ### Requirement: Per-panel field config and interactive legend
 

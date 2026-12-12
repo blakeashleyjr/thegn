@@ -26,15 +26,24 @@ struct PromResult {
     value: Option<PromValueTuple>,
     /// Native-histogram samples (`[ts, {count, sum, buckets}]`). Only their
     /// presence matters: they have no single float value to plot.
-    histograms: Option<serde_json::Value>,
-    histogram: Option<serde_json::Value>,
+    histograms: Option<Vec<PromHistogramTuple>>,
+    histogram: Option<PromHistogramTuple>,
 }
 
 /// One `[ts, value]` sample. The value is a string for float samples and an
 /// object for native-histogram samples, which are skipped rather than
 /// failing the whole response.
 #[derive(Deserialize, Debug)]
-struct PromValueTuple(f64, serde_json::Value);
+struct PromValueTuple(f64, PromSampleValue);
+
+#[derive(Deserialize, Debug)]
+#[serde(untagged)]
+enum PromSampleValue {
+    Float(String),
+    Histogram(serde_json::Map<String, serde_json::Value>),
+}
+
+type PromHistogramTuple = (f64, serde_json::Map<String, serde_json::Value>);
 
 /// Parse a Prometheus vector or matrix response. Unparseable sample values are
 /// retained as NaN so renderers show a gap at that sample instead of silently
@@ -82,8 +91,13 @@ pub fn parse_prometheus_response(json: &str) -> Result<Vec<Frame>, QueryError> {
             "matrix" => item.values.iter().flatten().collect(),
             _ => item.value.iter().collect(),
         };
-        let float_samples = samples.iter().any(|sample| sample.1.is_string());
-        let histogram_samples = histograms || samples.iter().any(|sample| !sample.1.is_string());
+        let float_samples = samples
+            .iter()
+            .any(|sample| matches!(&sample.1, PromSampleValue::Float(_)));
+        let histogram_samples = histograms
+            || samples
+                .iter()
+                .any(|sample| matches!(&sample.1, PromSampleValue::Histogram(_)));
         // A series made only of native-histogram samples has nothing to plot.
         if float_samples || !histogram_samples {
             parsed.push(item);
@@ -109,9 +123,13 @@ pub fn parse_prometheus_response(json: &str) -> Result<Vec<Frame>, QueryError> {
         let mut times = Vec::with_capacity(samples.len());
         let mut values = Vec::with_capacity(samples.len());
         for PromValueTuple(time, value) in samples {
-            let serde_json::Value::String(value) = value else {
-                // Native-histogram sample: no float value, skip it.
-                continue;
+            let value = match value {
+                PromSampleValue::Float(value) => value,
+                PromSampleValue::Histogram(histogram) => {
+                    // Native-histogram sample: no float value, skip it.
+                    drop(histogram);
+                    continue;
+                }
             };
             times.push(time);
             values.push(value.parse::<f64>().unwrap_or(f64::NAN));
@@ -328,6 +346,19 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].fields[1].name, "up");
         assert_eq!(frames[0].fields[1].floats(), &[1.0]);
+    }
+
+    #[test]
+    fn malformed_histogram_sample_shapes_are_syntax_errors() {
+        for json in [
+            r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"up"},"value":[1,null]}]}}"#,
+            r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"up"},"histogram":true}]}}"#,
+        ] {
+            assert!(matches!(
+                parse_prometheus_response(json),
+                Err(QueryError::Syntax(_))
+            ));
+        }
     }
 
     #[test]
