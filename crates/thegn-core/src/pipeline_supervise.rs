@@ -460,7 +460,19 @@ fn plan_one(
         return hold(row, "the row's stage is not in the configured chart");
     };
 
-    // 5. Validation: is anything still owed for the lane's CURRENT tip?
+    // 5. A row whose next stage was already dispatched has handed the lane
+    //    on. Several rows of one lane share a worktree, so the child's commits
+    //    move this row's tip too: re-validating here would run tasks in a
+    //    worktree the child's worker may still be writing, and blame this row
+    //    for the child's in-progress tree. Checked before validation for that
+    //    reason, not merely before advancing.
+    if let Some(next_name) = stage.next_name()
+        && lane.child_stages.iter().any(|c| c == next_name)
+    {
+        return hold(row, "the next stage has already been dispatched");
+    }
+
+    // 6. Validation: is anything still owed for the lane's CURRENT tip?
     if sup.validate_on_exit {
         match validation_state(lane, stage.validate_tasks().as_slice()) {
             ValidationState::Owed(tasks) => {
@@ -486,7 +498,7 @@ fn plan_one(
         }
     }
 
-    // 6. Where does this lane go next?
+    // 7. Where does this lane go next?
     match stage.next_name() {
         Some(next_name) => {
             let Some(next) = pipeline.stage(next_name) else {
@@ -497,9 +509,6 @@ fn plan_one(
                     },
                 };
             };
-            if lane.child_stages.iter().any(|c| c == next_name) {
-                return hold(row, "the next stage has already been dispatched");
-            }
             if lane.status != AgentDispatchStatus::Done {
                 return hold(row, "the stage is not closed yet, so nothing follows it");
             }
@@ -640,8 +649,15 @@ fn check(
             // establishes nothing, so a lane whose tests never ran must not
             // advance as though they had. Delegating to `validation_state`
             // keeps both rules defined in exactly one place.
+            //
+            // And a stage that declares NO tasks has validated nothing: the
+            // vacuous `AllGreen` must not satisfy a gate that asks for a
+            // passing result (config validation refuses that chart, but a
+            // config can be loaded without an explicit validate pass, and the
+            // spec says such a lane does not move).
             Requirement::ValidationGreen => {
-                matches!(validation_state(lane, declared), ValidationState::AllGreen)
+                !declared.is_empty()
+                    && matches!(validation_state(lane, declared), ValidationState::AllGreen)
             }
             Requirement::Approval => lane_state_for(
                 lane.approval.as_ref(),
@@ -1459,5 +1475,51 @@ mod tests {
         }
         // Exactly one reason is a request for judgement.
         assert_eq!(reasons.iter().filter(|r| r.wants_primary()).count(), 1);
+    }
+
+    // --- HUNT-core-74 regressions --------------------------------------------
+
+    #[test]
+    fn validation_green_is_not_met_by_a_stage_that_declares_no_tasks() {
+        // `code` validates nothing, `review` asks for a passing result. The
+        // vacuous AllGreen must not authorize the advance as `validation:green`.
+        let code = stage("code", Some("review"));
+        let mut review = stage("review", None);
+        review.requires = vec!["validation:green".into()];
+        let chart = Pipeline {
+            stages: vec![code, review],
+            ..Default::default()
+        };
+        for validate_on_exit in [true, false] {
+            let s = Supervisor {
+                validate_on_exit,
+                ..sup()
+            };
+            let action = plan(&[lane("code")], &chart, &s, NOW).pop().unwrap();
+            assert!(
+                !action.is_mutating(),
+                "validate_on_exit={validate_on_exit}: nothing was validated, yet {action:?}"
+            );
+            assert_eq!(action.token(), "escalate", "{action:?}");
+        }
+    }
+
+    #[test]
+    fn an_advanced_row_is_not_revalidated_when_the_shared_lane_moves() {
+        // The child stage shares this row's worktree and has committed, so the
+        // tip moved past the parent's green record. The parent has handed the
+        // lane on: it must not run tasks in the child's live worktree.
+        let mut l = lane("code");
+        l.validations = vec![green("nextest", OLD)];
+        l.child_stages = vec!["review".into()];
+        let action = one(l);
+        assert_eq!(action.token(), "hold", "{action:?}");
+        assert!(matches!(
+            action,
+            SuperviseAction::Hold {
+                why: "the next stage has already been dispatched",
+                ..
+            }
+        ));
     }
 }

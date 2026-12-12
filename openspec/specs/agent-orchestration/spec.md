@@ -511,6 +511,13 @@ requirement.
   result is an environment failure
 - **THEN** the transition is refused, because "not a failure" is not "passed"
 
+#### Scenario: A stage that validates nothing does not count as a pass
+
+- **WHEN** a stage requires a passing validation result and its parent stage
+  declares no validation tasks
+- **THEN** the transition is refused rather than authorized by an empty set of
+  results
+
 ### Requirement: The supervisor's decisions are inspectable before anything is switched on
 
 thegn SHALL provide a read-only surface that reports, for every pipeline lane,
@@ -541,6 +548,13 @@ change.
 - **WHEN** a roster row carries no record of its worker having exited
 - **THEN** the lane is left alone, because absence of an exit record means
   unknown rather than finished
+
+#### Scenario: A row that already handed its lane on is not re-validated
+
+- **WHEN** a row's next stage has already been dispatched and that child's
+  commits move the shared lane tip past the row's recorded validation
+- **THEN** the row is left alone, so no validation runs in a worktree the
+  child's worker may still be writing
 
 ### Requirement: A pipeline configuration that could never be satisfied is refused
 
