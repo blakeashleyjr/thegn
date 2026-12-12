@@ -751,13 +751,15 @@ impl PaneEmulator for AlacrittyEmulator {
     }
 
     fn scroll_up(&mut self, n: usize) {
-        let n_i32 = (n as isize).try_into().unwrap_or(i32::MAX);
+        // Saturate in usize: `n as isize` wraps huge requests negative, which
+        // would scroll the wrong way (or overflow on negation).
+        let n_i32 = i32::try_from(n).unwrap_or(i32::MAX);
         self.term.lock().scroll_display(Scroll::Delta(n_i32));
     }
 
     fn scroll_down(&mut self, n: usize) {
-        let n_i32 = (-(n as isize)).try_into().unwrap_or(i32::MIN);
-        self.term.lock().scroll_display(Scroll::Delta(n_i32));
+        let n_i32 = i32::try_from(n).unwrap_or(i32::MAX);
+        self.term.lock().scroll_display(Scroll::Delta(-n_i32));
     }
 
     fn scroll_reset(&mut self) {
@@ -1215,6 +1217,31 @@ mod tests {
 
         e.scroll_reset();
         assert_eq!(e.scrollback(), 0);
+    }
+
+    #[test]
+    fn scroll_requests_beyond_i32_saturate_in_the_requested_direction() {
+        // Regression: `n as isize` wrapped huge requests negative, so
+        // `scroll_up(usize::MAX)` scrolled DOWN and `scroll_down(usize::MAX)`
+        // scrolled UP one row.
+        let mut e = AlacrittyEmulator::new(3, 20, 100);
+        for i in 1..=10 {
+            e.advance(format!("line{i}\r\n").as_bytes());
+        }
+        e.scroll_up(usize::MAX);
+        assert!(
+            e.scrollback() > 1,
+            "scroll_up(MAX) reaches the top of history"
+        );
+        e.scroll_down(usize::MAX);
+        assert_eq!(
+            e.scrollback(),
+            0,
+            "scroll_down(MAX) returns to the live tail"
+        );
+        e.scroll_up(1);
+        e.scroll_down(1 << (usize::BITS - 1));
+        assert_eq!(e.scrollback(), 0, "no negation overflow on the sign bit");
     }
 
     #[test]

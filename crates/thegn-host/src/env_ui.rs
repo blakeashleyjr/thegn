@@ -533,9 +533,38 @@ pub(crate) fn remove_env_confirmed(
     if let Err(e) = thegn_core::config_write::remove_env(&path, name) {
         return format!("remove failed: {e}");
     }
-    crate::secret::forget(name);
+    let report = crate::secret::forget_with_report(name);
     let _ = refresh_tx.send(crate::hydrate::RefreshKind::Model); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-    format!("removed env '{name}' (token forgotten)")
+    removed_env_status(name, &report)
+}
+
+/// The status line for a removed env, given how its stored token's removal went.
+fn removed_env_status(name: &str, report: &crate::secret::ForgetReport) -> String {
+    use crate::secret::{ForgetFileOutcome, ForgetKeyringOutcome};
+    let mut problems = Vec::new();
+    match &report.keyring {
+        ForgetKeyringOutcome::Removed => {}
+        ForgetKeyringOutcome::Failed(error) => {
+            tracing::warn!(target: "thegn::secret", %error, "keyring secret removal failed");
+            problems.push(format!("keyring removal failed: {error}"));
+        }
+        ForgetKeyringOutcome::OutcomeUnknown => {
+            tracing::warn!(target: "thegn::secret", "keyring secret removal outcome is unknown");
+            problems.push("keyring removal timed out".to_string());
+        }
+    }
+    if let ForgetFileOutcome::Failed(error) = &report.file {
+        tracing::warn!(target: "thegn::secret", %error, "refused file-backed secret removal");
+        problems.push(format!("secrets file removal failed: {error}"));
+    }
+    if problems.is_empty() {
+        format!("removed env '{name}' (token forgotten)")
+    } else {
+        format!(
+            "removed env '{name}', but its stored token may remain ({}); retry with `thegn secret rm {name}`",
+            problems.join("; ")
+        )
+    }
 }
 
 /// Handle an action key on the `Environments` panel row at `cursor`:
@@ -999,6 +1028,40 @@ mod tests {
         assert!(status.contains("bound env 'dev'"));
         assert_eq!(priority, thegn_core::notification::Priority::Info);
         assert_eq!(db.worktree_env("/wt/x").unwrap().as_deref(), Some("dev"));
+    }
+
+    #[test]
+    fn removed_env_status_reports_a_token_that_was_not_forgotten() {
+        // Regression: the status always claimed "(token forgotten)", even when
+        // the keyring or secrets-file removal failed or timed out.
+        use crate::secret::{ForgetFileOutcome, ForgetKeyringOutcome, ForgetReport};
+        let ok = ForgetReport {
+            keyring: ForgetKeyringOutcome::Removed,
+            file: ForgetFileOutcome::Absent,
+        };
+        assert_eq!(
+            removed_env_status("fly", &ok),
+            "removed env 'fly' (token forgotten)"
+        );
+        for report in [
+            ForgetReport {
+                keyring: ForgetKeyringOutcome::Failed("locked".into()),
+                file: ForgetFileOutcome::Removed,
+            },
+            ForgetReport {
+                keyring: ForgetKeyringOutcome::OutcomeUnknown,
+                file: ForgetFileOutcome::Absent,
+            },
+            ForgetReport {
+                keyring: ForgetKeyringOutcome::Removed,
+                file: ForgetFileOutcome::Failed("denied".into()),
+            },
+        ] {
+            let status = removed_env_status("fly", &report);
+            assert!(status.starts_with("removed env 'fly'"), "{status}");
+            assert!(!status.contains("token forgotten"), "{status}");
+            assert!(status.contains("thegn secret"), "{status}");
+        }
     }
 
     #[test]

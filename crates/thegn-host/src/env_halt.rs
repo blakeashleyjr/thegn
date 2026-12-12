@@ -56,8 +56,11 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
     for w in cfg.repo_automation_warnings(&repo_root) {
         tracing::warn!(target: "thegn::config", path = %repo_root.display(), "{w}");
     }
+    // A worktree the user pinned to the host ("run on host" in this very
+    // modal) must not re-block, as with the other halts below.
     if let Some(pe) = thegn_core::config::repo_overlay_parse_error(&repo_root)
         && !pe.selected_env.is_empty()
+        && !force_host_requested(worktree)
         && let Some(envc) = cfg.env.get(&pe.selected_env)
         && !matches!(envc.placement, thegn_core::config::PlacementMode::Local)
         && cfg.env_failover_mode(&repo_root, &pe.selected_env).blocks()
@@ -265,9 +268,15 @@ pub(crate) enum HaltClass {
     Unprovisioned,
     Remote,
     LocalRuntime,
+    /// The selected env has no `[env.<name>]` table (or the channel dropped it).
+    UndefinedEnv,
 }
 
 pub(crate) fn classify_halt(placement: &str, reason: &str) -> HaltClass {
+    // `unresolved_env_reason`: the selection named an env that does not resolve.
+    if reason.contains("its selection was dropped") {
+        return HaltClass::UndefinedEnv;
+    }
     let placement = placement.to_ascii_lowercase();
     // `Placement::label()` shapes: `local`, `ssh:<host>`, `mosh:<host>`,
     // `k8s:<pod>`, `<provider>:<id>`; some gates use a bare `provider`/`ssh`/`k8s`.
@@ -317,6 +326,9 @@ pub(crate) fn remedy_text(class: HaltClass, env_name: &str) -> String {
         HaltClass::LocalRuntime => {
             "install/start a container runtime (`thegn doctor` shows which)".to_string()
         }
+        HaltClass::UndefinedEnv => format!(
+            "define it (`thegn env create {env_name} …` or [env.{env_name}] in config.toml), or choose another env (`thegn env set`)"
+        ),
     }
 }
 
@@ -404,6 +416,21 @@ mod tests {
              or install/start a container runtime (`thegn doctor` shows which) ([sandbox] or \
              [env.box]) to allow it."
         );
+    }
+
+    #[test]
+    fn undefined_env_halt_names_the_env_fix_not_a_container_runtime() {
+        // Regression: a selection naming a missing `[env.<name>]` (placement
+        // label `env <name>`) was classed as a local-runtime halt, so the modal
+        // told the user to install a container runtime.
+        for clamped in [false, true] {
+            let reason = unresolved_env_reason("box", clamped);
+            for ask in [false, true] {
+                let text = halt("env box", &reason, ask).to_string();
+                assert!(!text.contains("container runtime"), "{text}");
+                assert!(text.contains("thegn env create box"), "{text}");
+            }
+        }
     }
 
     #[test]
