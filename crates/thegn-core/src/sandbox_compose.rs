@@ -936,10 +936,6 @@ pub(crate) fn sweep_stale_adoption_records_in(
         }
     };
 
-    let live_slugs = live_worktrees
-        .iter()
-        .map(|worktree| crate::util::slugify(worktree))
-        .collect::<Vec<_>>();
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(error) => {
@@ -986,7 +982,7 @@ pub(crate) fn sweep_stale_adoption_records_in(
         };
         let body = body.trim();
         if !body.starts_with(crate::sandbox::CONTAINER_PREFIX)
-            || !adoption_record_is_stale(body, &live_slugs)
+            || !adoption_record_is_stale(&path, body, live_worktrees)
         {
             continue;
         }
@@ -1000,12 +996,13 @@ pub(crate) fn sweep_stale_adoption_records_in(
     removed
 }
 
-/// A record body is `thegn-<slug>` or `thegn-<profile>-<slug>`, so a live slug
-/// must match at a `-` boundary: `thegn-xlive-wt` does not belong to `live-wt`.
-fn adoption_record_is_stale(body: &str, live_slugs: &[String]) -> bool {
-    !live_slugs
-        .iter()
-        .any(|slug| body.ends_with(&format!("-{slug}")))
+/// A record belongs to a live worktree only when its production filename,
+/// including the path hash, matches that candidate worktree.
+fn adoption_record_is_stale(path: &Path, body: &str, live_worktrees: &[String]) -> bool {
+    !live_worktrees.iter().any(|worktree| {
+        adoption_record_path(Path::new(""), body, Path::new(worktree)).file_name()
+            == path.file_name()
+    })
 }
 
 /// `docker compose … up -d [service runServices…]`. Pure.
@@ -1476,15 +1473,32 @@ fn pin_inspected_config(
         .ok_or_else(|| anyhow::anyhow!("Compose source file has no project directory"))?;
     // Each launch owns its pinned file: concurrent ensures of one project
     // (pane, queue agent, autopilot) must not delete each other's config
-    // between write and `up`. Leftovers are swept with the other `.json` files.
+    // between write and `up`. The short identifier keeps the component bounded
+    // even when the project name nearly fills a filesystem filename limit.
     static PIN_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let sequence = PIN_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let directory =
         crate::fsperm::ensure_private_dir_beneath(state_home, Path::new("thegn/compose-labels"))?;
-    let pinned = directory.write_owner_only_atomic(
-        &format!("{project}.{}-{sequence}.pinned.json", std::process::id()),
-        output.as_bytes(),
-    )?;
+    let pinned = loop {
+        let sequence = PIN_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("l{:x}{sequence:x}.pinned.json", std::process::id());
+        let mut file = match directory.create_owner_only_exclusive(&name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        use std::io::Write as _;
+        if let Err(error) = file
+            .write_all(output.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            if directory.remove_file(&name).is_err() {
+                tracing::debug!(name, "unable to remove incomplete pinned Compose config");
+            }
+            return Err(error.into());
+        }
+        break directory.path().join(name);
+    };
     let up = target.control_argv(&pinned_up_argv(
         target,
         project,
@@ -1793,34 +1807,35 @@ mod tests {
 
     #[test]
     fn compose_guard_list_unchanged() {
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let runtime = PathBuf::from("/run/user/42");
+        let home = PathBuf::from("/home/u");
         let extra = PathBuf::from("/tmp/extra-control.sock");
-        let guard = ComposeGuard::for_host(std::slice::from_ref(&extra));
+        let guard = ComposeGuard::for_host_from(
+            Path::new("/state"),
+            Some(home.clone().into_os_string()),
+            Some(runtime.clone().into_os_string()),
+            std::slice::from_ref(&extra),
+        );
 
-        let mut expected = vec![(crate::util::xdg_state_home().join("thegn"), "thegn state")];
-        if let Some(runtime) = &runtime {
-            expected.push((runtime.join("thegn"), "thegn runtime"));
-        }
-        if let Some(home) = &home {
-            for path in [
-                ".ssh",
-                ".aws",
-                ".gnupg",
-                ".config/gh",
-                ".kube",
-                ".docker",
-                ".netrc",
-                ".git-credentials",
-            ] {
-                expected.push((home.join(path), "credential"));
-            }
+        let mut expected = vec![
+            (PathBuf::from("/state/thegn"), "thegn state"),
+            (runtime.join("thegn"), "thegn runtime"),
+        ];
+        for path in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".config/gh",
+            ".kube",
+            ".docker",
+            ".netrc",
+            ".git-credentials",
+        ] {
+            expected.push((home.join(path), "credential"));
         }
         // Snapshot of the engine-socket entries `for_host` listed inline before
         // they moved to `engine_socket_paths`; do not derive this from it.
-        if let Some(home) = &home {
-            expected.push((home.join(".docker/run/docker.sock"), "engine socket"));
-        }
+        expected.push((home.join(".docker/run/docker.sock"), "engine socket"));
         for path in [
             "/var/run/docker.sock",
             "/run/docker.sock",
@@ -1829,9 +1844,7 @@ mod tests {
         ] {
             expected.push((PathBuf::from(path), "engine socket"));
         }
-        if let Some(runtime) = &runtime {
-            expected.push((runtime.join("podman/podman.sock"), "engine socket"));
-        }
+        expected.push((runtime.join("podman/podman.sock"), "engine socket"));
         expected.push((extra, "control socket"));
 
         assert_eq!(
@@ -2435,21 +2448,46 @@ mod tests {
 
     #[test]
     fn adoption_record_is_stale_table() {
-        let live_slugs = vec!["live-wt".to_string(), "profile-live-wt".to_string()];
-        for (body, expected) in [
-            ("thegn-gone", true),
-            ("thegn-live-wt", false),
-            ("thegn-profile-live-wt", false),
-            ("thegn-live-wt-extra", true),
-            // Regression: a vanished worktree whose slug merely ends with a
-            // live slug's characters (`xlive-wt` vs `live-wt`) was kept forever.
-            ("thegn-xlive-wt", true),
-            ("thegn-profile-xlive-wt", true),
+        let state_home = Path::new("/state");
+        let live_name = "thegn-w-my-repo";
+        let live_path = "/w/my-repo";
+        let live_record = adoption_record_path(state_home, live_name, Path::new(live_path));
+        for (record_name, body, live_paths, expected) in [
+            (
+                live_record
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                live_name,
+                vec![live_path.to_string()],
+                false,
+            ),
+            (
+                adoption_record_path(state_home, "thegn-w-my-repo", Path::new("/w/my.repo"))
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                "thegn-w-my-repo",
+                vec![live_path.to_string()],
+                true,
+            ),
+            (
+                adoption_record_path(state_home, "thegn-live-wt", Path::new("/old/live/wt"))
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                "thegn-live-wt",
+                vec!["/live/wt".to_string()],
+                true,
+            ),
         ] {
             assert_eq!(
-                adoption_record_is_stale(body, &live_slugs),
+                adoption_record_is_stale(Path::new(&record_name), body, &live_paths),
                 expected,
-                "{body}"
+                "{record_name}"
             );
         }
     }
@@ -3326,18 +3364,24 @@ mod tests {
             service: Some("app".into()),
             run_services: Vec::new(),
         };
-        let first = pin_inspected_config(&state_home, "proj", &target, &compose, "{\"a\":1}")
+        let project = "p".repeat(243);
+        let first = pin_inspected_config(&state_home, &project, &target, &compose, "{\"a\":1}")
             .expect("first launch pins");
-        let second = pin_inspected_config(&state_home, "proj", &target, &compose, "{\"b\":2}")
+        let second = pin_inspected_config(&state_home, &project, &target, &compose, "{\"b\":2}")
             .expect("second launch pins");
         let (first, second) = (first.file.unwrap(), second.file.unwrap());
         assert_ne!(first, second);
         std::fs::remove_file(&first).expect("first launch cleans up its own file");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "{\"b\":2}");
         assert!(
-            second.to_string_lossy().ends_with(".json"),
+            second
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".json"),
             "the stale-label sweep still matches pinned files"
         );
+        assert!(second.file_name().unwrap().to_string_lossy().len() <= 255);
     }
 
     // Regression: an empty `HOME` or `XDG_RUNTIME_DIR` produced cwd-relative
@@ -3347,11 +3391,9 @@ mod tests {
     fn compose_guard_treats_empty_home_and_runtime_dir_as_unset() {
         let guard =
             ComposeGuard::for_host_from(Path::new("/state"), Some("".into()), Some("".into()), &[]);
-        assert!(
-            guard.protected.iter().all(|path| path.is_absolute()),
-            "{:?}",
-            guard.protected
-        );
+        for unwanted in ["thegn", ".ssh", "podman/podman.sock"] {
+            assert!(!guard.protected.contains(&PathBuf::from(unwanted)));
+        }
         assert_eq!(guard.protected.len(), guard.classes.len());
         let unset = ComposeGuard::for_host_from(Path::new("/state"), None, None, &[]);
         assert_eq!(guard.protected, unset.protected);
