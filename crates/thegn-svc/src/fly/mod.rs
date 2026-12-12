@@ -43,6 +43,23 @@ const FLY_USER: &str = "root";
 const FLY_DESTROY_CONFIRM_BUDGET: Duration = Duration::from_secs(30);
 const FLY_DESTROY_CONFIRM_POLL: Duration = Duration::from_secs(2);
 
+#[derive(Debug)]
+enum FlyGetError {
+    Status(reqwest::StatusCode),
+    Transport(String),
+}
+
+impl fmt::Display for FlyGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status(status) => write!(f, "fly GET request failed ({status})"),
+            Self::Transport(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for FlyGetError {}
+
 pub(crate) fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
@@ -335,12 +352,16 @@ impl FlyProvider {
             .timeout(timeout)
             .send()
             .await
-            .map_err(|error| crate::provider::redacted_transport_error("fly", "GET", &error))?;
+            .map_err(|error| {
+                FlyGetError::Transport(
+                    crate::provider::redacted_transport_error("fly", "GET", &error).to_string(),
+                )
+            })?;
         let status = resp.status();
         if !status.is_success() {
             // The remote error body is neither read nor echoed: it can reflect
             // request values, and allocating it only to discard it is waste.
-            return Err(anyhow!("fly GET request failed ({status})"));
+            return Err(FlyGetError::Status(status).into());
         }
         crate::provider::response_json(resp, "fly", "GET").await
     }
@@ -541,7 +562,7 @@ impl FlyProvider {
             .await
     }
 
-    /// [`Self::wait_started`] with an explicit budget and poll interval. A
+    /// `wait_started` with an explicit budget and poll interval. A
     /// failed status read is retried within the budget: the caller tears the
     /// whole app down on error, so one transient 5xx or timeout must not
     /// destroy a machine that is still booting.
@@ -553,30 +574,46 @@ impl FlyProvider {
         poll: std::time::Duration,
     ) -> Result<()> {
         let base = self.spec.api_base()?;
-        let start = std::time::Instant::now();
+        let op_budget = crate::op_budget::OpBudget::start(budget);
         let mut last_error = None;
         loop {
-            let remaining = budget.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
+            if op_budget.expired() {
                 break;
             }
-            match self
-                .get_json_timeout(
-                    &machines::machine_url(&base, app, id),
-                    remaining.min(crate::provider::CONTROL_TIMEOUT),
-                )
-                .await
-            {
-                Ok(body) if machines::parse_machine(&body).is_some_and(|m| m.is_started()) => {
+            let url = machines::machine_url(&base, app, id);
+            let result = op_budget
+                .within(self.get_json_timeout(
+                    &url,
+                    op_budget.remaining().min(crate::provider::CONTROL_TIMEOUT),
+                ))
+                .await;
+            match result {
+                None => break,
+                Some(Ok(body))
+                    if machines::parse_machine(&body).is_some_and(|m| m.is_started()) =>
+                {
                     return Ok(());
                 }
-                Ok(_) => last_error = None,
-                Err(error) => last_error = Some(error),
+                Some(Ok(_)) => last_error = None,
+                Some(Err(error)) => {
+                    let retry = match error.downcast_ref::<FlyGetError>() {
+                        Some(FlyGetError::Status(status)) => {
+                            crate::provider::transient_status(*status)
+                        }
+                        Some(FlyGetError::Transport(_)) => true,
+                        None => false,
+                    };
+                    if retry {
+                        last_error = Some(error);
+                    } else {
+                        return Err(error);
+                    }
+                }
             }
-            if start.elapsed() >= budget {
+            if op_budget.expired() {
                 break;
             }
-            tokio::time::sleep(poll.min(budget.saturating_sub(start.elapsed()))).await;
+            op_budget.pause(poll).await;
         }
         let last = last_error
             .map(|error| format!(" (last status read failed: {error:#})"))
@@ -1893,14 +1930,10 @@ mod tests {
         });
         let error = provider.ensure_ipv4("tg-app").await.unwrap_err();
         assert!(
-            format!("{error:#}").contains("temporarily unavailable"),
+            format!("{error:#}").contains("fly graphql response contained 1 error(s)"),
             "{error:#}"
         );
-        let seen = seen.lock().unwrap();
-        assert!(
-            !seen.iter().any(|req| req.contains("allocateIpAddress")),
-            "an errored lookup must not allocate an IPv4"
-        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "only the lookup is sent");
     }
 
     /// Regression: one failed status read used to abort `wait_started`, and
@@ -1913,16 +1946,51 @@ mod tests {
             api_base: base,
             ..spec()
         });
-        provider
+        provider.wait_started("tg-app", "m1").await.unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn wait_started_returns_auth_status_without_retrying() {
+        let (base, seen, _srv) = scripted_server(vec![(401, "{}")]).await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base,
+            ..spec()
+        });
+        let error = provider.wait_started("tg-app", "m1").await.unwrap_err();
+        assert!(error.to_string().contains("401"), "{error:#}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn wait_started_deadline_includes_control_gate_wait() {
+        let (base, seen, _srv) = scripted_server(vec![(200, r#"{"id":"m1","state":"started"}"#)])
+            .await;
+        let authority = crate::provider::authority_key(&base).unwrap();
+        let mut permits = Vec::new();
+        for _ in 0..crate::provider::CONTROL_PER_AUTHORITY_CONCURRENCY {
+            permits.push(
+                crate::provider::CONTROL_GATE
+                    .try_acquire(&authority)
+                    .unwrap(),
+            );
+        }
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base,
+            ..spec()
+        });
+        let error = provider
             .wait_started_within(
                 "tg-app",
                 "m1",
-                Duration::from_secs(10),
-                Duration::from_millis(20),
+                Duration::from_millis(30),
+                Duration::from_millis(5),
             )
             .await
-            .unwrap();
-        assert_eq!(seen.lock().unwrap().len(), 2);
+            .unwrap_err();
+        assert!(error.to_string().contains("not started"), "{error:#}");
+        assert!(seen.lock().unwrap().is_empty(), "deadline must cancel before GET");
+        drop(permits);
     }
 
     #[tokio::test]

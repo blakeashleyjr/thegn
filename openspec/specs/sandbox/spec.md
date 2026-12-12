@@ -785,6 +785,14 @@ Fly CLI (`flyctl`) is required; secrets MUST NOT appear on any command line.
   IPv4, the pipeline runs over ssh to the guest sshd, and the pane attaches
   through the self-bridge — with no `flyctl` invocation
 
+#### Scenario: Failed Fly IPv4 lookup does not allocate another address
+
+- **WHEN** the Fly GraphQL IPv4 lookup fails or returns a malformed address
+  list
+- **THEN** provisioning reports the lookup failure without allocating an IPv4;
+  allocation is allowed only after a well-formed address list confirms no
+  dedicated IPv4 exists
+
 #### Scenario: A baked image boots a machine ready
 
 - **WHEN** a Fly env sets `template = "image:<ref>"` for a published sandbox
@@ -808,6 +816,14 @@ whose create crashed between the intent write and finalize.
 - **WHEN** a Fly sandbox goes idle under its lifetime ceiling
 - **THEN** its Machine is stopped (near-free), not destroyed, and a later attach
   starts it again after confirming it reached the running state
+
+#### Scenario: Transient Fly startup status failures retry within the deadline
+
+- **WHEN** a newly-created Fly Machine's status request returns a transient
+  failure while its startup budget remains
+- **THEN** startup retries within the original deadline, including time spent
+  waiting for a control-plane permit, and succeeds if a later status reports
+  `started`; a non-transient status failure is returned immediately
 
 #### Scenario: The Fly reaper enforces the spend ceiling
 
