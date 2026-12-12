@@ -331,7 +331,9 @@ ordinary pane sandboxing, with a recipe in the example config and help.
 Each GitLab client SHALL resolve its credential mode once at construction and
 use that snapshot for all provider calls and cache identity. CLI-managed local
 commands MUST clear every inherited token variable glab reads (`GITLAB_TOKEN`,
-`GITLAB_ACCESS_TOKEN`, `OAUTH_TOKEN`); an explicitly configured token
+`GITLAB_ACCESS_TOKEN`, `OAUTH_TOKEN`) and disable CI auto-login by clearing
+`GLAB_ENABLE_CI_AUTOLOGIN`, `GITLAB_CI`, `CI_SERVER_FQDN` and `CI_JOB_TOKEN`;
+an explicitly configured token
 that fails resolution MUST refuse every provider request. Configured token
 material MUST NOT appear in cache identity, argv, diagnostics, or logs. Doctor
 output SHALL identify CLI-managed account identity and remote auth placement as
@@ -347,6 +349,13 @@ unverified where the provider cannot attest them.
 - **WHEN** GitLab CI runs in CLI-managed mode while the parent environment has
   `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN` or `OAUTH_TOKEN` set
 - **THEN** the local `glab` process receives none of those values
+
+#### Scenario: CLI-managed local auth inherits GitLab CI metadata
+
+- **WHEN** GitLab CI runs locally with `GLAB_ENABLE_CI_AUTOLOGIN`, `GITLAB_CI`,
+  `CI_SERVER_FQDN` and `CI_JOB_TOKEN` set by the parent environment
+- **THEN** the local `glab` process receives none of those values and uses the
+  selected `GITLAB_HOST` with its logged-in account
 
 #### Scenario: CLI-managed remote placement is selected
 

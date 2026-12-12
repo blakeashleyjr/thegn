@@ -486,17 +486,38 @@ fn parse_github_remote(raw: &str) -> Option<GithubRemote> {
 
 fn github_targeted_argv(remote: &GithubRemote, args: &[&str]) -> Vec<String> {
     let mut targeted: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
-    // `gh api` has no `--repo` flag (gh rejects it as unknown); its explicit
-    // authority is `--hostname`, so pin the host there instead.
+    let host = github_cli_host(&remote.host);
+    // `gh api` has no `--repo` flag. Keep auth selection pinned with
+    // `--hostname`, while the absolute URL preserves an HTTPS port and the
+    // request authority while repository commands use gh's normalized host.
     if args.first() == Some(&"api") {
-        targeted.splice(1..1, ["--hostname".to_string(), remote.host.clone()]);
+        if let Some(endpoint) = args.get(1) {
+            targeted[1] = github_api_url(remote, endpoint);
+        }
+        targeted.splice(1..1, ["--hostname".to_string(), host.to_string()]);
         return targeted;
     }
     let delimiter = targeted.iter().position(|arg| arg == "--");
     let at = delimiter.unwrap_or(targeted.len());
-    let target = format!("{}/{}", remote.host, remote.repository);
+    let target = format!("{host}/{}", remote.repository);
     targeted.splice(at..at, ["--repo".to_string(), target]);
     targeted
+}
+
+fn github_cli_host(host: &str) -> &str {
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    host.split_once(':').map_or(host, |(hostname, _)| hostname)
+}
+
+fn github_api_url(remote: &GithubRemote, endpoint: &str) -> String {
+    let host = remote.host.strip_prefix("www.").unwrap_or(&remote.host);
+    let has_port = host.contains(':');
+    let hostname = host.split_once(':').map_or(host, |(hostname, _)| hostname);
+    if hostname.eq_ignore_ascii_case("github.com") && !has_port {
+        format!("https://api.github.com/{endpoint}")
+    } else {
+        format!("https://{host}/api/v3/{endpoint}")
+    }
 }
 
 /// Map a git remote URL's host to a CI system (pure, tested).
@@ -639,6 +660,12 @@ const CI_TOKEN_ENV_VARS: &[&str] = &[
 /// Every environment variable `glab` takes an API token from (its `token`
 /// setting's env equivalents, checked in this order).
 const GLAB_TOKEN_ENV_VARS: &[&str] = &["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"];
+const GLAB_CI_AUTOLOGIN_ENV_VARS: &[&str] = &[
+    "GLAB_ENABLE_CI_AUTOLOGIN",
+    "GITLAB_CI",
+    "CI_SERVER_FQDN",
+    "CI_JOB_TOKEN",
+];
 
 /// Shorter values are not replaced verbatim: a short string would mangle
 /// ordinary diagnostic text, and a real provider token is never that short.
@@ -1529,11 +1556,14 @@ impl GithubCi {
         let argv = github_targeted_argv(&remote, args);
         let argv: Vec<_> = argv.iter().map(String::as_str).collect();
         let mut command = loc.gh_command(&argv);
-        // `--repo HOST/OWNER/REPO` is an explicit target on every CI
-        // subcommand. Pin the environment equivalents too so inherited
-        // GH_REPO/GH_HOST cannot retarget a command on any gh version.
-        command.env("GH_REPO", format!("{}/{}", remote.host, remote.repository));
-        command.env("GH_HOST", &remote.host);
+        // Repository commands use `--repo HOST/OWNER/REPO`; API calls use
+        // `--hostname` plus an absolute URL. Pin the environment equivalents
+        // too so inherited GH_REPO/GH_HOST cannot retarget local commands.
+        command.env(
+            "GH_REPO",
+            format!("{}/{}", github_cli_host(&remote.host), remote.repository),
+        );
+        command.env("GH_HOST", github_cli_host(&remote.host));
         Ok(command)
     }
 }
@@ -2053,6 +2083,11 @@ impl GitlabCi {
         // of these, in this order, so clearing only the first is not enough.
         for name in GLAB_TOKEN_ENV_VARS {
             cmd.env_remove(name);
+        }
+        if !loc.is_remote() {
+            for name in GLAB_CI_AUTOLOGIN_ENV_VARS {
+                cmd.env_remove(name);
+            }
         }
         if let GitlabCredential::Configured { token, explicit } = &self.credential
             && (!loc.is_remote() || *explicit)
@@ -4331,11 +4366,76 @@ esac
                 "api",
                 "--hostname",
                 "ghe.example.test",
-                "user",
+                "https://ghe.example.test/api/v3/user",
                 "--jq",
                 ".id"
             ]
         );
+    }
+
+    #[test]
+    fn github_api_probe_preserves_https_port_and_matches_repository_authority() {
+        for loc in [
+            GitLoc::for_worktree(std::path::Path::new(".")),
+            GitLoc::Remote {
+                ssh: thegn_core::remote::SshTarget::plain(
+                    "build-host-1".into(),
+                    22,
+                    false,
+                ),
+                path: "/workspace".into(),
+            },
+        ] {
+            let remote = parse_github_remote("https://ghe.example.test:8443/owner/repo").unwrap();
+            let client = GithubCi {
+                remote: Some(remote.clone()),
+                cancel: Arc::new(AtomicBool::new(false)),
+                deadline: None,
+            };
+            let command = client
+                .command(&loc, &["api", "user", "--jq", ".id"])
+                .unwrap();
+            let probe = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            let expected = [
+                "api",
+                "--hostname",
+                "ghe.example.test",
+                "https://ghe.example.test:8443/api/v3/user",
+                "--jq",
+                ".id",
+            ];
+            if matches!(loc, GitLoc::Local(_)) {
+                assert_eq!(probe, expected);
+            } else {
+                let command = probe.join(" ");
+                assert!(command.contains("ghe.example.test:8443"), "{command}");
+                assert!(command.contains("--hostname ghe.example.test"), "{command}");
+            }
+            let data = github_targeted_argv(&remote, &["run", "list"]);
+            assert!(data
+                .windows(2)
+                .any(|pair| pair == ["--repo", "ghe.example.test/owner/repo"]));
+        }
+
+        for raw in [
+            "https://www.github.com/owner/repo",
+            "https://www.ghe.example.test/owner/repo",
+        ] {
+            let remote = parse_github_remote(raw).unwrap();
+            let probe = github_targeted_argv(&remote, &["api", "user"]);
+            let data = github_targeted_argv(&remote, &["run", "list"]);
+            let repo_host = data
+                .windows(2)
+                .find(|pair| pair[0] == "--repo")
+                .unwrap()[1]
+                .split('/')
+                .next()
+                .unwrap();
+            assert!(probe.contains(&repo_host.to_string()), "{raw}: {probe:?}");
+        }
     }
 
     #[test]
@@ -5364,11 +5464,19 @@ esac
         );
     }
 
-    /// Regression: only `GITLAB_TOKEN` was cleared, so an inherited
-    /// `GITLAB_ACCESS_TOKEN` or `OAUTH_TOKEN` still overrode glab's own login
-    /// in CLI-managed mode.
+    /// Regression: inherited GitLab CI auto-login can select `CI_JOB_TOKEN`
+    /// and `CI_SERVER_FQDN` even after the ordinary access-token aliases clear.
     #[test]
-    fn cli_managed_gitlab_clears_every_glab_token_variable() {
+    fn cli_managed_gitlab_clears_tokens_and_ci_auto_login_environment() {
+        let _ambient = thegn_core::testenv::EnvGuard::mutate_pairs(&[
+            ("GITLAB_TOKEN", Some("fixture-token")),
+            ("GITLAB_ACCESS_TOKEN", Some("fixture-access-token")),
+            ("OAUTH_TOKEN", Some("fixture-oauth-token")),
+            ("GLAB_ENABLE_CI_AUTOLOGIN", Some("true")),
+            ("GITLAB_CI", Some("true")),
+            ("CI_SERVER_FQDN", Some("ci.example.test")),
+            ("CI_JOB_TOKEN", Some("fixture-job-token")),
+        ]);
         let client = GitlabCi {
             credential: GitlabCredential::CliManaged,
             host: None,
@@ -5382,7 +5490,10 @@ esac
         let command = client
             .command(&loc, &remote, &["api", "projects/g%2Fr/pipelines"])
             .unwrap();
-        for name in ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"] {
+        for name in GLAB_TOKEN_ENV_VARS
+            .iter()
+            .chain(GLAB_CI_AUTOLOGIN_ENV_VARS.iter())
+        {
             let entry = command
                 .get_envs()
                 .find(|(key, _)| *key == std::ffi::OsStr::new(name));
