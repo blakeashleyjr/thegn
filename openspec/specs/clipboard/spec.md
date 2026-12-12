@@ -111,7 +111,8 @@ directory and remotely under `[clipboard] remote_dir` (default
 drop directory. On each image paste, files in the target drop directory older
 than `[clipboard] keep_hours` SHALL be swept (delete confined to the drop
 directory), with no background timer or reaper thread — the 0%-idle contract
-is untouched.
+is untouched. If the remote drop directory cannot be made owner-only, the
+paste SHALL fail before writing image bytes or reporting a path.
 
 #### Scenario: Stale drops are swept on the next paste
 
@@ -119,6 +120,13 @@ is untouched.
   than `keep_hours`
 - **THEN** those files are deleted as part of the same operation, and no
   path outside the drop directory is touched
+
+#### Scenario: A remote drop directory cannot be made owner-only
+
+- **WHEN** a remote paste cannot create or restrict its drop directory to mode
+  0700
+- **THEN** the action reports an error before writing image bytes or returning
+  a path to paste
 
 ### Requirement: Copied text is not persisted by default
 

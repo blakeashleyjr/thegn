@@ -88,6 +88,9 @@ Every agent, named or not, gets the same activity tracking in the [[sidebar]]
 `route = "auto"`, and the model proxy when its `[[agents]]` entry sets
 `route_via_proxy`. An agent that prints the terminal notification sequences
 (`OSC 9` or `OSC 777`) raises a hand in the sidebar the moment it needs you.
+For `OSC 9`, numeric text such as `42` remains notification text; ConEmu's
+single-digit compatibility parameters and command IDs `10`–`12` remain control
+sequences.
 
 ## The skills
 

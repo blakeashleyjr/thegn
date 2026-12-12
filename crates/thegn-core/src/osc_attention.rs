@@ -78,12 +78,13 @@ pub fn parse_osc(params: &[&[u8]]) -> Option<AttentionSignal> {
     let (num, rest) = params.split_first()?;
     match *num {
         b"9" => {
-            // A numeric first parameter is the ConEmu extension namespace
-            // (`9;4;…` progress, `9;9;…` cwd, `9;12` prompt mark — two digits
-            // too). Anything else is the plain `OSC 9 ; text` notification,
-            // whose text may itself contain `;`, so re-join the rest.
+            // ConEmu/Windows Terminal reserve these numeric command IDs
+            // (`9;4;…` progress, `9;9;…` cwd, and `9;10`–`9;12` prompt
+            // commands). Keep treating other one-digit IDs as commands for
+            // compatibility, but numeric notification text such as `42` is a
+            // valid message and may itself be followed by semicolon text.
             let first = rest.first()?;
-            if is_numeric(first) {
+            if is_conemu_command(first) {
                 return None;
             }
             signal_owned(None, join(rest))
@@ -111,8 +112,8 @@ pub fn parse_osc(params: &[&[u8]]) -> Option<AttentionSignal> {
     }
 }
 
-fn is_numeric(b: &[u8]) -> bool {
-    !b.is_empty() && b.iter().all(u8::is_ascii_digit)
+fn is_conemu_command(b: &[u8]) -> bool {
+    (b.len() == 1 && b[0].is_ascii_digit()) || matches!(b, b"10" | b"11" | b"12")
 }
 
 fn decode(b: &[u8]) -> String {
@@ -333,6 +334,16 @@ mod tests {
         assert_eq!(parse_osc(&[b"9", b"10"]), None);
         assert_eq!(parse_osc(&[b"9", b"11", b"msg"]), None);
         assert_eq!(one(b"$ \x1b]9;12\x1b\\"), None);
+    }
+
+    #[test]
+    fn numeric_osc_9_text_is_preserved_outside_conemu_commands() {
+        let sig = parse_osc(&[b"9", b"42"]).expect("numeric notification text is valid");
+        assert_eq!(sig.body, "42");
+
+        let sig = parse_osc(&[b"9", b"42", b"retry"])
+            .expect("numeric first text segment and semicolon text are valid");
+        assert_eq!(sig.body, "42;retry");
     }
 
     /// iTerm2's `OSC 9 ; <message>` takes everything after the number as the
