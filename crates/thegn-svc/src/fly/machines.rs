@@ -403,6 +403,7 @@ pub fn parse_machine_list(v: &serde_json::Value) -> Result<Vec<FlyMachine>, &'st
         Inventory::Partial { .. } => Err("machine inventory contains a duplicate machine id"),
         Inventory::Unknown(reason) if reason == MALFORMED_INVENTORY => Err(MALFORMED_INVENTORY),
         Inventory::Unknown(_) => Err(MALFORMED_MACHINE),
+        Inventory::UnknownError(_) => Err(MALFORMED_MACHINE),
     }
 }
 

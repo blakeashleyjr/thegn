@@ -283,6 +283,13 @@ impl Mcp0Client {
                         .unwrap_or("")
                         .to_string();
                     if !status.is_success() {
+                        if status == reqwest::StatusCode::UNAUTHORIZED {
+                            return Err(crate::provider::lifecycle_status_error(
+                                "machine0",
+                                &format!("mcp {name}"),
+                                status,
+                            ));
+                        }
                         let text = match crate::provider::response_text(
                             resp,
                             "machine0",
@@ -740,6 +747,54 @@ mod tests {
             .await
             .expect_err("oversized response must be refused");
         assert!(format!("{error:#}").contains("body limit"));
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn call_tool_surfaces_typed_auth_and_keeps_404_and_transport_distinct() {
+        let body = "response contains secret text";
+        let unauthorized = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+        let (endpoint, server) = fault_server(move |_| unauthorized.clone()).await;
+        let auth = Mcp0Client::new(&endpoint, "test-api-key")
+            .call_tool("vm_list", json!({}))
+            .await
+            .expect_err("401 must be returned");
+        assert!(
+            auth.downcast_ref::<crate::provider::ProviderAuthExpired>()
+                .is_some()
+        );
+        assert!(!format!("{auth:#} {auth:?}").contains("secret text"));
+        assert_eq!(server.await.unwrap(), 1);
+
+        let not_found =
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let (endpoint, server) = fault_server(move |_| not_found.clone()).await;
+        let missing = Mcp0Client::new(&endpoint, "test-api-key")
+            .call_tool("vm_list", json!({}))
+            .await
+            .expect_err("404 must be returned");
+        assert!(
+            missing
+                .downcast_ref::<crate::provider::ProviderAuthExpired>()
+                .is_none()
+        );
+        assert!(missing.to_string().contains("404"));
+        assert_eq!(server.await.unwrap(), 1);
+
+        let (endpoint, server) = fault_server(|_| torn_success_response()).await;
+        let transport = Mcp0Client::new(&endpoint, "test-api-key")
+            .call_tool("vm_list", json!({}))
+            .await
+            .expect_err("truncated response must fail");
+        assert!(
+            transport
+                .downcast_ref::<crate::provider::ProviderAuthExpired>()
+                .is_none()
+        );
         assert_eq!(server.await.unwrap(), 1);
     }
 

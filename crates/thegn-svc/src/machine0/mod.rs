@@ -464,7 +464,8 @@ impl Machine0Provider {
         .context("machine0: pending create record worker failed")??;
 
         if let Err(error) = self.call(tool::VM_CREATE, args).await {
-            if mcp::is_definite_refusal(&error) {
+            if mcp::is_definite_refusal(&error) || crate::provider::is_provider_auth_expired(&error)
+            {
                 let registry = crate::vps::registry::dir();
                 let name = name.to_string();
                 match tokio::task::spawn_blocking(move || {
@@ -1164,6 +1165,11 @@ fn admit_create(
 ) -> Result<pending::Admission> {
     let listed = match listed {
         Ok(listed) => listed,
+        Err(error) if crate::provider::is_provider_auth_expired(&error) => {
+            return Err(error.context(
+                "machine0: cannot count existing VMs before create; refusing to create past max_instances",
+            ));
+        }
         Err(_) => {
             return Err(anyhow!(
                 "machine0: cannot count existing VMs before create (provider/API list error); refusing to create past max_instances"
@@ -1242,7 +1248,12 @@ impl RemoteProvider for Machine0Provider {
                 pending::Admission::Adopt => self.adopt(&name).await,
                 pending::Admission::Unresolved => match self.vm_by_name(&name).await {
                     Ok(Some(_)) => self.adopt(&name).await,
-                    Ok(None) | Err(_) => Err(pending_outcome_unknown(&name).into()),
+                    Ok(None) => Err(pending_outcome_unknown(&name).into()),
+                    Err(error) if crate::provider::is_provider_auth_expired(&error) => Err(error
+                        .context(format!(
+                            "machine0: cannot resolve pending create for {name}"
+                        ))),
+                    Err(_) => Err(pending_outcome_unknown(&name).into()),
                 },
             };
             drop(create_guard);
@@ -2324,6 +2335,22 @@ mod tests {
             &registry,
             "definite",
             mcp::is_definite_refusal(&refusal),
+        )
+        .unwrap();
+        assert!(pending::names_at(&registry).unwrap().is_empty());
+
+        pending::record_at(&registry, "auth-refused").unwrap();
+        let auth_refusal = crate::provider::lifecycle_status_error(
+            "machine0",
+            "mcp vm_create",
+            reqwest::StatusCode::UNAUTHORIZED,
+        );
+        assert!(crate::provider::is_provider_auth_expired(&auth_refusal));
+        retire_pending_after_create_error_at(
+            &registry,
+            "auth-refused",
+            mcp::is_definite_refusal(&auth_refusal)
+                || crate::provider::is_provider_auth_expired(&auth_refusal),
         )
         .unwrap();
         assert!(pending::names_at(&registry).unwrap().is_empty());
