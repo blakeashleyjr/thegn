@@ -50,8 +50,7 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
             outln!("created zone {name}");
         }
         Action::Rename { name, new_name } => {
-            let z = find_zone(&db, &name)?;
-            db.rename_zone(z, &new_name)?;
+            db.rename_zone_by_name(&name, &new_name)?;
             outln!("renamed {name} → {new_name}");
         }
         Action::Rm { name, force } => {
@@ -70,11 +69,10 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
                 db.assign_workspace_zone(&root_s, None)?;
                 outln!("unassigned {} from its zone", root.display());
             } else {
-                let z = find_zone(&db, &zone)?;
                 // Ensure a workspaces row exists (a repo not yet opened as a
                 // workspace has none, so the assignment would hit 0 rows).
                 db.put_workspace(&root_s, &repo::repo_name(&root), "repo")?;
-                db.assign_workspace_zone(&root_s, Some(z))?;
+                db.assign_workspace_zone_by_name(&root_s, &zone)?;
                 outln!("assigned {} → zone {zone}", root.display());
             }
         }

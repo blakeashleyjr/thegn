@@ -143,6 +143,13 @@ pub fn register(
                     existing.insert("delivered_at".into(), json!(registration.delivered_at));
                 }
             }
+        } else if promote
+            && lifecycle == "delivered-awaiting-archive"
+            && existing.get("delivered_at").is_none()
+        {
+            // An explicit delivery retry repairs a previously delivered entry
+            // whose date was omitted, without changing its original date.
+            existing.insert("delivered_at".into(), json!(registration.delivered_at));
         }
     } else {
         entries.push(Value::Object(entry));
@@ -824,11 +831,39 @@ mod tests {
                 assert_eq!(entry["owners"].as_array().unwrap().len(), 2);
                 if lifecycle == "archived" {
                     assert!(entry.get("delivered_at").is_none());
+                    assert_eq!(
+                        entry["archive_path"],
+                        "openspec/changes/archive/2026-11-01-shipped-change/"
+                    );
                 } else {
                     assert_eq!(entry["delivered_at"], "2026-12-01");
                 }
             }
         }
+    }
+
+    #[test]
+    fn explicit_delivery_retry_repairs_missing_delivered_at() {
+        let index = r#"{"schema_version":1,"projects":["Project"],"entries":[{"change":"done-change","lifecycle":"delivered-awaiting-archive","disposition":"alpha-delivery","owners":[{"issue":"THE-999999999","project":"Project"}],"summary":"A delivered registry entry."}]}"#;
+        let files = RegistryFiles {
+            index: index.into(),
+            issues: ISSUES.into(),
+        };
+        let registration = Registration {
+            change: "done-change",
+            issue: "THE-20261235",
+            project: "Project",
+            delivered_at: Some("2026-12-05"),
+            deliver: true,
+        };
+
+        let repaired = register(&files, &registration, true).expect("delivery retry");
+        let repaired: Value = serde_json::from_str(&repaired.index).expect("valid index");
+        assert_eq!(
+            repaired["entries"][0]["lifecycle"],
+            "delivered-awaiting-archive"
+        );
+        assert_eq!(repaired["entries"][0]["delivered_at"], "2026-12-05");
     }
 
     #[test]
