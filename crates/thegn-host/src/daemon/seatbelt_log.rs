@@ -791,7 +791,7 @@ mod tests {
         let stdout_reader = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             drop(read_bounded_record(&mut reader, super::MAX_SEATBELT_LOG_LINE_BYTES).await);
-            let _ = stdout_closed.send(());
+            assert!(stdout_closed.send(()).is_ok());
         });
         let stderr_reader = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);

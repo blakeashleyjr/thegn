@@ -15,9 +15,10 @@
 //! A builder that was never polled successfully is `unknown`, not `down`.
 
 use std::collections::BTreeMap;
+use std::str::FromStr;
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::builder_image::BuilderImageTarget;
 use crate::host_probe::{Headroom, JobCounts};
@@ -47,6 +48,87 @@ pub enum BuilderImageState {
     Stale,
     /// No successful, in-flight or failed image matches the desired key.
     Unbuilt,
+}
+
+/// How job admission responds when the desired builder image is unavailable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuilderImageDriftPolicy {
+    /// Admit the job and report why the desired image is unavailable.
+    #[default]
+    Warn,
+    /// Keep the job pending until the desired image is available.
+    Wait,
+    /// Refuse admission and report how to make the image available.
+    Refuse,
+}
+
+impl FromStr for BuilderImageDriftPolicy {
+    type Err = &'static str;
+
+    /// Parse exactly `warn`, `wait` or `refuse`.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "warn" => Ok(Self::Warn),
+            "wait" => Ok(Self::Wait),
+            "refuse" => Ok(Self::Refuse),
+            _ => Err("expected one of: warn, wait, refuse"),
+        }
+    }
+}
+
+/// The decision made by the builder image drift gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuilderImageDriftDecision {
+    /// Admit directly because the image is current or image support is absent.
+    Admit,
+    /// Admit while surfacing a drift diagnostic.
+    Warn,
+    /// Keep admission pending while the desired image is baked.
+    Wait,
+    /// Refuse admission until the image issue is remediated.
+    Refuse,
+}
+
+/// The observed image lifecycle state and the policy decision for admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuilderImageDriftEvaluation {
+    pub state: BuilderImageState,
+    pub decision: BuilderImageDriftDecision,
+    /// Diagnostic or remediation text for drift states, absent otherwise.
+    pub reason: Option<&'static str>,
+}
+
+/// Evaluate one observed image state without changing or hiding that state.
+pub fn evaluate_builder_image_policy(
+    state: BuilderImageState,
+    policy: BuilderImageDriftPolicy,
+) -> BuilderImageDriftEvaluation {
+    let reason = match state {
+        BuilderImageState::Stale => "desired image is stale; rebuild the desired builder image",
+        BuilderImageState::Baking => {
+            "desired image bake is in progress; wait for the matching bake to finish"
+        }
+        BuilderImageState::Unbuilt => "desired image has not been built; start a bake",
+        BuilderImageState::Failed => "desired image bake failed; retry the bake",
+        BuilderImageState::Unsupported | BuilderImageState::Current => {
+            return BuilderImageDriftEvaluation {
+                state,
+                decision: BuilderImageDriftDecision::Admit,
+                reason: None,
+            };
+        }
+    };
+    let decision = match policy {
+        BuilderImageDriftPolicy::Warn => BuilderImageDriftDecision::Warn,
+        BuilderImageDriftPolicy::Wait => BuilderImageDriftDecision::Wait,
+        BuilderImageDriftPolicy::Refuse => BuilderImageDriftDecision::Refuse,
+    };
+    BuilderImageDriftEvaluation {
+        state,
+        decision,
+        reason: Some(reason),
+    }
 }
 
 /// A token identifying one bake attempt for a builder image target.
@@ -340,6 +422,75 @@ mod tests {
 
     fn image_target() -> BuilderImageTarget {
         BuilderImageTarget::new("build-host-1", "/work/example", "linux/amd64")
+    }
+
+    #[test]
+    fn builder_image_drift_policy_parses_exact_spellings_and_defaults_to_warn() {
+        assert_eq!(
+            "warn".parse::<BuilderImageDriftPolicy>(),
+            Ok(BuilderImageDriftPolicy::Warn)
+        );
+        assert_eq!(
+            "wait".parse::<BuilderImageDriftPolicy>(),
+            Ok(BuilderImageDriftPolicy::Wait)
+        );
+        assert_eq!(
+            "refuse".parse::<BuilderImageDriftPolicy>(),
+            Ok(BuilderImageDriftPolicy::Refuse)
+        );
+        assert_eq!(
+            BuilderImageDriftPolicy::default(),
+            BuilderImageDriftPolicy::Warn
+        );
+        assert!("WARN".parse::<BuilderImageDriftPolicy>().is_err());
+        assert!(" warn".parse::<BuilderImageDriftPolicy>().is_err());
+        assert!("allow".parse::<BuilderImageDriftPolicy>().is_err());
+    }
+
+    #[test]
+    fn builder_image_policy_evaluator_covers_every_state_and_policy() {
+        let drift_decisions = [
+            BuilderImageDriftDecision::Warn,
+            BuilderImageDriftDecision::Wait,
+            BuilderImageDriftDecision::Refuse,
+        ];
+        let cases = [
+            (
+                BuilderImageState::Unsupported,
+                [BuilderImageDriftDecision::Admit; 3],
+                false,
+            ),
+            (
+                BuilderImageState::Current,
+                [BuilderImageDriftDecision::Admit; 3],
+                false,
+            ),
+            (BuilderImageState::Stale, drift_decisions, true),
+            (BuilderImageState::Baking, drift_decisions, true),
+            (BuilderImageState::Unbuilt, drift_decisions, true),
+            (BuilderImageState::Failed, drift_decisions, true),
+        ];
+        let policies = [
+            BuilderImageDriftPolicy::Warn,
+            BuilderImageDriftPolicy::Wait,
+            BuilderImageDriftPolicy::Refuse,
+        ];
+
+        for (state, expected_decisions, has_reason) in cases {
+            for (index, policy) in policies.into_iter().enumerate() {
+                let evaluation = evaluate_builder_image_policy(state, policy);
+                assert_eq!(evaluation.state, state, "{state:?} with {policy:?}");
+                assert_eq!(
+                    evaluation.decision, expected_decisions[index],
+                    "{state:?} with {policy:?}"
+                );
+                assert_eq!(
+                    evaluation.reason.is_some(),
+                    has_reason,
+                    "{state:?} with {policy:?}"
+                );
+            }
+        }
     }
 
     #[test]
