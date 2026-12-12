@@ -314,18 +314,13 @@ fn verify_modes(out: &str, dirs: &[String], files: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `rm -rf -- <dir>`; best-effort (the dir is tmpfs and dies with the session).
-async fn discard(ops: &dyn LoginOps, name: &str, dir: &str) {
+/// `rm -rf -- <dir>` and confirm that the login dir was removed.
+async fn discard(ops: &dyn LoginOps, name: &str, dir: &str) -> Result<()> {
     let argv = ["rm", "-rf", "--", dir].map(String::from).to_vec();
     match ops.exec(name, argv).await {
-        Ok((0, _)) => {}
-        // best-effort: the dir lives in tmpfs, so a session stop destroys it anyway.
-        Ok((code, _)) => {
-            tracing::warn!(sandbox = %name, code, "vercel: removing a refused login dir failed");
-        }
-        Err(e) => {
-            tracing::warn!(sandbox = %name, error = %e, "vercel: removing a refused login dir failed");
-        }
+        Ok((0, _)) => Ok(()),
+        Ok((code, _)) => bail!("vercel: removing the refused login dir exited {code}"),
+        Err(e) => Err(e.context("vercel: removing the refused login dir failed")),
     }
 }
 
@@ -375,8 +370,16 @@ async fn ensure_login_with(
         super::files::gzip(&tar)?
     };
     if let Err(e) = ops.write_targz(name, &dir, targz).await {
-        discard(ops, name, &dir).await;
-        return Err(e.context("vercel: uploading the login failed"));
+        let cleanup = discard(ops, name, &dir).await;
+        let context = match &cleanup {
+            Ok(()) => {
+                "vercel: uploading the login failed; directory removal confirmed".to_string()
+            }
+            Err(cleanup) => format!(
+                "vercel: uploading the login failed; directory removal could not be confirmed: {cleanup:#}"
+            ),
+        };
+        return Err(e.context(context));
     }
 
     // 6. Force and verify the modes.
@@ -396,8 +399,17 @@ async fn ensure_login_with(
         Err(e) => Err(e),
     };
     if let Err(e) = checked {
-        discard(ops, name, &dir).await;
-        return Err(e.context("vercel: the login dir modes could not be verified; removed it"));
+        let cleanup = discard(ops, name, &dir).await;
+        let context = match &cleanup {
+            Ok(()) => {
+                "vercel: the login dir modes could not be verified; directory removal confirmed"
+                    .to_string()
+            }
+            Err(cleanup) => format!(
+                "vercel: the login dir modes could not be verified; directory removal could not be confirmed: {cleanup:#}"
+            ),
+        };
+        return Err(e.context(context));
     }
 
     // 7. The env pointing the agents at it.
@@ -767,6 +779,28 @@ mod tests {
         assert!(format!("{err:#}").contains("removed it"), "{err:#}");
         let last = ops.calls().last().cloned().unwrap();
         assert_eq!(last, format!("exec rm rm -rf -- {DIR}"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_remove_is_reported_after_a_mode_mismatch() {
+        let bad = format!("700 {DIR}\n755 {DIR}/codex\n600 {DIR}/codex/auth.json\n");
+        let ops = FakeOps::with_execs(vec![
+            Ok((0, "tmpfs".into())),
+            Ok((0, bad)),
+            Ok((1, "permission denied".into())),
+        ]);
+        let err = run(&ops).await.expect_err("mode mismatch refuses");
+        let report = format!("{err:#}");
+        assert!(
+            report.contains("directory removal could not be confirmed"),
+            "{report}"
+        );
+        assert!(
+            report.contains("removing the refused login dir exited 1"),
+            "{report}"
+        );
+        let last = ops.calls().last().cloned();
+        assert_eq!(last, Some(format!("exec rm rm -rf -- {DIR}")));
     }
 
     #[tokio::test]
