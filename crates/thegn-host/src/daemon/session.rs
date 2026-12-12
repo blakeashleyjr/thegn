@@ -142,6 +142,10 @@ pub(crate) struct LiveMeta {
     /// Current harness-error bit, included in the authoritative session-list
     /// snapshot used by reconnecting compositor bridges.
     pub error_active: bool,
+    /// Whether the actor identified the launched program as an agent.
+    pub agent: bool,
+    /// Last state published by the actor; absent for non-agent sessions.
+    pub agent_state: Option<PaneAgentState>,
     /// Unix seconds of the last PTY output (stored on the existing output path).
     pub last_output_unix_secs: Option<i64>,
 }
@@ -177,6 +181,11 @@ impl SessionMeta {
             exited_at_ms: None,
             exit_code: None,
             final_state: None,
+            state: live
+                .agent_state
+                .filter(|_| live.agent)
+                .map(|state| state_str(state).to_string()),
+            agent: live.agent,
             recording: live.recording.clone(),
             forked_from: self.forked_from.clone(),
             last_output_unix_secs: live.last_output_unix_secs,
@@ -329,6 +338,12 @@ impl SessionActor {
         daemon_id: String,
     ) -> Self {
         let has_agent = is_agent_program(&meta.program, &cfg);
+        if has_agent {
+            if let Ok(mut live) = live.lock() {
+                live.agent = true;
+                live.agent_state = Some(PaneAgentState::Idle);
+            }
+        }
         let error_signatures = AgentErrorSignatures {
             signatures: cfg.notifications.agent_error_signatures.clone(),
         };
@@ -972,6 +987,11 @@ impl SessionActor {
             return;
         }
         self.last_state = state;
+        if self.has_agent {
+            if let Ok(mut live) = self.live.lock() {
+                live.agent_state = Some(state);
+            }
+        }
         self.last_published_error_active = self.error_state.error_active;
         let ev = SessionActivityEvent {
             session: self.meta.id.clone(),
@@ -1747,6 +1767,14 @@ mod tests {
                 db,
             },
         }
+    }
+
+    #[test]
+    fn actor_initializes_live_agent_state() {
+        let built = build_actor_cfg("cat", None, "claude", Config::default());
+        let live = built.harness.live.lock().unwrap();
+        assert!(live.agent);
+        assert_eq!(live.agent_state, Some(PaneAgentState::Idle));
     }
 
     /// `on_resize` clamps a geometry past the shared bound instead of letting

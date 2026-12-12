@@ -9308,6 +9308,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_sessions_reports_live_blocked_state() {
+        let (svc, _rx) = service(0);
+        insert_stub_session(&svc, "a1").await;
+        {
+            let sessions = svc.sessions.lock().await;
+            let entry = sessions.get("a1").expect("stub session");
+            let mut live = entry.live.lock().unwrap();
+            live.agent = true;
+            live.agent_state = Some(PaneAgentState::Blocked);
+        }
+
+        let rows = svc.list_sessions().await.expect("roster");
+        let row = rows.iter().find(|row| row.id == "a1").expect("live row");
+        assert!(row.agent);
+        assert_eq!(row.state.as_deref(), Some("blocked"));
+        assert_eq!(row.final_state, None);
+        let json = serde_json::to_value(row).expect("serialize row");
+        assert_eq!(json["state"], "blocked");
+        assert_eq!(json["agent"], true);
+    }
+
+    #[tokio::test]
+    async fn list_sessions_omits_state_for_shell_pane() {
+        let (svc, _rx) = service(0);
+        insert_stub_session(&svc, "shell1").await;
+
+        let rows = svc.list_sessions().await.expect("roster");
+        let row = rows
+            .iter()
+            .find(|row| row.id == "shell1")
+            .expect("shell row");
+        assert!(!row.agent);
+        assert!(row.state.is_none());
+        let json = serde_json::to_value(row).expect("serialize row");
+        assert!(json.get("state").is_none());
+        assert!(json.get("agent").is_none());
+    }
+
+    #[tokio::test]
+    async fn list_sessions_keeps_final_state_for_tombstone() {
+        let (svc, _rx) = service(0);
+        svc.tombs.lock().await.insert(
+            "dead1".into(),
+            super::super::tombstone::tests::tomb("dead1", Some(0)),
+            now_ms(),
+        );
+
+        let rows = svc.list_sessions().await.expect("roster");
+        let row = rows.iter().find(|row| row.id == "dead1").expect("corpse row");
+        assert_eq!(row.final_state.as_deref(), Some("done"));
+        assert!(row.state.is_none());
+        assert!(!row.agent);
+    }
+
+    #[tokio::test]
     async fn open_editor_only_queues_a_safe_target_intent() {
         let (svc, _rx) = service(0);
         let target = EditorTarget::file("/w/project", "src/lib.rs", Some(12), Some(4))
