@@ -553,13 +553,20 @@ fn a_path_under_var_folders_is_already_shared_by_podman() {
         &probe(
             HostOs::MacOs,
             Backend::Podman,
-            "/var/folders/xy/T/repo",
-            "/var/folders/xy/T/repo/.git",
+            "/Users/me/wt",
+            "/var/folders/xy/T/git common",
         ),
         &|_| false,
     );
     assert!(m.remedy.contains("already shared"), "{}", m.remedy);
     assert!(m.remedy.contains("/var/folders"), "{}", m.remedy);
+    assert!(
+        m.remedy
+            .contains("podman machine ssh ls '/var/folders/xy/T/git common'"),
+        "{}",
+        m.remedy
+    );
+    assert!(!m.remedy.contains("/Users/me/wt"), "{}", m.remedy);
     assert!(!m.remedy.contains("machine init"), "{}", m.remedy);
     // The rest of `/var` is not shared, and `/varx` is not under `/var/folders`.
     for (wt, missing) in [
@@ -730,6 +737,20 @@ fn parse_unshared_bind_reads_the_runtimes_own_words() {
     assert_eq!(
         parse_unshared_bind("Error: statfs /Volumes/a: b/repo: no such file or directory"),
         Some("/Volumes/a: b/repo")
+    );
+    // Whitespace inside the extracted source belongs to the path. Trim only
+    // framing before the runtime's diagnostic, never the extracted value.
+    assert_eq!(
+        parse_unshared_bind("docker: bind source path does not exist: /Volumes/repo "),
+        Some("/Volumes/repo ")
+    );
+    assert_eq!(
+        parse_unshared_bind("Error: statfs /Volumes/repo : no such file or directory"),
+        Some("/Volumes/repo ")
+    );
+    assert_eq!(
+        parse_unshared_bind("Error: path '/Volumes/repo ' does not exist"),
+        Some("/Volumes/repo ")
     );
     // Relative paths are not bind sources; never build a remedy from one.
     assert_eq!(parse_unshared_bind("Error: statfs foo: no such file"), None);

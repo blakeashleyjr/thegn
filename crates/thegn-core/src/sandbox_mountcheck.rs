@@ -263,7 +263,7 @@ pub fn parse_missing_sentinel(stderr: &str) -> Option<&str> {
 /// guess cannot mask a different failure.
 pub fn parse_unshared_bind(stderr: &str) -> Option<&str> {
     stderr.lines().find_map(|line| {
-        let l = line.trim();
+        let l = line.trim_start();
         // podman / crun: `Error: statfs /opt/x: no such file or directory`.
         // Only this form carries a trailing `: <errno text>`; the errno text
         // never contains `: `, so cut at the LAST one and keep a path that
@@ -285,8 +285,7 @@ pub fn parse_unshared_bind(stderr: &str) -> Option<&str> {
             .or_else(|| {
                 l.strip_prefix("Error: path '")
                     .and_then(|r| r.rsplit_once("' does not exist").map(|(p, _)| p))
-            })?
-            .trim();
+            })?;
         path.starts_with('/').then_some(path)
     })
 }
@@ -384,9 +383,9 @@ pub fn mount_failure(p: &MountProbe<'_>, have: &dyn Fn(&str) -> bool) -> MountFa
         // to re-add a directory the VM already shares.
         (HostOs::MacOs, Backend::Podman) => format!(
             "{} is already shared by podman's VM, so the share is not the problem — check \
-             the VM itself with `podman machine ssh ls {}`.",
+             the failed bind inside the VM with `podman machine ssh ls {}`.",
             shared_by.unwrap_or(root),
-            p.worktree
+            crate::util::sh_quote(p.missing)
         ),
         (HostOs::MacOs, Backend::Docker) if have("colima") => format!(
             "colima shares only $HOME by default. Restart it with {root} shared: \
