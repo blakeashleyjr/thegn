@@ -15,6 +15,7 @@
 //! A builder that was never polled successfully is `unknown`, not `down`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -52,11 +53,22 @@ pub enum BuilderImageState {
 ///
 /// Tokens are issued by [`BuilderImageRecords::begin_bake`] and must be passed
 /// back to complete or fail that exact attempt. A superseded token has no effect.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct BuilderImageBakeId {
     target: BuilderImageTarget,
     generation: u64,
+    attempt: Arc<()>,
 }
+
+impl PartialEq for BuilderImageBakeId {
+    fn eq(&self, other: &Self) -> bool {
+        self.target == other.target
+            && self.generation == other.generation
+            && Arc::ptr_eq(&self.attempt, &other.attempt)
+    }
+}
+
+impl Eq for BuilderImageBakeId {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BuilderImageBake {
@@ -114,6 +126,7 @@ impl BuilderImageRecords {
         let id = BuilderImageBakeId {
             target: target.clone(),
             generation,
+            attempt: Arc::new(()),
         };
         let record = self.records.entry(target).or_default();
         record.failed_key = None;
@@ -133,7 +146,7 @@ impl BuilderImageRecords {
         let Some(bake) = record.in_flight.as_ref() else {
             return false;
         };
-        if bake.id.generation != id.generation {
+        if &bake.id != id {
             return false;
         }
         let image_key = bake.image_key.clone();
@@ -151,7 +164,7 @@ impl BuilderImageRecords {
         let Some(bake) = record.in_flight.as_ref() else {
             return false;
         };
-        if bake.id.generation != id.generation {
+        if &bake.id != id {
             return false;
         }
         let image_key = bake.image_key.clone();
@@ -529,6 +542,34 @@ mod tests {
         let record = records.record(&target).expect("bake creates a record");
         assert_eq!(record.baked_key(), Some("new"));
         assert_eq!(records.state(&target, Some("old")), BuilderImageState::Stale);
+    }
+
+    #[test]
+    fn bake_tokens_cannot_cross_record_owners() {
+        let target = image_target();
+        let mut first_owner = BuilderImageRecords::default();
+        let first = first_owner
+            .begin_bake(target.clone(), "desired")
+            .expect("generation is available");
+        let mut second_owner = BuilderImageRecords::default();
+        let second = second_owner
+            .begin_bake(target.clone(), "desired")
+            .expect("generation is available");
+
+        assert_ne!(first, second);
+        assert!(!second_owner.complete_bake(&first));
+        assert!(!second_owner.fail_bake(&first));
+        assert_eq!(
+            second_owner.state(&target, Some("desired")),
+            BuilderImageState::Baking
+        );
+        let record = second_owner
+            .record(&target)
+            .expect("second bake creates a record");
+        assert_eq!(record.in_flight_key(), Some("desired"));
+        assert_eq!(record.baked_key(), None);
+        assert_eq!(record.failed_key(), None);
+        assert!(second_owner.complete_bake(&second));
     }
 
     #[test]

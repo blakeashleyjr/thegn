@@ -62,15 +62,28 @@ the in-flight or failed key. Image state SHALL be derived from the desired key
 and record as `unsupported`, `current`, `stale`, `baking`, `unbuilt` or
 `failed`. A completion or failure SHALL affect a record only when it belongs to
 the current bake attempt for that target. No desired key SHALL yield
-`unsupported`; an in-flight desired key SHALL yield `baking`; a matching baked
-key SHALL yield `current`; a matching failed key SHALL yield `failed` unless a
-matching baked key exists; a different baked key SHALL yield `stale`; otherwise
-the state SHALL be `unbuilt`.
+`unsupported`. Otherwise, a matching in-flight key SHALL yield `baking`, even
+when it matches the baked key. Next, a matching baked key SHALL yield `current`,
+including when it also matches the failed key. Next, a matching failed key
+SHALL yield `failed`. A different baked key SHALL yield `stale` only when no
+matching in-flight or failed key takes precedence. Otherwise, the state SHALL
+be `unbuilt`.
 
-#### Scenario: A desired image key changes after a successful bake
+#### Scenario: A desired image key changes after a successful bake with no matching attempt
 
-- **WHEN** the successfully baked key differs from the desired key
+- **WHEN** the successfully baked key differs from the desired key and there is
+  no matching in-flight or failed key
 - **THEN** the image state is `stale`
+
+#### Scenario: An active bake takes precedence over a matching baked key
+
+- **WHEN** the desired key matches both the in-flight and successfully baked keys
+- **THEN** the image state is `baking`
+
+#### Scenario: A matching failed attempt takes precedence over a different baked key
+
+- **WHEN** the desired key matches the failed key and differs from the successfully baked key
+- **THEN** the image state is `failed`
 
 #### Scenario: An older bake completes after a newer attempt starts
 
