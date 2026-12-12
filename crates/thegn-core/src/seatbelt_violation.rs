@@ -100,25 +100,22 @@ pub fn parse_line(line: &str, known_tags: &[RunTag]) -> Option<SeatbeltViolation
 
     let (tagged_message, tag) = known_tags.iter().find_map(|tag| {
         let prefix = message.strip_suffix(tag.as_str())?;
-        prefix
-            .chars()
-            .last()
-            .is_some_and(char::is_whitespace)
-            .then_some((prefix.trim_end(), tag))
+        prefix.strip_suffix(' ').map(|message| (message, tag))
     })?;
 
     let denial = tagged_message.strip_prefix("Sandbox:")?.trim_start();
-    let (process_with_pid, rest) = denial.split_once(')')?;
+    let (process_with_pid, rest) = denial.rsplit_once(") deny(")?;
     let (process, pid) = process_with_pid.rsplit_once('(')?;
     let process = process.trim();
     let pid = pid.parse::<u32>().ok()?;
-    let rest = rest.trim_start();
-    let rest = rest.strip_prefix("deny(")?;
-    let (_, rest) = rest.split_once(')')?;
-    let rest = rest.trim_start();
+    let (count, rest) = rest.split_once(')')?;
+    if count.is_empty() || !count.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let rest = rest.strip_prefix(' ')?;
     let (operation, target) = rest
         .split_once(char::is_whitespace)
-        .map_or((rest, None), |(operation, target)| (operation, Some(target.trim())));
+        .map_or((rest, None), |(operation, target)| (operation, Some(target)));
 
     if process.is_empty()
         || operation.is_empty()
@@ -210,13 +207,61 @@ mod tests {
     }
 
     #[test]
-    fn oversized_record_is_ignored() {
+    fn record_size_limit_accepts_valid_denials_and_rejects_one_byte_over() {
+        let tags = known();
+        let message = concat!(
+            "Sandbox: git(4242) deny(1) file-write-create /worktree/src/main.rs ",
+            "thegn:0101010101010101~a2a2a2a2a2a2a2a2"
+        );
+        let prefix = format!("{{\"eventMessage\":\"{message}\",\"ignored\":\"");
+        let suffix = "\"}";
+        let padding = MAX_SEATBELT_LOG_LINE_BYTES - prefix.len() - suffix.len();
+        let at_limit = format!("{prefix}{}{suffix}", "x".repeat(padding));
+        assert_eq!(at_limit.len(), MAX_SEATBELT_LOG_LINE_BYTES);
+        assert!(parse_line(&at_limit, &tags).is_some());
+
+        let one_over = format!("{prefix}{}{suffix}", "x".repeat(padding + 1));
+        assert_eq!(one_over.len(), MAX_SEATBELT_LOG_LINE_BYTES + 1);
+        assert_eq!(parse_line(&one_over, &tags), None);
+    }
+
+    #[test]
+    fn denial_header_requires_numeric_count_and_separator() {
+        let tags = known();
+        for malformed in [
+            "deny() file-read-data",
+            "deny(garbage) file-read-data",
+            "deny(1)file-read-data",
+        ] {
+            let line = format!(
+                "{{\"eventMessage\":\"Sandbox: shell(81) {malformed} /tmp {tag}\"}}",
+                tag = tag().as_str()
+            );
+            assert_eq!(parse_line(&line, &tags), None, "{malformed}");
+        }
+    }
+
+    #[test]
+    fn process_name_may_contain_parentheses_before_pid() {
         let tags = known();
         let line = format!(
-            "{{\"eventMessage\":\"{}\"}}",
-            "x".repeat(MAX_SEATBELT_LOG_LINE_BYTES)
+            "{{\"eventMessage\":\"Sandbox: helper(debug)(81) deny(1) file-read-data /tmp {tag}\"}}",
+            tag = tag().as_str()
         );
-        assert_eq!(parse_line(&line, &tags), None);
+        let parsed = parse_line(&line, &tags).unwrap();
+        assert_eq!(parsed.process, "helper(debug)");
+        assert_eq!(parsed.pid, 81);
+    }
+
+    #[test]
+    fn target_preserves_trailing_space_before_tag_delimiter() {
+        let tags = known();
+        let line = format!(
+            "{{\"eventMessage\":\"Sandbox: shell(81) deny(1) file-read-data /tmp/name  {tag}\"}}",
+            tag = tag().as_str()
+        );
+        let parsed = parse_line(&line, &tags).unwrap();
+        assert_eq!(parsed.target.as_deref(), Some("/tmp/name "));
     }
 
     #[test]
