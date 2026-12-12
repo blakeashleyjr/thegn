@@ -901,7 +901,9 @@ fn a_failed_manual_refresh_keeps_the_last_good_month_marked_stale() {
     let failed = CalendarPayload {
         month,
         covered: crate::hydrate_calendar::widen(from, to),
-        request: Some(crate::hydrate_calendar::register_month_request(month)),
+        // This fixture exercises only the cache fold; leaving it untagged
+        // avoids advancing process-global navigation request state.
+        request: None,
         events: None,
         error: Some(CalendarViewError::Expansion(ExpansionError::Budget(
             ExpansionLimit::BucketEntries,
@@ -943,4 +945,17 @@ fn an_undrawn_today_chip_is_not_clickable() {
     // A drawn chip (wide popup) still hits.
     let wide = Rect { cols: 60, ..inner };
     assert_eq!(hit(wide, 0, &st, 59, 0), Some(layout::CalHit::Today));
+
+    // A month status replaces the chip visually; its text must not inherit a
+    // Today or next-month hit target when the narrow header makes them overlap.
+    let failed = crate::calendar_docs::CalendarViewError::Expansion(
+        thegn_core::calendar::ExpansionError::Budget(
+            thegn_core::calendar::ExpansionLimit::BucketEntries,
+        ),
+    );
+    let mut unavailable = status_state(BTreeMap::new(), false, Some(failed));
+    unavailable.ui.show_agenda = false;
+    let narrow = Rect { cols: 28, ..inner };
+    assert_eq!(hit(narrow, 0, &unavailable, 27, 0), None);
+    assert_eq!(hit(narrow, 0, &unavailable, 21, 0), None);
 }

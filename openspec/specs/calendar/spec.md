@@ -74,6 +74,17 @@ day-of-month when paging on to a month long enough for it.
 - **THEN** the selection, month, or both change accordingly, and the popup stays
   open
 
+#### Scenario: Clipped agenda stays unfocused
+
+- **WHEN** the popup viewport is filled by the month grid on a short terminal
+- **THEN** Enter and Tab keep focus on the grid, and no clipped agenda row can
+  open a link
+
+#### Scenario: Month status is not a navigation control
+
+- **WHEN** stale, incomplete or unavailable status text replaces the Today chip
+- **THEN** clicking the status text does not navigate to Today or change month
+
 ### Requirement: World clocks are configurable and timezone-accurate
 
 thegn SHALL show a configurable list of world clocks, always including the

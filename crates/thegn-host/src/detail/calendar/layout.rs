@@ -164,7 +164,27 @@ pub(crate) fn hit_rect(clip: Rect, r: Rect, px: usize, py: usize) -> bool {
 }
 
 /// Resolve a click against a laid-out grid.
-pub(crate) fn hit_grid(clip: Rect, g: &GridLayout, px: usize, py: usize) -> Option<CalHit> {
+pub(crate) fn hit_grid(
+    clip: Rect,
+    g: &GridLayout,
+    px: usize,
+    py: usize,
+    status_w: usize,
+) -> Option<CalHit> {
+    // Status text occupies the chip slot visually but is not a control. It can
+    // overlap the next-month keycap in a narrow grid, so exclude those painted
+    // cells before considering any navigation target.
+    if status_w > 0 {
+        let status = Rect {
+            x: clip.x + clip.cols.saturating_sub(status_w),
+            y: g.prev.y,
+            cols: status_w,
+            rows: 1,
+        };
+        if hit_rect(clip, status, px, py) {
+            return None;
+        }
+    }
     if hit_rect(clip, g.prev, px, py) {
         return Some(CalHit::PrevMonth);
     }

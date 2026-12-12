@@ -193,7 +193,7 @@ pub(crate) fn pre_dispatch(
                     } else {
                         1
                     };
-                    d.handle_wheel(delta)
+                    d.handle_wheel(delta, screen)
                 } else if left && !*mouse_left_down {
                     d.handle_click(mx, my, screen)
                 } else {

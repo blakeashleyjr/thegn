@@ -781,6 +781,25 @@ impl DetailOverlay {
     /// row cursor with j/k, fires the selected row's `enter` action on Enter,
     /// and its char-keyed actions on the bound key (all as `Act`).
     pub fn handle_key(&mut self, key: &KeyCode, mods: Modifiers) -> DetailOutcome {
+        self.handle_key_with_viewport(key, mods, None)
+    }
+
+    /// Handle a key using the content height the layer actually paints.
+    pub(crate) fn handle_key_on_screen(
+        &mut self,
+        key: &KeyCode,
+        mods: Modifiers,
+        screen: Rect,
+    ) -> DetailOutcome {
+        self.handle_key_with_viewport(key, mods, self.inner_rect(screen).map(|r| r.rows))
+    }
+
+    fn handle_key_with_viewport(
+        &mut self,
+        key: &KeyCode,
+        mods: Modifiers,
+        viewport_rows: Option<usize>,
+    ) -> DetailOutcome {
         // The log viewer owns every key (it has a text-filter edit sub-mode where
         // Esc/letters must not close/navigate), so it dispatches before the shared
         // guards below.
@@ -791,7 +810,12 @@ impl DetailOverlay {
         // `t` all mean navigation here, and the shared guards below would
         // otherwise read them as scroll or close.
         if let DetailContent::Calendar(c) = &mut self.content {
-            return calendar::keys::handle_calendar_key(&mut c.st, key, mods);
+            return calendar::keys::handle_calendar_key_with_viewport(
+                &mut c.st,
+                key,
+                mods,
+                viewport_rows,
+            );
         }
         if key == &KeyCode::Char('f')
             && !mods.intersects(Modifiers::CTRL | Modifiers::ALT | Modifiers::SUPER)
@@ -1255,16 +1279,35 @@ impl DetailOverlay {
     }
 
     /// Handle a wheel notch: the calendar pages months, everything else scrolls.
-    pub fn handle_wheel(&mut self, delta: i32) -> DetailOutcome {
+    pub fn handle_wheel(&mut self, delta: i32, screen: Rect) -> DetailOutcome {
         if let DetailContent::Calendar(c) = &mut self.content {
             return calendar::keys::handle_calendar_wheel(&mut c.st, delta);
         }
-        let max = self.scroll_max();
+        let inner_rows = self.inner_rect(screen).map_or(self.rows, |r| r.rows);
+        let visible_rows = match &self.content {
+            DetailContent::List(_) => inner_rows.saturating_sub(self.hint.is_some() as usize),
+            DetailContent::Log(_) => inner_rows.saturating_sub(1),
+            _ => inner_rows,
+        };
+        let max = if matches!(self.content, DetailContent::List(_) | DetailContent::Log(_)) {
+            self.content_len().saturating_sub(visible_rows.max(1))
+        } else {
+            self.scroll_max()
+        };
         self.scroll = if delta < 0 {
             self.scroll.saturating_sub(1)
         } else {
             (self.scroll + 1).min(max)
         };
+        // Cursor-follow painting otherwise undoes an explicit wheel scroll.
+        // Move the cursor to the first row in the requested window so both the
+        // painted offset and its cursor agree, including on a clipped layer.
+        if matches!(self.content, DetailContent::Log(_)) {
+            self.log_untail();
+            self.sel = self.scroll;
+        } else if self.actionable() {
+            self.sel = self.scroll;
+        }
         DetailOutcome::Pending
     }
 }

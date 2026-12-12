@@ -2790,6 +2790,46 @@ fn actionable_list_cursor_stays_visible_when_the_box_is_clamped() {
 }
 
 #[test]
+fn wheel_scroll_keeps_actionable_list_cursor_with_the_painted_window() {
+    let rows: Vec<DetailRow> = (0..30)
+        .map(|i| {
+            DetailRow::new(Tok::Slot(S::Text), "·", format!("run-{i:02}"))
+                .on_enter(DetailAction::OpenUrl(format!("https://example.invalid/{i}")))
+        })
+        .collect();
+    let mut ov = list("CI runs", rows, "", 60, 14);
+    let screen = screen();
+    assert_eq!(ov.handle_wheel(1, screen), DetailOutcome::Pending);
+    assert_eq!(ov.scroll, 1);
+    assert_eq!(ov.sel, 1);
+    let mut surface = Surface::new(screen.cols, screen.rows);
+    ov.render(&mut surface, screen);
+    let text = painted_text(&mut surface);
+    assert!(
+        text.lines()
+            .any(|line| line.contains('❯') && line.contains("run-01")),
+        "wheel did not move the painted cursor:\n{text}"
+    );
+}
+
+#[test]
+fn wheel_scroll_unpins_log_cursor_from_the_tail() {
+    let lines: Vec<LogLine> = (0..30).map(|i| err_line(&format!("err-{i:02}"))).collect();
+    let mut ov = list("Notifications", Vec::new(), "", 60, 18);
+    ov.enter_log_view(lines);
+    let screen = screen();
+    assert_eq!(ov.sel, 29);
+    assert_eq!(ov.handle_wheel(-1, screen), DetailOutcome::Pending);
+    assert_eq!(ov.sel, ov.scroll);
+    assert!(matches!(&ov.content, DetailContent::Log(log) if !log.tail));
+    let mut surface = Surface::new(screen.cols, screen.rows);
+    ov.render(&mut surface, screen);
+    let text = painted_text(&mut surface);
+    assert!(text.contains("err-12"), "wheel-up row not drawn:\n{text}");
+    assert!(!text.contains("err-29"), "tail pin overrode wheel-up:\n{text}");
+}
+
+#[test]
 fn keep_row_visible_follows_the_drawn_window() {
     assert_eq!(keep_row_visible(0, 5, 10), 0);
     assert_eq!(keep_row_visible(0, 12, 10), 3);
