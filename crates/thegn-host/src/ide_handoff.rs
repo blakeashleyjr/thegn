@@ -35,6 +35,10 @@ pub(crate) enum Outcome {
         placement: PanePlacement,
         source: String,
         fallback: Option<String>,
+        /// Worktree-relative label for the status line, taken from the
+        /// target rather than the argv (a shell-wrapped launch's last argv
+        /// element is the whole command line).
+        label: String,
     },
     Status(String),
 }
@@ -94,15 +98,16 @@ fn plan_and_launch(
             return Outcome::Status(format!("{source}: IDE handoff unavailable: {error}"));
         }
     };
+    let label = target_label(&target);
     match launch.placement {
         Placement::Pane => Outcome::Pane {
             launch,
             placement,
             source,
             fallback,
+            label,
         },
         Placement::External => {
-            let label = target_label(&target);
             if spawn_external(&launch) {
                 let fallback = fallback.map_or_else(String::new, |note| format!("; {note}"));
                 Outcome::Status(format!("Opened {label} in {}{fallback}", launch.provider))
@@ -332,6 +337,7 @@ pub(crate) fn apply(
             placement,
             source,
             fallback,
+            label,
         } => {
             let focused = session.active_group().map(|group| Path::new(&group.path))
                 == Some(launch.cwd.as_path());
@@ -363,24 +369,11 @@ pub(crate) fn apply(
                 focus.zone = crate::focus::Zone::Center;
                 crate::run::refresh_tab_model(model, session, sb);
                 let fallback = fallback.map_or_else(String::new, |note| format!("; {note}"));
-                model.status = format!(
-                    "Opened {} in {}{fallback}",
-                    target_from_launch(&launch),
-                    launch.provider,
-                );
+                model.status = format!("Opened {label} in {}{fallback}", launch.provider);
             } else {
                 model.status = format!("{source}: failed to open terminal editor pane");
             }
             opened
-        }
-    }
-}
-
-fn target_from_launch(launch: &EditorLaunch) -> String {
-    match launch.operation {
-        thegn_core::editor::EditorOperation::OpenDirectory => "worktree".into(),
-        thegn_core::editor::EditorOperation::OpenFile => {
-            launch.argv.last().cloned().unwrap_or_else(|| "file".into())
         }
     }
 }
@@ -498,6 +491,37 @@ mod tests {
             ["idea", "--line", "7", "/repo/wt/src/lib.rs"].map(String::from)
         );
         assert!(fallback.is_some_and(|note| note.contains("does not support columns")));
+    }
+
+    /// A terminal editor resolved from a command template is shell-wrapped
+    /// (`sh -c "vim '/abs/path'"`), so the argv's last element is the whole
+    /// command line. The pane status must name the worktree-relative file,
+    /// exactly like the external-launch status does.
+    #[test]
+    fn pane_outcome_labels_the_target_file_not_the_shell_command() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), "fn main() {}").unwrap();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.editor.command = "vim {path}".into();
+        let target = EditorTarget::file(root.path(), "src/lib.rs", Some(3), None).unwrap();
+
+        let outcome = plan_and_launch(target, "", "test".into(), PanePlacement::Tab, &cfg);
+        let Outcome::Pane { launch, label, .. } = outcome else {
+            panic!("terminal editor must plan a pane: {outcome:?}");
+        };
+        assert_eq!(launch.placement, Placement::Pane);
+        assert_eq!(label, "src/lib.rs");
+        // The old argv-derived label named the shell command line instead.
+        assert_ne!(launch.argv.last().map(String::as_str), Some("src/lib.rs"));
+
+        let project = EditorTarget::project(root.path()).unwrap();
+        let Outcome::Pane { label, .. } =
+            plan_and_launch(project, "", "test".into(), PanePlacement::Tab, &cfg)
+        else {
+            panic!("terminal editor must plan a pane");
+        };
+        assert_eq!(label, "worktree");
     }
 
     #[test]

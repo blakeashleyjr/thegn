@@ -13,6 +13,9 @@ use std::time::Duration;
 /// Maximum compressed image data retained from a committed baseline.
 pub(crate) const MAX_BASELINE_BYTES: usize = 32 * 1024 * 1024;
 const GIT_DEADLINE: Duration = Duration::from_secs(3);
+/// Room for an `ls-tree -z` record's mode, type, SHA-256 object id and
+/// separators around the path, with margin.
+const LS_TREE_RECORD_OVERHEAD: usize = 256;
 
 /// A committed image version, pinned to both its commit and blob identities.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,10 +61,12 @@ pub(crate) fn read_head_image(
     let commit = trim_line(&commit)?;
     validate_oid(commit)?;
 
+    // One `-z` record: `<mode> <type> <oid>\t<path>\0`. Size the cap from
+    // the path so any legal path fits (a fixed cap refused long paths).
     let tree = git_capture(
         worktree,
         &["ls-tree", "-z", "--full-tree", commit, "--", relative_path],
-        1024,
+        relative_path.len().saturating_add(LS_TREE_RECORD_OVERHEAD),
         cancel,
     )?;
     let Some(blob) = exact_regular_blob(&tree, relative_path)? else {
@@ -104,22 +109,40 @@ fn git_capture(
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
     let mut command = thegn_core::util::git_cmd(worktree);
+    // `GIT_NO_LAZY_FETCH` rather than `--no-lazy-fetch`: the flag only exists
+    // in git >= 2.44 and older git rejects the whole invocation, while the
+    // variable is ignored there (and those versions never lazy-fetch on
+    // `cat-file` of a missing promisor object anyway).
     command
-        .args([
-            "--no-pager",
-            "--no-replace-objects",
-            "--no-lazy-fetch",
-            "--literal-pathspecs",
-        ])
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args(["--no-pager", "--no-replace-objects", "--literal-pathspecs"])
         .args(args);
-    crate::preview_jobs::bounded_capture(&mut command, cancel, GIT_DEADLINE, cap).map_err(|error| {
-        match error {
-            crate::preview_jobs::CaptureError::Capped(_) if args.first() == Some(&"cat-file") => {
-                "committed image exceeds the 32 MiB comparison limit".to_string()
-            }
-            error => format!("committed image lookup failed: {error:?}"),
+    crate::preview_jobs::bounded_capture(&mut command, cancel, GIT_DEADLINE, cap)
+        .map_err(|error| capture_error_message(args.first().copied().unwrap_or_default(), error))
+}
+
+fn capture_error_message(subcommand: &str, error: crate::preview_jobs::CaptureError) -> String {
+    match error {
+        crate::preview_jobs::CaptureError::Capped(_) if subcommand == "cat-file" => {
+            "committed image exceeds the 32 MiB comparison limit".to_string()
         }
-    })
+        // Never `{error:?}`: `Capped` carries the captured stdout.
+        crate::preview_jobs::CaptureError::Capped(_) => {
+            format!("committed image lookup failed: git {subcommand} output exceeded its limit")
+        }
+        crate::preview_jobs::CaptureError::Spawn(error) => {
+            format!("committed image lookup failed: could not run git: {error}")
+        }
+        crate::preview_jobs::CaptureError::Cancelled => {
+            "committed image lookup failed: cancelled".to_string()
+        }
+        crate::preview_jobs::CaptureError::Timeout => {
+            "committed image lookup failed: git timed out".to_string()
+        }
+        crate::preview_jobs::CaptureError::Failed => {
+            format!("committed image lookup failed: git {subcommand} failed")
+        }
+    }
 }
 
 fn trim_line(bytes: &[u8]) -> Result<&str, String> {
@@ -373,6 +396,33 @@ mod tests {
             .unwrap(),
             None
         );
+    }
+
+    /// A legal repository path longer than the old fixed 1 KiB `ls-tree`
+    /// cap (six 200-byte components) must still resolve its baseline, and a
+    /// capped metadata read must not dump the captured bytes into the error.
+    #[test]
+    fn long_relative_paths_resolve_their_committed_blob() {
+        let repo = Repo::new();
+        let dir = "d".repeat(200);
+        let path = format!("{dir}/{dir}/{dir}/{dir}/{dir}/{dir}/img.png");
+        assert!(path.len() > 1024);
+        repo.put(&path, b"deep image");
+        repo.commit();
+        let baseline = read_head_image(repo.root(), &path, &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(baseline.bytes, b"deep image");
+    }
+
+    #[test]
+    fn capped_metadata_errors_do_not_echo_captured_bytes() {
+        let message = capture_error_message(
+            "ls-tree",
+            crate::preview_jobs::CaptureError::Capped(vec![b'x'; 4096]),
+        );
+        assert!(message.contains("committed image lookup failed"));
+        assert!(message.len() < 128, "{message}");
     }
 
     #[test]
