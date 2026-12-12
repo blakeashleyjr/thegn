@@ -155,6 +155,7 @@ pub mod db_pr_agent_outcome;
 pub mod db_producer_lease;
 mod db_projects;
 pub mod db_remote_health;
+pub mod db_sandbox_backend_hint;
 mod db_review_tasks;
 mod db_semantic;
 mod db_session_migration;

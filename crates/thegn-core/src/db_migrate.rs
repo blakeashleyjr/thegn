@@ -3044,6 +3044,44 @@ pub(crate) fn verify_v124_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v125: a bounded cache of the last successful sandbox backend per local
+/// host/config/runtime identity.
+pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sandbox_backend_hints (
+           host_identity TEXT NOT NULL
+             CHECK(length(CAST(host_identity AS BLOB)) BETWEEN 1 AND 256),
+           config_fingerprint TEXT NOT NULL
+             CHECK(length(CAST(config_fingerprint AS BLOB)) BETWEEN 1 AND 128),
+           binary_identity TEXT NOT NULL
+             CHECK(length(CAST(binary_identity AS BLOB)) BETWEEN 1 AND 256),
+           backend TEXT NOT NULL
+             CHECK(length(CAST(backend AS BLOB)) BETWEEN 1 AND 32),
+           succeeded_at_ms INTEGER NOT NULL CHECK(succeeded_at_ms >= 0),
+           generation INTEGER NOT NULL CHECK(generation > 0),
+           PRIMARY KEY(host_identity, config_fingerprint, binary_identity)
+         );
+         CREATE INDEX IF NOT EXISTS idx_sandbox_backend_hints_age
+           ON sandbox_backend_hints(succeeded_at_ms DESC, generation DESC);",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT host_identity, config_fingerprint, binary_identity, backend,
+                succeeded_at_ms, generation FROM sandbox_backend_hints LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v125 sandbox_backend_hints is unusable ({error})"))?;
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master
+         WHERE type='index' AND name='idx_sandbox_backend_hints_age'",
+        [],
+        |_| Ok(()),
+    )?;
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
