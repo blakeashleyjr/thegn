@@ -345,24 +345,51 @@ fn usable_bwrap() -> Option<PathBuf> {
 struct InstallerUncontained {
     what: String,
     name: String,
+    /// Whether the install came from `thegn mcp install`, the only verb that
+    /// accepts `--unsafe-host-install`. Other callers (`thegn debug setup`)
+    /// must not point at an MCP command that has no such server.
+    mcp_remedy: bool,
 }
 
 impl std::fmt::Display for InstallerUncontained {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if std::env::consts::OS == "linux" {
+        let linux = std::env::consts::OS == "linux";
+        let why = if linux {
+            "bubblewrap (bwrap) with user namespaces is not usable here"
+        } else {
+            "containment is unavailable on this platform"
+        };
+        write!(
+            f,
+            "refusing to run the {} installer for `{}` uncontained: {why}, and npm install scripts / cargo build.rs would run with your host files; ",
+            self.what, self.name
+        )?;
+        if linux {
+            f.write_str("install bwrap, or ")?;
+        }
+        if self.mcp_remedy {
             write!(
                 f,
-                "refusing to run the {} installer for `{}` uncontained: bubblewrap (bwrap) with user namespaces is not usable here, and npm install scripts / cargo build.rs would run with your host files; install bwrap, or rerun interactively with `thegn mcp install {} --unsafe-host-install`",
-                self.what, self.name, self.name
+                "rerun interactively with `thegn mcp install {} --unsafe-host-install`",
+                self.name
             )
         } else {
             write!(
                 f,
-                "refusing to run the {} installer for `{}` uncontained: containment is unavailable on this platform, and npm install scripts / cargo build.rs would run with your host files; rerun interactively with `thegn mcp install {} --unsafe-host-install`",
-                self.what, self.name, self.name
+                "install `{}` yourself and put it on PATH or set [managed_tools.{}] path",
+                self.name, self.name
             )
         }
     }
+}
+
+/// Retarget a refused-uncontained error at callers that have no
+/// `--unsafe-host-install` option, leaving every other error untouched.
+fn without_mcp_remedy(mut error: anyhow::Error) -> anyhow::Error {
+    if let Some(refusal) = error.downcast_mut::<InstallerUncontained>() {
+        refusal.mcp_remedy = false;
+    }
+    error
 }
 
 impl std::error::Error for InstallerUncontained {}
@@ -378,6 +405,7 @@ fn installer_containment(
             InstallerUncontained {
                 what,
                 name: name.to_owned(),
+                mcp_remedy: true,
             }
             .into()
         }),
@@ -588,11 +616,15 @@ impl Capture {
         }
         // Cut both halves to line boundaries and redact them separately, so a
         // secret straddling the elision can never leave a readable fragment.
-        if let Some(i) = head.rfind('\n') {
-            head.truncate(i);
+        // A half with no line boundary is entirely a fragment of the line
+        // that straddles the elision, so none of it is kept.
+        match head.rfind('\n') {
+            Some(i) => head.truncate(i),
+            None => head.clear(),
         }
-        if let Some(i) = tail.find('\n') {
-            tail.drain(..=i);
+        match tail.find('\n') {
+            Some(i) => drop(tail.drain(..=i)),
+            None => tail.clear(),
         }
         format!(
             "{}\n[... {} bytes elided ...]\n{}",
@@ -880,7 +912,9 @@ where
                     | "localappdata"
                     | "comspec"
             );
-        if key_text.eq_ignore_ascii_case("HOME") {
+        // An empty HOME would yield a relative RUSTUP_HOME (`.rustup`),
+        // resolved against the installer's working directory (staging).
+        if key_text.eq_ignore_ascii_case("HOME") && !value.is_empty() {
             host_home = Some(PathBuf::from(&value));
         }
         if key_text.eq_ignore_ascii_case("RUSTUP_HOME") {
@@ -1434,7 +1468,7 @@ fn acquire_github_release(tool: &ManagedTool, asset: &str, url: &str) -> Result<
 /// path for tools without a bespoke setup (the pi setup drives [`acquire`]
 /// directly to preserve its seed/register ordering; the debugger uses this).
 pub fn install(tool: &ManagedTool, force: bool) -> Result<()> {
-    install_with(tool, force, HostInstall::Refuse)
+    install_with(tool, force, HostInstall::Refuse).map_err(without_mcp_remedy)
 }
 
 pub(crate) fn install_with(
@@ -2394,6 +2428,36 @@ mod tests {
     }
 
     #[test]
+    fn non_mcp_install_refusal_does_not_name_an_mcp_command() {
+        // `thegn debug setup` reaches the installer through `install`, which
+        // has no `--unsafe-host-install` option and no `[mcp_servers]` entry.
+        let refused =
+            installer_containment(None, HostInstall::Refuse, "cargo".to_owned(), "bugstalker")
+                .unwrap_err();
+        let message = without_mcp_remedy(refused).to_string();
+        assert!(!message.contains("thegn mcp install"), "{message}");
+        assert!(!message.contains("--unsafe-host-install"), "{message}");
+        assert!(
+            message.contains("[managed_tools.bugstalker] path"),
+            "{message}"
+        );
+        // Unrelated errors pass through unchanged.
+        let other = without_mcp_remedy(anyhow::anyhow!("npm install failed"));
+        assert_eq!(other.to_string(), "npm install failed");
+    }
+
+    #[test]
+    fn installer_env_ignores_an_empty_home_for_rustup() {
+        let home = Path::new("/private/install-home");
+        let env = installer_env(vec![(OsString::from("HOME"), OsString::new())], home);
+        assert!(
+            env.iter()
+                .all(|(key, value)| key != "RUSTUP_HOME" || Path::new(value).is_absolute()),
+            "{env:?}"
+        );
+    }
+
+    #[test]
     fn installer_network_policy_is_offline_only_when_contained() {
         let mut contained = vec![
             OsString::from("npm"),
@@ -3060,6 +3124,28 @@ mod tests {
         assert!(a.lines().all(|l| l.len() == 32));
         let b = b.split_once("...]\n").unwrap().1;
         assert!(b.lines().all(|l| l.len() == 32));
+    }
+
+    #[test]
+    fn render_drops_unterminated_fragments_at_the_elision() {
+        // Built at runtime so no token-shaped literal sits in the source.
+        let token = format!("gh{}_{}", "p", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+        // One unbroken line whose token straddles both the head cut (byte
+        // KEEP_HEAD) and, separately, the start of the retained tail.
+        let mut line = "a".repeat(KEEP_HEAD - 10);
+        line.push_str(&token);
+        line.push(' ');
+        line.push_str(&"b".repeat(5000));
+        line.push_str(&token);
+        line.push_str(&"c".repeat(KEEP_TAIL - 20));
+        let mut c = Capture::default();
+        c.push(line.as_bytes());
+        let r = c.render();
+        assert!(r.contains("bytes elided"), "{r}");
+        // Neither the token head (cut off in `head`) nor its tail-side
+        // remainder (left at the start of `tail`) survives.
+        assert!(!r.contains("ghp_ABCDEF"), "{r}");
+        assert!(!r.contains("0123456789"), "{r}");
     }
 
     #[test]
