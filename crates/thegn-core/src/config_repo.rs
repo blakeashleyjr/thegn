@@ -351,14 +351,36 @@ pub(crate) fn load_repo_overlay(repo_root: &Path) -> Option<RepoConfigFile> {
     let candidate = discovery.selected()?;
     match parse_repo_config(&candidate.body, candidate.format) {
         Ok(config) => Some(config),
-        Err(error) => {
+        Err(_) => {
+            let location = if candidate.format == OverlayFormat::Toml {
+                toml::from_str::<RepoConfigFile>(&candidate.body)
+                    .err()
+                    .and_then(|error| error.span())
+                    .map(|span| source_location(&candidate.body, span.start))
+            } else {
+                None
+            };
+            let location = location
+                .map(|location| format!(" at {location}"))
+                .unwrap_or_default();
             crate::config::config_warn(&format!(
-                "{}: parse error: {error}; ignoring",
-                candidate.path.display()
+                "{}: {} overlay could not be parsed{location}; ignoring",
+                candidate.path.display(),
+                candidate.format
             ));
             None
         }
     }
+}
+
+fn source_location(body: &str, offset: usize) -> String {
+    let prefix = body.get(..offset).unwrap_or(body);
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let column = prefix
+        .rsplit('\n')
+        .next()
+        .map_or(1, |line| line.chars().count() + 1);
+    format!("line {line}, column {column}")
 }
 
 fn warn_about_shadowed(discovery: &RepoOverlayDiscovery) {
@@ -487,6 +509,29 @@ mod tests {
             assert!(errors[0].path.is_empty());
             assert!(errors[0].message.starts_with("syntax error:"));
         }
+    }
+
+    #[test]
+    fn malformed_overlay_warning_has_path_and_location_without_source_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".thegn.toml");
+        std::fs::write(&path, "env = \"OVERLAY_SENTINEL\" trailing\n").unwrap();
+
+        let (loaded, warnings, _) =
+            crate::config_diagnostics::capture_quiet(|| load_repo_overlay(dir.path()));
+
+        assert!(loaded.is_none());
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains(&path.display().to_string()),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("TOML overlay could not be parsed at line 1, column"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("; ignoring"), "{warnings:?}");
+        assert!(!warnings[0].contains("OVERLAY_SENTINEL"), "{warnings:?}");
     }
 
     #[test]

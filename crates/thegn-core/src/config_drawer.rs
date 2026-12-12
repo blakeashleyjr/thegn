@@ -462,9 +462,11 @@ mod tests {
         assert_eq!(cwd, PathBuf::from("/home/user/.db"));
     }
 
-    #[cfg(windows)]
     #[test]
     fn worktree_cwd_rejects_windows_rooted_and_drive_relative_paths() {
+        if !crate::testenv::require_or_skip("Windows path semantics", cfg!(windows)) {
+            return;
+        }
         for cwd in [r"\escape", r"C:escape", r"\\server\share\x"] {
             assert!(
                 validate_drawer_cwd(DrawerScope::Worktree, cwd).is_err(),
