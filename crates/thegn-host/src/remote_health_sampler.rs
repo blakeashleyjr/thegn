@@ -61,7 +61,10 @@ pub(crate) fn cadence(attached: bool) -> Duration {
 /// Whether the provider's state word proves the sandbox is running. An unknown
 /// state is not proof: the sampler never risks waking a sandbox.
 pub(crate) fn probe_allowed(state: Option<&str>) -> bool {
-    state.is_some() && !fleet_cost::is_stopped_state(state)
+    state.is_some_and(|state| {
+        !fleet_cost::is_stopped_state(Some(state))
+            && !state.trim().eq_ignore_ascii_case("stopping")
+    })
 }
 
 /// Seconds of lifetime left (negative = overdue); `None` without a configured
@@ -250,7 +253,13 @@ pub(crate) fn visit(
 ) -> Visit {
     let key = target.key();
     if !probe_allowed(target.state.as_deref()) {
-        schedule.saw_cold(&key);
+        let terminated = target.state.as_deref().is_some_and(|state| {
+            state.trim().eq_ignore_ascii_case("failed")
+                || state.trim().eq_ignore_ascii_case("aborted")
+        });
+        if !terminated {
+            schedule.saw_cold(&key);
+        }
         return Visit::Skipped;
     }
     if !schedule.due(&key, now_ms) {
@@ -517,11 +526,46 @@ mod tests {
             (Some("warm"), false),
             (Some("cold"), false),
             (Some("stopped"), false),
+            (Some("stopping"), false),
             (Some("suspended"), false),
             (None, false),
         ] {
             assert_eq!(probe_allowed(state), allowed, "{state:?}");
         }
+    }
+
+    #[test]
+    fn failed_session_is_skipped_without_becoming_an_idle_sleep_clue() {
+        let db = Db::open_memory().unwrap();
+        let fake = Fake::new(vec![probe("boot-a", 1_000), probe("boot-b", 1_000)]);
+        let mut schedule = Schedule::default();
+        let running = target("running");
+        assert!(matches!(
+            visit(&db, &fake, &mut schedule, &running, true, NOW),
+            Visit::Sampled(_)
+        ));
+
+        assert_eq!(
+            visit(&db, &fake, &mut schedule, &target("failed"), true, NOW + 30_000),
+            Visit::Skipped
+        );
+        assert_eq!(*fake.calls.borrow(), 1);
+
+        let Visit::Sampled(events) = visit(
+            &db,
+            &fake,
+            &mut schedule,
+            &running,
+            true,
+            NOW + 300_000,
+        ) else {
+            panic!("expected a sample");
+        };
+        assert_eq!(
+            restart_warning("sandbox", &events).as_deref(),
+            Some("sandbox restarted (cause unknown)")
+        );
+        assert_eq!(*fake.calls.borrow(), 2);
     }
 
     #[test]

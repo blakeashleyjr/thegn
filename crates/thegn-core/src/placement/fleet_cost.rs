@@ -405,7 +405,7 @@ pub fn join(inventory: Vec<EnvInventory>, recorded: Vec<RecordedSandbox>) -> Fle
 
 /// Whether a provider state means the sandbox is not currently burning
 /// compute (storage may still bill). Vercel's `failed` and `aborted` are
-/// ended sessions its provider treats like `stopped`.
+/// ended sessions its provider treats like `stopped`; `stopping` still bills.
 pub fn is_stopped_state(state: Option<&str>) -> bool {
     state.is_some_and(|s| {
         matches!(
@@ -413,7 +413,6 @@ pub fn is_stopped_state(state: Option<&str>) -> bool {
             "stopped"
                 | "failed"
                 | "aborted"
-                | "stopping"
                 | "suspended"
                 | "destroyed"
                 | "destroying"
@@ -1174,6 +1173,7 @@ mod tests {
         assert!(is_stopped_state(Some("COLD")));
         assert!(!is_stopped_state(Some("started")));
         assert!(!is_stopped_state(None));
+        assert!(!is_stopped_state(Some("stopping")));
     }
 
     /// Vercel reports an ended sandbox as `failed` or `aborted` (the provider
@@ -1199,6 +1199,24 @@ mod tests {
         assert!(close(cost.total_hourly, 0.0), "{}", cost.total_hourly);
         let caps = budgets(&[("vercel", 0.0, 0.5)]);
         assert_eq!(admit_new(&cost, "vercel", &caps), Ok(()));
+    }
+
+    #[test]
+    fn vercel_stopping_sandboxes_still_burn_and_count_toward_admission() {
+        let view = FleetView {
+            rows: vec![FleetRow {
+                provider: "vercel".into(),
+                id: "stopping".into(),
+                size: Some("4vcpu".into()),
+                state: Some("stopping".into()),
+                ..FleetRow::default()
+            }],
+            ..FleetView::default()
+        };
+        let cost = fleet_cost(&view, BUNDLED_PRICES, &BTreeMap::new(), 3_600_000);
+        assert!(close(cost.total_hourly, 0.6816));
+        let caps = budgets(&[("vercel", 0.0, 0.6816)]);
+        assert!(admit_new(&cost, "vercel", &caps).is_err());
     }
 
     /// A provider-reported creation time far in the past must not overflow

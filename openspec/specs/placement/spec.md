@@ -198,6 +198,27 @@ their count; `fleet list --all` SHALL show them.
 - **WHEN** the user runs `fleet list --all`
 - **THEN** the down records appear in the list
 
+### Requirement: Vercel fleet cost follows compute billing states
+
+Fleet cost SHALL report zero current hourly compute burn for Vercel sessions
+in `failed` or `aborted`, and those sessions SHALL NOT prevent admission under
+`[placement.fleet_budget.vercel].max_hourly` on their own. A Vercel session in
+`stopping` SHALL continue to count as hourly compute burn and SHALL count
+toward that admission limit, matching Vercel's billing policy.
+
+#### Scenario: Ended Vercel sessions do not block fleet admission
+
+- **WHEN** the fleet has only priced Vercel sessions in `failed` or `aborted`
+  and the fleet budget is otherwise available
+- **THEN** those rows contribute zero current compute burn and do not block a
+  new sandbox under `max_hourly`
+
+#### Scenario: Stopping Vercel sessions count toward fleet admission
+
+- **WHEN** priced Vercel sessions in `stopping` bring hourly burn to the
+  configured `max_hourly`
+- **THEN** a new sandbox is refused by the fleet budget
+
 ### Requirement: Independent hosts join the pool with probed capacity behind a conservative haircut
 
 thegn SHALL admit user-owned (`[host.*]` ssh/iroh/local) machines to the
