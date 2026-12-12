@@ -108,15 +108,18 @@ impl StartCell {
                 }
             })?;
         }
-        let mut result = self.result.lock().unwrap();
         #[cfg(test)]
         self.waiters
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut result = self.result.lock().unwrap();
         while result.is_none() {
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 return Err(LspError::Cancelled);
             }
             result = self.ready.wait(result).unwrap();
+        }
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(LspError::Cancelled);
         }
         result.as_ref().unwrap().clone()
     }
@@ -1700,7 +1703,8 @@ impl LspDiagnostics {
         let host_pressure = self
             .resource_counts
             .is_some_and(|counts| counts.total_clients as usize >= MAX_TOTAL_INSTANCES * 3 / 4);
-        if self.slot_counts.contains_key(root) || states_need_row || host_pressure {
+        let counts_need_row = counts.starting > 0 || counts.backing_off > 0;
+        if counts_need_row || states_need_row || host_pressure {
             let mut message = format!(
                 "LSP servers: {} running, {} starting, {} backing off",
                 counts.live, counts.starting, counts.backing_off
@@ -1920,33 +1924,17 @@ impl LspDiagnostics {
         }
     }
 
-    /// Record the slot counts of `root`. Only counts with something starting or backing off are kept (a healthy root shows no row and holds no entry).
+    /// Record the latest slot counts of `root` for use if a health row is needed.
     pub fn set_slot_counts(&mut self, root: &Path, counts: LspSlotCounts) {
-        if counts.starting == 0 && counts.backing_off == 0 {
-            self.slot_counts.remove(root);
-            if self.slot_states.get(root).is_some_and(|states| {
-                states
-                    .iter()
-                    .all(|(_, state)| matches!(state, LspSlotState::Ready))
-            }) {
-                self.slot_states.remove(root);
-            }
-        } else {
-            self.slot_counts.insert(root.to_path_buf(), counts);
-        }
+        self.slot_counts.insert(root.to_path_buf(), counts);
     }
 
-    /// Record bounded slot states for `root`. Ready-only snapshots are kept
-    /// only while the counts row is already needed for starting/backoff
-    /// pressure; degraded, backoff, and starting states create the
-    /// same single info row even when no count is nonzero.
+    /// Record bounded slot states for `root`; a ready-only snapshot is shown
+    /// only when another condition, such as host pressure, requires the row.
     pub fn set_slot_states(&mut self, root: &Path, mut states: Vec<(String, LspSlotState)>) {
         states.sort_by(|a, b| a.0.cmp(&b.0));
         states.truncate(MAX_SERVER_ROWS);
-        let has_pressure = states
-            .iter()
-            .any(|(_, state)| !matches!(state, LspSlotState::Ready));
-        if states.is_empty() || (!has_pressure && !self.slot_counts.contains_key(root)) {
+        if states.is_empty() {
             self.slot_states.remove(root);
         } else {
             self.slot_states.insert(root.to_path_buf(), states);
@@ -2801,6 +2789,68 @@ mod tests {
             starter.join().unwrap().is_ok(),
             "the start itself completes"
         );
+    }
+
+    #[test]
+    fn cancelled_coalesced_waiter_releases_permit_when_start_is_already_complete() {
+        let (inner, _rx) = enabled_inner();
+        let root = Path::new("/completed-coalesced-cancel");
+        let generation = inner.diag_tx.register(root, "rust").unwrap();
+        let client = fake_client(root, "rust", inner.diag_tx.clone(), generation).unwrap();
+        let cell = Arc::new(StartCell::new());
+        cell.finish(Ok(client));
+        let waiting_cell = cell.clone();
+        inner.clients.lock().unwrap().map.insert(
+            (root.to_path_buf(), "rust".into()),
+            ClientSlot::Starting { cell, generation },
+        );
+
+        // Hold the completed result lock so the waiter registers cancellation
+        // and then blocks before observing the successful start.
+        let result_guard = waiting_cell.result.lock().unwrap();
+        let cancel = CancelToken::new();
+        let waiter_cancel = cancel.clone();
+        let cancel_observer = cancel.clone();
+        let waiter_inner = inner.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let result = waiter_inner
+                .admitted_with(root, "rust", Some(&waiter_cancel), |_, _, _, _| {
+                    panic!("coalesced waiter must not start another client")
+                })
+                .map(|_| ());
+            done_tx.send(result).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while inner.admission.in_flight(root) == 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(inner.admission.in_flight(root), 1);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while waiting_cell.waiters.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            waiting_cell.waiters.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let cancel_thread = std::thread::spawn(move || cancel.cancel());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !cancel_observer.is_cancelled() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(cancel_observer.is_cancelled());
+        drop(result_guard);
+        cancel_thread.join().unwrap();
+
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Err(LspError::Cancelled)
+        );
+        waiter.join().unwrap();
+        assert_eq!(inner.admission.in_flight(root), 0);
     }
 
     #[test]
@@ -5043,6 +5093,16 @@ mod tests {
     fn host_capacity_pressure_is_visible_in_the_active_roots_health_row() {
         let root = Path::new("/active");
         let mut store = LspDiagnostics::new();
+        // Match hydration order: root snapshots arrive before host pressure.
+        store.set_slot_counts(
+            root,
+            LspSlotCounts {
+                live: 3,
+                starting: 0,
+                backing_off: 0,
+            },
+        );
+        store.set_slot_states(root, vec![("rust".into(), LspSlotState::Ready)]);
         assert!(store.set_resource_counts(Some(LspResourceCounts {
             total_clients: (MAX_TOTAL_INSTANCES * 3 / 4) as u32,
             roots: 11,
@@ -5060,8 +5120,13 @@ mod tests {
             .expect("host capacity pressure gets an info row");
         assert!(
             row.message
+                .contains("LSP servers: 3 running, 0 starting, 0 backing off")
+        );
+        assert!(
+            row.message
                 .contains("host capacity 48/64 across 11 worktree roots")
         );
+        assert!(row.message.contains("states: rust=ready"));
         assert_eq!(
             dst.iter()
                 .filter(|item| item.code.as_deref() == Some(SERVER_COUNT_CODE))
@@ -5081,7 +5146,7 @@ mod tests {
     }
 
     #[test]
-    fn slot_counts_without_pressure_are_not_stored_and_follow_retain_roots() {
+    fn ready_slot_snapshots_do_not_render_without_pressure_and_follow_retained_roots() {
         let root = Path::new("/r");
         let mut store = LspDiagnostics::new();
         store.set_slot_counts(
@@ -5092,7 +5157,7 @@ mod tests {
                 backing_off: 0,
             },
         );
-        assert!(store.is_empty());
+        assert!(!store.is_empty());
         let mut dst = Vec::new();
         store.merge_into(root, &mut dst);
         assert!(!dst.iter().any(is_health_row));
@@ -5118,6 +5183,6 @@ mod tests {
             },
         );
         store.set_slot_counts(root, LspSlotCounts::default());
-        assert!(store.is_empty());
+        assert!(!store.is_empty());
     }
 }

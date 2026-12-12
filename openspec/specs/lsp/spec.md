@@ -129,9 +129,12 @@ even if the initializer has not returned yet.
 
 - **WHEN** outline, references, or hover is requested while that worktree's
   language server is overloaded, or an in-flight lookup is superseded by leaving
-  references with Esc or changing the active worktree
+  references with Esc or changing the active worktree, including while its
+  server lookup is coalesced behind another request's initializer
 - **THEN** outline and hover report `language server busy` on the status line,
-  references show it as the view note, and superseded lookups are cancelled
+  references show it as the view note, and a superseded lookup returns
+  `Cancelled` and releases its admission slot even if the shared initializer
+  continues and later completes successfully
 
 ### Requirement: Requests are gated by negotiated server capabilities
 

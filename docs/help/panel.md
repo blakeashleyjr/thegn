@@ -510,11 +510,14 @@ server cap and refresh with the model swap; they clear when backoff ends and
 the server starts. While a server is starting, backing off or degraded (running
 again after earlier failed starts or quick crashes), one Info row also reports
 `LSP servers: N running, M starting, K backing off` for the active worktree
-root, followed by `states:` and each server's state (`ready`, `starting`,
-`degraded(N)`, `backoff(Ns)`). While the host runs at least 48 language
-servers, the row also shows the host-wide count. It is absent when every server
-is ready and the host is below that threshold; expired backoffs and servers
-without an installed binary are not counted.
+root. A `states:` list is optional and bounded: when present, it names server
+states (`ready`, `starting`, `degraded(N)`, `backoff(Ns)`) within the available
+detail space. The list may be omitted if long registry keys fill the 512-byte
+detail limit. The row can also appear without `states:` under host-only
+pressure. While the host has at least 48 live or starting language servers,
+the row also shows the host-wide count and worktree-root count. It is absent
+when every server is ready and the host is below that threshold; expired
+backoffs and servers without an installed binary are not counted.
 
 {{keys:problems}}
 
