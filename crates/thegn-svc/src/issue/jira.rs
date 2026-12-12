@@ -263,6 +263,16 @@ fn partial_update(
     }
 }
 
+/// The error for a status target that has no matching Jira transition and
+/// does not already hold. Nothing was posted, so status is unapplied.
+fn unavailable_status_error(applied: &[&'static str], error: IssueError) -> IssueError {
+    if applied.is_empty() {
+        error
+    } else {
+        partial_update(applied, &["status"], &[], error)
+    }
+}
+
 fn is_definitive_transition_rejection(error: &IssueError) -> bool {
     match error {
         IssueError::Auth(_) => true,
@@ -301,17 +311,49 @@ fn parse_ms(s: Option<&str>) -> i64 {
         .unwrap_or(0)
 }
 
+/// ADF inline nodes carry their own whitespace: a word split across marks
+/// (`un` + bold `believ` + `able`) is several sibling text nodes.
+fn is_adf_inline(val: &serde_json::Value) -> bool {
+    matches!(
+        val.get("type").and_then(|t| t.as_str()),
+        Some(
+            "text"
+                | "hardBreak"
+                | "mention"
+                | "emoji"
+                | "inlineCard"
+                | "date"
+                | "status"
+                | "placeholder"
+        )
+    )
+}
+
 fn extract_text(val: &serde_json::Value) -> String {
     match val {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Object(m) => {
             // Atlassian Document Format (ADF) — walk `content` array.
             if let Some(content) = m.get("content").and_then(|c| c.as_array()) {
+                // Inline runs concatenate verbatim; block nodes stay separated.
+                let separator = if !content.is_empty() && content.iter().all(is_adf_inline) {
+                    ""
+                } else {
+                    " "
+                };
                 content
                     .iter()
-                    .map(extract_text)
+                    .map(|child| {
+                        if separator.is_empty()
+                            && child.get("type").and_then(|t| t.as_str()) == Some("hardBreak")
+                        {
+                            "\n".to_string()
+                        } else {
+                            extract_text(child)
+                        }
+                    })
                     .collect::<Vec<_>>()
-                    .join(" ")
+                    .join(separator)
             } else if let Some(text) = m.get("text").and_then(|t| t.as_str()) {
                 text.to_string()
             } else {
@@ -676,12 +718,15 @@ impl IssueBackend for JiraBackend {
             }
             super::identity::jira_project(project_key).map_err(IssueError::Parse)?;
 
+            // No priority leaves the project's scheme default in place: a
+            // forced "Medium" overrides it and is rejected outright on
+            // instances that renamed their priorities or hide the field.
             let priority_name = match draft.priority {
-                IssuePriority::Urgent => "Highest",
-                IssuePriority::High => "High",
-                IssuePriority::Medium => "Medium",
-                IssuePriority::Low => "Low",
-                IssuePriority::None => "Medium",
+                IssuePriority::Urgent => Some("Highest"),
+                IssuePriority::High => Some("High"),
+                IssuePriority::Medium => Some("Medium"),
+                IssuePriority::Low => Some("Low"),
+                IssuePriority::None => None,
             };
 
             #[derive(Serialize)]
@@ -694,7 +739,8 @@ impl IssueBackend for JiraBackend {
                 summary: &'a str,
                 description: Option<Description<'a>>,
                 issuetype: IssueType,
-                priority: PriorityName,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                priority: Option<PriorityName>,
             }
             #[derive(Serialize)]
             struct ProjectKey<'a> {
@@ -736,21 +782,23 @@ impl IssueBackend for JiraBackend {
                 fields: CreateFields {
                     project: ProjectKey { key: project_key },
                     summary: &draft.title,
-                    description: draft.body.as_deref().map(|body| Description {
-                        kind: "doc",
-                        version: 1,
-                        content: [DescriptionBlock {
-                            kind: "paragraph",
-                            content: [DescriptionText {
-                                kind: "text",
-                                text: body,
+                    // ADF rejects an empty text node, so an empty body is
+                    // sent as no description at all.
+                    description: draft.body.as_deref().filter(|body| !body.is_empty()).map(
+                        |body| Description {
+                            kind: "doc",
+                            version: 1,
+                            content: [DescriptionBlock {
+                                kind: "paragraph",
+                                content: [DescriptionText {
+                                    kind: "text",
+                                    text: body,
+                                }],
                             }],
-                        }],
-                    }),
+                        },
+                    ),
                     issuetype: IssueType { name: "Task" },
-                    priority: PriorityName {
-                        name: priority_name,
-                    },
+                    priority: priority_name.map(|name| PriorityName { name }),
                 },
             };
 
@@ -811,6 +859,7 @@ impl IssueBackend for JiraBackend {
             // they are the last mutation. If this fails after a title write,
             // retain the source error and report the field-level outcome.
             let mut unknown_transition = None;
+            let mut unavailable_transition = None;
             if let Some(status) = patch.status {
                 let target_cat = target_status_category(status);
                 let transitions: JiraTransitions =
@@ -836,70 +885,86 @@ impl IssueBackend for JiraBackend {
                             status.label()
                         ))
                     });
-                let trans = match trans {
-                    Ok(trans) => trans,
-                    Err(error) if !applied.is_empty() => {
-                        return Err(partial_update(&applied, &["status"], &[], error));
-                    }
-                    Err(error) => return Err(error),
-                };
-
-                #[derive(Serialize)]
-                struct TransitionBody {
-                    transition: TransitionId,
-                }
-                #[derive(Serialize)]
-                struct TransitionId {
-                    id: String,
-                }
-                if let Err(error) = Self::post_empty(
-                    &mut op,
-                    &jira_path(key, "/transitions")?,
-                    &TransitionBody {
-                        transition: TransitionId {
-                            id: trans.id.clone(),
-                        },
-                    },
-                )
-                .await
-                {
-                    if is_definitive_transition_rejection(&error) {
-                        if !applied.is_empty() {
-                            return Err(partial_update(&applied, &["status"], &[], error));
+                match trans {
+                    Ok(trans) => {
+                        #[derive(Serialize)]
+                        struct TransitionBody {
+                            transition: TransitionId,
                         }
-                        return Err(error);
+                        #[derive(Serialize)]
+                        struct TransitionId {
+                            id: String,
+                        }
+                        if let Err(error) = Self::post_empty(
+                            &mut op,
+                            &jira_path(key, "/transitions")?,
+                            &TransitionBody {
+                                transition: TransitionId {
+                                    id: trans.id.clone(),
+                                },
+                            },
+                        )
+                        .await
+                        {
+                            if is_definitive_transition_rejection(&error) {
+                                if !applied.is_empty() {
+                                    return Err(partial_update(&applied, &["status"], &[], error));
+                                }
+                                return Err(error);
+                            }
+                            // A network, timeout, connection-reset, 5xx,
+                            // redirect, or other intermediary failure does
+                            // not prove that Jira did not receive the POST.
+                            // Keep status out of `unapplied` until the
+                            // existing final fetch disambiguates it.
+                            unknown_transition = Some(error);
+                        }
+                        if unknown_transition.is_none() {
+                            applied.push("status");
+                        }
                     }
-                    // A network, timeout, connection-reset, 5xx, redirect,
-                    // or other intermediary failure does not prove that Jira
-                    // did not receive the POST. Keep status out of
-                    // `unapplied` until the existing final fetch disambiguates
-                    // it.
-                    unknown_transition = Some(error);
-                }
-                if unknown_transition.is_none() {
-                    applied.push("status");
+                    // Jira workflows rarely offer a transition into the
+                    // issue's current status, so an issue that is already in
+                    // the target category has no matching transition. Nothing
+                    // is posted; the final fetch decides whether the status
+                    // already holds or the target is genuinely unavailable.
+                    Err(error) => unavailable_transition = Some(error),
                 }
             }
 
-            let ji: JiraIssue = Self::get(
+            let ji: JiraIssue = match Self::get(
                 &mut op,
                 &format!("{}?fields={JIRA_FIELDS}", jira_path(key, "")?),
             )
             .await
-            .map_err(|error| {
-                if let Some(post_error) = unknown_transition.take() {
-                    // The POST's typed error is the strongest signal available
-                    // for retry/backoff classification. The status is
-                    // unverified: the existing fetch failed, so the caller
-                    // must verify before retrying rather than treating status
-                    // as safely retryable.
-                    partial_update(&applied, &[], &["status"], post_error)
-                } else if applied.is_empty() {
-                    error
-                } else {
-                    partial_update(&applied, &[], &[], error)
+            {
+                Ok(ji) => ji,
+                Err(error) => {
+                    return Err(if let Some(unavailable) = unavailable_transition {
+                        unavailable_status_error(&applied, unavailable)
+                    } else if let Some(post_error) = unknown_transition.take() {
+                        // The POST's typed error is the strongest signal
+                        // available for retry/backoff classification. The
+                        // status is unverified: the existing fetch failed, so
+                        // the caller must verify before retrying rather than
+                        // treating status as safely retryable.
+                        partial_update(&applied, &[], &["status"], post_error)
+                    } else if applied.is_empty() {
+                        error
+                    } else {
+                        partial_update(&applied, &[], &[], error)
+                    });
                 }
-            })?;
+            };
+            if let Some(unavailable) = unavailable_transition {
+                let target_cat = patch.status.map(target_status_category);
+                if checked_jira_key(&ji.key).is_err()
+                    || jira_status_category(ji.fields.status.as_ref()) != target_cat
+                {
+                    return Err(unavailable_status_error(&applied, unavailable));
+                }
+            }
+
             if let Err(error) = checked_jira_key(&ji.key) {
                 return Err(if let Some(post_error) = unknown_transition.take() {
                     partial_update(&applied, &[], &["status"], post_error)
@@ -945,6 +1010,11 @@ impl IssueBackend for JiraBackend {
                         verified_applied.retain(|field| *field != "status");
                         unverified.push("status");
                     }
+                } else if patch.status.is_some() && !verified_applied.contains(&"status") {
+                    // The final fetch confirmed the status after an ambiguous
+                    // POST (or it already held), so report it as applied
+                    // rather than dropping it from every outcome list.
+                    verified_applied.push("status");
                 }
                 if title_mismatch {
                     verified_applied.retain(|field| *field != "title");
@@ -1117,7 +1187,7 @@ mod tests {
             "content": [
                 { "type": "paragraph", "content": [{ "type": "text", "text": "Hello" }] },
                 { "type": "paragraph", "content": [
-                    { "type": "text", "text": "world" },
+                    { "type": "text", "text": "world " },
                     { "type": "text", "text": "again" }
                 ]}
             ]
@@ -1130,6 +1200,25 @@ mod tests {
         // Null / number nodes contribute nothing.
         assert_eq!(extract_text(&json!(null)), "");
         assert_eq!(extract_text(&json!(42)), "");
+    }
+
+    #[test]
+    fn extract_text_keeps_marked_inline_runs_intact() {
+        // Jira splits text into sibling nodes at every mark boundary; each
+        // node carries its own whitespace, so no separator may be inserted.
+        let doc = json!({
+            "type": "doc",
+            "content": [{ "type": "paragraph", "content": [
+                { "type": "text", "text": "un" },
+                { "type": "text", "text": "believ", "marks": [{ "type": "strong" }] },
+                { "type": "text", "text": "able: call " },
+                { "type": "text", "text": "foo", "marks": [{ "type": "code" }] },
+                { "type": "text", "text": "()" },
+                { "type": "hardBreak" },
+                { "type": "text", "text": "next line" }
+            ]}]
+        });
+        assert_eq!(extract_text(&doc), "unbelievable: call foo()\nnext line");
     }
 
     #[test]
@@ -1308,10 +1397,11 @@ mod tests {
         body: serde_json::Value,
     }
 
-    async fn run_update_recorded(
-        patch: IssuePatch,
+    type RecordedCalls = Arc<std::sync::Mutex<Vec<RecordedRequest>>>;
+
+    async fn spawn_recording_server(
         responses: Vec<FixtureResponse>,
-    ) -> (Result<Issue, IssueError>, Vec<RecordedRequest>) {
+    ) -> (String, RecordedCalls, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let responses = Arc::new(responses);
@@ -1353,14 +1443,25 @@ mod tests {
             }));
             axum::serve(listener, app).await.unwrap();
         });
+        (format!("http://{address}"), calls, server)
+    }
 
-        let backend = JiraBackend::new_with_budget(
-            format!("http://{address}"),
+    fn recording_backend(base_url: String) -> JiraBackend {
+        JiraBackend::new_with_budget(
+            base_url,
             "user@example.test".into(),
             "jira-secret".into(),
             None,
             Arc::new(TrackerHttpBudget::with_permits(1)),
-        );
+        )
+    }
+
+    async fn run_update_recorded(
+        patch: IssuePatch,
+        responses: Vec<FixtureResponse>,
+    ) -> (Result<Issue, IssueError>, Vec<RecordedRequest>) {
+        let (base_url, calls, server) = spawn_recording_server(responses).await;
+        let backend = recording_backend(base_url);
         let result = backend.update_issue("jira:PROJ-1", &patch).await;
         server.abort();
         let _ = server.await; // best-effort: reaping an aborted task; the join always yields Cancelled
@@ -2324,12 +2425,14 @@ mod tests {
 
     #[tokio::test]
     async fn unavailable_transition_is_bounded_and_does_not_post() {
+        // The final fetch shows the issue is not already in the target
+        // category, so the missing transition is a genuine failure.
         let (result, calls) = run_update(
             IssuePatch {
                 status: Some(IssueStatus::InProgress),
                 ..Default::default()
             },
-            vec![transition_fixture("new")],
+            vec![transition_fixture("new"), issue_fixture("title", "new")],
         )
         .await;
 
@@ -2341,7 +2444,179 @@ mod tests {
             }
             other => panic!("expected unavailable transition error, got {other:?}"),
         }
-        assert_eq!(calls, vec!["GET /rest/api/3/issue/PROJ-1/transitions"]);
+        assert_eq!(
+            calls,
+            vec![
+                "GET /rest/api/3/issue/PROJ-1/transitions",
+                "GET /rest/api/3/issue/PROJ-1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn status_already_in_target_category_succeeds_without_transition() {
+        // Workflows rarely offer a transition into the current status: an
+        // issue already In Progress lists only other targets. Re-requesting
+        // In Progress (as autopilot does on every worker start) must not fail.
+        let (result, calls) = run_update(
+            IssuePatch {
+                status: Some(IssueStatus::InProgress),
+                ..Default::default()
+            },
+            vec![
+                transition_fixture("done"),
+                issue_fixture("title", "indeterminate"),
+            ],
+        )
+        .await;
+
+        let issue = result.expect("a status that already holds is not a failure");
+        assert_eq!(issue.status, IssueStatus::InProgress);
+        assert_eq!(
+            calls,
+            vec![
+                "GET /rest/api/3/issue/PROJ-1/transitions",
+                "GET /rest/api/3/issue/PROJ-1",
+            ],
+            "no transition is posted"
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_transition_after_title_reports_status_unapplied() {
+        let (result, _) = run_update(
+            IssuePatch {
+                title: Some("new title".into()),
+                status: Some(IssueStatus::Done),
+                ..Default::default()
+            },
+            vec![
+                FixtureResponse::new(StatusCode::NO_CONTENT, ""),
+                transition_fixture("indeterminate"),
+                issue_fixture("new title", "new"),
+            ],
+        )
+        .await;
+        match result {
+            Err(IssueError::PartialUpdate {
+                applied,
+                unapplied,
+                unverified,
+                source,
+            }) => {
+                assert_eq!(applied, vec!["title"]);
+                assert_eq!(unapplied, vec!["status"]);
+                assert!(unverified.is_empty());
+                assert!(
+                    matches!(source.as_ref(), IssueError::Api(message) if message.contains("transition target unavailable"))
+                );
+            }
+            other => panic!("expected partial update, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn status_verified_after_ambiguous_post_is_reported_applied_on_title_mismatch() {
+        let (result, calls) = run_update(
+            IssuePatch {
+                title: Some("requested title".into()),
+                status: Some(IssueStatus::Done),
+                ..Default::default()
+            },
+            vec![
+                FixtureResponse::new(StatusCode::NO_CONTENT, ""),
+                transition_fixture("done"),
+                FixtureResponse::new(StatusCode::BAD_GATEWAY, ""),
+                issue_fixture("different title", "done"),
+            ],
+        )
+        .await;
+        match result {
+            Err(IssueError::PartialUpdate {
+                applied,
+                unapplied,
+                unverified,
+                ..
+            }) => {
+                assert_eq!(applied, vec!["status"], "fetch confirmed the status");
+                assert!(unapplied.is_empty());
+                assert_eq!(unverified, vec!["title"]);
+            }
+            other => panic!("expected title verification error, got {other:?}"),
+        }
+        assert_eq!(calls.len(), 4);
+    }
+
+    async fn run_create_recorded(
+        draft: IssueDraft,
+        responses: Vec<FixtureResponse>,
+    ) -> (Result<Issue, IssueError>, Vec<RecordedRequest>) {
+        let (base_url, calls, server) = spawn_recording_server(responses).await;
+        let backend = recording_backend(base_url);
+        let result = backend.create_issue(&draft).await;
+        server.abort();
+        let _ = server.await; // best-effort: reaping an aborted task; the join always yields Cancelled
+        let calls = calls.lock().unwrap().clone();
+        (result, calls)
+    }
+
+    fn created_fixture() -> Vec<FixtureResponse> {
+        vec![
+            FixtureResponse::new(StatusCode::CREATED, json!({"key": "PROJ-1"}).to_string()),
+            issue_fixture("created", "new"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn create_without_priority_leaves_the_project_default() {
+        let (result, calls) = run_create_recorded(
+            IssueDraft {
+                title: "created".into(),
+                project_id: Some("PROJ".into()),
+                priority: IssuePriority::None,
+                ..Default::default()
+            },
+            created_fixture(),
+        )
+        .await;
+        result.expect("create succeeds");
+        let fields = &calls[0].body["fields"];
+        assert!(
+            fields.get("priority").is_none(),
+            "an unset priority must not be forced to Medium: {fields}"
+        );
+
+        let (_, calls) = run_create_recorded(
+            IssueDraft {
+                title: "created".into(),
+                project_id: Some("PROJ".into()),
+                priority: IssuePriority::Urgent,
+                ..Default::default()
+            },
+            created_fixture(),
+        )
+        .await;
+        assert_eq!(calls[0].body["fields"]["priority"]["name"], "Highest");
+    }
+
+    #[tokio::test]
+    async fn create_with_empty_body_sends_no_empty_adf_text_node() {
+        let (result, calls) = run_create_recorded(
+            IssueDraft {
+                title: "created".into(),
+                body: Some(String::new()),
+                project_id: Some("PROJ".into()),
+                ..Default::default()
+            },
+            created_fixture(),
+        )
+        .await;
+        result.expect("create succeeds");
+        assert!(
+            calls[0].body["fields"]["description"].is_null(),
+            "{}",
+            calls[0].body
+        );
     }
 
     #[tokio::test]
