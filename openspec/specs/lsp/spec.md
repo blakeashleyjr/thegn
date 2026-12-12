@@ -255,6 +255,37 @@ decision governs.
 - **THEN** the entry is ignored, a status notice says why, and no command
   from that file is spawned
 
+### Requirement: JSON-RPC request and response correlation
+
+The LSP reader SHALL accept signed integer IDs representable as `i64` and
+string JSON-RPC request IDs, echo server-request IDs without changing their
+type, and correlate client responses only by integer IDs. A response with
+`error: null` SHALL be accepted only when
+it also contains a `result` member. When a bounded scan rejects a frame, it
+SHALL recognize escaped spellings of the top-level `method` key so a server
+request cannot fail an unrelated client request that shares its integer ID.
+
+#### Scenario: String server-request IDs are echoed and fractional IDs ignored
+
+- **WHEN** the server sends a request with a string ID and a request with a
+  fractional numeric ID
+- **THEN** the string ID is echoed in the reply and the fractional ID is not
+  accepted as a request ID
+
+#### Scenario: Null error requires a result member
+
+- **WHEN** a response has `error: null` and either omits `result` or includes
+  `result: null`
+- **THEN** the omitted-result response is a protocol error and the explicit
+  null result completes successfully with `null`
+
+#### Scenario: Escaped method key preserves request correlation
+
+- **WHEN** an over-budget server request with a colliding integer ID spells
+  `method` using JSON Unicode escapes, followed by a valid response for that ID
+- **THEN** the rejected request does not remove the pending waiter and the
+  valid response completes it
+
 ### Requirement: Bounded shared framed decoding
 
 LSP and bridge readers SHALL use bounded header, body, buffer and dispatch work limits and SHALL terminate a malformed framed stream without guessing a new frame boundary.

@@ -944,7 +944,7 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
     let mut key: Option<(usize, usize, usize)> = None;
     let mut in_params = false;
     let key_is = |key: Option<(usize, usize, usize)>, d: usize, name: &[u8]| {
-        key.is_some_and(|(kd, a, b)| kd == d && &input[a..b] == name)
+        key.is_some_and(|(kd, a, b)| kd == d && json_key_eq(&input[a..b], name))
     };
     while i < input.len() {
         match input[i] {
@@ -1026,6 +1026,58 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
         }
     }
     env
+}
+
+/// Compare a raw JSON object-key body with an ASCII literal, decoding JSON
+/// escapes so equivalent key spellings are recognized by the bounded scan.
+fn json_key_eq(raw: &[u8], plain: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < raw.len() && j < plain.len() {
+        let byte = if raw[i] == b'\\' {
+            i += 1;
+            let Some(&escaped) = raw.get(i) else {
+                return false;
+            };
+            i += 1;
+            match escaped {
+                b'"' => b'"',
+                b'\\' => b'\\',
+                b'/' => b'/',
+                b'b' => 0x08,
+                b'f' => 0x0c,
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'u' => {
+                    let Some(hex) = raw.get(i..i + 4) else {
+                        return false;
+                    };
+                    let Ok(hex) = std::str::from_utf8(hex) else {
+                        return false;
+                    };
+                    let Ok(code) = u16::from_str_radix(hex, 16) else {
+                        return false;
+                    };
+                    i += 4;
+                    let Ok(byte) = u8::try_from(code) else {
+                        return false;
+                    };
+                    byte
+                }
+                _ => return false,
+            }
+        } else {
+            let byte = raw[i];
+            i += 1;
+            byte
+        };
+        if byte != plain[j] {
+            return false;
+        }
+        j += 1;
+    }
+    i == raw.len() && j == plain.len()
 }
 
 /// Compare a raw JSON string body with a literal, treating `\/` as `/`
@@ -3107,7 +3159,9 @@ fn dispatch(msg: &Value, ctx: &ReaderContext) {
     let (pending, diag_tx, root) = (&ctx.pending, &ctx.diag_tx, &ctx.root);
     let (server_identity, generation, sequence) =
         (ctx.server_identity.as_str(), ctx.generation, &ctx.sequence);
-    let raw_id = msg.get("id").filter(|id| id.is_number() || id.is_string());
+    let raw_id = msg
+        .get("id")
+        .filter(|id| id.as_i64().is_some() || id.is_string());
     let id = raw_id.and_then(Value::as_i64);
     let method = msg.get("method").and_then(Value::as_str);
 
@@ -3135,6 +3189,10 @@ fn dispatch(msg: &Value, ctx: &ReaderContext) {
                         });
                     }
                     Err(LspError::Protocol(bounded_error_text(err)))
+                } else if msg.get("error").is_some() && msg.get("result").is_none() {
+                    Err(LspError::Protocol(
+                        "response has null error and no result".into(),
+                    ))
                 } else {
                     Ok(msg.get("result").cloned().unwrap_or(Value::Null))
                 };
@@ -5834,9 +5892,12 @@ mod tests {
     #[test]
     fn server_request_with_string_id_is_answered_with_that_id() {
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
-        let wire = framing::encode(
-            r#"{"jsonrpc":"2.0","id":"cfg-1","method":"workspace/configuration","params":{"items":[{},{}]}}"#,
+        let mut wire = framing::encode(
+            r#"{"jsonrpc":"2.0","id":1.5,"method":"workspace/configuration","params":{"items":[{}]}}"#,
         );
+        wire.extend(framing::encode(
+            r#"{"jsonrpc":"2.0","id":"cfg-1","method":"workspace/configuration","params":{"items":[{},{}]}}"#,
+        ));
         let replies = decode_frames(&run_reader_capturing(pending, wire));
         assert_eq!(
             replies,
@@ -5845,18 +5906,31 @@ mod tests {
     }
 
     #[test]
-    fn response_with_null_error_member_resolves_its_result() {
-        let (tx, rx) = mpsc::channel();
-        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(7, tx)])));
-        let wire = framing::encode(r#"{"jsonrpc":"2.0","id":7,"result":"ok","error":null}"#);
+    fn response_with_null_error_requires_a_result_member() {
+        let (missing_tx, missing_rx) = mpsc::channel();
+        let (null_tx, null_rx) = mpsc::channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([
+            (7, missing_tx),
+            (8, null_tx),
+        ])));
+        let mut wire = framing::encode(r#"{"jsonrpc":"2.0","id":7,"error":null}"#);
+        wire.extend(framing::encode(
+            r#"{"jsonrpc":"2.0","id":8,"result":null,"error":null}"#,
+        ));
         run_reader_capturing(pending, wire);
-        assert_eq!(rx.try_recv().unwrap(), Ok(json!("ok")));
+        assert_eq!(
+            missing_rx.try_recv().unwrap(),
+            Err(LspError::Protocol(
+                "response has null error and no result".into()
+            ))
+        );
+        assert_eq!(null_rx.try_recv().unwrap(), Ok(Value::Null));
     }
 
     #[test]
     fn over_budget_server_request_does_not_fail_our_request_with_the_same_id() {
         let body = format!(
-            r#"{{"jsonrpc":"2.0","id":3,"method":"workspace/configuration","params":{{"x":"{}"}}}}"#,
+            r#"{{"jsonrpc":"2.0","id":3,"\u006dethod":"workspace/configuration","params":{{"x":"{}"}}}}"#,
             "x".repeat(limits::MAX_JSON_STRING_BYTES + 1)
         );
         assert!(preflight_json(body.as_bytes()).is_err());
