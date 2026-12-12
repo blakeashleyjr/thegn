@@ -58,13 +58,16 @@ fn map_proposal(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalRow> {
 
 impl Db {
     /// Insert a proposal (`p.id` is ignored). `Ok(false)` when a proposal
-    /// with the same approval triple already exists (INSERT OR IGNORE).
+    /// with the same approval triple already exists. Only that uniqueness
+    /// conflict is ignored: any other constraint failure (an unknown `state`)
+    /// is an error, not a silent "duplicate".
     pub fn put_proposal(&self, p: &ProposalRow) -> Result<bool> {
         let inserted = self.conn().execute(
-            "INSERT OR IGNORE INTO automation_proposals \
+            "INSERT INTO automation_proposals \
              (approval_issue, approval_stage, approval_sha, rule_id, repo_root, issue_id, \
               provider, account, stage, base_sha, created_at_ms, expires_at_ms, state) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) \
+             ON CONFLICT (approval_issue, approval_stage, approval_sha) DO NOTHING",
             params![
                 p.approval_issue,
                 p.approval_stage,
@@ -224,6 +227,24 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn proposal_put_reports_constraint_failures_instead_of_a_duplicate() {
+        let db = Db::open_memory().unwrap();
+        let mut bad = row("aaaaaaa", 1);
+        bad.state = "bogus".into();
+        assert!(
+            db.put_proposal(&bad).is_err(),
+            "a CHECK failure is an error, not Ok(false)"
+        );
+        assert!(
+            db.proposal_for("linear:THE-1", "start.coder", "aaaaaaa")
+                .unwrap()
+                .is_none()
+        );
+        // The triple is still free for a valid write.
+        assert!(db.put_proposal(&row("aaaaaaa", 1)).unwrap());
     }
 
     #[test]
