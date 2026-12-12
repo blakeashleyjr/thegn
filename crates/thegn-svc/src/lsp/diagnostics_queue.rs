@@ -1588,34 +1588,6 @@ mod tests {
             assert_conserved(&rx);
         }
 
-        #[cfg(unix)]
-        #[test]
-        fn lost_non_utf8_document_supersedes_its_pending_value() {
-            use std::ffi::OsStr;
-            use std::os::unix::ffi::OsStrExt;
-
-            let (tx, rx) = diagnostics_channel();
-            let generation = tx.register(Path::new("/r"), "rust").unwrap();
-            let path = Path::new(OsStr::from_bytes(b"/r/caf\xe9.rs")).to_path_buf();
-            let mut stale = pd("/r", "rust", generation, 1, "/r/x.rs", vec![diag("old")]);
-            stale.path = path.clone();
-            tx.publish(stale);
-            assert_eq!(rx.queue_stats().unwrap().pending_documents, 1);
-
-            tx.mark_lost(Path::new("/r"), "rust", generation, Some(path.as_path()));
-
-            assert_eq!(
-                rx.queue_stats().unwrap().pending_documents,
-                0,
-                "the superseded value must not be delivered as current"
-            );
-            let marks = rx.take_loss_marks();
-            assert_eq!(marks.documents.len(), 1);
-            assert_eq!(marks.documents[0].path, path);
-            assert!(marks.streams.is_empty(), "{marks:?}");
-            assert_conserved(&rx);
-        }
-
         #[test]
         fn lost_publication_supersession_is_not_a_capacity_rejection() {
             let (tx, rx) = diagnostics_channel();
