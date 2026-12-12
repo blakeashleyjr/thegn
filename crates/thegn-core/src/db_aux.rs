@@ -815,6 +815,19 @@ impl WorktreeAuxStore for Db {
         Ok(())
     }
 
+    fn mark_share_failed_if_generation(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+    ) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE shares SET state='failed' WHERE worktree=?1 AND local_port=?2 AND generation=?3",
+            params![worktree, local_port as i64, encode_share_generation(generation)],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// All persisted shares, newest first (restore + panel listing).
     fn list_shares(&self) -> Result<Vec<ShareRow>> {
         let mut stmt = self.conn().prepare(

@@ -643,35 +643,29 @@ fn section_line(lane: &Lane, action: &SuperviseAction) -> String {
 
 fn validations(row: Option<i64>, want_digest: bool, json: bool) -> Result<()> {
     let db = Db::open()?;
-    match validations_output(&db, row, want_digest, json)? {
-        ValidationsOutput::Json(value) => super::emit_json(&value),
-        ValidationsOutput::Lines(lines) => {
-            for line in lines {
-                outln!("{line}");
-            }
-            Ok(())
-        }
+    if let Some(value) = validations_to(&db, row, want_digest, json, |line| {
+        outln!("{line}");
+        Ok(())
+    })? {
+        super::emit_json(&value)
+    } else {
+        Ok(())
     }
 }
 
-enum ValidationsOutput {
-    Json(serde_json::Value),
-    Lines(Vec<String>),
-}
-
-fn validations_output(
+fn validations_to(
     db: &Db,
     row: Option<i64>,
     want_digest: bool,
     json: bool,
-) -> Result<ValidationsOutput> {
+    mut emit_line: impl FnMut(String) -> Result<()>,
+) -> Result<Option<serde_json::Value>> {
     let rows: Vec<i64> = match row {
         Some(id) => vec![id],
         None => db.dispatch_ids_with_validations()?,
     };
 
     let mut vals = Vec::new();
-    let mut lines = Vec::new();
     let mut recorded = 0usize;
     for id in rows {
         for v in db.validations_for_dispatch(id)? {
@@ -692,24 +686,22 @@ fn validations_output(
                     "digest": digest,
                 }));
             } else {
-                lines.push(validation_line(id, &v));
+                emit_line(validation_line(id, &v))?;
                 if want_digest && !digest.is_empty() {
                     for line in validation_digest_lines(&digest) {
-                        lines.push(format!("      {line}"));
+                        emit_line(format!("      {line}"))?;
                     }
                 }
             }
         }
     }
     if json {
-        return Ok(ValidationsOutput::Json(
-            serde_json::json!({ "validations": vals }),
-        ));
+        return Ok(Some(serde_json::json!({ "validations": vals })));
     }
     if recorded == 0 {
-        lines.push("no validation runs recorded.".to_string());
+        emit_line("no validation runs recorded.".to_string())?;
     }
-    Ok(ValidationsOutput::Lines(lines))
+    Ok(None)
 }
 
 fn validation_line(id: i64, validation: &ValidationRecord) -> String {
@@ -1221,10 +1213,15 @@ mod tests {
     fn human_validations_listing_omits_the_empty_note_when_runs_exist() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open_at(&dir.path().join("sup.db")).unwrap();
-        let ValidationsOutput::Lines(empty) = validations_output(&db, None, false, false).unwrap()
-        else {
-            panic!("plain output expected");
-        };
+        let mut empty = Vec::new();
+        assert!(
+            validations_to(&db, None, false, false, |line| {
+                empty.push(line);
+                Ok(())
+            })
+            .unwrap()
+            .is_none()
+        );
         assert_eq!(empty, vec!["no validation runs recorded.".to_string()]);
 
         let id = insert_row(&db, "code", None, AgentDispatchStatus::Done);
@@ -1241,11 +1238,15 @@ mod tests {
         )
         .unwrap();
         for row in [None, Some(id)] {
-            let ValidationsOutput::Lines(lines) =
-                validations_output(&db, row, true, false).unwrap()
-            else {
-                panic!("plain output expected");
-            };
+            let mut lines = Vec::new();
+            assert!(
+                validations_to(&db, row, true, false, |line| {
+                    lines.push(line);
+                    Ok(())
+                })
+                .unwrap()
+                .is_none()
+            );
             assert!(lines[0].contains("tests"), "{lines:?}");
             assert!(
                 !lines.iter().any(|line| line.contains("no validation runs")),

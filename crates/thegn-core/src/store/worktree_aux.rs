@@ -346,6 +346,16 @@ pub trait WorktreeAuxStore {
         state: &str,
     ) -> Result<()>;
 
+    /// Mark a share failed only while the specified generation still owns the key.
+    /// The stored provider, URL, and owner fields are preserved. Returns `false`
+    /// when the row was removed or replaced before recovery could be recorded.
+    fn mark_share_failed_if_generation(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+    ) -> Result<bool>;
+
     /// All persisted shares, newest first (restore + panel listing).
     fn list_shares(&self) -> Result<Vec<ShareRow>>;
 
