@@ -87,7 +87,11 @@ async fn reap_loop(svc: Arc<DaemonService>) {
             let fresh_live = move || -> Option<Vec<String>> {
                 Some(fresh.sessions.blocking_lock().keys().cloned().collect())
             };
-            let in_flight = spawning_relaunches.lock().ok().map(|ids| ids.clone());
+            let in_flight = spawning_relaunches.lock().ok().map(|ids| {
+                ids.keys()
+                    .copied()
+                    .collect::<std::collections::HashSet<i64>>()
+            });
             reap_pass_with_in_flight(&db, &live_ids, &in_flight.unwrap_or_default(), &fresh_live)
         })
         .await;
