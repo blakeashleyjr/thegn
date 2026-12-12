@@ -59,13 +59,17 @@ entered, never what was requested.
 
 #### Scenario: Standalone terminal retries a runtime that stopped after selection
 
-- **WHEN** an automatic standalone terminal selection chooses an OCI runtime or
-  namespace backend that becomes unavailable before launch
+- **WHEN** an automatic standalone terminal selection chooses an OCI runtime
+  daemon or namespace backend that becomes unavailable before launch
 - **THEN** launch preparation invalidates that backend's cached availability,
   retries the configured backend chain once, and applies the same home and
   isolation-floor admission to the retry
 - **AND** an explicit backend choice is not retried, and a second unavailable
   candidate halts launch
+- **AND** OCI preflight checks the daemon target in the resolved sandbox spec,
+  while bwrap preflight checks every namespace required by the selected network
+- **AND** an indeterminate preflight error halts launch without automatic
+  fallback
 
 #### Scenario: No runtime available
 

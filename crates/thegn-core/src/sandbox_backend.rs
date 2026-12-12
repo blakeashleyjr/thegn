@@ -68,6 +68,18 @@ fn pick_backend_with_notice(
     pick_backend_with_notice_on(cfg, placement, mode, missing, host_os(), available)
 }
 
+/// Resolve through the normal backend picker using a supplied availability probe.
+/// The injected probe is useful to callers that must compose selection with a
+/// separately injected launch preflight.
+pub fn pick_backend_with_probe(
+    cfg: &SandboxConfig,
+    placement: &Placement,
+    mode: Fallthrough,
+    probe: impl FnMut(&Placement, Backend) -> RuntimeProbe,
+) -> Option<Backend> {
+    pick_backend_with_notice_on(cfg, placement, mode, on_missing, host_os(), probe)
+}
+
 /// [`pick_backend_with_notice`] with the host OS and the runtime probe injected,
 /// so a test can resolve "as a Mac would" and count probes.
 fn pick_backend_with_notice_on(
@@ -515,10 +527,90 @@ pub fn invalidate_probe(placement: &Placement, backend: Backend) {
     }
 }
 
-/// Re-probe one backend after a launch-time check found it unavailable.
+/// Re-probe one backend immediately before launch.
 pub fn recheck_available(placement: &Placement, backend: Backend) -> RuntimeProbe {
+    let key = (format!("{placement:?}"), backend);
+    let cache =
+        avail_cache().get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     invalidate_probe(placement, backend);
-    available(placement, backend)
+    recheck_available_with(cache, &key, || available_probe(placement, backend))
+}
+
+fn recheck_available_with(
+    cache: &AvailCache,
+    key: &(String, Backend),
+    probe: impl FnOnce() -> RuntimeProbe,
+) -> RuntimeProbe {
+    // The probe must not go through `available`: its memo can otherwise return a
+    // stale answer, and a concurrent `available` can refill the entry between a
+    // clear and that lookup. Do not retain a failed result for launch preflight.
+    cache.lock().unwrap().remove(key);
+    let result = probe();
+    if result == RuntimeProbe::Present {
+        cache
+            .lock()
+            .unwrap()
+            .insert(key.clone(), (result, std::time::Instant::now()));
+    } else {
+        // A concurrent normal availability lookup may have repopulated the old
+        // answer while the uncached subprocess was running. A confirmed failure
+        // always wins for this backend.
+        cache.lock().unwrap().remove(key);
+    }
+    PASS_MEMO.with(|memo| {
+        if let Some(entries) = memo.borrow_mut().as_mut() {
+            entries.remove(key);
+        }
+    });
+    result
+}
+
+/// Result of checking the selected backend's actual launch prerequisite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchProbe {
+    Present,
+    Unavailable(String),
+    Indeterminate(String),
+}
+
+/// Probe the backend and daemon target represented by this resolved spec.
+pub fn preflight_launch(spec: &crate::sandbox::SandboxSpec) -> LaunchProbe {
+    if spec.backend.is_oci() {
+        let argv = oci_preflight_argv(spec);
+        let result = output_and_stderr_with_timeout(&argv, crate::sandbox::PROBE_TIMEOUT);
+        return oci_launch_probe_result(result);
+    }
+    if spec.backend == Backend::Bwrap {
+        return match crate::sandbox_userns::launch_status(
+            spec.network.resolved() == crate::config::Network::None,
+        ) {
+            crate::sandbox_userns::UsernsStatus::Available
+            | crate::sandbox_userns::UsernsStatus::SetuidBwrap => LaunchProbe::Present,
+            crate::sandbox_userns::UsernsStatus::Unknown(reason) => {
+                LaunchProbe::Indeterminate(reason)
+            }
+            status => LaunchProbe::Unavailable(format!("namespace creation is denied: {status:?}")),
+        };
+    }
+    LaunchProbe::Present
+}
+
+fn oci_preflight_argv(spec: &crate::sandbox::SandboxSpec) -> Vec<String> {
+    let mut argv = crate::sandbox::oci_prefix(spec);
+    argv.push("version".to_string());
+    argv
+}
+
+fn oci_launch_probe_result(result: Option<(bool, String, String)>) -> LaunchProbe {
+    match result {
+        Some((true, _, _)) => LaunchProbe::Present,
+        Some((false, _, stderr)) => LaunchProbe::Unavailable(if stderr.trim().is_empty() {
+            "configured OCI daemon did not answer the version probe".into()
+        } else {
+            stderr
+        }),
+        None => LaunchProbe::Indeterminate("OCI daemon probe could not start or timed out".into()),
+    }
 }
 
 fn pass_memo_get(key: &(String, Backend)) -> Option<RuntimeProbe> {
@@ -832,6 +924,77 @@ mod tests {
 
     fn empty_cache() -> AvailCache {
         std::sync::Mutex::new(std::collections::HashMap::new())
+    }
+
+    #[test]
+    fn launch_recheck_bypasses_stale_present_and_preserves_other_cache_entries() {
+        let cache = empty_cache();
+        let key = (format!("{:?}", Placement::Local), Backend::Docker);
+        let unrelated = (format!("{:?}", Placement::Local), Backend::Podman);
+        {
+            let mut entries = cache.lock().unwrap();
+            entries.insert(
+                key.clone(),
+                (RuntimeProbe::Present, std::time::Instant::now()),
+            );
+            entries.insert(
+                unrelated.clone(),
+                (RuntimeProbe::Present, std::time::Instant::now()),
+            );
+        }
+
+        assert_eq!(
+            recheck_available_with(&cache, &key, || RuntimeProbe::Absent),
+            RuntimeProbe::Absent
+        );
+        {
+            let entries = cache.lock().unwrap();
+            assert!(!entries.contains_key(&key));
+            assert!(entries.contains_key(&unrelated));
+        }
+
+        assert_eq!(
+            recheck_available_with(&cache, &key, || RuntimeProbe::Present),
+            RuntimeProbe::Present
+        );
+        assert_eq!(
+            cache.lock().unwrap().get(&key).map(|(probe, _)| *probe),
+            Some(RuntimeProbe::Present)
+        );
+        assert!(cache.lock().unwrap().contains_key(&unrelated));
+    }
+
+    #[test]
+    fn oci_launch_probe_uses_the_specified_daemon_and_preserves_indeterminate_results() {
+        let local = crate::sandbox::SandboxSpec {
+            backend: Backend::Docker,
+            ..Default::default()
+        };
+        let configured = crate::sandbox::SandboxSpec {
+            oci_host: Some("tcp://example-host:2376".into()),
+            ..local.clone()
+        };
+        assert_eq!(
+            oci_preflight_argv(&local),
+            vec![Backend::Docker.binary().to_string(), "version".to_string()]
+        );
+        assert_eq!(
+            oci_preflight_argv(&configured),
+            vec![
+                Backend::Docker.binary().to_string(),
+                "-H".to_string(),
+                "tcp://example-host:2376".to_string(),
+                "version".to_string()
+            ]
+        );
+        assert!(matches!(
+            oci_launch_probe_result(None),
+            LaunchProbe::Indeterminate(_)
+        ));
+        assert!(matches!(
+            oci_launch_probe_result(Some((false, String::new(), "daemon stopped".into()))),
+            LaunchProbe::Unavailable(_)
+        ));
     }
 
     #[test]
