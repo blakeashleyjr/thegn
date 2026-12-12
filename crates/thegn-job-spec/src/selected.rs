@@ -144,7 +144,18 @@ impl SelectedCancel {
         let mut panic = None;
         for hook in hooks {
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook)) {
-                panic.get_or_insert(payload);
+                if panic.is_some() {
+                    // A panic payload can itself panic when dropped. Contain
+                    // that cleanup panic so it cannot skip later hooks or
+                    // replace the first hook's panic.
+                    if let Err(cleanup_panic) = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| drop(payload)),
+                    ) {
+                        std::mem::forget(cleanup_panic);
+                    }
+                } else {
+                    panic = Some(payload);
+                }
             }
         }
         if let Some(payload) = panic {
