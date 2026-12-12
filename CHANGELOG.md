@@ -7,6 +7,41 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.160] — 2026-12-12
+
+Copying from a busy pane works: a selection holds still while output streams, and a rebound copy key copies the
+selection instead of the whole pane. This release also hardens Windows control pipes and the MCP state tools.
+
+### Added
+
+- macOS: `packaging/macos/make-app.sh` can build an opt-in "batteries" app bundle that launches thegn from Finder
+  in Alacritty with Fira Code Nerd Font. It leaves your existing terminal and font configuration alone.
+- The pane daemon's control API can search recently closed panes and replay the tail of their history. There is no
+  screen for it yet.
+
+### Changed
+
+- Usage badges read Claude and Codex quota from their documented sources. When quota is unknown, automatic routing
+  stays available, and unsupported sources are named instead of guessed.
+- Observe is hidden on the stable channel until its screen is redesigned.
+- On macOS, when no sandbox backend meets the default floor, doctor and the install help recommend Apple
+  `container`, podman or Docker Desktop.
+
+### Fixed
+
+- Dragging to select in a pane latches the view at the press, so Claude Code or any other streaming output no
+  longer moves the text you are selecting. Live rendering resumes on release.
+- A rebound copy-pane key (for example Ctrl+Alt+C) copies the current selection, not the whole pane.
+- Windows control pipes are restricted to the owner and SYSTEM, refuse remote clients, and check the client's
+  identity before granting local admin.
+- MCP state tools only read the serving worktree's state, redact secrets, and return bounded, valid JSON.
+- `thegn repo forget` validates the selection before it writes a backup or copy.
+- The content-addressed store verifies pinned closures and syncs object publication, so a crash cannot leave a
+  half-written object behind.
+- Pipeline artifacts keep their identity on case-insensitive filesystems, retries keep the evidence of a parked
+  exit, and adjacent stage labels on the pipeline board no longer run together.
+- Pane connect failures are reported when the pane exits, without blocking the event loop.
+
 ## [0.1.0-alpha.159] — 2026-12-10
 
 alpha.158 was tagged but never published: its macOS build failed. This release carries everything in

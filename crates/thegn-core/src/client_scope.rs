@@ -23,6 +23,28 @@ pub enum HostRelation {
     Unknown,
 }
 
+/// Determine whether a control connection reaches the client's own host.
+///
+/// Unix sockets are necessarily local to the client process, so their
+/// relation is `Same` even when either side has no host identity. Network
+/// transports compare the opaque IDs supplied by each host; a missing ID
+/// (including one from an older daemon) leaves the relation `Unknown`.
+pub fn host_relation(
+    unix_socket: bool,
+    client_host_id: Option<&str>,
+    server_host_id: Option<&str>,
+) -> HostRelation {
+    if unix_socket {
+        return HostRelation::Same;
+    }
+
+    match (client_host_id, server_host_id) {
+        (Some(client), Some(server)) if client == server => HostRelation::Same,
+        (Some(_), Some(_)) => HostRelation::Different,
+        _ => HostRelation::Unknown,
+    }
+}
+
 /// The host or hosts selected for a surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -60,7 +82,7 @@ pub fn resolve(surface: Surface, scopes: &ClientScopeConfig, relation: HostRelat
 
 #[cfg(test)]
 mod tests {
-    use super::{HostRelation, Surface, Target, resolve};
+    use super::{HostRelation, Surface, Target, host_relation, resolve};
     use crate::config::{ClientConfig, ClientScopeConfig, Scope};
 
     #[test]
@@ -257,5 +279,31 @@ media = "client"
                 }
             }
         }
+    }
+
+    #[test]
+    fn host_relation_uses_socket_locality_and_network_host_ids() {
+        assert_eq!(host_relation(true, None, None), HostRelation::Same);
+        assert_eq!(
+            host_relation(true, Some("client"), Some("other")),
+            HostRelation::Same
+        );
+        assert_eq!(
+            host_relation(false, Some("host-a"), Some("host-a")),
+            HostRelation::Same
+        );
+        assert_eq!(
+            host_relation(false, Some("host-a"), Some("host-b")),
+            HostRelation::Different
+        );
+        assert_eq!(
+            host_relation(false, Some("host-a"), None),
+            HostRelation::Unknown
+        );
+        assert_eq!(
+            host_relation(false, None, Some("host-a")),
+            HostRelation::Unknown
+        );
+        assert_eq!(host_relation(false, None, None), HostRelation::Unknown);
     }
 }

@@ -175,9 +175,13 @@
         {
           "issue": "THE-2874",
           "project": "Thegn hosted execution — pools and recovery"
+        },
+        {
+          "issue": "THE-2876",
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
-      "summary": "Substrate-free agent-only worker model, routing limits, and transport refusal contract."
+      "summary": "Substrate-free worker contract, routing and placement, plus THE-2876's untrusted output, credential, egress, and approval security boundaries."
     },
     {
       "change": "add-command-authority",
@@ -302,15 +306,19 @@
     },
     {
       "change": "add-launch-admission",
-      "lifecycle": "proposed",
-      "disposition": "strategic-unstarted",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
       "owners": [
         {
           "issue": "THE-2080",
           "project": "Sandbox & Remote 00: Shared contracts"
+        },
+        {
+          "issue": "THE-3027",
+          "project": "Sandbox & Remote 05: macOS"
         }
       ],
-      "summary": "Launch admission contract for the sandbox + remote programme; authored in W0, implemented by WS02-P5 items."
+      "summary": "Launch admission contract, including Seatbelt host self-test, pane refusal, doctor evidence, verification and channel gating; runtime acceptance and owner-Mac verification remain open."
     },
     {
       "change": "add-lead-headless-producers",
@@ -3242,6 +3250,18 @@
         }
       ],
       "summary": "Local client scope config and pure placement resolver; THE-2819 default verification and integration gates remain pending."
+    },
+    {
+      "change": "the-2821-host-identity-attach",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2821",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "The host-relation helper is implemented; authenticated host identity, connection integration, and named-host attach remain pending."
     },
     {
       "change": "the-2991-remote-launch-persistence",

@@ -431,6 +431,7 @@ pub mod secret_scan;
 // The SecretStore provider seam (keyring/file/env impl, exec reserved).
 pub mod search_replace;
 pub mod secret_store;
+pub mod seatbelt_probe;
 // The typed secret-reference vocabulary (keyring/env/file/literal), parsed once
 // at config load; redacted Debug, no Display/Serialize of a literal value.
 #[cfg(test)]
@@ -482,7 +483,6 @@ pub mod transport_error;
 pub mod trust_class;
 pub mod url_launch;
 pub mod usage;
-pub mod worker;
 pub mod usage_alert;
 pub mod usage_tokens;
 pub mod usage_view;
@@ -494,6 +494,8 @@ pub mod voice;
 pub mod voice_text;
 pub mod weather;
 pub mod work;
+pub mod worker;
+pub mod worker_untrusted;
 pub mod workspace_mode;
 pub mod workspace_overlay;
 pub mod worktree;

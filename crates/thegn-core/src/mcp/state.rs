@@ -3810,6 +3810,14 @@ mod tests {
                 .iter()
                 .all(|e| e["name"].as_str() != Some("approvals_resolve"))
         );
+        assert!(!MCP_STATE_CAPS.contains(&"workers.approve"));
+        assert!(STATE_TOOLS.iter().all(|t| t.cap != "workers.approve"));
+        assert!(r.call("workers_approve", &json!({})).is_none());
+        assert!(
+            r.tool_entries()
+                .iter()
+                .all(|e| e["name"].as_str() != Some("workers_approve"))
+        );
     }
 
     #[test]

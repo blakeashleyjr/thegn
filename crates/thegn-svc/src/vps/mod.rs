@@ -120,6 +120,8 @@ pub enum Inventory<T> {
     },
     /// A fetch, parse or configuration error: nothing is known.
     Unknown(String),
+    /// A typed error, such as auth expiry, that lifecycle callers must retain.
+    UnknownError(anyhow::Error),
 }
 
 impl<T> Inventory<T> {
@@ -136,6 +138,7 @@ impl<T> Inventory<T> {
                 reason,
             },
             Inventory::Unknown(reason) => Inventory::Unknown(reason),
+            Inventory::UnknownError(error) => Inventory::UnknownError(error),
         }
     }
 
@@ -145,6 +148,7 @@ impl<T> Inventory<T> {
             Inventory::Complete(rows) => Ok(rows),
             Inventory::Partial { reason, .. } => Err(anyhow!(reason.message())),
             Inventory::Unknown(reason) => Err(anyhow!(reason)),
+            Inventory::UnknownError(error) => Err(error),
         }
     }
 }
@@ -152,6 +156,7 @@ impl<T> Inventory<T> {
 enum InventoryStop {
     Partial(PartialReason),
     Unknown(String),
+    UnknownError(anyhow::Error),
 }
 
 async fn collect_pages<'a, T, F, P, I>(fetch: F, parse: P, id_of: I) -> Result<Vec<T>>
@@ -193,9 +198,13 @@ where
             if page_number > MAX_INVENTORY_PAGES {
                 return Err(InventoryStop::Partial(PartialReason::PageCap));
             }
-            let body = fetch(page_number)
-                .await
-                .map_err(|e| InventoryStop::Unknown(format!("{e:#}")))?;
+            let body = fetch(page_number).await.map_err(|error| {
+                if crate::provider::is_provider_auth_expired(&error) {
+                    InventoryStop::UnknownError(error)
+                } else {
+                    InventoryStop::Unknown(format!("{error:#}"))
+                }
+            })?;
             let page_bytes = serde_json::to_vec(&body)
                 .map_err(|error| InventoryStop::Unknown(format!("encode inventory page: {error}")))?
                 .len();
@@ -239,6 +248,7 @@ where
         Ok(Ok(())) => Inventory::Complete(all),
         Ok(Err(InventoryStop::Partial(reason))) => Inventory::Partial { rows: all, reason },
         Ok(Err(InventoryStop::Unknown(reason))) => Inventory::Unknown(reason),
+        Ok(Err(InventoryStop::UnknownError(error))) => Inventory::UnknownError(error),
         Err(_) => Inventory::Partial {
             rows: all,
             reason: PartialReason::Budget,
@@ -861,7 +871,9 @@ impl VpsProvider {
         let status = resp.status();
         if !status.is_success() {
             // The remote error body is neither read nor echoed.
-            return Err(anyhow!("vps GET request failed ({status})"));
+            return Err(crate::provider::lifecycle_status_error(
+                "vps", "GET", status,
+            ));
         }
         crate::provider::response_json(resp, "vps", "GET").await
     }
@@ -891,7 +903,9 @@ impl VpsProvider {
             .map_err(|error| crate::provider::redacted_transport_error("vps", "POST", &error))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(anyhow!("vps POST request failed ({status})"));
+            return Err(crate::provider::lifecycle_status_error(
+                "vps", "POST", status,
+            ));
         }
         crate::provider::response_json(resp, "vps", "POST").await
     }
@@ -971,7 +985,9 @@ impl VpsProvider {
                     name,
                     "could not confirm VPS absence from provider inventory"
                 );
-                anyhow!("vps destroy {name}: cannot confirm the instance is gone (provider inventory lookup failed); keeping the ledger record and SSH custody")
+                error.context(format!(
+                    "vps destroy {name}: cannot confirm the instance is gone; keeping the ledger record and SSH custody"
+                ))
             })?;
 
             let still_has_instance_id = inventory.iter().any(|instance| instance.id == instance_id);
@@ -1528,7 +1544,9 @@ impl RemoteProvider for VpsProvider {
                     // A definite API rejection means no instance exists — clear the
                     // intent record. A transport error is ambiguous: keep the record
                     // for the reaper to reconcile.
-                    if e.to_string().contains("failed (4") {
+                    if crate::provider::is_provider_auth_expired(&e)
+                        || e.to_string().contains("failed (4")
+                    {
                         registry::remove(&name);
                     }
                     return Err(e);
@@ -1658,12 +1676,11 @@ impl RemoteProvider for VpsProvider {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
             }
-            Err(anyhow!(
-                "vps destroy {id} failed ({})",
-                last_status
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "no response".into())
-            ))
+            Err(match last_status {
+                Some(status) => crate::provider::lifecycle_status_error("vps", "DELETE", status)
+                    .context(format!("vps destroy {id} (HTTP {status})")),
+                None => anyhow!("vps destroy {id} failed (no response)"),
+            })
         })
     }
 
@@ -1901,6 +1918,23 @@ mod tests {
             Inventory::<i32>::Unknown("x".into()).map_rows(|n| n + 1),
             Inventory::Unknown(ref reason) if reason == "x"
         ));
+    }
+
+    #[test]
+    fn inventory_map_and_collapse_preserve_typed_auth_errors() {
+        let auth_error = crate::provider::lifecycle_status_error(
+            "vps",
+            "GET",
+            reqwest::StatusCode::UNAUTHORIZED,
+        );
+        let inventory: Inventory<i32> = Inventory::UnknownError(auth_error);
+        let mapped = inventory.map_rows(|value| value.to_string());
+        let error = mapped.into_complete().unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::provider::ProviderAuthExpired>()
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -2769,6 +2803,27 @@ mod tests {
                 .to_string()
                 .contains("cannot confirm the instance is gone")
         );
+        assert_eq!(
+            registry::read(name).map(|record| record.instance_id),
+            Some("42".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_confirmation_preserves_typed_auth_refusal_and_ledger() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        write_destroy_test_record(name);
+        let (base, _server) = fake_hetzner_server(404, false, 42, 401).await;
+        let provider = destroy_test_provider(name, base);
+
+        let error = provider.destroy(name).await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::provider::ProviderAuthExpired>()
+                .is_some()
+        );
+        assert!(error.to_string().contains("keeping the ledger record"));
         assert_eq!(
             registry::read(name).map(|record| record.instance_id),
             Some("42".into())

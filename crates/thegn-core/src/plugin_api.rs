@@ -3268,6 +3268,7 @@ timeout_secs = 5
         assert!(set.contains(&"sessions.list"));
         assert!(set.contains(&"git.commit"));
         assert!(set.contains(&"tools.run"));
+        assert!(!set.contains(&"workers.approve"));
         assert!(
             !set.contains(&"merge.add"),
             "merge.add is denied to plugins"
