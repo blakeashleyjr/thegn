@@ -711,6 +711,18 @@ pub fn apply_yaml(
             "`{container}` is not a block mapping — refusing to rewrite it; edit it by hand"
         ));
     }
+    // The first content line after the header, at ANY indent: a compact
+    // sequence (`key:\n- a`) and a tab-indented body both sit at space-indent
+    // zero, so `yaml_body_end` would read them as an empty mapping and the
+    // entry would be spliced in above them, corrupting the file.
+    if let Some(first) = lines[hdr + 1..].iter().find(|l| !yaml_blank_or_comment(l)) {
+        if first.starts_with('\t') {
+            return Err("tab indentation — refusing to edit".into());
+        }
+        if first == "-" || first.starts_with("- ") || first.starts_with("-\t") {
+            return Err(format!("`{container}` is a sequence — refusing to edit"));
+        }
+    }
     let end = yaml_body_end(&lines, hdr);
     let content: Vec<usize> = (hdr + 1..end)
         .filter(|i| !yaml_blank_or_comment(&lines[*i]))
@@ -1622,6 +1634,21 @@ mod tests {
                 apply_yaml(bad, "mcp_servers", "thegn", "t", &[], false).is_err(),
                 "{bad}"
             );
+        }
+        // Regression: a compact sequence (`- ` at the key's own indent) and a
+        // tab-indented body read as an empty mapping, so the entry was spliced
+        // in above them and the file corrupted instead of being refused.
+        for bad in [
+            "mcp_servers:\n- a\nother: 1\n",
+            "mcp_servers:\n# note\n-\n",
+            "mcp_servers:\n\tthegn:\n\t\tcommand: x\n",
+        ] {
+            for remove in [false, true] {
+                assert!(
+                    apply_yaml(bad, "mcp_servers", "thegn", "t", &[], remove).is_err(),
+                    "{bad:?} remove={remove}"
+                );
+            }
         }
         let (text, out) = apply_yaml("a: 1\n", "mcp_servers", "thegn", "t", &[], true).unwrap();
         assert_eq!(

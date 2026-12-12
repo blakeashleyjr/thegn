@@ -336,6 +336,22 @@ pub fn install(hooks_dir: &Path) -> std::io::Result<Plan> {
         InstallAction::AlreadyCurrent => {}
         InstallAction::Wrote => write_hook(&target)?,
         InstallAction::Chained => {
+            // `.thegn-orig` may already preserve an earlier user hook (e.g. the
+            // user later replaced our hook in the slot with a new one of their
+            // own). Copying over it would silently delete that hook, so refuse
+            // and leave every file as it is; callers treat an error as skipped.
+            if let Some(existing) = read_hook(&chained)?
+                && classify(&existing) == HookKind::Foreign
+                && read_hook(&target)?.as_deref() != Some(existing.as_slice())
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "{} already preserves a different hook; refusing to overwrite it",
+                        chained.display()
+                    ),
+                ));
+            }
             // Preserve the displaced hook (executable) before we take the path,
             // so the allow path can delegate to it.
             std::fs::copy(&target, &chained)?;
@@ -370,7 +386,10 @@ impl Fault {
             Fault::ShimChained => {
                 "delete <hooks>/pre-merge-commit.thegn-orig (thegn removes it on next start)"
             }
-            Fault::NotInstalled => "start thegn in this repo, or set [git] merge_guard = true",
+            Fault::NotInstalled => {
+                "write `yes` to <git-dir>/thegn-merge-guard (with [git] merge_guard = true), \
+                 then start thegn in this repo"
+            }
         }
     }
 }
@@ -858,6 +877,40 @@ exec "$INSTALL_PYTHON" -mpre_commit "${ARGS[@]}"
         );
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_never_overwrites_a_different_hook_already_preserved_at_chained() {
+        // Regression: our hook chained USER_HOOK into `.thegn-orig`; the user
+        // then replaced our hook in the slot with a new hook of their own. The
+        // next install saw a Foreign slot, chose Chained, and copied the new
+        // hook over `.thegn-orig`, silently deleting the original user hook.
+        let dir = scratch("chain-twice");
+        let second = "#!/bin/sh\necho a second check\n";
+        std::fs::write(dir.join(HOOK_NAME), second).unwrap();
+        std::fs::write(dir.join(CHAINED_NAME), USER_HOOK).unwrap();
+
+        assert!(install(&dir).is_err(), "must refuse rather than discard");
+        assert_eq!(read(&dir.join(CHAINED_NAME)), USER_HOOK);
+        assert_eq!(read(&dir.join(HOOK_NAME)), second);
+
+        // The same hook in both places is not a loss: chaining proceeds.
+        std::fs::write(dir.join(HOOK_NAME), USER_HOOK).unwrap();
+        assert_eq!(install(&dir).unwrap().action, InstallAction::Chained);
+        assert_eq!(read(&dir.join(HOOK_NAME)), HOOK_SCRIPT);
+        assert_eq!(read(&dir.join(CHAINED_NAME)), USER_HOOK);
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn not_installed_remedy_names_the_consent_record() {
+        // Regression: the remedy said "start thegn in this repo, or set
+        // [git] merge_guard = true" — but that key defaults to true and startup
+        // never installs without a recorded `yes`, so following it did nothing.
+        let remedy = Fault::NotInstalled.remedy();
+        assert!(remedy.contains(CONSENT_FILE), "{remedy}");
+        assert!(remedy.contains("yes"), "{remedy}");
     }
 
     #[test]
