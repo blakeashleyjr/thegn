@@ -14,6 +14,9 @@ copy that pane's visible screen. The selection highlight SHALL clear after the
 copy action, and any other keypress SHALL continue to clear it before the key
 action runs, except `n`/`N` during an active search walk, which SHALL move the
 highlight to the next or previous search hit.
+An oversized copy request SHALL supersede pending and in-flight native
+clipboard work, and its refusal SHALL remain the reported outcome if older
+work completes afterward.
 
 #### Scenario: Copy a selected range with a key binding
 

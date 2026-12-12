@@ -48,6 +48,8 @@ pub(crate) enum PasteImageOutcome {
     },
     /// The clipboard held no readable image (or no clipboard tool is installed).
     NoImage,
+    /// A clipboard reader did not finish within the read deadline.
+    ReadTimedOut,
     /// The image exceeded `max_image_bytes`; nothing was written or sent.
     /// `bytes` is `None` when the read stopped at the cap, so the full size
     /// is unknown.
@@ -95,6 +97,7 @@ fn run(worktree: &Path, pane: u32, cfg: &ClipboardConfig) -> PasteImageOutcome {
             };
         }
         crate::clipboard::ImageRead::Missing => return PasteImageOutcome::NoImage,
+        crate::clipboard::ImageRead::Timeout => return PasteImageOutcome::ReadTimedOut,
     };
     // Size gate FIRST — before a single byte is written locally or leaves the
     // machine. This is the hard exfiltration bound.
@@ -496,6 +499,10 @@ pub(crate) fn resolve(outcome: PasteImageOutcome) -> (Option<(u32, String)>, Str
             None,
             "No PNG image available (clipboard reader unavailable or clipboard empty; macOS: pngpaste; Linux: wl-paste or xclip; Windows: PowerShell)".to_string(),
         ),
+        PasteImageOutcome::ReadTimedOut => (
+            None,
+            "Clipboard image read timed out".to_string(),
+        ),
         PasteImageOutcome::TooLarge {
             bytes: Some(bytes),
             cap,
@@ -677,6 +684,10 @@ mod tests {
         assert!(
             msg.contains("clipboard reader unavailable") && msg.contains("Windows: PowerShell")
         );
+
+        let (p, msg) = resolve(PasteImageOutcome::ReadTimedOut);
+        assert!(p.is_none());
+        assert_eq!(msg, "Clipboard image read timed out");
 
         let (p, msg) = resolve(PasteImageOutcome::TooLarge {
             bytes: Some(11 * 1024 * 1024),
