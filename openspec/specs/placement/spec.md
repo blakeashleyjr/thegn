@@ -181,6 +181,11 @@ never be double-counted across the claim transition.
 price a Sprites sandbox from its per-sprite usage when no explicit price
 override exists. By default, `fleet list` SHALL hide down records and report
 their count; `fleet list --all` SHALL show them.
+Human fleet tables MUST neutralize terminal controls and bidi or invisible
+formatting characters in provider-controlled labels before measuring or
+clipping cells. Sprites cost output SHALL label a configured, valid
+`[placement.price]` rate as priced even while recent usage is pending and the
+per-sprite USD value is unavailable.
 
 #### Scenario: Warm Sprites sandbox has a usage-based cost
 

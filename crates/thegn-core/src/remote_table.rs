@@ -562,8 +562,10 @@ fn age_text(taken_ms: i64, now_ms: i64) -> String {
 }
 
 fn cell(text: impl Into<String>, tone: Tone, width: usize) -> TableCell {
+    let raw = text.into();
+    let text = crate::terminal_text::display_text(&raw);
     TableCell {
-        text: pad(&text.into(), width),
+        text: pad(&text, width),
         tone,
     }
 }
@@ -869,6 +871,18 @@ mod tests {
         let full = render_text(&rows, 400, &t, NOW);
         assert!(full.contains("0.20 0.50/0.25"), "{full}");
         assert!(full.contains("10% 96.6G"), "{full}");
+    }
+
+    #[test]
+    fn text_renderer_sanitizes_provider_names_before_clipping() {
+        let t = Thresholds::default();
+        let mut hostile = row("safe\u{1b}[31mname\u{202e}tail", RowState::Run, None);
+        hostile.provider = "sprites\u{7}".into();
+
+        let text = render_text(&[hostile], 400, &t, NOW);
+
+        assert!(!text.chars().any(crate::terminal_text::is_terminal_sensitive));
+        assert!(text.contains("safe\u{fffd}[31mname\u{fffd}tail"), "{text:?}");
     }
 
     #[test]

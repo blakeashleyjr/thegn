@@ -41,11 +41,14 @@ pub fn run(json: bool) -> Result<()> {
             .iter()
             .map(|row| {
                 vec![
-                    row.worktree.clone(),
-                    row.env.clone(),
-                    row.sandbox.clone(),
+                    display_text(&row.worktree),
+                    display_text(&row.env),
+                    display_text(&row.sandbox),
                     outcome_name(row.outcome).to_owned(),
-                    row.detail.clone().unwrap_or_default(),
+                    row.detail
+                        .as_deref()
+                        .map(display_text)
+                        .unwrap_or_default(),
                 ]
             })
             .collect::<Vec<_>>();
@@ -54,11 +57,7 @@ pub fn run(json: bool) -> Result<()> {
             .iter()
             .filter(|row| row.outcome == RetryOutcome::Pulled)
         {
-            outln!(
-                "sandbox {} is kept; thegn env down --worktree {} removes it",
-                row.sandbox,
-                row.worktree
-            );
+            outln!("{}", teardown_hint(row));
         }
     }
 
@@ -163,16 +162,16 @@ pub(crate) fn retry_with(
     entries
         .into_iter()
         .map(|entry| {
-            // Identifiers keep their full length: a truncated worktree path
-            // would print a wrong `env down --worktree` hint and JSON path.
-            let worktree = sanitize_id(&entry.worktree);
-            let env = sanitize_id(&entry.env_name);
-            let sandbox = sanitize_id(&entry.sandbox);
+            // Keep journal identifiers intact in JSON; human rendering applies
+            // terminal-safe display rules without changing the returned row.
+            let worktree = entry.worktree;
+            let env = entry.env_name;
+            let sandbox = entry.sandbox;
             let (outcome, detail) = match entry.state {
-                SyncState::Failed { reason: _ } if !worktree_exists(&entry.worktree) => {
+                SyncState::Failed { reason: _ } if !worktree_exists(&worktree) => {
                     (RetryOutcome::Skipped, Some(WORKTREE_GONE.to_owned()))
                 }
-                SyncState::Failed { reason: _ } => match pull(&entry.worktree) {
+                SyncState::Failed { reason: _ } => match pull(&worktree) {
                     Ok(()) => (RetryOutcome::Pulled, None),
                     Err(error) => (RetryOutcome::Failed, Some(sanitize(&error))),
                 },
@@ -200,21 +199,47 @@ fn outcome_name(outcome: RetryOutcome) -> &'static str {
 
 /// A bounded, control-free detail line (error text).
 fn sanitize(value: &str) -> String {
-    sanitize_id(value).chars().take(300).collect()
-}
-
-/// Control characters replaced by `?`; the length is kept.
-fn sanitize_id(value: &str) -> String {
     value
         .chars()
+        .take(300)
         .map(|character| {
-            if character.is_control() {
-                '?'
+            if thegn_core::terminal_text::is_terminal_sensitive(character) {
+                '\u{fffd}'
             } else {
                 character
             }
         })
         .collect()
+}
+
+fn display_text(value: &str) -> String {
+    thegn_core::terminal_text::display_text(value).into_owned()
+}
+
+fn teardown_hint(row: &RetryRow) -> String {
+    let sandbox = display_text(&row.sandbox);
+    if row
+        .worktree
+        .chars()
+        .any(thegn_core::terminal_text::is_terminal_sensitive)
+    {
+        format!(
+            concat!(
+                "sandbox {sandbox} is kept; its worktree path contains terminal-sensitive ",
+                "characters; use the exact worktree path from `thegn env sync-retry --json` ",
+                "with `thegn env down`"
+            )
+        )
+    } else {
+        format!(
+            "sandbox {sandbox} is kept; thegn env down --worktree {} removes it",
+            shell_quote(&row.worktree)
+        )
+    }
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
@@ -314,14 +339,25 @@ mod tests {
 
         let detail = rows[0].detail.as_deref().expect("pull error detail");
         assert_eq!(rows[0].outcome, RetryOutcome::Failed);
-        assert!(!detail.chars().any(char::is_control));
+        assert!(
+            !detail
+                .chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive)
+        );
         assert!(detail.len() <= 300);
-        assert_eq!(detail, "bad??[31mnetwork?");
+        assert_eq!(detail, "bad\u{fffd}[31mnetwork\u{fffd}");
     }
 
     #[test]
+    #[cfg(unix)]
     fn long_worktree_path_is_reported_in_full() {
-        let long = format!("/worktree/{}", "a".repeat(400));
+        let long = format!(
+            "/worktree/{}/{}/{}/{}",
+            "a".repeat(100),
+            "b".repeat(100),
+            "c".repeat(100),
+            "d".repeat(100)
+        );
         let rows = retry_with(
             vec![entry(
                 &long,
@@ -334,6 +370,43 @@ mod tests {
         );
         assert_eq!(rows[0].outcome, RetryOutcome::Pulled);
         assert_eq!(rows[0].worktree, long);
+        let json = serde_json::to_value(&rows).unwrap();
+        assert_eq!(json[0]["worktree"], long);
+        assert!(teardown_hint(&rows[0]).contains(&shell_quote(&long)));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn retry_json_preserves_identifier_controls_and_hints_quote_or_explain_paths() {
+        let path_with_tab = "/worktree/has\ttab";
+        let rows = retry_with(
+            vec![
+                entry(
+                    "/worktree/with spaces",
+                    SyncState::Failed {
+                        reason: "old failure".into(),
+                    },
+                ),
+                entry(
+                    path_with_tab,
+                    SyncState::Failed {
+                        reason: "old failure".into(),
+                    },
+                ),
+            ],
+            &|_| true,
+            &mut |_| Ok(()),
+        );
+
+        let json = serde_json::to_value(&rows).unwrap();
+        assert_eq!(json[1]["worktree"], path_with_tab);
+        assert_eq!(
+            teardown_hint(&rows[0]),
+            "sandbox sprite-1 is kept; thegn env down --worktree '/worktree/with spaces' removes it"
+        );
+        let hint = teardown_hint(&rows[1]);
+        assert!(hint.contains("terminal-sensitive characters"), "{hint}");
+        assert!(!hint.contains(path_with_tab), "{hint:?}");
     }
 
     #[test]
