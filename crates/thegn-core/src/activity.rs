@@ -526,11 +526,7 @@ fn track_runaways(
 fn poll(snap: &mut Snapshot, managed: &[ManagedWorktree], inputs: &PollInputs, now: f64) {
     // Longest-prefix targets so a worktree nested under its repo root
     // (worktree_mode = "in_repo") wins over the home tab.
-    let mut targets: Vec<(PathBuf, String)> = managed
-        .iter()
-        .map(|w| (PathBuf::from(&w.worktree), w.worktree.clone()))
-        .collect();
-    targets.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
+    let targets = scan_targets(managed.iter().map(|w| w.worktree.as_str()));
 
     let by_pid = scan_proc(&targets);
 
@@ -637,17 +633,28 @@ fn poll(snap: &mut Snapshot, managed: &[ManagedWorktree], inputs: &PollInputs, n
     snap.worktrees = next;
 }
 
+/// Scan targets for [`cpu_jiffies_by_path`] and the poll: longest prefix first,
+/// so a worktree nested under its repo root (worktree_mode = "in_repo") wins.
+///
+/// Empty paths are dropped: `Path::starts_with("")` is true for every path, so
+/// an empty worktree would otherwise claim every process on the machine.
+fn scan_targets<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<(PathBuf, String)> {
+    let mut targets: Vec<(PathBuf, String)> = paths
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| (PathBuf::from(p), p.to_string()))
+        .collect();
+    targets.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
+    targets
+}
+
 /// Sum utime+stime jiffies for every process whose cwd is under each path —
 /// the reusable core of the activity scan. Also served over the resident bridge
 /// (`proc.list`) so a remote env's *own* processes drive the activity dots.
 /// Longest-prefix wins (a nested worktree over its repo root). Linux reads
 /// /proc; every other platform (Windows, macOS) reads via sysinfo.
 pub fn cpu_jiffies_by_path(paths: &[String]) -> BTreeMap<String, u64> {
-    let mut targets: Vec<(PathBuf, String)> = paths
-        .iter()
-        .map(|p| (PathBuf::from(p), p.clone()))
-        .collect();
-    targets.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
+    let targets = scan_targets(paths.iter().map(String::as_str));
     // The bridge wire format is one counter per path; the local FSM wants the
     // per-PID breakdown, so summing here keeps both honest from one scan.
     scan_proc(&targets)
@@ -924,15 +931,54 @@ fn stat_jiffies(path: PathBuf) -> Option<u64> {
     Some(utime + stime)
 }
 
-fn load(path: &Path) -> Snapshot {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// The last-good copy of the snapshot that [`save`] keeps beside it.
+fn backup_path(path: &Path) -> PathBuf {
+    path.with_extension("json.bak")
 }
 
-/// Atomic-ish write (tmp + rename) so concurrent readers never see a torn file.
+/// Read the snapshot. A missing file is the normal first-run case and yields
+/// the default silently. An unreadable or unparseable file (torn by a crash,
+/// hand-edited) is logged and the `.bak` copy kept by [`save`] is used instead,
+/// so one bad write does not drop every red dot.
+fn load(path: &Path) -> Snapshot {
+    match read_snapshot(path) {
+        Ok(Some(snap)) => snap,
+        Ok(None) => Snapshot::default(),
+        Err(err) => {
+            let bak = backup_path(path);
+            let fallback = read_snapshot(&bak);
+            tracing::warn!(
+                target: "thegn::activity",
+                path = %path.display(),
+                error = %err,
+                backup_used = matches!(fallback, Ok(Some(_))),
+                "activity snapshot unreadable; falling back to its backup"
+            );
+            fallback.ok().flatten().unwrap_or_default()
+        }
+    }
+}
+
+/// `Ok(None)` when the file does not exist; `Err` when it exists but cannot be
+/// read or parsed.
+fn read_snapshot(path: &Path) -> Result<Option<Snapshot>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+/// Atomic, durable write: tmp + fsync + rename, so concurrent readers never see
+/// a torn file and a crash cannot publish an empty one. The snapshot being
+/// replaced is first kept as `activity.json.bak` (hard link, then rename, so the
+/// backup is itself never torn) for [`load`] to fall back on.
 fn save(path: &Path, snap: &Snapshot) {
+    use std::io::Write as _;
+
     let Ok(json) = serde_json::to_string(snap) else {
         return;
     };
@@ -943,13 +989,27 @@ fn save(path: &Path, snap: &Snapshot) {
     // process (ack + poll) never truncate+write the *same* tmp file and publish
     // a torn rename.
     let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.{}.{seq}", std::process::id()));
-    if std::fs::write(&tmp, json).is_ok() {
-        let _ = std::fs::rename(&tmp, path); // best-effort: atomic publish: on failure the previous snapshot stays in place
-    } else {
+    let tag = format!("{}.{seq}", std::process::id());
+    let tmp = path.with_extension(format!("json.{tag}"));
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(json.as_bytes())?;
+        f.sync_all()
+    });
+    if written.is_err() {
         // best-effort: drop a failed tmp so it doesn't accumulate.
         let _ = std::fs::remove_file(&tmp);
+        return;
     }
+    // Only a snapshot that still parses is worth keeping: otherwise a corrupt
+    // file would overwrite the good backup `load` just recovered from.
+    if matches!(read_snapshot(path), Ok(Some(_))) {
+        let bak_tmp = path.with_extension(format!("json.bak.{tag}"));
+        if std::fs::hard_link(path, &bak_tmp).is_ok() {
+            let _ = std::fs::rename(&bak_tmp, backup_path(path)); // best-effort: the backup is a convenience; a failure keeps the older one
+        }
+        let _ = std::fs::remove_file(&bak_tmp); // best-effort: no-op after a successful rename
+    }
+    let _ = std::fs::rename(&tmp, path); // best-effort: atomic publish: on failure the previous snapshot stays in place
 }
 
 fn unix_now() -> f64 {
@@ -2413,6 +2473,95 @@ mod tests {
         save(&path, &snap);
         let seq1 = WRITE_SEQ.load(Ordering::Relaxed);
         assert!(seq1 >= seq0 + 2, "each save must consume a fresh counter");
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// THE-3259: `Path::starts_with("")` is true for every path, so an empty
+    /// worktree used to become a catch-all scan target.
+    #[test]
+    fn scan_targets_drop_empty_paths() {
+        let targets = scan_targets(["", "/w/a", "/w/a/nested"]);
+        let names: Vec<&str> = targets.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(names, ["/w/a/nested", "/w/a"]);
+    }
+
+    /// THE-3259: the bridge-facing scan must not credit every process on the
+    /// machine (this test process included) to an empty path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cpu_jiffies_by_path_ignores_empty_path() {
+        let got = cpu_jiffies_by_path(&[String::new()]);
+        assert!(got.is_empty(), "empty path claimed processes: {got:?}");
+    }
+
+    /// THE-3259: a managed worktree with an empty path gets an entry, but no
+    /// process's CPU — before the fix this test process's own PID landed in it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn poll_gives_empty_worktree_no_processes() {
+        let path = tmp("empty-wt");
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_file(&path);
+        let managed = vec![ManagedWorktree {
+            worktree: String::new(),
+            tab: "app/empty".into(),
+        }];
+        poll_and_save_at(&path, &managed, 1000.0);
+        let snap = load(&path);
+        let e = &snap.worktrees[""];
+        assert!(
+            e.cpu_baselines.is_empty(),
+            "empty worktree claimed pids: {:?}",
+            e.cpu_baselines
+        );
+        assert_eq!(e.cpu_jiffies, 0);
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(backup_path(&path)); // best-effort: test cleanup
+    }
+
+    /// THE-3259: a torn/corrupt `activity.json` used to reset silently to the
+    /// default, dropping every red dot. `save` now keeps the replaced snapshot
+    /// as `.bak` and `load` falls back to it.
+    #[test]
+    fn load_falls_back_to_backup_when_snapshot_is_corrupt() {
+        let path = tmp("corrupt");
+        let bak = backup_path(&path);
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&bak); // best-effort: test cleanup
+        let json = r#"{"worktrees":{"/wt/a":{"tab":"app/fix","state":"waiting","cpu_jiffies":0}}}"#;
+        std::fs::write(&path, json).unwrap();
+        // A second save keeps the first published snapshot as the backup.
+        let snap = load(&path);
+        save(&path, &snap);
+        assert!(bak.exists(), "save must keep the replaced snapshot as .bak");
+
+        // Tear the live file the way a crash mid-write would.
+        std::fs::write(&path, r#"{"worktrees":{"/wt/a":{"tab":"#).unwrap();
+        let m = read_states_at(&path);
+        assert_eq!(m.get("app/fix").map(String::as_str), Some("waiting"));
+
+        // Saving over the corrupt file must not overwrite the good backup.
+        save(&path, &Snapshot::default());
+        let restored = read_snapshot(&bak).unwrap().unwrap();
+        assert_eq!(restored.worktrees["/wt/a"].state, "waiting");
+
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&bak); // best-effort: test cleanup
+    }
+
+    /// A missing snapshot is the first-run case, not corruption: default, no backup read.
+    #[test]
+    fn read_snapshot_distinguishes_missing_from_corrupt() {
+        let path = tmp("missing");
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(read_snapshot(&path), Ok(None)));
+        std::fs::write(&path, "not json").unwrap();
+        assert!(read_snapshot(&path).is_err());
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_file(&path);
     }
