@@ -682,7 +682,12 @@ pub(crate) fn href_in_collections(href: &str, ids: &[String]) -> bool {
     if ids.is_empty() {
         return true;
     }
-    let path = match href.find("://") {
+    // Only a leading `scheme://` makes the href absolute; a `://` inside the
+    // path or query of a relative href must not be mistaken for one.
+    let absolute = href
+        .find("://")
+        .filter(|&i| !href[..i].contains(['/', '?', '#']));
+    let path = match absolute {
         Some(i) => href[i + 3..].find('/').map_or("", |j| &href[i + 3 + j..]),
         None => href,
     };
@@ -709,17 +714,36 @@ pub(crate) fn href_in_collections(href: &str, ids: &[String]) -> bool {
 /// The event uid a collection href refers to: the last path segment with its
 /// `.ics` extension removed, which is the convention every CalDAV server uses.
 pub(crate) fn uid_from_href(href: &str) -> String {
-    href.trim_end_matches('/')
+    let segment = href
+        .trim_end_matches('/')
         .rsplit('/')
         .next()
-        .unwrap_or(href)
-        .trim_end_matches(".ics")
-        .to_string()
+        .unwrap_or(href);
+    segment.strip_suffix(".ics").unwrap_or(segment).to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uid_from_href_strips_only_one_ics_suffix() {
+        assert_eq!(uid_from_href("/cal/a.ics.ics"), "a.ics");
+        assert_eq!(uid_from_href("/cal/a.ics"), "a");
+    }
+
+    #[test]
+    fn relative_href_with_scheme_text_in_its_query_keeps_its_collection() {
+        let ids = vec!["work".to_string()];
+        assert!(href_in_collections(
+            "/dav/work/e.ics?back=http://h/other/x",
+            &ids
+        ));
+        assert!(!href_in_collections(
+            "/dav/other/e.ics?back=http://h/work/x",
+            &ids
+        ));
+    }
 
     #[test]
     fn sync_request_size_accounts_for_xml_expansion_and_envelope() {
