@@ -69,6 +69,50 @@ const CORE_FORBIDDEN: &[&str] = &[
     "whisper-rs",
 ];
 
+/// Crates shared with the graphical client (`openspec/changes/add-native-client`).
+/// They are linked by a browser (`wasm32-unknown-unknown`) and by phones, so
+/// they may not take a database, a native parser grammar, process supervision,
+/// an OS-call crate or an async runtime as a direct dependency. A new shared
+/// crate is added here in the change that creates it. Keep in step with the
+/// `check-wasm` recipe's crate list in the justfile.
+const PORTABLE_CRATES: &[&str] = &[];
+
+/// Direct dependencies no portable crate may take. Workspace crates that carry
+/// these (core, svc, host and the native leaves) are listed too, because
+/// depending on one of them pulls the same substrate in transitively.
+const PORTABLE_FORBIDDEN: &[&str] = &[
+    "rusqlite",
+    "tree-sitter",
+    "syntect",
+    "tokio",
+    "nix",
+    "libc",
+    "portable-pty",
+    "termwiz",
+    "reqwest",
+    "thegn-core",
+    "thegn-svc",
+    "thegn-host",
+    "thegn-proc",
+    "thegn-media",
+    "thegn-metrics",
+];
+
+fn portable_violations(krate: &str, deps: &[String]) -> Vec<String> {
+    deps.iter()
+        .filter(|dep| {
+            PORTABLE_FORBIDDEN.contains(&dep.as_str()) || dep.starts_with("tree-sitter-")
+        })
+        .map(|dep| {
+            format!(
+                "{krate} depends directly on `{dep}`; shared client crates must compile \
+                 for wasm32-unknown-unknown (see PORTABLE_FORBIDDEN in \
+                 crates/thegn-core/tests/crate_boundaries.rs)"
+            )
+        })
+        .collect()
+}
+
 fn workspace_root() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -162,6 +206,37 @@ fn core_is_substrate_free() {
     // runtime and no OS calls, so core may lower Windows sandbox policies into
     // it (WS06-P1-01) while staying substrate-free.
     assert!(core.iter().any(|d| d == "thegn-sandbox-proto"));
+}
+
+#[test]
+fn shared_crates_are_wasm_clean() {
+    let members = members();
+    let mut problems = Vec::new();
+    for krate in PORTABLE_CRATES {
+        let deps = members
+            .get(*krate)
+            .unwrap_or_else(|| panic!("portable crate {krate} is not a workspace member"));
+        problems.extend(portable_violations(krate, deps));
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn portable_forbidden_rule_flags_substrates() {
+    let deps = ["serde", "tokio", "tree-sitter-rust", "thegn-core", "thiserror"]
+        .map(String::from);
+    let problems = portable_violations("thegn-x", &deps);
+
+    assert_eq!(problems.len(), 3, "{problems:?}");
+    for dependency in ["tokio", "tree-sitter-rust", "thegn-core"] {
+        assert!(
+            problems.iter().any(|problem| problem.contains(dependency)),
+            "{dependency} was not flagged: {problems:?}"
+        );
+    }
+    assert!(problems.iter().all(|problem| problem.contains("thegn-x")));
+    assert!(!problems.iter().any(|problem| problem.contains("serde")));
+    assert!(!problems.iter().any(|problem| problem.contains("thiserror")));
 }
 
 /// `[workspace.lints]` (notably `let_underscore_future = "deny"`, the gate

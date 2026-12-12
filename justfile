@@ -170,6 +170,32 @@ check-cross:
         cargo check -p "$crate" --target x86_64-pc-windows-gnu
       done
     fi
+    # The browser leg: the crates shared with the graphical client must build
+    # for wasm32 (see `check-wasm`). Same skip-loudly rule as the legs above.
+    just check-wasm
+
+# Typecheck the crates a browser client links for wasm32-unknown-unknown. The
+# list is PORTABLE_CRATES in crates/thegn-core/tests/crate_boundaries.rs
+# (`shared_crates_are_wasm_clean`): that test forbids the wrong DIRECT
+# dependencies, this proves the whole graph compiles there. Keep the two lists
+# in step; each shared-crate slice adds its name to both. Empty until A2a.
+check-wasm:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rustlib="$(rustc --print sysroot)/lib/rustlib"
+    if [ ! -d "$rustlib/wasm32-unknown-unknown" ]; then
+      echo "check-wasm: SKIP wasm32-unknown-unknown — no rust-std for that target." >&2
+      echo "  Use 'nix develop' — the flake toolchain declares it." >&2
+      exit 0
+    fi
+    crates=()
+    if [ "${#crates[@]}" -eq 0 ]; then
+      echo "check-wasm: no shared crates yet — nothing to check." >&2
+      exit 0
+    fi
+    for crate in "${crates[@]}"; do
+      cargo check -p "$crate" --target wasm32-unknown-unknown
+    done
 
 # RUN the test suite as Windows binaries: cross-compile the tests for
 # x86_64-pc-windows-gnu and execute every test process under Wine
