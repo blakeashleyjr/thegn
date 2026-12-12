@@ -2733,3 +2733,66 @@ fn grouped_overlay_renders_counts_groups_older_and_key_footer() {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
 }
+
+fn painted_text(s: &mut Surface) -> String {
+    s.screen_cells()
+        .iter()
+        .map(|row| row.iter().map(|c| c.str().to_string()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn log_view_keeps_the_pinned_newest_line_visible_on_a_short_screen() {
+    // Regression: the log drill asks for 18 rows, but the layer clamps the box
+    // to the screen. The tail pin scrolled against the requested 17 body rows,
+    // so on a short terminal the newest error — the line the drill exists to
+    // show — was scrolled past the bottom of the drawn window.
+    let lines: Vec<LogLine> = (0..30).map(|i| err_line(&format!("err-{i:02}"))).collect();
+    let mut ov = list("Notifications", Vec::new(), "", 60, 10);
+    ov.enter_log_view(lines);
+    let short = Rect::full(100, 16);
+    let mut s = Surface::new(short.cols, short.rows);
+    ov.render(&mut s, short);
+    let text = painted_text(&mut s);
+    assert!(text.contains("err-29"), "newest line not drawn:\n{text}");
+    // On a screen tall enough for the requested box nothing changes.
+    let mut tall = Surface::new(120, 40);
+    ov.render(&mut tall, screen());
+    assert!(painted_text(&mut tall).contains("err-29"));
+}
+
+#[test]
+fn actionable_list_cursor_stays_visible_when_the_box_is_clamped() {
+    // The same mismatch for an actionable list opened unclamped (`list()` does
+    // not fit to the screen): the `❯` row must be painted.
+    let rows: Vec<DetailRow> = (0..20)
+        .map(|i| {
+            DetailRow::new(Tok::Slot(S::Text), "·", format!("row-{i:02}")).on_enter(
+                DetailAction::OpenUrl(format!("https://example.invalid/{i}")),
+            )
+        })
+        .collect();
+    let mut ov = list("CI runs", rows, "", 60, 14);
+    for _ in 0..13 {
+        ov.handle_key(&KeyCode::DownArrow, Modifiers::NONE);
+    }
+    assert_eq!(ov.sel, 13);
+    let short = Rect::full(100, 12);
+    let mut s = Surface::new(short.cols, short.rows);
+    ov.render(&mut s, short);
+    let text = painted_text(&mut s);
+    assert!(
+        text.lines()
+            .any(|l| l.contains('❯') && l.contains("row-13")),
+        "cursor row not drawn:\n{text}"
+    );
+}
+
+#[test]
+fn keep_row_visible_follows_the_drawn_window() {
+    assert_eq!(keep_row_visible(0, 5, 10), 0);
+    assert_eq!(keep_row_visible(0, 12, 10), 3);
+    assert_eq!(keep_row_visible(8, 3, 10), 3);
+    assert_eq!(keep_row_visible(4, 7, 0), 4);
+}

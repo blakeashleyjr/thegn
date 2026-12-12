@@ -26,6 +26,18 @@ fn ensure_loaded(st: &mut CalState) -> DetailOutcome {
     if !st.ui.has_sources || st.loaded.contains(&month) || st.pending == Some(month) {
         return DetailOutcome::Pending;
     }
+    fetch_visible(st)
+}
+
+/// Request the visible month unconditionally (the `r` refresh path).
+///
+/// The month stays in `loaded`: a refresh that fails must keep the last valid
+/// snapshot on screen marked stale, not demote it to "unavailable".
+fn fetch_visible(st: &mut CalState) -> DetailOutcome {
+    if !st.ui.has_sources {
+        return DetailOutcome::Pending;
+    }
+    let month = st.cursor.visible_month();
     st.pending = Some(month);
     let Some((from, to)) = thegn_core::calendar::month_bounds(month.0, month.1) else {
         st.pending = None;
@@ -122,16 +134,12 @@ pub(crate) fn handle_calendar_key(
         }
 
         // Refresh the visible month, bypassing the loaded/pending guard.
-        KeyCode::Char('r') | KeyCode::Char('R') => {
-            st.loaded.remove(&st.cursor.visible_month());
-            st.pending = None;
-            ensure_loaded(st)
-        }
+        KeyCode::Char('r') | KeyCode::Char('R') => fetch_visible(st),
 
         KeyCode::Enter => match st.pane {
             // From the grid, Enter focuses the day's events rather than
             // closing — the popup is a place to look around in.
-            CalPane::Grid if !st.selected_events().is_empty() => {
+            CalPane::Grid if agenda_drawn(st) && !st.selected_events().is_empty() => {
                 st.pane = CalPane::Agenda;
                 st.agenda_sel = 0;
                 DetailOutcome::Pending
@@ -144,11 +152,19 @@ pub(crate) fn handle_calendar_key(
     }
 }
 
+/// Whether the agenda block is part of the popup at all — the same condition
+/// `render::sections_of` uses. The cursor must never move into a pane that is
+/// not drawn: `j`/`k` would stop moving weeks and `Enter` would open an
+/// invisible event's link.
+fn agenda_drawn(st: &CalState) -> bool {
+    st.ui.show_agenda && st.ui.has_sources
+}
+
 /// The pane Tab would move to. Only meaningful when there is an agenda with
 /// something in it.
 fn other_pane(st: &CalState) -> CalPane {
     match st.pane {
-        CalPane::Grid if st.ui.show_agenda && !st.selected_events().is_empty() => CalPane::Agenda,
+        CalPane::Grid if agenda_drawn(st) && !st.selected_events().is_empty() => CalPane::Agenda,
         CalPane::Grid => CalPane::Grid,
         CalPane::Agenda => CalPane::Grid,
     }

@@ -1285,6 +1285,25 @@ fn render_graph(surface: &mut Surface, inner: Rect, g: &GraphDetail) {
     draw_graph_block(surface, inner, inner.x, inner.y as i64, inner.cols, &sec);
 }
 
+/// The scroll offset that keeps row `sel` inside a window of `body_rows` rows
+/// actually drawn.
+///
+/// The key handlers scroll against the overlay's requested `rows`, but the
+/// layer clamps the box to the screen, so on a short terminal the drawn window
+/// can be smaller than the one they assumed. Re-deriving the offset from the
+/// rect being painted keeps the cursor row (the log viewer's pinned newest
+/// line, an actionable list's `❯`) on screen whatever the requested size.
+fn keep_row_visible(scroll: usize, sel: usize, body_rows: usize) -> usize {
+    if body_rows == 0 || sel < scroll {
+        return scroll.min(sel);
+    }
+    if sel >= scroll + body_rows {
+        sel + 1 - body_rows
+    } else {
+        scroll
+    }
+}
+
 fn render_list(
     surface: &mut Surface,
     inner: Rect,
@@ -1307,6 +1326,7 @@ fn render_list(
     // Reserve the last inner row for the key-hint footer, when present.
     let body_rows = inner.rows.saturating_sub(hint.is_some() as usize);
     let scroll = scroll.min(l.rows.len().saturating_sub(1));
+    let scroll = sel.map_or(scroll, |sel| keep_row_visible(scroll, sel, body_rows));
     // Actionable lists reserve a leading `❯`/space column for the row cursor;
     // plain lists keep their original layout (no extra indent).
     let cursored = sel.is_some();
@@ -1509,6 +1529,7 @@ fn render_log(surface: &mut Surface, inner: Rect, lg: &LogDetail, scroll: usize,
         );
     } else {
         let scroll = scroll.min(idxs.len().saturating_sub(1));
+        let scroll = keep_row_visible(scroll, sel, body_rows);
         for (row, &li) in idxs.iter().skip(scroll).take(body_rows).enumerate() {
             let Some(line) = lg.lines.get(li) else {
                 continue;
