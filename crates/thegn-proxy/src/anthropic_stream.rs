@@ -344,8 +344,37 @@ mod tests {
             b"data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n",
         ]);
 
-        assert!(sse.contains("event: content_block_stop"));
-        assert_eq!(sse.matches("event: content_block_delta").count(), 2);
+        let events: Vec<_> = sse
+            .split("\n\n")
+            .filter(|frame| !frame.is_empty())
+            .collect();
+        let names: Vec<_> = events
+            .iter()
+            .filter_map(|frame| frame.lines().next())
+            .map(|line| line.trim_start_matches("event: "))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ]
+        );
+        assert!(events[1].contains("\"index\":0"));
+        assert!(events[2].contains("\"index\":0"));
+        assert!(events[3].contains("\"index\":0"));
+        assert!(events[4].contains("\"index\":1"));
+        assert!(events[5].contains("\"index\":1"));
+        assert!(events[6].contains("\"index\":1"));
+        assert!(events[2].contains("{\\\"a\\\":"));
+        assert!(events[5].contains("{\\\"b\\\":"));
     }
 
     #[test]

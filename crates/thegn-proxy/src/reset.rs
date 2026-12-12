@@ -32,17 +32,16 @@ pub fn parse_reset_from_body(body: &[u8], now_ms: i64) -> Option<i64> {
     if let Some(c) = QUOTA_RESET_TIMESTAMP.captures(body)
         && let Ok(s) = std::str::from_utf8(&c[1])
         && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s)
+        && let Some(deadline) = bounded_deadline(dt.timestamp_millis(), now_ms)
     {
-        if let Some(deadline) = bounded_deadline(dt.timestamp_millis(), now_ms) {
-            return Some(deadline);
-        }
+        return Some(deadline);
     }
     if let Some(c) = RESETS_AT.captures(body)
         && let Ok(ts) = std::str::from_utf8(&c[1]).unwrap_or("").parse::<i64>()
         && ts > 0
     {
         // 13-digit values are already epoch millis; else seconds.
-        let timestamp_ms = if ts > 1_000_000_000_000 {
+        let timestamp_ms = if ts >= 1_000_000_000_000 {
             ts
         } else {
             ts.saturating_mul(1000)
@@ -150,7 +149,10 @@ mod tests {
     #[test]
     fn rfc3339_timestamp() {
         let body = br#"{"error":{"quotaResetTimeStamp":"2030-01-01T00:00:00Z"}}"#;
-        let got = parse_reset_from_body(body, 0).unwrap();
+        let now_ms = chrono::DateTime::parse_from_rfc3339("2029-12-31T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let got = parse_reset_from_body(body, now_ms).unwrap();
         assert_eq!(
             got,
             chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
@@ -189,13 +191,18 @@ mod tests {
 
     #[test]
     fn epoch_seconds_and_millis() {
+        let now_ms = 1_699_999_999_000;
         assert_eq!(
-            parse_reset_from_body(br#"{"resets_at":1700000000}"#, 0),
+            parse_reset_from_body(br#"{"resets_at":1700000000}"#, now_ms),
             Some(1_700_000_000_000)
         );
         assert_eq!(
-            parse_reset_from_body(br#"{"resets_at":1700000000000}"#, 0),
+            parse_reset_from_body(br#"{"resets_at":1700000000000}"#, now_ms),
             Some(1_700_000_000_000)
+        );
+        assert_eq!(
+            parse_reset_from_body(br#"{"resets_at":1000000000000}"#, 1_000_000_000_001),
+            None
         );
     }
 
