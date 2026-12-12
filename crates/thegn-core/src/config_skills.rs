@@ -57,6 +57,12 @@ fn validate_dirs(dirs: &[String], errors: &mut Vec<String>) {
         let key = format!("skills.user_dirs[{index}]");
         if dir.is_empty() {
             errors.push(format!("{key}: directory must not be empty"));
+        } else if dir != raw {
+            // The host reads the entry verbatim (`~` expansion included), so a
+            // padded entry would pass here and then name a different path.
+            errors.push(format!(
+                "{key}: directory must not have leading or trailing whitespace"
+            ));
         } else if dir.len() > 4096 {
             errors.push(format!("{key}: directory is longer than 4096 bytes"));
         } else if dir.chars().any(char::is_control) {
@@ -106,5 +112,21 @@ mod tests {
         assert!(errors.iter().any(|e| e.contains("must not be empty")));
         assert!(errors.iter().any(|e| e.contains("path-safe")));
         assert!(errors.iter().any(|e| e.contains("duplicate skill")));
+    }
+
+    /// HUNT-core-23: validation trimmed each entry but the host seeds from
+    /// the raw string, so `" ~/skills"` validated clean and then resolved to
+    /// a relative path named ` ~/skills` (no tilde expansion).
+    #[test]
+    fn padded_directory_is_rejected() {
+        for padded in [" ~/skills", "/srv/skills ", "\t/srv/skills"] {
+            let cfg = SkillsConfig {
+                user_dirs: vec![padded.into()],
+                ..SkillsConfig::default()
+            };
+            let errors = cfg.validate();
+            assert_eq!(errors.len(), 1, "{padded:?}: {errors:?}");
+            assert!(errors[0].contains("whitespace"), "{errors:?}");
+        }
     }
 }
