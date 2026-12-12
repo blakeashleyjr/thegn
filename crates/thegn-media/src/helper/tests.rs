@@ -6,7 +6,25 @@ use std::time::{Duration, Instant};
 
 use tokio::process::Command;
 
-use super::{HelperError, Limits, clip_field, output, push_bounded, valid_id};
+use super::{
+    HelperError, Limits, backend_failure_message, clip_field, output, push_bounded, valid_id,
+};
+
+#[test]
+fn empty_helper_stderr_uses_status_fallback() {
+    assert_eq!(
+        backend_failure_message(b" \n", "helper exited with exit status: 7".into()),
+        "helper exited with exit status: 7"
+    );
+}
+
+#[test]
+fn helper_stderr_is_preserved_when_present() {
+    assert_eq!(
+        backend_failure_message(b" provider failed \n", "fallback".into()),
+        "provider failed"
+    );
+}
 
 #[test]
 fn decoded_text_clips_at_a_utf8_boundary() {

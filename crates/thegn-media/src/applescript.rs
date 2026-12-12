@@ -198,7 +198,10 @@ async fn osascript(script: &str) -> Result<String, MediaError> {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
         Err(MediaError::Backend(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            crate::helper::backend_failure_message(
+                &out.stderr,
+                format!("osascript exited with {}", out.status),
+            ),
         ))
     }
 }

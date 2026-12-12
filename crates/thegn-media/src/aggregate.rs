@@ -245,6 +245,7 @@ impl Aggregate {
                 let chosen = active
                     .and_then(|active| failures.iter().position(|(idx, _)| *idx == active))
                     .unwrap_or(0);
+                *self.active.lock().unwrap() = None;
                 return Err(failures.swap_remove(chosen).1);
             }
             *self.active.lock().unwrap() = None;
@@ -328,6 +329,9 @@ pub fn choose_state(
         return None;
     }
     for p in priority {
+        if p.is_empty() {
+            continue;
+        }
         if let Some(i) = candidates
             .iter()
             .position(|(name, _)| name == p || name.contains(p.as_str()))
@@ -400,6 +404,13 @@ mod tests {
     fn priority_wins_across_sources() {
         let c = [("spotify", PAUSED), ("mpd", PLAYING)];
         let pri = vec!["mpd".to_string()];
+        assert_eq!(choose_state(&c, &pri, None), Some(1));
+    }
+
+    #[test]
+    fn empty_priority_does_not_match_every_source() {
+        let c = [("mpd", STOPPED), ("spotify", PLAYING)];
+        let pri = vec![String::new()];
         assert_eq!(choose_state(&c, &pri, None), Some(1));
     }
 
@@ -760,7 +771,7 @@ mod tests {
             aggregate.snapshot().await,
             Err(MediaError::Backend("active failed".into()))
         );
-        assert_eq!(*aggregate.active.lock().unwrap(), Some(1));
+        assert_eq!(*aggregate.active.lock().unwrap(), None);
         assert_eq!(*aggregate.sticky.lock().unwrap(), Some("sticky".into()));
     }
 
