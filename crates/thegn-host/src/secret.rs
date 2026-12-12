@@ -79,7 +79,7 @@ pub fn resolve_stored(account: &str) -> Option<String> {
     resolve_stored_from_dir(account, &dir)
 }
 
-fn resolve_stored_from_dir(account: &str, dir: &std::path::Path) -> Option<String> {
+pub(crate) fn resolve_stored_from_dir(account: &str, dir: &std::path::Path) -> Option<String> {
     let path = resolve_token_path_in(dir, account).ok()?;
     resolve_for(&format!("file:{}", path.display()), "stored-account")
 }
@@ -1157,7 +1157,7 @@ fn safe_account_prefix(name: &str) -> String {
     }
 }
 
-fn resolve_token_path_in(dir: &std::path::Path, account: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_token_path_in(dir: &std::path::Path, account: &str) -> Result<PathBuf> {
     let private = open_secrets_in(dir)?;
     Ok(private.path().join(resolve_token_name(&private, account)?))
 }

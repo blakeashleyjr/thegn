@@ -215,6 +215,66 @@ mod tests {
     }
 
     #[test]
+    fn home_secret_loads_owner_only_fallback_when_keyring_is_unavailable() {
+        let temp = tempfile::tempdir().unwrap();
+        let fallback = crate::secret::resolve_token_path_in(temp.path(), SECRET_ACCOUNT).unwrap();
+        let stored = encode_hex(&[0x2a; 32]);
+        std::fs::write(&fallback, &stored).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let cell = OnceLock::new();
+        // The file-specific stored reader models a keyring miss and exercises
+        // the managed owner-only fallback used by production resolution.
+        let key = load_or_create_secret(
+            &cell,
+            || crate::secret::resolve_stored_from_dir(SECRET_ACCOUNT, temp.path()),
+            |_| panic!("a valid fallback key must not be replaced"),
+        );
+        assert_eq!(key, [0x2a; 32]);
+        assert_eq!(
+            crate::secret::resolve_stored_from_dir(SECRET_ACCOUNT, temp.path()).as_deref(),
+            Some(stored.as_str())
+        );
+    }
+
+    #[test]
+    fn home_secret_fallback_survives_a_fresh_process_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let fallback = crate::secret::resolve_token_path_in(temp.path(), SECRET_ACCOUNT).unwrap();
+        let stored = encode_hex(&[0x5c; 32]);
+        std::fs::write(&fallback, &stored).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let first_process = OnceLock::new();
+        // Each supplied loader models the keyring miss after a process restart.
+        let first = load_or_create_secret(
+            &first_process,
+            || crate::secret::resolve_stored_from_dir(SECRET_ACCOUNT, temp.path()),
+            |_| panic!("a valid fallback key must not be replaced"),
+        );
+        let restarted_process = OnceLock::new();
+        let after_restart = load_or_create_secret(
+            &restarted_process,
+            || crate::secret::resolve_stored_from_dir(SECRET_ACCOUNT, temp.path()),
+            |_| panic!("a valid fallback key must not be replaced after restart"),
+        );
+        assert_eq!(first, [0x5c; 32]);
+        assert_eq!(after_restart, first);
+        assert_eq!(
+            crate::secret::resolve_stored_from_dir(SECRET_ACCOUNT, temp.path()).as_deref(),
+            Some(stored.as_str())
+        );
+    }
+
+    #[test]
     fn injection_is_none_when_not_built() {
         if thegn_svc::iroh_reach::BUILT {
             return;

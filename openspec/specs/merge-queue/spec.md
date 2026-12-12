@@ -227,6 +227,12 @@ unresolved.
 - **THEN** the result is `gate_error`, the gate workspace is quarantined and
   reported by `thegn doctor`, and a later gate does not reuse or delete it
 
+#### Scenario: Native gate verification failure is reported by doctor
+
+- **WHEN** a native gate retains its workspace after snapshot or workspace-input
+  verification fails
+- **THEN** the retained workspace is quarantined and reported by `thegn doctor`
+
 #### Scenario: An already-merged branch is a no-op
 
 - **WHEN** a queued branch's tip is already an ancestor of the target
@@ -759,6 +765,13 @@ admission and MUST refuse unknown dirty state or changed local Git identity.
 
 - **WHEN** a selected worktree changes branch, HEAD, repository or placement
 - **THEN** snapshot admission refuses instead of resolving a new mutation target.
+
+#### Scenario: Relative Git backlink identifies the same checkout
+
+- **WHEN** strict snapshot admission reads a relative Git backlink from a
+  worktree's administrative directory
+- **THEN** it resolves that backlink against the administrative directory and
+  accepts it only when it identifies the same checkout.
 
 ### Requirement: Preserve exact drain outcome metadata
 
