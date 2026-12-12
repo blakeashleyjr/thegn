@@ -21,6 +21,8 @@ pub(crate) const FILE_TRANSFER_BODY_LIMIT: usize = 256 * 1024 * 1024;
 
 /// Regular-file mode for [`ProviderFiles::write`].
 const MODE_FILE: u32 = 0o644;
+/// Owner-only mode for [`ProviderFiles::write_private`].
+const MODE_PRIVATE: u32 = 0o600;
 /// Executable mode for [`ProviderFiles::write_exec`].
 const MODE_EXEC: u32 = 0o755;
 
@@ -235,6 +237,15 @@ impl ProviderFiles for VercelProvider {
         Box::pin(async move { self.write_mode(id, path, data, MODE_EXEC).await })
     }
 
+    fn write_private<'a>(
+        &'a self,
+        id: &'a str,
+        path: &'a str,
+        data: &'a [u8],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.write_mode(id, path, data, MODE_PRIVATE).await })
+    }
+
     fn list_dir<'a>(&'a self, id: &'a str, path: &'a str) -> BoxFuture<'a, Result<Vec<FileEntry>>> {
         Box::pin(async move {
             check_abs_path(path)?;
@@ -329,6 +340,16 @@ mod tests {
         assert_eq!(name, "run.sh");
         assert_eq!(mode & 0o7777, 0o755);
         assert_eq!(data, b"#!/bin/sh\n");
+    }
+
+    #[test]
+    fn write_private_archive_has_owner_only_mode() {
+        let targz = single_file_targz("settings.toml", b"token = 'secret'\n", MODE_PRIVATE)
+            .expect("targz");
+        let (name, mode, data) = decode_single(&targz);
+        assert_eq!(name, "settings.toml");
+        assert_eq!(mode & 0o7777, 0o600);
+        assert_eq!(data, b"token = 'secret'\n");
     }
 
     #[test]

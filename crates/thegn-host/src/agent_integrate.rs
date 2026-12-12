@@ -84,7 +84,14 @@ fn without_thegn_settings(
     container: &[&str],
     body: &str,
 ) -> Result<Option<String>, String> {
-    let (text, outcomes) = wire::apply_all(format, body, container, "", &[], true)?;
+    let (text, outcomes) = wire::apply_all(format, body, container, "", &[], true).map_err(|error| {
+        if format == WireFormat::Toml {
+            // toml_edit includes the offending source line in its diagnostic.
+            "settings are not valid TOML".to_string()
+        } else {
+            error
+        }
+    })?;
     let changed = outcomes
         .iter()
         .any(|(_, outcome)| matches!(outcome, wire::WireOutcome::Removed));
@@ -108,8 +115,9 @@ fn merged_hooks(kind: HookKind, body: &str) -> Result<Option<String>, String> {
             )
         }
         HookKind::CodexNotify => {
-            let mut doc: toml_edit::DocumentMut =
-                body.parse().map_err(|e| format!("not valid TOML: {e}"))?;
+            let mut doc: toml_edit::DocumentMut = body
+                .parse()
+                .map_err(|_| "settings are not valid TOML".to_string())?;
             let o = wire::apply_sandbox_codex_notify(&mut doc, false)?;
             (doc.to_string(), o)
         }
@@ -375,6 +383,20 @@ mod tests {
         let foreign = "{\"mcpServers\":{\"thegn\":{\"command\":\"mine\"}}}";
         assert!(without_thegn_settings(WireFormat::Json, &["mcpServers"], foreign).is_err());
         assert!(without_thegn_settings(WireFormat::Json, &["mcpServers"], "{ nope").is_err());
+    }
+
+    #[test]
+    fn malformed_codex_settings_errors_do_not_include_source_text() {
+        let secret = "synthetic-secret-7f31";
+        let malformed = format!("token = \"{secret}\"\ninvalid = [\n");
+
+        let cleanup_error = without_thegn_settings(WireFormat::Toml, &["mcp_servers"], &malformed)
+            .expect_err("malformed settings must be rejected");
+        assert!(!cleanup_error.contains(secret));
+
+        let hooks_error = merged_hooks(HookKind::CodexNotify, &malformed)
+            .expect_err("malformed settings must be rejected");
+        assert!(!hooks_error.contains(secret));
     }
 
     #[test]

@@ -62,7 +62,16 @@ pub fn unsolicited_age(
     cfg: &ActivityConfig,
 ) -> Option<f64> {
     let out = out_age?;
-    if age_since_start.is_none_or(|a| a < cfg.spawn_grace()) {
+    let Some(age_since_start) = age_since_start else {
+        return None;
+    };
+    let spawn_grace = cfg.spawn_grace();
+    if age_since_start < spawn_grace {
+        return None;
+    }
+    // The output itself must have arrived after startup grace. A poll may
+    // observe startup output much later, after the pane has become established.
+    if spawn_grace > 0.0 && age_since_start - out < spawn_grace {
         return None;
     }
     // Timestamp form "output later than input + gap", in age space: the input
@@ -506,5 +515,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(unsolicited_age(Some(1.0), None, Some(30.0), &strict), None);
+    }
+
+    #[test]
+    fn spawn_grace_is_measured_when_output_arrives() {
+        let c = ActivityConfig::default();
+        // The startup banner arrived at pane age 1s, then was observed at 5s.
+        assert_eq!(unsolicited_age(Some(4.0), None, Some(5.0), &c), None);
+        // New output arriving after the five-second grace is accepted.
+        assert_eq!(
+            unsolicited_age(Some(1.0), None, Some(7.0), &c),
+            Some(1.0)
+        );
+
+        let zero_grace = ActivityConfig {
+            spawn_grace_secs: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsolicited_age(Some(0.5), None, Some(1.0), &zero_grace),
+            Some(0.5)
+        );
     }
 }
