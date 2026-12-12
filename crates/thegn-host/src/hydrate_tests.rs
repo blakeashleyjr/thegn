@@ -1614,6 +1614,49 @@ fn read_log_tail_lines_is_bounded_and_snaps_to_line() {
     assert!(lines.iter().all(|l| l.message.starts_with("line ")));
 }
 
+/// A tail window that starts exactly on a line boundary must keep that first
+/// (complete) line; only a genuinely partial first line may be dropped.
+#[test]
+fn read_log_tail_lines_keeps_a_whole_first_line_at_the_window_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.log");
+    let first = "2026-06-05T12:00:00  INFO  thegn::x  line 0\n";
+    let rest = "2026-06-05T12:00:01  ERROR thegn::x  line 1\n\
+                2026-06-05T12:00:02  INFO  thegn::x  line 2\n";
+    std::fs::write(&path, format!("{first}{rest}")).unwrap();
+    let len = std::fs::metadata(&path).unwrap().len();
+
+    let lines = read_log_tail_lines(&path, len, rest.len() as u64);
+    let messages: Vec<&str> = lines.iter().map(|l| l.message.as_str()).collect();
+    assert_eq!(messages, ["line 1", "line 2"]);
+
+    // One byte less: the window now starts mid-record, which is dropped.
+    let lines = read_log_tail_lines(&path, len, rest.len() as u64 - 1);
+    let messages: Vec<&str> = lines.iter().map(|l| l.message.as_str()).collect();
+    assert_eq!(messages, ["line 2"]);
+}
+
+/// The glyph cache is a process-global mutex shared with the event loop and
+/// the remote poller, which all recover a poisoned guard. A panic caught by
+/// hydration's `catch_unwind` while holding it must not turn every later
+/// hydration (or the Across aggregation) into a panic too.
+#[test]
+fn glyph_cache_readers_tolerate_a_poisoned_lock() {
+    let _ = std::thread::spawn(|| {
+        let _guard = glyph_cache().lock().unwrap_or_else(|e| e.into_inner());
+        panic!("poison the glyph cache");
+    })
+    .join();
+    assert!(glyph_cache().is_poisoned());
+    assert!(observe_rows_warm(&[]).is_empty());
+
+    let src = include_str!("hydrate.rs");
+    assert!(
+        !src.contains(concat!("glyph_cache().lock()", ".unwrap();")),
+        "every glyph-cache lock site must recover a poisoned guard"
+    );
+}
+
 #[test]
 fn remote_placement_worktrees_survive_missing_local_dir() {
     use thegn_core::config::{Config, EnvConfig, PlacementMode};

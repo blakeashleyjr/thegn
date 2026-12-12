@@ -1756,7 +1756,7 @@ fn observe_rows_warm(
     rows: &[thegn_core::models::WorktreeRow],
 ) -> std::collections::HashMap<String, crate::worktree_snapshot::BranchObservation> {
     let cached: std::collections::HashMap<String, String> = {
-        let cache = glyph_cache().lock().unwrap();
+        let cache = glyph_cache().lock().unwrap_or_else(|e| e.into_inner());
         rows.iter()
             .filter_map(|row| {
                 let branch = cache.get(&row.worktree)?.0.branch.clone()?;
@@ -2209,7 +2209,7 @@ fn collect_sidebar_status(
     // Cache lock now protects only map lookups and cloning. Suspended remote
     // paths with no row remain absent instead of being fabricated clean.
     let (to_scan, reused, prior_for_scan) = {
-        let cache = glyph_cache().lock().unwrap();
+        let cache = glyph_cache().lock().unwrap_or_else(|e| e.into_inner());
         partition_glyph_paths(
             &paths,
             &cache,
@@ -2328,7 +2328,7 @@ fn collect_sidebar_status(
     // write contention — holding those writes under the lock would freeze the
     // event loop for the duration. Serialize outside the critical section too.
     let to_persist: Vec<(String, String)> = {
-        let mut cache = glyph_cache().lock().unwrap();
+        let mut cache = glyph_cache().lock().unwrap_or_else(|e| e.into_inner());
         let mut persist = Vec::new();
         let scan_completed_at = Instant::now();
         for (p, row, clean, _) in &scanned {
@@ -4657,16 +4657,22 @@ fn read_log_tail_lines(
 ) -> Vec<thegn_core::log_view::LogLine> {
     use std::io::{Read, Seek, SeekFrom};
     let start = cur_len.saturating_sub(max_bytes);
+    // Read one byte before the window when starting mid-file: if that byte is
+    // the newline ending the previous record, the window begins on a whole
+    // line, which must be kept rather than dropped as "partial".
+    let read_from = start.saturating_sub(1);
     let buf = std::fs::File::open(log_path)
         .and_then(|mut f| {
-            f.seek(SeekFrom::Start(start))?;
+            f.seek(SeekFrom::Start(read_from))?;
             let mut buf = Vec::new();
             f.read_to_end(&mut buf)?;
             Ok(buf)
         })
         .unwrap_or_default();
     let text = String::from_utf8_lossy(&buf);
-    // When we started mid-file, drop the (likely partial) first line.
+    // When we started mid-file, drop everything up to and including the first
+    // newline: the partial first line, or just the lead-in byte when the
+    // window already starts on a line boundary.
     let body = if start > 0 {
         text.find('\n').map(|i| &text[i + 1..]).unwrap_or("")
     } else {
@@ -5334,8 +5340,12 @@ fn pr_refresh_blocking_fenced(
     }
 }
 
+/// A stamp from the future (the wall clock stepped backwards since it was
+/// written) is stale, not fresh: otherwise the refresh would be skipped until
+/// the clock caught up again, however far back it jumped.
 fn cache_ttl_is_fresh(fetched_at: i64, now: i64, ttl_secs: u64) -> bool {
-    now.saturating_sub(fetched_at) < thegn_core::time_policy::saturating_i64(u128::from(ttl_secs))
+    let age = now.saturating_sub(fetched_at);
+    (0..thegn_core::time_policy::saturating_i64(u128::from(ttl_secs))).contains(&age)
 }
 
 #[cfg(test)]
@@ -5347,6 +5357,16 @@ mod cache_ttl_tests {
         assert!(cache_ttl_is_fresh(100, 129, 30));
         assert!(!cache_ttl_is_fresh(100, 130, 30));
         assert!(!cache_ttl_is_fresh(100, 101, 0));
+    }
+
+    /// After the wall clock steps backwards, a stamp written before the step
+    /// lies in the future; it must not keep the cache "fresh" until the clock
+    /// catches up.
+    #[test]
+    fn provider_cache_ttl_treats_a_future_stamp_as_stale() {
+        assert!(!cache_ttl_is_fresh(10_000, 100, 30));
+        assert!(!super::pr_branch_feed_fresh(10_000, 100, 30));
+        assert!(cache_ttl_is_fresh(100, 100, 30));
     }
 }
 
@@ -5452,7 +5472,7 @@ impl RepoPrBranchPolls {
 static PR_BRANCH_FEED_POLLS: RepoPrBranchPolls = RepoPrBranchPolls::new();
 
 fn pr_branch_feed_fresh(fetched_at: i64, now: i64, ttl_secs: u64) -> bool {
-    now.saturating_sub(fetched_at) < thegn_core::time_policy::saturating_i64(u128::from(ttl_secs))
+    cache_ttl_is_fresh(fetched_at, now, ttl_secs)
 }
 
 /// Sibling feed: repo-wide open-PR headers join onto branch rows as badges
