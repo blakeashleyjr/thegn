@@ -659,6 +659,30 @@ fn sandbox_cache_mounts(cfg: &Config, repo_root: &Path) -> Vec<Mount> {
     sandbox_cache_mounts_at_home(cfg, repo_root, inherited_home.as_deref())
 }
 
+/// Drop `.` components and fold `..` into its parent without touching the
+/// filesystem, so containment checks compare the directory a path names.
+fn lexical_normalize(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // `/..` is `/`; leading `..`s on a relative path are kept.
+                match out.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        out.pop();
+                    }
+                    Some(Component::RootDir | Component::Prefix(_)) => {}
+                    _ => out.push(component),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Read-write cache directories the in-sandbox pre-commit toolchain needs under
 /// a read-only `$HOME`: the hook FRAMEWORK caches (`prek`, and legacy
 /// `pre-commit`) — without which `git commit` hooks can't write their hook
@@ -678,9 +702,15 @@ fn sandbox_cache_mounts_at_home(
         dirs.push(format!("{home}/.cache/pre-commit"));
     }
     if !cfg.disk.shared_target_dir.is_empty() {
-        let t = resolve_build_path(&cfg.disk.shared_target_dir, repo_root);
-        if !Path::new(&t).starts_with(repo_root) {
-            dirs.push(t);
+        // Normalize lexically first: a sibling root such as `../shared-target`
+        // resolves to `<repo>/../shared-target`, which `Path::starts_with`
+        // would otherwise misread as in-tree and leave read-only.
+        let t = lexical_normalize(Path::new(&resolve_build_path(
+            &cfg.disk.shared_target_dir,
+            repo_root,
+        )));
+        if !t.starts_with(lexical_normalize(repo_root)) {
+            dirs.push(t.to_string_lossy().into_owned());
         }
     }
     dirs.into_iter()
@@ -928,6 +958,40 @@ mod tests {
         cfg.disk.shared_target_dir = "target".into();
         let mounts = sandbox_cache_mounts(&cfg, Path::new("/repo"));
         assert!(!mounts.iter().any(|m| m.host == "/repo/target"));
+    }
+
+    #[test]
+    fn sibling_shared_target_is_out_of_tree_and_mounted_normalized() {
+        // `../shared-target` resolves to `/home/u/src/repo/../shared-target`,
+        // which lexically starts with the repo root but names a sibling under
+        // the read-only $HOME: it must get a writable cache mount.
+        let mut cfg = Config::default();
+        cfg.disk.shared_target_dir = "../shared-target".into();
+        let mounts = sandbox_cache_mounts_at_home(&cfg, Path::new("/home/u/src/repo"), None);
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m.host == "/home/u/src/shared-target" && m.dest == m.host && !m.ro),
+            "{mounts:?}"
+        );
+
+        // A `./`-prefixed or `..`-round-tripping in-tree path stays skipped.
+        cfg.disk.shared_target_dir = "./sub/../target".into();
+        let mounts = sandbox_cache_mounts_at_home(&cfg, Path::new("/home/u/src/repo"), None);
+        assert!(mounts.is_empty(), "{mounts:?}");
+    }
+
+    #[test]
+    fn lexical_normalize_folds_dots() {
+        assert_eq!(
+            lexical_normalize(Path::new("/a/b/../c/./d")),
+            Path::new("/a/c/d")
+        );
+        assert_eq!(lexical_normalize(Path::new("/../x")), Path::new("/x"));
+        assert_eq!(
+            lexical_normalize(Path::new("../../x")),
+            Path::new("../../x")
+        );
     }
 
     #[test]
