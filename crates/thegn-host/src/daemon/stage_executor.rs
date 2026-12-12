@@ -84,6 +84,9 @@ static SLOTS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 /// The cancel flag of each in-flight sandboxed validation, keyed by slot.
 static CANCELS: Mutex<Option<HashMap<String, Arc<AtomicBool>>>> = Mutex::new(None);
 
+#[cfg(test)]
+static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// Tasks spawned by kicks; the disabled-supervisor test asserts it stays put.
 #[cfg(test)]
 static SPAWNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -204,9 +207,10 @@ pub(crate) fn kick_issue(issue_id: &str) {
     if !claim(&key) {
         return;
     }
+    let flight = ClaimedFlight::new(key);
     let issue = issue_id.to_owned();
     note_spawn();
-    h.rt.spawn(async move { run_claimed(h, key, issue).await });
+    h.rt.spawn(async move { run_claimed(h, flight, issue).await });
 }
 
 /// Take the single flight for `key` (see [`flight_key`]). `false` = already being driven; the
@@ -243,8 +247,8 @@ fn finish_pass(key: &str) -> bool {
     }
 }
 
-async fn run_claimed(h: &'static Handles, key: String, issue: String) {
-    run_flight(key, || drive(h, &issue)).await;
+async fn run_claimed(h: &'static Handles, flight: ClaimedFlight, issue: String) {
+    run_flight(flight, || drive(h, &issue)).await;
 }
 
 /// Drive passes for a claimed key until no kick arrived meanwhile. The claim
@@ -252,26 +256,33 @@ async fn run_claimed(h: &'static Handles, key: String, issue: String) {
 /// at the task boundary) or a task dropped at runtime shutdown must not leave
 /// the key claimed, or every later kick for the issue would only mark it
 /// dirty and the lane would never be driven again in this daemon's life.
-async fn run_flight<F, Fut>(key: String, mut pass: F)
+struct ClaimedFlight {
+    key: String,
+    released: bool,
+}
+
+impl ClaimedFlight {
+    fn new(key: String) -> Self {
+        Self {
+            key,
+            released: false,
+        }
+    }
+}
+
+impl Drop for ClaimedFlight {
+    fn drop(&mut self) {
+        if !self.released {
+            release(&self.key);
+        }
+    }
+}
+
+async fn run_flight<F, Fut>(mut flight: ClaimedFlight, mut pass: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    struct Flight {
-        key: String,
-        released: bool,
-    }
-    impl Drop for Flight {
-        fn drop(&mut self) {
-            if !self.released {
-                release(&self.key);
-            }
-        }
-    }
-    let mut flight = Flight {
-        key,
-        released: false,
-    };
     loop {
         pass().await;
         if !finish_pass(&flight.key) {
@@ -332,7 +343,7 @@ async fn reconcile() {
     for issue in issues {
         let key = flight_key(&issue);
         if claim(&key) {
-            run_claimed(h, key, issue).await;
+            run_claimed(h, ClaimedFlight::new(key), issue).await;
         }
     }
 }
@@ -688,11 +699,26 @@ fn run_in_sandbox(
     for var in thegn_core::util::GIT_ENV_VARS {
         cmd.env_remove(var);
     }
-    let run = bounded_validation::run(&mut cmd, timeout_secs, cancel);
+    let run = match run_if_not_cancelled(cancel, || {
+        bounded_validation::run(&mut cmd, timeout_secs, cancel)
+    }) {
+        Some(run) => run,
+        None => return SandboxedRun::Cancelled,
+    };
     if let Some(reason) = scope_setup_failure(&argv, &run.end, &run.text) {
         return SandboxedRun::Refused(reason);
     }
     sandboxed_end(run.end, timeout_secs, run.text)
+}
+
+/// Check cancellation immediately before the bounded runner can spawn the
+/// child; its own first check happens after `Command::spawn`.
+fn run_if_not_cancelled<T>(cancel: &AtomicBool, launch: impl FnOnce() -> T) -> Option<T> {
+    if cancel.load(Ordering::Acquire) {
+        None
+    } else {
+        Some(launch())
+    }
 }
 
 fn scope_setup_failure(
@@ -1362,6 +1388,7 @@ mod tests {
 
     #[test]
     fn cancel_all_sets_a_sandboxed_validation_flag() {
+        let _registry = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let slot = "/wt/cancel-flag-test:job:validate:nextest";
         let flag = slots_insert(slot);
         assert!(cancel_all() >= 1);
@@ -1377,6 +1404,7 @@ mod tests {
     /// run: the post-registration pause re-check refuses it.
     #[test]
     fn a_validation_armed_after_a_halt_never_starts() {
+        let _registry = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let slot = "/wt/armed-after-halt-test:job:validate:nextest";
         let mut ran = false;
         let out = armed_run(
@@ -1401,7 +1429,33 @@ mod tests {
     }
 
     #[test]
+    fn a_cancel_after_pause_read_prevents_the_child_launch() {
+        let _registry = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = "/wt/cancel-before-launch-test:job:validate:nextest";
+        let mut launched = false;
+        let out = armed_run(
+            slot,
+            || false,
+            |cancel| {
+                assert_eq!(cancel_all(), 1, "the running validation is registered");
+                let run = run_if_not_cancelled(cancel, || {
+                    launched = true;
+                    SandboxedRun::Done {
+                        exit_code: Some(0),
+                        text: String::new(),
+                    }
+                });
+                assert!(run.is_none(), "cancelled validation reached child launch");
+                SandboxedRun::Cancelled
+            },
+        );
+        assert!(!launched, "child launch closure ran after halt");
+        assert_eq!(out, SandboxedRun::Cancelled);
+    }
+
+    #[test]
     fn an_armed_validation_is_cancellable_while_it_runs() {
+        let _registry = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let slot = "/wt/armed-run-test:job:validate:nextest";
         let out = armed_run(
             slot,
@@ -1435,7 +1489,7 @@ mod tests {
         let key = flight_key("linear:THE-panic-flight-test");
         assert!(claim(&key));
         let owned = key.clone();
-        let joined = tokio::spawn(run_flight(owned, || async {
+        let joined = tokio::spawn(run_flight(ClaimedFlight::new(owned), || async {
             panic!("a drive pass panicked");
         }))
         .await;
@@ -1451,7 +1505,7 @@ mod tests {
         let passes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = std::sync::Arc::clone(&passes);
         let kick_key = key.clone();
-        run_flight(key.clone(), move || {
+        run_flight(ClaimedFlight::new(key.clone()), move || {
             let n = counter.fetch_add(1, Ordering::Relaxed);
             let kick_key = kick_key.clone();
             async move {
@@ -1463,6 +1517,16 @@ mod tests {
         .await;
         assert_eq!(passes.load(Ordering::Relaxed), 2);
         assert!(claim(&key), "released after the last pass");
+        assert!(!finish_pass(&key));
+    }
+
+    #[test]
+    fn a_dropped_unpolled_driver_releases_its_claim() {
+        let key = flight_key("linear:THE-unpolled-flight-test");
+        assert!(claim(&key));
+        let driver = run_flight(ClaimedFlight::new(key.clone()), || async {});
+        drop(driver);
+        assert!(claim(&key), "dropping the unpolled task releases its claim");
         assert!(!finish_pass(&key));
     }
 
@@ -1497,6 +1561,7 @@ mod tests {
 
     #[test]
     fn a_disabled_executor_spawns_nothing_on_any_kick() {
+        let _registry = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Nothing in the test binary installs an enabled executor.
         assert!(active().is_none());
         let before = SPAWNED.load(Ordering::Relaxed);
