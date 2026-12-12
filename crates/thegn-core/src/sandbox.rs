@@ -6752,6 +6752,7 @@ pub const BWRAP_SUBSTRATE: &[&str] = &[
 // SSH credential plumbing (flattened-config materialization, identity-key
 // mounts) lives in `crate::ssh_creds`; re-exported here for existing callers.
 pub use crate::ssh_creds::prepare_ssh_config;
+pub use crate::ssh_creds::prepare_ssh_dir;
 
 #[derive(Debug, Default, Clone)]
 pub struct SandboxStats {

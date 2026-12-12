@@ -44,6 +44,17 @@ pub fn prepare_ssh_config() -> Option<String> {
     prepare_ssh_config_at(Path::new(&home), &state)
 }
 
+/// Host-environment wrapper for [`prepare_ssh_dir_at`].
+pub fn prepare_ssh_dir() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
+    let state = std::env::var("XDG_STATE_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(&home).join(".local/state"));
+    prepare_ssh_dir_at(Path::new(&home), &state)
+}
+
 /// Testable core of [`prepare_ssh_config`]: explicit home and state dirs.
 pub fn prepare_ssh_config_at(home: &Path, state: &Path) -> Option<String> {
     let flattened = flattened_config(home)?;
@@ -62,6 +73,40 @@ pub fn prepare_ssh_config_at(home: &Path, state: &Path) -> Option<String> {
         }
     }
     Some(out.to_string_lossy().into_owned())
+}
+
+/// Materialize the public SSH client files in a private directory that can be
+/// mounted over `~/.ssh` for a standard bwrap sandbox. Private keys are never
+/// copied; authentication continues through the forwarded agent socket.
+pub fn prepare_ssh_dir_at(home: &Path, state: &Path) -> Option<PathBuf> {
+    let flattened = flattened_config(home)?;
+    let source_known_hosts = home.join(".ssh/known_hosts");
+    let dir = state.join("thegn/sandbox/ssh");
+    std::fs::create_dir_all(&dir).ok()?;
+    let config = dir.join("config");
+    std::fs::write(&config, flattened).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).ok()?;
+    }
+    if source_known_hosts.is_file() {
+        let known_hosts = dir.join("known_hosts");
+        std::fs::copy(source_known_hosts, &known_hosts).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&known_hosts, std::fs::Permissions::from_mode(0o600)).ok()?;
+        }
+    } else {
+        match std::fs::remove_file(dir.join("known_hosts")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(dir)
 }
 
 /// Read `<home>/.ssh/config` and inline its `Include` directives.
@@ -420,6 +465,31 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         // No ~/.ssh/config at all → None.
         assert!(prepare_ssh_config_at(&root.join("nohome"), &state).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_ssh_dir_stages_only_config_and_known_hosts_with_private_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = scratch("prepare-ssh-dir");
+        let home = root.join("home");
+        let ssh = home.join(".ssh");
+        fs::create_dir_all(&ssh).unwrap();
+        fs::write(ssh.join("config"), "Host ws-mac-1\n  User build\n").unwrap();
+        fs::write(ssh.join("known_hosts"), "ws-mac-1 ssh-ed25519 key\n").unwrap();
+        fs::write(ssh.join("id_ed25519"), "private key").unwrap();
+
+        let staged = prepare_ssh_dir_at(&home, &root.join("state")).unwrap();
+        assert_eq!(fs::read_dir(&staged).unwrap().count(), 2);
+        for (path, mode) in [
+            (staged.clone(), 0o700),
+            (staged.join("config"), 0o600),
+            (staged.join("known_hosts"), 0o600),
+        ] {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, mode);
+        }
+        assert!(!staged.join("id_ed25519").exists());
     }
 
     #[test]
