@@ -231,7 +231,9 @@ calendar how many problems it found; the notice returns only when the count chan
 Refused events are also counted by reason, without event details, such as
 `rejected: end precedes start (2)`. Reasons include empty UID, mixed all-day
 and timed endpoints, end before start, incompatible recurrence values and an
-unknown time zone. The last applied page's problem counts for each configured
+unknown time zone. Diagnostic detail is bounded; when the limit is reached, an
+event's quarantine count is kept even if its optional rejection reason cannot be
+retained. The last applied page's problem counts for each configured
 account are kept and listed by `thegn doctor` under `Calendar diagnostics`;
 `--json` includes them in `calendar_diagnostics`. Doctor only reads the state
 database and does not create it.

@@ -453,12 +453,8 @@ fn read_only_policy_does_not_block_event_fetches() {
 
 #[test]
 fn router_policy_blocks_command_plugin_before_provider_invocation() {
-    // Keep the directory alive for the whole test: a temporary `Tmp` would be
-    // dropped (and the directory removed) at the end of this statement, so the
-    // plugin's `touch` could never succeed and the "not run" check below would
-    // pass even if policy let the plugin run.
-    let marker_dir = Tmp::new("policy-plugin");
-    let marker = marker_dir.0.join("invoked");
+    let marker_dir = tempfile::tempdir().unwrap();
+    let marker = marker_dir.path().join("invoked");
     let cfg = CalendarConfig {
         accounts: vec![CalendarAccount {
             name: "plugin".into(),
@@ -467,8 +463,7 @@ fn router_policy_blocks_command_plugin_before_provider_invocation() {
             command: vec![
                 "sh".into(),
                 "-c".into(),
-                // Positional, not interpolated: the `Tmp` path contains
-                // `ThreadId(N)`, whose parentheses are a shell syntax error.
+                // Positional, not interpolated, so paths with spaces work.
                 "touch \"$1\"".into(),
                 "sh".into(),
                 marker.display().to_string(),
@@ -503,18 +498,20 @@ fn router_policy_blocks_command_plugin_before_provider_invocation() {
         !marker.exists(),
         "the plugin must not run before policy denial"
     );
-    // Positive control: read-only accounts may still fetch, and a fetch runs
-    // the plugin, so the marker probe above is live (it can observe a run).
-    let (from, to) = window();
-    let fetched = block_on(read_only_router.list_events(from, to, &BTreeMap::new()));
-    assert!(
-        marker.exists(),
-        "the probe must be able to observe a plugin run: {:?}",
-        fetched
-            .iter()
-            .map(|r| r.result.as_ref().err())
-            .collect::<Vec<_>>()
-    );
+    #[cfg(unix)]
+    {
+        // Read-only accounts may still fetch, and a fetch runs the plugin.
+        let (from, to) = window();
+        let fetched = block_on(read_only_router.list_events(from, to, &BTreeMap::new()));
+        assert!(
+            marker.exists(),
+            "the probe must be able to observe a plugin run: {:?}",
+            fetched
+                .iter()
+                .map(|r| r.result.as_ref().err())
+                .collect::<Vec<_>>()
+        );
+    }
 
     let mut writable_cfg = cfg.clone();
     writable_cfg.accounts[0].read_only = false;
@@ -2963,6 +2960,7 @@ async fn dropping_a_mixed_class_pass_kills_command_children_and_siblings() {
         heartbeat = wait_for_marker(&marker) => heartbeat,
     };
     assert_eq!(probe.started.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(probe.dropped.load(std::sync::atomic::Ordering::SeqCst), 0);
 
     drop(pass);
     // Dropping the pass must cancel the network and local siblings too, not
@@ -3372,11 +3370,11 @@ async fn webcal_urls_are_fetched_over_https() {
     // wire it is an ordinary GET — over TLS, never plaintext HTTP.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
+    let server = async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         // Dropping the socket after the first byte fails the client handshake.
         socket.read_u8().await.unwrap()
-    });
+    };
     let b = ics_url::IcsUrlBackend::new(
         &CalendarAccount {
             url: format!("webcal://{address}/c.ics"),
@@ -3388,7 +3386,12 @@ async fn webcal_urls_are_fetched_over_https() {
     assert_eq!(b.provider_id(), "ics_url");
     let (from, to) = window();
     let fetch = b.list_events(from, to, "");
-    let (first_byte, result) = tokio::join!(server, fetch);
+    let (first_byte, result) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        async { tokio::join!(server, fetch) },
+    )
+    .await
+    .expect("webcal fetch and server exchange must finish promptly");
     // 0x16 is a TLS handshake record; a plaintext request would start "GET".
     assert_eq!(first_byte.unwrap(), 0x16, "webcal must be fetched over TLS");
     assert!(result.is_err(), "a failed handshake is not a page");
@@ -5025,6 +5028,44 @@ END:VCALENDAR";
     let mut combined = diagnostics;
     combined.absorb(diagnostics);
     assert_eq!(combined.rejected.mixed_shape, 2);
+}
+
+#[test]
+fn page_diagnostics_keep_quarantine_count_at_the_diagnostic_cap() {
+    let mut input = String::from("BEGIN:VCALENDAR\n");
+    for index in 0..31 {
+        writeln!(input, "malformed-{index}").unwrap();
+    }
+    input.push_str(
+        "BEGIN:VEVENT\n\
+UID:mixed\n\
+DTSTART;VALUE=DATE:20261012\n\
+DTEND:20261012T100000Z\n\
+END:VEVENT\n\
+END:VCALENDAR",
+    );
+    let mut meter = thegn_core::calendar::AdmissionMeter::isolated(
+        thegn_core::calendar::AdmissionBudget::default(),
+    );
+    let mut events = Vec::new();
+    let mut report = thegn_core::calendar::ics::IcsReport::default();
+    thegn_core::calendar::ics::parse_ics_window_reported(
+        &input,
+        "UTC",
+        None,
+        &mut meter,
+        &mut events,
+        || Ok(()),
+        &mut report,
+    )
+    .unwrap();
+
+    let diagnostics = PageDiagnostics::from_report(&report);
+    assert_eq!(diagnostics.quarantined_events, 1);
+    assert_eq!(diagnostics.rejected.mixed_shape, 0);
+    assert_eq!(diagnostics.other, 31);
+    assert_eq!(diagnostics.overflow, 0);
+    assert_eq!(diagnostics.total(), 32);
 }
 
 #[test]

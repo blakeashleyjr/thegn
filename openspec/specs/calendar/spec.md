@@ -135,6 +135,20 @@ rules apply independently to each row, including the synthesized home row.
 - **THEN** strict validation reports the unsupported minute cadence, and a
   tolerant runtime load falls back to the inherited calendar time format
 
+### Requirement: Calendar feed diagnostics preserve quarantined event counts
+
+Calendar feed diagnostics SHALL count each event the parser quarantines even
+when the bounded diagnostic report has no room for its optional rejection
+reason. A retained rejection reason MUST be a breakdown of a quarantined event,
+not a separate diagnostic count.
+
+#### Scenario: A rejection reaches the diagnostic cap
+
+- **WHEN** a malformed feed fills all but one diagnostic slot before a validator
+  rejects an event
+- **THEN** the paired quarantine count uses the remaining slot and the optional
+  rejection reason may be omitted without increasing overflow
+
 ### Requirement: Events are read from configurable sources
 
 thegn SHALL read calendar events from any number of configured accounts, each
