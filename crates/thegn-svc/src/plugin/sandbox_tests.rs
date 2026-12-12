@@ -395,6 +395,37 @@ fn plan_hides_home_binds_state_and_isolates_the_network_by_default() {
 }
 
 #[test]
+fn plan_refuses_fs_grants_over_a_protected_dir_that_does_not_exist_yet() {
+    // A writable grant over the parent of a not-yet-created thegn dir would
+    // let the plugin create that dir (config, state) on the host.
+    let fx = fixture();
+    let parent = fx.home.join(".config");
+    std::fs::create_dir_all(&parent).unwrap();
+    let mut host = fx.host.clone();
+    host.private.push(parent.join("thegn"));
+    let needs = SandboxNeeds {
+        fs: vec![FsGrant {
+            path: parent.clone(),
+            writable: true,
+        }],
+        network: false,
+    };
+    let why = mount_plan(&host, &needs, &[], &fx.state, &fx.state).unwrap_err();
+    assert!(why.contains("always hides"), "{why}");
+    // A sibling grant stays allowed.
+    let sibling = fx.home.join("work");
+    std::fs::create_dir_all(&sibling).unwrap();
+    let needs = SandboxNeeds {
+        fs: vec![FsGrant {
+            path: sibling,
+            writable: true,
+        }],
+        network: false,
+    };
+    mount_plan(&host, &needs, &[], &fx.state, &fx.state).unwrap();
+}
+
+#[test]
 fn plan_refuses_fs_grants_that_reach_hidden_dirs_or_contain_home() {
     let fx = fixture();
     let private = fx.home.join(".local/state/thegn");

@@ -375,10 +375,20 @@ pub fn mount_plan(
                 grant.path.display()
             ));
         };
+        // The protected dirs as configured, too: one that does not exist yet
+        // (or whose configured path is a symlink) has no canonical form to
+        // compare, yet a writable grant over its parent could create or
+        // replace it on the host.
         let hidden = control
             .iter()
             .chain(&private)
             .find(|c| overlaps(&path, c))
+            .or_else(|| {
+                host.control
+                    .iter()
+                    .chain(&host.private)
+                    .find(|c| c.is_absolute() && (overlaps(&path, c) || overlaps(&grant.path, c)))
+            })
             .or_else(|| home.starts_with(&path).then_some(&home));
         if let Some(hidden) = hidden {
             return Err(format!(
