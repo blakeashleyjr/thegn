@@ -10990,17 +10990,25 @@ async fn event_loop<T: Terminal>(
             let missing = panes.missing_leaves(&session.worktrees[session.active].tabs[ti]);
             let target_leaves = session.worktrees[session.active].tabs[ti].center.pane_ids();
             let quiet = panes.tab_has_live_pane(&session.worktrees[session.active].tabs[ti]);
-            // Seed the splash for THIS worktree's effective backend, not the
-            // global default: `path`/`name` are the active group, so
-            // `model.active_sandbox_backend` (hydrated for it) is the saved
-            // per-worktree `sandbox_backend` — no DB read on the loop. A
-            // session "run on host" pin overrides both.
+            // Seed the splash from THIS worktree's saved launch pick, not the
+            // observed backend chip or global default. A fresh worktree has no
+            // observed backend yet, but its saved `none` pick must still seed a
+            // host shell under a sandboxed global default. A session "run on
+            // host" pin overrides the saved pick.
             let sandbox_override = if crate::agent::force_host_requested(&path) {
                 Some("none")
-            } else if !model.active_sandbox_backend.is_empty() {
-                Some(model.active_sandbox_backend.as_str())
+            } else if is_terminal {
+                model
+                    .sidebar_db_terminals
+                    .iter()
+                    .find(|row| row.name == name)
+                    .map(|row| row.sandbox_backend.as_str())
             } else {
-                None
+                model
+                    .sidebar_db_worktrees
+                    .iter()
+                    .find(|row| row.path == path)
+                    .and_then(|row| row.sandbox_backend.as_deref())
             };
             crate::handlers::materialize::maybe_materialize(
                 &mut crate::handlers::materialize::MaterializeCtx {

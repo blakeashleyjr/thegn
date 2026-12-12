@@ -34,7 +34,7 @@ pub fn launch_request(
     if placement.is_local()
         && let Some(saved) = backend_choice.map(str::trim)
         && !saved.is_empty()
-        && (choice_is_explicit || (config_is_auto && saved != "auto"))
+        && (choice_is_explicit || (config_is_auto && saved_pick_is_override(Some(saved))))
         && let Ok(b) = SandboxBackend::from_str_validated(saved)
     {
         explicit_backend = Backend::from_config(b).filter(|b| *b != Backend::None);
@@ -80,7 +80,8 @@ pub fn launch_request(
 pub fn saved_pick_is_override(saved: Option<&str>) -> bool {
     saved
         .map(str::trim)
-        .is_some_and(|s| !s.is_empty() && s != "auto")
+        .and_then(|s| SandboxBackend::from_str_validated(s).ok())
+        .is_some_and(|backend| backend != SandboxBackend::Auto)
 }
 
 /// Expand the configured backend chain into the exact candidates launch walks.
@@ -396,6 +397,15 @@ mod tests {
         );
         assert_eq!(auto_pick.sandbox.backend, SandboxBackend::Auto);
         assert!(!auto_pick.from_pick);
+
+        let uppercase_auto = launch_request(
+            sandbox(SandboxBackend::Bwrap),
+            &Placement::Local,
+            Some("AUTO"),
+            saved_pick_is_override(Some("AUTO")),
+        );
+        assert_eq!(uppercase_auto.sandbox.backend, SandboxBackend::Bwrap);
+        assert!(!uppercase_auto.from_pick);
     }
 
     #[test]
@@ -403,8 +413,11 @@ mod tests {
         for saved in [None, Some(""), Some("  "), Some("auto")] {
             assert!(!saved_pick_is_override(saved));
         }
-        for saved in [Some("bwrap"), Some(" none "), Some(" AUTO ")] {
+        for saved in [Some("bwrap"), Some(" none ")] {
             assert!(saved_pick_is_override(saved));
+        }
+        for saved in [Some("AUTO"), Some(" Auto "), Some("unknown")] {
+            assert!(!saved_pick_is_override(saved));
         }
     }
 

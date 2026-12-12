@@ -107,6 +107,20 @@ fn undated_provisioning_still_counts(
     }
 }
 
+/// The production reconcile decision for one `provisioning` ledger row. The
+/// returned bool is whether it occupies a refill slot after this pass.
+fn reconcile_provisioning_row(
+    db: &thegn_core::db::Db,
+    spare: &PoolSpare,
+    now: i64,
+    probe: impl FnOnce() -> LeaseProbe,
+) -> bool {
+    if thegn_core::time_policy::age_seconds(now, spare.created_at).is_none() {
+        return undated_provisioning_still_counts(db, &spare.sandbox_name, probe);
+    }
+    true
+}
+
 /// Per-worktree "last seen active/busy" timestamps, so the reconcile can apply the
 /// idle TTL (the activity FSM persists state strings but not a host-clock idle
 /// duration). Process-global, mirroring `hydrate::glyph_cache`.
@@ -662,7 +676,7 @@ where
     let mut provisioning = 0usize;
     for s in spares.iter().filter(|s| s.state == "provisioning") {
         let Some(age) = thegn_core::time_policy::age_seconds(now, s.created_at) else {
-            if undated_provisioning_still_counts(&db, &s.sandbox_name, || {
+            if reconcile_provisioning_row(&db, s, now, || {
                 spare_lease_probe(&s.sandbox_name, "undated provisioning")
             }) {
                 provisioning += 1;
@@ -1054,6 +1068,18 @@ fn delete_disposition(
     env_name: &str,
     name: &str,
 ) -> DeleteRecycle {
+    delete_disposition_with(db, cfg, env_name, name, |cfg, env_name, spare, lock| {
+        recycle_spare(cfg, env_name, spare, lock)
+    })
+}
+
+fn delete_disposition_with(
+    db: &thegn_core::db::Db,
+    cfg: &Config,
+    env_name: &str,
+    name: &str,
+    recycle: impl FnOnce(&Config, &str, &PoolSpare, &str) -> bool,
+) -> DeleteRecycle {
     let spare = match db.pool_spare_by_name(name) {
         Ok(Some(spare)) => spare,
         Ok(None) => return DeleteRecycle::Destroy { pool_spare: false },
@@ -1071,7 +1097,7 @@ fn delete_disposition(
     // worktree's rows/files are already being torn down concurrently.
     let current_lock = crate::provision_gate::flake_lock_hash(Path::new(&spare.repo_path));
     if claimed_recycle_checkpoint(&spare, env_name, &current_lock).is_some()
-        && recycle_spare(cfg, env_name, &spare, &current_lock)
+        && recycle(cfg, env_name, &spare, &current_lock)
     {
         return DeleteRecycle::Recycled;
     }
@@ -1747,6 +1773,35 @@ mod tests {
             "cp-1",
             "lock"
         ));
+
+        let db = Db::open_memory().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("flake.lock"), b"{}").unwrap();
+        let repo_path = repo.path().to_string_lossy().into_owned();
+        let lock = crate::provision_gate::flake_lock_hash(repo.path());
+        db.insert_pool_spare("tg-spare-restore", &repo_path, "sprites")
+            .unwrap();
+        db.set_pool_spare_ready("tg-spare-restore", Some("cp-1"), &lock)
+            .unwrap();
+        db.claim_pool_spare(&repo_path, "sprites", "/wt/restore")
+            .unwrap();
+        let disposition = delete_disposition_with(
+            &db,
+            &Config::default(),
+            "sprites",
+            "tg-spare-restore",
+            |_, _, _, _| {
+                // Provider restore succeeded; the subsequent ledger update
+                // fails, so the production delete decision must destroy.
+                mark_recycled_ready(
+                    &Ok(Db::open_memory().unwrap()),
+                    "missing-ledger-row",
+                    "cp-1",
+                    &lock,
+                )
+            },
+        );
+        assert_eq!(disposition, DeleteRecycle::Destroy { pool_spare: true });
     }
 
     #[test]
@@ -1774,7 +1829,10 @@ mod tests {
         let db = Db::open_memory().unwrap();
         db.insert_pool_spare("tg-undated-free", "/repo", "sprites")
             .unwrap();
-        let counts = undated_provisioning_still_counts(&db, "tg-undated-free", || {
+        let now = thegn_core::util::now();
+        let mut row = db.pool_spare_by_name("tg-undated-free").unwrap().unwrap();
+        row.created_at = 0;
+        let counts = reconcile_provisioning_row(&db, &row, now, || {
             LeaseProbe::Free(crate::pool_lease::spare_lease("tg-undated-free").unwrap())
         });
         assert!(!counts, "a quarantined row no longer blocks the refill");
@@ -1793,13 +1851,15 @@ mod tests {
         let db = Db::open_memory().unwrap();
         db.insert_pool_spare("tg-undated-busy", "/repo", "sprites")
             .unwrap();
-        for probe in [LeaseProbe::Busy, LeaseProbe::Error] {
-            assert!(undated_provisioning_still_counts(
-                &db,
-                "tg-undated-busy",
-                || probe
-            ));
-        }
+        let now = thegn_core::util::now();
+        let mut row = db.pool_spare_by_name("tg-undated-busy").unwrap().unwrap();
+        row.created_at = now + 3600;
+        assert!(reconcile_provisioning_row(&db, &row, now, || {
+            LeaseProbe::Busy
+        }));
+        assert!(reconcile_provisioning_row(&db, &row, now, || {
+            LeaseProbe::Error
+        }));
         assert_eq!(
             db.pool_spare_by_name("tg-undated-busy")
                 .unwrap()
