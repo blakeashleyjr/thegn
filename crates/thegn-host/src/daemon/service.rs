@@ -840,19 +840,23 @@ impl DaemonService {
     }
 }
 
-/// The injected-send hold delays from `[daemon]`, clamped to
-/// [`thegn_core::input_hold::MAX_CAP_SECS`]. The cap is documented as at most
-/// that long, and an unclamped value near `u64::MAX` would overflow the
-/// `Instant` arithmetic in `DraftTracker::hold_remaining` and panic. A quiet
-/// period longer than the cap never changes the answer (the cap ends the hold
-/// first), so clamping it to the same bound keeps the behaviour.
+/// The injected-send hold delays from `[daemon]`, each clamped to its schema
+/// maximum. The quiet period starts at the last key and may exceed the cap;
+/// only the cap is measured from the send and bounds how long it waits.
 fn input_hold_config(
     daemon: &thegn_core::config::DaemonConfig,
 ) -> thegn_core::input_hold::HoldConfig {
-    let max = thegn_core::input_hold::MAX_CAP_SECS;
     thegn_core::input_hold::HoldConfig {
-        quiet: std::time::Duration::from_secs(daemon.input_hold_quiet_secs.min(max)),
-        cap: std::time::Duration::from_secs(daemon.input_hold_cap_secs.min(max)),
+        quiet: std::time::Duration::from_secs(
+            daemon
+                .input_hold_quiet_secs
+                .min(thegn_core::time_policy::MAX_DURATION_SECS),
+        ),
+        cap: std::time::Duration::from_secs(
+            daemon
+                .input_hold_cap_secs
+                .min(thegn_core::input_hold::MAX_CAP_SECS),
+        ),
     }
 }
 
@@ -928,6 +932,31 @@ where
             location.is_empty() || location == "local"
         })
         .any(|row| canonicalize(&row.worktree) == want)
+}
+
+/// Resolve only a registered local worktree before a control-plane operation
+/// invokes host Git. Exact remote identifiers remain opaque even if they happen
+/// to name a path that exists on this host.
+fn registered_local_worktree<F>(
+    rows: &[thegn_core::models::WorktreeRow],
+    requested: &str,
+    canonicalize: F,
+) -> Option<String>
+where
+    F: Fn(&str) -> std::path::PathBuf,
+{
+    if let Some(row) = rows.iter().find(|row| row.worktree == requested) {
+        let location = row.location.trim();
+        return (location.is_empty() || location == "local").then(|| row.worktree.clone());
+    }
+    let want = canonicalize(requested);
+    rows.iter()
+        .filter(|row| {
+            let location = row.location.trim();
+            location.is_empty() || location == "local"
+        })
+        .find(|row| canonicalize(&row.worktree) == want)
+        .map(|row| row.worktree.clone())
 }
 
 /// Branches a `worktrees.create` has claimed but not finished creating. The
@@ -3727,10 +3756,25 @@ impl ControlApi for DaemonService {
     fn merge_clear<'a>(&'a self, worktree: &'a str) -> BoxFuture<'a, ControlResult<usize>> {
         let cfg = self.config.clone();
         Box::pin(async move {
-            // Like `merge.add`: never run git against, or clear the queue of,
-            // an arbitrary caller-supplied path.
-            self.confine_worktree(worktree).await?;
-            let wt = worktree.to_string();
+            // An exact remote id is registry-authorized for location adapters,
+            // but merge.clear invokes local Git and must never treat that opaque
+            // id as a host path. Resolve a registered local target first.
+            let requested = worktree.to_string();
+            let wt = self
+                .with_db(move |db| {
+                    use thegn_core::store::WorkspaceStore;
+                    let rows = db.worktrees()?;
+                    Ok(registered_local_worktree(&rows, &requested, |path| {
+                        std::fs::canonicalize(path)
+                            .unwrap_or_else(|_| std::path::PathBuf::from(path))
+                    }))
+                })
+                .await?
+                .ok_or_else(|| {
+                    ControlError::NotFound(format!(
+                        "worktree not registered with thegn: {worktree}"
+                    ))
+                })?;
             tokio::task::spawn_blocking(move || {
                 let db = thegn_core::db::Db::open()?;
                 let root = crate::merge_ops::repo_root_of(std::path::Path::new(&wt))
@@ -7284,9 +7328,43 @@ mod tests {
         assert!(db.list_merge_queue().unwrap().is_empty());
     }
 
-    /// Regression: `merge.clear` ran `git rev-parse` against, and deleted the
-    /// queue rows of, any caller-supplied path. It must be confined to the
-    /// worktree registry like `merge.add`, before any git or queue access.
+    #[tokio::test]
+    async fn merge_clear_refuses_remote_id_that_collides_with_local_checkout() {
+        use thegn_core::store::{WorkspaceStore, WorktreeAuxStore};
+
+        let _state = crate::testenv::IsolatedState::new();
+        let (_dir, root) = claimed_queue_repo(false);
+        let root_s = root.to_string_lossy().to_string();
+        let (svc, _rx) = service(0);
+        svc.with_db({
+            let root_s = root_s.clone();
+            move |db| {
+                db.put_worktree(
+                    "remote/feature",
+                    "/remote/repo",
+                    &root_s,
+                    "feature",
+                    Some(r#"{"kind":"ssh","host":"build-host-1"}"#),
+                    None,
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        let error = svc.merge_clear(&root_s).await.unwrap_err();
+        assert_uniform_miss(&error, &root_s);
+        let db = thegn_core::db::Db::open().unwrap();
+        let rows = db.list_merge_queue().unwrap();
+        assert_eq!(rows.len(), 1, "remote id cleared the colliding local queue");
+        assert_eq!(rows[0].worktree, root_s);
+    }
+
+    /// Regression: `merge.clear` ran `git worktree list --porcelain -z` against,
+    /// and deleted the queue rows of, any caller-supplied path. It must be
+    /// confined to the worktree registry like `merge.add`, before any git or
+    /// queue access.
     #[tokio::test]
     async fn merge_control_door_clear_refuses_an_unregistered_worktree() {
         use thegn_core::store::WorktreeAuxStore;
@@ -7305,22 +7383,20 @@ mod tests {
         assert_eq!(rows[0].worktree, root_s);
     }
 
-    /// Regression: an injected send computed `last_key + quiet` and
-    /// `held_since + cap` from unclamped config seconds, so a large
-    /// `input_hold_*_secs` overflowed `Instant` and panicked the request,
-    /// and a cap above the documented 240 s held sends past the client
-    /// deadline.
+    /// Regression: the hold config preserves the quiet setting's own schema
+    /// range while bounding the send-relative cap to its documented maximum.
     #[test]
-    fn input_hold_config_is_clamped_to_the_documented_cap() {
-        let max = std::time::Duration::from_secs(thegn_core::input_hold::MAX_CAP_SECS);
+    fn input_hold_config_clamps_each_setting_to_its_schema_maximum() {
+        let cap_max = std::time::Duration::from_secs(thegn_core::input_hold::MAX_CAP_SECS);
+        let quiet_max = std::time::Duration::from_secs(thegn_core::time_policy::MAX_DURATION_SECS);
         let mut daemon = thegn_core::config::DaemonConfig {
             input_hold_quiet_secs: u64::MAX,
             input_hold_cap_secs: u64::MAX,
             ..Default::default()
         };
         let hold = input_hold_config(&daemon);
-        assert_eq!(hold.cap, max);
-        assert_eq!(hold.quiet, max);
+        assert_eq!(hold.cap, cap_max);
+        assert_eq!(hold.quiet, quiet_max);
 
         let mut draft = thegn_core::input_hold::DraftTracker::default();
         let now = std::time::Instant::now();
@@ -7328,7 +7404,7 @@ mod tests {
         let wait = draft
             .hold_remaining(now, now, &hold)
             .expect("an open draft holds the send");
-        assert!(wait <= max, "held {wait:?}, past the documented cap");
+        assert!(wait <= cap_max, "held {wait:?}, past the documented cap");
 
         // In-range values are untouched.
         daemon.input_hold_quiet_secs = 3;
@@ -7338,6 +7414,54 @@ mod tests {
         assert_eq!(hold.cap, std::time::Duration::from_secs(60));
     }
 
+    #[tokio::test]
+    async fn send_input_preserves_aged_draft_quiet_and_bounds_oversized_settings() {
+        let mut config = thegn_core::config::Config::default();
+        config.daemon.input_hold_quiet_secs = 600;
+        config.daemon.input_hold_cap_secs = 60;
+        let (svc, _rx) = service_with_config(0, config);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        let mut entry = shutdown_test_entry(msg_tx);
+        entry.draft.note_keys(
+            b"unfinished",
+            std::time::Instant::now() - std::time::Duration::from_secs(300),
+        );
+        svc.sessions.lock().await.insert("s1".into(), entry);
+
+        let mut send = tokio::spawn(async move {
+            svc.send_input("s1", b"injected".to_vec()).await
+        });
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), &mut send)
+            .await
+            .is_err());
+        assert!(matches!(
+            msg_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        send.abort();
+
+        let mut config = thegn_core::config::Config::default();
+        config.daemon.input_hold_quiet_secs = u64::MAX;
+        config.daemon.input_hold_cap_secs = u64::MAX;
+        let (svc, _rx) = service_with_config(0, config);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        let mut entry = shutdown_test_entry(msg_tx);
+        entry.draft.note_keys(b"unfinished", std::time::Instant::now());
+        svc.sessions.lock().await.insert("s1".into(), entry);
+
+        let mut send = tokio::spawn(async move {
+            svc.send_input("s1", b"injected".to_vec()).await
+        });
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), &mut send)
+            .await
+            .is_err());
+        assert!(matches!(
+            msg_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        send.abort();
+    }
+
     /// Regression: two retry tasks can guard one row at once (an old run whose
     /// fenced CAS loses, and the newer run that wins). The guards shared one
     /// set entry, so the loser's drop removed the winner's protection and the
@@ -7345,15 +7469,17 @@ mod tests {
     #[test]
     fn spawning_relaunch_guard_protects_a_row_until_its_last_guard_drops() {
         let (svc, _rx) = service(0);
-        let protected =
-            |svc: &DaemonService| svc.spawning_relaunches.lock().unwrap().contains_key(&7);
         let winner = svc.track_spawning_relaunch(7);
         let loser = svc.track_spawning_relaunch(7);
         let other = svc.track_spawning_relaunch(8);
         drop(loser);
-        assert!(protected(&svc), "the winner's relaunch lost its guard");
+        assert_eq!(
+            svc.spawning_relaunches.lock().unwrap().len(),
+            2,
+            "both distinct rows must remain protected"
+        );
         drop(winner);
-        assert!(!protected(&svc));
+        assert_eq!(svc.spawning_relaunches.lock().unwrap().len(), 1);
         drop(other);
         assert!(svc.spawning_relaunches.lock().unwrap().is_empty());
     }

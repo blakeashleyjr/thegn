@@ -291,6 +291,20 @@ capabilities remain cataloged: MCP does not own a session client id to detach,
 and clearing a repository's entire merge queue is an operator recovery action.
 Each retained gap MUST have a one-line reason in the surface-gap ratchet.
 
+HTTP and gRPC `merge.clear` SHALL resolve its target to a registered local
+worktree before invoking host Git or changing queue rows. An exact registered
+remote worktree identifier MUST be refused because it is opaque to host Git,
+including when the identifier happens to name a local checkout. An
+unregistered target MUST return the control plane's not-found outcome and leave
+all merge queue rows unchanged.
+
+#### Scenario: Merge clear refuses remote and unregistered targets
+
+- **WHEN** an HTTP or gRPC client requests `merge.clear` for an exact remote
+  worktree identifier or an unregistered target
+- **THEN** the control plane returns not found and does not invoke local Git or
+  alter any merge queue row
+
 #### Scenario: A scope-excluded tool is refused
 
 - **WHEN** the server runs with `--scopes` that exclude a tool's required
