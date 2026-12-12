@@ -464,8 +464,8 @@ pub(crate) fn check_push(f: &PushFacts) -> Check {
         return check("push", Level::Warn, "push: no topic configured", None);
     }
     let mut problems = Vec::new();
-    if !f.token_is_secret_ref {
-        problems.push("a push topic's token is not a secret ref (env:/file:)");
+    if f.inbox_enabled && f.redeem_allowed && !f.token_is_secret_ref {
+        problems.push("phone approvals require token-protected push topics (env:/file:)");
     }
     if !f.inbox_enabled {
         problems.push("inbox disabled");
@@ -853,16 +853,19 @@ fn worker_facts(cfg: &Config, root: &str) -> WorkerFacts {
 /// scalar fields only when no `[[sinks]]` are listed). An empty token is a
 /// public topic, not a raw secret.
 fn push_facts(push: &thegn_core::config_push::PushConfig) -> PushFacts {
-    let ref_or_empty = |t: &str| {
+    let is_ref = |t: &str| {
         let t = t.trim();
-        t.is_empty() || t.starts_with("env:") || t.starts_with("file:")
+        t.starts_with("env:") || t.starts_with("file:")
     };
     PushFacts {
         topic_set: push.is_configured(),
-        token_is_secret_ref: push
-            .effective_sinks()
-            .iter()
-            .all(|s| s.topic.trim().is_empty() || ref_or_empty(&s.token)),
+        // Approval delivery checks both legacy fields and every named sink,
+        // even when named sinks take over ordinary notification publishing.
+        token_is_secret_ref: (push.topic.trim().is_empty() || is_ref(&push.token))
+            && push
+                .sinks
+                .iter()
+                .all(|s| s.topic.trim().is_empty() || is_ref(&s.token)),
         inbox_enabled: push.inbox.enabled,
         inbox_secret_set: !push.inbox.inbox_secret.trim().is_empty(),
         redeem_allowed: push.inbox.allow.iter().any(|a| a == "approvals.redeem"),
@@ -1257,18 +1260,45 @@ mod tests {
     }
 
     #[test]
-    fn push_facts_accept_a_public_topic_without_a_token() {
-        let mut push = thegn_core::config_push::PushConfig {
+    fn push_readiness_reports_public_topic_cannot_carry_phone_approvals() {
+        let push = thegn_core::config_push::PushConfig {
             topic: "thegn-alerts".into(),
             ..Default::default()
         };
-        let f = push_facts(&push);
-        assert!(f.topic_set);
-        assert!(f.token_is_secret_ref, "an empty token is a public topic");
-        push.token = "tk_raw".into();
-        assert!(!push_facts(&push).token_is_secret_ref);
-        push.token = "env:NTFY_TOKEN".into();
-        assert!(push_facts(&push).token_is_secret_ref);
+        let mut f = push_facts(&push);
+        f.inbox_enabled = true;
+        f.inbox_secret_set = true;
+        f.redeem_allowed = true;
+        let readiness = check_push(&f);
+        assert_eq!(readiness.level, Level::Warn);
+        assert!(readiness.text.contains("token-protected push topics"));
+    }
+
+    #[test]
+    fn push_readiness_checks_protected_named_sink_and_legacy_topic() {
+        let mut push = thegn_core::config_push::PushConfig {
+            sinks: vec![thegn_core::config_push::PushSinkConfig {
+                name: "phone".into(),
+                topic: "phone-private".into(),
+                token: "env:PHONE_TOKEN".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut f = push_facts(&push);
+        f.inbox_enabled = true;
+        f.inbox_secret_set = true;
+        f.redeem_allowed = true;
+        assert_eq!(check_push(&f).level, Level::Ok);
+
+        push.topic = "legacy-public".into();
+        let mut f = push_facts(&push);
+        f.inbox_enabled = true;
+        f.inbox_secret_set = true;
+        f.redeem_allowed = true;
+        let readiness = check_push(&f);
+        assert_eq!(readiness.level, Level::Warn);
+        assert!(readiness.text.contains("token-protected push topics"));
     }
 
     #[test]

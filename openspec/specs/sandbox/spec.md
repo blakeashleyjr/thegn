@@ -646,6 +646,13 @@ name `thegn env set <name> --worktree <path>` as the fix.
   cannot disambiguate the matching environments, it refuses and names the
   worktree binding command
 
+#### Scenario: Doctor does not call a same-provider binding unbound
+
+- **WHEN** the remote readiness report lists a provider sandbox ledger across
+  multiple environments of the same provider
+- **THEN** a sandbox bound to a worktree in any of those environments is not
+  reported as unbound in another environment's row
+
 ### Requirement: VPS instances are leak-safe by construction
 
 thegn SHALL write an intent record to the local instance ledger **before**

@@ -1026,6 +1026,21 @@ impl std::fmt::Display for MountSpecError {
 
 /// Parse a mount only when its field count and path roles are unambiguous.
 pub(crate) fn parse_mount_checked(spec: &str) -> Result<Mount, MountSpecError> {
+    parse_mount_checked_with(spec, crate::util::expand_tilde)
+}
+
+/// Return the host path for a mount spec that the launch parser accepts.
+/// This keeps read-only diagnostics aligned with launch validation and tilde expansion.
+pub fn checked_mount_host(spec: &str, home: &std::path::Path) -> Option<std::path::PathBuf> {
+    parse_mount_checked_with(spec, |path| crate::util::expand_tilde_in(path, home))
+        .ok()
+        .map(|mount| std::path::PathBuf::from(mount.host))
+}
+
+fn parse_mount_checked_with(
+    spec: &str,
+    expand: impl Fn(&str) -> String,
+) -> Result<Mount, MountSpecError> {
     if spec.trim().is_empty() {
         return Err(MountSpecError::Empty);
     }
@@ -1033,7 +1048,6 @@ pub(crate) fn parse_mount_checked(spec: &str) -> Result<Mount, MountSpecError> {
     if parts.iter().any(|part| part.is_empty()) {
         return Err(MountSpecError::EmptySegment);
     }
-    let expand = |path: &str| crate::util::expand_tilde(path);
     let host = expand(parts[0]);
     if !std::path::Path::new(&host).is_absolute() {
         return Err(MountSpecError::RelativeHost(parts[0].to_string()));

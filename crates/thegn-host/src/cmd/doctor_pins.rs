@@ -114,8 +114,8 @@ pub(super) fn lines(rows: &[PinRow], unread: Option<&str>) -> Vec<String> {
         // them write terminal escapes.
         out.push(format!(
             "  {}: {} (default {}; {verdict})",
-            crate::merge_sweep::safe_display(&row.worktree),
-            crate::merge_sweep::safe_display(&title(&row.pinned)),
+            thegn_core::terminal_text::display_text(&row.worktree),
+            thegn_core::terminal_text::display_text(&title(&row.pinned)),
             title(&row.default),
         ));
     }
@@ -230,6 +230,20 @@ mod tests {
         let text = lines(&out, None).join("\n");
         assert!(!text.contains('\u{1b}'), "{text:?}");
         assert!(!text.contains('\u{7}'), "{text:?}");
+    }
+
+    #[test]
+    fn lines_preserve_suffix_of_long_worktree_paths() {
+        let path = format!("{}tail", "a".repeat(600));
+        let rows = [PinRow {
+            worktree: path,
+            pinned: "sealed".into(),
+            default: "sealed".into(),
+            differs: false,
+            invalid: false,
+        }];
+        let rendered = lines(&rows, None).join("\n");
+        assert!(rendered.ends_with(&format!("{}tail: Sealed", "a".repeat(600))));
     }
 
     #[test]

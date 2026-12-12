@@ -238,6 +238,13 @@ tier's effective config would expose to a pane.
   setting, and GPG home mount, while also showing that `/run/user` is not
   mounted and agent forwarding defaults off
 
+#### Scenario: Runtime exposure follows accepted mount semantics
+
+- **WHEN** `thegn doctor` checks configured mounts for `/run/user` exposure
+- **THEN** it applies launch validation and tilde expansion before resolving
+  symlinks, ignores mount specs launch would reject, and sanitizes the warning
+  paths before terminal output
+
 ### Requirement: Credential-broker operations are operator-surface catalog rows
 
 Every externally invokable broker operation (set, remove, list, migrate,

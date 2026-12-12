@@ -514,12 +514,23 @@ completion slot, capability-catalog row, or SQLite state.
 
 An approval request SHALL be stored as an `agent_attention` notification row
 without a schema change. The Lead MUST NOT be able to resolve it.
+Phone approval pushes SHALL use only topics with `env:` or `file:` token
+references across both legacy push fields and named sinks. A public topic MAY
+remain configured for ordinary notifications, while `thegn doctor` warns that
+it cannot carry phone approvals.
 
 #### Scenario: Lead requests approval
 
 - **WHEN** the Lead calls `approvals.request`
 - **THEN** a pending `agent_attention` notification exists and `approvals.list`
   shows it
+
+#### Scenario: Public notification topic cannot carry an approval nonce
+
+- **WHEN** push is configured with a public topic and an enabled command inbox
+  allows `approvals.redeem`
+- **THEN** ordinary notifications remain configured, the daemon skips phone
+  approval delivery, and Lead readiness reports the approval limitation
 
 ### Requirement: Notice frames are opt-in
 

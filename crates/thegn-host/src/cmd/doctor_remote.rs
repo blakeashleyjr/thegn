@@ -179,15 +179,26 @@ fn warm_pool_report_line(
     })
 }
 
-/// Names of sandboxes bound to a worktree row of this env, or spares.
-fn bound_names(cfg: &Config, db: &thegn_core::db::Db, env_name: &str) -> BTreeSet<String> {
+/// Names of sandboxes bound to worktrees in any environment using this provider.
+fn bound_names(cfg: &Config, db: &thegn_core::db::Db, provider: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for row in db.worktrees().unwrap_or_default() {
         let effective = db
             .effective_env_checked(&row.worktree, &row.repo_root)
             .ok()
             .flatten();
-        if effective.as_deref() != Some(env_name) {
+        let Some(env_name) = effective.as_deref() else {
+            continue;
+        };
+        let Some(env) = cfg.env.get(env_name) else {
+            continue;
+        };
+        let row_provider = match EnvProviderKind::of(env.provider.provider.trim()) {
+            EnvProviderKind::Sprites => "sprites",
+            EnvProviderKind::Vercel => "vercel",
+            _ => continue,
+        };
+        if row_provider != provider {
             continue;
         }
         if let Ok(Some(name)) = db.worktree_provider_sandbox(&row.worktree) {
@@ -283,7 +294,7 @@ pub(crate) fn json_with(
                 .count();
             let unbound: Vec<String> = match db {
                 Some(db) => {
-                    let bound = bound_names(cfg, db, name);
+                    let bound = bound_names(cfg, db, provider);
                     ledger
                         .iter()
                         .map(|(n, _, _)| n)
@@ -763,6 +774,37 @@ mod tests {
         assert_eq!(row["ledger"]["ready"], 2);
         assert_eq!(row["ledger"]["creating"], 1);
         assert_eq!(row["ledger"]["stale_creating"], 1);
+    }
+
+    #[test]
+    fn unbound_inventory_counts_bindings_from_other_same_provider_envs() {
+        let _state = IsolatedState::new();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.set_worktree_env("/wt/first", "first").unwrap();
+        let mut cfg = cfg_with("sprites");
+        let mut first = cfg.env.remove("remote").unwrap();
+        first.provider.id = "bound-sandbox".into();
+        cfg.env.insert("first".into(), first.clone());
+        let mut second = first;
+        second.provider.id = "second-sandbox".into();
+        cfg.env.insert("second".into(), second);
+        let sandbox = crate::provider_factory::provider_sandbox_name_checked(
+            &cfg,
+            "/wt/first",
+            "first",
+        )
+        .unwrap()
+        .unwrap();
+        let records = [rec(&sandbox, "sprites", "ready", 0)];
+
+        let out = json_with(&cfg, Some(&db), &records, 0, &[]);
+        let second = out
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["env"] == "second")
+            .unwrap();
+        assert_eq!(second["unbound"], serde_json::json!([]));
     }
 
     #[test]
