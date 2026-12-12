@@ -13209,6 +13209,7 @@ async fn event_loop<T: Terminal>(
             &mut host_budget,
             &mut ingress_rotation,
         );
+        host_heal.note_recoveries(&hout.ready_hosts);
         let host_more = hout.more;
         if hout.dirty {
             crate::host_ui::merge_live(&mut model.panel.hosts, &host_runtime);

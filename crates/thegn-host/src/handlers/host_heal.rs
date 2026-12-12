@@ -76,7 +76,7 @@ impl HealState {
     fn due_hosts(&mut self, hosts: &[HostSnapshot], now: i64) -> Vec<String> {
         let mut due = Vec::new();
         for h in hosts {
-            if h.state != "failed" && !h.provisioning && !self.inflight.contains_key(&h.id) {
+            if h.state == "ready" && !h.provisioning && !self.inflight.contains_key(&h.id) {
                 // Recovered outside our healing (a manual `[r]`/provision):
                 // forget the old backoff so a LATER failure is a fresh first
                 // sighting, not an instant re-drive on a stale escalated step.
@@ -102,6 +102,14 @@ impl HealState {
             }
         }
         due
+    }
+
+    /// A Ready completion is authoritative even if a later event has already
+    /// moved the live view back to a failed state before the next heal tick.
+    pub(crate) fn note_recoveries(&mut self, hosts: &[String]) {
+        for host in hosts {
+            self.attempts.remove(host);
+        }
     }
 }
 
@@ -300,6 +308,73 @@ mod tests {
         // Much later it fails again: a fresh first sighting, not an instant drive.
         assert!(st.due_hosts(&failed, 90_000).is_empty());
         assert_eq!(st.due_hosts(&failed, 90_016).len(), 1);
+    }
+
+    #[test]
+    fn intermediate_checkpoint_and_failure_preserve_the_backoff() {
+        let mut st = test_state();
+        let failed = [failed_snap("a", true)];
+        assert!(st.due_hosts(&failed, 1000).is_empty());
+        assert_eq!(st.due_hosts(&failed, 1016).len(), 1);
+        let rt = rt_with(vec![HostUiEvent::Done {
+            host: "host:a".into(),
+            result: Err(HostFailure {
+                step: HostStep::Connect,
+                error: "image resolution failed after checkpoint".into(),
+                retryable: true,
+            }),
+        }]);
+        assert!(st.reconcile(&rt, 1020).is_empty());
+
+        let checkpoint = HostSnapshot {
+            state: "runtime_ready".into(),
+            ..failed_snap("a", true)
+        };
+        assert!(st.due_hosts(&[checkpoint], 1021).is_empty());
+        assert_eq!(st.attempts["host:a"], (1, 1020));
+        assert!(st.due_hosts(&failed, 1049).is_empty());
+        assert_eq!(st.due_hosts(&failed, 1051).len(), 1);
+    }
+
+    #[test]
+    fn manual_recovery_then_failure_restarts_the_first_backoff() {
+        let mut st = test_state();
+        let failed = [failed_snap("a", true)];
+        assert!(st.due_hosts(&failed, 1000).is_empty());
+        assert_eq!(st.due_hosts(&failed, 1016).len(), 1);
+        let rt = rt_with(vec![HostUiEvent::Done {
+            host: "host:a".into(),
+            result: Err(HostFailure {
+                step: HostStep::Connect,
+                error: "first heal failed".into(),
+                retryable: true,
+            }),
+        }]);
+        assert!(st.reconcile(&rt, 1020).is_empty());
+        assert_eq!(st.attempts["host:a"], (1, 1020));
+
+        let mut rt = rt_with(vec![
+            HostUiEvent::Done {
+                host: "host:a".into(),
+                result: Ok(()),
+            },
+            HostUiEvent::Done {
+                host: "host:a".into(),
+                result: Err(HostFailure {
+                    step: HostStep::Connect,
+                    error: "manual re-probe failed again".into(),
+                    retryable: true,
+                }),
+            },
+        ]);
+        let drained = rt.drain_all(false);
+        assert!(drained.any_ready);
+        assert_eq!(drained.ready_hosts, vec!["host:a".to_string()]);
+        st.note_recoveries(&drained.ready_hosts);
+        assert_eq!(st.due_hosts(&failed, 1021), Vec::<String>::new());
+        assert_eq!(st.attempts["host:a"], (0, 1021));
+        assert!(st.due_hosts(&failed, 1035).is_empty());
+        assert_eq!(st.due_hosts(&failed, 1037).len(), 1);
     }
 
     #[test]

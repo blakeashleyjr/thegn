@@ -1137,6 +1137,7 @@ mod tests {
     /// unrelated sibling that slid into the removed index.
     #[test]
     fn abort_gen_of_the_active_middle_tab_lands_one_earlier() {
+        let _isolated = crate::testenv::IsolatedState::new();
         let mut session = Session::default();
         let mut model = FrameModel::default();
         let mut sb = SidebarState::default();

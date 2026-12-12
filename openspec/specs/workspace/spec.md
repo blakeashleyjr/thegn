@@ -184,6 +184,18 @@ outcome semantics.
 - **THEN** the workspace remains registered and the initialization failure is
   surfaced for recovery
 
+### Requirement: Failed creation placeholders restore a nearby focus
+
+When a focused worktree creation placeholder is removed after failure, thegn
+SHALL focus the preceding worktree group when one exists, rather than the
+unrelated group shifted into the removed placeholder's index.
+
+#### Scenario: Failed focused placeholder has a preceding group
+
+- **WHEN** a focused creation placeholder between its home group and a sibling
+  fails
+- **THEN** focus returns to the preceding home group
+
 ### Requirement: Worktree lifecycle hooks run at defined points
 
 thegn SHALL run configured `[hooks]` command lists at worktree lifecycle

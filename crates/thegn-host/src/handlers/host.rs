@@ -33,6 +33,8 @@ pub(crate) struct HostDrainOutcome {
     /// A host just reached Ready: clear failed-materialize marks so blocked
     /// tabs re-probe on the next turn.
     pub any_ready: bool,
+    /// Hosts that reached Ready during this drain, preserving event order.
+    pub ready_hosts: Vec<String>,
     /// The per-drain cap left events queued: the loop re-arms its one shared
     /// wake so the rest are applied next turn (lossless, never dropped).
     pub more: bool,
@@ -90,13 +92,14 @@ impl HostRuntime {
                     }
                 }
                 HostUiEvent::Done { host, result } => {
-                    let v = self.state.entry(host).or_default();
+                    let v = self.state.entry(host.clone()).or_default();
                     v.provisioning = false;
                     match result {
                         Ok(()) => {
                             v.ready = true;
                             v.failed = None;
                             out.any_ready = true;
+                            out.ready_hosts.push(host);
                         }
                         Err(f) => {
                             v.ready = false;
@@ -125,6 +128,7 @@ impl HostRuntime {
             let out = self.drain(true, &mut budget, &mut rotation);
             merged.dirty |= out.dirty;
             merged.any_ready |= out.any_ready;
+            merged.ready_hosts.extend(out.ready_hosts);
             if !out.more {
                 break;
             }
@@ -134,6 +138,7 @@ impl HostRuntime {
         let last = self.drain(overlay_open, &mut budget, &mut rotation);
         merged.dirty |= last.dirty;
         merged.any_ready |= last.any_ready;
+        merged.ready_hosts.extend(last.ready_hosts);
         merged.consent = last.consent;
         merged
     }

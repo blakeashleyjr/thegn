@@ -67,6 +67,11 @@ palette's rows remain actions only.
 - **WHEN** `launch-menu` is invoked with no active worktree
 - **THEN** a status message explains and nothing is spawned
 
+#### Scenario: Failed preset spawns keep the current focus
+
+- **WHEN** every pane spawn for a selected preset fails
+- **THEN** the active worktree keeps its previously focused pane
+
 ### Requirement: Preset application never blocks the event loop
 
 Applying a preset SHALL resolve its launch specs off the event loop (blocking

@@ -1093,6 +1093,13 @@ retryable). Retrying a failed host resumes from the failed step.
 - **THEN** each step prints progress (including transfer bytes) and the exit
   code distinguishes ready, fatal, and retryable outcomes
 
+#### Scenario: Re-probe progress is visible and recovery restarts backoff
+
+- **WHEN** a failed host is manually re-probed and reports progress, then
+  reaches Ready before failing retryably again
+- **THEN** the panel shows the active re-probe progress, and the later failure
+  waits through the first heal backoff interval
+
 ### Requirement: Hosts are addable without editing configuration
 
 thegn SHALL let a user add a host by typing its target (`user@host[:port]`
