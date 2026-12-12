@@ -22,7 +22,7 @@
 # memory ceiling has to be fixed from a measured number, not an invented one.
 #
 # Usage:
-#   cpu-sample.sh [--scenario idle|steady-workload|soak|soak-daemon] [--bin PATH]
+#   cpu-sample.sh [--scenario idle|idle-remote|steady-workload|soak|soak-daemon] [--bin PATH]
 #                 [--worktrees N] [--dirty N] [--settle-ms MS] [--window-ms MS]
 #                 [--ceiling CORES] [--record] [--json] [--baseline-dir DIR]
 #                 [--wake-ceiling WAKES_PER_S]
@@ -266,7 +266,7 @@ THREAD_GROWTH_CEILING="$(perf_thread_growth_ceiling "$SCENARIO" \
 SPAWN_ENABLED=0
 SPAWN_JSON="null"
 SPAWN_FAIL=0
-if [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
+if [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ]; then
   SPAWN_ENABLED=1
   case "$SAMPLER" in
   top)
@@ -289,8 +289,10 @@ fi
 # deltas, so a leak of one child per diff is only visible if enough diffs happen
 # and enough worktrees exist to keep the scan lanes busy. Scenario defaults apply
 # only where the caller did not ask for a value, so an explicit flag always wins.
-if [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
-  [ "$NO_LFS_FIXTURE" = 1 ] || LFS_FIXTURE=1
+if [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ]; then
+  if [ "$SCENARIO" != idle-remote ]; then
+    [ "$NO_LFS_FIXTURE" = 1 ] || LFS_FIXTURE=1
+  fi
   [ "$WORKTREES" = "${TG_PERF_WORKTREES:-14}" ] && WORKTREES=40
   [ "$WINDOW_MS" = 8000 ] && WINDOW_MS=60000
 fi
@@ -388,7 +390,7 @@ if [ "$WORKLOAD" = 1 ]; then
   LOG_ENV=THEGN_LOG=thegn::input=debug
 fi
 if [ -n "$WAKE_CEILING" ]; then
-  LOG_ENV='THEGN_PERF=1 THEGN_PERF_INTERVAL_MS=2000 THEGN_LOG=thegn::perf=info,thegn::hydrate=debug'
+  LOG_ENV='THEGN_PERF=1 THEGN_PERF_INTERVAL_MS=2000 THEGN_LOG=thegn::perf=debug,thegn::hydrate=debug'
 fi
 
 # Resolve and configure the isolated daemon socket before the UI starts: config
@@ -411,7 +413,10 @@ if [ "$SCENARIO" = soak-daemon ]; then
   printf '[daemon]\nsocket = "%s"\n' "$DAEMON_SOCK_CONFIG" >"$XDG_CONFIG_HOME/thegn/config.toml"
 fi
 perf_sandbox_off_default
-if [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
+if [ "$SCENARIO" = idle-remote ]; then
+  perf_configure_remote_idle
+fi
+if [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ]; then
   # The first auto-fetch's per-worktree remote probes belong outside the soak window.
   printf '\n[git]\nauto_fetch = false\n' >>"$XDG_CONFIG_HOME/thegn/config.toml"
 fi
@@ -1134,8 +1139,10 @@ fi
 
 WAKE_RATE_MAX="null"
 WAKE_ROLLUPS=0
+WAKE_SOURCE_TABLE=""
 if [ -n "$WAKE_CEILING" ]; then
-  WAKE_STATS="$(tail -n +$((PERF_LOG_LINE_START + 1)) "$LOG_FILE" | awk '
+  WAKE_LOG="$(tail -n +$((PERF_LOG_LINE_START + 1)) "$LOG_FILE")"
+  WAKE_STATS="$(printf '%s\n' "$WAKE_LOG" | awk '
     index($0, "perf rollup") && match($0, /wakes_per_s=[0-9.]+/) {
       rate = substr($0, RSTART + 12, RLENGTH - 12) + 0
       if (count == 0 || rate > max) max = rate
@@ -1144,6 +1151,18 @@ if [ -n "$WAKE_CEILING" ]; then
     END { if (count > 0) printf "%d %.3f", count, max; else print "0 0" }
   ')"
   read -r WAKE_ROLLUPS WAKE_RATE_MAX <<<"$WAKE_STATS"
+  WAKE_SOURCE_TABLE="$(printf '%s\n' "$WAKE_LOG" | awk '
+    index($0, "perf source") && match($0, /source="?[^", ]+/) {
+      source = substr($0, RSTART + 7, RLENGTH - 7)
+      gsub(/"/, "", source)
+      if (match($0, /wakeups_per_s=[0-9.]+/)) {
+        rate = substr($0, RSTART + 14, RLENGTH - 14) + 0
+        if (!(source in seen) || rate > max[source]) max[source] = rate
+        seen[source] = 1
+      }
+    }
+    END { for (source in seen) printf "%s %.3f\n", source, max[source] }
+  ')"
   if [ "$WAKE_ROLLUPS" -eq 0 ]; then
     echo 'FAIL: no event-loop wakeup rollup was emitted during the idle window' >&2
     exit 1
@@ -1247,6 +1266,14 @@ else
   echo "cores_total=$CORES_TOTAL  (host=$HOST_TAG sha=$GIT_SHA)"
   if [ -n "$WAKE_CEILING" ]; then
     echo "wakes_per_s_max=$WAKE_RATE_MAX rollups=$WAKE_ROLLUPS ceiling=$WAKE_CEILING"
+    echo "per-thread wakeup log (event-loop thread): tid=$PID wakes_per_s=$WAKE_RATE_MAX"
+    if [ -n "$WAKE_SOURCE_TABLE" ]; then
+      while read -r source rate; do
+        [ -n "$source" ] && echo "  wake-source=$source max_wakeups_per_s=$rate"
+      done <<<"$WAKE_SOURCE_TABLE"
+    else
+      echo "  no attributed wake sources in measured window"
+    fi
   fi
   if [ -n "$CONTEXT_SWITCH_CEILING" ] || [ -n "$DB_WRITE_CEILING" ]; then
     echo "context_switches_per_s=$CONTEXT_SWITCH_RATE ceiling=${CONTEXT_SWITCH_CEILING:-unset}; wal_updates=$DB_WRITE_COUNT ceiling=${DB_WRITE_CEILING:-unset}"
@@ -1284,6 +1311,9 @@ else
       echo 'spawn rate: unsupported on macOS (no Linux strace axis in this lane)'
     elif [ "$SPAWN_JSON" != 'null' ]; then
       echo "spawn rate: status=$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])') method=strace count=${SPAWN_COUNT:-unavailable} ceiling=$SPAWN_RATE_CEILING roots=${#TRACE_FILES[@]}"
+      if [ "$SCENARIO" = idle-remote ]; then
+        echo "idle spawns/min: $(awk "BEGIN{printf \"%.3f\", ${SPAWN_COUNT:-0}*60000/$WINDOW_MS}") (ceiling 0)"
+      fi
       printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); [print("  %s x%d" % (x["command"],x["count"])) for x in d.get("offenders",[])]; [print("  (pane subtree, not counted) %s x%d" % (x["command"],x["count"])) for x in d.get("excluded",[])]'
     fi
   fi
@@ -1295,7 +1325,7 @@ fi
 
 # The idle scenario encodes the 0%-idle invariant against a FIXED ceiling so a
 # regressed baseline can never silently raise the bar.
-if [ "$SCENARIO" = idle ] && [ "$BUILD" != debug ]; then
+if { [ "$SCENARIO" = idle ] || [ "$SCENARIO" = idle-remote ]; } && [ "$BUILD" != debug ]; then
   if awk "BEGIN{exit !($CORES_TOTAL > $CEILING)}"; then
     echo "FAIL: idle cores_total=$CORES_TOTAL exceeds ceiling=$CEILING cores" >&2
     exit 2

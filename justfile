@@ -400,6 +400,12 @@ bench-idle: release _perf-guard
 bench-idle-many-worktrees: release _perf-guard
     bash test/perf/cpu-sample.sh --scenario idle --worktrees 1000 --dirty 0 --settle-ms 10000 --window-ms 8000 --ceiling 0.12 --wake-ceiling 20
 
+# Remote-configured idle gate: 40 worktrees, inert SSH/Sprites/Vercel
+# environments and a quiet resident plugin. Linux also requires zero process
+# starts during the measured minute and prints wake-source attribution.
+bench-idle-remote: release _perf-guard
+    bash test/perf/cpu-sample.sh --scenario idle-remote --worktrees 40 --dirty 0 --settle-ms 10000 --window-ms 60000 --ceiling 0.12 --wake-ceiling 20
+
 # Record the current idle reading as this machine's baseline (machine-scoped).
 bench-idle-record: release _perf-guard
     bash test/perf/cpu-sample.sh --scenario idle --record

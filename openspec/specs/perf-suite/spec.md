@@ -244,6 +244,22 @@ metadata update during the sample window.
 - **AND** it fails when any configured CPU, wake, context-switch, or WAL-update
   budget is exceeded
 
+### Requirement: Remote-configured idle work has fixed spawn and wake budgets
+
+The opt-in remote idle bench SHALL configure inert SSH, Sprites, and Vercel
+environments plus a quiet resident plugin over a 40-worktree fixture. On Linux,
+it SHALL fail if any process is spawned during the measured idle window or if
+event-loop wakeups exceed 20 per second. Its output SHALL identify the event-loop
+thread and report wake-source attribution.
+
+#### Scenario: Remote environments and a plugin remain idle
+
+- **WHEN** `just bench-idle-remote` runs
+- **THEN** the sample uses isolated state and fake remote configuration without
+  real provider credentials
+- **AND** its measured process spawn rate is zero per minute
+- **AND** it enforces the event-loop wake budget and prints wake sources
+
 ### Requirement: Idle event-loop expiry uses the shared deadline
 
 The client SHALL fold live toast expiry into the event loop's existing earliest

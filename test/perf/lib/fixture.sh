@@ -138,3 +138,45 @@ perf_seed_fixture_registry() {
   fi
   python3 "$HERE/lib/seed-registry.py" "$db" "$root" "$count"
 }
+
+# Configure remote placements and a silent resident plugin for the remote-idle
+# scenario. The fixture intentionally has no provider credentials and no
+# worktree is assigned to a remote placement, so idle measurement cannot reach
+# a real provider or host.
+perf_configure_remote_idle() {
+  local plugin="$PERF_TMP/quiet-plugin.sh"
+  cat >"$plugin" <<'SH'
+#!/bin/sh
+while IFS= read -r line; do :; done
+SH
+  chmod 700 "$plugin"
+  cat >>"$XDG_CONFIG_HOME/thegn/config.toml" <<TOML
+
+[env.idle-ssh]
+placement = "ssh"
+[env.idle-ssh.ssh]
+host = "build-host-1"
+
+[env.idle-sprites]
+placement = "provider"
+[env.idle-sprites.provider]
+provider = "sprites"
+id = "fake-idle-sprite"
+
+[env.idle-vercel]
+placement = "provider"
+[env.idle-vercel.provider]
+provider = "vercel"
+id = "fake-idle-vercel"
+
+[[plugins]]
+id = "idle-fixture"
+name = "Idle fixture"
+version = "0.1.0"
+api = "0.6.0"
+capabilities = []
+command = ["/bin/sh", "$plugin"]
+mode = "resident"
+enabled = true
+TOML
+}
