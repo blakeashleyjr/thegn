@@ -660,9 +660,12 @@ impl Db {
         issue_id: &str,
         worktree_path: &str,
     ) -> Result<Vec<crate::issue::AgentDispatch>> {
+        // Terminal rows are selected by worktree and narrowed by issue
+        // identity in Rust: ids are one issue case-insensitively and across a
+        // missing provider prefix, which an exact SQL `issue_id=?` misses.
         let sql = format!(
             "SELECT {ADMISSION_DISPATCH_COLS} FROM agent_dispatches \
-             WHERE status IN (?1, ?2, ?3, ?4, ?5) OR (issue_id=?6 AND worktree_path=?7) \
+             WHERE status IN (?1, ?2, ?3, ?4, ?5) OR worktree_path=?6 \
              ORDER BY dispatched_at_ms DESC, id DESC"
         );
         let statuses = ADMISSION_ACTIVE_STATUSES.map(AgentDispatchStatus::as_str);
@@ -674,12 +677,20 @@ impl Db {
                 statuses[2],
                 statuses[3],
                 statuses[4],
-                issue_id,
                 worktree_path
             ],
             map_admission_dispatch,
         )?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut out = Vec::new();
+        for row in rows {
+            let row = row?;
+            if ADMISSION_ACTIVE_STATUSES.contains(&row.status)
+                || crate::pipeline_identity::same_issue(&row.issue_id, issue_id)
+            {
+                out.push(row);
+            }
+        }
+        Ok(out)
     }
 
     fn dispatch_issue_ids(&self) -> Result<Vec<String>> {
@@ -1151,8 +1162,9 @@ impl Db {
     /// Bind a daemon session id to a dispatch row that was recorded without one
     /// (a UI tracker dispatch launching into a daemon pane, THE-733). Only an
     /// ACTIVE, session-less row is bound, so a relaunch that already published
-    /// its own identity is never overwritten. Bumps `run_gen` like every other
-    /// run publication. Returns whether a row was bound.
+    /// its own identity is never overwritten. Bumps `run_gen` and clears the
+    /// previous run's exit stamp like every other run publication. Returns
+    /// whether a row was bound.
     pub fn bind_dispatch_session(&self, id: i64, session_id: &str) -> Result<bool> {
         if session_id.is_empty() {
             return Ok(false);
@@ -1173,7 +1185,8 @@ impl Db {
             return Ok(false);
         }
         let changed = self.conn().execute(
-            "UPDATE agent_dispatches SET session_id=?1, run_gen=run_gen+1, native_session_id=NULL, report_head_oid=NULL \
+            "UPDATE agent_dispatches SET session_id=?1, run_gen=run_gen+1, native_session_id=NULL, report_head_oid=NULL, \
+             exit_code=NULL, exited_at_ms=NULL \
              WHERE id=?2 AND status=?3 AND COALESCE(session_id,'')=''",
             rusqlite::params![session_id, id, status],
         )?;
@@ -5459,6 +5472,37 @@ mod tests {
     }
 
     #[test]
+    fn binding_a_session_clears_the_legacy_runs_exit_stamp() {
+        let (db, _dir) = temp_db();
+        let id = put_row(&db, "linear:X-BIND", "/wt/bind");
+        db.update_dispatch_status(id, AgentDispatchStatus::Running)
+            .unwrap();
+        // An identity-less (legacy) exit stamps the session-less run.
+        let legacy_run = db.dispatch_run_ref(id).unwrap().unwrap();
+        assert_eq!(legacy_run.session_id, "");
+        assert_eq!(
+            db.stamp_dispatch_exit(&legacy_run, Some(1)).unwrap(),
+            ExitStamp::Stamped
+        );
+
+        // A relaunch binds its daemon session: that is a new run, and the old
+        // run's exit must not make the live worker read as exited.
+        assert!(db.bind_dispatch_session(id, "bound-session").unwrap());
+        let bound = db.get_dispatch(id).unwrap().unwrap();
+        assert_eq!(bound.exit_code, None);
+        assert_eq!(bound.exited_at_ms, None);
+
+        // The bound run's own exit is recorded rather than read as a repeat.
+        let bound_run = db.dispatch_run_ref(id).unwrap().unwrap();
+        assert!(bound_run.run_gen > legacy_run.run_gen);
+        assert_eq!(
+            db.stamp_dispatch_exit(&bound_run, Some(0)).unwrap(),
+            ExitStamp::Stamped
+        );
+        assert_eq!(db.get_dispatch(id).unwrap().unwrap().exit_code, Some(0));
+    }
+
+    #[test]
     fn a_retried_run_clears_only_the_previous_runs_exit_stamp() {
         let (db, _dir) = temp_db();
         let id = put_row(&db, "linear:X-9", "/wt/x");
@@ -6732,6 +6776,52 @@ mod tests {
             result.is_ok(),
             "merged prerequisite should satisfy after: {result:?}"
         );
+    }
+
+    #[test]
+    fn after_gate_sees_a_done_prerequisite_filed_under_an_issue_alias() {
+        // Issue ids are one issue case-insensitively and without a provider
+        // prefix; the done prerequisite must satisfy `after:` even when the
+        // claimant spells the issue differently from the stored row.
+        let db = Db::open_memory().unwrap();
+        after_gate_put(&db, "code", "code/chunk-1.md", AgentDispatchStatus::Done);
+        let mut prepared = admitted_chunk("code/chunk-3.md", Vec::new(), Vec::new());
+        prepared.scope.after = vec!["chunk-1".to_string()];
+        let result = db
+            .claim_dispatch_admitted(
+                crate::issue::NewDispatch {
+                    stage: Some("code"),
+                    chunk_path: Some("code/chunk-3.md"),
+                    ..crate::issue::NewDispatch::new("the-1094", "/wt/after-gate", "claude")
+                },
+                10,
+                None,
+                Some(&prepared),
+                None,
+            )
+            .unwrap();
+        assert!(
+            result.is_ok(),
+            "an aliased done prerequisite should satisfy after: {result:?}"
+        );
+    }
+
+    #[test]
+    fn admission_rows_include_terminal_rows_of_issue_aliases_only() {
+        let db = Db::open_memory().unwrap();
+        let mine = put_row(&db, "linear:THE-77", "/wt/alias");
+        db.update_dispatch_status(mine, AgentDispatchStatus::Done)
+            .unwrap();
+        let other = put_row(&db, "linear:THE-78", "/wt/alias");
+        db.update_dispatch_status(other, AgentDispatchStatus::Done)
+            .unwrap();
+        let ids: Vec<i64> = db
+            .admission_rows("THE-77", "/wt/alias")
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec![mine]);
     }
 
     #[test]
