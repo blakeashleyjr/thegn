@@ -252,7 +252,13 @@ pub(crate) fn split_unknown_keys(
     let mut warnings = Vec::new();
     for message in messages {
         match message.split_once(UNKNOWN_KEY) {
-            Some((path, tail)) => {
+            // Only the walk's own rendering counts: `{path}: unknown key`,
+            // optionally followed by the hint. Any other message that merely
+            // CONTAINS the marker (an enum or semantic error echoing a user
+            // value such as `"a: unknown key"`) stays a hard error.
+            Some((path, tail))
+                if tail.is_empty() || tail.starts_with(&format!(" {HINT_PREFIX}")) =>
+            {
                 let hint = tail
                     .split_once(HINT_PREFIX)
                     .and_then(|(_, rest)| rest.split_once('`'))
@@ -263,7 +269,7 @@ pub(crate) fn split_unknown_keys(
                     warnings.push(format!("{message} (ignored by this build)"));
                 }
             }
-            None => errors.push(message),
+            _ => errors.push(message),
         }
     }
     (errors, warnings)
@@ -1583,8 +1589,15 @@ fn walk_object(
     // the enum's canonical string shape. Preserve that compatibility while
     // still type-checking every other schema node.
     let legacy_failover_bool = value.is_boolean() && path.rsplit('.').next() == Some("failover");
+    // TOML has no null: serde_json renders a parsed `nan` / `inf` float as
+    // null. Let it reach `check_number` (durations refuse non-finite values)
+    // and the typed range warnings instead of misreporting a type error.
+    let non_finite_float = value.is_null()
+        && expected_type(obj, value)
+            .is_some_and(|expected| expected.split(" or ").any(|kind| kind == "number"));
     if check_types
         && !legacy_failover_bool
+        && !non_finite_float
         && let Some(expected) = expected_type(obj, value)
         && !value_matches_type(value, &expected)
     {
@@ -1610,7 +1623,10 @@ fn walk_object(
             if let Some(ov) = &obj.object {
                 for (key, child) in table {
                     let child_path = join_key(path, key);
-                    if let Some(prop) = ov.properties.get(key) {
+                    // Serde field aliases (`metrics.interval-secs`) resolve to
+                    // the canonical schema property, as the loader does.
+                    let property = crate::config_duration::duration_property_key(path, key);
+                    if let Some(prop) = ov.properties.get(property) {
                         walk_schema(prop, root, child, &child_path, errs, check_types);
                     } else if path == "inbox" {
                         // `InboxConfig` denies unknown fields at deserialize
@@ -2728,6 +2744,96 @@ template = "image:registry.example/dev:1"
             Some("worktrees_dir")
         );
         assert_eq!(nearest_key("totally", ["worktrees_dir"].into_iter()), None);
+    }
+
+    #[test]
+    fn enum_value_echoing_unknown_key_marker_stays_an_error_under_layer_policy() {
+        // `ui` is not security-relevant, so a REAL unknown key there is an
+        // ignorable warning; an invalid enum value that merely contains the
+        // marker text must not be mistaken for one and demoted.
+        let body = "[ui]\nsidebar_project_sort = \"a: unknown key\"\n";
+        let diagnostics =
+            validate_diagnostics_with_policy(body, UnknownKeys::RejectSecurityRelevant);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.severity == ValidationSeverity::Error
+                    && d.message
+                        .contains("ui.sidebar_project_sort: unknown workspace sort")),
+            "{diagnostics:?}"
+        );
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.message.contains("ignored by this build")),
+            "{diagnostics:?}"
+        );
+        // The genuine unknown-key shapes keep their relaxed treatment.
+        let (errors, warnings) = split_unknown_keys(
+            vec![
+                "ui.zzz: unknown key".to_string(),
+                "ui.sidebar_project_srt: unknown key (did you mean `sidebar_project_sort`?)"
+                    .to_string(),
+            ],
+            UnknownKeys::RejectSecurityRelevant,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+    }
+
+    #[test]
+    fn non_finite_display_floats_warn_instead_of_type_error() {
+        for body in [
+            "[media]\nvolume_step = nan\n",
+            "[media]\nvolume_step = inf\n",
+            "[usage]\nwarn_percent = -inf\n",
+            "[stats]\nrefresh_rates = [nan]\n",
+        ] {
+            let errors = validate_str(body);
+            assert!(errors.is_empty(), "{body:?}: {errors:?}");
+            assert!(
+                validate_diagnostics(body)
+                    .iter()
+                    .any(|d| d.severity == ValidationSeverity::Warning
+                        && d.message.contains("finite numbers only")),
+                "{body:?}"
+            );
+            let value = serde_json::to_value(toml::from_str::<toml::Value>(body).unwrap()).unwrap();
+            assert!(
+                validate_config_layer_schema_value(&value).0.is_empty(),
+                "{body:?} must not be refused by layer admission"
+            );
+        }
+        // Non-finite DURATIONS still refuse, now with the duration message.
+        let errors = validate_str("[activity]\nquiet_grace_secs = nan\n");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("activity.quiet_grace_secs: duration must be finite")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn metrics_kebab_aliases_are_known_keys() {
+        // `#[serde(alias = "interval-secs")]` / `"timeout-ms"`: the loader
+        // accepts them, so strict validation must not call them unknown.
+        let body = "[metrics]\ninterval-secs = 5.0\ntimeout-ms = 200\n";
+        assert!(validate_str(body).is_empty(), "{:?}", validate_str(body));
+        assert!(
+            validate_diagnostics_with_policy(body, UnknownKeys::RejectSecurityRelevant).is_empty()
+        );
+        // The alias is still range-checked like its canonical key.
+        let errors = validate_str(&format!(
+            "[metrics]\ntimeout-ms = {}\n",
+            crate::time_policy::MAX_DURATION_MILLIS + 1
+        ));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with("metrics.timeout-ms: duration must be")),
+            "{errors:?}"
+        );
     }
 
     #[test]

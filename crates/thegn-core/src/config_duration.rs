@@ -226,7 +226,7 @@ pub(crate) fn check_number(
 // admission aligned without deserializing a whole permissive Config (which
 // could fail for an unrelated legacy setting). Diagnostic paths retain input
 // spelling; canonical schema and runtime serialization use underscores.
-fn duration_property_key<'a>(path: &str, key: &'a str) -> &'a str {
+pub(crate) fn duration_property_key<'a>(path: &str, key: &'a str) -> &'a str {
     match (path, key) {
         ("metrics", "interval-secs") => "interval_secs",
         ("metrics", "timeout-ms") => "timeout_ms",
