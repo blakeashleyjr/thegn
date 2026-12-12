@@ -50,6 +50,9 @@ impl WakeGate {
 
     pub fn set_visible(&self, visible: bool) {
         self.visible.store(visible, Ordering::Release);
+        if visible {
+            self.pending.store(false, Ordering::Release);
+        }
     }
 
     pub fn is_visible(&self) -> bool {
@@ -119,7 +122,7 @@ pub enum EngineCmd {
     /// Re-run every panel now (manual refresh).
     Requery,
     /// Change the legacy live-window duration and re-query.
-    SetTimeRange(TimeRange),
+    SetTimeRange(TimeRange, u64),
     /// Freeze the last resolved relative range and suppress scheduled refreshes.
     Pause,
     /// Resume scheduled refreshes; the next query resolves against the clock.
@@ -135,6 +138,8 @@ pub struct PanelUpdate {
     pub targets: Vec<TargetUpdate>,
     /// The resolved timestamp window used by this refresh, shared by all panels.
     pub window: TimeRange,
+    /// Identity of the requested time range used to produce this result.
+    pub time_range_epoch: u64,
 }
 
 /// One target's independently queryable result, retaining its dashboard identity.
@@ -149,6 +154,7 @@ pub struct QueryEngine {
     dashboard: Dashboard,
     sources: HashMap<String, Arc<dyn DataSource>>,
     window: RelativeWindow,
+    time_range_epoch: u64,
     clock: Clock,
     last_relative_to: Option<DateTime<Utc>>,
     paused: bool,
@@ -239,6 +245,7 @@ impl QueryEngine {
             dashboard,
             sources,
             window,
+            time_range_epoch: 0,
             clock,
             last_relative_to: None,
             paused: false,
@@ -317,8 +324,9 @@ impl QueryEngine {
     fn apply_command(&mut self, cmd: EngineCmd, ticker: &mut tokio::time::Interval) -> bool {
         match cmd {
             EngineCmd::Requery => !self.hidden,
-            EngineCmd::SetTimeRange(tr) => {
+            EngineCmd::SetTimeRange(tr, epoch) => {
                 self.window = RelativeWindow::from_range(&tr);
+                self.time_range_epoch = epoch;
                 !self.hidden
             }
             EngineCmd::Pause => {
@@ -364,6 +372,7 @@ impl QueryEngine {
     ) -> QueryOutcome {
         // Resolve once so every panel in a refresh sees an identical window.
         let time_range = self.resolve_window();
+        let time_range_epoch = self.time_range_epoch;
         let jobs: Vec<_> = self
             .dashboard
             .panels
@@ -461,6 +470,7 @@ impl QueryEngine {
                                 panel_id,
                                 targets,
                                 window: time_range.clone(),
+                                time_range_epoch,
                             })
                         }
                         Err(join_error) => job_ids.remove(&join_error.id()).map(|(panel_id, target_ids)| {
@@ -477,6 +487,7 @@ impl QueryEngine {
                                 panel_id,
                                 targets,
                                 window: time_range.clone(),
+                                time_range_epoch,
                             }
                         }),
                     };
@@ -504,7 +515,7 @@ impl QueryEngine {
                         pending.abort_all();
                         return QueryOutcome::Hidden;
                     }
-                    Some(command @ EngineCmd::SetTimeRange(_)) => {
+                    Some(command @ EngineCmd::SetTimeRange(_, _)) => {
                         self.apply_command(command, ticker);
                         pending.abort_all();
                         return QueryOutcome::Refresh;
@@ -667,6 +678,23 @@ mod tests {
             gate.clone(),
         );
         (cmd_tx, frames_rx, queries, wakes, gate)
+    }
+
+    #[test]
+    fn showing_again_clears_a_pending_wake_from_before_hide() {
+        let gate = WakeGate::new(true);
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+        let waker: Waker = Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        gate.wake(&waker);
+        gate.set_visible(false);
+        gate.set_visible(true);
+        gate.wake(&waker);
+
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
     }
 
     fn clock(times: Vec<DateTime<Utc>>) -> Clock {

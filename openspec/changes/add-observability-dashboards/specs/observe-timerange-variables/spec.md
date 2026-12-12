@@ -12,6 +12,13 @@
 - **THEN** no further automatic re-queries occur until resumed, and no refresh
   ticker remains active
 
+#### Scenario: Buffered results from an older time range are ignored
+
+- **WHEN** a result for the previous time range is already buffered when the
+  global time range changes
+- **THEN** Observe ignores that result and keeps the panel state associated
+  with the current time range
+
 ### Requirement: Keyboard time navigation
 
 [S] On a focused time-series panel the user SHALL be able to zoom into a sub-range, zoom out, and pan via the keyboard; [S] per-panel relative time-range overrides MUST be supported.

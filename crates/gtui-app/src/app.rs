@@ -39,6 +39,7 @@ pub struct ObserveApp {
     windows: HashMap<u32, TimeRange>,
     generations: HashMap<u32, u64>,
     generation_counter: u64,
+    time_range_epoch: u64,
     frames_rx: mpsc::Receiver<PanelUpdate>,
     cmd_tx: mpsc::UnboundedSender<EngineCmd>,
     gate: Arc<WakeGate>,
@@ -79,6 +80,7 @@ impl ObserveApp {
             windows: HashMap::new(),
             generations: HashMap::new(),
             generation_counter: 0,
+            time_range_epoch: 0,
             frames_rx,
             cmd_tx,
             gate,
@@ -105,19 +107,22 @@ impl ObserveApp {
         // this point re-arms a wake instead of being swallowed by a stale flag.
         self.gate.drained();
         while let Ok(update) = self.frames_rx.try_recv() {
-            self.apply_update(update);
-            changed = true;
+            changed |= self.apply_update(update);
         }
         changed
     }
 
-    fn apply_update(&mut self, update: PanelUpdate) {
+    fn apply_update(&mut self, update: PanelUpdate) -> bool {
+        if update.time_range_epoch != self.time_range_epoch {
+            return false;
+        }
         self.generation_counter = self.generation_counter.wrapping_add(1);
         self.generations
             .insert(update.panel_id, self.generation_counter);
         self.panels
             .insert(update.panel_id, PanelState::Ready(update.targets));
         self.windows.insert(update.panel_id, update.window);
+        true
     }
 
     /// Latest state for a panel (`Loading` until its first result lands).
@@ -144,7 +149,11 @@ impl ObserveApp {
     /// Change the query window and re-query. Non-blocking best-effort.
     pub fn set_time_range(&mut self, time_range: TimeRange) {
         self.time_range = time_range.clone();
-        let _ = self.cmd_tx.send(EngineCmd::SetTimeRange(time_range)); // best-effort: engine may be shutting down
+        self.time_range_epoch = self.time_range_epoch.wrapping_add(1);
+        let _ = self.cmd_tx.send(EngineCmd::SetTimeRange(
+            time_range,
+            self.time_range_epoch,
+        )); // best-effort: engine may be shutting down
     }
 }
 
@@ -251,6 +260,7 @@ mod tests {
             panel_id: 1,
             targets: Vec::new(),
             window: window.clone(),
+            time_range_epoch: app.time_range_epoch,
         });
         let first = app.panel_generation(1);
         assert!(first > 0);
@@ -259,8 +269,42 @@ mod tests {
             panel_id: 1,
             targets: Vec::new(),
             window,
+            time_range_epoch: app.time_range_epoch,
         });
         assert!(app.panel_generation(1) > first);
         assert_eq!(app.panel_generation(2), 0);
+    }
+
+    #[tokio::test]
+    async fn buffered_update_from_previous_time_range_is_ignored() {
+        let mut app = ObserveApp::new(
+            Handle::current(),
+            builtin_host_dashboard(),
+            HashMap::new(),
+            now_range(),
+            std::time::Duration::from_secs(15),
+            Arc::new(|| {}),
+        );
+        let old_window = now_range();
+        let current_epoch = app.time_range_epoch;
+        app.apply_update(PanelUpdate {
+            panel_id: 1,
+            targets: Vec::new(),
+            window: old_window.clone(),
+            time_range_epoch: current_epoch,
+        });
+        let generation = app.panel_generation(1);
+        assert!(generation > 0, "the current range result was applied");
+
+        app.set_time_range(now_range());
+
+        app.apply_update(PanelUpdate {
+            panel_id: 1,
+            targets: Vec::new(),
+            window: old_window.clone(),
+            time_range_epoch: current_epoch,
+        });
+        assert_eq!(app.panel_generation(1), generation);
+        assert_eq!(app.panel_window(1), Some(&old_window));
     }
 }
