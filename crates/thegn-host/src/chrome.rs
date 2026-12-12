@@ -272,7 +272,11 @@ pub fn draw_plugin_view(
         let fg = plugin_span_color(span, accent_rgb);
         let bg = col(S::Bg1);
         let max_cols = max_x.saturating_sub(x);
-        let clipped = crate::seg::take_cols(&span.text, max_cols);
+        // Measure the text as painted: `draw_text` replaces zero-width and
+        // bidi controls with a one-cell `�`, so advancing by the raw width
+        // would let the next span overwrite this one's tail.
+        let safe = crate::chrome_text::chrome_safe_text(&span.text);
+        let clipped = crate::seg::take_cols(&safe, max_cols);
         draw_text(surface, x, rect.y, clipped, fg, bg, max_cols);
         x += crate::seg::cells(clipped);
     }
@@ -1062,7 +1066,13 @@ fn pin_chips_start(model: &FrameModel, strip: Rect) -> usize {
     let total: usize = model
         .pins
         .iter()
-        .map(|c| UnicodeWidthStr::width(format!(" {} {} ", c.glyph, c.label).as_str()))
+        // Measured after sanitizing, as `build_pin_strip`'s segs paint it.
+        .map(|c| {
+            UnicodeWidthStr::width(
+                crate::chrome_text::chrome_safe_text(&format!(" {} {} ", c.glyph, c.label))
+                    .as_ref(),
+            )
+        })
         .sum();
     end.saturating_sub(total).max(strip.x)
 }
@@ -1078,7 +1088,8 @@ fn issue_badge(model: &FrameModel) -> Option<String> {
         .tracker_issues
         .iter()
         .find(|i| &i.id == issue_id)?;
-    Some(format!(" \u{25c8}{}", issue.number))
+    // Sanitized here so the reserved width equals the painted width.
+    Some(crate::chrome_text::chrome_safe_text(&format!(" \u{25c8}{}", issue.number)).into_owned())
 }
 
 /// The column at which the tab chips stop: the pin strip's start, less the env
@@ -2989,11 +3000,11 @@ pub(crate) fn highlight_segs(
 
 /// Lay out the statusbar right cluster from [`statusbar_items`]: join items with
 /// separators (` │ ` between adjacent config widgets, a single space before each
-/// badge, trailing space) and, when `sel` is `Some`, highlight that item.
+/// badge and before a widget that follows a badge, trailing space) and, when `sel` is `Some`, highlight that item.
 /// Returns the seg run for `draw_line` plus each item's `(id, x_offset, width)`
 /// WITHIN the cluster (offset 0 = the cluster's left cell). Separators add width
 /// but are not items, so offsets account for them.
-fn statusbar_right_layout(
+pub(crate) fn statusbar_right_layout(
     items: &[(BarItemId, Vec<crate::seg::Seg>)],
     sel: Option<(usize, ColorAttribute, ColorAttribute)>,
 ) -> (Vec<crate::seg::Seg>, Vec<(BarItemId, usize, usize)>) {
@@ -3011,6 +3022,12 @@ fn statusbar_right_layout(
                 let s = seg(Tok::Slot(S::Ghost3), " \u{2502} ");
                 off += seg_width(std::slice::from_ref(&s));
                 r.push(s);
+            } else if idx > 0 {
+                // A widget after a badge (the `update` chip is pushed after
+                // the badges) keeps the badges' one-space gap instead of
+                // butting against the previous chip.
+                r.push(seg(Tok::Slot(S::Text), " "));
+                off += 1;
             }
         } else {
             r.push(seg(Tok::Slot(S::Text), " "));

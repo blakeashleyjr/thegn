@@ -70,16 +70,17 @@ fn priority(id: &BarItemId) -> u8 {
 }
 
 /// Width of the cluster exactly as `chrome::statusbar_right_layout` lays it
-/// out: ` │ ` between two adjacent widgets, one space before each badge, one
-/// trailing space.
+/// out: ` │ ` between two adjacent widgets, one space before each badge and
+/// before a widget that follows a badge, one trailing space.
 fn cluster_width(items: &[(BarItemId, Vec<Seg>)]) -> usize {
     let mut w = 1; // trailing space
     let mut prev_widget = false;
-    for (id, segs) in items {
+    for (idx, (id, segs)) in items.iter().enumerate() {
         let is_widget = matches!(id, BarItemId::Widget(_));
         w += match (is_widget, prev_widget) {
             (true, true) => 3,
-            (true, false) => 0,
+            // A widget after a badge gets the badges' one-space gap.
+            (true, false) => usize::from(idx > 0),
             (false, _) => 1,
         };
         w += seg_width(segs);
@@ -142,6 +143,17 @@ mod tests {
     }
     fn ids(v: &[(BarItemId, Vec<Seg>)]) -> Vec<BarItemId> {
         v.iter().map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Regression: a widget pushed after a badge (the `update` chip) was laid
+    /// out flush against it; the fitter must count the gap the painter adds.
+    #[test]
+    fn cluster_width_matches_the_painted_layout_for_a_widget_after_a_badge() {
+        let items = vec![badge(BarBadge::Attention, " a "), widget("update", " u ")];
+        let (segs, _) = crate::chrome::statusbar_right_layout(&items, None);
+        assert_eq!(cluster_width(&items), seg_width(&segs));
+        // " " + " a " + " " + " u " + trailing " "
+        assert_eq!(cluster_width(&items), 9);
     }
 
     #[test]

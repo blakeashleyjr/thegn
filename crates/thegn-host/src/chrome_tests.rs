@@ -2860,6 +2860,116 @@ fn plugin_view_is_host_rendered_with_semantic_roles() {
     assert!(text.contains("ok warn"), "{text:?}");
 }
 
+/// Regression: the `update` chip is a `Widget` pushed after the badges, and a
+/// widget only got a separator after another widget, so it was painted flush
+/// against the preceding badge chip with no gap.
+#[test]
+fn widget_after_a_badge_keeps_a_one_cell_gap() {
+    use crate::seg::{Seg, Tok};
+    let items = vec![
+        (
+            BarItemId::Badge(BarBadge::Attention),
+            vec![Seg::chip(Tok::Slot(S::Dim), " a ")],
+        ),
+        (
+            BarItemId::Widget("update".into()),
+            vec![Seg::chip(Tok::Slot(S::Dim), " u ")],
+        ),
+    ];
+    let (_, spans) = statusbar_right_layout(&items, None);
+    // Badge: leading space at 0, chip at 1..4; then a gap at 4, update at 5.
+    assert_eq!(spans[0].1, 1);
+    assert_eq!(spans[1].1, 5, "{spans:?}");
+}
+
+/// Regression: a plugin span holding a zero-width control (U+200B) advanced the
+/// cursor by its raw width (2) but painted three cells (`a�b`), so the next
+/// span overwrote the `b`.
+#[test]
+fn plugin_view_advances_by_the_sanitized_span_width() {
+    use thegn_core::plugin_api::{Span, StyleRole, View};
+
+    let mut s = Surface::new(20, 1);
+    let view = View::line([
+        Span::styled("a\u{200B}b", StyleRole::Default),
+        Span::styled("c", StyleRole::Default),
+    ]);
+    draw_plugin_view(
+        &mut s,
+        Rect {
+            x: 0,
+            y: 0,
+            cols: 20,
+            rows: 1,
+        },
+        &view,
+        theme::TEAL,
+    );
+    let text = s.screen_chars_to_string();
+    assert!(text.starts_with("a\u{FFFD}bc"), "{text:?}");
+}
+
+/// Regression: the worktree leaf was measured raw but painted sanitized, so a
+/// zero-width character in the name made the label one cell wider than its
+/// reservation and the issue badge painted over its last letter.
+#[test]
+fn worktree_label_reserves_its_sanitized_width() {
+    let model = FrameModel {
+        worktree: "app/fe\u{200B}at".into(),
+        tabs: vec!["1".into(), "2".into()],
+        panel: crate::panel::PanelData {
+            tracker_links: vec!["linear:ABC-412".into()],
+            tracker_issues: vec![thegn_core::issue::Issue {
+                id: "linear:ABC-412".into(),
+                number: "412".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 80,
+        rows: 1,
+    };
+    let mut s = Surface::new(80, 1);
+    draw_center_tabs(&mut s, strip, &model);
+    let text = s.screen_chars_to_string();
+    assert!(
+        text.contains("fe\u{FFFD}at \u{25c8}412"),
+        "label and badge must both be whole: {text:?}"
+    );
+}
+
+/// Regression: pin chips were right-aligned by their raw width, but their segs
+/// paint sanitized text, so a zero-width character in a label pushed the
+/// chip's closing pad past the strip edge.
+#[test]
+fn pin_chips_right_align_by_sanitized_width() {
+    let model = FrameModel {
+        pins: vec![crate::pins::PinChip {
+            index: 1,
+            label: "a\u{200B}b".into(),
+            glyph: 'x',
+        }],
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 30,
+        rows: 1,
+    };
+    let mut s = Surface::new(30, 1);
+    draw_center_tabs(&mut s, strip, &model);
+    let text = s.screen_chars_to_string();
+    let row = text.lines().next().unwrap_or_default();
+    assert!(row.ends_with(" x a\u{FFFD}b "), "{row:?}");
+    assert_eq!(pin_chip_hit(&model, strip, 29), Some(1));
+}
+
 #[test]
 fn plugin_span_slots_resolve_through_palette_with_role_fallback() {
     use thegn_core::plugin_api::{SPAN_SLOTS, Span, StyleRole};

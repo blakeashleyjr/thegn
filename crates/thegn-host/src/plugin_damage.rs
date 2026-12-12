@@ -45,7 +45,7 @@ impl PluginDamage {
 pub(crate) fn rendered_width(view: &View) -> usize {
     view.spans
         .iter()
-        .map(|span| crate::seg::cells(&span.text))
+        .map(|span| crate::seg::cells(&crate::chrome_text::chrome_safe_text(&span.text)))
         .sum()
 }
 
@@ -127,6 +127,12 @@ mod tests {
             ),
             PluginDamage::StatusbarContent
         );
+    }
+
+    #[test]
+    fn rendered_width_measures_the_sanitized_text_the_painter_draws() {
+        // The painter shows U+200B as a one-cell `�`; the slot must fit it.
+        assert_eq!(rendered_width(&view("a\u{200B}b", StyleRole::Default)), 3);
     }
 
     #[test]
