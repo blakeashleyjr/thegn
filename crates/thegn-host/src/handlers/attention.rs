@@ -748,7 +748,7 @@ mod tests {
             });
             session
                 .worktrees
-                .push(WorktreeGroup::new(&p[4..], GroupKind::Branch, p));
+                .push(WorktreeGroup::new(&p[4..], GroupKind::Branch, *p));
         }
         session.active = 0;
         let (target, _) = next_target(&model, &session).expect("an in-scope target");
