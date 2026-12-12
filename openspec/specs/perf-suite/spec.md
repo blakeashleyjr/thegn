@@ -244,6 +244,24 @@ metadata update during the sample window.
 - **AND** it fails when any configured CPU, wake, context-switch, or WAL-update
   budget is exceeded
 
+### Requirement: Five-minute idle CPU and RSS measurements are gated
+
+The opt-in five-minute idle bench SHALL launch the release binary against an
+isolated fixture with a configurable number of worktrees and idle panes. It
+SHALL measure CPU and peak host RSS for the full settled 300-second window,
+enforce the fixed 0.12-core CPU ceiling and the caller-provided RSS ceiling,
+and emit exactly one JSON result on stdout. The existing shorter idle recipe
+SHALL remain available to its current callers. A Darwin CPU result SHALL
+require a valid target-process sample at the end of the measured interval.
+
+#### Scenario: Five-minute idle result respects its configured fixture
+
+- **WHEN** `just bench-idle-5m N RSS_KIB` runs
+- **THEN** it launches the release binary with N worktrees and idle panes
+- **AND** it measures a settled 300-second window and applies both ceilings
+- **AND** stdout contains one JSON result for that window
+- **AND** a missing Darwin end sample or an exceeded ceiling fails the recipe
+
 ### Requirement: Idle event-loop expiry uses the shared deadline
 
 The client SHALL fold live toast expiry into the event loop's existing earliest

@@ -387,13 +387,20 @@ _perf-guard:
     if [ -n "$src_newest" ]; then
       echo "perf: $b is STALE (newer source: $src_newest) — run 'just release'" >&2; exit 1
     fi
-    echo "perf: binary=$b mtime=$(date -r "$b" '+%F %T') profile=release"
+    echo "perf: binary=$b mtime=$(date -r "$b" '+%F %T') profile=release" >&2
 
 # Idle CPU benchmark: launch thegn in a PTY over a fixture of N worktrees, let
 # it settle, sample /proc CPU over a window, and assert it stays under the
 # 0%-idle ceiling. This is the steady-state cost `just bench` never sees.
 bench-idle: release _perf-guard
     bash test/perf/cpu-sample.sh --scenario idle --settle-ms 10000 --window-ms 60000 --ceiling 0.02 --wake-ceiling 20 --context-switch-ceiling 20 --db-write-ceiling 1
+
+# Five-minute release idle observation with a configurable worktree fixture.
+# Keep stdout reserved for the harness's single JSON result.
+[positional-arguments]
+bench-idle-5m worktrees rss-ceiling: release _perf-guard
+    @test -n "$2" || { echo "bench-idle-5m: provide an RSS ceiling in KiB" >&2; exit 1; }
+    @bash test/perf/cpu-sample.sh --bin target/release/thegn --scenario idle --settle-ms 8000 --window-ms 300000 --json --worktrees "$1" --rss-ceiling "$2"
 
 # Worktree-count regression for idle CPU. The same harness and fixed idle
 # ceiling run against a 1,000-linked-worktree fixture.
@@ -489,6 +496,7 @@ perf: bench bench-idle bench-micro
 perf-selftest:
     bash test/perf/pause-process-scan.sh
     bash test/perf/rss-sample.sh
+    bash test/perf/idle-cpu-selftest.sh
 
 # Build thegn with the in-process sampling profiler (release + profiling
 # feature). SIGUSR2 toggles a flamegraph capture written to

@@ -32,3 +32,29 @@ proc_rss_kb() { # $1 = pid -> KiB resident
   esac
   printf '%s' "$kb"
 }
+
+perf_rss_peak_kb() { # samples in KiB -> positive peak or JSON null
+  local peak=0 sample
+  for sample in "$@"; do
+    case "$sample" in
+    '' | *[!0-9]*) continue ;;
+    esac
+    if [ "$sample" -gt "$peak" ]; then peak="$sample"; fi
+  done
+  if [ "$peak" = 0 ]; then
+    printf 'null'
+  else
+    printf '%s' "$peak"
+  fi
+}
+
+perf_check_rss_ceiling() { # metric name, measured KiB (or null), ceiling KiB
+  if [ "$2" = null ]; then
+    echo "FAIL: $1 could not be measured" >&2
+    return 1
+  fi
+  if LC_ALL=C awk -v measured="$2" -v ceiling="$3" 'BEGIN { exit !(measured > ceiling) }'; then
+    echo "FAIL: $1=$2 exceeds ceiling=$3 KiB" >&2
+    return 2
+  fi
+}

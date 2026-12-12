@@ -73,3 +73,21 @@ for key in rss_host_kb rss_daemon_kb; do
     ;;
   esac
 done
+
+rss_ceiling_enforces_peak_and_rejects_missing_measurement() {
+  local peak status
+  peak="$(perf_rss_peak_kb 64 128 96)"
+  [ "$peak" = 128 ]
+  perf_check_rss_ceiling rss_host_kb "$peak" 128
+  status=0
+  perf_check_rss_ceiling rss_host_kb "$peak" 127 2>/dev/null || status=$?
+  [ "$status" = 2 ]
+
+  peak="$(perf_rss_peak_kb 0 '' invalid)"
+  [ "$peak" = null ]
+  status=0
+  perf_check_rss_ceiling rss_daemon_kb "$peak" 128 2>/dev/null || status=$?
+  [ "$status" = 1 ]
+}
+
+rss_ceiling_enforces_peak_and_rejects_missing_measurement
