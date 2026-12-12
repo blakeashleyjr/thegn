@@ -76,7 +76,7 @@ pub fn parse_log(line: &str) -> ParsedLog {
     // with parse-time `now`.
     let parts: Vec<&str> = line.split_whitespace().collect();
 
-    let is_brand = parts.len() >= 3 && normalize_text_timestamp(parts[0]).is_some();
+    let is_brand = parts.len() >= 3 && is_text_timestamp(parts[0]);
     let target = is_brand.then(|| parts[2].to_string());
     let (timestamp, level, message) = if parts.len() >= 3 {
         // Use parts[0] as the timestamp when it parses as an ISO instant (the
@@ -90,7 +90,7 @@ pub fn parse_log(line: &str) -> ParsedLog {
         let body = if is_brand {
             parts[2..].join(" ")
         } else {
-            parts.join(" ")
+            original.clone()
         };
         (ts, lvl, body)
     } else {
@@ -148,6 +148,17 @@ fn normalize_text_timestamp(tok: &str) -> Option<String> {
             .map(|dt| dt.to_rfc3339());
     }
     None
+}
+
+/// Recognize the timestamp syntax independently of whether the local timezone
+/// can resolve it to exactly one instant. During a daylight-saving fold, a
+/// valid Brand timestamp can map to two local instants, but its remaining
+/// fields still have the Brand layout and carry valid worktree attribution.
+fn is_text_timestamp(tok: &str) -> bool {
+    use chrono::NaiveDateTime;
+
+    DateTime::parse_from_rfc3339(tok).is_ok()
+        || NaiveDateTime::parse_from_str(tok, "%Y-%m-%dT%H:%M:%S").is_ok()
 }
 
 /// Pull the LEADING run of identity tokens (`wt=`, `proc=`, `run=`) off a
@@ -291,6 +302,25 @@ mod spec {
     }
 
     #[test]
+    fn ambiguous_local_timestamp_keeps_brand_attribution() {
+        use chrono::{NaiveDateTime, TimeZone};
+
+        let naive = NaiveDateTime::parse_from_str(
+            "2026-10-25T02:30:00",
+            "%Y-%m-%dT%H:%M:%S",
+        )
+        .unwrap();
+        assert!(chrono_tz::Europe::Rome.from_local_datetime(&naive).single().is_none());
+
+        let parsed = parse_log(
+            "2026-10-25T02:30:00  WARN  thegn::git  proc=host run=r1 wt=target-tab panic",
+        );
+        assert_eq!(parsed.target.as_deref(), Some("thegn::git"));
+        assert_eq!(parsed.worktree.as_deref(), Some("target-tab"));
+        assert_eq!(parsed.message, "panic");
+    }
+
+    #[test]
     fn text_line_non_timestamp_first_token_falls_back_to_now() {
         // A line whose first token isn't a timestamp still parses (level from
         // parts[1]) but gets a fresh `now` stamp rather than garbage.
@@ -307,9 +337,9 @@ mod spec {
         let p = parse_log("called `Option::unwrap()` on a `None` value");
         assert_eq!(p.message, "called `Option::unwrap()` on a `None` value");
         assert_eq!(p.worktree, None);
-        // And a leading `wt=` there is quoted content, not attribution.
-        let p = parse_log("copied from wt=other-tab yesterday");
-        assert_eq!(p.message, "copied from wt=other-tab yesterday");
+        // And a later `wt=` there is quoted content, not attribution.
+        let p = parse_log("  panic\tpayload  with wt=other-tab yesterday");
+        assert_eq!(p.message, "  panic\tpayload  with wt=other-tab yesterday");
         assert_eq!(p.worktree, None);
     }
 

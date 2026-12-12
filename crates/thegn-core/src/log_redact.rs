@@ -249,9 +249,12 @@ fn redact_delimited_fields(line: &str) -> String {
             continue;
         }
 
-        let value_range = if line[value_start..].starts_with('"') {
-            // JSON/string field: keep the delimiters and redact only the
-            // string contents, stopping at an escaped or closing quote.
+        let value_range = if line[value_start..].starts_with('"')
+            || line[value_start..].starts_with('\'')
+        {
+            // Quoted field: keep the delimiters and redact only the string
+            // contents, stopping at an escaped or matching closing quote.
+            let quote = line.as_bytes()[value_start] as char;
             let content_start = value_start + 1;
             let content_end = line[content_start..]
                 .char_indices()
@@ -264,7 +267,7 @@ fn redact_delimited_fields(line: &str) -> String {
                         *escaped = true;
                         return Some(None);
                     }
-                    if ch == '"' {
+                    if ch == quote {
                         return Some(Some(idx));
                     }
                     Some(None)
@@ -637,6 +640,11 @@ mod tests {
             redact_text_line(r#"password = "quoted-secret-9e1""#),
             r#"password = "***redacted***""#
         );
+        let single_quoted =
+            redact_text_line("password = 'first leaked-tail' path = /usr/bin");
+        assert!(!single_quoted.contains("first"), "{single_quoted}");
+        assert!(!single_quoted.contains("leaked-tail"), "{single_quoted}");
+        assert!(single_quoted.contains("path = /usr/bin"), "{single_quoted}");
         assert_eq!(
             redact_text_line("token : colon-secret-5b2"),
             "token : ***redacted***"
