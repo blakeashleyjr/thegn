@@ -2206,7 +2206,11 @@ impl NativeShell {
         let script = if self.workdir.is_empty() {
             self.inner.clone()
         } else {
-            format!("cd {} 2>/dev/null; {}", self.workdir, self.inner)
+            format!(
+                "cd {} 2>/dev/null; {}",
+                thegn_core::util::sh_quote(&self.workdir),
+                self.inner
+            )
         };
         thegn_svc::provider::ExecSpec {
             // remote/sandbox target is Linux; POSIX sh is correct here
@@ -2229,7 +2233,11 @@ impl NativeShell {
         let script = if self.workdir.is_empty() {
             inner
         } else {
-            format!("cd {} 2>/dev/null; {}", self.workdir, inner)
+            format!(
+                "cd {} 2>/dev/null; {}",
+                thegn_core::util::sh_quote(&self.workdir),
+                inner
+            )
         };
         thegn_svc::provider::ExecSpec {
             argv: vec!["/bin/sh".to_string(), "-lc".to_string(), script],
@@ -4948,13 +4956,19 @@ fn nix_copy_argv(cache_url: &str, roots: &[String]) -> Vec<String> {
 // off-loop: provisioning path — reached only via spawn_blocking / the pool thread / CLI.
 #[expect(clippy::disallowed_methods)]
 fn push_home_closure(cache_url: &str, roots: &[String]) -> anyhow::Result<()> {
-    let argv = nix_copy_argv(cache_url, roots);
-    let out = std::process::Command::new("nix")
+    // Bounded like the p2p push: an unreachable cache would otherwise hang the
+    // provisioning loading screen with no way out.
+    let argv = bounded_nix_argv(&nix_copy_argv(cache_url, roots));
+    let out = std::process::Command::new(timeout_bin()?)
         .args(&argv)
         .output()
         .map_err(nix_spawn_error)?;
     if out.status.success() {
         Ok(())
+    } else if out.status.code() == Some(124) {
+        Err(anyhow::anyhow!(
+            "nix copy timed out after {HOME_CLOSURE_PUSH_TIMEOUT_SECS}s (cache unreachable, or closure too large)"
+        ))
     } else {
         Err(anyhow::anyhow!(
             "nix copy exit {}: {}",
@@ -4962,6 +4976,18 @@ fn push_home_closure(cache_url: &str, roots: &[String]) -> anyhow::Result<()> {
             tail_lines(&String::from_utf8_lossy(&out.stderr), 4)
         ))
     }
+}
+
+/// Pure: the argv handed to coreutils `timeout` so a `nix <args>` run is killed
+/// after [`HOME_CLOSURE_PUSH_TIMEOUT_SECS`] (and force-killed 5s later).
+fn bounded_nix_argv(nix_args: &[String]) -> Vec<String> {
+    let mut argv = vec![
+        "--kill-after=5".to_string(),
+        HOME_CLOSURE_PUSH_TIMEOUT_SECS.to_string(),
+        "nix".to_string(),
+    ];
+    argv.extend(nix_args.iter().cloned());
+    argv
 }
 
 fn nix_spawn_error(error: std::io::Error) -> anyhow::Error {
@@ -5052,6 +5078,25 @@ fn host_shell_store_roots() -> Vec<String> {
 #[cfg(test)]
 mod shell_path_probe_tests {
     use super::*;
+
+    #[test]
+    fn hosted_cache_push_is_bounded_by_timeout() {
+        // Regression: the hosted-cache `nix copy` had no deadline (only the p2p
+        // push did), so an unreachable cache hung provisioning forever.
+        let argv = bounded_nix_argv(&nix_copy_argv("s3://c", &["/nix/store/a-b".into()]));
+        assert_eq!(
+            argv,
+            [
+                "--kill-after=5",
+                "75",
+                "nix",
+                "copy",
+                "--to",
+                "s3://c",
+                "/nix/store/a-b"
+            ]
+        );
+    }
 
     #[test]
     fn absolute_shell_path_does_not_depend_on_path() {
