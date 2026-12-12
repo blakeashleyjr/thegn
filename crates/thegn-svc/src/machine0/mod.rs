@@ -363,7 +363,7 @@ impl Machine0Provider {
             .await
         {
             Ok(v) => Ok(parse_vm(&v)),
-            Err(e) if is_not_found(&e.to_string()) => Ok(None),
+            Err(e) if names_absent_vm(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -376,7 +376,7 @@ impl Machine0Provider {
             .await
         {
             Ok(v) => vm_for_destroy_response(&v, name),
-            Err(e) if is_not_found(&e.to_string()) => Ok(None),
+            Err(e) if names_absent_vm(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -558,6 +558,14 @@ impl Machine0Provider {
     async fn finish_ready(&self, name: &str, vm: Machine0Vm) -> Result<SandboxHandle> {
         self.ensure_provisioned(name).await?;
         let host = vm.address.unwrap_or_default();
+        self.record_ssh_custody(name)?;
+        Ok(SandboxHandle {
+            id: name.to_string(),
+            exec: ExecKind::Ssh(SshTarget::plain(host, 22, false)),
+        })
+    }
+
+    fn record_ssh_custody(&self, name: &str) -> Result<()> {
         thegn_core::managed_ssh::record_authorized(
             "machine0",
             &thegn_core::managed_ssh::account_label(&self.spec.key_path),
@@ -565,11 +573,7 @@ impl Machine0Provider {
             &self.spec.key_path,
             &self.spec.pubkey,
         )
-        .context("machine0: record managed SSH key custody")?;
-        Ok(SandboxHandle {
-            id: name.to_string(),
-            exec: ExecKind::Ssh(SshTarget::plain(host, 22, false)),
-        })
+        .context("machine0: record managed SSH key custody")
     }
 
     pub(crate) async fn adopt_listed_pending(&self, name: &str) -> Result<()> {
@@ -1279,7 +1283,7 @@ impl RemoteProvider for Machine0Provider {
                     thegn_core::managed_ssh::record_revoked("machine0", &custody_account, id)
                         .context("machine0: retire managed SSH custody")
                 }
-                Err(e) if is_not_found(&e.to_string()) => {
+                Err(e) if names_absent_vm(&e) => {
                     self.retire_local_state(id).await?;
                     thegn_core::managed_ssh::record_revoked("machine0", &custody_account, id)
                         .context("machine0: retire managed SSH custody")
@@ -1405,7 +1409,9 @@ impl ProviderCheckpoints for Machine0Provider {
             let spawned = self.spawn(id, checkpoint).await;
             drop(restore_guard);
             spawned?;
-            Ok(())
+            // Destroy retired the old VM's custody row; the recreated VM is
+            // authorized with the same managed key, so record it again.
+            self.record_ssh_custody(id)
         })
     }
 }
@@ -1506,6 +1512,14 @@ fn should_attempt_start(id_empty: bool, status: &str) -> bool {
 fn restore_checkpoint_present(available: &[CheckpointInfo], checkpoint: &str) -> bool {
     let want = checkpoint.trim();
     !want.is_empty() && available.iter().any(|c| c.id.trim() == want)
+}
+
+/// Whether a control-plane error says the named VM does not exist. A
+/// non-success HTTP status of the MCP endpoint itself never does: a stateful
+/// server answers an expired session with 404 Not Found, and so does a wrong
+/// endpoint path, while the VM may still be live and billing.
+fn names_absent_vm(error: &anyhow::Error) -> bool {
+    !mcp::is_transport_status(error) && is_not_found(&error.to_string())
 }
 
 /// Whether an error string names a "does not exist" condition (idempotent
@@ -2931,6 +2945,59 @@ mod tests {
         assert_eq!(
             parse_created_id(&json!({ "sshKey": { "sshKeyId": "sk-9" } })).as_deref(),
             Some("sk-9")
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_keeps_local_state_when_the_mcp_endpoint_answers_404() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        const PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
+        // A stateful MCP server answers an expired session with HTTP 404 Not
+        // Found; that says nothing about whether the VM still exists.
+        let (endpoint, _server) = mcp::tests::fault_server(|_| {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 15\r\nConnection: close\r\n\r\nsession expired"
+                .to_vec()
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = tmp.path().join("id_ed25519");
+        let name = "tg-m0-session";
+        let provider = Machine0Provider::new(Machine0Spec {
+            endpoint,
+            api_key: "k".into(),
+            name: name.into(),
+            image: String::new(),
+            size: String::new(),
+            size_req: SizeReq::default(),
+            region: String::new(),
+            provision_flake: String::new(),
+            ssh_user: String::new(),
+            key_path: key_path.clone(),
+            pubkey: PUBKEY.into(),
+            max_instances: 0,
+            max_lifetime_secs: 0,
+            skip_ready_wait: true,
+        });
+        let account = thegn_core::managed_ssh::account_label(&key_path);
+        thegn_core::managed_ssh::record_authorized("machine0", &account, name, &key_path, PUBKEY)
+            .unwrap();
+        pending::record_at(&crate::vps::registry::dir(), name).unwrap();
+
+        let error = provider
+            .destroy(name)
+            .await
+            .expect_err("a transport 404 must not read as an already-destroyed VM");
+
+        assert!(format!("{error:#}").contains("404"), "{error:#}");
+        assert!(
+            thegn_core::managed_ssh::read("machine0", &account, name)
+                .unwrap()
+                .is_some(),
+            "SSH custody must survive a refused destroy"
+        );
+        assert_eq!(
+            pending::names_at(&crate::vps::registry::dir()).unwrap(),
+            vec![name.to_string()]
         );
     }
 

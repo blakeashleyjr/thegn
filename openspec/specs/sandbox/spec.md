@@ -1524,6 +1524,15 @@ api key rides the `x-api-key` header; the ssh private key stays host-side).
 - **THEN** the destroy resolves the VM by name, treats a not-found as success,
   and never leaks or errors
 
+#### Scenario: A transport 404 is not a destroyed VM
+
+- **WHEN** the machine0 MCP endpoint itself answers a destroy's lookup or
+  `vm_destroy` with a non-success HTTP status such as 404 Not Found (an expired
+  MCP session or a wrong endpoint path)
+- **THEN** the destroy fails and keeps the local attestation, known_hosts pin,
+  pending reservation and managed SSH custody, instead of treating the VM as
+  already gone
+
 ### Requirement: machine0 provisions NixOS VMs from a Nix flake
 
 thegn SHALL support NixOS on machine0: an env MAY set
@@ -1573,7 +1582,8 @@ WSS-native exec provider.
 - **WHEN** `thegn env snapshot` runs against a machine0 sandbox and `env
 restore <image>` is later invoked
 - **THEN** an `image_create` captures the VM, and restore destroys the VM and
-  recreates it from the saved image under the same sandbox name
+  recreates it from the saved image under the same sandbox name, recording the
+  recreated VM's managed SSH key custody again
 
 #### Scenario: An idle machine0 sandbox suspends instead of being destroyed
 

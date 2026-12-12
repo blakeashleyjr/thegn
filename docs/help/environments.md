@@ -1123,8 +1123,12 @@ worktree once machine0 lists the VM, adopts it (waits for it, applies
 provisioning, and records its SSH key) instead of creating a duplicate. The
 reservation is retired only after adoption is ready. The error says to retry
 later or destroy the sandbox to retire the reservation. A VM with that name
-and no pending create from this machine is refused. The Sprites list follows
-every page and refuses results over its page or row limit, or an ambiguous
+and no pending create from this machine is refused. A machine0 destroy
+treats only a "not found" answer from machine0 as an already-gone VM; an HTTP
+error status from the MCP endpoint itself, such as a 404 for an expired session
+or a wrong endpoint path, fails the destroy and keeps local state and SSH
+custody. A machine0 restore records SSH custody for the recreated VM. The
+Sprites list follows every page and refuses results over its page or row limit, or an ambiguous
 continuation, rather than treating a partial list as complete. Configured
 provider ids at `env.<name>.provider.id` must be lowercase for Sprites,
 Hetzner, DigitalOcean, Fly and machine0; validation refuses uppercase ids.

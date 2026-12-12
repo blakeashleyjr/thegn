@@ -990,3 +990,39 @@ async fn machine0_surfaces_scripted_mcp_errors() {
     );
     assert!(fake.state.lock().unwrap().vms.is_empty());
 }
+
+#[tokio::test]
+async fn machine0_restore_records_ssh_custody_for_the_recreated_vm() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let key_path = tmp.path().join("id_ed25519");
+    let name = "tg-machine0-restore";
+    let fake = machine0_fake();
+    let p = machine0_provider(&fake, key_path.clone(), name);
+    p.create().await.expect("machine0 fake create");
+    let account = thegn_core::managed_ssh::account_label(&key_path);
+    assert!(
+        thegn_core::managed_ssh::read("machine0", &account, name)
+            .unwrap()
+            .is_some()
+    );
+    fake.script(
+        "image_list",
+        ScriptedMcpResponse::Result(serde_json::json!({"images": [{"name": "snap-1"}]})),
+    );
+
+    p.restore(name, "snap-1")
+        .await
+        .expect("machine0 fake restore");
+
+    assert!(fake.state.lock().unwrap().vms.contains_key(name));
+    // Destroy retired the old VM's custody row; the recreated VM carries the
+    // same managed key, so it must be recorded again (rotation and destroy
+    // read this ledger).
+    assert!(
+        thegn_core::managed_ssh::read("machine0", &account, name)
+            .unwrap()
+            .is_some(),
+        "the restored VM's managed SSH key must be recorded in custody"
+    );
+}

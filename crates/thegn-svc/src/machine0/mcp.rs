@@ -25,24 +25,60 @@ use thegn_core::mcp::protocol::JsonRpcResponse;
 use crate::provider::{CONTROL_TIMEOUT, transient_status};
 
 #[derive(Debug)]
-pub(super) struct DefiniteRefusal(String);
+pub(super) struct DefiniteRefusal {
+    message: String,
+    /// The refusal is a non-success HTTP status from the MCP transport itself.
+    transport: bool,
+}
 
 impl DefiniteRefusal {
     pub(super) fn new(message: String) -> Self {
-        Self(message)
+        Self {
+            message,
+            transport: false,
+        }
+    }
+
+    fn transport(message: String) -> Self {
+        Self {
+            message,
+            transport: true,
+        }
     }
 }
 
 impl std::fmt::Display for DefiniteRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 
 impl std::error::Error for DefiniteRefusal {}
 
+/// A non-refusal (5xx, 408, 429) HTTP status from the MCP transport.
+#[derive(Debug)]
+struct TransportStatus(String);
+
+impl std::fmt::Display for TransportStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TransportStatus {}
+
 pub(super) fn is_definite_refusal(error: &anyhow::Error) -> bool {
     error.downcast_ref::<DefiniteRefusal>().is_some()
+}
+
+/// Whether the error is a non-success HTTP status of the MCP endpoint itself
+/// (for example a 404 for an expired session or a wrong endpoint path). Such a
+/// status says nothing about whether the named VM exists.
+pub(super) fn is_transport_status(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<TransportStatus>().is_some()
+        || error
+            .downcast_ref::<DefiniteRefusal>()
+            .is_some_and(|refusal| refusal.transport)
 }
 
 fn definite_refusal_status(status: reqwest::StatusCode) -> bool {
@@ -300,9 +336,9 @@ impl Mcp0Client {
                             continue;
                         }
                         if definite_refusal_status(status) {
-                            return Err(DefiniteRefusal::new(last).into());
+                            return Err(DefiniteRefusal::transport(last).into());
                         }
-                        return Err(anyhow!(last));
+                        return Err(TransportStatus(last).into());
                     }
                     let text =
                         crate::provider::response_text(resp, "machine0", &format!("mcp {name}"))
@@ -487,11 +523,11 @@ fn first_text_content(result: &Value) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn fault_server(
+    pub(in crate::machine0) async fn fault_server(
         reply: impl Fn(&str) -> Vec<u8> + Send + 'static,
     ) -> (String, tokio::task::JoinHandle<usize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
