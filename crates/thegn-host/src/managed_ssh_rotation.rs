@@ -2267,7 +2267,10 @@ mod tests {
             },
         );
         let joined = argv.join(" ");
-        assert!(joined.contains("-i /state/key.next"), "{joined}");
+        assert!(
+            joined.contains("IdentityFile=\"/state/key.next\""),
+            "{joined}"
+        );
         assert!(joined.contains("IdentitiesOnly=yes"), "{joined}");
         assert!(joined.contains("ControlMaster=no"), "{joined}");
         assert!(joined.contains("ControlPath=none"), "{joined}");

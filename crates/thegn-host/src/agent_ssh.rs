@@ -380,8 +380,8 @@ fn sprite_ssh_argv_inner(
     v.extend([
         "-o".into(),
         "LogLevel=ERROR".into(),
-        "-i".into(),
-        ssh_token_escape(&key.to_string_lossy()),
+        "-o".into(),
+        format!("IdentityFile=\"{}\"", ssh_token_escape(&key.to_string_lossy())),
         "-p".into(),
         SPRITE_SSHD_PORT.to_string(),
         format!("{user}@sprite"),
@@ -392,8 +392,8 @@ fn sprite_ssh_argv_inner(
 }
 
 /// Escape `%` for ssh's token expansion. ssh expands `%h`/`%p`/`%r`/… in
-/// `ProxyCommand` and in identity file paths (`-i`), and aborts on an unknown
-/// token, so a literal `%` in a worktree or state path must be doubled.
+/// `ProxyCommand` and identity file paths, and aborts on an unknown token, so
+/// a literal `%` in a worktree or state path must be doubled.
 fn ssh_token_escape(value: &str) -> String {
     value.replace('%', "%%")
 }
@@ -412,11 +412,8 @@ mod tests {
         assert!(script.contains("sprite_sshd\"_config"), "{script}");
     }
 
-    #[cfg(unix)]
     #[test]
-    #[expect(clippy::disallowed_methods)]
     fn sshd_start_script_starts_sshd_when_none_is_running() {
-        use std::os::unix::fs::PermissionsExt;
         let has_pgrep = std::process::Command::new("sh")
             .args(["-c", "command -v pgrep"])
             .output()
@@ -434,11 +431,14 @@ mod tests {
             format!("#!/bin/sh\nprintf '%s' \"$2\" > '{}'\n", marker.display()),
         )
         .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:/usr/bin:/bin", bin.display());
+        if !thegn_core::testenv::set_executable(&fake).unwrap() {
+            return;
+        }
+        let mut path = bin.as_os_str().to_owned();
+        path.push(":/usr/bin:/bin");
         let status = std::process::Command::new("/bin/sh")
             .args(["-c", &sprite_sshd_start_script()])
-            .env("HOME", home.path())
+            .envs(thegn_core::testenv::state_env_all(home.path()))
             .env("PATH", path)
             .status()
             .unwrap();
@@ -451,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn sprite_ssh_argv_escapes_percent_for_ssh_token_expansion() {
+    fn sprite_ssh_argv_escapes_proxy_and_selects_percent_path_identity() {
         // ssh would expand `%h` to the target host and abort on `%-`.
         let argv = sprite_ssh_argv(
             "/usr/bin/thegn",
@@ -465,14 +465,46 @@ mod tests {
             .find(|arg| arg.starts_with("ProxyCommand="))
             .expect("ProxyCommand option");
         assert!(proxy.contains("/home/me/50%%-off/%%h"), "{proxy}");
-        let key = argv
-            .iter()
-            .position(|arg| arg == "-i")
-            .map(|i| &argv[i + 1])
-            .expect("-i argument");
-        assert_eq!(key, "/state/100%%/sprite_ed25519");
+        let identity = argv
+            .windows(2)
+            .find(|pair| pair[0] == "-o" && pair[1].starts_with("IdentityFile="))
+            .map(|pair| &pair[1])
+            .expect("IdentityFile option");
+        assert_eq!(identity, "IdentityFile=\"/state/100%%/sprite_ed25519\"");
         // The remote command is not token-expanded: it stays literal.
         assert!(!argv.last().unwrap().contains("%%"));
+    }
+
+    #[test]
+    fn openssh_selects_identity_file_under_percent_path() {
+        let Ok(home) = tempfile::tempdir() else {
+            return;
+        };
+        let key = home.path().join("100%").join("sprite_ed25519");
+        std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+        std::fs::write(&key, "fixture key").unwrap();
+        let identity = format!(
+            "IdentityFile=\"{}\"",
+            ssh_token_escape(&key.display().to_string())
+        );
+        let output = std::process::Command::new("ssh")
+            .args(["-G", "-F", "/dev/null", "-o", &identity, "sprite@sprite"])
+            .output();
+        let Ok(output) = output else {
+            return;
+        };
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == format!("identityfile {}", key.display())),
+            "OpenSSH did not select the existing identity path: {stdout}"
+        );
     }
 
     #[test]

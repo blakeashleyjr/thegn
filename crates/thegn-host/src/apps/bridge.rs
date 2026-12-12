@@ -162,13 +162,14 @@ pub fn blit(surface: &mut Surface, buf: &Buffer, rect: Rect) {
             if sym.is_empty() {
                 continue;
             }
-            let width = unicode_width::UnicodeWidthStr::width(sym).max(1);
-            if col + width > cols {
+            let source_width = unicode_width::UnicodeWidthStr::width(sym).max(1);
+            let paint_width = termwiz::cell::grapheme_column_width(sym, None).max(1);
+            if col + source_width > cols || col + paint_width > cols {
                 // A wide glyph clipped by the rect edge would spill into the
                 // chrome beside it; paint a blank in its visible column instead.
                 sym = " ";
             } else {
-                covered = width - 1;
+                covered = source_width - 1;
             }
             let style = CellStyle::of(cell);
             if current != Some(style) || !row_started {
@@ -178,6 +179,9 @@ pub fn blit(surface: &mut Surface, buf: &Buffer, rect: Rect) {
                 row_started = true;
             }
             run.push_str(sym);
+            if sym != " " && source_width > paint_width {
+                run.push_str(&" ".repeat(source_width - paint_width));
+            }
         }
     }
     flush_run(surface, &mut run);
@@ -291,6 +295,28 @@ mod tests {
         let row = row_symbols(&mut surface, 0);
         assert_eq!(&row[..3], ["a", "b", " "], "row: {row:?}");
         assert_eq!(row[3], "#", "chrome column was overwritten: {row:?}");
+    }
+
+    #[test]
+    fn blit_preserves_source_column_when_termwiz_paints_a_narrower_grapheme() {
+        let mut buf = Buffer::empty(RRect::new(0, 0, 4, 1));
+        buf.set_string(0, 0, "\u{201c}\u{fe01}xy", Style::default());
+        let mut surface = Surface::new(6, 1);
+        blit(
+            &mut surface,
+            &buf,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 4,
+                rows: 1,
+            },
+        );
+        let row = row_symbols(&mut surface, 0);
+        assert_eq!(row[0], "\u{201c}\u{fe01}");
+        assert_eq!(row[1], " ", "source column was not preserved: {row:?}");
+        assert_eq!(row[2], "x", "following glyph shifted: {row:?}");
+        assert_eq!(row[3], "y", "following glyph shifted: {row:?}");
     }
 
     #[test]
