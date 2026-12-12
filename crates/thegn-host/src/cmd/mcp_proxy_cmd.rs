@@ -7,7 +7,7 @@
 //! in `thegn_core` (unit-tested).
 
 use std::io::BufRead;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
@@ -17,10 +17,30 @@ use thegn_core::outln;
 
 use super::mcp::{PresetAction, SecretAction};
 
-/// The command an agent runs for the proxy — the current executable's path (so
-/// a wired agent finds thegn even without it on PATH), falling back to `thegn`.
+/// The command an agent runs for the proxy. Prefer an installed copy on PATH;
+/// never persist a worktree build artifact, which can be replaced or removed.
 fn proxy_command() -> String {
-    thegn_core::util::self_exe_str()
+    installed_thegn_command(
+        std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>()),
+    )
+}
+
+fn installed_thegn_command(paths: impl IntoIterator<Item = PathBuf>) -> String {
+    paths
+        .into_iter()
+        .map(|dir| dir.join("thegn"))
+        .filter(|path| path.is_file())
+        .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
+        .find(|path| !is_build_tree_path(path))
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "thegn".to_string())
+}
+
+fn is_build_tree_path(path: &Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str() == std::ffi::OsStr::new("target"))
 }
 
 /// The `emit --proxy` block: the secret-free proxy entry, in the same
@@ -683,6 +703,29 @@ mod wire_tests {
 
     fn no_env(_: &str) -> Option<String> {
         None
+    }
+
+    #[test]
+    fn wire_command_skips_build_tree_binaries_and_falls_back_to_path_lookup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let build = tmp.path().join("worktree/target/release");
+        let installed = tmp.path().join("home/user/.local/bin");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(build.join("thegn"), "build").unwrap();
+        std::fs::write(installed.join("thegn"), "installed").unwrap();
+        assert_eq!(
+            installed_thegn_command([build.clone(), installed.clone()]),
+            std::fs::canonicalize(installed.join("thegn"))
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        );
+        assert_eq!(
+            installed_thegn_command([build]),
+            "thegn",
+            "fallback is resolved by the agent's PATH at launch"
+        );
     }
 
     #[test]

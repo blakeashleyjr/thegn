@@ -45,7 +45,10 @@ into an agent's settings. Each is marked as thegn's, running the command again
 changes nothing, and `thegn mcp wire --remove` takes exactly those entries out
 again. An entry with the same name that you wrote yourself is never changed or
 removed, and a settings file thegn cannot parse is left alone. Wire one agent
-with `--agent <kind>`.
+with `--agent <kind>`. Wiring uses an installed `thegn` found on `PATH`, or the
+bare command `thegn` for launch-time lookup; it never stores a worktree
+`target/` path. `thegn doctor` reports missing MCP commands, build-tree paths,
+and older thegn binaries.
 
 The same command also writes lifecycle hooks, so the [[sidebar]] and attention
 queue hear from the agent itself instead of guessing: Claude gets a `Stop` and

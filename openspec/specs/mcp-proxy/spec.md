@@ -165,6 +165,34 @@ is the source of truth for which agents are wired by default.
   `thegn mcp wire --remove` runs
 - **THEN** only thegn-marked entries are removed
 
+### Requirement: Wired MCP entries resolve an installed thegn binary
+
+`thegn mcp wire` SHALL write an installed `thegn` executable found on
+`PATH`, or the bare command `thegn` for launch-time `PATH` resolution. It MUST
+NEVER persist an executable path inside a build tree such as `target/`.
+`thegn doctor` SHALL report configured MCP commands that are missing, point
+inside a build tree, or name a `thegn` binary older than the running version.
+
+#### Scenario: A development invocation wires the installed binary
+
+- **WHEN** `thegn mcp wire` runs from a worktree while an installed `thegn`
+  executable is available on `PATH`
+- **THEN** its settings contain the installed executable path and no path
+  inside the worktree's `target/` directory
+
+#### Scenario: No installed executable is available
+
+- **WHEN** `thegn mcp wire` runs and `PATH` has no thegn executable outside a
+  build tree
+- **THEN** its settings contain the bare command `thegn` for launch-time
+  resolution, never a build-tree path
+
+#### Scenario: Doctor identifies stale MCP executables
+
+- **WHEN** `thegn doctor` inspects configured MCP commands
+- **THEN** it reports missing commands, build-tree paths, and older `thegn`
+  versions with a diagnostic for each affected entry
+
 ### Requirement: Upstreams partition by workspace or worktree
 
 `[mcp_servers.<name>.proxy] scope = "global"|"workspace"|"worktree"` (default

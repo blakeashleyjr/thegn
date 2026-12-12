@@ -7995,8 +7995,12 @@ fn mcp_servers_report(cfg: &Config) {
         return;
     }
     for (name, srv) in &cfg.mcp_servers {
-        let cmd = thegn_core::mcp::config::launch_argv(srv).join(" ");
+        let argv = thegn_core::mcp::config::launch_argv(srv);
+        let cmd = argv.join(" ");
         outln!("  {name:<12} {cmd}");
+        if let Some(status) = mcp_binary_status(argv.first().map(String::as_str)) {
+            outln!("               binary: {status}");
+        }
         if srv.grants.is_empty() {
             outln!("               grants: none (acquisition refused)");
         } else {
@@ -8018,6 +8022,7 @@ fn mcp_servers_json(cfg: &Config) -> serde_json::Value {
             serde_json::json!({
                 "name": name,
                 "command": thegn_core::mcp::config::launch_argv(srv),
+                "binary_status": mcp_binary_status(srv.command.first().map(String::as_str)),
                 "grants": srv.grants.iter().map(|g| serde_json::json!({
                     "kind": g.kind, "scope": g.scope,
                 })).collect::<Vec<_>>(),
@@ -8025,6 +8030,136 @@ fn mcp_servers_json(cfg: &Config) -> serde_json::Value {
         })
         .collect();
     serde_json::Value::Array(servers)
+}
+
+/// Inspect a configured MCP executable without starting the MCP server. Only
+/// a binary named `thegn` receives a `--version` probe; other MCP commands are
+/// checked for presence and build-tree paths only.
+fn mcp_binary_status(command: Option<&str>) -> Option<String> {
+    let Some(command) = command else {
+        return Some("missing (no command configured)".to_string());
+    };
+    let path = if command.contains('/') || command.contains('\\') {
+        std::path::PathBuf::from(command)
+    } else {
+        let Some(path) = thegn_core::util::which_path(command) else {
+            return Some(format!("missing ({command} is not on PATH)"));
+        };
+        std::path::PathBuf::from(path)
+    };
+    if !path.is_file() {
+        return Some(format!("missing ({})", path.display()));
+    }
+    if path
+        .components()
+        .any(|part| part.as_os_str() == std::ffi::OsStr::new("target"))
+    {
+        return Some(format!("inside build tree ({})", path.display()));
+    }
+    if path
+        .file_name()
+        .is_some_and(|name| name == std::ffi::OsStr::new("thegn"))
+    {
+        let version = std::process::Command::new(&path)
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|out| {
+                out.split_whitespace()
+                    .find(|word| word.chars().next().is_some_and(|ch| ch.is_ascii_digit()))
+                    .map(str::to_owned)
+            });
+        if let Some(found) = version
+            && version_is_older(&found, env!("CARGO_PKG_VERSION"))
+        {
+            return Some(format!(
+                "older than running thegn ({found} < {})",
+                env!("CARGO_PKG_VERSION")
+            ));
+        }
+    }
+    None
+}
+
+/// Compare the numeric and prerelease parts of the SemVer versions thegn
+/// prints. Build metadata does not affect precedence.
+fn version_is_older(found: &str, running: &str) -> bool {
+    fn parse(version: &str) -> Option<(Vec<u64>, Option<Vec<String>>)> {
+        let version = version.split('+').next()?;
+        let (core, prerelease) = version
+            .split_once('-')
+            .map_or((version, None), |(core, pre)| (core, Some(pre)));
+        let core = core
+            .split('.')
+            .map(str::parse::<u64>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let prerelease = prerelease.map(|pre| pre.split('.').map(str::to_owned).collect());
+        Some((core, prerelease))
+    }
+    fn prerelease_is_older(found: &[String], running: &[String]) -> bool {
+        for (found_part, running_part) in found.iter().zip(running) {
+            match (found_part.parse::<u64>(), running_part.parse::<u64>()) {
+                (Ok(found), Ok(running)) if found != running => return found < running,
+                (Ok(_), Err(_)) => return true,
+                (Err(_), Ok(_)) => return false,
+                (Err(_), Err(_)) if found_part != running_part => {
+                    return found_part < running_part;
+                }
+                _ => {}
+            }
+        }
+        found.len() < running.len()
+    }
+    let (Some((found_core, found_pre)), Some((running_core, running_pre))) =
+        (parse(found), parse(running))
+    else {
+        return false;
+    };
+    if found_core != running_core {
+        return found_core < running_core;
+    }
+    match (found_pre, running_pre) {
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (Some(found), Some(running)) => prerelease_is_older(&found, &running),
+        (None, None) => false,
+    }
+}
+
+#[cfg(test)]
+mod mcp_binary_status_tests {
+    use super::{mcp_binary_status, version_is_older};
+
+    #[test]
+    fn version_check_detects_older_thegn_builds() {
+        assert!(version_is_older("0.1.0-alpha.156", "0.1.0-alpha.159"));
+        assert!(version_is_older("0.1.0-alpha.9", "0.1.0-alpha.10"));
+        assert!(version_is_older("0.1.0-alpha.159", "0.1.0"));
+        assert!(!version_is_older("0.1.0", "0.1.0-alpha.159"));
+        assert!(!version_is_older("0.1.0-alpha.159", "0.1.0-alpha.159"));
+    }
+
+    #[test]
+    fn doctor_flags_mcp_binary_paths_inside_build_trees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let binary = tmp.path().join("repo/target/release/thegn");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, "binary fixture").unwrap();
+
+        let status = mcp_binary_status(binary.to_str());
+        assert!(status.is_some_and(|status| status.contains("inside build tree")));
+    }
+
+    #[test]
+    fn doctor_flags_missing_mcp_binary_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let binary = tmp.path().join("missing/thegn");
+
+        let status = mcp_binary_status(binary.to_str());
+        assert!(status.is_some_and(|status| status.contains("missing")));
+    }
 }
 
 /// The label for a registry entry's key origin.
