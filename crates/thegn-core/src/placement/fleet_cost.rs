@@ -404,12 +404,15 @@ pub fn join(inventory: Vec<EnvInventory>, recorded: Vec<RecordedSandbox>) -> Fle
 }
 
 /// Whether a provider state means the sandbox is not currently burning
-/// compute (storage may still bill).
+/// compute (storage may still bill). Vercel's `failed` and `aborted` are
+/// ended sessions its provider treats like `stopped`.
 pub fn is_stopped_state(state: Option<&str>) -> bool {
     state.is_some_and(|s| {
         matches!(
             s.trim().to_ascii_lowercase().as_str(),
             "stopped"
+                | "failed"
+                | "aborted"
                 | "stopping"
                 | "suspended"
                 | "destroyed"
@@ -1171,6 +1174,53 @@ mod tests {
         assert!(is_stopped_state(Some("COLD")));
         assert!(!is_stopped_state(Some("started")));
         assert!(!is_stopped_state(None));
+    }
+
+    /// Vercel reports an ended sandbox as `failed` or `aborted` (the provider
+    /// treats both like `stopped` and must resume them); neither burns.
+    #[test]
+    fn vercel_failed_and_aborted_sandboxes_do_not_burn() {
+        assert!(is_stopped_state(Some("failed")));
+        assert!(is_stopped_state(Some("Aborted")));
+        let view = FleetView {
+            rows: ["failed", "aborted"]
+                .into_iter()
+                .map(|state| FleetRow {
+                    provider: "vercel".into(),
+                    id: state.into(),
+                    size: Some("4vcpu".into()),
+                    state: Some(state.into()),
+                    ..FleetRow::default()
+                })
+                .collect(),
+            ..FleetView::default()
+        };
+        let cost = fleet_cost(&view, BUNDLED_PRICES, &BTreeMap::new(), 3_600_000);
+        assert!(close(cost.total_hourly, 0.0), "{}", cost.total_hourly);
+        let caps = budgets(&[("vercel", 0.0, 0.5)]);
+        assert_eq!(admit_new(&cost, "vercel", &caps), Ok(()));
+    }
+
+    /// A provider-reported creation time far in the past must not overflow
+    /// the age subtraction (a debug panic, a negative cost in release).
+    #[test]
+    fn accrual_from_an_absurd_creation_time_neither_panics_nor_goes_negative() {
+        let now = ms("2026-11-15T12:00:00Z");
+        let accrued = accrued_usd(1.0, i64::MIN + 1, now);
+        assert!(accrued.is_finite() && accrued > 0.0, "{accrued}");
+        let view = FleetView {
+            rows: vec![FleetRow {
+                provider: "p".into(),
+                id: "ancient".into(),
+                size: Some("s".into()),
+                created_ms: Some(i64::MIN),
+                ..FleetRow::default()
+            }],
+            ..FleetView::default()
+        };
+        let cost = fleet_cost(&view, TABLE, &BTreeMap::new(), now);
+        assert!(cost.per_row[0].accrued_usd.is_some_and(|v| v > 0.0));
+        assert!(close(cost.today, 12.0));
     }
 
     #[test]
