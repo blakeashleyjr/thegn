@@ -295,11 +295,13 @@ THREAD_GROWTH_CEILING="$(perf_thread_growth_ceiling "$SCENARIO" \
 SPAWN_ENABLED=0
 SPAWN_JSON="null"
 SPAWN_FAIL=0
+SPAWN_IDLE_GATE=0
 if [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
   SPAWN_ENABLED=1
-elif [ "$SCENARIO" = idle ] && [ "$WINDOW_MS" -ge 300000 ]; then
+elif [ "$SCENARIO" = idle ] && [ "$WINDOW_MS" -eq 300000 ]; then
   SPAWN_ENABLED=1
 fi
+if [ "$SCENARIO" = idle ] && [ "$WINDOW_MS" -eq 300000 ]; then SPAWN_IDLE_GATE=1; fi
 if [ "$SPAWN_ENABLED" = 1 ]; then
   case "$SAMPLER" in
   top)
@@ -316,6 +318,12 @@ if [ "$SPAWN_ENABLED" = 1 ]; then
     STRACE_BIN="$(command -v strace)"
     ;;
   esac
+fi
+if [ "$SAMPLER" = top ] && [ "$SPAWN_ENABLED" = 1 ] && [ "$SPAWN_IDLE_GATE" != 1 ]; then
+  # Endpoint Security collection belongs to the native five-minute idle gate.
+  # Short Darwin soak runs keep their CPU/resource measurements independent.
+  SPAWN_JSON='{"status":"not_measured","method":"eslogger","count":null,"ceiling":0,"offenders":[]}'
+  SPAWN_ENABLED=0
 fi
 
 # `soak` is `steady-workload` given room to accumulate: the resource counters are
@@ -970,13 +978,20 @@ if [ "$SAMPLER" = proc ]; then
       echo 'FAIL: spawn-rate UI strace exited before the idle window' >&2
       SPAWN_FAIL=1
     fi
-    if [ "$SCENARIO" = soak-daemon ] && ! proc_running "${DAEMON_LAUNCHER:-0}"; then
+    if { [ "$SCENARIO" = soak-daemon ] || [ "$SAMPLE_DAEMON" = 1 ]; } && ! proc_running "${DAEMON_LAUNCHER:-0}"; then
       echo 'FAIL: spawn-rate daemon strace exited before the idle window' >&2
+      SPAWN_FAIL=1
+    fi
+    if { [ "$SCENARIO" = soak-daemon ] || [ "$SAMPLE_DAEMON" = 1 ]; } && {
+      [ -z "${DPID:-}" ] || ! proc_running "$DPID";
+    }; then
+      echo 'FAIL: requested daemon root missing at the spawn window boundary' >&2
       SPAWN_FAIL=1
     fi
   fi
   # Start the measured interval only after setup. Both CPU and RSS use the same
   # monotonic end deadline, so reader latency cannot extend the RSS window.
+  MEASURE_START="$(perf_monotonic_seconds)"
   J0="$(perf_proc_jiffies "$PID")" || {
     echo 'FAIL: could not read thegn CPU counter at the sample start' >&2
     SAMPLE_ERROR="linux_cpu_start_sample_missing"
@@ -987,7 +1002,6 @@ if [ "$SAMPLER" = proc ]; then
     DRSS0="$(proc_rss_kb "$DPID")"
   fi
   if [ "$SPAWN_ENABLED" = 1 ]; then SPAWN_START_EPOCH="$(date +%s.%N)"; fi
-  MEASURE_START="$(perf_monotonic_seconds)"
   MEASURE_END="$(awk -v start="$MEASURE_START" -v seconds="$WINDOW_S" 'BEGIN { printf "%.9f", start+seconds }')"
   perf_rss_sample_until "$PID" "$MEASURE_END" "$PERF_TMP/rss.host.peak" &
   RSS_HOST_JOB=$!
@@ -1007,7 +1021,7 @@ if [ "$SAMPLER" = proc ]; then
     echo 'FAIL: could not read thegn CPU counter at the sample end' >&2
     SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}linux_cpu_end_sample_missing"
   }
-  MEASURE_STOP="$MEASURE_END"
+  MEASURE_STOP="$(perf_monotonic_seconds)"
   RSS1="$(proc_rss_kb "$PID")"
   if [ -n "${DPID:-}" ] && [ -d "/proc/$DPID" ]; then
     DRSS1="$(proc_rss_kb "$DPID")"
@@ -1034,8 +1048,14 @@ if [ "$SAMPLER" = proc ]; then
       echo 'FAIL: spawn-rate UI strace exited before the idle window ended' >&2
       SPAWN_FAIL=1
     fi
-    if [ "$SCENARIO" = soak-daemon ] && ! proc_running "${DAEMON_LAUNCHER:-0}"; then
+    if { [ "$SCENARIO" = soak-daemon ] || [ "$SAMPLE_DAEMON" = 1 ]; } && ! proc_running "${DAEMON_LAUNCHER:-0}"; then
       echo 'FAIL: spawn-rate daemon strace exited before the idle window ended' >&2
+      SPAWN_FAIL=1
+    fi
+    if { [ "$SCENARIO" = soak-daemon ] || [ "$SAMPLE_DAEMON" = 1 ]; } && {
+      [ -z "${DPID:-}" ] || ! proc_running "$DPID";
+    }; then
+      echo 'FAIL: requested daemon root exited before the spawn window ended' >&2
       SPAWN_FAIL=1
     fi
   fi
@@ -1138,7 +1158,7 @@ else
   #
   # /usr/bin/top explicitly: nix profiles on macOS can shadow `top` with procps'
   # Linux build, which has neither `-l` nor these `-stats`.
-  sleep "$(awk "BEGIN{print $SETTLE_MS/1000}")"
+  if [ "$SPAWN_ENABLED" != 1 ]; then sleep "$(awk "BEGIN{print $SETTLE_MS/1000}")"; fi
   if [ -n "$WAKE_CEILING" ] && [ -f "$LOG_FILE" ]; then
     PERF_LOG_LINE_START="$(wc -l <"$LOG_FILE")"
   fi
@@ -1150,9 +1170,11 @@ else
   if [ "$SPAWN_ENABLED" = 1 ]; then
     DARWIN_SPAWN_FILE="$PERF_TMP/darwin-spawns.jsonl"
     DARWIN_SPAWN_READY="$PERF_TMP/darwin-spawns.ready"
+    set +m
     python3 "$HERE/lib/darwin-spawn.py" capture --output "$DARWIN_SPAWN_FILE" \
       --ready "$DARWIN_SPAWN_READY" >"$PERF_TMP/darwin-spawn.out" 2>"$PERF_TMP/darwin-spawn.err" &
     DARWIN_SPAWN_JOB=$!
+    perf_register_collector "$DARWIN_SPAWN_JOB"
     for _ in $(seq 1 30); do
       [ -f "$DARWIN_SPAWN_READY" ] && break
       if ! kill -0 "$DARWIN_SPAWN_JOB" 2>/dev/null; then break; fi
@@ -1164,6 +1186,31 @@ else
       SPAWN_JSON='{"status":"failed","method":"eslogger","count":null,"ceiling":0,"offenders":[],"error":"collector unavailable"}'
       SPAWN_ERROR="$(cat "$PERF_TMP/darwin-spawn.err")"
       echo "FAIL: Darwin spawn collector unavailable: ${SPAWN_ERROR:-startup timeout}" >&2
+    fi
+  fi
+  # Keep Darwin's collector alive through settle so pre-existing descendant
+  # lineage can be reconstructed before the measured window opens.
+  if [ "$SPAWN_ENABLED" = 1 ]; then sleep "$(awk "BEGIN{print $SETTLE_MS/1000}")"; fi
+  if ! proc_running "$PID"; then
+    echo 'FAIL: Darwin host root missing at the spawn window boundary' >&2
+    SPAWN_FAIL=1
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_host_start_missing"
+  fi
+  if { [ "$SAMPLE_DAEMON" = 1 ] || [ "$SCENARIO" = soak-daemon ]; } && {
+    [ -z "${DAEMON_LAUNCHER:-}" ] || ! proc_running "$DAEMON_LAUNCHER";
+  }; then
+    echo 'FAIL: requested Darwin daemon root missing at the spawn window boundary' >&2
+    SPAWN_FAIL=1
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_daemon_start_missing"
+  fi
+  if [ "$SPAWN_ENABLED" = 1 ]; then
+    DARWIN_SEED_ARGS=(--host-pid "$PID")
+    [ -z "${DAEMON_LAUNCHER:-}" ] || DARWIN_SEED_ARGS+=(--daemon-pid "$DAEMON_LAUNCHER")
+    if ! python3 "$HERE/lib/darwin-spawn.py" seed "${DARWIN_SEED_ARGS[@]}" \
+      >"$PERF_TMP/darwin-spawn-seed.json" 2>"$PERF_TMP/darwin-spawn-seed.err"; then
+      echo "FAIL: could not seed Darwin descendant lineage: $(cat "$PERF_TMP/darwin-spawn-seed.err")" >&2
+      SPAWN_FAIL=1
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_ancestry_seed_missing"
     fi
   fi
   MEASURE_START="$(perf_monotonic_seconds)"
@@ -1189,7 +1236,7 @@ else
     fi
   fi
   CORES_TOTAL="$(perf_darwin_cores "$PID" "$TOP_INTERVAL")" || CORES_TOTAL=""
-  MEASURE_STOP="$MEASURE_END"
+  MEASURE_STOP="$(perf_monotonic_seconds)"
   if [ -n "${DARWIN_SPAWN_JOB:-}" ]; then
     kill -TERM "$DARWIN_SPAWN_JOB" 2>/dev/null || true
     if ! wait "$DARWIN_SPAWN_JOB"; then
@@ -1200,21 +1247,24 @@ else
       echo "FAIL: Darwin spawn collector failed: ${SPAWN_ERROR:-unknown collector failure}" >&2
     elif [ -f "$DARWIN_SPAWN_READY" ]; then
       DARWIN_SPAWN_ARGS=(--input "$DARWIN_SPAWN_FILE" --start "$MEASURE_START" \
-        --end "$MEASURE_STOP" --host-pid "$PID")
+        --end "$MEASURE_END" --host-pid "$PID" --seed-pids "$PERF_TMP/darwin-spawn-seed.json")
       if [ -n "${DAEMON_LAUNCHER:-}" ]; then
         DARWIN_SPAWN_ARGS+=(--daemon-pid "$DAEMON_LAUNCHER")
       fi
+      DARWIN_SPAWN_ARGS+=(--window-seconds 60)
+      DARWIN_SUMMARY_STATUS=0
       DARWIN_SPAWN_RESULT="$(python3 "$HERE/lib/darwin-spawn.py" summarize \
-        "${DARWIN_SPAWN_ARGS[@]}" 2>"$PERF_TMP/darwin-spawn-summary.err")" || {
-          SPAWN_FAIL=1
-          SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_spawn_evidence_invalid"
-          SPAWN_JSON='{"status":"failed","method":"eslogger","count":null,"ceiling":0,"offenders":[],"error":"invalid collector evidence"}'
-          echo "FAIL: Darwin spawn evidence invalid: $(cat "$PERF_TMP/darwin-spawn-summary.err")" >&2
-        }
+        "${DARWIN_SPAWN_ARGS[@]}" 2>"$PERF_TMP/darwin-spawn-summary.err")" || DARWIN_SUMMARY_STATUS=$?
+      if [ -z "$DARWIN_SPAWN_RESULT" ] || [ "$DARWIN_SUMMARY_STATUS" -gt 2 ]; then
+        SPAWN_FAIL=1
+        SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_spawn_evidence_invalid"
+        SPAWN_JSON='{"status":"failed","method":"eslogger","count":null,"ceiling":0,"offenders":[],"error":"invalid collector evidence"}'
+        echo "FAIL: Darwin spawn evidence invalid: $(cat "$PERF_TMP/darwin-spawn-summary.err")" >&2
+      fi
       if [ -n "${DARWIN_SPAWN_RESULT:-}" ]; then
-        SPAWN_JSON="$(python3 -c 'import json,sys; d=json.load(sys.stdin); counts=d["host"]+d["daemon"]; print(json.dumps({"status":"measured" if d["gate"] else "failed","method":"eslogger","count":sum(counts),"ceiling":0,"offenders":[],"per_minute":{"host":d["host"],"daemon":d["daemon"]},"gate":d["gate"]},separators=(",",":")))' <<<"$DARWIN_SPAWN_RESULT")"
+        SPAWN_JSON="$(python3 -c 'import json,sys; d=json.load(sys.stdin); counts=d["host"]+d["daemon"]; print(json.dumps({"status":d["status"],"method":"eslogger","count":sum(counts),"ceiling":0,"offenders":[],"per_minute":{"host":d["host"],"daemon":d["daemon"]},"gate":d["gate"]},separators=(",",":")))' <<<"$DARWIN_SPAWN_RESULT")"
         SPAWN_COUNT="$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["count"])')"
-        if [ "$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["gate"]).lower())')" != true ]; then
+        if [ "$DARWIN_SUMMARY_STATUS" != 0 ] || [ "$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["gate"]).lower())')" != true ]; then
           SPAWN_FAIL=1
           SPAWN_JSON="$(python3 -c 'import json,sys; d=json.load(sys.stdin); d["status"]="failed"; d["error"]="nonzero per-minute spawn count"; print(json.dumps(d,separators=(",",":")))' <<<"$SPAWN_JSON")"
           echo "FAIL: Darwin spawn_rate=$SPAWN_COUNT; every measured minute requires zero host and daemon spawns" >&2
@@ -1230,6 +1280,20 @@ else
     echo 'FAIL: Darwin CPU sampler did not observe thegn through the end of the sample window' >&2
     CORES_TOTAL="null"
     SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_cpu_end_sample_missing"
+  fi
+  if [ "$SPAWN_ENABLED" = 1 ]; then
+    if ! proc_running "$PID"; then
+      echo 'FAIL: Darwin host root did not survive the spawn window' >&2
+      SPAWN_FAIL=1
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_host_missing"
+    fi
+    if { [ "$SAMPLE_DAEMON" = 1 ] || [ "$SCENARIO" = soak-daemon ]; } && {
+      [ -z "${DAEMON_LAUNCHER:-}" ] || ! proc_running "$DAEMON_LAUNCHER";
+    }; then
+      echo 'FAIL: requested Darwin daemon root did not survive the spawn window' >&2
+      SPAWN_FAIL=1
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_daemon_missing"
+    fi
   fi
   if ! wait "$RSS_HOST_JOB" || [ ! -s "$PERF_TMP/rss.host.peak" ]; then
     echo 'FAIL: host RSS sampler did not produce an in-window sample' >&2
@@ -1356,18 +1420,26 @@ if [ "$SPAWN_ENABLED" = 1 ] && [ "$SAMPLER" = proc ]; then
     cp -r "$XDG_CONFIG_HOME" "$KEEP_DIR/config" 2>/dev/null || true                                                                                                                                            # best-effort: forensics only
     echo "kept spawn trace + full-argv grouping in $KEEP_DIR" >&2
   fi
-  if SPAWN_RESULT="$(python3 "$HERE/lib/spawn-trace.py" --pane-shell "$PERF_PANE_SHELL" "$SPAWN_START_EPOCH" "$SPAWN_END_EPOCH" "${TRACE_FILES[@]}" 2>"$PERF_TMP/spawn-trace.err")"; then
+  SPAWN_BUCKET_END="$SPAWN_END_EPOCH"
+  SPAWN_ARGS=()
+  if [ "$SPAWN_IDLE_GATE" = 1 ]; then
+    SPAWN_BUCKET_END="$(awk -v start="$SPAWN_START_EPOCH" 'BEGIN { printf "%.9f", start+300 }')"
+    SPAWN_ARGS+=(--five-minute-gate --include-pane-shell)
+  fi
+  SPAWN_ARGS+=(--pane-shell "$PERF_PANE_SHELL")
+  SPAWN_RESULT_STATUS=0
+  SPAWN_RESULT="$(python3 "$HERE/lib/spawn-trace.py" "${SPAWN_ARGS[@]}" "$SPAWN_START_EPOCH" "$SPAWN_BUCKET_END" "${TRACE_FILES[@]}" 2>"$PERF_TMP/spawn-trace.err")" || SPAWN_RESULT_STATUS=$?
+  if [ -n "$SPAWN_RESULT" ] && [ "$SPAWN_RESULT_STATUS" -le 2 ]; then
     SPAWN_JSON="${SPAWN_RESULT%\}} ,\"roots\":${#TRACE_FILES[@]}}"
     SPAWN_COUNT="$(printf '%s' "$SPAWN_RESULT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["count"])')"
-    if [ "$WINDOW_MS" -ge 300000 ]; then
-      SPAWN_JSON="$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); m=d.get("per_minute"); d["gate"]=isinstance(m,list) and len(m)==int(sys.argv[1]) and sum(m)==d["count"] and all(v==0 for v in m); print(json.dumps(d,separators=(",",":")))' "$((WINDOW_MS / 60000))")"
-      if [ "$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["gate"]).lower())')" != true ]; then
+    if [ "$SPAWN_IDLE_GATE" = 1 ]; then
+      if [ "$SPAWN_RESULT_STATUS" != 0 ]; then
         echo 'FAIL: Linux per-minute spawn evidence is incomplete or nonzero' >&2
         SPAWN_FAIL=1
         SPAWN_JSON="$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["status"]="failed"; d["error"]="incomplete or nonzero per-minute evidence"; print(json.dumps(d,separators=(",",":")))')"
       fi
     fi
-    if [ "$BUILD" != debug ] && [ "$SPAWN_COUNT" -gt "$SPAWN_RATE_CEILING" ]; then
+    if [ "$BUILD" != debug ] && [ "$SCENARIO" != idle ] && [ "$SPAWN_COUNT" -gt "$SPAWN_RATE_CEILING" ]; then
       echo "FAIL: spawn_rate=$SPAWN_COUNT exceeds fixed ceiling=$SPAWN_RATE_CEILING" >&2
       SPAWN_FAIL=1
       SPAWN_JSON="$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["status"]="failed"; d["error"]="ceiling exceeded"; print(json.dumps(d,separators=(",",":")))')"

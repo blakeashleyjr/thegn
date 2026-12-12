@@ -30,7 +30,9 @@ What is NOT thegn's spawn
     Using the clone/fork/vfork results we build a pid->parent map; an exec whose
     argv[0] is EXACTLY that marker path marks the root of a pane subtree, and
     every exec in the subtree is reported separately as `excluded` (informational,
-    never counted). Nothing else is ever excluded -- argv shape (`bash --version`,
+    never counted) for legacy reports. The five-minute idle gate passes
+    `--include-pane-shell` so newly launched pane shells count. Nothing else is
+    ever excluded -- argv shape (`bash --version`,
     `sh -s`, `sh script.sh`) proves nothing -- and with no `--pane-shell` given
     nothing is excluded at all. Residual limitation: a pane started as a
     non-shell command is counted (it is still a thegn spawn, and idle thegn does
@@ -265,8 +267,20 @@ def full_label(argv: list[str]) -> str:
     return normalise(" ".join([Path(argv[0]).name or argv[0], *argv[1:]]))
 
 
+def apply_five_minute_gate(result: dict) -> dict:
+    minutes = result.get("per_minute")
+    result["gate"] = (
+        isinstance(minutes, list) and len(minutes) == 5
+        and sum(minutes) == result.get("count")
+        and all(value == 0 for value in minutes)
+    )
+    result["status"] = "measured" if result["gate"] else "failed"
+    return result
+
+
 def parse_traces(
-    paths: list[Path], start: float, end: float, pane_shell: str | None = None, full_argv: bool = False
+    paths: list[Path], start: float, end: float, pane_shell: str | None = None,
+    full_argv: bool = False, include_pane_shell: bool = False
 ) -> dict:
     counted = Counter()
     excluded = Counter()
@@ -302,7 +316,8 @@ def parse_traces(
 
         for stamp, pid, argv in spawns:
             skip = in_pane(pid)
-            if not skip and pane_shell is not None and argv[0] == pane_shell and parent.get(pid):
+            if (not include_pane_shell and not skip and pane_shell is not None and
+                    argv[0] == pane_shell and parent.get(pid)):
                 panes.add(pid)
                 skip = True
             if start <= stamp < end:
@@ -363,6 +378,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
 def self_test() -> None:
+    import subprocess
     import tempfile
 
     cases = 0
@@ -526,6 +542,45 @@ def self_test() -> None:
         # with no marker given, nothing is ever excluded
         assert parse_traces([trace], 2.0, 9.0)["count"] == 3
         cases += 1
+        # The five-minute idle gate counts pane shells launched during the
+        # measured window; legacy soak parsing keeps its pane-subtree exclusion.
+        trace.write_text(
+            '100 101.0 clone(child_stack=NULL) = 101\n'
+            f'101 101.1 execve("{marker}", ["{marker}"], 0x1) = 0\n',
+            encoding="utf-8",
+        )
+        legacy = parse_traces([trace], 100.0, 400.0, pane_shell=marker)
+        gated = parse_traces([trace], 100.0, 400.0, pane_shell=marker,
+                             include_pane_shell=True)
+        assert legacy["count"] == 0 and gated["count"] == 1, (legacy, gated)
+        assert gated["per_minute"] == [1, 0, 0, 0, 0], gated
+        assert apply_five_minute_gate(parse_traces([trace], 100.0, 400.0,
+                                                   pane_shell=marker,
+                                                   include_pane_shell=True))["status"] == "failed"
+        trace.write_text('100 90.0 execve("/bin/true", ["true"], 0x1) = 0\n',
+                         encoding="utf-8")
+        quiet = apply_five_minute_gate(parse_traces([trace], 100.0, 400.0))
+        assert quiet["status"] == "measured" and quiet["per_minute"] == [0] * 5
+        missing = dict(quiet)
+        missing.pop("per_minute")
+        assert apply_five_minute_gate(missing)["status"] == "failed"
+        cli = [sys.executable, str(Path(__file__).resolve()), "--five-minute-gate",
+               "--include-pane-shell", "--pane-shell", marker, "100", "400"]
+        quiet_trace = directory / "quiet"
+        quiet_trace.write_text('90 1.0 execve("/bin/true", ["true"], 0x1) = 0\n',
+                               encoding="utf-8")
+        passed = subprocess.run([*cli, str(quiet_trace)], capture_output=True,
+                                text=True, check=False)
+        assert passed.returncode == 0 and json.loads(passed.stdout)["status"] == "measured"
+        failed = subprocess.run([*cli, str(trace)], capture_output=True,
+                                text=True, check=False)
+        assert failed.returncode == 2 and json.loads(failed.stdout)["status"] == "failed"
+        unavailable = directory / "unavailable"
+        unavailable.write_text("", encoding="utf-8")
+        missing_evidence = subprocess.run([*cli, str(unavailable)], capture_output=True,
+                                          text=True, check=False)
+        assert missing_evidence.returncode != 0 and not missing_evidence.stdout
+        cases += 1
         # window boundary
         trace.write_text('90 19.999999 execve("/bin/true", ["true"], 0x1) = 0\n', encoding="utf-8")
         assert parse_traces([trace], 20.0, 30.0)["count"] == 0
@@ -577,18 +632,33 @@ def main() -> int:
         return 0
     pane_shell = None
     full_argv = False
+    include_pane_shell = False
+    five_minute_gate = False
     if args[:1] == ["--full-argv"]:
         full_argv, args = True, args[1:]
-    if len(args) >= 2 and args[0] == "--pane-shell":
-        pane_shell, args = args[1], args[2:]
+    while args[:1] in (["--include-pane-shell"], ["--pane-shell"],
+                       ["--five-minute-gate"]):
+        if args[0] == "--include-pane-shell":
+            include_pane_shell, args = True, args[1:]
+        elif args[0] == "--five-minute-gate":
+            five_minute_gate, args = True, args[1:]
+        elif len(args) >= 2:
+            pane_shell, args = args[1], args[2:]
+        else:
+            break
     if len(args) < 3:
         print("usage: spawn-trace.py [--full-argv] [--pane-shell PATH] START_EPOCH END_EPOCH TRACE [TRACE ...]", file=sys.stderr)
         return 1
     try:
-        result = parse_traces([Path(path) for path in args[2:]], float(args[0]), float(args[1]), pane_shell, full_argv)
+        result = parse_traces([Path(path) for path in args[2:]], float(args[0]),
+                              float(args[1]), pane_shell, full_argv, include_pane_shell)
     except (TraceError, ValueError) as error:
         print(f"spawn-rate trace invalid: {error}", file=sys.stderr)
         return 2
+    if five_minute_gate:
+        result = apply_five_minute_gate(result)
+        print(json.dumps(result, separators=(",", ":")))
+        return 0 if result["gate"] else 2
     print(json.dumps(result, separators=(",", ":")))
     return 0
 

@@ -205,7 +205,7 @@ final values; THE-667 must not silently turn a proposal into a claim of achievem
 | Soak: peak threads                        | ≤64                                                                                                         | Gate (`bench-soak`, `cpu-sample.sh`).                                                                                                                         |
 | Soak: resident memory                     | Unset until the first measured 1/8/32/64 sweep fixes it (see [Resident memory](#resident-memory-the-2664))  | Gate (`bench-soak`, `--rss-ceiling`); deliberately not invented before a measurement.                                                                         |
 | Soak: read syscalls                       | ≤5,000/sec                                                                                                  | Gate (`bench-soak`, `cpu-sample.sh`); fixed ceiling applies to procfs scenarios.                                                                              |
-| Soak: idle process starts                 | 0 in every measured minute                                                                                  | Gate (`cpu-sample.sh`; Linux `strace`, Darwin Endpoint Security `eslogger`). Missing collector evidence fails closed.                                           |
+| Five-minute idle: process starts          | 0 in every measured minute                                                                                  | Gate (`bench-idle-5m`; Linux `strace`, Darwin Endpoint Security `eslogger`). Missing or incomplete collector evidence fails closed.                            |
 | Input cohort → frame submission           | p95 ≤16 ms; p99 ≤50 ms                                                                                      | Proposed. The p95 aligns with one frame budget; p99 allows scheduling and batching tail while remaining user-visible.                                         |
 | Input cohort → successful sink completion | p95 ≤50 ms; p99 ≤100 ms                                                                                     | Proposed. Allows writer/terminal buffering beyond submission while bounding a slow tail; physical paint remains excluded.                                     |
 | Tab-switch completion                     | p95 ≤100 ms; p99 ≤250 ms                                                                                    | Proposed. Keeps ordinary changes responsive and bounds contention tails; freshness must also pass correctness checks.                                         |
@@ -239,30 +239,49 @@ just bench-soak-daemon
 just bench-micro
 ```
 
-For the five-minute native idle receipt on either supported OS, build that
-commit's release binary and run:
+For a five-minute native idle receipt, start from a clean commit, build its
+release binary, and set the fixture and ceiling explicitly. The receipt directory
+contains the JSON, complete run log, and metadata with the clean commit, OS,
+fixture, ceiling, and exit status:
 
 ```sh
-TG_PERF_KEEP_TRACE=1 TG_PERF_KEEP_DIR="test/perf/results/<git-sha>/<os>-<arch>/trace" \
-  just bench-idle-5m 8 <rss-ceiling-kb> > idle.json 2> idle.log
+set -e
+test -z "$(git status --porcelain)"
+COMMIT="$(git rev-parse HEAD)"
+OS_VERSION="$(sw_vers -productVersion 2>/dev/null || uname -sr)"
+FIXTURE_WORKTREES=8
+RSS_CEILING_KB=100000
+RECEIPT_DIR="test/perf/results/$COMMIT/$(uname -s)-$(uname -m)"
+mkdir -p "$RECEIPT_DIR/trace"
+set +e
+TG_PERF_KEEP_TRACE=1 TG_PERF_KEEP_DIR="$RECEIPT_DIR/trace" \
+  just bench-idle-5m "$FIXTURE_WORKTREES" "$RSS_CEILING_KB" \
+  >"$RECEIPT_DIR/receipt.json" 2>"$RECEIPT_DIR/run.log"
+EXIT_STATUS=$?
+set -e
+printf 'commit=%s\nos_version=%s\nfixture_worktrees=%s\nrss_ceiling_kb=%s\nexit_status=%s\n' \
+  "$COMMIT" "$OS_VERSION" "$FIXTURE_WORKTREES" "$RSS_CEILING_KB" "$EXIT_STATUS" \
+  >"$RECEIPT_DIR/metadata.txt"
+exit "$EXIT_STATUS"
 ```
 
-Save stdout as the JSON receipt and stderr as the run log; keep the values
-together under `test/perf/results/<git-sha>/<os>-<arch>/`. On Linux the harness
-uses the existing `strace` exec trace and `TG_PERF_KEEP_TRACE` preserves it in
-the specified `trace` directory.
-On macOS it uses `/usr/bin/eslogger exec` and requires
-`sudo -v` to have cached authorization plus Full Disk Access for the terminal
-running the harness. If Endpoint Security is unavailable or denied, the recipe
-fails with `spawn_rate.status=failed`; it cannot report an unmeasured zero.
+The variables above are the literal shell values to use; replace the RSS ceiling
+only with the approved ceiling for that run. On macOS, run `sudo -v` first and
+grant Full Disk Access to the terminal running the harness. The harness uses
+`/usr/bin/eslogger exec`; unavailable, dropped, truncated, or incomplete evidence
+fails the benchmark. Linux uses `strace` and preserves its trace in `trace/`.
 
-Each receipt must match on `git_sha`, `os`, `worktrees`, `window_ms` (300000),
-and `settle_used_ms` before it supports launch copy. Preserve the full JSON,
-including `spawn_rate.method`, `spawn_rate.count`, `spawn_rate.per_minute`,
-`host_tag`, `rss_host_kb`, `rss_daemon_kb`, and `darwin_resources`. Linux's
-`per_minute` counts all traced benchmark process trees together; a zero in every
-minute therefore gates both host and daemon. Darwin reports host and daemon
-minute arrays separately. Both arrays must contain five zeroes.
+Only a successful receipt with `exit_status=0`, `spawn_rate.status=measured`,
+and five zeroes in every applicable `spawn_rate.per_minute` bucket supports launch
+copy. The cited values are `cores_total`, `rss_host_kb`, and `rss_daemon_kb` from
+that same receipt. Match `git_sha`, `os`, `worktrees`, `window_ms` (300000), and
+`settle_used_ms`; preserve the full JSON, `host_tag`, `darwin_resources`, run log,
+and metadata. Linux buckets combine the traced host and daemon trees, and the
+five-minute idle gate counts fixture pane shells launched during the window.
+Already-open pane descendants remain in scope on both platforms, including
+short-lived children of a pane shell. Darwin reports host and daemon minute arrays
+separately; both arrays must contain five zeroes. The legacy soak parser continues
+to exclude the marked pane-shell subtree from its existing spawn-rate report.
 
 For the release first-frame comparison, `just bench` runs hyperfine with warmups and
 isolated `XDG_STATE_HOME`, including cold-state and warm-state launch recipes. Preserve

@@ -1,4 +1,5 @@
-{"kind":"collector","status":"started","observed_at":99.0}
-{"observed_at":99.999,"event":{"process":{"audit_token":{"pid":11}},"event":{"exec":{"target":{"audit_token":{"pid":11},"parent_audit_token":{"pid":10}}}}}}
-{"observed_at":100.0,"event":{"process":{"audit_token":{"pid":12}},"event":{"exec":{"target":{"audit_token":{"pid":12},"parent_audit_token":{"pid":10}}}}}}
-{"kind":"collector","status":"stopped","observed_at":401.0}
+{"kind":"collector","status":"started","observed_at":98.0}
+{"observed_at":99.0,"global_seq_num":1,"actor":[10,1],"parent":[10,1],"child":[11,2]}
+{"observed_at":100.0,"global_seq_num":2,"actor":[10,1],"parent":[10,1],"child":[12,3]}
+{"observed_at":401.0,"global_seq_num":3,"actor":[10,1],"parent":[10,1],"child":[13,4]}
+{"kind":"collector","status":"stopped","observed_at":402.0}
