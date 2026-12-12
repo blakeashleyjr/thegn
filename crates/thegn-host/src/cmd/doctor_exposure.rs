@@ -23,13 +23,18 @@ fn covers_login_runtime_dir(path: &Path) -> bool {
     Path::new("/run/user").starts_with(path) || path.starts_with("/run/user")
 }
 
+/// The sandbox binds the host path as the kernel resolves it, so a symlinked
+/// host (`/var/run` → `/run`) exposes whatever it points at: check the
+/// resolved path too.
 fn covers_mounts<'a>(input: &ExposureInput<'a>) -> Vec<(&'a str, &'a str)> {
     input
         .mounts
         .iter()
         .filter_map(|(table, spec)| {
-            covers_login_runtime_dir(&mount_host(spec, input.home))
-                .then_some((table.as_str(), spec.as_str()))
+            let host = mount_host(spec, input.home);
+            let covers = covers_login_runtime_dir(&host)
+                || std::fs::canonicalize(&host).is_ok_and(|real| covers_login_runtime_dir(&real));
+            covers.then_some((table.as_str(), spec.as_str()))
         })
         .collect()
 }
@@ -173,6 +178,18 @@ mod tests {
         let warnings = warnings(&input(Some("/home/me/.local/run"), "/home/me", &[]));
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("$HOME (/home/me/.local/run)"));
+    }
+
+    #[test]
+    fn exposure_resolves_a_symlinked_mount_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("rootlink");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        let spec = format!("{}:/host", link.display());
+        let mounts = vec![("sandbox".to_string(), spec.clone())];
+        let warnings = warnings(&input(Some("/tmp/rt"), "/home/me", &mounts));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(&format!("mount sandbox:{spec}")));
     }
 
     #[test]

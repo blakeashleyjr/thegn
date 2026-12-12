@@ -807,22 +807,7 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
         max_spawns_per_day: auto.max_spawns_per_day,
         paused,
     }));
-    let push = &cfg.notifications.push;
-    let is_ref = |t: &str| {
-        let t = t.trim();
-        t.starts_with("env:") || t.starts_with("file:")
-    };
-    checks.push(check_push(&PushFacts {
-        topic_set: !push.topic.trim().is_empty(),
-        token_is_secret_ref: is_ref(&push.token)
-            && push
-                .sinks
-                .iter()
-                .all(|s| s.topic.trim().is_empty() || is_ref(&s.token)),
-        inbox_enabled: push.inbox.enabled,
-        inbox_secret_set: !push.inbox.inbox_secret.trim().is_empty(),
-        redeem_allowed: push.inbox.allow.iter().any(|a| a == "approvals.redeem"),
-    }));
+    checks.push(check_push(&push_facts(&cfg.notifications.push)));
     let reply = if cfg.daemon.enabled {
         super::inbox::daemon_producers_status(cfg)
     } else {
@@ -864,6 +849,26 @@ fn worker_facts(cfg: &Config, root: &str) -> WorkerFacts {
     }
 }
 
+/// Push facts over the sinks that actually publish (`effective_sinks`: the
+/// scalar fields only when no `[[sinks]]` are listed). An empty token is a
+/// public topic, not a raw secret.
+fn push_facts(push: &thegn_core::config_push::PushConfig) -> PushFacts {
+    let ref_or_empty = |t: &str| {
+        let t = t.trim();
+        t.is_empty() || t.starts_with("env:") || t.starts_with("file:")
+    };
+    PushFacts {
+        topic_set: push.is_configured(),
+        token_is_secret_ref: push
+            .effective_sinks()
+            .iter()
+            .all(|s| s.topic.trim().is_empty() || ref_or_empty(&s.token)),
+        inbox_enabled: push.inbox.enabled,
+        inbox_secret_set: !push.inbox.inbox_secret.trim().is_empty(),
+        redeem_allowed: push.inbox.allow.iter().any(|a| a == "approvals.redeem"),
+    }
+}
+
 fn inbox_facts(
     cfg: &Config,
     reply: Option<&thegn_core::producer_status::ProducersStatusReply>,
@@ -901,7 +906,6 @@ fn producer_facts(cfg: &Config, db: Option<&thegn_core::db::Db>) -> ProducerFact
     if let Some(db) = db {
         rules = crate::automation_runtime::with_lead_rules(db, rules);
     }
-    let push = &cfg.notifications.push;
     let inputs = thegn_core::producer_arm::ArmInputs {
         daemon_enabled: cfg.daemon.enabled,
         headless: cfg.daemon.headless_producers,
@@ -909,7 +913,8 @@ fn producer_facts(cfg: &Config, db: Option<&thegn_core::db::Db>) -> ProducerFact
         autopilot_any: cfg.autopilot.enabled,
         pr_queue_enabled: cfg.pr_queue.enabled,
         github_mentions: cfg.notifications.github_mentions,
-        push_configured: !push.topic.trim().is_empty(),
+        // Same predicate the daemon arms with (`daemon::producers`).
+        push_configured: cfg.notifications.push.is_configured(),
         inbox_any: thegn_core::producer_arm::inbox_armable(cfg),
     };
     let armed = thegn_core::producer_arm::armed_kinds(&inputs);
@@ -1249,6 +1254,59 @@ mod tests {
         let c = check_push(&bad);
         assert_eq!(c.level, Level::Warn);
         assert!(c.text.contains("secret ref") && c.text.contains("approvals.redeem"));
+    }
+
+    #[test]
+    fn push_facts_accept_a_public_topic_without_a_token() {
+        let mut push = thegn_core::config_push::PushConfig {
+            topic: "thegn-alerts".into(),
+            ..Default::default()
+        };
+        let f = push_facts(&push);
+        assert!(f.topic_set);
+        assert!(f.token_is_secret_ref, "an empty token is a public topic");
+        push.token = "tk_raw".into();
+        assert!(!push_facts(&push).token_is_secret_ref);
+        push.token = "env:NTFY_TOKEN".into();
+        assert!(push_facts(&push).token_is_secret_ref);
+    }
+
+    #[test]
+    fn push_facts_read_explicit_sinks() {
+        let push = thegn_core::config_push::PushConfig {
+            sinks: vec![thegn_core::config_push::PushSinkConfig {
+                name: "phone".into(),
+                topic: "thegn-alerts".into(),
+                token: "tk_raw".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let f = push_facts(&push);
+        assert!(f.topic_set, "a sink with a topic is a configured push");
+        assert!(!f.token_is_secret_ref, "the sink's raw token is flagged");
+        let c = check_push(&f);
+        assert!(!c.text.contains("no topic configured"), "{}", c.text);
+    }
+
+    #[test]
+    fn producer_facts_arm_mentions_for_a_sinks_only_push() {
+        let mut cfg = Config::default();
+        cfg.daemon.enabled = true;
+        cfg.daemon.headless_producers = true;
+        cfg.notifications.github_mentions = true;
+        cfg.notifications.push.sinks = vec![thegn_core::config_push::PushSinkConfig {
+            name: "phone".into(),
+            topic: "thegn-alerts".into(),
+            ..Default::default()
+        }];
+        let f = producer_facts(&cfg, None);
+        let mentions = thegn_core::producer_lease::ProducerKind::Mentions.as_str();
+        assert!(
+            f.kinds.iter().any(|(k, armed, _)| k == mentions && *armed),
+            "{:?}",
+            f.kinds
+        );
     }
 
     #[test]

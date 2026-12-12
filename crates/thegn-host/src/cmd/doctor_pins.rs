@@ -110,10 +110,12 @@ pub(super) fn lines(rows: &[PinRow], unread: Option<&str>) -> Vec<String> {
     }
     for row in rows {
         let verdict = if row.differs { "differs" } else { "same" };
+        // Worktree paths and an unparseable stored pin are DB text: never let
+        // them write terminal escapes.
         out.push(format!(
             "  {}: {} (default {}; {verdict})",
-            row.worktree,
-            title(&row.pinned),
+            crate::merge_sweep::safe_display(&row.worktree),
+            crate::merge_sweep::safe_display(&title(&row.pinned)),
             title(&row.default),
         ));
     }
@@ -217,6 +219,17 @@ mod tests {
             text.contains("Sealed (default Standard; differs)"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn lines_neutralise_control_characters_from_the_db() {
+        let out = rows(
+            &[record("/wt/\u{1b}]0;evil\u{7}", Some("x\u{1b}[2J"))],
+            |_| SandboxProfile::Hardened,
+        );
+        let text = lines(&out, None).join("\n");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(!text.contains('\u{7}'), "{text:?}");
     }
 
     #[test]
