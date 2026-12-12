@@ -963,7 +963,6 @@ mod tests {
     fn planning_input_uses_its_store_and_clock_for_approval_expiry() {
         let dir = tempfile::tempdir().unwrap();
         let first = Db::open_at(&dir.path().join("first/state.db")).unwrap();
-        let second = Db::open_at(&dir.path().join("second/state.db")).unwrap();
         let repo = dir.path().join("worktree");
         std::fs::create_dir_all(&repo).unwrap();
         fixture_git(&repo, &["init", "-q", "-b", "main"]);

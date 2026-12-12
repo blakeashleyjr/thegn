@@ -364,7 +364,7 @@ fn log_action(issue: &str, row: i64, action: &str, outcome: &str) {
 }
 
 /// Plan the issue and act on it, at most [`MAX_ITERATIONS`] passes.
-async fn drive(h: &'static Handles, issue: &str) {
+async fn drive(h: &Handles, issue: &str) {
     for _ in 0..MAX_ITERATIONS {
         let cfg = Arc::clone(&h.cfg);
         let open_db = Arc::clone(&h.open_db);
@@ -430,7 +430,7 @@ pub(crate) fn planning_input(
     Ok(Some(lanes.into_iter().zip(actions).collect()))
 }
 
-async fn act(h: &'static Handles, lane: &Lane, action: &SuperviseAction) -> Step {
+async fn act(h: &Handles, lane: &Lane, action: &SuperviseAction) -> Step {
     let row = action.row();
     let token = action.token();
     let issue = lane.facts.issue_id.as_str();
@@ -480,11 +480,19 @@ async fn act(h: &'static Handles, lane: &Lane, action: &SuperviseAction) -> Step
             terminal(h, lane, action).await
         }
         SuperviseAction::Escalate { why, .. } => {
-            let ctx = match lane_ctx(lane).await {
+            let ctx = match lane_ctx(&h.open_db, lane).await {
                 Some(ctx) => ctx,
                 None => return Step::Unchanged,
             };
-            match super::stage_land::on_escalate(&h.svc, &h.cfg, &ctx, why).await {
+            match super::stage_land::on_escalate(
+                &h.svc,
+                &h.cfg,
+                &h.open_db,
+                &ctx,
+                why,
+            )
+            .await
+            {
                 Ok(()) => log_action(issue, row, why.token(), "escalated"),
                 Err(error) => {
                     tracing::warn!(target: "thegn::supervise", issue, row, error = %format!("{error:#}"), "stage executor escalation failed");
@@ -579,7 +587,7 @@ pub(crate) fn host_validation_isolated(spec: &thegn_core::sandbox::SandboxSpec) 
 /// Resolve the lane worktree's sandbox through the same floor gate a stage
 /// advance uses; `Ok` only for a sealed, isolating sandbox.
 async fn validation_sandbox(
-    h: &'static Handles,
+    h: &Handles,
     worktree: &str,
 ) -> Result<thegn_core::sandbox::SandboxSpec, String> {
     use crate::agent_run::AgentDispatch;
@@ -711,7 +719,7 @@ fn paused_now(open_db: &DbOpener) -> bool {
 }
 
 async fn validate(
-    h: &'static Handles,
+    h: &Handles,
     lane: &Lane,
     row: i64,
     tasks: &[String],
@@ -910,7 +918,7 @@ enum Admission {
     Refused(String),
 }
 
-async fn advance(h: &'static Handles, lane: &Lane, row: i64, next: &str) -> Step {
+async fn advance(h: &Handles, lane: &Lane, row: i64, next: &str) -> Step {
     let issue = lane.facts.issue_id.clone();
     let worktree = lane.row.worktree_path.clone();
 
@@ -1174,13 +1182,22 @@ async fn lane_ctx(open_db: &DbOpener, lane: &Lane) -> Option<LaneCtx> {
     })
 }
 
-async fn terminal(h: &'static Handles, lane: &Lane, action: &SuperviseAction) -> Step {
+async fn terminal(h: &Handles, lane: &Lane, action: &SuperviseAction) -> Step {
     let issue = lane.facts.issue_id.as_str();
     let row = action.row();
     let Some(ctx) = lane_ctx(&h.open_db, lane).await else {
         return Step::Unchanged;
     };
-    match super::stage_land::on_terminal(&h.svc, &h.cfg, &ctx, action).await {
+    match super::stage_land::on_terminal(
+        &h.svc,
+        &h.cfg,
+        &h.open_db,
+        &h.clock,
+        &ctx,
+        action,
+    )
+    .await
+    {
         Ok(TerminalOutcome::Landed { drain_started }) => log_action(
             issue,
             row,
