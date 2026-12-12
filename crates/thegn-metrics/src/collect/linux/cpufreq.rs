@@ -34,6 +34,9 @@ impl AttrRead for ProcFile {
 struct Attr {
     path: Option<PathBuf>,
     reader: Option<Box<dyn AttrRead>>,
+    /// The last open attempt failed with something other than `NotFound`
+    /// (typically `EACCES` on a root-only attribute).
+    open_failed: bool,
 }
 impl Attr {
     fn open(path: PathBuf, held: &mut usize, cap: usize) -> Self {
@@ -41,21 +44,32 @@ impl Attr {
             return Self {
                 path: None,
                 reader: None,
+                open_failed: false,
             };
         }
-        let (path, reader) = if *held < cap {
+        let (path, reader, open_failed) = if *held < cap {
             match ProcFile::open(&path) {
                 Ok(file) => {
                     *held += 1;
-                    (Some(path), Some(Box::new(file) as Box<dyn AttrRead>))
+                    (Some(path), Some(Box::new(file) as Box<dyn AttrRead>), false)
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (None, None),
-                Err(_) => (Some(path), None),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (None, None, false),
+                Err(_) => (Some(path), None, true),
             }
         } else {
-            (Some(path), None)
+            (Some(path), None, false)
         };
-        Self { path, reader }
+        Self {
+            path,
+            reader,
+            open_failed,
+        }
+    }
+    /// Release this attribute's held descriptor, if any.
+    fn release(&mut self, held: &mut usize) {
+        if self.reader.take().is_some() {
+            *held = (*held).saturating_sub(1);
+        }
     }
     fn read(&mut self, held: &mut usize, cap: usize, reopen: bool) -> Option<Vec<u8>> {
         if reopen
@@ -71,9 +85,15 @@ impl Attr {
             return reader.read().ok().map(|bytes| bytes.to_vec());
         }
         let path = self.path.as_ref()?;
-        if *held < cap
-            && let Ok(file) = ProcFile::open(path)
-        {
+        let mut file = match ProcFile::open(path) {
+            Ok(file) => file,
+            Err(error) => {
+                self.open_failed = error.kind() != io::ErrorKind::NotFound;
+                return None;
+            }
+        };
+        self.open_failed = false;
+        if *held < cap {
             self.reader = Some(Box::new(file));
             *held += 1;
             return self
@@ -82,14 +102,14 @@ impl Attr {
                 .and_then(|reader| reader.read().ok())
                 .map(|bytes| bytes.to_vec());
         }
-        ProcFile::open(path)
-            .ok()
-            .and_then(|mut file| file.read_all().ok().map(|bytes| bytes.to_vec()))
+        file.read_all().ok().map(|bytes| bytes.to_vec())
     }
 }
 struct PolicyFiles {
     policy: CpuPolicy,
     cur: Attr,
+    /// `scaling_cur_freq` while `cur` is `cpuinfo_avg_freq`; `None` once `cur`
+    /// reads scaling frequency directly.
     cur_fallback: Option<PathBuf>,
     scaling_min: Attr,
     scaling_max: Attr,
@@ -264,12 +284,20 @@ impl Collector for CpuFreqCollector {
         for (policy, path) in policy_dirs {
             let avg = path.join("cpuinfo_avg_freq");
             let scaling_cur = path.join("scaling_cur_freq");
-            let (cur_path, source, cur_fallback) = if avg.exists() {
+            let (cur_path, mut source, mut cur_fallback) = if avg.exists() {
                 (avg, FreqSource::Avg, Some(scaling_cur))
             } else {
                 (scaling_cur, FreqSource::Scaling, None)
             };
-            let cur = self.dynamic(cur_path);
+            let mut cur = self.dynamic(cur_path);
+            // `cpuinfo_avg_freq` is usually root-only: hold scaling frequency
+            // instead of retrying the average every tick.
+            if cur.open_failed
+                && let Some(scaling_cur) = cur_fallback.take()
+            {
+                cur = self.dynamic(scaling_cur);
+                source = FreqSource::Scaling;
+            }
             policy_attrs.push((policy, path, cur, source, cur_fallback));
         }
         for (policy, path, cur, source, cur_fallback) in policy_attrs {
@@ -343,6 +371,12 @@ impl Collector for CpuFreqCollector {
             self.last_slow = Some(ctx.tick);
         }
         for files in &mut self.policies {
+            if files.cur.open_failed
+                && let Some(scaling_cur) = files.cur_fallback.take()
+            {
+                files.cur.release(&mut self.held);
+                files.cur = Attr::open(scaling_cur, &mut self.held, self.cap);
+            }
             let mut cur = files
                 .cur
                 .read(&mut self.held, self.cap, slow)
@@ -731,6 +765,38 @@ mod tests {
             frame.parts.cpu_freq.policies[0].cur_source,
             Some(crate::collect::model::cpu_policy::FreqSource::Scaling)
         );
+    }
+    #[test]
+    fn unopenable_average_switches_to_a_held_scaling_reader() {
+        // A socket exists but cannot be opened, even by root, like a 0400
+        // `cpuinfo_avg_freq` for an unprivileged user.
+        let root = tempdir().unwrap();
+        policy(root.path(), 0, "0-3", "3000000");
+        let dir = root.path().join("sys/devices/system/cpu/cpufreq/policy0");
+        fs::remove_file(dir.join("cpuinfo_avg_freq")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(dir.join("cpuinfo_avg_freq")).unwrap();
+        fs::write(dir.join("scaling_cur_freq"), "1800000").unwrap();
+        let mut collector = CpuFreqCollector::new(root.path().to_path_buf());
+        collector.discover(&Env::default());
+        let mut frame = crate::collect::frame::MonitorFrame::default();
+        for tick in 0..3 {
+            collector
+                .sample(&crate::collect::TickCtx { tick, now_ms: tick }, &mut frame)
+                .unwrap();
+            assert_eq!(frame.parts.cpu_freq.policies[0].cur_khz, Some(1_800_000));
+            assert_eq!(
+                frame.parts.cpu_freq.policies[0].cur_source,
+                Some(crate::collect::model::cpu_policy::FreqSource::Scaling)
+            );
+        }
+        let files = &collector.policies[0];
+        assert!(files.cur.reader.is_some(), "scaling_cur_freq must be held");
+        assert!(files.cur_fallback.is_none());
+        fs::write(dir.join("scaling_cur_freq"), "2400000").unwrap();
+        collector
+            .sample(&crate::collect::TickCtx { tick: 3, now_ms: 3 }, &mut frame)
+            .unwrap();
+        assert_eq!(frame.parts.cpu_freq.policies[0].cur_khz, Some(2_400_000));
     }
     #[test]
     fn slow_pass_is_due_first_then_each_five_ticks() {
