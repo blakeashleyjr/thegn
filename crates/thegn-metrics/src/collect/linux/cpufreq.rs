@@ -40,9 +40,22 @@ struct Attr {
 }
 impl Attr {
     fn open(path: PathBuf, held: &mut usize, cap: usize) -> Self {
+        Self::open_with_missing(path, held, cap, false)
+    }
+    /// Open a current-frequency attribute while retaining its path if it is
+    /// missing, so a later sample can recover when the sysfs file appears.
+    fn open_recoverable(path: PathBuf, held: &mut usize, cap: usize) -> Self {
+        Self::open_with_missing(path, held, cap, true)
+    }
+    fn open_with_missing(
+        path: PathBuf,
+        held: &mut usize,
+        cap: usize,
+        retain_missing: bool,
+    ) -> Self {
         if !path.exists() {
             return Self {
-                path: None,
+                path: retain_missing.then_some(path),
                 reader: None,
                 open_failed: false,
             };
@@ -53,7 +66,9 @@ impl Attr {
                     *held += 1;
                     (Some(path), Some(Box::new(file) as Box<dyn AttrRead>), false)
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (None, None, false),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    (retain_missing.then_some(path), None, false)
+                }
                 Err(_) => (Some(path), None, true),
             }
         } else {
@@ -108,9 +123,10 @@ impl Attr {
 struct PolicyFiles {
     policy: CpuPolicy,
     cur: Attr,
-    /// `scaling_cur_freq` while `cur` is `cpuinfo_avg_freq`; `None` once `cur`
-    /// reads scaling frequency directly.
+    /// `scaling_cur_freq` while `cur` is `cpuinfo_avg_freq`.
     cur_fallback: Option<PathBuf>,
+    /// An average-frequency path to retry after switching to scaling frequency.
+    cur_avg: Option<PathBuf>,
     scaling_min: Attr,
     scaling_max: Attr,
     governor: Attr,
@@ -289,18 +305,21 @@ impl Collector for CpuFreqCollector {
             } else {
                 (scaling_cur, FreqSource::Scaling, None)
             };
-            let mut cur = self.dynamic(cur_path);
+            let mut cur_avg = None;
+            let mut cur = Attr::open_recoverable(cur_path, &mut self.held, self.cap);
             // `cpuinfo_avg_freq` is usually root-only: hold scaling frequency
-            // instead of retrying the average every tick.
+            // instead of retrying the average every tick. Keep its path so a
+            // later slow pass can recover if the open failure was transient.
             if cur.open_failed
                 && let Some(scaling_cur) = cur_fallback.take()
             {
-                cur = self.dynamic(scaling_cur);
+                cur_avg = cur.path.take();
+                cur = Attr::open_recoverable(scaling_cur, &mut self.held, self.cap);
                 source = FreqSource::Scaling;
             }
-            policy_attrs.push((policy, path, cur, source, cur_fallback));
+            policy_attrs.push((policy, path, cur, source, cur_fallback, cur_avg));
         }
-        for (policy, path, cur, source, cur_fallback) in policy_attrs {
+        for (policy, path, cur, source, cur_fallback, cur_avg) in policy_attrs {
             let scaling_min = self.dynamic(path.join("scaling_min_freq"));
             let scaling_max = self.dynamic(path.join("scaling_max_freq"));
             let governor = self.dynamic(path.join("scaling_governor"));
@@ -311,6 +330,7 @@ impl Collector for CpuFreqCollector {
                 policy,
                 cur,
                 cur_fallback,
+                cur_avg,
                 scaling_min,
                 scaling_max,
                 governor,
@@ -371,16 +391,31 @@ impl Collector for CpuFreqCollector {
             self.last_slow = Some(ctx.tick);
         }
         for files in &mut self.policies {
-            if files.cur.open_failed
-                && let Some(scaling_cur) = files.cur_fallback.take()
-            {
-                files.cur.release(&mut self.held);
-                files.cur = Attr::open(scaling_cur, &mut self.held, self.cap);
+            if slow && let Some(avg_path) = files.cur_avg.as_ref() {
+                let avg = Attr::open_recoverable(avg_path.clone(), &mut self.held, self.cap);
+                if avg.reader.is_some() {
+                    let scaling_path = files.cur.path.take();
+                    files.cur.release(&mut self.held);
+                    files.cur = avg;
+                    files.cur_fallback = scaling_path;
+                    files.cur_avg = None;
+                }
             }
             let mut cur = files
                 .cur
                 .read(&mut self.held, self.cap, slow)
                 .and_then(|bytes| parse_khz(&bytes));
+            if files.cur.open_failed
+                && let Some(scaling_cur) = files.cur_fallback.take()
+            {
+                files.cur_avg = files.cur.path.take();
+                files.cur.release(&mut self.held);
+                files.cur = Attr::open_recoverable(scaling_cur, &mut self.held, self.cap);
+                cur = files
+                    .cur
+                    .read(&mut self.held, self.cap, slow)
+                    .and_then(|bytes| parse_khz(&bytes));
+            }
             let mut cur_source = cur.map(|_| {
                 if files.cur_fallback.is_some() {
                     FreqSource::Avg
@@ -770,7 +805,10 @@ mod tests {
     fn unopenable_average_switches_to_a_held_scaling_reader() {
         // A socket exists but cannot be opened, even by root, like a 0400
         // `cpuinfo_avg_freq` for an unprivileged user.
-        let root = tempdir().unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("cpufreq-")
+            .tempdir_in("/tmp")
+            .unwrap();
         policy(root.path(), 0, "0-3", "3000000");
         let dir = root.path().join("sys/devices/system/cpu/cpufreq/policy0");
         fs::remove_file(dir.join("cpuinfo_avg_freq")).unwrap();
@@ -797,6 +835,48 @@ mod tests {
             .sample(&crate::collect::TickCtx { tick: 3, now_ms: 3 }, &mut frame)
             .unwrap();
         assert_eq!(frame.parts.cpu_freq.policies[0].cur_khz, Some(2_400_000));
+
+        drop(_socket);
+        fs::write(dir.join("cpuinfo_avg_freq"), "2_100_000").unwrap();
+        collector
+            .sample(&crate::collect::TickCtx { tick: 5, now_ms: 5 }, &mut frame)
+            .unwrap();
+        assert_eq!(frame.parts.cpu_freq.policies[0].cur_khz, Some(2_100_000));
+        assert_eq!(
+            frame.parts.cpu_freq.policies[0].cur_source,
+            Some(crate::collect::model::cpu_policy::FreqSource::Avg)
+        );
+    }
+
+    #[test]
+    fn missing_scaling_fallback_recovers_after_average_open_failure() {
+        let root = tempfile::Builder::new()
+            .prefix("cpufreq-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        policy(root.path(), 0, "0-3", "3000000");
+        let dir = root.path().join("sys/devices/system/cpu/cpufreq/policy0");
+        fs::remove_file(dir.join("cpuinfo_avg_freq")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(dir.join("cpuinfo_avg_freq")).unwrap();
+        fs::remove_file(dir.join("scaling_cur_freq")).unwrap();
+
+        let mut collector = CpuFreqCollector::new(root.path().to_path_buf());
+        collector.discover(&Env::default());
+        let mut frame = crate::collect::frame::MonitorFrame::default();
+        collector
+            .sample(&crate::collect::TickCtx { tick: 0, now_ms: 0 }, &mut frame)
+            .unwrap();
+        assert_eq!(frame.parts.cpu_freq.policies[0].cur_khz, None);
+
+        fs::write(dir.join("scaling_cur_freq"), "1700000").unwrap();
+        collector
+            .sample(&crate::collect::TickCtx { tick: 1, now_ms: 1 }, &mut frame)
+            .unwrap();
+        assert_eq!(frame.parts.cpu_freq.policies[0].cur_khz, Some(1_700_000));
+        assert_eq!(
+            frame.parts.cpu_freq.policies[0].cur_source,
+            Some(crate::collect::model::cpu_policy::FreqSource::Scaling)
+        );
     }
     #[test]
     fn slow_pass_is_due_first_then_each_five_ticks() {
