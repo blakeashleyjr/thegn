@@ -201,10 +201,13 @@ fn include_paths(text: &str) -> Vec<String> {
 
 fn key_value(line: &str, key: &str) -> Option<String> {
     let l = line.trim();
-    if l.len() < key.len() || !l[..key.len()].eq_ignore_ascii_case(key) {
+    // `get` rather than indexing: a non-ASCII line (a comment, a quoted
+    // value) may put a char boundary anywhere, and slicing through one panics.
+    let (head, rest) = (l.get(..key.len())?, l.get(key.len()..)?);
+    if !head.eq_ignore_ascii_case(key) {
         return None;
     }
-    let rest = l[key.len()..].trim_start();
+    let rest = rest.trim_start();
     let v = config_value(rest.strip_prefix('=')?);
     (!v.is_empty()).then_some(v)
 }
@@ -1208,6 +1211,16 @@ mod tests {
         assert_eq!(include_paths(text), vec!["~/a.cfg", "b.cfg"]);
         assert_eq!(include_paths("[include] path = c.cfg\n"), vec!["c.cfg"]);
         assert!(include_paths("[remote \"origin\"]\n\turl = x\n").is_empty());
+    }
+
+    #[test]
+    fn non_ascii_config_lines_do_not_panic_the_key_scan() {
+        // `editor = "v` is 11 bytes, so byte 12 falls inside `ï`; the key
+        // prefix compare must not slice through a multi-byte character.
+        let core = "[core]\n\teditor = \"vïm\"\n\t#éé\n\texcludesFile = /x/ignore\n";
+        assert_eq!(core_values(core, "excludesfile"), vec!["/x/ignore"]);
+        let include = "[include]\n\t#éé\n\tpath = a.cfg\n";
+        assert_eq!(include_paths(include), vec!["a.cfg"]);
     }
 
     #[test]
