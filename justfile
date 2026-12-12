@@ -489,6 +489,7 @@ perf: bench bench-idle bench-micro
 perf-selftest:
     bash test/perf/pause-process-scan.sh
     bash test/perf/rss-sample.sh
+    bash test/perf/lib/test_macos_resources.sh
 
 # Build thegn with the in-process sampling profiler (release + profiling
 # feature). SIGUSR2 toggles a flamegraph capture written to

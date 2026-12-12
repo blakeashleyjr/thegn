@@ -181,8 +181,13 @@ With the daemon enabled (next table) the same host idles at 0.012 to 0.024 cores
 
 RSS is the resident set of the host and daemon processes at the sample window
 boundaries; each soak opens a handful of panes (4 to 5 sessions on Linux), so
-daemon RSS includes those panes' scrollback. macOS has no strace axis and no
-per-thread CPU, so the spawn-rate and resource ceilings are not measured there.
+daemon RSS includes those panes' scrollback. These are 60-second alpha.150
+measurements, not the two-hour THE-3013 soak. The old macOS artifacts predate
+Darwin descriptor/thread sampling and contain `resources: null`; they do not
+establish that Mac resource ceilings passed. Run
+`just bench-soak-daemon --window-ms 7200000 --json` on Mac and Linux and append
+the raw JSON, log, machine manifest, commit, and exit status here. Linux also
+measures process starts with strace; macOS reports that axis as unsupported.
 The Linux exit-2 results are real ceiling breaches, recorded rather than
 discarded; one run per cell, so no variance is available.
 

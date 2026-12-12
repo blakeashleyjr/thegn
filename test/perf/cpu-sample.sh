@@ -71,6 +71,8 @@ esac
 source "$HERE/lib/env.sh"
 # shellcheck source=test/perf/lib/rss.sh disable=SC1091
 source "$HERE/lib/rss.sh"
+# shellcheck source=test/perf/lib/macos-resources.sh disable=SC1091
+source "$HERE/lib/macos-resources.sh"
 # shellcheck source=test/perf/lib/fixture.sh disable=SC1091
 source "$HERE/lib/fixture.sh"
 # Portable `script`/`timeout` wrapping — the util-linux vs BSD split.
@@ -1106,6 +1108,25 @@ else
   # when procfs is unavailable, preserving the harness's peak-over-window
   # semantics on macOS too.
   RSS_SAMPLES="$(awk "BEGIN{ n = int(($WINDOW_MS + 999) / 1000); print (n < 1 ? 1 : n) }")"
+  MAC_FD0="$(perf_macos_fd_count "$PID")" || {
+    echo "FAIL: could not sample macOS descriptors for host pid $PID" >&2
+    exit 1
+  }
+  MAC_TH0="$(perf_macos_thread_count "$PID")" || {
+    echo "FAIL: could not sample macOS threads for host pid $PID" >&2
+    exit 1
+  }
+  if [ "$SCENARIO" = soak-daemon ]; then
+    DPID="$DAEMON_LAUNCHER"
+    MAC_DFD0="$(perf_macos_fd_count "$DPID")" || {
+      echo "FAIL: could not sample macOS descriptors for daemon pid $DPID" >&2
+      exit 1
+    }
+    MAC_DTH0="$(perf_macos_thread_count "$DPID")" || {
+      echo "FAIL: could not sample macOS threads for daemon pid $DPID" >&2
+      exit 1
+    }
+  fi
   rss_peak_sampler "$PID" "$RSS_SAMPLES" "$PERF_TMP/rss.host.peak" &
   RSS_HOST_JOB=$!
   if [ "$SCENARIO" = soak-daemon ] && [ -n "${DAEMON_LAUNCHER:-}" ]; then
@@ -1116,6 +1137,24 @@ else
   PCT="$(/usr/bin/top -l 2 -s "$(awk "BEGIN{printf \"%d\", ($WINDOW_S + 0.5)}")" \
     -pid "$PID" -stats cpu 2>/dev/null |
     awk '/^%CPU/ { seen = 1; next } seen && NF { last = $1 } END { print last }')"
+  MAC_FD1="$(perf_macos_fd_count "$PID")" || {
+    echo "FAIL: could not sample macOS descriptors for host pid $PID" >&2
+    exit 1
+  }
+  MAC_TH1="$(perf_macos_thread_count "$PID")" || {
+    echo "FAIL: could not sample macOS threads for host pid $PID" >&2
+    exit 1
+  }
+  if [ "$SCENARIO" = soak-daemon ]; then
+    MAC_DFD1="$(perf_macos_fd_count "$DPID")" || {
+      echo "FAIL: could not sample macOS descriptors for daemon pid $DPID" >&2
+      exit 1
+    }
+    MAC_DTH1="$(perf_macos_thread_count "$DPID")" || {
+      echo "FAIL: could not sample macOS threads for daemon pid $DPID" >&2
+      exit 1
+    }
+  fi
   wait "$RSS_HOST_JOB" 2>/dev/null || true
   RSS_HOST_JSON="$(cat "$PERF_TMP/rss.host.peak" 2>/dev/null || echo null)"
   if [ -n "${RSS_DAEMON_JOB:-}" ]; then
@@ -1130,6 +1169,19 @@ else
     SPAWN_FAIL=1
   fi
   CORES_TOTAL="$(awk "BEGIN{printf \"%.4f\", $PCT/100}")"
+  FD_PEAK=$((MAC_FD0 > MAC_FD1 ? MAC_FD0 : MAC_FD1))
+  THREAD_PEAK=$((MAC_TH0 > MAC_TH1 ? MAC_TH0 : MAC_TH1))
+  FD_GROWTH=$((MAC_FD1 - MAC_FD0))
+  THREAD_GROWTH=$((MAC_TH1 - MAC_TH0))
+  RES_JSON="{\"fds\":{\"start\":$MAC_FD0,\"end\":$MAC_FD1,\"peak\":$FD_PEAK},\"threads\":{\"start\":$MAC_TH0,\"end\":$MAC_TH1,\"peak\":$THREAD_PEAK}}"
+  if [ "$SCENARIO" = soak-daemon ]; then
+    DFD_PEAK=$((MAC_DFD0 > MAC_DFD1 ? MAC_DFD0 : MAC_DFD1))
+    DTH_PEAK=$((MAC_DTH0 > MAC_DTH1 ? MAC_DTH0 : MAC_DTH1))
+    DFD_GROWTH=$((MAC_DFD1 - MAC_DFD0))
+    DTHREAD_GROWTH=$((MAC_DTH1 - MAC_DTH0))
+    RES_JSON="${RES_JSON%\}} ,\"daemon\":{\"fds\":{\"start\":$MAC_DFD0,\"end\":$MAC_DFD1,\"peak\":$DFD_PEAK},\"threads\":{\"start\":$MAC_DTH0,\"end\":$MAC_DTH1,\"peak\":$DTH_PEAK}}}"
+  fi
+  RSS_PEAK="$RSS_HOST_JSON"
 fi
 
 WAKE_RATE_MAX="null"
@@ -1264,6 +1316,14 @@ else
   fi
   if [ "$RES_JSON" != "null" ]; then
     echo "resources (start -> end, peak):"
+    if [ "$SAMPLER" = top ]; then
+      echo "  macOS host fds=$MAC_FD0 -> $MAC_FD1 (peak $FD_PEAK)"
+      echo "  macOS host threads=$MAC_TH0 -> $MAC_TH1 (peak $THREAD_PEAK)"
+      if [ "$SCENARIO" = soak-daemon ]; then
+        echo "  macOS daemon fds=$MAC_DFD0 -> $MAC_DFD1 (peak $DFD_PEAK)"
+        echo "  macOS daemon threads=$MAC_DTH0 -> $MAC_DTH1 (peak $DTH_PEAK)"
+      fi
+    else
     echo "  children=$C0 -> $C1 (peak $CHILD_PEAK)   of which zombies=$Z0 -> $Z1 (peak $ZOMBIE_PEAK)"
     echo "  fds=$FD0 -> $FD1 (peak $FD_PEAK)"
     echo "    db=$FDDB0 -> $FDDB1   procfs=$FDPR0 -> $FDPR1   sock=$FDSK0 -> $FDSK1   pipe=$FDPI0 -> $FDPI1"
@@ -1275,6 +1335,7 @@ else
       echo "  daemon pid=$DPID comm=${DCOMM:-?}: children=${DC0:-?} -> ${DC1:-?}   zombies=${DZ0:-?} -> ${DZ1:-?}   fds=${DFD0:-?} -> ${DFD1:-?}   threads=${DTH0:-?} -> ${DTH1:-?}"
     elif [ "$SCENARIO" = soak-daemon ]; then
       echo "  daemon: NOT FOUND (see the check below)"
+    fi
     fi
   else
     echo "resources: not measured on $(uname -s)"
@@ -1323,11 +1384,35 @@ fi
 if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
   RES_FAIL=0
   res_check() { # $1 = label, $2 = measured, $3 = ceiling, $4 = why it matters
-    if [ "$2" -gt "$3" ]; then
+    if perf_ceiling_exceeded "$2" "$3"; then
       echo "FAIL: $1=$2 exceeds ceiling=$3 — $4" >&2
       RES_FAIL=1
     fi
   }
+  if [ "$SAMPLER" = top ]; then
+    res_check fd_growth "$FD_GROWTH" "$FD_GROWTH_CEILING" \
+      "macOS host descriptors accumulating across the settled soak window"
+    res_check thread_growth "$THREAD_GROWTH" "$THREAD_GROWTH_CEILING" \
+      "macOS host threads accumulating across the settled soak window"
+    res_check thread_peak "$THREAD_PEAK" "$THREAD_PEAK_CEILING" \
+      "macOS host thread high-water over the absolute ceiling"
+    if [ -n "$RSS_CEILING" ]; then
+      res_check rss_host_kb "${RSS_PEAK:-0}" "$RSS_CEILING" \
+        "host resident memory over the fixed ceiling"
+      if [ -n "${RSS_DAEMON_JSON:-}" ] && [ "$RSS_DAEMON_JSON" != null ]; then
+        res_check rss_daemon_kb "$RSS_DAEMON_JSON" "$RSS_CEILING" \
+          "pane daemon resident memory over the fixed ceiling"
+      fi
+    fi
+    if [ "$SCENARIO" = soak-daemon ]; then
+      res_check daemon_fd_growth "$DFD_GROWTH" "$FD_GROWTH_CEILING" \
+        "macOS daemon descriptors accumulating across the settled soak window"
+      res_check daemon_thread_growth "$DTHREAD_GROWTH" "$THREAD_GROWTH_CEILING" \
+        "macOS daemon threads accumulating across the settled soak window"
+      res_check daemon_thread_peak "$DTH_PEAK" "$THREAD_PEAK_CEILING" \
+        "macOS daemon thread high-water over the absolute ceiling"
+    fi
+  else
   res_check zombie_peak "$ZOMBIE_PEAK" "$ZOMBIE_CEILING" \
     "a zombie child exited and nobody called wait() (see THE-701, THE-702)"
   res_check child_growth "$CHILD_GROWTH" "$CHILD_GROWTH_CEILING" \
@@ -1375,6 +1460,7 @@ if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
     # harness, and saying so beats reporting a clean run.
     echo "FAIL: soak-daemon found no daemon to sample — the scenario measured nothing" >&2
     RES_FAIL=1
+  fi
   fi
   [ "$SPAWN_FAIL" = 0 ] || RES_FAIL=1
   [ "${DAEMON_WRONG_PID:-0}" = 0 ] || RES_FAIL=1

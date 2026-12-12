@@ -82,6 +82,28 @@ MUST NOT invent a default ceiling.
 - **WHEN** no measured RSS baseline has been recorded
 - **THEN** the RSS gate is unset and the run reports the value without failing on it
 
+### Requirement: The soak gates descriptor and thread growth on macOS
+
+The macOS soak SHALL sample numeric open descriptors and live threads for the
+host, and for the pane daemon in `soak-daemon`, at the settled window boundaries.
+It SHALL enforce the configured descriptor-growth and thread-growth ceilings,
+and SHALL fail as a harness error when either counter cannot be read. It SHALL
+not report unavailable child, zombie, or read-syscall counters as measured zeros.
+
+#### Scenario: macOS host resources remain bounded
+
+- **WHEN** a soak window completes on macOS
+- **THEN** JSON reports host descriptor and thread counts at both boundaries and
+  the larger of those two readings
+- **AND** the run exits with a ceiling failure if descriptor or thread growth
+  exceeds its configured limit
+
+#### Scenario: macOS daemon resources remain bounded
+
+- **WHEN** `soak-daemon` completes on macOS
+- **THEN** JSON reports descriptor and thread counts for the isolated pane daemon
+- **AND** the run exits with a ceiling failure if daemon growth exceeds its limits
+
 ### Requirement: Benchmarks are opt-in and excluded from CI
 
 The idle harness, micro-benchmarks, and flame-graph profiler SHALL be opt-in tools excluded from `just ci` because they are machine-dependent, while the render-decision invariants MUST be enforced in CI as pure unit tests.

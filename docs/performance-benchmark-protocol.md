@@ -243,6 +243,18 @@ isolated `XDG_STATE_HOME`, including cold-state and warm-state launch recipes. P
 the command output and environment. `just bench-idle` and `just bench-steady` use the
 existing CPU harness. `just perf-flood` and `just perf-t3` read current rollup fields;
 `just bench-soak` and `just bench-soak-daemon` enforce their fixed resource ceilings.
+For a long-run resource soak on the 40-worktree fixture, request a two-hour
+measurement window explicitly:
+
+```sh
+just bench-soak-daemon --window-ms 7200000 --json
+```
+
+The Darwin path measures host and daemon RSS, numeric open descriptors, and
+live threads, then enforces descriptor and thread growth ceilings. Linux also
+measures children, zombies, read syscalls, and process starts. Do not interpret
+those Linux-only axes as zero on macOS. Retain the JSON and stderr log from each
+Mac and Linux run with its OS, CPU, commit, and exact command.
 `just bench-micro` covers Criterion microbenchmarks, not interactive latency.
 
 Until the remaining THE-644 work automates paired manifests and missing fixtures,
