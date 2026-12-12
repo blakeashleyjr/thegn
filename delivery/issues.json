@@ -1483,6 +1483,13 @@
       ]
     },
     {
+      "issue": "THE-3031",
+      "project": "Sandbox & Remote 05: macOS",
+      "changes": [
+        "add-seatbelt-backend"
+      ]
+    },
+    {
       "issue": "THE-3038",
       "project": "Agent & Workflow Platform",
       "changes": [

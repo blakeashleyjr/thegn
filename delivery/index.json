@@ -645,9 +645,13 @@
         {
           "issue": "THE-3025",
           "project": "Sandbox & Remote 05: macOS"
+        },
+        {
+          "issue": "THE-3031",
+          "project": "Sandbox & Remote 05: macOS"
         }
       ],
-      "summary": "Add a pure shared SBPL writer, then lower pane policies after the Seatbelt primitive evidence is recorded."
+      "summary": "Add a pure shared SBPL writer, lower pane policies, and supervise the pane daemon's tagged Seatbelt denial stream."
     },
     {
       "change": "add-selected-runner-routing",

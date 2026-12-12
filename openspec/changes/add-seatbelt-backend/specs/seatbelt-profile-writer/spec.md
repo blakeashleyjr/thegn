@@ -49,6 +49,9 @@ handled as events without polling or continuous retry.
 
 #### Scenario: Unified-log permission is unavailable
 
-- **WHEN** starting the log child fails because access is denied
-- **THEN** the supervisor reports that the denial feed is unavailable
-- **AND** pane registration remains successful
+- **WHEN** starting the log child fails because access is denied, or a running
+  child reports `Must be admin` on stderr
+- **THEN** the supervisor reports that the denial feed is unavailable for the
+  lifetime of the daemon
+- **AND** pane registration remains successful without retrying the denied
+  launch after tags are removed and registered again
