@@ -907,7 +907,10 @@ pub fn keep_cfg_mount(existing: &[Mount], m: &Mount) -> bool {
         .max_by_key(|e| e.host.len());
     match parent {
         None => true,
-        Some(p) if p.host == m.host => false,
+        // Compare as paths, not strings: `~/` (expanded with a trailing
+        // slash) names the same directory as `~` and must not slip past the
+        // duplicate check as a "child" that overmounts the parent read-write.
+        Some(p) if Path::new(&p.host) == mpath => false,
         Some(p) => !m.ro && p.ro && (mpath.is_dir() || mpath.is_file()),
     }
 }
@@ -2660,6 +2663,42 @@ mod tests {
             cache: false,
         };
         assert!(keep_cfg_mount(existing, &elsewhere));
+    }
+
+    #[test]
+    fn keep_cfg_mount_trailing_slash_is_an_exact_duplicate() {
+        // `[sandbox] mounts = ["~/"]` expands to `$HOME/`; it names the same
+        // directory as the read-only `$HOME` mount and must be dropped like
+        // `"~"`, not kept as a read-write overmount of the whole home.
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().to_string_lossy().into_owned();
+        let existing = [Mount {
+            host: home.clone(),
+            dest: home.clone(),
+            ro: true,
+            cache: false,
+        }];
+        let slashed = Mount {
+            host: format!("{home}/"),
+            dest: format!("{home}/"),
+            ro: false,
+            cache: false,
+        };
+        assert!(!keep_cfg_mount(&existing, &slashed));
+        // And the reverse spelling: existing mount with the slash.
+        let existing_slashed = [Mount {
+            host: format!("{home}/"),
+            dest: format!("{home}/"),
+            ro: true,
+            cache: false,
+        }];
+        let plain = Mount {
+            host: home.clone(),
+            dest: home,
+            ro: false,
+            cache: false,
+        };
+        assert!(!keep_cfg_mount(&existing_slashed, &plain));
     }
 
     #[test]
