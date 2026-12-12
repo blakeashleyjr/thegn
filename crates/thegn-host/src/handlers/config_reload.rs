@@ -719,7 +719,9 @@ mod tests {
             "ui.sidebar_width"
         ])));
         assert!(!plugins_restart_runs(&keys(&["daemon.enabled"])));
+        assert!(!plugins_restart_runs(&keys(&["client.scope.media"])));
         assert!(automations_run(&keys(&["base_branch"])));
+        assert!(!automations_run(&keys(&["client.scope.media"])));
         assert!(!automations_run(&keys(&["theme.accent"])));
         assert!(!delivery_configured(&Config::default().notifications));
     }

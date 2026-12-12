@@ -51,6 +51,7 @@ pub mod capacity;
 pub mod channel;
 pub mod ci;
 pub mod ci_log;
+pub mod client_scope;
 // Shared MCP/native-shell command admission and receipt policy (THE-2336).
 pub mod command_authority;
 pub mod commit_msg;
@@ -430,6 +431,7 @@ pub mod secret_scan;
 // The SecretStore provider seam (keyring/file/env impl, exec reserved).
 pub mod search_replace;
 pub mod secret_store;
+pub mod seatbelt_probe;
 // The typed secret-reference vocabulary (keyring/env/file/literal), parsed once
 // at config load; redacted Debug, no Display/Serialize of a literal value.
 #[cfg(test)]

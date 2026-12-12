@@ -357,6 +357,46 @@ fn startup_publishes_generation_one_from_one_admission() {
 }
 
 #[test]
+fn client_scope_reload_publishes_the_config_used_by_the_resolver() {
+    let files = sources("[client.scope]\nmedia = \"server\"\n");
+    let host_reads = Cell::new(0);
+    let (process, _) = ProcessAdmission::admit_initial(
+        seed(),
+        thegn_core::db::MigrationActor::Controller,
+        &admit_from(&files, &host_reads),
+    )
+    .unwrap();
+    let relation = thegn_core::client_scope::HostRelation::Different;
+    let before = process.store().display().unwrap();
+    assert_eq!(
+        thegn_core::client_scope::resolve(
+            thegn_core::client_scope::Surface::Media,
+            &before.config().client.scope,
+            relation,
+        ),
+        thegn_core::client_scope::Target::Remote
+    );
+
+    files.bodies.borrow_mut().insert(
+        base_path(),
+        b"[client.scope]\nmedia = \"client\"\n".to_vec(),
+    );
+    let ReloadOutcome::Published(_) = process.reload_with(&admit_from(&files, &host_reads)) else {
+        panic!("valid client scope config reload publishes");
+    };
+
+    let after = process.store().display().unwrap();
+    assert_eq!(
+        thegn_core::client_scope::resolve(
+            thegn_core::client_scope::Surface::Media,
+            &after.config().client.scope,
+            relation,
+        ),
+        thegn_core::client_scope::Target::Local
+    );
+}
+
+#[test]
 fn invalid_startup_config_never_reaches_the_host_store_or_publishes() {
     for body in [
         "branch_prefix = \n", // parse error

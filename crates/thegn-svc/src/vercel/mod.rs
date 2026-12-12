@@ -650,6 +650,9 @@ impl VercelProvider {
             let (page, next) = match self.api().list_page(cursor.as_deref(), "").await {
                 Ok(page) => page,
                 Err(error) => {
+                    if crate::provider::is_provider_auth_expired(&error) {
+                        return Inventory::UnknownError(error);
+                    }
                     return Inventory::Unknown(format!(
                         "vercel: sandbox listing failed: {error:#}"
                     ));
@@ -1024,11 +1027,20 @@ impl VercelProvider {
         self.policies.lock().unwrap().remove(name);
         let (snapshots, complete) = self.api().snapshots_for(name).await?;
         let mut failed = 0usize;
+        let mut auth_error = None;
         for id in &snapshots {
             if let Err(error) = self.api().delete_snapshot(id).await {
-                failed = failed.saturating_add(1);
                 tracing::warn!(sandbox = %name, "vercel: snapshot delete failed: {error:#}");
+                if crate::provider::is_provider_auth_expired(&error) && auth_error.is_none() {
+                    auth_error = Some(error);
+                }
+                failed = failed.saturating_add(1);
             }
+        }
+        if let Some(error) = auth_error {
+            return Err(error.context(format!(
+                "vercel: snapshot cleanup for {name} was refused; keeping its ledger record"
+            )));
         }
         if failed > 0 {
             bail!(
@@ -1236,6 +1248,11 @@ impl VercelProvider {
             }
             crate::vps::Inventory::Unknown(reason) => {
                 bail!("vercel: cannot count existing sandboxes ({reason}); refusing to create");
+            }
+            crate::vps::Inventory::UnknownError(error) => {
+                return Err(
+                    error.context("vercel: cannot count existing sandboxes; refusing to create")
+                );
             }
         };
         let remote_holders = remote

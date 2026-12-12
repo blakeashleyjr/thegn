@@ -41,25 +41,46 @@ if [ ! -r "$cfg" ]; then
 fi
 
 g() { ssh -F "$cfg" -o BatchMode=yes -o ConnectTimeout=10 thegn-winvm "$@"; }
-if ! g true 2>/dev/null; then
+ps_encoded() {
+  printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE | base64 -w0
+}
+ps_remote() {
+  local encoded
+  encoded=$(ps_encoded "$1")
+  g powershell -NoProfile -NonInteractive -EncodedCommand "$encoded"
+}
+if ! ps_remote 'exit 0' >/dev/null 2>&1; then
   sp_note "GUEST part skipped: ssh to thegn-winvm failed (VM down?). Start it with scripts/windows-vm.sh up, then re-run."
-  sp_verdict "WSL2 boots in the guest => WSL/seal/engine checks run in the VM; otherwise on the owner's Windows device" "not computable: guest not reachable"
+  sp_verdict "WSL2 boots and runs uname -r => WSL checks run in the VM; otherwise on the owner's device; never mark WSL checks done from a Linux-only substitute" "inconclusive: guest not reachable"
   exit 0
 fi
 
-ps1() { g powershell -NoProfile -NonInteractive -Command "$1"; }
-sp_cap g-build-ubr 60 g powershell -NoProfile -NonInteractive -Command "[System.Environment]::OSVersion.Version.Build; (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR"
-sp_cap g-hypervisor 60 g powershell -NoProfile -NonInteractive -Command "(Get-CimInstance Win32_ComputerSystem).HypervisorPresent; Get-CimInstance Win32_Processor | Select-Object VirtualizationFirmwareEnabled,SecondLevelAddressTranslationExtensions | Format-List"
-sp_cap g-wsl-version 60 g wsl --version
-sp_cap g-wsl-list 60 g wsl -l -v
-sp_cap g-wsl-uname 120 g wsl -d "$distro" -e uname -r
+pscap() {
+  local name="$1" seconds="$2" script="$3"
+  shift 3
+  local encoded
+  encoded=$(ps_encoded "$script")
+  sp_cap "$name" "$seconds" g powershell -NoProfile -NonInteractive -EncodedCommand "$encoded"
+}
+build_ps='$v=[System.Environment]::OSVersion.Version; $u=(Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion").UBR; Write-Output "$($v.Build).$u"'
+build_encoded=$(ps_encoded "$build_ps")
+sp_cap g-build-ubr 60 g powershell -NoProfile -NonInteractive -EncodedCommand "$build_encoded"
+pscap g-hypervisor 60 '(Get-CimInstance Win32_ComputerSystem).HypervisorPresent; Get-CimInstance Win32_Processor | Select-Object VirtualizationFirmwareEnabled,SecondLevelAddressTranslationExtensions | Format-List'
+sp_cap g-wsl-check 240 "$here/../windows-vm.sh" wsl-check
+wsl_check_rc=$SP_RC
+list_encoded=$(ps_encoded 'wsl -l -v')
+sp_cap g-wsl-list 60 g powershell -NoProfile -NonInteractive -EncodedCommand "$list_encoded"
+pscap g-wsl-uname 120 "`$u = wsl -d '$distro' -e uname -r; `$rc = `$LASTEXITCODE; `$u; if (`$rc -ne 0) { exit `$rc }"
 uname_rc=$SP_RC
-sp_cap g-wsl-uptime 60 g wsl -d "$distro" -e sh -c 'cat /proc/uptime; free -m | head -n2'
+pscap g-wsl-uptime 60 "wsl -d $distro -e sh -c 'cat /proc/uptime; free -m | head -n2'"
+
 hv="$(tr -d '\r' <"$SP_OUT/$item/g-hypervisor.out" | head -n1)"
 sp_kv hypervisor_present "$hv"
-if [ "$uname_rc" -eq 0 ] && [ -s "$SP_OUT/$item/g-wsl-uname.out" ]; then
-  v="WSL2 BOOTS in the guest (uname -r: $(tr -d '\r\0' <"$SP_OUT/$item/g-wsl-uname.out" | head -n1)): WS06-P2-00, P2-10 and P3-04 run in the VM (owner's device as second confirmation where a physical console is needed)"
+list_file="$SP_OUT/$item/g-wsl-list.out"
+if [ "$uname_rc" -eq 0 ] && [ "${wsl_check_rc:-1}" -eq 0 ] && [ -s "$SP_OUT/$item/g-wsl-uname.out" ] &&
+  tr -d '\r\0' <"$list_file" | grep -Eiq '^\s*\*?\s*[^[:space:]]+\s+[^[:space:]]+\s+2\s*$'; then
+  v="WSL2 BOOTS in the guest (wsl-check rc=0; uname -r: $(tr -d '\r\0' <"$SP_OUT/$item/g-wsl-uname.out" | head -n1)): WS06-P2-00, P2-10 and P3-04 run in the VM (owner's device as second confirmation where a physical console is needed)"
 else
-  v="WSL2 does NOT run in the guest (rc=$uname_rc, hypervisor_present=$hv): those three items run on the owner's Windows device; the VM still serves WS06-P0-05 and the job-limit/MXC checks"
+  v="WSL2 was not positively identified (wsl-check rc=${wsl_check_rc:-unknown}, uname rc=$uname_rc, hypervisor_present=$hv): those three items run on the owner's Windows device; the VM still serves WS06-P0-05 and the job-limit/MXC checks"
 fi
 sp_verdict "WSL2 boots and runs uname -r => WSL checks run in the VM; otherwise on the owner's device; never mark WSL checks done from a Linux-only substitute" "$v"

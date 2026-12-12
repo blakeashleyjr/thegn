@@ -18,7 +18,7 @@
     "Sandbox & Remote 05: macOS",
     "Sandbox & Remote 06: Windows",
     "Host Lifecycle & Reliability",
-    "Thegn hosted execution \u2014 pools and recovery"
+    "Thegn hosted execution — pools and recovery"
   ],
   "entries": [
     {
@@ -306,15 +306,19 @@
     },
     {
       "change": "add-launch-admission",
-      "lifecycle": "proposed",
-      "disposition": "strategic-unstarted",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
       "owners": [
         {
           "issue": "THE-2080",
           "project": "Sandbox & Remote 00: Shared contracts"
+        },
+        {
+          "issue": "THE-3027",
+          "project": "Sandbox & Remote 05: macOS"
         }
       ],
-      "summary": "Launch admission contract for the sandbox + remote programme; authored in W0, implemented by WS02-P5 items."
+      "summary": "Launch admission contract, including Seatbelt host self-test, pane refusal, doctor evidence, verification and channel gating; runtime acceptance and owner-Mac verification remain open."
     },
     {
       "change": "add-lead-headless-producers",
@@ -680,7 +684,7 @@
       "owners": [
         {
           "issue": "THE-2332",
-          "project": "Thegn hosted execution \u2014 pools and recovery"
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
       "summary": "SQLite persists attempt history and acknowledged artifact references; managed pool failover and independent data recovery remain open."
@@ -780,7 +784,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511\u2013THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
+      "summary": "First-party worker dictation adds embedded Whisper, rolling previews, pinned models and HTTP. THE-1510 parents THE-1511–THE-1515; THE-148 owns reconciliation. Locked Linux native build, HTTP and synthetic worker evidence is in docs/voice-verification.md; real-platform latency, routing, permissions and release gates remain open."
     },
     {
       "change": "add-vps-providers",
@@ -1233,6 +1237,18 @@
       ],
       "summary": "Centralize authenticated Linear, Jira, and Kaneo HTTP policy with shared operation budgets, origin pinning, bounded bodies, and redirect/encoding refusal. Reviewed and verified with 107 distinct native tests and a 24-case redirect supplement; source/artifact mapping and limitations are in the maintenance08 audit.",
       "archive_path": "openspec/changes/archive/2026-09-30-centralize-tracker-http-policy/"
+    },
+    {
+      "change": "classify-agent-attempt-failures",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2833",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Harness-aware failure classification is partially implemented; trusted retry wiring, real captures, fake harness, reset parsing, and Rust verification remain open."
     },
     {
       "change": "compare-worktree-image",
@@ -3218,6 +3234,18 @@
       ],
       "summary": "THE-2817 lane change.",
       "delivered_at": "2026-11-30"
+    },
+    {
+      "change": "the-2820-client-scope-config",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-2820",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Local client scope config and pure placement resolver; THE-2819 default verification and integration gates remain pending."
     },
     {
       "change": "the-2991-remote-launch-persistence",
