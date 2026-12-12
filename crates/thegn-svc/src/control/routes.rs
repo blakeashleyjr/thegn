@@ -374,6 +374,17 @@ fn api_query_fields(cap: &str) -> &'static [&'static str] {
     }
 }
 
+fn api_strict_query_fields(cap: &str) -> &'static [&'static str] {
+    match cap {
+        "sessions.search" => &["query", "scope", "regex", "worktree"],
+        "worktrees.sandbox_profile" => &["worktree"],
+        "zones.list" => &["repo"],
+        "issues.list" => &["status", "limit", "project", "query", "repo"],
+        "issues.get" => &["account", "repo"],
+        _ => &[],
+    }
+}
+
 /// Resolve a `(method, path, body)` HTTP call for a capability from JSON params
 /// — the shared spine of `thegn api call` (the generic CLI client) and the push
 /// command inbox (the daemon's in-process dispatch). `{placeholders}` in the
@@ -382,9 +393,12 @@ fn api_query_fields(cap: &str) -> &'static [&'static str] {
 /// do so on every method. Other values ride in the JSON body on `POST`.
 /// Non-string query values, including arrays, retain their existing
 /// JSON text representation as one value; an empty query value remains
-/// `name=`; a JSON `null` query value means absent and is omitted. `Err`
-/// names the problem (unknown/unrouted cap, streaming cap, missing, null,
-/// structured or unsafe placeholder).
+/// `name=`. Recognized optional query fields with JSON `null` are omitted;
+/// unknown fields on strict query routes retain their value for handler
+/// validation. Path placeholders accept strings, numbers and booleans, but
+/// reject `null`, arrays and objects. `Err` names the problem
+/// (unknown/unrouted cap, streaming cap, missing, null, structured or unsafe
+/// placeholder).
 ///
 /// This is the ONE place the catalog id → HTTP call mapping lives, so a new door
 /// (the inbox) reuses it rather than growing a second dispatch table.
@@ -413,8 +427,12 @@ pub fn build_call(
         }
     }
     let body = if method == "GET" || method == "DELETE" {
+        let strict_query_fields = api_strict_query_fields(cap);
         for (key, value) in params {
-            if !value.is_null() {
+            if !value.is_null()
+                || (!strict_query_fields.is_empty()
+                    && !strict_query_fields.contains(&key.as_str()))
+            {
                 query.insert(key, value);
             }
         }
@@ -478,7 +496,9 @@ pub fn fill_path(
                 return Err(format!("missing path parameter {key:?} (null)"));
             }
             serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-                return Err(format!("path parameter {key:?} must be a string or number"));
+                return Err(format!(
+                    "path parameter {key:?} must be a string, number or boolean"
+                ));
             }
         };
         if raw.is_empty() {
@@ -1031,6 +1051,23 @@ mod tests {
         let (_, path, body) = build_call("issues.comment", params).unwrap();
         assert_eq!(path, "/v1/issues/linear%3ATHE-1/comment?repo=%2Fr");
         assert_eq!(body, Some(serde_json::json!({"body": "x"})));
+    }
+
+    #[test]
+    fn build_call_preserves_unknown_null_query_fields_on_strict_issue_routes() {
+        let params = serde_json::json!({"team": null})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let (_, path, _) = build_call("issues.list", params).unwrap();
+        assert_eq!(path, "/v1/issues?team=null");
+
+        let params = serde_json::json!({"limit": null})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let (_, path, _) = build_call("issues.list", params).unwrap();
+        assert_eq!(path, "/v1/issues");
     }
 
     #[test]

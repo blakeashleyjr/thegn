@@ -348,6 +348,15 @@ Each retained gap MUST have a one-line reason in the surface-gap ratchet.
 - **WHEN** a verb gains a route in the `ROUTES` table
 - **THEN** `thegn api call <its id>` performs it without any `thegn api` code change
 
+Generic JSON parameters SHALL fill path placeholders from strings, numbers, or
+booleans; null, array, and object path values SHALL be rejected. Remaining
+parameters SHALL be percent-encoded query values on `GET` and `DELETE` calls,
+and declared query parameters SHALL be encoded on every method. Recognized
+query fields with JSON `null` SHALL be omitted where the route treats them as
+absent; unsupported fields on strict query routes SHALL be retained for handler
+validation, including when their value is null. Other `POST` parameters SHALL
+remain in the JSON body.
+
 ### Requirement: The control wire schema is pinned
 
 The control API's wire types SHALL derive a JSON schema emitted to `docs/api/control-v1.json`, and a snapshot test SHALL fail on any wire change that does not regenerate the file (`THEGN_UPDATE_SNAPSHOTS=1`).
