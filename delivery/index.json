@@ -522,7 +522,7 @@
     },
     {
       "change": "add-pr-review-viewed-stacked",
-      "lifecycle": "proposed",
+      "lifecycle": "active",
       "disposition": "strategic-unstarted",
       "owners": [
         {
@@ -530,7 +530,7 @@
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Synced viewed-file state and commit-by-commit review remain unstarted."
+      "summary": "The local viewed-file cache and additive schema migration are implemented; GitHub synchronization, PR view actions, stacked review, and user documentation remain outstanding."
     },
     {
       "change": "add-private-workspaces",

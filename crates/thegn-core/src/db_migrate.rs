@@ -209,6 +209,17 @@ pub(crate) fn migrate_tab_layout_v6(conn: &Connection) {
 /// already applied), so upgrades never reset user data. Called from
 /// `Db::init` after the base CREATEs.
 pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
+    // v125: local cache of PR file review progress. GitHub remains the shared
+    // authority when available; an empty table preserves the pre-feature view.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pr_file_views (
+           worktree TEXT NOT NULL,
+           pr_number INTEGER NOT NULL CHECK(pr_number > 0),
+           file_path TEXT NOT NULL,
+           viewed_at INTEGER NOT NULL,
+           PRIMARY KEY (worktree, pr_number, file_path)
+         );",
+    )?;
     // Additive: a pre-existing v3 worktrees table predates the remote-worktree
     // `location` column. Add it in place (ignored if already present) so local
     // worktree history survives — no full migration/reset needed.

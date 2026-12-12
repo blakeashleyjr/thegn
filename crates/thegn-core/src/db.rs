@@ -255,7 +255,8 @@ mod db_open_memo;
 /// v122: stores whether the merge-gate result used the sealed runner.
 /// v123: quarantines invalid legacy pipeline lease identities and constrains stored identity bytes.
 /// v124: durable lane queue rows and lane event log (THE-2963).
-pub const SCHEMA_VERSION: i64 = 124;
+/// v125: per-worktree pull-request file viewed state (THE-128).
+pub const SCHEMA_VERSION: i64 = 125;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:

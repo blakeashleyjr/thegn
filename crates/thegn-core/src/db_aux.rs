@@ -34,6 +34,10 @@ mod merge_status_tests;
 #[path = "db_merge_candidate_tests.rs"]
 mod merge_candidate_tests;
 
+#[cfg(test)]
+#[path = "db_pr_review_viewed_tests.rs"]
+mod pr_review_viewed_tests;
+
 fn ensure_known_merge_status(status: &str) -> Result<()> {
     anyhow::ensure!(
         MqStatus::parse(status).is_some(),
@@ -437,6 +441,62 @@ fn write_merge_status_claimed(
 }
 
 impl Db {
+    /// Mark a PR file as viewed for one worktree, replacing its timestamp.
+    pub fn put_pr_file_viewed(&self, worktree: &str, pr_number: u64, file_path: &str) -> Result<()> {
+        anyhow::ensure!(
+            (1..=i64::MAX as u64).contains(&pr_number),
+            "PR number must fit a positive SQLite integer"
+        );
+        self.conn().execute(
+            "INSERT INTO pr_file_views(worktree, pr_number, file_path, viewed_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(worktree, pr_number, file_path)
+             DO UPDATE SET viewed_at=excluded.viewed_at",
+            params![worktree, pr_number as i64, file_path, util::now()],
+        )?;
+        Ok(())
+    }
+
+    /// List viewed file paths for one worktree and PR in stable path order.
+    pub fn get_pr_files_viewed(&self, worktree: &str, pr_number: u64) -> Result<Vec<String>> {
+        anyhow::ensure!(
+            (1..=i64::MAX as u64).contains(&pr_number),
+            "PR number must fit a positive SQLite integer"
+        );
+        let mut stmt = self.conn().prepare(
+            "SELECT file_path FROM pr_file_views
+             WHERE worktree=?1 AND pr_number=?2 ORDER BY file_path",
+        )?;
+        let rows = stmt.query_map(params![worktree, pr_number as i64], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Clear one file's viewed state, or all viewed files for a PR when
+    /// `file_path` is `None`.
+    pub fn clear_pr_file_viewed(
+        &self,
+        worktree: &str,
+        pr_number: u64,
+        file_path: Option<&str>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            (1..=i64::MAX as u64).contains(&pr_number),
+            "PR number must fit a positive SQLite integer"
+        );
+        if let Some(file_path) = file_path {
+            self.conn().execute(
+                "DELETE FROM pr_file_views WHERE worktree=?1 AND pr_number=?2 AND file_path=?3",
+                params![worktree, pr_number as i64, file_path],
+            )?;
+        } else {
+            self.conn().execute(
+                "DELETE FROM pr_file_views WHERE worktree=?1 AND pr_number=?2",
+                params![worktree, pr_number as i64],
+            )?;
+        }
+        Ok(())
+    }
+
     fn admit_merge_claim_tx(
         &self,
         request: &MergeClaimRequest,

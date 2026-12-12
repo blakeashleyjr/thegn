@@ -2,7 +2,7 @@
 
 ## 1. Viewed-state cache (thegn-core / state-db)
 
-- [ ] 1.1 Bump `user_version`: add `pr_file_views (worktree, pr_number, file_path,
+- [x] 1.1 Bump `user_version`: add `pr_file_views (worktree, pr_number, file_path,
 viewed_at)` + accessors `put_pr_file_viewed` / `get_pr_files_viewed` /
       `clear_pr_file_viewed` — **unit tests**: put+get round-trip, per-worktree/PR
       scoping, additive migration (absent table ⇒ empty).
