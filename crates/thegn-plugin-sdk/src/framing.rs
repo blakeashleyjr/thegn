@@ -120,7 +120,8 @@ impl Write for BoundedBuffer {
         if self.0.capacity() < self.0.len() + bytes.len() {
             let target = (self.0.len() + bytes.len())
                 .max(self.0.capacity().saturating_mul(2))
-                .min(MAX_FRAME_BYTES - 1);
+                .max((self.0.len() + bytes.len()).saturating_add(1))
+                .min(MAX_FRAME_BYTES);
             self.0.reserve_exact(target - self.0.len());
         }
         self.0.extend_from_slice(bytes);
@@ -134,7 +135,6 @@ impl Write for BoundedBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde::Serialize;
     use serde_json::json;
     #[test]
     fn framed_round_trip_and_eof() {
@@ -169,10 +169,12 @@ mod tests {
         struct PartialFailure {
             bytes: Vec<u8>,
             calls: usize,
+            offered: Vec<Vec<u8>>,
         }
         impl Write for PartialFailure {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                 self.calls += 1;
+                self.offered.push(bytes.to_vec());
                 if self.calls == 1 {
                     self.bytes.extend_from_slice(&bytes[..2]);
                     Ok(2)
@@ -187,20 +189,22 @@ mod tests {
         let mut out = FrameWriter::new(PartialFailure {
             bytes: Vec::new(),
             calls: 0,
+            offered: Vec::new(),
         });
         assert!(out.write(&json!({"method":"one"})).is_err());
+        assert_eq!(out.inner.offered[0], b"{\"method\":\"one\"}\n");
         let calls_after_failure = out.inner.calls;
         assert!(out.write(&json!({"method":"two"})).is_err());
         assert_eq!(out.inner.calls, calls_after_failure);
     }
     #[test]
     fn serde_data_errors_are_not_reported_as_size_errors() {
-        #[derive(Serialize)]
-        struct NonFinite(f64);
+        let invalid_map = std::collections::BTreeMap::from([((1_u8, 2_u8), 3_u8)]);
         let mut out = FrameWriter::new(Vec::new());
-        let error = out.write(&NonFinite(f64::NAN)).unwrap_err();
+        let error = out.write(&invalid_map).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "plugin message cannot be encoded as JSON");
+        assert!(out.into_inner().is_empty());
     }
 }
 
