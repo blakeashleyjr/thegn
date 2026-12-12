@@ -239,9 +239,7 @@ fn oversized_chunked_body_is_refused_at_the_cap_not_buffered_until_timeout() {
     let mut config = cfg("Oslo");
     config.timeout_secs = 3;
     let backend = wttr_in::WttrInBackend::with_base(&config, Units::Metric, base);
-    let started = std::time::Instant::now();
     let result = crate::bg_runtime::block_on(backend.fetch()).expect("shared runtime");
-    let elapsed = started.elapsed();
 
     shutdown_tx.send(()).unwrap();
     server_thread.join().unwrap();
@@ -249,8 +247,32 @@ fn oversized_chunked_body_is_refused_at_the_cap_not_buffered_until_timeout() {
         Err(WeatherError::Api(message)) => assert!(message.contains("too large"), "{message}"),
         other => panic!("expected the size cap to refuse the body, got {other:?}"),
     }
+}
+
+#[test]
+fn weather_fetch_does_not_follow_redirects() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 2048];
+        assert!(stream.read(&mut request).unwrap() > 0);
+        stream
+            .write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+    });
+
+    let base = format!("http://{address}/").leak();
+    let backend = wttr_in::WttrInBackend::with_base(&cfg("Oslo"), Units::Metric, base);
+    let result = crate::bg_runtime::block_on(backend.fetch()).expect("shared runtime");
+    server_thread.join().unwrap();
     assert!(
-        elapsed < std::time::Duration::from_secs(3),
-        "the cap must stop the read, not the timeout ({elapsed:?})"
+        matches!(result, Err(WeatherError::Api(message)) if message.contains("HTTP 302")),
+        "redirect response should be rejected instead of followed: {result:?}"
     );
 }

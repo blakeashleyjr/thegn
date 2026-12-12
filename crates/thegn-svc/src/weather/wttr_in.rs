@@ -110,6 +110,10 @@ fn shared_client() -> Result<&'static reqwest::Client, WeatherError> {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .user_agent(USER_AGENT)
+                // Weather endpoints are fixed HTTPS origins; following a redirect
+                // could downgrade transport or forward the configured location URL
+                // as a Referer to a different origin.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|_| "weather HTTP client configuration failed".to_string())
         })

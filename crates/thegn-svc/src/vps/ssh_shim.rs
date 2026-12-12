@@ -585,6 +585,68 @@ pub fn parse_find_listing(out: &str) -> Vec<crate::provider::FileEntry> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    struct FakeSsh {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _dir: tempfile::TempDir,
+        original_path: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeSsh {
+        fn drop(&mut self) {
+            // SAFETY: tests using the fake ssh are serialized by FAKE_SSH_LOCK.
+            unsafe {
+                if let Some(path) = self.original_path.take() {
+                    std::env::set_var("PATH", path);
+                } else {
+                    std::env::remove_var("PATH");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    static FAKE_SSH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    fn fake_ssh() -> FakeSsh {
+        use std::os::unix::fs::PermissionsExt;
+
+        let lock = FAKE_SSH_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("ssh");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\nscript=$(cat)\ncase \"$script\" in\n  cat\\ *) printf 'file-bytes'; printf 'read warning\\n' >&2 ;;\n  find\\ *) printf 'f\\t3\\tfoo\\n'; printf 'f\\t99\\tfrom-stderr\\n' >&2 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let original_path = std::env::var_os("PATH");
+        let mut path = dir.path().as_os_str().to_os_string();
+        path.push(":");
+        if let Some(original) = &original_path {
+            path.push(original);
+        }
+        // SAFETY: tests using the fake ssh are serialized by FAKE_SSH_LOCK.
+        unsafe { std::env::set_var("PATH", path) };
+        FakeSsh {
+            _lock: lock,
+            _dir: dir,
+            original_path,
+        }
+    }
+
+    #[cfg(unix)]
+    fn fake_shim() -> SshShim {
+        SshShim {
+            name: "fake-ssh-public-ops".into(),
+            ip: "192.0.2.1".into(),
+            user: "root".into(),
+            key_path: "/tmp/fake-ssh-key".into(),
+        }
+    }
+
     #[test]
     fn ssh_shim_windows_returns_none() {
         assert_eq!(
@@ -714,6 +776,29 @@ mod tests {
         assert_eq!(raw.stderr, b"WARN");
         assert_eq!(read_result("/f", raw.clone()).unwrap(), b"FILE");
         assert_eq!(raw.combined(), "FILEWARN");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn public_read_returns_only_fake_ssh_stdout() {
+        let _fake_ssh = fake_ssh();
+        let bytes = fake_shim().read("/remote/file").await.unwrap();
+        assert_eq!(bytes, b"file-bytes");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn public_list_dir_ignores_fake_ssh_stderr() {
+        let _fake_ssh = fake_ssh();
+        let entries = fake_shim().list_dir("/remote").await.unwrap();
+        assert_eq!(
+            entries,
+            vec![crate::provider::FileEntry {
+                name: "foo".into(),
+                is_dir: false,
+                size: 3,
+            }]
+        );
     }
 
     #[test]

@@ -75,7 +75,16 @@ shown at launch with no network access; a snapshot older than
 `stale_after_secs` MUST render with a staleness indication, and one older
 than a hard expiry MUST hide rather than mislead. A fetch failure MUST keep
 the last-good snapshot and produce no toast, statusbar error, or status-line
-noise — provider reachability is reported by `thegn doctor` only.
+noise — provider reachability is reported by `thegn doctor` only. The provider
+MUST stop reading and reject a response as soon as its body exceeds 1 MiB,
+including when `Content-Length` is absent, and MUST NOT follow redirects.
+
+#### Scenario: Oversized weather response
+
+- **WHEN** a successful weather response exceeds 1 MiB, with or without a
+  `Content-Length` header
+- **THEN** the provider stops reading when the limit is crossed and reports an
+  oversized-response error
 
 #### Scenario: Launch offline
 
