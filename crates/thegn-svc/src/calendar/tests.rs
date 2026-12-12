@@ -1129,6 +1129,35 @@ async fn caldav_delta_without_sync_token_falls_back_to_one_full_fetch() {
 }
 
 #[tokio::test]
+async fn caldav_cursor_from_old_collection_matcher_forces_full_query() {
+    let snapshot =
+        "<multistatus xmlns=\"DAV:\"><sync-token>fresh-token</sync-token></multistatus>".to_string();
+    let (address, requests, server) =
+        serve_caldav_delta_then_snapshot(snapshot.clone(), snapshot).await;
+    let account = CalendarAccount {
+        url: format!("http://{address}/cal/"),
+        allow_private_network: true,
+        calendar_ids: vec!["work".into()],
+        ..account("dav", CalendarProviderKind::CalDav)
+    };
+    let backend = caldav::CalDavBackend::new(&account, adm());
+    let current_cursor = caldav::scope_token(&["work".into()], "UTC", "old-token");
+    let old_cursor = current_cursor.replacen("tgf3:", "tgf2:", 1);
+
+    backend
+        .list_events(window().0, window().1, &old_cursor)
+        .await
+        .unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].1.contains("<c:calendar-query"));
+    assert!(!requests[0].1.contains("old-token"));
+    drop(requests);
+    server.abort();
+}
+
+#[tokio::test]
 async fn oversized_chunked_and_encoded_calendar_bodies_are_rejected_before_parse() {
     use axum::Router;
     use axum::body::Body;

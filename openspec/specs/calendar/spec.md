@@ -155,7 +155,7 @@ a misconfigured value cannot poll a provider in a tight loop.
 
 - **WHEN** an account points at a directory containing `.ics` files
 - **THEN** every file in it is read as one calendar, and files that are not
-  `.ics` are ignored
+  `.ics` are ignored. The `.ics` extension match is ASCII case-insensitive.
 
 #### Scenario: One account is broken
 

@@ -345,7 +345,7 @@ fn page_from_multistatus(
     .map(|page| page.with_diagnostics(diagnostics))
 }
 
-const SCOPE_PREFIX: &str = "tgf2:";
+const SCOPE_PREFIX: &str = "tgf3:";
 
 /// A stable (FNV-1a) digest of the effective collection filter, independent of
 /// order and duplicates. `DefaultHasher` is not stable across releases, and the
@@ -682,16 +682,7 @@ pub(crate) fn href_in_collections(href: &str, ids: &[String]) -> bool {
     if ids.is_empty() {
         return true;
     }
-    // Only a leading `scheme://` makes the href absolute; a `://` inside the
-    // path or query of a relative href must not be mistaken for one.
-    let absolute = href
-        .find("://")
-        .filter(|&i| !href[..i].contains(['/', '?', '#']));
-    let path = match absolute {
-        Some(i) => href[i + 3..].find('/').map_or("", |j| &href[i + 3 + j..]),
-        None => href,
-    };
-    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let path = href_path(href);
     // Compare decoded: servers percent-encode hrefs while users type plain ids.
     let path = percent_decode(path);
     let Some((parent, _)) = path.trim_end_matches('/').rsplit_once('/') else {
@@ -714,12 +705,32 @@ pub(crate) fn href_in_collections(href: &str, ids: &[String]) -> bool {
 /// The event uid a collection href refers to: the last path segment with its
 /// `.ics` extension removed, which is the convention every CalDAV server uses.
 pub(crate) fn uid_from_href(href: &str) -> String {
-    let segment = href
+    let path = href_path(href);
+    let segment = path
         .trim_end_matches('/')
         .rsplit('/')
         .next()
-        .unwrap_or(href);
+        .unwrap_or(path);
     segment.strip_suffix(".ics").unwrap_or(segment).to_string()
+}
+
+/// The URI path, with its query, fragment, and optional authority removed.
+/// Relative references are returned as-is apart from query and fragment.
+fn href_path(href: &str) -> &str {
+    let reference = href.split(['?', '#']).next().unwrap_or(href);
+    // Only a leading `scheme://` makes the href absolute; a `://` inside the
+    // path must not be mistaken for an authority delimiter.
+    let authority_start = reference
+        .find("://")
+        .filter(|&i| !reference[..i].contains('/'))
+        .map(|i| i + 3)
+        .or_else(|| reference.strip_prefix("//").map(|_| 2));
+    match authority_start {
+        Some(start) => reference[start..]
+            .find('/')
+            .map_or("", |slash| &reference[start + slash..]),
+        None => reference,
+    }
 }
 
 #[cfg(test)]
@@ -743,6 +754,20 @@ mod tests {
             "/dav/other/e.ics?back=http://h/work/x",
             &ids
         ));
+    }
+
+    #[test]
+    fn collection_matching_ignores_query_and_authority() {
+        let ids = vec!["work".to_string()];
+        assert!(!href_in_collections("https://h?back=/dav/work/e.ics", &ids));
+        assert!(!href_in_collections("https://h# /dav/work/e.ics", &ids));
+    }
+
+    #[test]
+    fn legacy_deletion_uid_comes_from_uri_path_before_query_or_fragment() {
+        assert_eq!(uid_from_href("/dav/work/a.ics?back=/b.ics"), "a");
+        assert_eq!(uid_from_href("https://h?back=/dav/work/b.ics"), "");
+        assert_eq!(uid_from_href("https://h/dav/work/c.ics#fragment/d.ics"), "c");
     }
 
     #[test]
@@ -1041,6 +1066,10 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
         assert_eq!(unscope_token(&[], "UTC", &stored), "");
         assert_eq!(unscope_token(&work, "UTC", "srv-1"), "");
         assert_eq!(unscope_token(&work, "UTC", "tgf1:zz"), "");
+        assert_eq!(
+            unscope_token(&work, "UTC", "tgf2:0123456789abcdef:srv-1"),
+            ""
+        );
         assert_eq!(
             unscope_token(&work, "UTC", "tgf1:0123456789abcdef:srv-1"),
             ""
