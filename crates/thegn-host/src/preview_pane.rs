@@ -706,6 +706,38 @@ mod tests {
     }
 
     #[test]
+    fn files_preview_routes_docx_archive_and_unknown_binary_fixtures() {
+        let dir = tempfile::tempdir().unwrap();
+        let docx = dir.path().join("guide.docx");
+        std::fs::write(&docx, docx_fixture(DOC_XML.as_bytes(), 0, 0)).unwrap();
+        let (text, raster) = route_and_render(&docx, false, &no_cancel());
+        assert!(raster.is_none());
+        assert_eq!(
+            text.unwrap()
+                .get(2..4)
+                .unwrap_or(&[])
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["First para", "Second & last"]
+        );
+
+        let archive = dir.path().join("bundle.zip");
+        std::fs::write(&archive, zip_fixture("inside/readme.txt")).unwrap();
+        let (text, raster) = route_and_render(&archive, false, &no_cancel());
+        assert!(raster.is_none());
+        let lines = text.unwrap();
+        assert_eq!(lines[0], "zip archive, 1 entries");
+        assert!(lines[2].contains("inside/readme.txt"), "{lines:?}");
+
+        let unknown = dir.path().join("opaque.bin");
+        std::fs::write(&unknown, b"\0unknown binary").unwrap();
+        let (text, raster) = route_and_render(&unknown, false, &no_cancel());
+        assert!(raster.is_none());
+        assert!(text.unwrap()[0].starts_with("binary file: first 15 bytes shown as hex"));
+    }
+
+    #[test]
     fn text_route_with_late_nul_falls_back_to_hex() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notes.txt");

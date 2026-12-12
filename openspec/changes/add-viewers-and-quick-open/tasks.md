@@ -25,15 +25,24 @@
 - [x] 2.1 Mouse-seam drag model: press-on-tree-row → drag, release-over-target →
       action (terminal path-insert vs markdown-link insert) — **unit tests** for
       the pure target-resolution + payload-formatting logic. (`src/dragdrop.rs`.)
-- [ ] 2.2 Wire the drag model into the existing TUI mouse event handling
+- [x] 2.2 Wire the drag model into the existing TUI mouse event handling
       (in-process panes only; TUI-limited). Shipped b150 for terminal panes:
-      `run.rs` arms a file-row drag, hit-tests displayed center panes and
-      inserts shell-safe paths through bracketed paste. Editor and preview
-      target resolution, live TUI check and e2e coverage remain open. Pure
-      payload tests include
+      `run.rs` arms a file-row drag, hit-tests displayed center panes, resolves
+      the release-time editor path, and inserts shell-safe paths or relative
+      Markdown links through bracketed paste. The inline Files preview remains
+      read-only and rejects drops.
+      `release_surface_routes_terminal_markdown_preview_and_missed_click`
+      exercises release routing;
+      `files_preview_routes_docx_archive_and_unknown_binary_fixtures` exercises
+      the three Files-preview routes. Live TUI/e2e execution remains open
+      because this lane forbids builds and the local runner is unavailable.
+      Payload tests include
       `terminal_drop_quotes_paths_with_spaces_and_quotes`,
       `terminal_drop_refuses_control_characters`, and
-      `markdown_drop_escapes_label_and_encodes_destination`.
+      `markdown_drop_escapes_label_and_encodes_destination`,
+      `markdown_drop_is_relative_to_nested_receiving_document`,
+      `markdown_drop_preserves_backslash_in_unix_basename`, and
+      `markdown_drop_escapes_emphasis_and_inline_html_in_label`.
 
 ## 3. Quick-Open two-pass ranking (M 777)
 
