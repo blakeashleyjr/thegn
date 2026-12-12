@@ -314,12 +314,6 @@ impl Api for client::VercelClient {
 static CREATE_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// `(sandbox name, session id)` pairs already warned about reaching the plan's
-/// extension ceiling (one `warn` per process per session). The plan ceiling
-/// bounds one session, so a resumed sandbox (a new session) extends again.
-static CEILING_WARNED: LazyLock<Mutex<HashSet<(String, String)>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
-
 /// Removes a freshly reserved intent unless creation reached the POST (the
 /// `_at` twin of `registry::IntentGuard`, bound to this provider's ledger dir).
 struct IntentGuard {
@@ -519,8 +513,8 @@ pub struct VercelProvider {
     client: client::VercelClient,
     owner: Option<String>,
     worktree: Option<String>,
-    /// name -> current session id (in-process cache only).
-    sessions: Mutex<HashMap<String, String>>,
+    /// name -> current session id and its plan-ceiling warning state.
+    sessions: Mutex<HashMap<String, SessionState>>,
     /// name -> (session id, estimated expiry in unix ms). Sessions this process
     /// did not start are estimated as already due, so the bridge extends early
     /// rather than late (the lifetime ceiling still bounds every extension).
@@ -533,6 +527,11 @@ pub struct VercelProvider {
     destroy_budget: Duration,
     #[cfg(test)]
     fake: Option<std::sync::Arc<dyn Api>>,
+}
+
+struct SessionState {
+    id: String,
+    ceiling_warned: bool,
 }
 
 impl VercelProvider {
@@ -703,10 +702,18 @@ impl VercelProvider {
     }
 
     fn remember_session(&self, name: &str, session: &str, started_here: bool) {
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(name.to_string(), session.to_string());
+        let mut sessions = self.sessions.lock().unwrap();
+        let fresh_session = sessions.get(name).is_none_or(|known| known.id != session);
+        if fresh_session {
+            sessions.insert(
+                name.to_string(),
+                SessionState {
+                    id: session.to_string(),
+                    ceiling_warned: false,
+                },
+            );
+        }
+        drop(sessions);
         let mut expiry = self.expiry.lock().unwrap();
         let fresh = expiry.get(name).is_none_or(|(known, _)| known != session);
         if started_here || fresh {
@@ -850,7 +857,7 @@ impl VercelProvider {
 
     /// Extend the session timeout when due (bridge and one-shot exec). `Some(ms)` is the
     /// extension made; `None` = not due, not running, unbounded by a known
-    /// creation time, or at the plan ceiling (warned once per sandbox).
+    /// creation time, or at the plan ceiling (warned once per session).
     pub async fn extend_if_due(&self, name: &str) -> Result<Option<u64>> {
         checked_name(name)?;
         let Some(view) = self.api().get(name, false).await? else {
@@ -860,15 +867,20 @@ impl VercelProvider {
         else {
             return Ok(None);
         };
-        let ceiling_key = (name.to_string(), session.to_string());
-        if CEILING_WARNED.lock().unwrap().contains(&ceiling_key) {
+        self.remember_session(name, session, false);
+        if self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(name)
+            .is_some_and(|state| state.id == session && state.ceiling_warned)
+        {
             return Ok(None);
         }
         // Without a creation time the lifetime ceiling cannot bound us.
         let Some(created_at_ms) = view.created_at_ms.filter(|ms| *ms > 0) else {
             return Ok(None);
         };
-        self.remember_session(name, session, false);
         let now = now_ms();
         // A GET just saw this session Running, so it has not expired: an estimate in
         // the past is stale bookkeeping, not expiry. The lifetime ceiling still bounds it.
@@ -897,7 +909,17 @@ impl VercelProvider {
                 Ok(Some(ms))
             }
             client::ExtendOutcome::AtCeiling => {
-                if CEILING_WARNED.lock().unwrap().insert(ceiling_key) {
+                let mut sessions = self.sessions.lock().unwrap();
+                let warned = sessions.get_mut(name).is_some_and(|state| {
+                    if state.id == session {
+                        let first = !state.ceiling_warned;
+                        state.ceiling_warned = true;
+                        first
+                    } else {
+                        false
+                    }
+                });
+                if warned {
                     tracing::warn!(
                         sandbox = %name,
                         "vercel: session timeout is at the plan ceiling; no further extensions"

@@ -219,8 +219,8 @@ pub(super) async fn drive_stream<O: StreamOps>(
     }
 }
 
-/// SIGTERM, wait up to `KILL_GRACE` for the command to end (forwarding its
-/// last output and exit), then SIGKILL.
+/// SIGTERM, wait up to `KILL_GRACE` for a confirmed command exit (forwarding its
+/// last output and exit), then SIGKILL if the log stream is lost or times out.
 async fn terminate<O: StreamOps>(
     ops: &O,
     logs: &mut tokio::sync::mpsc::Receiver<LogLine>,
@@ -229,7 +229,7 @@ async fn terminate<O: StreamOps>(
     if let Err(e) = ops.kill(SIGTERM).await {
         tracing::debug!(target: "thegn::provider", error = %e, "vercel stream SIGTERM failed");
     }
-    let ended = tokio::time::timeout(KILL_GRACE, async {
+    let exited = tokio::time::timeout(KILL_GRACE, async {
         while let Some(line) = logs.recv().await {
             match log_step(line) {
                 LogStep::Output(bytes) => {
@@ -238,17 +238,19 @@ async fn terminate<O: StreamOps>(
                 }
                 LogStep::Exit(code) => {
                     send_exit(frames_tx, code).await;
-                    return;
+                    return true;
                 }
-                LogStep::Lost | LogStep::Ignore => {}
+                LogStep::Lost => return false,
+                LogStep::Ignore => {}
             }
         }
+        false
     })
     .await;
-    if ended.is_err()
-        && let Err(e) = ops.kill(SIGKILL).await
-    {
-        tracing::debug!(target: "thegn::provider", error = %e, "vercel stream SIGKILL failed");
+    if !matches!(exited, Ok(true)) {
+        if let Err(e) = ops.kill(SIGKILL).await {
+            tracing::debug!(target: "thegn::provider", error = %e, "vercel stream SIGKILL failed");
+        }
     }
 }
 
@@ -479,6 +481,31 @@ mod tests {
             .expect("log");
         assert_eq!(drain(&mut sess).await, (b"bye".to_vec(), Some(143)));
         assert_eq!(fake.calls(), vec![Call::Kill(15)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_kills_after_the_log_stream_is_lost() {
+        let fake = Fake::default();
+        let (log_tx, log_rx) = tokio::sync::mpsc::channel(8);
+        let mut sess = spawn_stream(fake.clone(), LogStream::from_receiver(log_rx), "s".into());
+        sess.control.send(ExecControl::Close).await.expect("close");
+        for _ in 0..10_000 {
+            if fake.calls() == vec![Call::Kill(15)] {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fake.calls(), vec![Call::Kill(15)], "SIGTERM before log loss");
+        log_tx
+            .send(LogLine::Error {
+                code: "thegn_stream".into(),
+                message: "log stream transport failed".into(),
+            })
+            .await
+            .expect("log");
+        drop(log_tx);
+        assert_eq!(drain(&mut sess).await, (Vec::new(), None));
+        assert_eq!(fake.calls(), vec![Call::Kill(15), Call::Kill(9)]);
     }
 
     #[tokio::test(start_paused = true)]
