@@ -45,6 +45,8 @@ def test_mobile_shell_uses_androidenv(flake: str, _readme: str) -> list[str]:
         problems.append("flake.nix does not compose Android packages with androidenv")
     if not re.search(r"\bincludeNDK\s*=\s*true\s*;", flake):
         problems.append("androidenv composition must set includeNDK = true")
+    if not re.search(r"\bndkVersions\s*=\s*\[\s*androidNdkVersion\s*\]\s*;", flake):
+        problems.append("androidenv composition must use androidNdkVersion")
     if "androidSdk" not in shell:
         problems.append("devShells.mobile does not include the androidenv SDK")
     return problems
@@ -80,8 +82,26 @@ def test_licence_scoped(flake: str, _readme: str) -> list[str]:
     ):
         problems.append("androidPkgs must use an explicit androidUnfreeNames predicate")
     names = re.search(r"\bandroidUnfreeNames\s*=\s*\[(.*?)\]", flake, re.DOTALL)
-    if names is None or not re.search(r'"[^"]+"', names.group(1)):
-        problems.append("androidUnfreeNames must be an explicit non-empty list")
+    expected_names = {
+        "androidsdk",
+        "android-sdk-platform-tools",
+        "android-sdk-tools",
+        "android-sdk-build-tools",
+        "android-sdk-platforms",
+        "android-sdk-ndk",
+        "cmdline-tools",
+        "platform-tools",
+        "build-tools",
+        "platforms",
+        "ndk",
+        "tools",
+        "cmake",
+    }
+    actual_names = set(re.findall(r'"([^"]+)"', names.group(1))) if names else set()
+    if names is None or actual_names != expected_names:
+        problems.append(
+            "androidUnfreeNames must exactly match the Android SDK and archive derivations"
+        )
     return problems
 
 
@@ -163,6 +183,20 @@ def selftest() -> list[str]:
     )
     if not any("allowUnfree globally" in item for item in problems_for(broad_unfree, readme)):
         problems.append("selftest: global allowUnfree was not rejected")
+    broadened_android = flake.replace(
+        '"cmake"\n      ];',
+        '"cmake"\n        "steam"\n      ];',
+    )
+    if not any("exactly match" in item for item in problems_for(broadened_android, readme)):
+        problems.append("selftest: an unrelated unfree name was not rejected")
+    drifting_ndk = flake.replace(
+        "ndkVersions = [androidNdkVersion];",
+        'ndkVersions = ["27.2.12479018"];',
+    )
+    if not any(
+        "must use androidNdkVersion" in item for item in problems_for(drifting_ndk, readme)
+    ):
+        problems.append("selftest: an NDK composition version drift was not rejected")
     return problems
 
 

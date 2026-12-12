@@ -1585,6 +1585,13 @@
       "changes": [
         "the-3072-tab-strip-overflow"
       ]
+    },
+    {
+      "issue": "THE-3128",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "provide-android-sdk-dev-shell"
+      ]
     }
   ]
 }

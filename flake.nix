@@ -82,6 +82,13 @@
         "android-sdk-build-tools"
         "android-sdk-platforms"
         "android-sdk-ndk"
+        "cmdline-tools"
+        "platform-tools"
+        "build-tools"
+        "platforms"
+        "ndk"
+        "tools"
+        "cmake"
       ];
       androidSupported = system == "x86_64-linux" || system == "aarch64-darwin";
       androidPkgs = import nixpkgs {

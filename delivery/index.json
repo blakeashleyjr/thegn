@@ -2360,6 +2360,18 @@
       "summary": "Prove local bwrap user namespace support with a bounded probe, classify failures, and explain Ubuntu AppArmor remediation."
     },
     {
+      "change": "provide-android-sdk-dev-shell",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-3128",
+          "project": "Cross-Platform Support & Verification"
+        }
+      ],
+      "summary": "Provide the pinned Android SDK and NDK in the mobile shell; native Darwin path and revision verification remains open."
+    },
+    {
       "change": "provider-exec-owner-disambiguation",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
