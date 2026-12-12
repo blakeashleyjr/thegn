@@ -205,18 +205,42 @@ fn resume_initial_thread(pid: u32) -> io::Result<()> {
     }
 }
 
+/// Write `payload` to `out`, returning how many bytes were accepted even when the write fails.
+fn feed_stdin<W: Write>(out: &mut W, payload: &[u8]) -> (u64, io::Result<()>) {
+    let mut written = 0_usize;
+    while written < payload.len() {
+        match out.write(&payload[written..]) {
+            Ok(0) => {
+                return (written as u64, Err(io::ErrorKind::WriteZero.into()));
+            }
+            Ok(count) => written += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return (written as u64, Err(error)),
+        }
+    }
+    (written as u64, Ok(()))
+}
+
 enum Message {
     Bytes(Which, Vec<u8>),
     Eof(Which),
 }
 
-fn reader<R: Read + Send + 'static>(mut pipe: R, which: Which, tx: SyncSender<Message>) {
+/// Read `pipe` into `tx` until EOF. Once the run is over (receiver gone), a reader whose run
+/// ended `Detached` keeps reading and discarding until EOF so surviving group members that still
+/// hold the pipe do not get a broken pipe; any other run closes the pipe.
+fn reader<R: Read + Send + 'static>(
+    mut pipe: R,
+    which: Which,
+    tx: SyncSender<Message>,
+    sink: Arc<AtomicBool>,
+) {
     let mut buf = [0_u8; 8192];
     loop {
         match pipe.read(&mut buf) {
             Ok(0) => {
                 if tx.send(Message::Eof(which)).is_err() {
-                    break;
+                    // The run is over; nothing is left to tell.
                 }
                 break;
             }
@@ -224,6 +248,7 @@ fn reader<R: Read + Send + 'static>(mut pipe: R, which: Which, tx: SyncSender<Me
                 if tx
                     .send(Message::Bytes(which, buf[..count].to_vec()))
                     .is_err()
+                    && !sink.load(Ordering::Acquire)
                 {
                     break;
                 }
@@ -234,12 +259,18 @@ fn reader<R: Read + Send + 'static>(mut pipe: R, which: Which, tx: SyncSender<Me
     }
 }
 
-fn start_reader<R: Read + Send + 'static>(pipe: Option<R>, which: Which, tx: &SyncSender<Message>) {
+fn start_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    which: Which,
+    tx: &SyncSender<Message>,
+    sink: &Arc<AtomicBool>,
+) {
     if let Some(pipe) = pipe {
         let sender = tx.clone();
+        let sink = Arc::clone(sink);
         let result = thread::Builder::new()
             .name("thegn-proc-read".to_owned())
-            .spawn(move || reader(pipe, which, sender));
+            .spawn(move || reader(pipe, which, sender, sink));
         if let Err(_spawn_error) = result {
             // The pipe closes when its owner is dropped; no reader was created.
         }
@@ -501,7 +532,7 @@ fn run_inner(
                 let spawned = thread::Builder::new()
                     .name("thegn-proc-feed".to_owned())
                     .spawn(move || {
-                        let result = stdin.write_all(&payload);
+                        let result = feed_stdin(&mut stdin, &payload);
                         if feed_tx.send(result).is_err() {
                             // The run ended before it could observe the writer result.
                         }
@@ -519,16 +550,19 @@ fn run_inner(
         None
     };
     let (tx, rx) = mpsc::sync_channel(16);
+    let sink = Arc::new(AtomicBool::new(false));
     let mut child = Some(child);
     start_reader(
         child.as_mut().and_then(|child| child.stdout.take()),
         Which::Stdout,
         &tx,
+        &sink,
     );
     start_reader(
         child.as_mut().and_then(|child| child.stderr.take()),
         Which::Stderr,
         &tx,
+        &sink,
     );
     let start = Instant::now();
     let mut run = Run {
@@ -701,6 +735,10 @@ fn run_inner(
     {
         run.group = detached_group(streams_done(&run, limits));
     }
+    if matches!(run.group, GroupState::Detached) {
+        // Survivors may still hold open pipes: readers keep draining them into the void.
+        sink.store(true, Ordering::Release);
+    }
     // A reader-grace OutputLimit overrides the end; the flag only ever accompanies TimedOut.
     run.idle_expired = run.idle_expired && matches!(&run.end, End::TimedOut);
     aggregate_fit(
@@ -718,13 +756,13 @@ fn run_inner(
         }
     } else {
         match feed_rx.map(|rx| rx.try_recv()) {
-            Some(Ok(Ok(()))) => InputFeed {
-                written: input.map_or(0, |bytes| bytes.len() as u64),
+            Some(Ok((written, Ok(())))) => InputFeed {
+                written,
                 complete: true,
                 error: None,
             },
-            Some(Ok(Err(error))) => InputFeed {
-                written: 0,
+            Some(Ok((written, Err(error)))) => InputFeed {
+                written,
                 complete: false,
                 error: Some(error.kind()),
             },
@@ -857,6 +895,71 @@ mod tests {
         assert_eq!(capture.bytes, first);
         assert!(capture.truncated);
         assert_eq!(capture.total, 3 * 1024 * 1024);
+    }
+
+    struct ShortWriter {
+        accept: usize,
+    }
+
+    impl Write for ShortWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.accept == 0 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            let count = buf.len().min(self.accept).min(3);
+            self.accept -= count;
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn feed_stdin_reports_bytes_accepted_before_a_broken_pipe() {
+        let (written, result) = feed_stdin(&mut ShortWriter { accept: 7 }, b"0123456789");
+        assert_eq!(written, 7);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        let (written, result) = feed_stdin(&mut ShortWriter { accept: 100 }, b"0123456789");
+        assert_eq!(written, 10);
+        assert!(result.is_ok());
+    }
+
+    struct CountingReader {
+        left: usize,
+        read: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let count = buf.len().min(self.left).min(100);
+            self.left -= count;
+            self.read.fetch_add(count, Ordering::SeqCst);
+            Ok(count)
+        }
+    }
+
+    fn run_reader(sink: bool) -> usize {
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        reader(
+            CountingReader {
+                left: 10_000,
+                read: Arc::clone(&read),
+            },
+            Which::Stdout,
+            tx,
+            Arc::new(AtomicBool::new(sink)),
+        );
+        read.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn detached_reader_keeps_draining_after_the_run_is_over() {
+        assert_eq!(run_reader(true), 10_000, "sink must read to EOF");
+        assert!(run_reader(false) < 10_000, "other runs close the pipe");
     }
 
     #[test]
