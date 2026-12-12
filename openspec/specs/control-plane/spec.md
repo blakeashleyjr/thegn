@@ -117,9 +117,12 @@ When an initial reattach fails because the session is gone (expired, reaped, or 
 
 A WebSocket attach stream SHALL expose a `Hello` frame as its first
 client-visible frame. The client MUST validate its protocol version before
-accepting pane frames, and the attach pump MUST NOT publish a snapshot or delta
-ahead of the greeting. After `Hello`, a warm attach SHALL provide its initial
-`PaneSnapshot` before live `PaneDelta` frames.
+accepting pane frames. The `Hello` scope list MUST be an array of strings;
+unknown scope names MUST be ignored so a newer server can greet an older client
+without making the stream undecodable. A malformed scope list MUST be rejected.
+The attach pump MUST NOT publish a snapshot or delta ahead of the greeting.
+After `Hello`, a warm attach SHALL provide its initial `PaneSnapshot` before
+live `PaneDelta` frames.
 
 #### Scenario: Greeting precedes an immediately available snapshot
 
