@@ -3055,6 +3055,40 @@ pub(crate) fn verify_v124_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
+    let columns = {
+        let mut statement = conn.prepare("PRAGMA table_info(pr_file_views)")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let expected = [
+        ("worktree", "TEXT", 1, 1),
+        ("pr_number", "INTEGER", 1, 2),
+        ("file_path", "TEXT", 1, 3),
+        ("viewed_at", "INTEGER", 1, 0),
+    ];
+    if columns.len() != expected.len()
+        || columns.iter().zip(expected).any(|(actual, expected)| {
+            actual.0.as_str() != expected.0
+                || !actual.1.eq_ignore_ascii_case(expected.1)
+                || actual.2 != expected.2
+                || actual.3 != expected.3
+        })
+    {
+        anyhow::bail!(
+            "schema v125 pr_file_views table has an incompatible shape or primary key"
+        );
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);

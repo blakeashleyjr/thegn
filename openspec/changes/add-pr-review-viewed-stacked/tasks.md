@@ -5,7 +5,12 @@
 - [x] 1.1 Bump `user_version`: add `pr_file_views (worktree, pr_number, file_path,
 viewed_at)` + accessors `put_pr_file_viewed` / `get_pr_files_viewed` /
       `clear_pr_file_viewed` — **unit tests**: put+get round-trip, per-worktree/PR
-      scoping, additive migration (absent table ⇒ empty).
+      scoping, additive migration (absent table ⇒ empty), duplicate upsert,
+      file-backed v124 upgrade, and rejection of a malformed current-schema key.
+
+- [x] 1.2 Remove viewed rows when a worktree cache is deleted and re-key them
+      when a worktree is renamed — **unit tests**: close and rename preserve
+      unrelated worktree marks.
 
 ## 2. GitHub sync (thegn-svc)
 
