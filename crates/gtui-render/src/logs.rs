@@ -6,8 +6,10 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 pub struct LogsRenderer;
 
 impl LogsRenderer {
-    /// Build the logs widget for a panel `rows` tall and `width` wide. Only the
-    /// first `rows` lines can ever be visible (no scroll state), so only those
+    /// Build the logs widget for a panel `rows` tall and `width` wide. Frames
+    /// carry log lines in ascending time order, so the panel shows the newest
+    /// lines that fit inside the border (oldest of them on top, like `tail`).
+    /// Only those lines can ever be visible (no scroll state), so only those
     /// are built; each borrows from `frame` and is clipped to the width budget.
     pub fn render<'a>(
         frame: &'a Frame,
@@ -23,7 +25,11 @@ impl LogsRenderer {
 
             if let Some(s_field) = str_field {
                 let budget = crate::clip_budget(width);
-                for val_str in s_field.strings().iter().take(rows) {
+                let strings = s_field.strings();
+                // The border takes the top and bottom rows.
+                let visible = rows.saturating_sub(2);
+                let newest = &strings[strings.len().saturating_sub(visible)..];
+                for val_str in newest {
                     lines.push(Line::from(vec![Span::styled(
                         crate::clip_chars(val_str, budget),
                         Style::default().fg(colors.text),
@@ -68,7 +74,8 @@ mod tests {
         assert_eq!(buffer.cell((2, 1)).unwrap().symbol(), "e");
     }
 
-    /// The pre-borrow implementation: every line cloned, no clipping.
+    /// The pre-borrow implementation (every visible line cloned, no
+    /// clipping), showing the newest lines that fit inside the border.
     fn reference(frame: &Frame, area: Rect) -> Buffer {
         let mut lines = Vec::new();
         let f = frame
@@ -76,7 +83,12 @@ mod tests {
             .iter()
             .find(|f| f.ty == FieldType::String)
             .unwrap();
-        for v in f.strings().to_vec() {
+        let strings = f.strings();
+        let visible = (area.height as usize).saturating_sub(2);
+        for v in strings[strings.len().saturating_sub(visible)..]
+            .iter()
+            .cloned()
+        {
             lines.push(Line::from(vec![Span::styled(
                 v,
                 Style::default().fg(crate::RenderColors::default().text),
@@ -116,6 +128,26 @@ mod tests {
     }
 
     #[test]
+    fn ascending_frames_show_the_newest_lines() {
+        let frame = Frame::new(vec![Field::new_str(
+            "line",
+            vec!["oldest".into(), "middle".into(), "newest".into()],
+        )]);
+        // Four rows: two border rows leave room for the two newest lines.
+        let area = Rect::new(0, 0, 12, 4);
+        let mut buffer = Buffer::empty(area);
+        LogsRenderer::render(&frame, "L", 4, 12, &crate::RenderColors::default())
+            .render(area, &mut buffer);
+        let row = |y: u16| -> String {
+            (1..7)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol().to_string())
+                .collect()
+        };
+        assert_eq!(row(1), "middle");
+        assert_eq!(row(2), "newest");
+    }
+
+    #[test]
     fn supplied_text_color_reaches_the_buffer() {
         let frame = Frame::new(vec![Field::new_str("line", vec!["hello".into()])]);
         let colors = crate::RenderColors {
@@ -124,7 +156,7 @@ mod tests {
         };
         let area = Rect::new(0, 0, 12, 5);
         let mut buffer = Buffer::empty(area);
-        LogsRenderer::render(&frame, "L", 2, 12, &colors).render(area, &mut buffer);
+        LogsRenderer::render(&frame, "L", 5, 12, &colors).render(area, &mut buffer);
         assert_eq!(buffer.cell((1, 1)).unwrap().fg, colors.text);
     }
 }
