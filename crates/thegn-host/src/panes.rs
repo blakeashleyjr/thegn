@@ -718,6 +718,98 @@ struct PreparedShell {
     network_note: Option<String>,
 }
 
+#[derive(Debug)]
+struct SelectedRuntimeFailed {
+    backend: thegn_core::sandbox::Backend,
+    reason: String,
+}
+
+impl std::fmt::Display for SelectedRuntimeFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.backend.label(), self.reason)
+    }
+}
+
+impl std::error::Error for SelectedRuntimeFailed {}
+
+fn drop_failed_backend_from_chain(
+    chain: &mut Vec<String>,
+    failed: thegn_core::sandbox::Backend,
+) {
+    chain.retain(|candidate| thegn_core::sandbox::Backend::parse(candidate) != Some(failed));
+}
+
+fn resolve_shell_with_retry<T>(
+    sandbox: &mut thegn_core::config::SandboxConfig,
+    automatic: bool,
+    mut resolve: impl FnMut(&thegn_core::config::SandboxConfig) -> Option<T>,
+    mut preflight: impl FnMut(&T) -> anyhow::Result<()>,
+) -> anyhow::Result<Option<T>> {
+    let mut retried = false;
+    loop {
+        let Some(selected) = resolve(sandbox) else {
+            return Ok(None);
+        };
+        match preflight(&selected) {
+            Ok(()) => return Ok(Some(selected)),
+            Err(error) => {
+                let Some(unavailable) = error.downcast_ref::<SelectedRuntimeFailed>() else {
+                    return Err(error);
+                };
+                if !automatic || retried {
+                    return Err(error);
+                }
+                let failed = unavailable.backend;
+                retried = true;
+                thegn_core::sandbox_backend::invalidate_probe(
+                    &thegn_core::placement::Placement::Local,
+                    failed,
+                );
+                drop_failed_backend_from_chain(&mut sandbox.backend_chain, failed);
+            }
+        }
+    }
+}
+
+fn terminal_backend_preflight(spec: &thegn_core::sandbox::SandboxSpec) -> anyhow::Result<()> {
+    if spec.backend.is_oci() || spec.backend == thegn_core::sandbox::Backend::Bwrap {
+        // OCI exec preflight requires a container that standalone terminals do
+        // not ensure. Recheck the launch prerequisite used by the picker instead:
+        // daemon liveness for OCI, namespace permission for bwrap.
+        return terminal_backend_preflight_with(spec.backend, |backend| {
+            thegn_core::sandbox_backend::recheck_available(
+                &thegn_core::placement::Placement::Local,
+                backend,
+            )
+        });
+    }
+    Ok(())
+}
+
+fn terminal_backend_preflight_with(
+    backend: thegn_core::sandbox::Backend,
+    probe: impl FnOnce(thegn_core::sandbox::Backend) -> thegn_core::placement::RuntimeProbe,
+) -> anyhow::Result<()> {
+    match probe(backend) {
+        thegn_core::placement::RuntimeProbe::Present => Ok(()),
+        thegn_core::placement::RuntimeProbe::Absent => {
+            let reason = if backend == thegn_core::sandbox::Backend::Bwrap {
+                "namespace creation is no longer permitted"
+            } else {
+                "runtime is unavailable or stopped"
+            };
+            Err(anyhow::Error::new(SelectedRuntimeFailed {
+                backend,
+                reason: reason.into(),
+            }))
+        }
+        thegn_core::placement::RuntimeProbe::Unreachable => Err(anyhow::anyhow!(
+            "{} runtime availability could not be determined",
+            backend.label()
+        )),
+    }
+}
+
 /// Build the sandbox-wrapping argv for a local terminal shell: force the chosen
 /// `backend` into a [`thegn_core::sandbox::SandboxSpec`] anchored at `$HOME`
 /// and `exec` the shell inside it (via
@@ -776,26 +868,36 @@ fn sandbox_prepare_shell(
     sb.backend = be;
     let loc = thegn_core::remote::GitLoc::Local(std::path::PathBuf::from(&home));
     let name = thegn_core::sandbox::container_name(&home);
-    let Some(mut spec) = thegn_core::sandbox::resolve_placed(
-        &sb,
-        &loc,
-        &name,
-        sb.profile,
-        thegn_core::placement::Placement::Local,
-    ) else {
+    let automatic = be == thegn_core::config::SandboxBackend::Auto;
+    let selected = resolve_shell_with_retry(
+        &mut sb,
+        automatic,
+        |sandbox| {
+            let mut spec = thegn_core::sandbox::resolve_placed(
+                sandbox,
+                &loc,
+                &name,
+                sandbox.profile,
+                thegn_core::placement::Placement::Local,
+            )?;
+            if should_auto_enable_nix_daemon_for_local_terminal(
+                sandbox,
+                &spec,
+                cfg!(target_os = "linux") && std::path::Path::new("/etc/NIXOS").exists(),
+            ) {
+                thegn_core::sandbox::add_nix_daemon_access(&mut spec);
+            }
+            Some(spec)
+        },
+        terminal_backend_preflight,
+    )?;
+    let Some(mut spec) = selected else {
         return if sealed {
             refuse("no usable backend resolved")
         } else {
             Ok(None)
         };
     };
-    if should_auto_enable_nix_daemon_for_local_terminal(
-        &sb,
-        &spec,
-        cfg!(target_os = "linux") && std::path::Path::new("/etc/NIXOS").exists(),
-    ) {
-        thegn_core::sandbox::add_nix_daemon_access(&mut spec);
-    }
     // Terminal-connection tabs are center panes routed through the pane daemon,
     // so a local bwrap terminal must drop `--die-with-parent` to survive UI
     // detach (see the daemon-persistent gate in `sandbox::enter_argv`).
@@ -2152,6 +2254,176 @@ mod tests {
     use super::*;
     use crate::layout;
     use crate::session::{GroupKind, Session, WorktreeGroup};
+
+    fn first_chain_backend(
+        sandbox: &thegn_core::config::SandboxConfig,
+    ) -> Option<thegn_core::sandbox::Backend> {
+        sandbox
+            .backend_chain
+            .iter()
+            .find_map(|name| thegn_core::sandbox::Backend::parse(name))
+    }
+
+    #[test]
+    fn stopped_oci_runtime_preflight_is_typed_for_docker_and_podman() {
+        for backend in [
+            thegn_core::sandbox::Backend::Docker,
+            thegn_core::sandbox::Backend::Podman,
+        ] {
+            let error = terminal_backend_preflight_with(backend, |_| {
+                thegn_core::placement::RuntimeProbe::Absent
+            })
+            .expect_err("a stopped OCI runtime is unavailable");
+            let unavailable = error
+                .downcast_ref::<SelectedRuntimeFailed>()
+                .expect("runtime failure must be typed for retry");
+            assert_eq!(unavailable.backend, backend);
+        }
+    }
+
+    #[test]
+    fn denied_namespace_preflight_is_typed_for_bwrap() {
+        let error = terminal_backend_preflight_with(thegn_core::sandbox::Backend::Bwrap, |_| {
+            thegn_core::placement::RuntimeProbe::Absent
+        })
+        .expect_err("denied namespaces make bwrap unavailable");
+        let unavailable = error
+            .downcast_ref::<SelectedRuntimeFailed>()
+            .expect("namespace failure must be typed for retry");
+        assert_eq!(unavailable.backend, thegn_core::sandbox::Backend::Bwrap);
+        assert!(unavailable.reason.contains("namespace"));
+    }
+
+    #[test]
+    fn explicit_backend_preflight_does_not_retry() {
+        let mut sandbox = thegn_core::config::SandboxConfig {
+            backend_chain: [
+                thegn_core::sandbox::Backend::Docker.label().to_string(),
+                thegn_core::sandbox::Backend::Bwrap.label().to_string(),
+            ]
+            .to_vec(),
+            ..Default::default()
+        };
+        let mut resolves = 0;
+        let error = resolve_shell_with_retry(
+            &mut sandbox,
+            false,
+            |sandbox| {
+                resolves += 1;
+                first_chain_backend(sandbox)
+            },
+            |_| {
+                Err(anyhow::Error::new(SelectedRuntimeFailed {
+                    backend: thegn_core::sandbox::Backend::Docker,
+                    reason: "runtime stopped".into(),
+                }))
+            },
+        )
+        .expect_err("explicit backend failure must surface");
+        assert!(error.downcast_ref::<SelectedRuntimeFailed>().is_some());
+        assert_eq!(resolves, 1);
+        assert_eq!(sandbox.backend_chain, ["docker", "bwrap"]);
+    }
+
+    #[test]
+    fn automatic_retry_does_not_retry_an_untyped_preflight_error() {
+        let mut sandbox = thegn_core::config::SandboxConfig {
+            backend_chain: [
+                thegn_core::sandbox::Backend::Docker.label().to_string(),
+                thegn_core::sandbox::Backend::Bwrap.label().to_string(),
+            ]
+            .to_vec(),
+            ..Default::default()
+        };
+        let mut resolves = 0;
+        let error = resolve_shell_with_retry(
+            &mut sandbox,
+            true,
+            |sandbox| {
+                resolves += 1;
+                first_chain_backend(sandbox)
+            },
+            |_| Err(anyhow::anyhow!("exec path failed while runtime is healthy")),
+        )
+        .expect_err("an unrelated preflight error must surface");
+        assert!(error.downcast_ref::<SelectedRuntimeFailed>().is_none());
+        assert_eq!(resolves, 1);
+    }
+
+    #[test]
+    fn automatic_retry_exhaustion_stops_after_one_fallback() {
+        let mut sandbox = thegn_core::config::SandboxConfig {
+            backend_chain: [
+                thegn_core::sandbox::Backend::Docker.label().to_string(),
+                thegn_core::sandbox::Backend::Podman.label().to_string(),
+                "host".into(),
+            ]
+            .to_vec(),
+            ..Default::default()
+        };
+        let mut resolves = 0;
+        let error = resolve_shell_with_retry(
+            &mut sandbox,
+            true,
+            |sandbox| {
+                resolves += 1;
+                first_chain_backend(sandbox)
+            },
+            |backend| {
+                Err(anyhow::Error::new(SelectedRuntimeFailed {
+                    backend: *backend,
+                    reason: "runtime stopped".into(),
+                }))
+            },
+        )
+        .expect_err("the single retry also failed");
+        let unavailable = error
+            .downcast_ref::<SelectedRuntimeFailed>()
+            .expect("exhaustion preserves typed failure");
+        assert_eq!(unavailable.backend, thegn_core::sandbox::Backend::Podman);
+        assert_eq!(resolves, 2);
+        assert_eq!(sandbox.backend_chain, ["podman", "host"]);
+    }
+
+    #[test]
+    fn automatic_weaker_fallback_still_obeys_the_isolation_floor() {
+        let mut sandbox = thegn_core::config::SandboxConfig {
+            backend_chain: [
+                thegn_core::sandbox::Backend::Docker.label().to_string(),
+                "host".into(),
+            ]
+            .to_vec(),
+            isolation_floor: Some(thegn_core::config::IsolationFloor::SharedKernel),
+            on_floor_miss: thegn_core::config::OnFloorMiss::Fail,
+            ..Default::default()
+        };
+        let selected = resolve_shell_with_retry(
+            &mut sandbox,
+            true,
+            first_chain_backend,
+            |backend| {
+                if *backend == thegn_core::sandbox::Backend::Docker {
+                    Err(anyhow::Error::new(SelectedRuntimeFailed {
+                        backend: *backend,
+                        reason: "runtime stopped".into(),
+                    }))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect("the fallback is available")
+        .expect("fallback is selected");
+        assert_eq!(selected, thegn_core::sandbox::Backend::None);
+        let mut warnings = Vec::new();
+        assert!(admit_terminal(
+            &sandbox,
+            "auto",
+            TerminalOutcome::HostFallback,
+            &mut warnings,
+        )
+        .is_err());
+    }
 
     #[test]
     fn local_terminal_nix_daemon_auto_default_is_nixos_only_and_explicit_values_win() {

@@ -495,6 +495,32 @@ pub fn clear_probe_cache() {
     crate::sandbox_userns::clear_status_cache();
 }
 
+/// Forget one backend's availability answer after a launch-time failure proves
+/// that the selected runtime is no longer usable.
+pub fn invalidate_probe(placement: &Placement, backend: Backend) {
+    let key = (format!("{placement:?}"), backend);
+    if let Some(cache) = avail_cache().get() {
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&key);
+    }
+    PASS_MEMO.with(|memo| {
+        if let Some(entries) = memo.borrow_mut().as_mut() {
+            entries.remove(&key);
+        }
+    });
+    if backend == Backend::Bwrap {
+        crate::sandbox_userns::clear_status_cache();
+    }
+}
+
+/// Re-probe one backend after a launch-time check found it unavailable.
+pub fn recheck_available(placement: &Placement, backend: Backend) -> RuntimeProbe {
+    invalidate_probe(placement, backend);
+    available(placement, backend)
+}
+
 fn pass_memo_get(key: &(String, Backend)) -> Option<RuntimeProbe> {
     PASS_MEMO.with(|m| m.borrow().as_ref().and_then(|map| map.get(key).copied()))
 }
