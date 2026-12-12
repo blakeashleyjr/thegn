@@ -453,7 +453,12 @@ fn read_only_policy_does_not_block_event_fetches() {
 
 #[test]
 fn router_policy_blocks_command_plugin_before_provider_invocation() {
-    let marker = Tmp::new("policy-plugin").0.join("invoked");
+    // Keep the directory alive for the whole test: a temporary `Tmp` would be
+    // dropped (and the directory removed) at the end of this statement, so the
+    // plugin's `touch` could never succeed and the "not run" check below would
+    // pass even if policy let the plugin run.
+    let marker_dir = Tmp::new("policy-plugin");
+    let marker = marker_dir.0.join("invoked");
     let cfg = CalendarConfig {
         accounts: vec![CalendarAccount {
             name: "plugin".into(),
@@ -462,7 +467,11 @@ fn router_policy_blocks_command_plugin_before_provider_invocation() {
             command: vec![
                 "sh".into(),
                 "-c".into(),
-                format!("touch {}", marker.display()),
+                // Positional, not interpolated: the `Tmp` path contains
+                // `ThreadId(N)`, whose parentheses are a shell syntax error.
+                "touch \"$1\"".into(),
+                "sh".into(),
+                marker.display().to_string(),
             ],
             ..Default::default()
         }],
@@ -493,6 +502,18 @@ fn router_policy_blocks_command_plugin_before_provider_invocation() {
     assert!(
         !marker.exists(),
         "the plugin must not run before policy denial"
+    );
+    // Positive control: read-only accounts may still fetch, and a fetch runs
+    // the plugin, so the marker probe above is live (it can observe a run).
+    let (from, to) = window();
+    let fetched = block_on(read_only_router.list_events(from, to, &BTreeMap::new()));
+    assert!(
+        marker.exists(),
+        "the probe must be able to observe a plugin run: {:?}",
+        fetched
+            .iter()
+            .map(|r| r.result.as_ref().err())
+            .collect::<Vec<_>>()
     );
 
     let mut writable_cfg = cfg.clone();
@@ -2944,6 +2965,9 @@ async fn dropping_a_mixed_class_pass_kills_command_children_and_siblings() {
     assert_eq!(probe.started.load(std::sync::atomic::Ordering::SeqCst), 2);
 
     drop(pass);
+    // Dropping the pass must cancel the network and local siblings too, not
+    // only the command child.
+    assert_eq!(probe.dropped.load(std::sync::atomic::Ordering::SeqCst), 2);
     // Let the runner observe cancellation and kill the process group.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let settled = std::fs::read_to_string(&marker).unwrap();
@@ -3341,18 +3365,33 @@ fn an_ics_url_account_with_no_url_is_not_configured() {
     assert_eq!(b.caps(), CalendarCaps::default());
 }
 
-#[test]
-fn webcal_urls_are_fetched_over_https() {
+#[tokio::test]
+async fn webcal_urls_are_fetched_over_https() {
+    use tokio::io::AsyncReadExt;
     // `webcal://` only tells the OS to hand the link to a calendar app; over the
-    // wire it is an ordinary GET.
+    // wire it is an ordinary GET — over TLS, never plaintext HTTP.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        // Dropping the socket after the first byte fails the client handshake.
+        socket.read_u8().await.unwrap()
+    });
     let b = ics_url::IcsUrlBackend::new(
         &CalendarAccount {
-            url: "webcal://example.com/c.ics".into(),
+            url: format!("webcal://{address}/c.ics"),
+            allow_private_network: true,
             ..account("u", CalendarProviderKind::IcsUrl)
         },
         adm(),
     );
     assert_eq!(b.provider_id(), "ics_url");
+    let (from, to) = window();
+    let fetch = b.list_events(from, to, "");
+    let (first_byte, result) = tokio::join!(server, fetch);
+    // 0x16 is a TLS handshake record; a plaintext request would start "GET".
+    assert_eq!(first_byte.unwrap(), 0x16, "webcal must be fetched over TLS");
+    assert!(result.is_err(), "a failed handshake is not a page");
 }
 
 // --- admission budget --------------------------------------------------------
