@@ -29,3 +29,30 @@ pub(crate) async fn read_limited(
     }
     String::from_utf8(body).map_err(|e| QueryError::Syntax(e.to_string()))
 }
+
+/// Map a non-success HTTP response to a typed error, surfacing the server's
+/// own `{"status":"error","error":"..."}` message (Prometheus and Loki both
+/// send one with 4xx) instead of only the status code. 400/422 are query
+/// errors ([`QueryError::Syntax`]); everything else stays a network error.
+pub(crate) async fn status_error(response: reqwest::Response, label: &str) -> QueryError {
+    let status = response.status();
+    let detail = match read_limited(response, label).await {
+        Ok(body) => error_message(&body),
+        Err(_) => None,
+    };
+    if matches!(status.as_u16(), 400 | 422)
+        && let Some(message) = &detail
+    {
+        return QueryError::Syntax(message.clone());
+    }
+    match detail {
+        Some(message) => QueryError::Network(format!("{label} HTTP status {status}: {message}")),
+        None => QueryError::Network(format!("{label} HTTP status {status}")),
+    }
+}
+
+fn error_message(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let message = value.get("error")?.as_str()?.trim();
+    (!message.is_empty()).then(|| message.chars().take(500).collect())
+}

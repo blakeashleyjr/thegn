@@ -74,6 +74,11 @@ impl HostFeed {
     /// before it. Samples under `MIN_FEED_SPACING_SECS` after the newest
     /// retained one are dropped.
     pub fn push(&self, ts_secs: f64, snap: &StatsSnapshot, cadence_secs: f64) {
+        // A NaN or infinite timestamp would break the ring's sort order (or
+        // evict every retained sample), so such samples are rejected.
+        if !ts_secs.is_finite() {
+            return;
+        }
         if let Ok(mut r) = self.ring.lock() {
             if r.back().is_some_and(|(last, _)| {
                 ts_secs >= *last && ts_secs - *last < MIN_FEED_SPACING_SECS
@@ -580,6 +585,18 @@ mod tests {
                 to: Utc::now(),
             },
         }
+    }
+
+    #[test]
+    fn feed_rejects_non_finite_timestamps() {
+        let feed = HostFeed::new();
+        push_cpu(&feed, 100.0, 1, 1.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            push_cpu(&feed, bad, 2, 1.0);
+        }
+        assert_eq!(feed.len(), 1);
+        push_cpu(&feed, 102.0, 3, 1.0);
+        assert_eq!(feed.len(), 2);
     }
 
     #[tokio::test]

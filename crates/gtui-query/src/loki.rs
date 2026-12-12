@@ -84,10 +84,7 @@ impl DataSource for LokiSource {
                     .await
                     .map_err(|e| QueryError::Network(e.to_string()))?;
                 if !resp.status().is_success() {
-                    return Err(QueryError::Network(format!(
-                        "Loki HTTP status {}",
-                        resp.status()
-                    )));
+                    return Err(crate::http::status_error(resp, "Loki").await);
                 }
                 let body = read_limited(resp, "Loki").await?;
                 frames.extend(parse_loki_response(&body)?);

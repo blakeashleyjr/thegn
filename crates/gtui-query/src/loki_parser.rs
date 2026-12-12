@@ -24,8 +24,35 @@ pub struct LokiResult {
     pub values: Vec<LokiValueTuple>,
 }
 
-#[derive(Deserialize, Debug)]
+/// One `[timestamp, line]` entry. Loki 3 may append a third element
+/// (structured metadata); extra elements are ignored rather than failing the
+/// whole response.
+#[derive(Debug)]
 pub struct LokiValueTuple(String, String);
+
+impl<'de> Deserialize<'de> for LokiValueTuple {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, IgnoredAny, SeqAccess, Visitor};
+        struct TupleVisitor;
+        impl<'de> Visitor<'de> for TupleVisitor {
+            type Value = LokiValueTuple;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a [timestamp, line, ...] array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let ts = seq
+                    .next_element::<String>()?
+                    .ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let line = seq
+                    .next_element::<String>()?
+                    .ok_or_else(|| A::Error::invalid_length(1, &self))?;
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LokiValueTuple(ts, line))
+            }
+        }
+        deserializer.deserialize_seq(TupleVisitor)
+    }
+}
 
 /// Parse Loki stream responses. Rows with timestamps that are not valid
 /// nanosecond integers are skipped; valid rows retain their original order.
@@ -251,6 +278,13 @@ mod tests {
             parse_loki_response(json),
             Err(QueryError::Syntax(message)) if message.contains("matrix")
         ));
+    }
+
+    #[test]
+    fn values_with_structured_metadata_third_element_still_parse() {
+        let json = r#"{"status":"success","data":{"resultType":"streams","result":[{"stream":{"filename":"/logs/app"},"values":[["2000000000","kept",{"structuredMetadata":{"k":"v"}}]]}]}}"#;
+        let frames = parse_loki_response(json).unwrap();
+        assert_eq!(frames[0].fields[1].strings()[0], "kept");
     }
 
     #[test]

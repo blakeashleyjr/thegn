@@ -86,10 +86,7 @@ impl DataSource for PrometheusSource {
                     .await
                     .map_err(|e| QueryError::Network(e.to_string()))?;
                 if !resp.status().is_success() {
-                    return Err(QueryError::Network(format!(
-                        "Prometheus HTTP status {}",
-                        resp.status()
-                    )));
+                    return Err(crate::http::status_error(resp, "Prometheus").await);
                 }
                 let body = read_limited(resp, "Prometheus").await?;
                 frames.extend(parse_prometheus_response(&body)?);
@@ -138,6 +135,42 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, QueryError::Network(message) if message.contains("503")));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bad_request_reports_the_server_error_message_as_syntax() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 512];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&chunk[..count]);
+            }
+            let body = r#"{"status":"error","errorType":"bad_data","error":"parse error: unexpected end of input"}"#;
+            let head = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let source = PrometheusSource::new(format!("http://{address}"), "");
+        let now = Utc::now();
+        let error = source
+            .query(vec![Query {
+                ref_id: "A".into(),
+                expr: "up{".into(),
+                time_range: gtui_core::datasource::TimeRange { from: now, to: now },
+            }])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, QueryError::Syntax(m) if m.contains("parse error")));
         server.await.unwrap();
     }
 
