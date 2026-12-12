@@ -11,7 +11,7 @@ pub struct TcpProcRow {
     pub tx_queue: u32,
     pub rx_queue: u32,
     pub uid: u32,
-    pub inode: u32,
+    pub inode: u64,
 }
 
 /// Parses valid rows into a reusable vector and returns the number of malformed data rows.
@@ -57,7 +57,7 @@ fn parse_row(line: &[u8], ipv6: bool) -> Option<TcpProcRow> {
         tx_queue: u32::try_from(parse_hex(tx_queue)?).ok()?,
         rx_queue: u32::try_from(parse_hex(rx_queue)?).ok()?,
         uid: u32::try_from(parse_decimal(uid)?).ok()?,
-        inode: u32::try_from(parse_decimal(inode)?).ok()?,
+        inode: parse_decimal(inode)?,
     })
 }
 
