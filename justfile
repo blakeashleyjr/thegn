@@ -1121,7 +1121,7 @@ test-windows-vm *args:
 test-windows-sandbox *names:
     scripts/windows-vm.sh device "$@"
 
-# Hermetic empty-suite check for the Windows device evidence runner.
+# Hermetic selection and evidence checks for the Windows device runner.
 test-windows-sandbox-selftest:
     bash test/windows-device-runner-selftest.sh
 

@@ -17,6 +17,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue' # Invoke-WebRequest is ~10x slower with the bar
 $log = 'C:\thegn-provision.log'
 Start-Transcript -Path $log -Append | Out-Null
+Remove-Item -Force 'C:\thegn-provision.done' -ErrorAction SilentlyContinue
+Remove-Item -Force 'C:\thegn-provision-wsl.status' -ErrorAction SilentlyContinue
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $optionsPath = Join-Path $here 'thegn-options.json'
 $options = if (Test-Path $optionsPath) { Get-Content $optionsPath -Raw | ConvertFrom-Json } else { [pscustomobject]@{ wsl = $false; engine = '' } }
@@ -46,8 +48,8 @@ function Have-Winget { [bool](Get-Command winget -ErrorAction SilentlyContinue) 
 function Winget-Install([string]$id, [string]$extra = '') {
   $wargs = @('install', '--id', $id, '-e', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
   if ($extra) { $wargs += @('--override', $extra) }
-  & winget @wargs
-  return ($LASTEXITCODE -eq 0)
+  & winget @wargs 2>&1 | Out-Host
+  return [bool]($LASTEXITCODE -eq 0)
 }
 
 function Download([string]$url, [string]$name) {
@@ -92,7 +94,7 @@ Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Enabled True
 # requires a reboot; the host-side `up` command waits for the final marker.
 $session = New-Object -ComObject Microsoft.Update.Session
 $searcher = $session.CreateUpdateSearcher()
-$updates = $searcher.Search('IsInstalled=0 and Type=Software').Updates
+$updates = $searcher.Search("IsInstalled=0 and Type='Software' and IsHidden=0").Updates
 $pending = New-Object -ComObject Microsoft.Update.UpdateColl
 foreach ($update in $updates) {
   if (-not $update.EulaAccepted) { $update.AcceptEula() }
@@ -146,21 +148,44 @@ if (-not (Test-Path $cargo)) {
 }
 & $cargo --version
 
+# Only 24H2 and 25H2 builds are provisioned here. Keep base readiness
+# independent of optional WSL boot capability so baseline device checks can run.
+$buildUbr = @{
+  26100 = 9278
+  26200 = 9278
+}
+$version = [System.Environment]::OSVersion.Version
+$build = $version.Build
+$ubr = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR
+if (-not $buildUbr.ContainsKey($build) -or $ubr -lt $buildUbr[$build]) {
+  throw "Unsupported Windows build $build.$ubr; minimums: 26100.9278 (24H2), 26200.9278 (25H2)"
+}
 # --- 5. Optional device-test capabilities --------------------------------------
 if ($options.wsl) {
-  $wslFeature = Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform
-  if ($wslFeature.State -ne 'Enabled') {
-    Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux, VirtualMachinePlatform -NoRestart | Out-Null
-    Resume-After-Reboot
+  $wslStatus = 'failed'
+  try {
+    $wslFeature = Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform
+    if ($wslFeature.State -ne 'Enabled') {
+      Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux, VirtualMachinePlatform -NoRestart | Out-Null
+      Resume-After-Reboot
+    }
+    $installedDistros = @((wsl -l -q) -replace "`0", '' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($LASTEXITCODE -ne 0) { throw "wsl -l -q exited $LASTEXITCODE" }
+    if ($installedDistros -notcontains 'Ubuntu') {
+      wsl --install --distribution Ubuntu --no-launch
+      if ($LASTEXITCODE -ne 0) { throw "Ubuntu install exited $LASTEXITCODE" }
+      Resume-After-Reboot
+    }
+    wsl --set-version Ubuntu 2
+    if ($LASTEXITCODE -ne 0) { throw "Ubuntu WSL2 selection exited $LASTEXITCODE" }
+    wsl -d Ubuntu -u root -- uname -r
+    if ($LASTEXITCODE -ne 0) { throw "Ubuntu did not start: $LASTEXITCODE" }
+    $wslStatus = 'passed: Ubuntu WSL2 runs uname -r'
+  } catch {
+    $wslStatus = "failed: $($_.Exception.Message)"
+    Write-Warning "Optional WSL setup failed; base provisioning remains ready: $wslStatus"
   }
-  $installedDistros = (wsl -l -q) -replace "`0", ''
-  if ($installedDistros -notmatch '(?im)^Ubuntu\s*$') {
-    wsl --install --distribution Ubuntu --no-launch
-    if ($LASTEXITCODE -ne 0) { throw "Ubuntu install exited $LASTEXITCODE" }
-    Resume-After-Reboot
-  }
-  wsl -d Ubuntu -u root -- uname -r
-  if ($LASTEXITCODE -ne 0) { throw "Ubuntu did not start: $LASTEXITCODE" }
+  Set-Content -Path 'C:\thegn-provision-wsl.status' -Value $wslStatus
 }
 switch ($options.engine) {
   'docker' {
@@ -175,19 +200,6 @@ switch ($options.engine) {
   }
   '' { }
   default { throw "unsupported engine option: $($options.engine)" }
-}
-
-# Only 24H2 and 25H2 builds are provisioned here. The UBR gates are separate so
-# the supported-build table can grow as later MXC baselines are adopted.
-$buildUbr = @{
-  26100 = 9278
-  26200 = 9278
-}
-$version = [System.Environment]::OSVersion.Version
-$build = $version.Build
-$ubr = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR
-if (-not $buildUbr.ContainsKey($build) -or $ubr -lt $buildUbr[$build]) {
-  throw "Unsupported Windows build $build.$ubr; minimums: 26100.9278 (24H2), 26200.9278 (25H2)"
 }
 
 Set-Content -Path 'C:\thegn-provision.done' -Value "$build.$ubr"

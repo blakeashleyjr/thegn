@@ -526,15 +526,22 @@ just windows-vm-down      # clean shutdown;  windows-vm-status / windows-vm-dest
   or 26200.9278 or newer before writing `C:\thegn-provision.done`. Set
   `THEGN_WINVM_WSL=1` or `THEGN_WINVM_ENGINES=docker|podman` before setup to
   add those optional guest capabilities. Its log is
-  `C:\thegn-provision.log` in the guest.
-- **Nested virtualization:** setup passes `-cpu host,+vmx` or `-cpu host,+svm`
-  when the host KVM module reports nested virtualization enabled. Run
-  `scripts/spikes/ws06-p6-03.sh <outdir>` on the Linux KVM host after enabling
-  WSL in the guest; it records the host, QEMU, Windows build, and WSL evidence.
-  The owner must record the resulting decision here before dependent WSL or
-  engine checks rely on guest support. At the time this lane was implemented,
-  the spike had not been run, so no VM-versus-device decision is asserted.
-  This setup keeps one guest; when a check needs both 26100.9278 and
+  `C:\thegn-provision.log` in the guest. Optional WSL setup records its
+  outcome in `C:\thegn-provision-wsl.status`; a WSL boot failure does not
+  prevent baseline, Job Object, or MXC device checks. `up` and each evidence
+  run validate the live guest build and UBR, so Windows Update changes cannot
+  make a stale marker label the evidence. Old guests with timestamp markers
+  are rejected; rebuild them with `windows-vm-destroy` then
+  `THEGN_WINVM_ACCEPT_LICENSES=1 just windows-vm-setup`.
+- **Nested virtualization:** setup preserves Quickemu's Windows CPU features
+  and adds `+vmx` or `+svm` when the host KVM module reports nested
+  virtualization enabled. Run `scripts/spikes/ws06-p6-03.sh <outdir>` on the
+  Linux KVM host after enabling WSL in the guest; it records the host, QEMU,
+  Windows build, and WSL evidence, including the `wsl-check` exit status. The
+  owner must record the resulting decision here before dependent WSL or engine
+  checks rely on guest support. The spike has not been run on the owner host;
+  no VM-versus-device decision is asserted. This setup keeps one guest; when a
+  check needs both 26100.9278 and
   26200.9278, run the second build on the owner's Windows device. A Windows 10
   refusal check also remains on that device.
 - **Device evidence:** `test-windows-sandbox` writes one UTC-stamped directory

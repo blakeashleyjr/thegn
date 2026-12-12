@@ -102,6 +102,11 @@ cmd_setup() {
     (cd "$state" && qe quickget windows 11)
   fi
   [ -f "$vmdir/unattended/autounattend.xml" ] || die "quickget produced no unattended install ($vmdir/unattended); see its output above"
+  if ! grep -q '<AutoLogon>' "$vmdir/unattended/autounattend.xml"; then
+    die "quickget answer file has no AutoLogon section; cannot resume provisioning headlessly"
+  fi
+  sed -i '/<LogonCount>/d; s#</AutoLogon>#<LogonCount>100</LogonCount></AutoLogon>#' \
+    "$vmdir/unattended/autounattend.xml"
 
   # Our provisioning rides on quickget's unattended ISO (mounted as F: during
   # first logon, which is where quickget's own commands find their MSIs): add
@@ -109,11 +114,11 @@ cmd_setup() {
   cp "$repo/test/windows-vm/provision.ps1" "$vmdir/unattended/thegn-provision.ps1"
   cp "$state/id_ed25519.pub" "$vmdir/unattended/thegn-winvm.pub"
   case "${THEGN_WINVM_ENGINES:-}" in
-    ''|docker|podman) ;;
+    '' | docker | podman) ;;
     *) die "THEGN_WINVM_ENGINES must be docker or podman" ;;
   esac
   printf '{"wsl":%s,"engine":"%s"}\n' \
-    "$( [ "${THEGN_WINVM_WSL:-0}" = 1 ] && echo true || echo false )" \
+    "$([ "${THEGN_WINVM_WSL:-0}" = 1 ] && echo true || echo false)" \
     "${THEGN_WINVM_ENGINES:-}" >"$vmdir/unattended/thegn-options.json"
   if ! grep -q thegn-provision "$vmdir/unattended/autounattend.xml"; then
     local cmd='<SynchronousCommand wcm:action="add"><CommandLine>powershell -NoProfile -ExecutionPolicy Bypass -File F:\\thegn-provision.ps1</CommandLine><Description>thegn test-remote provisioning</Description><Order>50</Order></SynchronousCommand>'
@@ -136,21 +141,51 @@ EOF
   echo "windows-vm: set up in $state. Next: just windows-vm-up (first boot installs Windows unattended; allow ~30-60 min)." >&2
 }
 
+nested_cpu_args_for() {
+  local vendor="$1" nested="$2"
+  [ "$nested" = 1 ] || return 0
+  case "$vendor" in
+    GenuineIntel) printf '%s' '-cpu host,+hypervisor,+invtsc,l3-cache=on,migratable=no,hv_passthrough,+vmx' ;;
+    AuthenticAMD) printf '%s' '-cpu host,+hypervisor,+invtsc,l3-cache=on,migratable=no,hv_passthrough,+topoext,+svm' ;;
+    *) echo "windows-vm: KVM nested is enabled but CPU vendor '$vendor' is unknown; leaving guest CPU unchanged" >&2 ;;
+  esac
+}
+
 nested_cpu_args() {
-  local vendor nested=0
+  local vendor nested=0 flag
   for flag in /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested; do
     if [ -r "$flag" ]; then
-      case "$(cat "$flag")" in Y|1) nested=1 ;; esac
+      case "$(cat "$flag")" in Y | 1) nested=1 ;; esac
       break
     fi
   done
-  [ "$nested" -eq 1 ] || return 0
   vendor=$(sed -n 's/^vendor_id[[:space:]]*: //p' /proc/cpuinfo | head -n1)
-  case "$vendor" in
-    GenuineIntel) printf '%s' '-cpu host,+vmx' ;;
-    AuthenticAMD) printf '%s' '-cpu host,+svm' ;;
-    *) echo "windows-vm: KVM nested is enabled but CPU vendor '$vendor' is unknown; leaving guest CPU unchanged" >&2 ;;
-  esac
+  nested_cpu_args_for "$vendor" "$nested"
+}
+
+guest_build_ubr() {
+  local command encoded
+  command='$v=[System.Environment]::OSVersion.Version; $u=(Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion").UBR; Write-Output "$($v.Build).$u"'
+  encoded=$(printf '%s' "$command" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)
+  vssh powershell -NoProfile -NonInteractive -EncodedCommand "$encoded"
+}
+
+assert_supported_build_ubr() {
+  local value="$1" build ubr
+  [[ "$value" =~ ^(26100|26200)\.([0-9]+)$ ]] || return 1
+  build=${BASH_REMATCH[1]}
+  ubr=${BASH_REMATCH[2]}
+  [ "$ubr" -ge 9278 ]
+}
+
+validate_guest_build() {
+  local build_ubr
+  build_ubr=$(guest_build_ubr) ||
+    die "could not read the running guest build; rebuild or reprovision the VM"
+  build_ubr=${build_ubr//$'\r'/}
+  assert_supported_build_ubr "$build_ubr" ||
+    die "guest build '$build_ubr' is below minimum or unsupported; legacy completion markers are not accepted. Rebuild with windows-vm-destroy then windows-vm-setup"
+  printf '%s\n' "$build_ubr"
 }
 
 cmd_up() {
@@ -169,7 +204,14 @@ cmd_up() {
     [ $SECONDS -lt $deadline ] || die "guest not provisioned after ${THEGN_WINVM_BOOT_TIMEOUT:-5400}s. Look at the console (quickemu --vm $conf with a display) and C:\\thegn-provision.log in the guest"
     sleep 20
   done
-  echo "windows-vm: up — ssh -F $sshcfg $host_alias" >&2
+  local marker
+  marker=$(vssh powershell -NoProfile -NonInteractive -Command 'Get-Content C:\thegn-provision.done' </dev/null 2>/dev/null || true)
+  marker=${marker//$'\r'/}
+  [[ "$marker" =~ ^(26100|26200)\.[0-9]+$ ]] ||
+    die "guest has a legacy or invalid completion marker '$marker'; rebuild with windows-vm-destroy then windows-vm-setup"
+  local actual_build
+  actual_build=$(validate_guest_build)
+  echo "windows-vm: up — build $actual_build; ssh -F $sshcfg $host_alias" >&2
 }
 
 cmd_down() {
@@ -197,7 +239,7 @@ cmd_status() {
   if [ -f "$sshcfg" ] && vssh 'if exist C:\thegn-provision.done (exit 0) else (exit 1)' </dev/null >/dev/null 2>&1; then
     echo "ssh:     reachable + provisioned (ssh -F $sshcfg $host_alias)"
     printf 'build:   '
-    vssh powershell -NoProfile -NonInteractive -Command 'Get-Content C:\thegn-provision.done' </dev/null 2>/dev/null || echo unknown
+    guest_build_ubr </dev/null 2>/dev/null || echo unknown
   else
     echo "ssh:     unreachable or not yet provisioned"
   fi
@@ -211,9 +253,9 @@ wsl --version
 Write-Output "== wsl --status =="
 wsl --status
 Write-Output "== wsl -l -v =="
-$list = wsl -l -v
+$list = @((wsl -l -v) -replace "`0", "")
 $list
-$distros = (wsl -l -q) -replace "`0", ""
+$distros = @((wsl -l -q) -replace "`0", "")
 $distro = $null
 foreach ($candidate in $distros) {
   $candidate = $candidate.Trim()
@@ -232,11 +274,12 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
 
 cmd_device() {
   [ "${THEGN_WINVM_SKIP_UP:-0}" = 1 ] || cmd_up
-  local stamp out host_build hostname commit script name rc failures=0 count=0
-  stamp=$(date -u +%Y%m%dT%H%M%S.%NZ)
+  local stamp out host_build hostname commit script name rc failures=0 count=0 stage
+  stamp=$(date -u +%Y%m%dT%H%M%S.%NZ)-$$
   out="$evidence_dir/$stamp"
+  stage="C:/thegn-device-$stamp"
   mkdir -p "$out"
-  host_build=$(vssh powershell -NoProfile -NonInteractive -Command 'Get-Content C:\thegn-provision.done')
+  host_build=$(validate_guest_build)
   hostname=$(vssh hostname)
   commit=$(git -C "$repo" rev-parse HEAD)
   {
@@ -255,21 +298,37 @@ cmd_device() {
       [[ "$requested" =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid device script name: $requested"
       found="$repo/test/windows-device/$requested"
       [[ "$found" == *.ps1 ]] || found="$found.ps1"
-      [ -f "$found" ] || die "device script not found: $requested"
       selected+=("$found")
     done
   fi
   for script in "${selected[@]}"; do
     name=$(basename "$script" .ps1)
+    if [[ ! "$name" =~ ^[A-Za-z0-9._-]+$ ]] || [ ! -f "$script" ] || [ -L "$script" ]; then
+      printf 'script=%s exit=invalid reason=unsafe-or-not-regular\n' "$name" >>"$out/summary.txt"
+      failures=$((failures + 1))
+      continue
+    fi
     count=$((count + 1))
-    scp -F "$sshcfg" "$script" "$host_alias:C:/thegn-device-$name.ps1"
     set +e
-    vssh powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\thegn-device-$name.ps1" >"$out/$name.transcript.txt" 2>&1
+    scp -F "$sshcfg" "$script" "$host_alias:$stage/$name.ps1"
     rc=$?
     set -e
-    printf 'script=%s exit=%s transcript=%s\n' "$name" "$rc" "$name.transcript.txt" >>"$out/summary.txt"
+    if [ "$rc" -ne 0 ]; then
+      printf 'script=%s exit=upload-failed(%s) transcript=%s.transcript.txt\n' \
+        "$name" "$rc" "$name" >>"$out/summary.txt"
+      printf 'upload failed with exit %s\n' "$rc" >"$out/$name.transcript.txt"
+      failures=$((failures + 1))
+      continue
+    fi
+    set +e
+    vssh powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$stage/$name.ps1" \
+      >"$out/$name.transcript.txt" 2>&1
+    rc=$?
+    set -e
+    printf 'script=%s exit=%s transcript=%s.transcript.txt\n' "$name" "$rc" "$name" >>"$out/summary.txt"
     [ "$rc" -eq 0 ] || failures=$((failures + 1))
   done
+  printf 'scripts=%s\n' "$count" >>"$out/summary.txt"
   echo "windows-vm: $count scripts; evidence: $out"
   [ "$failures" -eq 0 ]
 }
