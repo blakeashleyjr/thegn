@@ -140,10 +140,16 @@ pub fn mosh_setup_script() -> String {
 
 /// Idempotent: ensure the in-sandbox sshd is listening (start it if not). Run at
 /// connect time by the `sprite-proxy` ProxyCommand. Pure (shell string).
+///
+/// The script runs as `sh -lc <script>`, so the shell's own command line holds
+/// the script text and `pgrep -f` would match it. The literal config name must
+/// therefore never appear in the script: the pattern is bracketed and the path
+/// is assembled from two pieces.
 pub fn sprite_sshd_start_script() -> String {
     "SSHD=$(command -v sshd || echo \"$HOME/.nix-profile/bin/sshd\"); \
-     pgrep -f sprite_sshd_config >/dev/null 2>&1 || \
-       (\"$SSHD\" -f \"$HOME/.ssh/sprite_sshd_config\" 2>/dev/null || true); true"
+     CFG=\"$HOME/.ssh/sprite_sshd\"_config; \
+     pgrep -f '[s]prite_sshd_config' >/dev/null 2>&1 || \
+       (\"$SSHD\" -f \"$CFG\" 2>/dev/null || true); true"
         .to_string()
 }
 
@@ -361,7 +367,7 @@ fn sprite_ssh_argv_inner(
         "-o".into(),
         "ConnectTimeout=10".into(),
         "-o".into(),
-        format!("ProxyCommand={proxy}"),
+        format!("ProxyCommand={}", ssh_token_escape(&proxy)),
     ];
     // Loopback over the authenticated sprite WSS transport: the host-key policy
     // (inner check disabled — the outer WSS auth established identity, and a
@@ -375,7 +381,7 @@ fn sprite_ssh_argv_inner(
         "-o".into(),
         "LogLevel=ERROR".into(),
         "-i".into(),
-        key.to_string_lossy().into_owned(),
+        ssh_token_escape(&key.to_string_lossy()),
         "-p".into(),
         SPRITE_SSHD_PORT.to_string(),
         format!("{user}@sprite"),
@@ -385,9 +391,89 @@ fn sprite_ssh_argv_inner(
     v
 }
 
+/// Escape `%` for ssh's token expansion. ssh expands `%h`/`%p`/`%r`/… in
+/// `ProxyCommand` and in identity file paths (`-i`), and aborts on an unknown
+/// token, so a literal `%` in a worktree or state path must be doubled.
+fn ssh_token_escape(value: &str) -> String {
+    value.replace('%', "%%")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sshd_start_script_does_not_match_its_own_shell() {
+        // `pgrep -f` sees the `sh -lc <script>` process; any literal config
+        // name in the script made the check always succeed, so sshd was never
+        // started.
+        let script = sprite_sshd_start_script();
+        assert!(!script.contains("sprite_sshd_config"), "{script}");
+        assert!(script.contains("sprite_sshd\"_config"), "{script}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(clippy::disallowed_methods)]
+    fn sshd_start_script_starts_sshd_when_none_is_running() {
+        use std::os::unix::fs::PermissionsExt;
+        let has_pgrep = std::process::Command::new("sh")
+            .args(["-c", "command -v pgrep"])
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !has_pgrep {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let marker = home.path().join("started");
+        let fake = bin.join("sshd");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\nprintf '%s' \"$2\" > '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", &sprite_sshd_start_script()])
+            .env("HOME", home.path())
+            .env("PATH", path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let config = std::fs::read_to_string(&marker).expect("sshd was never started");
+        assert_eq!(
+            config,
+            format!("{}/.ssh/sprite_sshd_config", home.path().display())
+        );
+    }
+
+    #[test]
+    fn sprite_ssh_argv_escapes_percent_for_ssh_token_expansion() {
+        // ssh would expand `%h` to the target host and abort on `%-`.
+        let argv = sprite_ssh_argv(
+            "/usr/bin/thegn",
+            "/home/me/50%-off/%h",
+            Path::new("/state/100%/sprite_ed25519"),
+            "sprite",
+            "/workspace",
+        );
+        let proxy = argv
+            .iter()
+            .find(|arg| arg.starts_with("ProxyCommand="))
+            .expect("ProxyCommand option");
+        assert!(proxy.contains("/home/me/50%%-off/%%h"), "{proxy}");
+        let key = argv
+            .iter()
+            .position(|arg| arg == "-i")
+            .map(|i| &argv[i + 1])
+            .expect("-i argument");
+        assert_eq!(key, "/state/100%%/sprite_ed25519");
+        // The remote command is not token-expanded: it stays literal.
+        assert!(!argv.last().unwrap().contains("%%"));
+    }
 
     #[test]
     fn ssh_connect_selection_refuses_an_unreadable_selection() {
