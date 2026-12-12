@@ -138,6 +138,47 @@ pub(crate) fn process_exit_code(status: WaitStatus) -> i32 {
     }
 }
 
+/// The refusal line when the SSH pane refused to start (THE-3121). The remote
+/// launch script prints a line starting with [`PANE_REFUSED_PREFIX`] and exits
+/// [`PANE_REFUSED_EXIT`], but the transport can lose that exit code and report
+/// 0, so the output tail decides. Only an exit counts (a timed-out session is
+/// still running), and the refusal must be the last line of output apart from
+/// ssh's own `Connection to … closed.` notices, so an agent that merely prints
+/// the text mid-run is not mistaken for a refused pane.
+///
+/// [`PANE_REFUSED_PREFIX`]: thegn_core::placement::PANE_REFUSED_PREFIX
+/// [`PANE_REFUSED_EXIT`]: thegn_core::placement::PANE_REFUSED_EXIT
+fn pane_refusal(status: WaitStatus, tail: &str) -> Option<String> {
+    if !matches!(status, WaitStatus::Exited(_)) {
+        return None;
+    }
+    let is_ssh_close_notice = |line: &str| {
+        (line.starts_with("Connection to ") || line.starts_with("Shared connection to "))
+            && line.ends_with(" closed.")
+    };
+    tail.lines()
+        .map(str::trim)
+        .rev()
+        .find(|line| !line.is_empty() && !is_ssh_close_notice(line))
+        .filter(|line| line.starts_with(thegn_core::placement::PANE_REFUSED_PREFIX))
+        .map(str::to_string)
+}
+
+/// The `--wait` outcome to report, and the refusal line when the pane refused
+/// ([`pane_refusal`]). A refused pane is a failed exit: a non-zero code the
+/// transport did carry is kept, and a lost (`None`) or clean (`0`) one becomes
+/// the launch script's refusal code.
+pub(crate) fn pane_refused_outcome(status: WaitStatus, tail: &str) -> (WaitStatus, Option<String>) {
+    let Some(refusal) = pane_refusal(status, tail) else {
+        return (status, None);
+    };
+    let status = match status {
+        WaitStatus::Exited(Some(code)) if code != 0 => status,
+        _ => WaitStatus::Exited(Some(thegn_core::placement::PANE_REFUSED_EXIT)),
+    };
+    (status, Some(refusal))
+}
+
 /// A byte ring holding at most `cap` of the most recent bytes.
 pub(crate) struct TailRing {
     buf: VecDeque<u8>,
@@ -924,6 +965,9 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     let (status, raw) = observed;
     let duration_ms = thegn_core::time_policy::saturating_i64(started.elapsed().as_millis());
     let tail = output_tail(&raw);
+    // A refused pane never ran the agent: report it as a failed run even when
+    // the transport lost the refusal's exit code (THE-3121).
+    let (status, pane_refused) = pane_refused_outcome(status, &tail);
     let hint = exit_hint(status.exit_code());
     if let (Some(row), Some(backend)) = (row, backend.as_deref()) {
         // Dispatch status and lane history already surface progress notes; use
@@ -1006,6 +1050,10 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         if let (Some(hint), Some(map)) = (hint, obj.as_object_mut()) {
             map.insert("exit_hint".to_string(), serde_json::json!(hint));
         }
+        if let (Some(refusal), Some(map)) = (&pane_refused, obj.as_object_mut()) {
+            map.insert("error".to_string(), serde_json::json!("pane_refused"));
+            map.insert("message".to_string(), serde_json::json!(refusal));
+        }
         if let (Some(p), Some(map)) = (&pull_outcome, obj.as_object_mut()) {
             map.insert("pull".to_string(), p.json());
         }
@@ -1033,6 +1081,9 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
         if let Some(hint) = hint {
             outln!("[agent run: hint: {hint}]");
+        }
+        if pane_refused.is_some() {
+            outln!("[agent run: the pane refused to start, so the agent did not run]");
         }
         if let Some(backend) = backend.as_deref() {
             outln!("[agent run: backend {backend}]");
@@ -2191,6 +2242,49 @@ mod tests {
         assert_eq!(WaitStatus::Exited(Some(3)).exit_code(), Some(3));
         assert_eq!(WaitStatus::Timeout.exit_code(), None);
         assert_eq!(DEFAULT_TIMEOUT_SECS, 3600);
+    }
+
+    /// THE-3121: a pane that refused to start is a failed run, even when the
+    /// transport reported a clean (or no) exit code. Needs no SSH: the tail is
+    /// what the observer captured from the refused pane.
+    #[test]
+    fn refused_pane_is_a_failed_run() {
+        use super::pane_refused_outcome;
+        use thegn_core::placement::{PANE_REFUSED_EXIT, dtach_missing_warning};
+        let raw = format!(
+            "\x1b[0m{}\r\nConnection to ws-mac-1 closed.\r\n",
+            dtach_missing_warning()
+        );
+        let tail = output_tail(raw.as_bytes());
+        // The reported bug: the transport said exit 0. A lost code is the same.
+        for observed in [Some(0), None] {
+            let (status, refusal) = pane_refused_outcome(WaitStatus::Exited(observed), &tail);
+            assert_eq!(refusal.as_deref(), Some(dtach_missing_warning()));
+            assert_eq!(status.exit_code(), Some(PANE_REFUSED_EXIT));
+            assert_eq!(process_exit_code(status), crate::cmd::EXIT_ERROR);
+            assert_eq!(
+                super::tracked_exit_status(status.exit_code()),
+                AgentDispatchStatus::Failed
+            );
+        }
+        // A code the transport did carry is kept.
+        let (status, refusal) = pane_refused_outcome(WaitStatus::Exited(Some(255)), &tail);
+        assert_eq!((status.exit_code(), refusal.is_some()), (Some(255), true));
+        // A timed-out session is still running, so it is not a refusal.
+        assert_eq!(
+            pane_refused_outcome(WaitStatus::Timeout, &tail),
+            (WaitStatus::Timeout, None)
+        );
+        // An agent that printed the text mid-run and went on is not a refusal.
+        for tail in [
+            format!("{}\nall done", dtach_missing_warning()),
+            "hello".into(),
+        ] {
+            assert_eq!(
+                pane_refused_outcome(WaitStatus::Exited(Some(0)), &tail),
+                (WaitStatus::Exited(Some(0)), None)
+            );
+        }
     }
 
     fn parse(args: &[&str]) -> Result<crate::cmd::agent::Action, clap::Error> {
