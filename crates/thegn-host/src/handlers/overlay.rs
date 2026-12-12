@@ -358,10 +358,14 @@ pub(crate) fn forward_pane_mouse(
             Some(PaneMouse::WheelDown)
         }
     } else if left && !*mouse_left_down {
-        // A press also focuses the pane.
+        // A press also focuses the pane — through the same session op the
+        // content-click path uses, so a pane outside the tab's tree (the
+        // bottom drawer's app) never becomes its focused center pane, and a
+        // member of a real stack is expanded.
         focus.zone = crate::focus::Zone::Center;
         if let Some(tab) = session.active_tab_mut() {
-            tab.focus_pane(id);
+            let op = crate::session::SessionOp::FocusPane { pane: id };
+            let _ = tab.apply_op(&op); // best-effort: a drawer pane is not a tab member; its press is still forwarded
         }
         *mouse_sel = None;
         *dirty = true;

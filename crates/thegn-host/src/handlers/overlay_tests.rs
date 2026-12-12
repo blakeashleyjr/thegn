@@ -709,3 +709,78 @@ fn pre_dispatch_does_not_activate_an_unpaintable_one_column_bar() {
     f.chrome.center.cols = 2;
     assert!(matches!(f.press_bar(), MousePre::StackBar(2)));
 }
+
+/// Forward a left press at `(x, y)` inside `content` to pane `id`.
+fn forward_press(f: &mut Fixture, id: u32, content: Rect) -> bool {
+    let m = MouseEvent {
+        x: (content.x + 1) as u16,
+        y: (content.y + 1) as u16,
+        mouse_buttons: MouseButtons::LEFT,
+        modifiers: Modifiers::NONE,
+    };
+    forward_pane_mouse(
+        Some((id, content)),
+        &m,
+        content.x,
+        content.y,
+        true,
+        &mut f.panes,
+        &mut f.focus,
+        &mut f.session,
+        &mut f.down,
+        &mut f.selecting,
+        &mut f.selection,
+        &mut f.dirty,
+        false,
+    )
+}
+
+/// A press forwarded into a mouse-reporting app that is not in the tab's tree
+/// (the bottom drawer's file manager) must not make that pane the tab's focused
+/// center pane: keyboard input, splits and the zoom stack all key off it.
+#[test]
+fn forwarded_press_on_a_drawer_app_keeps_the_tab_focus_inside_its_tree() {
+    let mut f = Fixture::new();
+    f.session.active_tab_mut().unwrap().grow = Grow::Tiled;
+    f.panes.insert_test_pane(9);
+    f.panes.table.get_mut(&9).unwrap().feed(b"\x1b[?1000h");
+    let drawer = Rect {
+        x: 0,
+        y: 30,
+        cols: 100,
+        rows: 8,
+    };
+
+    assert!(forward_press(&mut f, 9, drawer), "the app owns the press");
+
+    let tab = f.session.active_tab().unwrap();
+    assert_eq!(tab.focused_pane, 1, "the center focus stays on a real pane");
+    assert!(!tab.focus_history.contains(&9));
+}
+
+/// A forwarded press on a mouse-reporting pane inside a real stack expands
+/// that member, exactly like a plain content click does.
+#[test]
+fn forwarded_press_on_a_center_app_focuses_and_activates_it() {
+    let mut f = Fixture::new();
+    {
+        let tab = f.session.active_tab_mut().unwrap();
+        tab.grow = Grow::Tiled;
+        tab.center = crate::center::CenterTree::Stack {
+            panes: vec![1, 2],
+            active: 0,
+        };
+    }
+    f.panes.table.get_mut(&2).unwrap().feed(b"\x1b[?1000h");
+    let center = f.chrome.center;
+
+    assert!(forward_press(&mut f, 2, center));
+
+    let tab = f.session.active_tab().unwrap();
+    assert_eq!(f.focus.zone, Zone::Center);
+    assert_eq!(tab.focused_pane, 2);
+    assert!(matches!(
+        tab.center,
+        crate::center::CenterTree::Stack { active: 1, .. }
+    ));
+}
