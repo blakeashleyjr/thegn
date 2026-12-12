@@ -244,11 +244,48 @@ fn finish_pass(key: &str) -> bool {
 }
 
 async fn run_claimed(h: &'static Handles, key: String, issue: String) {
+    run_flight(key, || drive(h, &issue)).await;
+}
+
+/// Drive passes for a claimed key until no kick arrived meanwhile. The claim
+/// is released however the loop ends: a pass that panics (tokio catches it
+/// at the task boundary) or a task dropped at runtime shutdown must not leave
+/// the key claimed, or every later kick for the issue would only mark it
+/// dirty and the lane would never be driven again in this daemon's life.
+async fn run_flight<F, Fut>(key: String, mut pass: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    struct Flight {
+        key: String,
+        released: bool,
+    }
+    impl Drop for Flight {
+        fn drop(&mut self) {
+            if !self.released {
+                release(&self.key);
+            }
+        }
+    }
+    let mut flight = Flight {
+        key,
+        released: false,
+    };
     loop {
-        drive(h, &issue).await;
-        if !finish_pass(&key) {
+        pass().await;
+        if !finish_pass(&flight.key) {
+            flight.released = true;
             break;
         }
+    }
+}
+
+/// Drop the single flight for `key` outright (an abnormal end of its driver).
+fn release(key: &str) {
+    let mut guard = INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(key);
     }
 }
 
@@ -513,6 +550,32 @@ fn slots_insert(slot: &str) -> Arc<AtomicBool> {
     cancel
 }
 
+/// Register `slot`, then re-check pause before `run` starts, and unregister
+/// when it ends (also on unwind). `automations.halt` sets the pause flag
+/// *before* it calls `cancel_all`, so a validation that registers after
+/// `cancel_all` drained the slots still sees the flag here and never starts;
+/// one that registered before has its cancel flag set. The loop-top pause
+/// check alone left a window (the sandbox resolve sits between them) in which
+/// a halted daemon still ran worker code for the full timeout. Blocking.
+fn armed_run(
+    slot: &str,
+    paused: impl FnOnce() -> bool,
+    run: impl FnOnce(&AtomicBool) -> SandboxedRun,
+) -> SandboxedRun {
+    struct Registered<'a>(&'a str);
+    impl Drop for Registered<'_> {
+        fn drop(&mut self) {
+            slots_remove(self.0);
+        }
+    }
+    let cancel = slots_insert(slot);
+    let _registered = Registered(slot);
+    if paused() {
+        return SandboxedRun::Cancelled;
+    }
+    run(&cancel)
+}
+
 fn slots_remove(slot: &str) {
     let mut guard = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = guard.as_mut() {
@@ -728,15 +791,15 @@ async fn validate(
                         SandboxedRun::Refused(NEEDS_SEALED.to_owned())
                     }
                     Ok(spec) => {
-                        let cancel = slots_insert(&slot);
                         let wt = worktree.clone();
                         let command = test.command.clone();
                         let secs = h.cfg.limits.test_timeout_secs;
                         let joined = tokio::task::spawn_blocking(move || {
-                            run_in_sandbox(&spec, &wt, &command, secs, &cancel)
+                            armed_run(&slot, paused_now, |cancel| {
+                                run_in_sandbox(&spec, &wt, &command, secs, cancel)
+                            })
                         })
                         .await;
-                        slots_remove(&slot);
                         match joined {
                             Ok(run) => run,
                             Err(error) => {
@@ -1307,6 +1370,100 @@ mod tests {
             "halt must stop the sandboxed run"
         );
         slots_remove(slot);
+    }
+
+    /// A halt that lands after the loop-top pause check but before the slot
+    /// is registered (its `cancel_all` drained nothing) must still stop the
+    /// run: the post-registration pause re-check refuses it.
+    #[test]
+    fn a_validation_armed_after_a_halt_never_starts() {
+        let slot = "/wt/armed-after-halt-test:job:validate:nextest";
+        let mut ran = false;
+        let out = armed_run(
+            slot,
+            || true,
+            |_| {
+                ran = true;
+                SandboxedRun::Done {
+                    exit_code: Some(0),
+                    text: String::new(),
+                }
+            },
+        );
+        assert!(!ran, "worker code ran after automations.halt");
+        assert_eq!(out, SandboxedRun::Cancelled);
+        let registered = SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|set| set.contains(slot));
+        assert!(!registered, "a refused run leaves no slot behind");
+    }
+
+    #[test]
+    fn an_armed_validation_is_cancellable_while_it_runs() {
+        let slot = "/wt/armed-run-test:job:validate:nextest";
+        let out = armed_run(
+            slot,
+            || false,
+            |cancel| {
+                let flag = CANCELS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(|map| map.get(slot).cloned())
+                    .expect("the running slot is registered for cancel_all");
+                flag.store(true, Ordering::Release);
+                assert!(cancel.load(Ordering::Acquire), "the run sees halt's flag");
+                SandboxedRun::Cancelled
+            },
+        );
+        assert_eq!(out, SandboxedRun::Cancelled);
+        let registered = CANCELS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|map| map.contains_key(slot));
+        assert!(!registered, "the slot is unregistered when the run ends");
+    }
+
+    /// A drive pass that panics must not leak the issue's single flight:
+    /// otherwise every later kick only marks it dirty and the lane is never
+    /// driven again until the daemon restarts.
+    #[tokio::test]
+    async fn a_panicking_pass_releases_the_single_flight() {
+        let key = flight_key("linear:THE-panic-flight-test");
+        assert!(claim(&key));
+        let owned = key.clone();
+        let joined = tokio::spawn(run_flight(owned, || async {
+            panic!("a drive pass panicked");
+        }))
+        .await;
+        assert!(joined.is_err(), "the pass panicked");
+        assert!(claim(&key), "the panicked driver released its claim");
+        assert!(!finish_pass(&key));
+    }
+
+    #[tokio::test]
+    async fn a_flight_reruns_once_per_kick_then_releases() {
+        let key = flight_key("linear:THE-rerun-flight-test");
+        assert!(claim(&key));
+        let passes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&passes);
+        let kick_key = key.clone();
+        run_flight(key.clone(), move || {
+            let n = counter.fetch_add(1, Ordering::Relaxed);
+            let kick_key = kick_key.clone();
+            async move {
+                if n == 0 {
+                    assert!(!claim(&kick_key), "a kick mid-pass joins the flight");
+                }
+            }
+        })
+        .await;
+        assert_eq!(passes.load(Ordering::Relaxed), 2);
+        assert!(claim(&key), "released after the last pass");
+        assert!(!finish_pass(&key));
     }
 
     #[test]
