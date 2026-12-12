@@ -1591,12 +1591,13 @@ fn bounded_rows(
             .then_with(|| b.id.cmp(&a.id))
     });
     if truncated {
-        thegn_core::msg::warn(&format!(
-            "{what} only the oldest {} active rows",
-            Db::ROSTER_ACTIVE_LIMIT
-        ));
+        thegn_core::msg::warn(&bounded_rows_truncation_warning(what));
     }
     Ok((rows, truncated))
+}
+
+fn bounded_rows_truncation_warning(what: &str) -> String {
+    format!("{what} only the oldest {} active rows", Db::ROSTER_ACTIVE_LIMIT)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1643,6 +1644,16 @@ fn history_cursor_hint(command: &str, rows: &[AgentDispatch]) -> Option<String> 
         rows.len(),
         last.id
     ))
+}
+
+fn list_history_cursor_hint(
+    active: bool,
+    truncated: bool,
+    rows: &[AgentDispatch],
+) -> Option<String> {
+    (!active && truncated)
+        .then(|| history_cursor_hint("dispatch list", rows))
+        .flatten()
 }
 
 fn list(active: bool, page: HistoryPage, json: bool) -> Result<()> {
@@ -1700,10 +1711,7 @@ fn list(active: bool, page: HistoryPage, json: bool) -> Result<()> {
             vals.push(v);
         }
         super::emit_json(&vals)?;
-        if !active
-            && truncated
-            && let Some(hint) = history_cursor_hint("dispatch list", &rows)
-        {
+        if let Some(hint) = list_history_cursor_hint(active, truncated, &rows) {
             thegn_core::msg::warn(&hint);
         }
         return Ok(());
@@ -1787,10 +1795,7 @@ fn list(active: bool, page: HistoryPage, json: bool) -> Result<()> {
              `thegn dispatch status <id>` before re-running anything."
         );
     }
-    if !active
-        && truncated
-        && let Some(hint) = history_cursor_hint("dispatch list", &rows)
-    {
+    if let Some(hint) = list_history_cursor_hint(active, truncated, &rows) {
         thegn_core::msg::warn(&hint);
     }
     Ok(())
@@ -3718,7 +3723,8 @@ async fn wait_wake(
         }
         return Ok(());
     }
-    // Every target answered `matched: false` — the daemon-side timeout fired.
+    // Every target answered `matched: false` — either the local deadline or
+    // the daemon-side timeout fired.
     if json {
         super::emit_json(&serde_json::json!({ "matched": false }))?;
     } else {
@@ -7750,6 +7756,28 @@ mod tests {
             "{hint}"
         );
         assert_eq!(history_cursor_hint("dispatch list", &[]), None);
+    }
+
+    #[test]
+    fn truncated_active_list_warns_without_history_hint_in_human_and_json() {
+        let root = std::path::Path::new("/tmp");
+        let rows = vec![row_in(root, None)];
+
+        for mode in ["human", "JSON"] {
+            assert_eq!(
+                bounded_rows_truncation_warning("dispatch list --active shows"),
+                format!(
+                    "dispatch list --active shows only the oldest {} active rows",
+                    Db::ROSTER_ACTIVE_LIMIT
+                ),
+                "the active-row truncation warning must remain on stderr in {mode} mode"
+            );
+            assert_eq!(
+                list_history_cursor_hint(true, true, &rows),
+                None,
+                "active-list truncation must not suggest --before in {mode} mode"
+            );
+        }
     }
 
     #[test]
