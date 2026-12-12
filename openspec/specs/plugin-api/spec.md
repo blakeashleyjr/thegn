@@ -170,7 +170,10 @@ writes only under its state directory and `fs:rw:` paths; signals only within
 the sandbox; and no sockets unless `network:any`, which grants IP traffic and
 name resolution but never Unix-domain sockets. Filesystem capability paths
 SHALL be absolute, SHALL NOT be the root path, and SHALL reject explicit `.`
-or `..` components. On Linux bwrap presents the
+or `..` components. A filesystem grant SHALL NOT overlap a protected directory,
+including when that directory does not yet exist; checks SHALL account for
+symlinked parents and for both a protected symlink's target and its directory
+entry. On Linux bwrap presents the
 host read-only; `$HOME`, thegn's own config, state, data and
 cache dirs, the agent harness homes, the runtime dir and the daemon
 control-socket dirs hidden; only the plugin's own directory and program
