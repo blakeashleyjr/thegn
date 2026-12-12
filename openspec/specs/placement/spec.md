@@ -223,6 +223,14 @@ proceed on a Ready host).
 - **THEN** the host is ineligible for packing that round while remaining
   eligible for a dedicated placement if Ready
 
+#### Scenario: Out-of-range probe counts cannot wrap
+
+- **WHEN** a headroom probe reports `NPROC` above the supported `u32` range
+- **THEN** the probe is rejected as invalid rather than interpreted as a
+  smaller CPU count
+- **WHEN** `LOAD1_MILLI` or `CONTAINERS` exceeds the supported `u32` range
+- **THEN** that count saturates at `u32::MAX` rather than wrapping
+
 ### Requirement: Trust classes gate co-tenancy, with independent hosts one notch down unless attested
 
 thegn SHALL rank co-tenancy boundaries on one ladder (host shell <

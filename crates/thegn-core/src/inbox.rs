@@ -72,6 +72,7 @@ const MAX_DUE_CHARS: usize = 32;
 /// operators, bidi embeddings/overrides/isolates, and the BOM.
 fn stripped(c: char) -> bool {
     c.is_control()
+        || crate::terminal_text::is_format(c)
         || matches!(
             c,
             '\u{061C}'
@@ -421,6 +422,19 @@ mod tests {
         })
         .unwrap();
         assert_eq!(blank_due.due, None);
+    }
+
+    #[test]
+    fn sanitize_item_strips_format_controls_from_title_and_url() {
+        let clean = sanitize_item(InboxItem {
+            title: "a\u{180E}b\u{206A}c".into(),
+            url: "https://example.com/\u{206F}path".into(),
+            ..item("1")
+        })
+        .unwrap();
+
+        assert_eq!(clean.title, "abc");
+        assert!(clean.url.is_empty());
     }
 
     #[test]

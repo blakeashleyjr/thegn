@@ -366,6 +366,9 @@ mod tests {
 
     #[test]
     fn digest_deserialize_validates_like_parse() {
+        let digest = Digest::parse(D1).unwrap();
+        assert_eq!(serde_json::to_string(&digest).unwrap(), format!("\"{D1}\""));
+
         let ok: Digest = serde_json::from_str(&format!("\"{}\"", D1.to_uppercase())).unwrap();
         assert_eq!(ok.as_str(), D1, "deserialize case-folds like parse");
         for bad in ["\"\"", "\"sha256:short\"", "\"md5:abc\"", "\"é\""] {

@@ -24,6 +24,10 @@ Supplied names are checked in their raw form before trimming, slugification,
 prefixing, or other normalization; omitted optional names remain distinct from
 malformed supplied values.
 
+For hierarchical names, each slash-separated component MUST be non-empty and
+MUST NOT be exactly `.`; normalization MUST NOT collapse empty or dot
+components into a different path identity.
+
 #### Scenario: Option-like branch is refused
 
 - **WHEN** a CLI, control API, or MCP worktree-create request supplies a
@@ -48,6 +52,13 @@ malformed supplied values.
 - **WHEN** a CLI, control API, or MCP request supplies a name that becomes
   acceptable only after trimming, slugification, or prefixing
 - **THEN** the raw supplied value is rejected before normalization
+
+#### Scenario: Dot and empty path components are refused
+
+- **WHEN** a worktree, branch, environment, or agent name contains a `.`
+  component or an empty component, such as `a/./b`, `a//b`, or `feature/`
+- **THEN** the raw name is rejected before it is joined to a path or passed to
+  a process
 
 #### Scenario: Path fields remain paths
 
