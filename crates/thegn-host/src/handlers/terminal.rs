@@ -237,6 +237,7 @@ pub(crate) fn finish_restore(
         name: name.to_string(),
         kind: GroupKind::Terminal,
         path: String::new(),
+        git_identity: None,
         tabs,
         active_tab,
         epoch: crate::session::next_group_epoch(),

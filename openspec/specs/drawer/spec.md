@@ -83,6 +83,18 @@ deduplicated by `(scope-key, occupant-id)`; stale results SHALL be dropped.
 - **THEN** one `(scope-key, occupant-id)` request is in flight and stale
   results cannot open a different selection
 
+### Requirement: Worktree launches require a captured Git registration
+
+Session hydration SHALL capture the exact registered Git worktree identity
+off-loop and retain it with the worktree group. A worktree-scoped drawer launch
+SHALL capture and carry that identity in its request before resolving an
+occupant; an unregistered or unverifiable path SHALL not launch.
+
+#### Scenario: An unregistered path cannot launch a worktree drawer
+
+- **WHEN** a worktree-scoped drawer request has no verified Git registration
+- **THEN** resolution fails before starting the occupant
+
 ### Requirement: The drawer indicator is discoverable and removable
 
 The `drawer` bars widget SHALL be present in the default `bottom_left` order,

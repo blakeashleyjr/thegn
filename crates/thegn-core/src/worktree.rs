@@ -2586,6 +2586,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn inspect_registered_aliases_share_identity_for_case_punctuation_and_unicode_branch() {
+        use std::os::unix::fs::symlink;
+
+        let repo = temp_repo("identity-aliases");
+        let cfg = scratch_cfg(&repo);
+        let branch = "MiXeD/punct+λ";
+        let path = allocate_worktree_path(&repo, branch, &cfg).unwrap();
+        add_checked(&repo, branch, "main", &path, &cfg).unwrap();
+        let canonical = inspect_registered(&repo, &path).unwrap();
+        assert_eq!(canonical.branch().unwrap().raw(), branch.as_bytes());
+
+        let alias = repo.join("linked-alias");
+        symlink(&path, &alias).unwrap();
+        assert_eq!(inspect_registered(&repo, &alias).unwrap(), canonical);
+
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let target = std::fs::canonicalize(&path).unwrap();
+        let cwd_components: Vec<_> = cwd.components().collect();
+        let target_components: Vec<_> = target.components().collect();
+        let shared = cwd_components
+            .iter()
+            .zip(&target_components)
+            .take_while(|(left, right)| left == right)
+            .count();
+        let mut relative = PathBuf::new();
+        for _ in &cwd_components[shared..] {
+            relative.push("..");
+        }
+        for component in &target_components[shared..] {
+            relative.push(component.as_os_str());
+        }
+        assert!(!relative.is_absolute());
+        assert_eq!(inspect_registered(&repo, &relative).unwrap(), canonical);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn inspection_preserves_newline_and_non_utf8_paths_and_detached_state() {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
@@ -2888,6 +2926,10 @@ mod tests {
             "the readable per-repo parent is kept"
         );
         assert_ne!(pa, pb, "distinct repositories get distinct checkouts");
+        let identity_a = inspect_registered(&a, &a).unwrap();
+        let identity_b = inspect_registered(&b, &b).unwrap();
+        assert_ne!(identity_a.common_dir(), identity_b.common_dir());
+        assert_ne!(identity_a, identity_b);
         // A provisional placeholder never names the real checkout.
         assert_ne!(provisional_worktree_path(&a, "feat/a", &cfg), pa);
         let _ = std::fs::remove_dir_all(a.parent().unwrap());

@@ -396,6 +396,9 @@ pub struct WorktreeGroup {
     pub kind: GroupKind,
     /// Worktree dir on disk.
     pub path: String,
+    /// Exact Git registration captured during off-loop session hydration.
+    /// `None` means this group is not a verified local Git worktree.
+    pub git_identity: Option<thegn_core::worktree::GitWorktreeIdentity>,
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
     /// Process-local identity of this live group: assigned once when the group is created or
@@ -410,6 +413,7 @@ impl PartialEq for WorktreeGroup {
         self.name == other.name
             && self.kind == other.kind
             && self.path == other.path
+            && self.git_identity == other.git_identity
             && self.tabs == other.tabs
             && self.active_tab == other.active_tab
     }
@@ -427,6 +431,7 @@ impl WorktreeGroup {
             name: name.into(),
             kind,
             path: path.into(),
+            git_identity: None,
             tabs: vec![Tab::new("1")],
             active_tab: 0,
             epoch: next_group_epoch(),
@@ -440,6 +445,7 @@ impl WorktreeGroup {
             name: name.into(),
             kind: GroupKind::Terminal,
             path: String::new(),
+            git_identity: None,
             tabs: vec![Tab::new("main")],
             active_tab: 0,
             epoch: next_group_epoch(),
@@ -645,6 +651,7 @@ impl Session {
                     name: g.name.clone(),
                     kind: GroupKind::parse(&g.kind),
                     path: g.worktree.clone(),
+                    git_identity: None,
                     tabs,
                     active_tab,
                     epoch: next_group_epoch(),
@@ -776,6 +783,19 @@ impl Session {
                 }
             }
         });
+
+        // Git identity inspection invokes Git and reads filesystem metadata.
+        // Session resurrection runs on startup/workspace preparation workers,
+        // so capture once here instead of probing from drawer actions on the
+        // event loop. A failed or remote registration stays unverified.
+        for group in &mut worktrees {
+            if group.kind == GroupKind::Terminal || group.path.is_empty() {
+                continue;
+            }
+            let path = std::path::Path::new(&group.path);
+            group.git_identity = thegn_core::repo::main_worktree(path)
+                .and_then(|root| thegn_core::worktree::inspect_registered(&root, path).ok());
+        }
 
         let active = db
             .active_tab(session)?
@@ -1006,6 +1026,7 @@ impl Session {
                     name: g.name.clone(),
                     kind: g.kind,
                     path: g.path.clone(),
+                    git_identity: g.git_identity.clone(),
                     active_tab: g.active_tab,
                     epoch: g.epoch,
                     tabs: g

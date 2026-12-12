@@ -392,6 +392,9 @@ pub(crate) struct DrawerRequest {
     pub scope_key: String,
     pub occupant_id: String,
     pub worktree: PathBuf,
+    /// Exact Git authority captured off-loop for worktree-scoped launches.
+    /// A missing identity prevents resolving a worktree-scoped occupant.
+    pub git_identity: Option<thegn_core::worktree::GitWorktreeIdentity>,
     /// The scope's lifecycle generation when the launch was requested.
     pub generation: u64,
 }
@@ -405,6 +408,7 @@ impl DrawerRequest {
             scope_key,
             occupant_id: occupant_id.to_string(),
             worktree: dir.to_path_buf(),
+            git_identity: None,
             generation,
         }
     }
@@ -508,7 +512,25 @@ pub(crate) fn request_occupant_spawn(
     let waker = spawner.waker.clone();
     let cfg = cfg.clone();
     tokio::task::spawn_blocking(move || {
-        let result = resolve_registry_launch(&cfg, &request);
+        let result = if request.scope == DrawerScope::Worktree {
+            let identity = thegn_core::repo::main_worktree(&request.worktree).and_then(|root| {
+                thegn_core::worktree::inspect_registered(&root, &request.worktree).ok()
+            });
+            match identity {
+                Some(identity) => {
+                    let mut request = request;
+                    request.git_identity = Some(identity);
+                    let result = resolve_registry_launch(&cfg, &request);
+                    if tx.send((request, result)).is_ok() {
+                        let _ = waker.wake(); // best-effort: wake a waiting loop
+                    }
+                    return;
+                }
+                None => Err("worktree identity unavailable; drawer launch refused".to_string()),
+            }
+        } else {
+            resolve_registry_launch(&cfg, &request)
+        };
         if tx.send((request, result)).is_ok() {
             let _ = waker.wake(); // best-effort: wake a waiting loop to drain the result
         }
@@ -531,6 +553,9 @@ fn resolve_registry_launch(
     cfg: &thegn_core::config::Config,
     request: &DrawerRequest,
 ) -> Result<DrawerLaunch, String> {
+    if request.scope == DrawerScope::Worktree && request.git_identity.is_none() {
+        return Err("worktree identity unavailable; drawer launch refused".into());
+    }
     let policy = DrawerPolicy::from_config(cfg);
     let occupant = policy
         .occupant(&request.occupant_id)
@@ -1549,6 +1574,22 @@ mod tests {
         runtime.forget_worktree_panes(Path::new("/tmp/drawer-gen-stamp/"), &mut panes);
         let second = DrawerRequest::new(DrawerScope::Worktree, key, FILES_OCCUPANT_ID, a);
         assert!(second.generation > first.generation);
+    }
+
+    #[test]
+    fn worktree_launch_without_captured_git_identity_is_refused() {
+        let path = Path::new("/tmp/drawer-unverified-worktree");
+        let request = DrawerRequest::new(
+            DrawerScope::Worktree,
+            drawer_scope_key(DrawerScope::Worktree, path),
+            FILES_OCCUPANT_ID,
+            path,
+        );
+        let result = resolve_registry_launch(&thegn_core::config::Config::default(), &request);
+        assert!(matches!(
+            result,
+            Err(error) if error.contains("worktree identity unavailable")
+        ));
     }
 
     #[test]
