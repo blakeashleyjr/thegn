@@ -28,6 +28,12 @@ use thegn_core::util::sh_quote;
 /// Thegn processes and the counter separates concurrent operations in one.
 static TODO_SCRATCH_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+#[cfg(test)]
+thread_local! {
+    static AMEND_ROLLBACK_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&GitLoc)>>> =
+        std::cell::RefCell::new(None);
+}
+
 /// Read sequencer markers without conflating read failures with absence.
 fn read_rebase_marker(loc: &GitLoc, rel: &str) -> Result<Option<Vec<u8>>> {
     loc.read_git_path_checked(rel)
@@ -605,14 +611,35 @@ pub trait RebaseOps: GitBackend {
                 if !staged {
                     bail!("nothing staged to amend into the commit");
                 }
+                for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+                    if loc.read_git_path_checked(marker)?.is_some() {
+                        bail!(
+                            "cannot amend an old commit while {marker} exists (another Git operation owns the index); finish or abort it first; nothing was changed"
+                        );
+                    }
+                }
                 let before = head_oid(loc).context("read HEAD before the fixup commit")?;
+                let branch = loc
+                    .git_text(&["symbolic-ref", "--quiet", "HEAD"])
+                    .map_err(|e| {
+                        anyhow!("cannot identify the current branch before the fixup commit: {e}")
+                    })?
+                    .trim()
+                    .to_owned();
                 let mut args = gpg_args(opts.override_gpg).to_vec();
                 let fixup = format!("--fixup={target}");
                 args.extend(["commit", "--no-verify", &fixup]);
                 run_w(loc, &[], &args)?;
-                let fixup_sha = loc
-                    .git_text(&["rev-parse", "HEAD"])
-                    .map_err(|e| anyhow!("no HEAD after fixup commit: {e}"))?;
+                let fixup_sha = head_oid(loc).context("read HEAD after the fixup commit")?;
+                let identity = loc.git_text(&["show", "-s", "--format=%P%x00%s", &fixup_sha])?;
+                let mut fields = identity.trim_end().split('\0');
+                let parent = fields.next().unwrap_or_default();
+                let subject = fields.next().unwrap_or_default();
+                if parent != before || !subject.starts_with("fixup! ") {
+                    bail!(
+                        "HEAD moved while creating the fixup commit; refusing to amend from an unverified commit"
+                    );
+                }
                 let res = (|| {
                     let base = base_for(loc, target)?;
                     let todo = todo_for(loc, &base)?;
@@ -627,16 +654,21 @@ pub trait RebaseOps: GitBackend {
                     let rebase_started = read_rebase_marker(loc, "rebase-merge/onto")
                         .map(|m| m.is_some())
                         .unwrap_or(true);
-                    let still_fixup = head_oid(loc).is_ok_and(|h| h == fixup_sha);
-                    if rebase_started || !still_fixup {
+                    if rebase_started {
                         return Err(error);
                     }
-                    return match run_w(loc, &[], &["reset", "--soft", &before]) {
+                    #[cfg(test)]
+                    AMEND_ROLLBACK_HOOK.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().as_mut() {
+                            hook(loc);
+                        }
+                    });
+                    return match run_w(loc, &[], &["update-ref", &branch, &before, &fixup_sha]) {
                         Ok(_) => Err(error.context(
                             "amend into the old commit did not start; the fixup commit was undone and the changes are staged again",
                         )),
                         Err(undo) => Err(error.context(format!(
-                            "amend into the old commit did not start, and undoing the fixup commit {fixup_sha} also failed ({undo:#})"
+                            "amend into the old commit did not start; could not safely undo fixup commit {fixup_sha}, so branch state was left untouched ({undo:#})"
                         ))),
                     };
                 }
@@ -669,7 +701,7 @@ pub trait RebaseOps: GitBackend {
         opts: &RebaseOpts,
     ) -> Result<RebaseOutcome> {
         let mut args = gpg_args(opts.override_gpg).to_vec();
-        args.extend(["rebase", branch]);
+        args.extend(["rebase", "--", branch]);
         classify(loc, run_w(loc, &[("GIT_EDITOR", ":")], &args))
     }
 
@@ -903,7 +935,19 @@ fn reword_within<T: RebaseOps + ?Sized>(
             // drop the stash and leave the changes where `rebase --abort`'s
             // hard reset destroys them, so keep them parked instead.
             let rebase_running = read_rebase_marker(loc, "rebase-merge/onto")
-                .map(|m| m.is_some())
+                .and_then(|merge| {
+                    if merge.is_some() {
+                        Ok(true)
+                    } else {
+                        APPLY_BACKEND_MARKERS
+                            .iter()
+                            .try_fold(false, |active, marker| {
+                                Ok::<bool, anyhow::Error>(
+                                    active || read_rebase_marker(loc, marker)?.is_some(),
+                                )
+                            })
+                    }
+                })
                 .unwrap_or(true);
             if res.is_err() && rebase_running {
                 return res.context(
@@ -1039,6 +1083,17 @@ mod tests {
             todo_log_args("base..HEAD", false),
             vec!["log", "--reverse", "--format=%x1f%H%x1f%s", "base..HEAD",]
         );
+    }
+
+    #[test]
+    fn rebase_branch_treats_a_leading_dash_ref_as_an_operand() {
+        let r = linear("rebase-leading-dash-ref");
+        git_in(&r.dir, &["update-ref", "refs/heads/--help", "HEAD"]);
+
+        assert!(matches!(
+            CliGit.rebase_branch(&r.loc(), "--help", &opts()),
+            Ok(RebaseOutcome::Done)
+        ));
     }
 
     #[test]
@@ -1816,6 +1871,54 @@ mod tests {
     }
 
     #[test]
+    fn amend_rollback_preserves_a_branch_tip_advanced_by_another_writer() {
+        let r = linear("amend-rollback-cas");
+        std::fs::write(r.dir.join("amend.txt"), "amended\n").unwrap();
+        git_in(&r.dir, &["add", "amend.txt"]);
+        std::fs::write(r.dir.join("f1.txt"), "dirty\n").unwrap();
+        AMEND_ROLLBACK_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|loc| {
+                git_in(
+                    std::path::Path::new(&loc.path()),
+                    &["commit", "--allow-empty", "-m", "writer"],
+                );
+            }));
+        });
+
+        let error = CliGit
+            .amend_old_commit(&r.loc(), &r.sha_of("c2"), &opts())
+            .unwrap_err();
+        AMEND_ROLLBACK_HOOK.with(|hook| *hook.borrow_mut() = None);
+
+        assert!(format!("{error:#}").contains("left untouched"), "{error:#}");
+        assert_eq!(r.out(&["log", "-1", "--format=%s"]).trim(), "writer");
+    }
+
+    #[test]
+    fn amend_old_commit_refuses_merge_owned_index_without_consuming_merge_state() {
+        let r = linear("amend-merge-index");
+        let main = r.out(&["rev-parse", "--abbrev-ref", "HEAD"]);
+        git_in(&r.dir, &["checkout", "-q", "-b", "merge-side"]);
+        r.commit_file("merge.txt", "merge\n", "side");
+        git_in(&r.dir, &["checkout", "-q", &main]);
+        git_in(
+            &r.dir,
+            &["merge", "-q", "--no-commit", "--no-ff", "merge-side"],
+        );
+        let head = r.head();
+        let index = r.out(&["diff", "--cached"]);
+
+        let error = CliGit
+            .amend_old_commit(&r.loc(), &r.sha_of("c2"), &opts())
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("MERGE_HEAD"), "{error:#}");
+        assert_eq!(r.head(), head);
+        assert_eq!(r.out(&["diff", "--cached"]), index);
+        assert!(r.dir.join(".git/MERGE_HEAD").exists());
+    }
+
+    #[test]
     fn reword_failing_at_the_edit_stop_keeps_staged_changes_parked() {
         let r = linear("reword-fail");
         std::fs::write(r.dir.join("junk.txt"), "junk\n").unwrap();
@@ -1834,6 +1937,26 @@ mod tests {
         git_in(&r.dir, &["rebase", "--abort"]);
         git_in(&r.dir, &["stash", "pop", "--index", "-q"]);
         assert_eq!(r.out(&["status", "--porcelain"]), "A  junk.txt");
+    }
+
+    #[test]
+    fn reword_leaves_staged_changes_parked_during_apply_backend_rebase() {
+        let r = linear("reword-apply-backend");
+        std::fs::write(r.dir.join("parked.txt"), "parked\n").unwrap();
+        git_in(&r.dir, &["add", "parked.txt"]);
+        let apply = r.dir.join(".git/rebase-apply");
+        std::fs::create_dir_all(&apply).unwrap();
+        std::fs::write(apply.join("onto"), "base\n").unwrap();
+        std::fs::write(apply.join("rebasing"), "").unwrap();
+
+        let error = CliGit
+            .reword(&r.loc(), &r.sha_of("c2"), "renamed", &opts())
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("thegn reword"), "{error:#}");
+        assert!(r.out(&["stash", "list"]).contains("thegn reword"));
+        assert!(r.out(&["diff", "--cached"]).is_empty());
+        assert!(apply.join("onto").exists());
     }
 
     #[test]

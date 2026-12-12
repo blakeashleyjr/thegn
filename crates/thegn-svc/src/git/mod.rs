@@ -687,19 +687,20 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     fn unstaged_diff(&self, loc: &GitLoc, path: &str) -> Result<String> {
         let mut args = SANITIZED_DIFF.to_vec();
         args.extend(["--", path]);
-        run(loc, &args)
+        run_with_env(loc, &[("GIT_LITERAL_PATHSPECS", "1")], &args)
     }
 
     /// One file's index-vs-HEAD diff, sanitized for `git apply` round-trips.
     fn staged_diff(&self, loc: &GitLoc, path: &str) -> Result<String> {
         let mut args = SANITIZED_DIFF.to_vec();
         args.extend(["--cached", "--", path]);
-        run(loc, &args)
+        run_with_env(loc, &[("GIT_LITERAL_PATHSPECS", "1")], &args)
     }
 
     /// A synthesized all-add diff for an untracked worktree file. Unlike
     /// `unstaged_diff`, this is read-only and leaves the index untouched.
     fn untracked_diff(&self, loc: &GitLoc, path: &str) -> Result<String> {
+        let literal_path = format!(":(literal){path}");
         let args = [
             "-c",
             "diff.noprefix=false",
@@ -711,7 +712,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             "-U3",
             "--",
             "/dev/null",
-            path,
+            &literal_path,
         ];
         let (status, out) = run_status(loc, &args)?;
         match status {
@@ -834,14 +835,20 @@ fn run_bridge(
 }
 
 fn run(loc: &GitLoc, args: &[&str]) -> Result<String> {
+    run_with_env(loc, &[], args)
+}
+
+/// Run a read-only Git command with additional environment entries.
+pub(super) fn run_with_env(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) -> Result<String> {
     // Route through the resident bridge when one is connected for this worktree
     // (no-op/None for local locs — see `bridge::for_loc`'s fast path).
     if let Some(b) = crate::bridge::for_loc(loc) {
-        return run_bridge(&b, loc, args, &[], true);
+        return run_bridge(&b, loc, args, envs, true);
     }
     let guarded_args = read_argv(loc, args);
-    let out = output_bounded(loc.git_command(&guarded_args), args)
-        .with_context(|| format!("git {}", args.join(" ")))?;
+    let mut command = loc.git_command(&guarded_args);
+    command.envs(envs.iter().copied());
+    let out = output_bounded(command, args).with_context(|| format!("git {}", args.join(" ")))?;
     if !out.status.success() {
         anyhow::bail!(
             "git {} failed: {}",

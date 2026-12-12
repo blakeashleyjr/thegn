@@ -143,12 +143,17 @@ fn stash_unstaged_within(loc: &GitLoc, message: &str, wait: std::time::Duration)
     // that operation (consuming MERGE_HEAD etc.), so the soft reset would
     // silently throw away the in-progress merge state. Refuse up front.
     let (head_exit, _) = super::run_status(loc, &["rev-parse", "-q", "--verify", "HEAD^{commit}"])?;
-    if head_exit != 0 {
-        bail!("cannot stash only unstaged changes before the first commit; nothing was changed");
+    match head_exit {
+        0 => {}
+        1 => {
+            bail!("cannot stash only unstaged changes before the first commit; nothing was changed")
+        }
+        status => bail!(
+            "cannot determine HEAD before unstaged-only stash (git exited {status}); nothing was changed"
+        ),
     }
     for pseudo in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
-        let (exit, _) = super::run_status(loc, &["rev-parse", "-q", "--verify", pseudo])?;
-        if exit == 0 {
+        if loc.read_git_path_checked(pseudo)?.is_some() {
             bail!(
                 "cannot stash only unstaged changes while {pseudo} exists (a merge, cherry-pick or revert is in progress); finish or abort it first; nothing was changed"
             );
@@ -387,6 +392,34 @@ mod tests {
             "no temp root commit left behind"
         );
         assert_eq!(read(&repo, "a.txt"), "b\n");
+    }
+
+    #[test]
+    fn stash_unstaged_ignores_a_same_named_ref_without_operation_marker() {
+        let repo = TestRepo::new("st-unstaged-marker-ref");
+        repo.commit_file("a.txt", "one\n", "base");
+        git_in(&repo.dir, &["tag", "MERGE_HEAD"]);
+        std::fs::write(repo.dir.join("a.txt"), "two\n").unwrap();
+
+        CliGit.stash_unstaged(&repo.loc(), "unstaged only").unwrap();
+
+        assert_eq!(read(&repo, "a.txt"), "one\n");
+        assert_eq!(CliGit.stash_list(&repo.loc()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stash_unstaged_fails_closed_when_operation_marker_probe_fails() {
+        let repo = TestRepo::new("st-unstaged-marker-probe");
+        repo.commit_file("a.txt", "one\n", "base");
+        std::fs::create_dir(repo.dir.join(".git/CHERRY_PICK_HEAD")).unwrap();
+        std::fs::write(repo.dir.join("a.txt"), "two\n").unwrap();
+        let head = repo.head();
+
+        assert!(CliGit.stash_unstaged(&repo.loc(), "unstaged only").is_err());
+
+        assert_eq!(repo.head(), head);
+        assert_eq!(read(&repo, "a.txt"), "two\n");
+        assert!(CliGit.stash_list(&repo.loc()).unwrap().is_empty());
     }
 
     #[test]

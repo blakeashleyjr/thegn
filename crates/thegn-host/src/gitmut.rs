@@ -1293,10 +1293,11 @@ mod tests {
         git_out(dir, &["add", "base.txt"]);
         git_out(dir, &["commit", "-q", "-m", "base"]);
 
-        std::fs::write(dir.join("new.txt"), "a\nb\nc\n").unwrap();
+        std::fs::write(dir.join("x[1].txt"), "a\nb\nc\n").unwrap();
+        std::fs::write(dir.join("x1.txt"), "a\nb\nc\n").unwrap();
         let loc = GitLoc::Local(dir.to_path_buf());
-        let synth_diff = CliGit.untracked_diff(&loc, "new.txt").unwrap();
-        assert!(git_out(dir, &["status", "--porcelain"]).contains("?? new.txt"));
+        let synth_diff = CliGit.untracked_diff(&loc, "x[1].txt").unwrap();
+        assert!(git_out(dir, &["status", "--porcelain"]).contains("?? x[1].txt"));
         let parsed = thegn_core::patch::parse_patch(&synth_diff);
         let indices = parsed
             .first()
@@ -1316,7 +1317,7 @@ mod tests {
         assert_eq!(indices.len(), 1, "{synth_diff}");
         match execute(
             GitOp::StageUntrackedLines {
-                path: "new.txt".into(),
+                path: "x[1].txt".into(),
                 synth_diff,
                 indices,
             },
@@ -1326,10 +1327,12 @@ mod tests {
             GitOpResult::Ok(_) => {}
             other => panic!("{other:?}"),
         }
-        let cached = git_out(dir, &["diff", "--cached", "--", "new.txt"]);
+        let cached = git_out(dir, &["diff", "--cached", "--", "x[1].txt"]);
         assert!(cached.lines().any(|line| line == "+b"), "{cached}");
         assert!(!cached.lines().any(|line| line == "+a"), "{cached}");
         assert!(!cached.lines().any(|line| line == "+c"), "{cached}");
+        assert!(git_out(dir, &["status", "--porcelain"]).contains("?? x1.txt"));
+        assert!(git_out(dir, &["diff", "--cached", "--", "x1.txt"]).is_empty());
 
         std::fs::write(dir.join("changed.txt"), "before\n").unwrap();
         let stale = CliGit.untracked_diff(&loc, "changed.txt").unwrap();
