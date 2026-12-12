@@ -31,6 +31,10 @@ pub(crate) fn pr_row_at(
 }
 
 /// Resolve the repository containing an active worktree using hydrated data.
+///
+/// The home checkout IS the repository root and has no `worktrees` registry
+/// row of its own, so when no row's checkout matches, a row whose repository
+/// root equals `active_path` identifies it.
 pub(crate) fn active_repo_path<'a>(
     active_path: &str,
     worktrees: &'a [crate::sidebar::DbWorktree],
@@ -38,6 +42,11 @@ pub(crate) fn active_repo_path<'a>(
     worktrees
         .iter()
         .find(|worktree| worktree.path == active_path)
+        .or_else(|| {
+            worktrees
+                .iter()
+                .find(|worktree| !active_path.is_empty() && worktree.repo_path == active_path)
+        })
         .map(|worktree| worktree.repo_path.as_str())
 }
 
@@ -127,5 +136,30 @@ mod tests {
             Some("/repo")
         );
         assert_eq!(active_repo_path("/missing", &[worktree]), None);
+    }
+
+    /// The home checkout has no registry row; it must still resolve to its own
+    /// repository so Open PRs / My Work Enter can jump to a linked worktree.
+    #[test]
+    fn active_repo_path_resolves_the_home_checkout_to_its_repo() {
+        let worktree = crate::sidebar::DbWorktree {
+            slug: "repo".into(),
+            branch: "feature".into(),
+            folder_gone: false,
+            repo_path: "/repo".into(),
+            tab_name: "repo/feature".into(),
+            path: "/repo/.worktrees/feature".into(),
+            folder_id: None,
+            sandbox_backend: None,
+            env_name: None,
+            env_degraded: false,
+            sandbox_profile: None,
+            external: false,
+        };
+        assert_eq!(
+            active_repo_path("/repo", std::slice::from_ref(&worktree)),
+            Some("/repo")
+        );
+        assert_eq!(active_repo_path("", &[worktree]), None);
     }
 }
