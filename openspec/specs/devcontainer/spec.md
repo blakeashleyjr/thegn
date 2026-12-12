@@ -39,6 +39,22 @@ Version probes SHALL have a fixed two-second deadline and a 16 KiB bound per out
 - **WHEN** a selected executable is replaced with a FIFO before identity opening
 - **THEN** the diagnostic refuses the nonregular identity without waiting for a FIFO writer.
 
+### Requirement: Provider digest and startup paths are representable
+
+The provider SHALL read digest inputs through a read-capable regular-file opener
+and refuse nonregular inputs promptly. It SHALL refuse executable, workspace,
+and snapshot paths that cannot be represented as UTF-8 before starting `up`.
+
+#### Scenario: Digest input becomes a special file
+
+- **WHEN** a config or referenced digest input is nonregular, including a FIFO
+- **THEN** the provider refuses it promptly without blocking for a writer.
+
+#### Scenario: CLI paths cannot be represented as UTF-8
+
+- **WHEN** the executable, workspace, or provider snapshot path is not valid UTF-8
+- **THEN** preparation refuses startup before the `up` child can start.
+
 ### Requirement: Startup capture preserves bounded operation custody
 
 Devcontainer startup SHALL reserve one controller-owned operation before constructing its provider, preserve stdout-null and exit-status semantics, concurrently capture stderr with a 2 MiB ceiling, and bound caller waiting by one checked ten-minute deadline. Unfinished workers, pipes and their immutable config context SHALL retain admission independently of Git and capability-probe work.
@@ -337,3 +353,13 @@ OCI fallback for the supported subset.
 - **WHEN** a selected devcontainer has an unapproved category
 - **THEN** doctor reports the pending request and chrome shows a `pending`
   devcontainer token derived from current approvals
+
+## Findings
+
+### Snapshot replacement can hand unapproved bytes to the CLI
+
+**Severity:** high. During an established session, replacing the regular file at the snapshot path while leaving the approved original config unchanged passes containment checks; the digest still covers the original, while the CLI can read the replacement. Bind the provider read to the verified snapshot file identity and add a regular-file replacement regression.
+
+### In-tree symlink references violate the reference policy
+
+**Severity:** medium. An in-tree symlink used as a Dockerfile reference passes the resolver and Unix digest opener, although the requirement above refuses symlink components; the Compose resolver also accepts in-tree symlinks. Reconcile both resolvers with the shared path policy and add Dockerfile and Compose reference regressions.

@@ -1505,8 +1505,9 @@ mod usage_actions_regressions {
     fn hidden_accounts_do_not_drive_the_consent_banner_or_header_counts() {
         // A hidden consent-off Claude account must not resurrect the Claude
         // group as a live-fetch banner, nor count in the reporting header.
-        let claude = AccountUsage::unavailable("claude", "Hidden", "live fetch off")
+        let mut claude = AccountUsage::unavailable("claude", "Hidden", "live fetch off")
             .with_reason(UsageReason::ConsentOff, "live fetch off");
+        claude.fetched_at = Some(thegn_core::util::now());
         let codex = AccountUsage::ok(
             "codex",
             "Work",
@@ -1546,5 +1547,6 @@ mod usage_actions_regressions {
             panic!("expected the summary heading");
         };
         assert!(note.starts_with("1 of 1 reporting"), "{note}");
+        assert!(note.contains("waiting for first fetch"), "{note}");
     }
 }
