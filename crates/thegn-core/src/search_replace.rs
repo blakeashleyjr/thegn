@@ -268,11 +268,17 @@ pub fn split_lines(content: &str) -> impl Iterator<Item = &str> {
 
 /// Scan one file's content for matches, up to `limit` (0 = unbounded). Pure:
 /// the host reads the bytes and passes them in.
+///
+/// A CRLF line's trailing `\r` is part of the line ending, not its text: the
+/// matcher sees the line without it, so a regex `$` anchors before the `\r`
+/// and a `\s+$` replacement cannot eat it. Spans stay valid offsets into the
+/// full segment (the stripped text is a prefix of it).
 pub fn scan_content(path: &str, content: &str, matcher: &Matcher, limit: usize) -> Vec<Match> {
     let mut out = Vec::new();
     for (idx, seg) in split_lines(content).enumerate() {
         let hash = fnv1a_64(seg.as_bytes());
-        for lm in matcher.scan_line(seg) {
+        let text = seg.strip_suffix('\r').unwrap_or(seg);
+        for lm in matcher.scan_line(text) {
             out.push(Match {
                 path: path.to_string(),
                 line: idx + 1,
@@ -439,7 +445,8 @@ pub fn apply_edits(original: &str, edits: &[Edit]) -> AppliedContent {
     let mut applied = 0usize;
     let mut skipped = 0usize;
     for (line, mut group) in by_line {
-        let Some(seg) = lines.get(line.saturating_sub(1)).cloned() else {
+        // Lines are 1-based; line 0 names no line at all.
+        let Some(seg) = line.checked_sub(1).and_then(|i| lines.get(i)).cloned() else {
             // Line no longer exists (file shrank) — treat as drift.
             skipped += group.len();
             continue;
@@ -1146,6 +1153,38 @@ mod tests {
         let edits = vec![edit(2, 0, 3, h, "BAR")];
         let out = apply_edits(original, &edits);
         assert_eq!(out.content, "a\r\nBAR");
+    }
+
+    #[test]
+    fn scan_content_crlf_keeps_the_carriage_return_out_of_the_match() {
+        let content = "foo  \r\nbar\r\n";
+        // `$` anchors before the CR, so a trailing-whitespace strip only
+        // removes the spaces and the CRLF ending survives the apply.
+        let m = Matcher::build(&rx(r"\s+$")).unwrap();
+        let hits = scan_content("f", content, &m, 0);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            (hits[0].line, hits[0].byte_start, hits[0].byte_end),
+            (1, 3, 5)
+        );
+        let edits: Vec<Edit> = hits
+            .iter()
+            .map(|h| Edit::from_match(h, "", SearchMode::Regex))
+            .collect();
+        assert_eq!(apply_edits(content, &edits).content, "foo\r\nbar\r\n");
+        // An end-anchored pattern matches a CRLF line like an LF line.
+        let m = Matcher::build(&rx("bar$")).unwrap();
+        assert_eq!(scan_content("f", content, &m, 0).len(), 1);
+    }
+
+    #[test]
+    fn apply_line_zero_is_drift_not_a_panic() {
+        // Line 0 must not alias line 1 (whose hash this is) and then underflow.
+        let h = fnv1a_64(b"foo");
+        let out = apply_edits("foo\n", &[edit(0, 0, 3, h, "X")]);
+        assert_eq!(out.content, "foo\n");
+        assert_eq!(out.applied, 0);
+        assert_eq!(out.skipped_drift, 1);
     }
 
     #[test]
