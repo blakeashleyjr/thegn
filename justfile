@@ -1017,7 +1017,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-test: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance
+test: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance test-mobile-tools
     #!/usr/bin/env bash
     set -euo pipefail
     if ! cargo nextest run --workspace; then
@@ -1084,6 +1084,12 @@ test-remote host *args:
 # network and no compile. Seconds; safe to run anywhere.
 test-remote-selftest:
     bash test/remote-runner-selftest.sh
+
+# Static guard for the androidenv mobile shell (THE-3128): NDK r28+, scoped
+# licence/unfree, README versions match flake.nix. No nix, no network.
+test-mobile-tools:
+    python3 -B test/mobile/androidenv_shell_test.py
+    python3 -B test/mobile/androidenv_shell_test.py --selftest
 
 # Hermetic evidence-runner checks and the opt-in macOS OCI runtime capture.
 # The latter requires an interactive owner-provided output path and runs only

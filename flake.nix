@@ -70,6 +70,39 @@
         overlays = [(import rust-overlay)];
         config.allowUnfreePredicate = pkg: builtins.elem (pkgs.lib.getName pkg) ["claude-code"];
       };
+      # Android SDK/NDK (Google's unfree licence), enabled only in the mobile
+      # shell. Names match androidenv's derivations in the locked nixpkgs.
+      androidNdkVersion = "28.2.13676358";
+      androidPlatformVersion = "36";
+      androidBuildToolsVersion = "36.0.0";
+      androidUnfreeNames = [
+        "androidsdk"
+        "android-sdk-platform-tools"
+        "android-sdk-tools"
+        "android-sdk-build-tools"
+        "android-sdk-platforms"
+        "android-sdk-ndk"
+      ];
+      androidSupported = system == "x86_64-linux" || system == "aarch64-darwin";
+      androidPkgs = import nixpkgs {
+        inherit system;
+        overlays = [(import rust-overlay)];
+        config.android_sdk.accept_license = true;
+        config.allowUnfreePredicate = pkg: builtins.elem (pkgs.lib.getName pkg) androidUnfreeNames;
+      };
+      androidComposition = androidPkgs.androidenv.composeAndroidPackages {
+        platformVersions = [androidPlatformVersion];
+        buildToolsVersions = [androidBuildToolsVersion];
+        cmdLineToolsVersion = "19.0";
+        includeNDK = true;
+        ndkVersions = [androidNdkVersion];
+        includeEmulator = false;
+        includeSystemImages = false;
+        includeSources = false;
+      };
+      androidSdk = androidComposition.androidsdk;
+      androidSdkRoot = "${androidSdk}/libexec/android-sdk";
+      androidAapt2 = "${androidSdkRoot}/build-tools/${androidBuildToolsVersion}/aapt2";
       # Formatter binaries that treefmt.toml references. Bundled together so the
       # `formatter` wrapper, `checks.formatting` AND the treefmt git hook
       # (`preCommit` below) all use identical versions. This list is the single
@@ -226,6 +259,14 @@
         ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.alsa-lib];
       spriteRustToolchain = pkgs.rust-bin.stable.latest.minimal.override {
         extensions = ["clippy" "rustfmt" "llvm-tools-preview"];
+      };
+      # Android targets for the dedicated mobile devShell. Keep this separate
+      # so the Android rust-std sets do not enlarge the default or CI shells.
+      mobileRustToolchain = pkgs.rust-bin.stable.latest.minimal.override {
+        targets = [
+          "aarch64-linux-android"
+          "x86_64-linux-android"
+        ];
       };
       # The muse e2e harness, built from the pinned source with the same stable
       # toolchain. Pure-Rust (no system libs / git deps), so a vendored
@@ -883,6 +924,27 @@
           ]
           ++ voiceNativeInputs;
       };
+
+      # Dedicated Android/mobile build shell. androidenv supplies the pinned
+      # SDK/NDK and accepts Google's licence here; aarch64-linux is excluded
+      # because Google does not provide an NDK host build for that platform.
+      devShells.mobile = pkgs.mkShell (
+        {
+          name = "thegn-mobile";
+          packages = [mobileRustToolchain pkgs.cargo-ndk pkgs.jdk21_headless pkgs.just]
+            ++ pkgs.lib.optionals androidSupported [androidSdk];
+        }
+        // pkgs.lib.optionalAttrs androidSupported {
+          ANDROID_HOME = androidSdkRoot;
+          ANDROID_SDK_ROOT = androidSdkRoot;
+          ANDROID_NDK_ROOT = "${androidSdkRoot}/ndk/${androidNdkVersion}";
+          ANDROID_NDK_HOME = "${androidSdkRoot}/ndk/${androidNdkVersion}";
+        }
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          # Maven's aapt2 is dynamically linked and cannot run on NixOS.
+          GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${androidAapt2}";
+        }
+      );
 
       devShells.default = pkgs.mkShell {
         LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
