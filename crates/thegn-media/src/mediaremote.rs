@@ -66,9 +66,11 @@ impl MediaRemote {
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
         } else {
-            Err(MediaError::Backend(
-                String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            ))
+            Err(MediaError::Backend(helper::exit_diagnostic(
+                "mediaremote adapter",
+                out.status.code(),
+                &out.stderr,
+            )))
         }
     }
 

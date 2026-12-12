@@ -328,6 +328,9 @@ pub fn choose_state(
         return None;
     }
     for p in priority {
+        if p.is_empty() {
+            continue;
+        }
         if let Some(i) = candidates
             .iter()
             .position(|(name, _)| name == p || name.contains(p.as_str()))
@@ -400,6 +403,13 @@ mod tests {
     fn priority_wins_across_sources() {
         let c = [("spotify", PAUSED), ("mpd", PLAYING)];
         let pri = vec!["mpd".to_string()];
+        assert_eq!(choose_state(&c, &pri, None), Some(1));
+    }
+
+    #[test]
+    fn empty_priority_entry_does_not_mask_later_named_priority() {
+        let c = [("paused", PAUSED), ("mpv", PLAYING)];
+        let pri = vec![String::new(), "mpv".to_string()];
         assert_eq!(choose_state(&c, &pri, None), Some(1));
     }
 
