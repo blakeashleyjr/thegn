@@ -133,6 +133,7 @@ pub(crate) struct RenameDone {
     /// The deduped branch the user actually got (may differ from what was typed).
     pub want: String,
     pub result: Result<std::path::PathBuf, String>,
+    pub git_identity: Option<thegn_core::worktree::GitWorktreeIdentity>,
 }
 
 /// Run the branch/worktree rename off the loop. `old_path`/`old_branch`
@@ -160,6 +161,7 @@ pub(crate) fn request(
                 old_path,
                 want: text.trim().to_string(),
                 result: Err(reason),
+                git_identity: None,
             }) {
                 tracing::debug!(target: "thegn::worktree", %error, "merge-claim rename refusal receiver is gone");
             }
@@ -178,6 +180,7 @@ pub(crate) fn request(
                     old_path,
                     want: text.trim().to_string(),
                     result: Err(reason),
+                    git_identity: None,
                 }) {
                     tracing::debug!(target: "thegn::worktree", %error, "branch-inventory rename refusal receiver is gone");
                 }
@@ -194,11 +197,16 @@ pub(crate) fn request(
             &want,
             &cfg,
         );
+        let git_identity = result.as_ref().ok().and_then(|path| {
+            let db = thegn_core::db::Db::open().ok()?;
+            crate::drawer_state::capture_renamed_identity(&db, &cfg, &old_path, root, path)
+        });
         // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
         let _ = tx.send(RenameDone {
             old_path,
             want,
             result,
+            git_identity,
         });
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
     });
@@ -286,6 +294,7 @@ fn apply_with(
         old_path,
         want,
         result,
+        git_identity,
     } = done;
     let new_path = match result {
         Ok(p) => p,
@@ -303,6 +312,7 @@ fn apply_with(
     let old_name = g.name.clone();
     g.name = thegn_core::repo::branch_tab(&slug, &want);
     g.path = new_path_s.clone();
+    g.git_identity = git_identity;
     let tab = g.name.clone();
     if region_last_w.as_deref() == Some(old_name.as_str()) {
         *region_last_w = Some(tab.clone());
@@ -495,6 +505,7 @@ mod tests {
             old_path: "/wt/other".into(),
             want: "renamed".into(),
             result: Ok(std::path::PathBuf::from("/wt/renamed")),
+            git_identity: None,
         };
         let mut bookmark = None;
         let status = apply_with(&mut session, &mut bookmark, done, |_| {});
@@ -526,6 +537,7 @@ mod tests {
             old_path: "/wt/vanished".into(),
             want: "x".into(),
             result: Ok(std::path::PathBuf::from("/wt/x")),
+            git_identity: None,
         };
         let mut bookmark = None;
         let status = apply_with(&mut session, &mut bookmark, done, |_| {});
@@ -540,6 +552,7 @@ mod tests {
             old_path: "/wt/x".into(),
             want: "x".into(),
             result: Err("boom".into()),
+            git_identity: None,
         };
         let mut bookmark = None;
         let status = apply_with(&mut session, &mut bookmark, done, |_| {});
@@ -557,6 +570,7 @@ mod tests {
             old_path: "/wt/feature".into(),
             want: "renamed".into(),
             result: Ok(std::path::PathBuf::from("/wt/renamed")),
+            git_identity: None,
         };
         assert_eq!(
             apply_with(&mut session, &mut bookmark, done, |_| {}),
@@ -584,6 +598,7 @@ mod tests {
             old_path: "/wt/feature".into(),
             want: "renamed".into(),
             result: Ok(std::path::PathBuf::from("/wt/renamed")),
+            git_identity: None,
         };
         let mut bookmark = None;
         let mut queued = None;
@@ -616,6 +631,7 @@ mod tests {
             old_path: "/wt/feature".into(),
             want: "renamed".into(),
             result: Ok(std::path::PathBuf::from("/wt/renamed")),
+            git_identity: None,
         };
         let mut seen = None;
         let mut bookmark = None;

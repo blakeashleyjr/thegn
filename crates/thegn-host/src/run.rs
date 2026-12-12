@@ -142,7 +142,13 @@ pub(crate) fn reconcile_drawer_runtime(
     center: Rect,
 ) {
     if let Some(dir) = active_cwd(session) {
-        drawer_runtime.reconcile(cfg, &dir, panes, center);
+        drawer_runtime.reconcile_with_identity(
+            cfg,
+            &dir,
+            session.active_group().and_then(|group| group.git_identity.as_ref()),
+            panes,
+            center,
+        );
     }
     sync_drawer_runtime_mirror(drawer_runtime, drawer, drawer_home);
 }
@@ -2136,7 +2142,6 @@ fn prev_section_in_order(
 pub(crate) fn group_cwd(g: &crate::session::WorktreeGroup) -> Option<std::path::PathBuf> {
     (!g.path.is_empty())
         .then(|| std::path::PathBuf::from(&g.path))
-        .or_else(|| std::env::current_dir().ok())
 }
 
 /// The active worktree's working directory.
@@ -8630,7 +8635,13 @@ async fn event_loop<T: Terminal>(
     );
 
     if let Some(dir) = active_cwd(&session) {
-        drawer_runtime.reconcile(keymap.config(), &dir, &mut panes, chrome.center);
+        drawer_runtime.reconcile_with_identity(
+            keymap.config(),
+            &dir,
+            session.active_group().and_then(|group| group.git_identity.as_ref()),
+            &mut panes,
+            chrome.center,
+        );
         sync_drawer_runtime_mirror(&drawer_runtime, &mut drawer, &mut drawer_home);
     }
     tracing::info!(
@@ -9507,9 +9518,10 @@ async fn event_loop<T: Terminal>(
                         sb.focus_active_row(&mut model);
                         need_relayout = true;
                         if let Some(dir) = active_cwd(&session) {
-                            drawer_runtime.reconcile(
+                            drawer_runtime.reconcile_with_identity(
                                 keymap.config(),
                                 &dir,
+                                session.active_group().and_then(|group| group.git_identity.as_ref()),
                                 &mut panes,
                                 chrome.center,
                             );
@@ -9918,6 +9930,7 @@ async fn event_loop<T: Terminal>(
                     keymap.config(),
                     thegn_core::config::DrawerScope::Worktree,
                     &dir,
+                    session.active_group().and_then(|group| group.git_identity.as_ref()),
                     &mut panes,
                     chrome.center,
                 );
@@ -10179,7 +10192,13 @@ async fn event_loop<T: Terminal>(
             if keymap.config().drawer.prewarm
                 && let Some(dir) = active_cwd(&session)
             {
-                drawer_runtime.prewarm_files(keymap.config(), &dir, &mut panes, chrome.center);
+                drawer_runtime.prewarm_files_with_identity(
+                    keymap.config(),
+                    &dir,
+                    session.active_group().and_then(|group| group.git_identity.as_ref()),
+                    &mut panes,
+                    chrome.center,
+                );
             }
         }
         if let Some(outcome) = clipboard_outcome
@@ -10943,9 +10962,10 @@ async fn event_loop<T: Terminal>(
             }
             // Prewarm is routed through the runtime and remains files-only.
             if keymap.config().drawer.prewarm {
-                drawer_runtime.prewarm_files(
+                drawer_runtime.prewarm_files_with_identity(
                     keymap.config(),
                     &current_worktree,
+                    session.active_group().and_then(|group| group.git_identity.as_ref()),
                     &mut panes,
                     chrome.center,
                 );
@@ -14766,6 +14786,7 @@ async fn event_loop<T: Terminal>(
                         generation,
                         &payload.tab,
                         &payload.path,
+                        payload.git_identity.clone(),
                     );
                     // Branch-from-issue: link the freshly created worktree to the
                     // issue it was branched from, so its tab carries the issue badge.
@@ -24041,6 +24062,7 @@ async fn event_loop<T: Terminal>(
                                         thegn_core::config::DrawerScope::Worktree,
                                         &id,
                                         &dir,
+                                        session.active_group().and_then(|group| group.git_identity.as_ref()),
                                         &mut panes,
                                         chrome.center,
                                     ) {
@@ -26943,6 +26965,7 @@ async fn event_loop<T: Terminal>(
                                     thegn_core::config::DrawerScope::Worktree,
                                     thegn_core::config_drawer::FILES_OCCUPANT_ID,
                                     &cwd,
+                                    session.active_group().and_then(|group| group.git_identity.as_ref()),
                                     &mut panes,
                                     chrome.center,
                                 );
@@ -28916,6 +28939,7 @@ async fn event_loop<T: Terminal>(
                                         keymap.config(),
                                         thegn_core::config::DrawerScope::Worktree,
                                         &dir,
+                                        session.active_group().and_then(|group| group.git_identity.as_ref()),
                                         &mut panes,
                                         chrome.center,
                                     );

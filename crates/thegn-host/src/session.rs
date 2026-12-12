@@ -413,7 +413,6 @@ impl PartialEq for WorktreeGroup {
         self.name == other.name
             && self.kind == other.kind
             && self.path == other.path
-            && self.git_identity == other.git_identity
             && self.tabs == other.tabs
             && self.active_tab == other.active_tab
     }
@@ -784,18 +783,7 @@ impl Session {
             }
         });
 
-        // Git identity inspection invokes Git and reads filesystem metadata.
-        // Session resurrection runs on startup/workspace preparation workers,
-        // so capture once here instead of probing from drawer actions on the
-        // event loop. A failed or remote registration stays unverified.
-        for group in &mut worktrees {
-            if group.kind == GroupKind::Terminal || group.path.is_empty() {
-                continue;
-            }
-            let path = std::path::Path::new(&group.path);
-            group.git_identity = thegn_core::repo::main_worktree(path)
-                .and_then(|root| thegn_core::worktree::inspect_registered(&root, path).ok());
-        }
+        crate::drawer_state::capture_group_identities(db, cfg, &mut worktrees);
 
         let active = db
             .active_tab(session)?
@@ -1197,6 +1185,7 @@ impl Session {
             registry_rows.as_deref(),
             &mut worktrees,
         );
+        crate::drawer_state::capture_group_identities(db, cfg, &mut worktrees);
         worktrees.split_off(before)
     }
 
@@ -1300,6 +1289,7 @@ impl Session {
                 GroupKind::Home,
                 repo_path,
             ));
+            crate::drawer_state::capture_group_identities(db, cfg, &mut worktrees);
             // A path that resolves to a git main-worktree is a "repo"
             // workspace; anything else is a plain "dir" workspace.
             let kind = if thegn_core::repo::main_worktree(std::path::Path::new(repo_path)).is_some()

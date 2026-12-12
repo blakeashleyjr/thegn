@@ -85,15 +85,33 @@ deduplicated by `(scope-key, occupant-id)`; stale results SHALL be dropped.
 
 ### Requirement: Worktree launches require a captured Git registration
 
-Session hydration SHALL capture the exact registered Git worktree identity
-off-loop and retain it with the worktree group. A worktree-scoped drawer launch
-SHALL capture and carry that identity in its request before resolving an
-occupant; an unregistered or unverifiable path SHALL not launch.
+Registration or hydration SHALL capture the exact local Git worktree identity
+off-loop and retain it with the worktree group, including repository authority
+and instance generation. A worktree-scoped drawer request SHALL carry the
+selected group's captured snapshot before resolving an occupant. The worker
+SHALL recheck that snapshot without replacing it with a later lookup; an
+unregistered, remote, or unverifiable group SHALL not launch.
+
+Canonical aliases of one Git registration SHALL share its identity. If a Git
+worktree is removed and recreated at the same path, the replacement SHALL have
+a new instance generation and SHALL not satisfy a request carrying the old
+snapshot.
 
 #### Scenario: An unregistered path cannot launch a worktree drawer
 
 - **WHEN** a worktree-scoped drawer request has no verified Git registration
 - **THEN** resolution fails before starting the occupant
+
+#### Scenario: Aliases share a registered identity
+
+- **WHEN** a worktree is registered through a relative or symlink alias
+- **THEN** the captured identity resolves to the same exact Git registration
+
+#### Scenario: A replacement checkout cannot satisfy an older request
+
+- **WHEN** a checkout is deleted and recreated at the same path after a drawer
+  request captures its identity
+- **THEN** the worker rejects the request because the instance generation changed
 
 ### Requirement: The drawer indicator is discoverable and removable
 
