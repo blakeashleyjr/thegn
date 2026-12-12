@@ -6,7 +6,6 @@ use crate::issue::{AgentDispatch, DispatchNote};
 use std::collections::HashMap;
 use std::fmt;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
 // --- text validation --------------------------------------------------------
@@ -125,39 +124,16 @@ pub fn json_terminal_safe(json: &str) -> std::borrow::Cow<'_, str> {
 /// Render untrusted text into a terminal cell with a fixed display width.
 /// Controls and format characters are replaced, leading zero-width characters
 /// are dropped, and truncation reserves one column for an ellipsis.
+/// Grapheme clusters are measured and kept whole (a ZWJ emoji sequence is
+/// the width the terminal draws, not the sum of its parts), and the output is
+/// byte-bounded so an unbounded zero-width run cannot inflate a cell.
 pub fn display_fit(s: &str, cells: usize) -> String {
     if cells == 0 {
         return String::new();
     }
-
-    let safe = display_cell(s);
-    let mut output = String::new();
-    let mut width = 0;
-    let mut truncated = false;
-
-    for c in safe.chars() {
-        let char_width = UnicodeWidthChar::width(c).unwrap_or(0);
-        if output.is_empty() && char_width == 0 {
-            continue;
-        }
-        if width + char_width > cells {
-            truncated = true;
-            break;
-        }
-        output.push(c);
-        width += char_width;
-    }
-
-    if truncated {
-        while width + 1 > cells
-            && let Some(last) = output.pop()
-        {
-            width -= UnicodeWidthChar::width(last).unwrap_or(0);
-        }
-        output.push('…');
-        width += 1;
-    }
-    output.push_str(&" ".repeat(cells - width));
+    let clipped = display_clip_meta(s, cells);
+    let mut output = clipped.text;
+    output.push_str(&" ".repeat(cells.saturating_sub(clipped.shown_cells)));
     output
 }
 
@@ -485,11 +461,18 @@ fn meaningful_gate_citation(cited: &str) -> bool {
     let lower = cited.to_ascii_lowercase();
     // The documented wire shape separates the command from a machine-shaped
     // result. Free prose containing a positive word ("trust me, passed") is
-    // not evidence: there is no command/result boundary to audit.
-    let Some((command, result)) = lower
-        .rsplit_once(" -- ")
-        .or_else(|| lower.rsplit_once(" — "))
-    else {
+    // not evidence: there is no command/result boundary to audit. The result
+    // follows the LAST separator of either spelling, so a command that itself
+    // contains ` -- ` (passing runner args) still splits at its result.
+    let split = [" -- ", " — "]
+        .into_iter()
+        .filter_map(|sep| {
+            lower
+                .rfind(sep)
+                .map(|at| (at, &lower[..at], &lower[at + sep.len()..]))
+        })
+        .max_by_key(|(at, _, _)| *at);
+    let Some((_, command, result)) = split else {
         return false;
     };
     if command.trim().is_empty() {
@@ -828,6 +811,34 @@ mod tests {
     }
 
     #[test]
+    fn display_fit_measures_a_zwj_sequence_as_the_terminal_draws_it() {
+        // Regression: a char-by-char sum counted the family emoji as 8 cells
+        // while it renders as 2, so the cell came out 6 columns short.
+        let family = "👩‍👩‍👧‍👦";
+        let shown = display_fit(family, 6);
+        assert_eq!(
+            UnicodeWidthStr::width(shown.as_str()),
+            6,
+            "{shown:?} must fill exactly 6 cells"
+        );
+        assert!(shown.starts_with(family), "{shown:?}");
+        assert!(
+            !shown.contains('…'),
+            "a 2-cell cluster fits in 6: {shown:?}"
+        );
+    }
+
+    #[test]
+    fn display_fit_is_byte_bounded_on_an_unbounded_zero_width_run() {
+        // Regression: zero-width combining marks were copied without limit,
+        // so a 16-cell column could carry megabytes.
+        let hostile = format!("a{}", "\u{301}".repeat(1_048_576));
+        let shown = display_fit(&hostile, 16);
+        assert!(shown.len() <= 16 * 16 + 16, "len {}", shown.len());
+        assert_eq!(UnicodeWidthStr::width(shown.as_str()), 16);
+    }
+
+    #[test]
     fn display_fit_with_zero_cells_is_empty() {
         assert_eq!(display_fit("hostile\x1b", 0), "");
     }
@@ -1115,6 +1126,25 @@ mod tests {
         ));
         assert!(!pass_without_gate_evidence(
             "PASS\ngate: just ci — exit 0\n"
+        ));
+    }
+
+    #[test]
+    fn gate_result_follows_the_last_separator_of_either_spelling() {
+        // Regression: ` -- ` was always preferred over ` — `, so a command
+        // carrying runner args (`cargo test -- --nocapture`) split at the
+        // args and a genuine em-dash result was rejected.
+        let cited = "cargo test -- --nocapture — 12 passed, 1 skipped";
+        assert_eq!(
+            gate_evidence(&format!("PASS\ngate: {cited}\n")).map(|g| g.cited),
+            Some(cited.to_string())
+        );
+        assert!(!pass_without_gate_evidence(
+            "PASS\ngate: cargo nextest run — --no-fail-fast -- 5 passed\n"
+        ));
+        // A failure after the last separator is still a failure.
+        assert!(pass_without_gate_evidence(
+            "PASS\ngate: cargo test -- 5 passed — failed\n"
         ));
     }
 
