@@ -82,13 +82,15 @@ scope = "uvx"
     Preset {
         name: "filesystem",
         category: "dev",
-        description: "Sandboxed filesystem access rooted at the worktree \
+        description: "Sandboxed filesystem access rooted at the agent's working directory \
                       (@modelcontextprotocol/server-filesystem). Local, no API key.",
         requires: &[],
-        toml: r#"# Filesystem tools rooted at the current worktree. Local; no API key.
+        toml: r#"# Filesystem tools rooted at the agent's working directory (its worktree).
+# `{worktree}` is the worktree's directory *name*, not a path, so the root is
+# "." (the proxy's cwd). Local; no API key.
 # Default-deny keeps writes off unless you list them — start read-only.
 [mcp_servers.filesystem]
-command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "{worktree}"]
+command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
 
 [mcp_servers.filesystem.proxy]
 tools = ["read_file", "read_multiple_files", "list_directory", "search_files", "directory_tree"]
@@ -183,6 +185,34 @@ mod tests {
             local_memory,
             "at least one memory preset must be fully local (no API key)"
         );
+    }
+
+    #[test]
+    fn no_preset_uses_a_bare_name_placeholder_as_a_path() {
+        // `{workspace}` / `{worktree}` expand to directory *names* (basenames),
+        // not paths: a launch argument that is nothing but one of them is a
+        // relative path resolved against the proxy's cwd, which points nowhere.
+        use crate::mcp::proxy::partition::{WorktreeContext, expand_spec};
+        let ctx = WorktreeContext {
+            workspace: Some("acme".into()),
+            worktree: Some("feature-x".into()),
+            repo_root: Some("/repos/acme".into()),
+            branch: Some("tg/feature-x".into()),
+        };
+        for p in PRESETS {
+            for (name, srv) in parse(p) {
+                let spec = expand_spec(&name, &srv, &ctx)
+                    .unwrap_or_else(|w| panic!("preset `{}` withheld: {w}", p.name));
+                for arg in &spec.argv {
+                    assert!(
+                        arg != "acme" && arg != "feature-x",
+                        "preset `{}` passes a bare name placeholder as a path argument: {:?}",
+                        p.name,
+                        spec.argv
+                    );
+                }
+            }
+        }
     }
 
     #[test]
