@@ -30,6 +30,7 @@ const KILL_CONFIRM_POLL: Duration = Duration::from_millis(25);
 
 trait MigrationControl {
     fn health(&self) -> BoxFuture<'_, Result<()>>;
+    fn verify_scope(&self, scopes: &[String]) -> BoxFuture<'_, Result<()>>;
     fn sessions(&self) -> BoxFuture<'_, Result<Vec<SessionInfo>>>;
     fn kill(&self, session: &str) -> BoxFuture<'_, Result<()>>;
     fn notify_push(&self, note: &thegn_svc::control::PushedNote) -> BoxFuture<'_, Result<i64>>;
@@ -38,6 +39,11 @@ trait MigrationControl {
 impl MigrationControl for ControlClient {
     fn health(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move { ControlClient::health(self).await })
+    }
+
+    fn verify_scope(&self, scopes: &[String]) -> BoxFuture<'_, Result<()>> {
+        let scopes = scopes.to_vec();
+        Box::pin(async move { crate::daemon::client::verify_daemon_scope(self, &scopes).await })
     }
 
     fn sessions(&self) -> BoxFuture<'_, Result<Vec<SessionInfo>>> {
@@ -584,7 +590,12 @@ async fn notify_target(
         source: Some("session_migration".to_string()),
         automation_origin: None,
     };
-    notify_with_control(client.as_ref(), note).await
+    notify_with_control(
+        client.as_ref(),
+        note,
+        &target_daemon_scopes(target_db_path),
+    )
+    .await
 }
 
 /// Registry scopes a target-profile daemon may be registered under: the
@@ -615,11 +626,18 @@ fn discover_target_daemon(
 async fn notify_with_control(
     control: &dyn MigrationControl,
     note: thegn_svc::control::PushedNote,
+    scopes: &[String],
 ) -> NotificationAudit {
     if let Err(error) = control.health().await {
         return NotificationAudit {
             status: "unavailable".to_string(),
             warning: Some(format!("target daemon is unreachable: {error}")),
+        };
+    }
+    if let Err(error) = control.verify_scope(scopes).await {
+        return NotificationAudit {
+            status: "unavailable".to_string(),
+            warning: Some(format!("target daemon scope could not be verified: {error}")),
         };
     }
     match control.notify_push(&note).await {
@@ -792,6 +810,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakeControl {
         health_error: Option<String>,
+        scope_error: Option<String>,
         listings: Arc<Mutex<Vec<Vec<SessionInfo>>>>,
         sticky_listing: Vec<SessionInfo>,
         killed: Arc<Mutex<Vec<String>>>,
@@ -801,6 +820,16 @@ mod tests {
     impl MigrationControl for FakeControl {
         fn health(&self) -> BoxFuture<'_, Result<()>> {
             let error = self.health_error.clone();
+            Box::pin(async move {
+                match error {
+                    Some(error) => bail!(error),
+                    None => Ok(()),
+                }
+            })
+        }
+
+        fn verify_scope(&self, _scopes: &[String]) -> BoxFuture<'_, Result<()>> {
+            let error = self.scope_error.clone();
             Box::pin(async move {
                 match error {
                     Some(error) => bail!(error),
@@ -1131,9 +1160,29 @@ mod tests {
             automation_origin: None,
         };
 
-        let notification = futures::executor::block_on(notify_with_control(&control, note));
+        let notification = futures::executor::block_on(notify_with_control(&control, note, &[]));
         assert_eq!(notification.status, "unavailable");
         assert!(notification.warning.unwrap().contains("unavailable"));
+    }
+
+    #[test]
+    fn foreign_scope_target_receives_no_notification() {
+        let control = FakeControl {
+            scope_error: Some("foreign daemon scope".into()),
+            ..Default::default()
+        };
+        let note = thegn_svc::control::PushedNote {
+            title: "Session migrated".into(),
+            body: "sensitive worktree and profile names".into(),
+            urgency: None,
+            source: Some("session_migration".into()),
+            automation_origin: None,
+        };
+
+        let notification =
+            futures::executor::block_on(notify_with_control(&control, note, &["expected".into()]));
+        assert_eq!(notification.status, "unavailable");
+        assert!(control.notifications.lock().unwrap().is_empty());
     }
 
     fn target_daemon_row(scope: String, endpoint: &Path) -> DaemonRow {
