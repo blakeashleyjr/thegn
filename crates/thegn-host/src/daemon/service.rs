@@ -2887,11 +2887,17 @@ impl ControlApi for DaemonService {
             if let Some(worktree) = worktree {
                 self.confine_worktree(worktree).await?;
             }
+            // A session actor buries its tombstone before removing its live
+            // entry. Hold both maps while taking this snapshot so that overlap
+            // is consistently treated as live and cannot produce an
+            // immediately-unresolvable search result.
+            let sessions = self.sessions.lock().await;
             let tombstones: Vec<_> = self
                 .tombs
                 .lock()
                 .await
                 .iter(now_ms())
+                .filter(|(id, _)| !sessions.contains_key(*id))
                 .filter(|(_, tomb)| {
                     session_search_scope_matches(worktree, tomb.meta.worktree.as_deref())
                 })
@@ -2906,8 +2912,10 @@ impl ControlApi for DaemonService {
                     ))
                 })
                 .collect();
+            drop(sessions);
             let query = query.to_string();
             let regex_mode = regex;
+            let daemon_id = self.daemon_id.clone();
             let max_results = self
                 .config
                 .search
@@ -2963,6 +2971,7 @@ impl ControlApi for DaemonService {
                         line: redact_session_search_line(&matched.line),
                         closed_at_ms: *closed_at_ms,
                         locator: TombstoneMatchLocator {
+                            daemon_id: daemon_id.clone(),
                             session_id: session_id.clone(),
                             closed_at_ms: *closed_at_ms,
                             line_index: matched.line_idx,
@@ -2987,7 +2996,11 @@ impl ControlApi for DaemonService {
         locator: TombstoneMatchLocator,
     ) -> BoxFuture<'_, ControlResult<TombstoneReplayTail>> {
         Box::pin(async move {
-            if self.sessions.lock().await.contains_key(&locator.session_id) {
+            if locator.daemon_id != self.daemon_id {
+                return Err(DaemonService::not_found(&locator.session_id));
+            }
+            let sessions = self.sessions.lock().await;
+            if sessions.contains_key(&locator.session_id) {
                 return Err(DaemonService::not_found(&locator.session_id));
             }
             let tombstones = self.tombs.lock().await;
@@ -5649,18 +5662,35 @@ mod tests {
 
     #[tokio::test]
     async fn tombstone_search_returns_a_locator_that_replays_at_the_match() {
+        let _state = crate::testenv::IsolatedState::new();
         let (svc, _) = service(0);
-        let mut tomb = super::super::tombstone::tests::tomb("closed-pane", Some(0));
-        tomb.exited_at_ms = now_ms();
-        tomb.history_tail = vec![
-            "before marker".into(),
-            "unique-marker-123".into(),
-            "after".into(),
-        ];
-        svc.tombs
-            .lock()
+        let session = svc
+            .open(OpenSpec {
+                argv: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "printf 'before marker\\nunique-marker-123\\nafter\\n'; exit 0".into(),
+                ],
+                rows: 24,
+                cols: 80,
+                ..Default::default()
+            })
             .await
-            .insert("closed-pane".into(), tomb, now_ms());
+            .expect("open marker pane");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let closed_at_ms = loop {
+            let closed_at_ms = {
+                let tombs = svc.tombs.lock().await;
+                tombs.get(&session.id, now_ms()).map(|tomb| {
+                    u64::try_from(tomb.exited_at_ms).expect("positive close timestamp")
+                })
+            };
+            if let Some(closed_at_ms) = closed_at_ms {
+                break closed_at_ms;
+            }
+            assert!(std::time::Instant::now() < deadline, "pane exits and is retained");
+            tokio::task::yield_now().await;
+        };
 
         let reply = svc
             .search_tombstones("unique-marker-123", None, false)
@@ -5669,11 +5699,12 @@ mod tests {
 
         assert_eq!(reply.hits.len(), 1);
         let hit = &reply.hits[0];
-        assert_eq!(hit.session_id, "closed-pane");
-        assert_eq!(hit.pane, "closed-pane");
-        assert_eq!(hit.label, "claude");
+        assert_eq!(hit.session_id, session.id);
+        assert_eq!(hit.pane, session.id);
+        assert_eq!(hit.label, session.program);
         assert_eq!(hit.line, "unique-marker-123");
-        assert_eq!(hit.locator.line_index, 1);
+        assert_eq!(hit.closed_at_ms, closed_at_ms);
+        assert_eq!(hit.locator.closed_at_ms, hit.closed_at_ms);
         let replay = svc
             .tombstone_replay_tail(hit.locator.clone())
             .await
@@ -5682,31 +5713,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tombstone_search_hides_live_overlap_then_resolves_after_removal() {
+        let (svc, _) = service(0);
+        let now = now_ms();
+        let mut tomb = super::super::tombstone::tests::tomb("closed-pane", Some(0));
+        tomb.exited_at_ms = now;
+        tomb.history_tail = vec!["overlap-marker".into()];
+        svc.tombs
+            .lock()
+            .await
+            .insert("closed-pane".into(), tomb, now);
+        let (msg_tx, _msg_rx) = mpsc::channel(1);
+        let mut live = shutdown_test_entry(msg_tx);
+        live.meta.id = "closed-pane".into();
+        svc.sessions
+            .lock()
+            .await
+            .insert("closed-pane".into(), live);
+        let locator = TombstoneMatchLocator {
+            daemon_id: svc.daemon_id.clone(),
+            session_id: "closed-pane".into(),
+            closed_at_ms: u64::try_from(now).expect("positive close timestamp"),
+            line_index: 0,
+        };
+
+        let overlap = svc
+            .search_tombstones("overlap-marker", None, false)
+            .await
+            .expect("search during the staged overlap");
+        assert!(overlap.hits.is_empty());
+        assert!(matches!(
+            svc.tombstone_replay_tail(locator).await,
+            Err(ControlError::NotFound(_))
+        ));
+
+        svc.sessions.lock().await.remove("closed-pane");
+        let closed = svc
+            .search_tombstones("overlap-marker", None, false)
+            .await
+            .expect("search after live removal");
+        let hit = closed.hits.first().expect("closed hit becomes visible");
+        let replay = svc
+            .tombstone_replay_tail(hit.locator.clone())
+            .await
+            .expect("returned locator resolves after live removal");
+        assert_eq!(replay.lines[replay.match_line_index], "overlap-marker");
+    }
+
+    #[tokio::test]
     async fn tombstone_search_and_lookup_stay_inside_the_active_profile() {
         let (profile_a, _) = service(0);
         let (profile_b, _) = service(0);
-        let mut tomb = super::super::tombstone::tests::tomb("profile-a-pane", Some(0));
-        tomb.exited_at_ms = now_ms();
-        let closed_at_ms = u64::try_from(tomb.exited_at_ms).expect("positive wall clock");
-        tomb.history_tail = vec!["profile-a-marker".into()];
+        profile_a.daemon_id = "daemon-a".into();
+        profile_b.daemon_id = "daemon-b".into();
+        let now = now_ms();
+        let closed_at_ms = u64::try_from(now).expect("positive wall clock");
+        let mut tomb_a = super::super::tombstone::tests::tomb("shared-pane", Some(0));
+        tomb_a.exited_at_ms = now;
+        tomb_a.history_tail = vec!["profile-a-marker".into()];
+        let mut tomb_b = super::super::tombstone::tests::tomb("shared-pane", Some(0));
+        tomb_b.exited_at_ms = now;
+        tomb_b.history_tail = vec!["profile-b-marker".into()];
         profile_a
             .tombs
             .lock()
             .await
-            .insert("profile-a-pane".into(), tomb, now_ms());
-        let locator = TombstoneMatchLocator {
-            session_id: "profile-a-pane".into(),
-            closed_at_ms,
-            line_index: 0,
-        };
+            .insert("shared-pane".into(), tomb_a, now);
+        profile_b
+            .tombs
+            .lock()
+            .await
+            .insert("shared-pane".into(), tomb_b, now);
 
-        let reply = profile_b
+        let profile_a_hit = profile_a
             .search_tombstones("profile-a-marker", None, false)
             .await
-            .expect("search in the active profile");
-        assert!(reply.hits.is_empty());
+            .expect("search in profile A");
+        let profile_b_hit = profile_b
+            .search_tombstones("profile-b-marker", None, false)
+            .await
+            .expect("search in profile B");
+        assert_eq!(profile_a_hit.hits[0].closed_at_ms, closed_at_ms);
+        assert_eq!(profile_b_hit.hits[0].closed_at_ms, closed_at_ms);
+        assert_eq!(
+            profile_a_hit.hits[0].session_id,
+            profile_b_hit.hits[0].session_id
+        );
+        assert_eq!(
+            profile_a_hit.hits[0].locator.line_index,
+            profile_b_hit.hits[0].locator.line_index
+        );
+        assert_eq!(profile_b_hit.hits[0].line, "profile-b-marker");
+        let own_replay = profile_b
+            .tombstone_replay_tail(profile_b_hit.hits[0].locator.clone())
+            .await
+            .expect("profile B accepts its own locator");
+        assert_eq!(own_replay.lines[0], "profile-b-marker");
         assert!(matches!(
-            profile_b.tombstone_replay_tail(locator).await,
+            profile_b
+                .tombstone_replay_tail(profile_a_hit.hits[0].locator.clone())
+                .await,
             Err(ControlError::NotFound(_))
         ));
     }
@@ -5717,13 +5823,14 @@ mod tests {
         let now = now_ms();
         let mut tomb = super::super::tombstone::tests::tomb("expired-pane", Some(0));
         tomb.exited_at_ms = now;
-        tomb.history_tail = vec!["retained line".into()];
+        tomb.history_tail = vec!["expired-distinctive-marker".into()];
         svc.tombs.lock().await.insert(
             "expired-pane".into(),
             tomb,
             now - super::super::tombstone::TOMBSTONE_TTL_MS - 1,
         );
         let expired = TombstoneMatchLocator {
+            daemon_id: svc.daemon_id.clone(),
             session_id: "expired-pane".into(),
             closed_at_ms: u64::try_from(now).expect("positive wall clock"),
             line_index: 0,
@@ -5732,6 +5839,11 @@ mod tests {
             svc.tombstone_replay_tail(expired).await,
             Err(ControlError::NotFound(_))
         ));
+        let expired_search = svc
+            .search_tombstones("expired-distinctive-marker", None, false)
+            .await
+            .expect("expired tombstones are omitted from search");
+        assert!(expired_search.hits.is_empty());
 
         let mut tomb = super::super::tombstone::tests::tomb("changed-pane", Some(0));
         tomb.exited_at_ms = now;
@@ -5741,6 +5853,7 @@ mod tests {
             .await
             .insert("changed-pane".into(), tomb, now);
         let mismatched = TombstoneMatchLocator {
+            daemon_id: svc.daemon_id.clone(),
             session_id: "changed-pane".into(),
             closed_at_ms: u64::try_from(now - 1).expect("positive wall clock"),
             line_index: 0,

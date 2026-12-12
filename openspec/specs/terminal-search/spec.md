@@ -27,11 +27,12 @@ true` and a client with `read` scope; it is disabled by default.
 
 The control service SHALL also provide a tombstone-only query for the current
 daemon profile. Each match SHALL include the closed pane identity, display
-label, close time and a stable locator made from the session id, close time and
-retained-tail line index. A replay-tail lookup SHALL return only that
-unexpired tombstone's retained lines and match index; expired, replaced, live
-or other-profile identities SHALL resolve as not found. These operations SHALL
-reuse the existing graveyard limits and SHALL NOT add persisted history.
+label, close time and a stable locator made from the daemon id, session id,
+close time and retained-tail line index. A replay-tail lookup SHALL return
+only that unexpired tombstone's retained lines and match index; expired,
+replaced, live or other-daemon identities SHALL resolve as not found. These
+operations SHALL reuse the existing graveyard limits and SHALL NOT add
+persisted history.
 
 #### Scenario: Worktree search excludes other sessions
 

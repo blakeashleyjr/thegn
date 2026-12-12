@@ -200,9 +200,11 @@ pub struct SessionSearchReply {
 }
 
 /// A stable pointer to one line in a retained closed-session history tail.
-/// The close timestamp fences an id that has since been reused by a new pane.
+/// The daemon identity and close timestamp fence an id that has since been
+/// reused by another daemon instance or a new pane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TombstoneMatchLocator {
+    pub daemon_id: String,
     pub session_id: String,
     pub closed_at_ms: u64,
     /// Index into the retained tail, with zero denoting its oldest line.
