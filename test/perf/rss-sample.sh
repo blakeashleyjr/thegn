@@ -73,6 +73,14 @@ for key in rss_host_kb rss_daemon_kb; do
     ;;
   esac
 done
+human_report="$(grep -F 'rss: host peak=' "$HERE/cpu-sample.sh" || true)"
+case "$human_report" in
+*'${RSS_HOST_JSON}'*'${RSS_DAEMON_JSON}'*) ;;
+*)
+  echo 'cpu-sample.sh human report does not read the canonical RSS result values' >&2
+  exit 1
+  ;;
+esac
 
 rss_ceiling_enforces_peak_and_rejects_missing_measurement() {
   local peak status

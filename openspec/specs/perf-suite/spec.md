@@ -248,19 +248,24 @@ metadata update during the sample window.
 
 The opt-in five-minute idle bench SHALL launch the release binary against an
 isolated fixture with a configurable number of worktrees and idle panes. It
-SHALL measure CPU and peak host RSS for the full settled 300-second window,
-enforce the fixed 0.12-core CPU ceiling and the caller-provided RSS ceiling,
-and emit exactly one JSON result on stdout. The existing shorter idle recipe
-SHALL remain available to its current callers. A Darwin CPU result SHALL
-require a valid target-process sample at the end of the measured interval.
+SHALL verify live pane readiness in the measured launch before settling, then
+measure CPU and peak host RSS over the same settled 300-second window. It SHALL
+use elapsed monotonic time for Linux CPU accounting, fail if a required CPU or
+RSS sample is unavailable, enforce the fixed 0.12-core CPU ceiling and the
+caller-provided RSS ceiling, and emit exactly one JSON result on stdout even
+when a ceiling is exceeded. The existing shorter idle recipe SHALL remain
+available to its current callers. Darwin CPU output SHALL require the target in
+both `top` samples and use the second sample for the measured interval.
 
 #### Scenario: Five-minute idle result respects its configured fixture
 
 - **WHEN** `just bench-idle-5m N RSS_KIB` runs
 - **THEN** it launches the release binary with N worktrees and idle panes
+- **AND** the measured launch proves pane input reaches a live pane after sidebar adoption
 - **AND** it measures a settled 300-second window and applies both ceilings
 - **AND** stdout contains one JSON result for that window
-- **AND** a missing Darwin end sample or an exceeded ceiling fails the recipe
+- **AND** missing required samples, a missing Darwin end sample, or an exceeded
+  ceiling fails the recipe while preserving the one JSON result
 
 ### Requirement: Idle event-loop expiry uses the shared deadline
 

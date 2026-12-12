@@ -1434,6 +1434,12 @@
       ]
     },
     {
+      "issue": "THE-2989",
+      "project": "Workspace Product & Observability",
+      "changes": [],
+      "no_spec_rationale": "The combined delivery updates the canonical perf-suite requirement directly across three implementation lanes, with native host verification still open."
+    },
+    {
       "issue": "THE-2991",
       "project": "Sandbox & Remote 01: Truth and fixes",
       "changes": [
