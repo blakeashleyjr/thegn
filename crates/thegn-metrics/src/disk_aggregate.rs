@@ -101,7 +101,9 @@ struct LinuxVolumeProbe;
 #[cfg(target_os = "linux")]
 impl VolumeProbe for LinuxVolumeProbe {
     fn statvfs(&mut self, mount: &str) -> Option<(u64, u64)> {
-        crate::disk_space(std::path::Path::new(mount)).map(|(total, avail, _)| (total, avail))
+        // A mount point names its own filesystem: never fall back to an
+        // ancestor's capacity when the mount point itself cannot be stat'ed.
+        crate::statvfs_space(std::path::Path::new(mount)).map(|(total, avail, _)| (total, avail))
     }
     fn block_name(&mut self, source: &str) -> Option<String> {
         let path = std::fs::canonicalize(source).ok()?;
@@ -377,6 +379,19 @@ mod tests {
         let measured = probe_mount_groups(groups, &mut probe);
         assert_eq!(measured.len(), 4);
         assert_eq!(probe.0, 4);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn unreachable_mount_point_is_not_measured_as_its_parent_filesystem() {
+        let root = tempfile::tempdir().unwrap();
+        let mut probe = LinuxVolumeProbe;
+        assert!(probe.statvfs(&root.path().to_string_lossy()).is_some());
+        // A mountinfo row whose mount point cannot be stat'ed (deleted, or
+        // under a directory this user cannot search) must drop out rather
+        // than report the enclosing filesystem's size under its name.
+        let missing = root.path().join("gone/mnt");
+        assert_eq!(probe.statvfs(&missing.to_string_lossy()), None);
     }
 
     #[test]

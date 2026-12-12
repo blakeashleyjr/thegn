@@ -255,7 +255,15 @@ pub fn disk_space(path: &std::path::Path) -> Option<(u64, u64, u8)> {
     while !p.exists() {
         p = p.parent()?;
     }
-    let st = nix::sys::statvfs::statvfs(p).ok()?;
+    statvfs_space(p)
+}
+
+/// [`disk_space`] for exactly `path`, without the ancestor walk: a path that
+/// cannot be stat'ed is `None` rather than its parent filesystem's capacity.
+#[cfg(unix)]
+#[allow(clippy::useless_conversion)]
+pub(crate) fn statvfs_space(path: &std::path::Path) -> Option<(u64, u64, u8)> {
+    let st = nix::sys::statvfs::statvfs(path).ok()?;
     // Widen everything to u64 up front: `fsblkcnt_t` is u32 on macOS (u64 on
     // Linux) while `f_frsize` is c_ulong, so the field types only agree on
     // 64-bit Linux. `Into` is an identity there and lossless on macOS —
