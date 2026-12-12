@@ -190,8 +190,21 @@ fn health_note(status: &crate::chrome::DaemonStatus, now_ms: i64) -> (String, To
 
 /// Shorten a path for display, collapsing `$HOME` to `~`.
 fn tilde(p: &str) -> String {
-    match std::env::var("HOME") {
-        Ok(h) if !h.is_empty() && p.starts_with(&h) => format!("~{}", &p[h.len()..]),
+    tilde_with(p, std::env::var("HOME").ok().as_deref())
+}
+
+/// [`tilde`] with `$HOME` injected. Collapses only on a whole-component match:
+/// `HOME=/home/bob` must leave `/home/bobby/x` alone rather than render it as
+/// `~by/x`. A trailing `/` on `$HOME` is ignored.
+fn tilde_with(p: &str, home: Option<&str>) -> String {
+    let Some(h) = home
+        .map(|h| h.trim_end_matches('/'))
+        .filter(|h| !h.is_empty())
+    else {
+        return p.to_string();
+    };
+    match p.strip_prefix(h) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
         _ => p.to_string(),
     }
 }
@@ -209,14 +222,14 @@ fn policy_cells(
     let grace = if cfg.lease_grace_secs == 0 {
         "never reap".to_string()
     } else {
-        fmt_eta(cfg.lease_grace_secs)
+        fmt_policy(cfg.lease_grace_secs)
     };
     let idle = if !status.tcp_addr.is_empty() {
         "n/a (serve mode)".to_string()
     } else if cfg.idle_exit_secs == 0 {
         "never".to_string()
     } else {
-        fmt_eta(cfg.idle_exit_secs)
+        fmt_policy(cfg.idle_exit_secs)
     };
     let route = if cfg.enabled {
         ("panes route to daemon".to_string(), Tok::Hue(Hue::Green))
@@ -228,6 +241,16 @@ fn policy_cells(
         ("idle exit".into(), idle, Tok::Slot(S::Text)),
         ("routing".into(), route.0, route.1),
     ]
+}
+
+/// A non-zero policy duration: `fmt_eta`'s coarse minutes, except below one
+/// minute, where `fmt_eta` would print `0m` for a valid `lease_grace_secs = 30`.
+fn fmt_policy(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        fmt_eta(secs)
+    }
 }
 
 /// Daemon identity + endpoint, as key/value pairs for the wide grid.
@@ -333,8 +356,11 @@ fn sessions_note(s: &DaemonSessions, age_secs: Option<u64>) -> (String, Tok) {
         DaemonSessions::Unknown => ("unavailable".into(), Tok::Slot(S::Ghost)),
         DaemonSessions::Probing => ("probing daemon…".into(), Tok::Slot(S::Ghost)),
         DaemonSessions::NoDaemon => ("no daemon — inline panes only".into(), Tok::Slot(S::Ghost)),
-        DaemonSessions::Live(v) if v.is_empty() => ("none".into(), Tok::Slot(S::Ghost)),
-        DaemonSessions::Live(v) => {
+        DaemonSessions::Live(all) => {
+            let v = live_only(all);
+            if v.is_empty() {
+                return ("none".into(), Tok::Slot(S::Ghost));
+            }
             let attached: u32 = v.iter().map(|s| s.attached_clients).sum();
             let warm = v.iter().filter(|s| s.attached_clients == 0).count();
             let base = format!("{} live · {attached} attached · {warm} warm", v.len());
@@ -347,6 +373,13 @@ fn sessions_note(s: &DaemonSessions, age_secs: Option<u64>) -> (String, Tok) {
             }
         }
     }
+}
+
+/// The sessions still running. The daemon's roster also carries recently
+/// finished sessions (tombstones, `exited_at_ms` set) so supervisors can see
+/// which workers are done; those are neither live nor warm.
+fn live_only(v: &[SessionInfo]) -> Vec<&SessionInfo> {
+    v.iter().filter(|s| s.exited_at_ms.is_none()).collect()
 }
 
 /// Age past which the live session table is flagged as stale.
@@ -436,7 +469,7 @@ fn child_rows(
     }
 }
 
-fn session_rows(v: &[SessionInfo], now_ms: i64, wide: bool) -> TableSection {
+fn session_rows(v: &[&SessionInfo], now_ms: i64, wide: bool) -> TableSection {
     let mut header: Vec<String> = vec!["id".into(), "program".into()];
     if wide {
         header.push("worktree".into());
@@ -459,7 +492,10 @@ fn session_rows(v: &[SessionInfo], now_ms: i64, wide: bool) -> TableSection {
             // `lease_grace_secs = 0`, stays warm indefinitely.
             let lease = match (s.attached_clients, s.lease_expires_at) {
                 (n, _) if n > 0 => "—".to_string(),
-                (_, Some(at)) => format!("warm {}", fmt_eta(((at - now_ms).max(0) / 1000) as u64)),
+                (_, Some(at)) => format!(
+                    "warm {}",
+                    fmt_eta((at.saturating_sub(now_ms).max(0) / 1000) as u64)
+                ),
                 (_, None) => "warm".to_string(),
             };
             let mut row = vec![
@@ -780,10 +816,11 @@ fn build_sections(model: &FrameModel, ctx: &super::StatusCtx) -> Vec<Section> {
         note: snote,
         tone: stone,
     });
-    if let DaemonSessions::Live(v) = ctx.sessions
-        && !v.is_empty()
-    {
-        secs.push(Section::Table(session_rows(v, ctx.now_ms, wide)));
+    if let DaemonSessions::Live(all) = ctx.sessions {
+        let v = live_only(all);
+        if !v.is_empty() {
+            secs.push(Section::Table(session_rows(&v, ctx.now_ms, wide)));
+        }
     }
 
     // --- Both processes' footprint -----------------------------------------
@@ -910,7 +947,10 @@ fn build_sections(model: &FrameModel, ctx: &super::StatusCtx) -> Vec<Section> {
 
 #[cfg(test)]
 mod tests {
-    use super::{loop_cells, plugin_rows_table, plugin_sections, tail_cell, tail_only};
+    use super::{
+        DaemonSessions, fmt_policy, live_only, loop_cells, plugin_rows_table, plugin_sections,
+        session_rows, sessions_note, tail_cell, tail_only, tilde_with,
+    };
     use crate::chrome::S;
     use crate::perf::PerfSnapshot;
     use crate::plugin_stats::{PluginCounters, Totals};
@@ -918,6 +958,67 @@ mod tests {
     use crate::seg::Tok;
     use std::collections::BTreeMap;
     use thegn_core::theme::Hue;
+    use thegn_svc::control::SessionInfo;
+
+    fn session(id: &str, attached: u32, exited: Option<i64>) -> SessionInfo {
+        SessionInfo {
+            id: id.into(),
+            program: "zsh".into(),
+            attached_clients: attached,
+            exited_at_ms: exited,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn finished_sessions_are_not_counted_live_or_warm() {
+        let all = DaemonSessions::Live(vec![
+            session("live-a", 1, None),
+            session("done-b", 0, Some(5)),
+            session("done-c", 0, Some(6)),
+        ]);
+        let (note, _) = sessions_note(&all, None);
+        assert_eq!(note, "1 live · 1 attached · 0 warm");
+        let only_done = DaemonSessions::Live(vec![session("done-b", 0, Some(5))]);
+        assert_eq!(sessions_note(&only_done, None).0, "none");
+        let DaemonSessions::Live(v) = &all else {
+            unreachable!()
+        };
+        let table = session_rows(&live_only(v), 0, true);
+        assert_eq!(table.rows.len(), 1, "a tombstone is not a table row");
+    }
+
+    #[test]
+    fn a_hostile_lease_expiry_does_not_overflow() {
+        let mut s = session("warm-a", 0, None);
+        s.lease_expires_at = Some(i64::MIN);
+        let table = session_rows(&[&s], 1_000, false);
+        assert!(
+            matches!(table.rows[0].last(), Some(Cell::Text(t, _)) if t == "warm 0m"),
+            "an expiry in the past reads as zero"
+        );
+    }
+
+    #[test]
+    fn sub_minute_policy_durations_are_not_zero() {
+        assert_eq!(fmt_policy(30), "30s");
+        assert_eq!(fmt_policy(1), "1s");
+        assert_eq!(fmt_policy(60), "1m");
+        assert_eq!(fmt_policy(1800), "30m");
+    }
+
+    #[test]
+    fn tilde_collapses_only_whole_home_components() {
+        let home = Some("/home/bob");
+        assert_eq!(tilde_with("/home/bob/x/y", home), "~/x/y");
+        assert_eq!(tilde_with("/home/bob", home), "~");
+        assert_eq!(tilde_with("/home/bobby/x", home), "/home/bobby/x");
+        assert_eq!(tilde_with("/home/bob/x", Some("/home/bob/")), "~/x");
+        assert_eq!(tilde_with("/srv/x", home), "/srv/x");
+        assert_eq!(tilde_with("/srv/x", Some("")), "/srv/x");
+        assert_eq!(tilde_with("/srv/x", Some("/")), "/srv/x");
+        assert_eq!(tilde_with("/srv/x", None), "/srv/x");
+    }
 
     #[test]
     fn tail_cell_uses_the_count_not_a_zero_percentile() {

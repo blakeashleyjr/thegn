@@ -546,6 +546,10 @@ fn build_sections_with(
                 .collect(),
             sel: None,
         }));
+        let more = view.missing.len().saturating_sub(MAX_ROWS);
+        if more > 0 {
+            secs.push(heading(format!("+{more} more"), None));
+        }
     }
 
     secs.push(spacer());
@@ -919,6 +923,38 @@ mod tests {
             .unwrap();
         assert_eq!(table.rows.len(), MAX_ROWS);
         assert!(texts(&secs).iter().any(|l| l == "+6 more: "));
+    }
+
+    #[test]
+    fn missing_rows_cap_with_a_more_line() {
+        let missing: Vec<RecordedSandbox> = (0..MAX_ROWS + 3)
+            .map(|i| RecordedSandbox {
+                worktree: format!("/wt/{i}"),
+                provider: "fly".into(),
+                env: "fly-dev".into(),
+                id: format!("tg-gone-{i}"),
+            })
+            .collect();
+        let secs = build_sections(
+            &snap(FleetView {
+                missing,
+                ..FleetView::default()
+            }),
+            NOW,
+        )
+        .sections;
+        let table = secs
+            .iter()
+            .find_map(|s| match s {
+                Section::Table(t) if t.header.len() == 3 => Some(t),
+                _ => None,
+            })
+            .expect("missing table");
+        assert_eq!(table.rows.len(), MAX_ROWS);
+        assert!(
+            texts(&secs).iter().any(|l| l == "+3 more: "),
+            "the hidden missing rows are counted"
+        );
     }
 
     #[test]
