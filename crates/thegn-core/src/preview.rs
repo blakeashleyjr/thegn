@@ -139,7 +139,10 @@ impl CsvTable {
     /// Parse CSV/TSV `content` for `path` (delimiter picked from the extension).
     ///
     /// RFC-4180-ish: double-quoted fields may contain the delimiter, newlines,
-    /// and escaped quotes (`""`). Bounded at [`MAX_ROWS`].
+    /// and escaped quotes (`""`). A quote only opens a quoted section at the
+    /// start of a field; elsewhere it is literal text (`5" screen`), so one
+    /// stray quote cannot swallow the rest of the file. Bounded at
+    /// [`MAX_ROWS`].
     pub fn parse(path: &Path, content: &str) -> CsvTable {
         Self::parse_with_delim(content, delimiter_for(path))
     }
@@ -152,6 +155,8 @@ impl CsvTable {
         // never collide with a UTF-8 multibyte continuation byte.
         let mut field: Vec<u8> = Vec::new();
         let mut in_quotes = false;
+        // The current field already opened (and closed) a quoted section.
+        let mut field_quoted = false;
         let mut truncated = false;
         let bytes = content.as_bytes();
         let mut i = 0;
@@ -161,18 +166,16 @@ impl CsvTable {
         };
 
         macro_rules! end_field {
-            () => {
-                row.push(take_field(&mut field))
-            };
+            () => {{
+                row.push(take_field(&mut field));
+                field_quoted = false;
+            }};
         }
-        // Push the current field+row; trip `truncated` once the row cap is hit.
+        // Push the current field+row.
         macro_rules! end_row {
             () => {{
                 end_field!();
                 rows.push(std::mem::take(&mut row));
-                if rows.len() >= MAX_ROWS {
-                    truncated = true;
-                }
             }};
         }
 
@@ -194,11 +197,18 @@ impl CsvTable {
                 continue;
             }
             match b {
-                b'"' => in_quotes = true,
+                b'"' if field.is_empty() && !field_quoted => {
+                    in_quotes = true;
+                    field_quoted = true;
+                }
                 _ if b == delim => end_field!(),
                 b'\n' => {
                     end_row!();
-                    if truncated {
+                    if rows.len() >= MAX_ROWS {
+                        // Only a row still to come makes this a truncation; a
+                        // file of exactly `MAX_ROWS` rows is complete. A lone
+                        // trailing CR is swallowed and yields no row.
+                        truncated = bytes[i + 1..].iter().any(|&b| b != b'\r');
                         break;
                     }
                 }
@@ -207,9 +217,11 @@ impl CsvTable {
             }
             i += 1;
         }
-        // Trailing field/row with no terminating newline.
-        if !truncated && (!field.is_empty() || !row.is_empty()) {
-            end_row!();
+        // Trailing field/row with no terminating newline. After the row cap's
+        // break both are empty, so nothing past the cap is pushed.
+        if !field.is_empty() || !row.is_empty() || field_quoted {
+            row.push(take_field(&mut field));
+            rows.push(row);
         }
 
         let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
@@ -1077,6 +1089,45 @@ mod tests {
         let t = CsvTable::parse(&p("a.csv"), &s);
         assert!(t.truncated);
         assert_eq!(t.rows.len(), MAX_ROWS);
+    }
+
+    #[test]
+    fn csv_with_exactly_the_row_cap_is_not_truncated() {
+        for newline in ["\n", "\r\n"] {
+            let mut s = String::new();
+            for i in 0..MAX_ROWS {
+                write!(s, "{i}{newline}").expect("writing to String cannot fail");
+            }
+            let t = CsvTable::parse(&p("a.csv"), &s);
+            assert_eq!(t.rows.len(), MAX_ROWS);
+            assert!(!t.truncated, "every row was parsed ({newline:?})");
+            // No trailing newline: the final row still completes the file.
+            let t = CsvTable::parse(&p("a.csv"), s.trim_end());
+            assert_eq!(t.rows.len(), MAX_ROWS);
+            assert!(!t.truncated);
+        }
+        // One row past the cap is a truncation.
+        let mut s = String::new();
+        for i in 0..=MAX_ROWS {
+            writeln!(s, "{i}").expect("writing to String cannot fail");
+        }
+        assert!(CsvTable::parse(&p("a.csv"), &s).truncated);
+        s.pop();
+        assert!(CsvTable::parse(&p("a.csv"), &s).truncated);
+    }
+
+    #[test]
+    fn csv_quote_inside_an_unquoted_field_is_literal() {
+        let t = CsvTable::parse(&p("a.csv"), "size,name\n5\" screen,TV\n7\" tab,Pad\n");
+        assert_eq!(t.rows.len(), 3, "a stray quote must not swallow rows");
+        assert_eq!(t.cols, 2);
+        assert_eq!(t.cell(1, 0), "5\" screen");
+        assert_eq!(t.cell(1, 1), "TV");
+        assert_eq!(t.cell(2, 0), "7\" tab");
+        // A field-leading quote still quotes, and an empty quoted last field
+        // is still a field.
+        let t = CsvTable::parse(&p("a.csv"), "\"a,b\",\"\"");
+        assert_eq!(t.rows, vec![vec!["a,b".to_string(), String::new()]]);
     }
 
     #[test]

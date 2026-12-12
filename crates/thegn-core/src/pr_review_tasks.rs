@@ -520,10 +520,26 @@ fn digest(canonical: &str) -> String {
     )
 }
 
-fn requested_change_review(snapshot: &PrReviewSnapshot) -> Option<&PrReview> {
-    snapshot.conversation.reviews.iter().rev().find(|review| {
-        review.state.eq_ignore_ascii_case("CHANGES_REQUESTED") && !review.body.trim().is_empty()
-    })
+/// The newest `CHANGES_REQUESTED` review with a body that still stands: its
+/// author has not since approved or had a review dismissed. A request the
+/// reviewer later withdrew by approving must not keep (re)queueing work on
+/// every head move. Reviews are in chronological order.
+pub fn requested_change_review(snapshot: &PrReviewSnapshot) -> Option<&PrReview> {
+    let reviews = &snapshot.conversation.reviews;
+    reviews
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(index, review)| {
+            review.state.eq_ignore_ascii_case("CHANGES_REQUESTED")
+                && !review.body.trim().is_empty()
+                && !reviews[index + 1..].iter().any(|later| {
+                    later.author == review.author
+                        && (later.state.eq_ignore_ascii_case("APPROVED")
+                            || later.state.eq_ignore_ascii_case("DISMISSED"))
+                })
+        })
+        .map(|(_, review)| review)
 }
 
 fn decision_feedback(snapshot: &PrReviewSnapshot, review: &PrReview) -> String {
@@ -720,6 +736,43 @@ mod tests {
         assert_eq!(plan.upserts.len(), 1);
         assert_eq!(plan.upserts[0].event.thread_id, "review_decision");
         assert!(plan.upserts[0].prompt.contains("Location: PR-level"));
+    }
+
+    #[test]
+    fn a_change_request_the_reviewer_later_approved_is_not_work() {
+        let review = |author: &str, state: &str, body: &str| PrReview {
+            author: author.into(),
+            state: state.into(),
+            body: body.into(),
+            ..Default::default()
+        };
+        let mut decision = snapshot(thread(false, "unused"));
+        decision.conversation.threads.clear();
+        decision.conversation.reviews = vec![
+            review("alice", "CHANGES_REQUESTED", "Please add a test"),
+            review("alice", "APPROVED", ""),
+        ];
+        let plan = reconcile_review_tasks(&decision, context(), &[]).unwrap();
+        assert!(plan.upserts.is_empty(), "the request was withdrawn");
+
+        // A Done decision task is not requeued when the head moves after the
+        // approval (the revision includes the head).
+        let mut requested = decision.clone();
+        requested.conversation.reviews.truncate(1);
+        let first = reconcile_review_tasks(&requested, context(), &[]).unwrap();
+        let prior = existing(&first.upserts[0], AgentDispatchStatus::Done);
+        decision.head_oid = "pushed-fix".into();
+        let plan = reconcile_review_tasks(&decision, context(), &[prior]).unwrap();
+        assert!(plan.upserts.is_empty());
+
+        // Another reviewer's approval does not withdraw alice's request.
+        decision.conversation.reviews[1].author = "bob".into();
+        let plan = reconcile_review_tasks(&decision, context(), &[]).unwrap();
+        assert_eq!(plan.upserts.len(), 1);
+        // A dismissed review withdraws it too.
+        decision.conversation.reviews[1] = review("alice", "DISMISSED", "");
+        let plan = reconcile_review_tasks(&decision, context(), &[]).unwrap();
+        assert!(plan.upserts.is_empty());
     }
 
     #[test]
