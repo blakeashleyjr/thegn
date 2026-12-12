@@ -47,27 +47,50 @@ pub struct SbsFile {
     pub deleted: u32,
 }
 
-/// Parse a `@@ -a[,b] +c[,d] @@ func` header into (old_start, new_start, func).
-fn parse_hunk_header(line: &str) -> Option<(u32, u32, String)> {
+/// A parsed `@@ -a[,b] +c[,d] @@ func` hunk header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HunkHeader {
+    pub(crate) old_start: u32,
+    /// Old-side line count (`b`; 1 when omitted, as unified diff specifies).
+    pub(crate) old_count: u32,
+    pub(crate) new_start: u32,
+    /// New-side line count (`d`; 1 when omitted).
+    pub(crate) new_count: u32,
+    pub(crate) func: String,
+}
+
+/// Parse a `@@ -a[,b] +c[,d] @@ func` header.
+pub(crate) fn parse_hunk_header(line: &str) -> Option<HunkHeader> {
     let rest = line.strip_prefix("@@")?;
     let (range, func) = match rest.split_once("@@") {
         Some((r, f)) => (r.trim(), f.trim()),
         None => return None,
     };
-    let mut old_start = None;
-    let mut new_start = None;
+    let mut old = None;
+    let mut new = None;
     for part in range.split_whitespace() {
         let mut chars = part.chars();
         let sign = chars.next()?;
-        let nums = chars.as_str();
-        let start = nums.split(',').next()?.parse::<u32>().ok()?;
+        let mut nums = chars.as_str().split(',');
+        let start = nums.next()?.parse::<u32>().ok()?;
+        let count = match nums.next() {
+            Some(count) => count.parse::<u32>().ok()?,
+            None => 1,
+        };
         match sign {
-            '-' => old_start = Some(start),
-            '+' => new_start = Some(start),
+            '-' => old = Some((start, count)),
+            '+' => new = Some((start, count)),
             _ => return None,
         }
     }
-    Some((old_start?, new_start?, func.to_string()))
+    let ((old_start, old_count), (new_start, new_count)) = (old?, new?);
+    Some(HunkHeader {
+        old_start,
+        old_count,
+        new_start,
+        new_count,
+        func: func.to_string(),
+    })
 }
 
 /// Zip a buffered run of removed/added lines into aligned rows: the i-th
@@ -90,6 +113,11 @@ pub fn parse_unified(diff: &str) -> SbsFile {
     let mut file = SbsFile::default();
     let mut cur: Option<SbsHunk> = None;
     let (mut old_no, mut new_no) = (0u32, 0u32);
+    // Body lines the current hunk header still promises on each side. Once
+    // both reach zero the hunk is over: anything until the next `@@` is
+    // metadata (a second `diff --git` section's `--- a/x` / `+++ b/x`), not a
+    // removal or addition.
+    let (mut old_left, mut new_left) = (0u32, 0u32);
     let mut removed: Vec<SbsCell> = Vec::new();
     let mut added: Vec<SbsCell> = Vec::new();
 
@@ -104,16 +132,18 @@ pub fn parse_unified(diff: &str) -> SbsFile {
     for line in diff.lines() {
         if line.starts_with("@@") {
             match parse_hunk_header(line) {
-                Some((o, n, func)) => {
+                Some(header) => {
                     finish(&mut cur, &mut removed, &mut added);
+                    old_no = header.old_start;
+                    new_no = header.new_start;
+                    old_left = header.old_count;
+                    new_left = header.new_count;
                     cur = Some(SbsHunk {
-                        old_start: o,
-                        new_start: n,
-                        func,
+                        old_start: header.old_start,
+                        new_start: header.new_start,
+                        func: header.func,
                         rows: Vec::new(),
                     });
-                    old_no = o;
-                    new_no = n;
                 }
                 None => {
                     // Malformed header: drop the current hunk context so its
@@ -124,9 +154,14 @@ pub fn parse_unified(diff: &str) -> SbsFile {
             continue;
         }
         let Some(h) = cur.as_mut() else { continue };
+        if old_left == 0 && new_left == 0 {
+            continue;
+        }
         let mut chars = line.chars();
         match chars.next() {
             Some(' ') => {
+                old_left = old_left.saturating_sub(1);
+                new_left = new_left.saturating_sub(1);
                 flush_run(&mut h.rows, &mut removed, &mut added);
                 let text: String = chars.collect();
                 h.rows.push(SbsRow {
@@ -145,6 +180,7 @@ pub fn parse_unified(diff: &str) -> SbsFile {
                 new_no = new_no.saturating_add(1);
             }
             Some('-') => {
+                old_left = old_left.saturating_sub(1);
                 removed.push(SbsCell {
                     line_no: old_no,
                     text: chars.collect(),
@@ -154,6 +190,7 @@ pub fn parse_unified(diff: &str) -> SbsFile {
                 file.deleted = file.deleted.saturating_add(1);
             }
             Some('+') => {
+                new_left = new_left.saturating_sub(1);
                 added.push(SbsCell {
                     line_no: new_no,
                     text: chars.collect(),
@@ -326,7 +363,7 @@ mod tests {
     #[test]
     fn maximal_hunk_start_saturates_instead_of_overflowing() {
         let file = parse_unified(&diff(&[
-            "@@ -4294967295 +4294967295 @@",
+            "@@ -4294967295,3 +4294967295,3 @@",
             " a",
             "-b",
             "+c",
@@ -342,5 +379,54 @@ mod tests {
                 .map(|cell| cell.line_no),
             Some(u32::MAX)
         );
+    }
+
+    #[test]
+    fn file_headers_after_a_finished_hunk_are_not_counted_as_changes() {
+        // A type change (symlink -> file) gives one path two `diff --git`
+        // sections. The second section's `--- a/x` / `+++ /dev/null` headers
+        // follow the first hunk directly and must not become a removal and an
+        // addition of that hunk.
+        let file = parse_unified(&diff(&[
+            "diff --git a/x b/x",
+            "deleted file mode 120000",
+            "--- a/x",
+            "+++ /dev/null",
+            "@@ -1 +0,0 @@",
+            "-target",
+            "\\ No newline at end of file",
+            "diff --git a/x b/x",
+            "new file mode 100644",
+            "--- /dev/null",
+            "+++ b/x",
+            "@@ -0,0 +1 @@",
+            "+body",
+        ]));
+        assert_eq!(file.hunks.len(), 2);
+        assert_eq!((file.added, file.deleted), (1, 1));
+        assert_eq!(file.hunks[0].rows.len(), 1);
+        assert_eq!(
+            file.hunks[0].rows[0]
+                .old
+                .as_ref()
+                .map(|cell| cell.text.as_str()),
+            Some("target")
+        );
+        assert!(file.hunks[0].rows[0].new.is_none());
+    }
+
+    #[test]
+    fn hunk_header_counts_default_to_one() {
+        let header = parse_hunk_header("@@ -7 +9,0 @@ f").unwrap();
+        assert_eq!(
+            (
+                header.old_start,
+                header.old_count,
+                header.new_start,
+                header.new_count
+            ),
+            (7, 1, 9, 0)
+        );
+        assert!(parse_hunk_header("@@ -1,x +1 @@").is_none());
     }
 }

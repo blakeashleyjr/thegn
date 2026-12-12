@@ -385,8 +385,9 @@ pub fn grand_total(entries: &[(&Path, u64, u64)]) -> (u64, u64) {
         })
 }
 
-/// Human-readable byte count: `B`, `K`, `M`, `G`, `T` (binary units, one
-/// decimal place above bytes, trimmed of a trailing `.0`).
+/// Human-readable byte count: `B`, `KB`, `MB`, `GB`, `TB` (binary units, one
+/// decimal place above bytes, trimmed of a trailing `.0`). A value that would
+/// round up to `1024` of one unit is shown as `1` of the next.
 pub fn human(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     if bytes < 1024 {
@@ -394,7 +395,8 @@ pub fn human(bytes: u64) -> String {
     }
     let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
+    // 1023.95 and above prints as "1024.0" at one decimal, so promote it.
+    while value >= 1023.95 && unit < UNITS.len() - 1 {
         value /= 1024.0;
         unit += 1;
     }
@@ -424,6 +426,18 @@ mod tests {
         assert_eq!(human(1024 * 1024), "1MB");
         assert_eq!(human(70 * 1024 * 1024 * 1024), "70GB");
         assert_eq!(human(1024_u64.pow(4)), "1TB");
+    }
+
+    #[test]
+    fn human_never_prints_1024_of_a_unit() {
+        // Just under a unit boundary used to round to "1024KB" / "1024MB".
+        assert_eq!(human(1024 * 1024 - 1), "1MB");
+        assert_eq!(human(1024 * 1024 * 1024 - 1), "1GB");
+        assert_eq!(human(1023 * 1024 + 1000), "1MB");
+        assert_eq!(human(1023 * 1024), "1023KB");
+        assert_eq!(human(1023), "1023B");
+        // The largest unit has nowhere to promote to.
+        assert_eq!(human(u64::MAX), "16777216TB");
     }
 
     #[test]
