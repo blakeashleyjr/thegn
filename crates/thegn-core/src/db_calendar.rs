@@ -784,6 +784,37 @@ mod tests {
     }
 
     #[test]
+    fn tombstone_delete_entry_points_roll_back_deferred_commit_failures() {
+        let db = seeded();
+        db.conn()
+            .execute_batch(
+                "PRAGMA foreign_keys = ON; \
+                 CREATE TABLE calendar_delete_parent (id INTEGER PRIMARY KEY); \
+                 CREATE TABLE calendar_delete_child (parent_id INTEGER NOT NULL, \
+                   FOREIGN KEY(parent_id) REFERENCES calendar_delete_parent(id) \
+                   DEFERRABLE INITIALLY DEFERRED); \
+                 CREATE TRIGGER reject_calendar_delete_commit AFTER DELETE ON calendar_events \
+                   BEGIN INSERT INTO calendar_delete_child(parent_id) VALUES (999); END;",
+            )
+            .unwrap();
+
+        let uids = ["prior".to_owned()];
+        assert!(db.delete_calendar_events("acct", &uids).is_err());
+        assert!(db.conn().is_autocommit());
+        assert_eq!(events(&db, "acct"), vec![r#"{"uid":"prior"}"#.to_owned()]);
+
+        let resources = [(String::new(), "prior".to_owned())];
+        assert!(db
+            .delete_calendar_events_by_href("acct", &resources)
+            .is_err());
+        assert!(db.conn().is_autocommit());
+        assert_eq!(events(&db, "acct"), vec![r#"{"uid":"prior"}"#.to_owned()]);
+
+        db.put_calendar_sync("acct", "test-provider", "after-failure", 3, 4)
+            .unwrap();
+    }
+
+    #[test]
     fn delta_commits_rows_tombstones_and_cursor_together() {
         let db = seeded();
         let additions = [row("new")];

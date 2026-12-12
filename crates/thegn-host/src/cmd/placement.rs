@@ -92,6 +92,7 @@ fn budget(
 ) -> Result<()> {
     use thegn_core::store::ComputeLedgerStore;
     let db = Db::open()?;
+    let now_ms = thegn_core::util::now_ms();
     // Config-declared caps land first (the zone-CLI idiom), so `show` is live.
     thegn_core::zone::sync_compute_budget_caps(cfg, &db);
     if let Some(limit) = set_limit {
@@ -111,11 +112,12 @@ fn budget(
         db.set_compute_kill_switch(scope, false)?;
         outln!("{scope}: kill-switch off");
     }
+    db.recover_compute_budget_window(scope, now_ms)?;
     match db.compute_budget(scope)? {
         Some(b) => outln!(
-            "{}: spent {:.2} USD / cap {}  killed: {}",
+            "{}: spent {} USD / cap {}  killed: {}",
             b.scope,
-            b.spent_cost,
+            budget_spend_for_display(&b, now_ms),
             b.limit_cost
                 .map(|l| format!("{l:.2}"))
                 .unwrap_or("none".into()),
@@ -138,6 +140,13 @@ fn budget(
         );
     }
     Ok(())
+}
+
+fn budget_spend_for_display(budget: &thegn_core::store::ComputeBudgetRow, now_ms: i64) -> String {
+    format!(
+        "{:.2}",
+        thegn_core::db_compute::current_compute_spend(budget, now_ms)
+    )
 }
 
 /// One row of the unified resource view, JSON-shaped for scripting.
@@ -343,6 +352,26 @@ fn explain(worktree: Option<String>, json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::budget_spend_for_display;
+    use thegn_core::store::ComputeBudgetRow;
+
+    #[test]
+    fn budget_display_uses_zero_spend_after_an_expired_breach() {
+        let budget = ComputeBudgetRow {
+            scope: "global".into(),
+            period: "monthly".into(),
+            spent_cost: 12.0,
+            limit_cost: Some(10.0),
+            reset_ms: 100,
+            killed: false,
+        };
+
+        assert_eq!(budget_spend_for_display(&budget, 100), "0.00");
+    }
 }
 
 fn events(limit: usize) -> Result<()> {

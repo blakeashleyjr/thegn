@@ -93,12 +93,11 @@ pub fn check_compute_budget<S: ComputeLedgerStore>(
     check_compute_budget_at(db, zone, queue_on_breach, crate::util::now_ms())
 }
 
-/// [`check_compute_budget`] at an explicit clock. Spend recorded in a window
+/// Spend recorded in a window
 /// whose `reset_ms` has already elapsed belongs to the previous period and
-/// does not count: the stored total only rolls on the next charge, and a cap
-/// breach stops the paid lanes that would make that charge, so reading it as
-/// current would keep the cap breached forever.
-pub fn check_compute_budget_at<S: ComputeLedgerStore>(
+/// does not count: the stored total rolls on the next charge, and a cap breach
+/// stops the paid lanes that would make that charge.
+fn check_compute_budget_at<S: ComputeLedgerStore>(
     db: &S,
     zone: Option<&str>,
     queue_on_breach: bool,
@@ -109,17 +108,18 @@ pub fn check_compute_budget_at<S: ComputeLedgerStore>(
         scopes.push(format!("zone:{z}"));
     }
     for scope in scopes {
+        if db.recover_compute_budget_window(&scope, now_ms).is_err() {
+            return ComputeVerdict::Refuse(format!("compute budget unavailable ({scope})"));
+        }
         let Some(b) = db.compute_budget(&scope).ok().flatten() else {
             continue;
         };
         if b.killed {
             return ComputeVerdict::Refuse(format!("compute kill-switch on ({scope})"));
         }
-        let window_lapsed = b.reset_ms > 0 && now_ms >= b.reset_ms;
         if let Some(limit) = b.limit_cost
             && limit > 0.0
-            && !window_lapsed
-            && b.spent_cost >= limit
+            && current_compute_spend(&b, now_ms) >= limit
         {
             let why = format!(
                 "compute cap reached ({scope}: {:.2}/{:.2} USD)",
@@ -133,6 +133,16 @@ pub fn check_compute_budget_at<S: ComputeLedgerStore>(
         }
     }
     ComputeVerdict::Allow
+}
+
+/// Return spend in the current window, treating an elapsed reset as the start
+/// of a fresh window before the next charge updates the stored row.
+pub fn current_compute_spend(budget: &ComputeBudgetRow, now_ms: i64) -> f64 {
+    if budget.reset_ms > 0 && now_ms >= budget.reset_ms {
+        0.0
+    } else {
+        budget.spent_cost
+    }
 }
 
 /// Pure watermark math (also the unit-test surface): cost of the slice from
@@ -210,6 +220,15 @@ impl ComputeLedgerStore for Db {
                 budget_from,
             )
             .optional()?)
+    }
+
+    fn recover_compute_budget_window(&self, scope: &str, now_ms: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE compute_budgets SET reset_ms=?2
+             WHERE scope=?1 AND reset_ms<=0 AND spent_cost>0",
+            params![scope, now_ms.saturating_add(MONTH_MS)],
+        )?;
+        Ok(())
     }
 
     fn set_compute_budget_limits(
@@ -402,6 +421,68 @@ mod tests {
             check_compute_budget_at(&db, None, true, reset),
             ComputeVerdict::Refuse(_)
         ));
+    }
+
+    #[test]
+    fn legacy_breached_budget_recovers_a_window_without_live_meters() {
+        let db = db();
+        db.set_compute_budget_limits("global", "monthly", Some(10.0), 0)
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE compute_budgets SET spent_cost=12.0, reset_ms=0 WHERE scope='global'",
+                [],
+            )
+            .unwrap();
+        assert!(db.live_compute_meters().unwrap().is_empty());
+
+        assert_eq!(
+            check_compute_budget_at(&db, None, true, 1_000),
+            ComputeVerdict::Queue,
+            "legacy spend remains breached until the recovered reset"
+        );
+        let recovered = db.compute_budget("global").unwrap().unwrap();
+        assert_eq!(recovered.spent_cost, 12.0, "recovery preserves spend");
+        assert_eq!(recovered.reset_ms, 1_000 + MONTH_MS);
+        assert_eq!(
+            check_compute_budget_at(&db, None, true, recovered.reset_ms),
+            ComputeVerdict::Allow,
+            "the paid lane recovers at the reset without another charge"
+        );
+        assert_eq!(
+            db.compute_budget("global").unwrap().unwrap().spent_cost,
+            12.0,
+            "starting a new window does not rewrite the stored ledger total"
+        );
+
+        db.set_compute_kill_switch("zone:legacy", true).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE compute_budgets SET spent_cost=12.0, reset_ms=0 \
+                 WHERE scope='zone:legacy'",
+                [],
+            )
+            .unwrap();
+        db.recover_compute_budget_window("zone:legacy", 1_000)
+            .unwrap();
+        let recovered_killed = db.compute_budget("zone:legacy").unwrap().unwrap();
+        assert!(recovered_killed.killed, "recovery preserves the kill-switch");
+        assert_eq!(recovered_killed.spent_cost, 12.0);
+        assert_eq!(recovered_killed.reset_ms, 1_000 + MONTH_MS);
+    }
+
+    #[test]
+    fn current_compute_spend_excludes_a_breached_expired_window() {
+        let budget = ComputeBudgetRow {
+            scope: "global".into(),
+            period: "monthly".into(),
+            spent_cost: 12.0,
+            limit_cost: Some(10.0),
+            reset_ms: 100,
+            killed: false,
+        };
+        assert_eq!(current_compute_spend(&budget, 99), 12.0);
+        assert_eq!(current_compute_spend(&budget, 100), 0.0);
     }
 
     fn meter(resource: &str, rate: f64, zone: &str) -> ComputeMeterRow {
