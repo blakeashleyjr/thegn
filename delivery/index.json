@@ -896,6 +896,18 @@
       "summary": "Zone policy and config shipped; sidebar, palette, and detail discoverability remain."
     },
     {
+      "change": "add-wsl-connector",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-2079",
+          "project": "Sandbox & Remote 06: Windows"
+        }
+      ],
+      "summary": "The WSL connector is gated on real-device capture of CLI bytes, registry layout, PTY behavior, environment transport and provisioning streaming."
+    },
+    {
       "change": "admit-set-only-pane-clipboard",
       "archive_path": "openspec/changes/archive/2026-10-21-admit-set-only-pane-clipboard/",
       "lifecycle": "archived",

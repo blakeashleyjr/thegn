@@ -678,6 +678,13 @@
       ]
     },
     {
+      "issue": "THE-2079",
+      "project": "Sandbox & Remote 06: Windows",
+      "changes": [
+        "add-wsl-connector"
+      ]
+    },
+    {
       "issue": "THE-2080",
       "project": "Sandbox & Remote 00: Shared contracts",
       "changes": [
