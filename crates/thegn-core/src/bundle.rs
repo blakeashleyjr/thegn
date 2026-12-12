@@ -525,6 +525,7 @@ fn compose_inner(
             &mut overrides,
             &mut mounts,
             &mut ensure_dirs,
+            &mut unreadable,
         );
     }
 
@@ -550,6 +551,7 @@ fn compose_inner(
             &mut overrides,
             &mut mounts,
             &mut ensure_dirs,
+            &mut unreadable,
         );
     }
 
@@ -568,6 +570,7 @@ fn compose_inner(
             &mut overrides,
             &mut mounts,
             &mut ensure_dirs,
+            &mut unreadable,
         );
     }
 
@@ -651,11 +654,12 @@ fn fold_bundle(
     overrides: &mut BTreeMap<String, String>,
     mounts: &mut Vec<Mount>,
     ensure_dirs: &mut Vec<String>,
+    unreadable: &mut Vec<String>,
 ) {
     // A bundle-referenced identity folds first, so the bundle's own explicit
     // `env`/`config_dirs`/`accounts` below override the named identity per key.
     if !b.identity.is_empty() {
-        fold_identity(cfg, db, &b.identity, overrides, mounts, ensure_dirs);
+        fold_identity(cfg, db, &b.identity, overrides, mounts, ensure_dirs, unreadable);
     }
     for (k, v) in &b.env {
         if let Some(val) = resolve_value(v, cfg, allow_secrets) {
@@ -663,16 +667,20 @@ fn fold_bundle(
         }
     }
     for (provider, acct) in &b.accounts {
-        if let Some(p) = account::provider(provider)
-            && let Some(dir) = account::account_dir(cfg, db, provider, acct)
-        {
-            fold_cred_dir(
-                p.home_env,
-                &dir.to_string_lossy(),
-                overrides,
-                mounts,
-                ensure_dirs,
-            );
+        if let Some(p) = account::provider(provider) {
+            match account::account_dir_checked(cfg, db, provider, acct) {
+                Ok(Some(dir)) => fold_cred_dir(
+                    p.home_env,
+                    &dir.to_string_lossy(),
+                    overrides,
+                    mounts,
+                    ensure_dirs,
+                ),
+                Ok(None) => {}
+                Err(error) => unreadable.push(format!(
+                    "resolve {provider} account {acct:?} in bundle {name:?}: {error:#}"
+                )),
+            }
         }
     }
     for (k, v) in &b.config_dirs {
@@ -715,6 +723,7 @@ fn fold_identity(
     overrides: &mut BTreeMap<String, String>,
     mounts: &mut Vec<Mount>,
     ensure_dirs: &mut Vec<String>,
+    unreadable: &mut Vec<String>,
 ) {
     let Some(id) = crate::identity::resolve(cfg, name) else {
         crate::msg::warn(&format!("identity: unknown identity {name:?} (ignored)"));
@@ -743,16 +752,20 @@ fn fold_identity(
     // through `account.rs` to the provider home env var + path-preserving mount,
     // identically to a bundle's `accounts`.
     for (provider, acct) in &id.accounts {
-        if let Some(p) = account::provider(provider)
-            && let Some(dir) = account::account_dir(cfg, db, provider, acct)
-        {
-            fold_cred_dir(
-                p.home_env,
-                &dir.to_string_lossy(),
-                overrides,
-                mounts,
-                ensure_dirs,
-            );
+        if let Some(p) = account::provider(provider) {
+            match account::account_dir_checked(cfg, db, provider, acct) {
+                Ok(Some(dir)) => fold_cred_dir(
+                    p.home_env,
+                    &dir.to_string_lossy(),
+                    overrides,
+                    mounts,
+                    ensure_dirs,
+                ),
+                Ok(None) => {}
+                Err(error) => unreadable.push(format!(
+                    "resolve {provider} account {acct:?} in identity {name:?}: {error:#}"
+                )),
+            }
         }
     }
 }
@@ -2677,6 +2690,82 @@ mod tests {
             get(&r.overrides, "CLAUDE_CONFIG_DIR"),
             Some("/creds/claude-school")
         );
+    }
+
+    #[test]
+    fn bundle_refused_empty_account_is_reported_with_fallback_present() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.extend([
+            crate::config::Account {
+                name: "work".into(),
+                provider: "codex".into(),
+                dir: Some(String::new()),
+            },
+            crate::config::Account {
+                name: "fallback".into(),
+                provider: "codex".into(),
+                dir: Some("/creds/fallback".into()),
+            },
+        ]);
+        let mut selected = Bundle {
+            accounts: [("codex".into(), "work".into())].into(),
+            ..Default::default()
+        };
+        selected.env.insert("CODEX_HOME".into(), "/fallback".into());
+        cfg.bundle.insert("selected".into(), selected);
+        set_active(&db, Bind::Global, "/wt", None, "selected").unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, None);
+
+        assert!(!resolved.unreadable.is_empty());
+        assert!(resolved
+            .unreadable
+            .iter()
+            .any(|line| line.contains("account \"work\"")));
+        assert_eq!(get(&resolved.overrides, "CODEX_HOME"), Some("/fallback"));
+    }
+
+    #[test]
+    fn identity_refused_empty_account_is_reported_with_fallback_present() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.extend([
+            crate::config::Account {
+                name: "work".into(),
+                provider: "codex".into(),
+                dir: Some("  ".into()),
+            },
+            crate::config::Account {
+                name: "fallback".into(),
+                provider: "codex".into(),
+                dir: Some("/creds/fallback".into()),
+            },
+        ]);
+        let mut identity = crate::config::IdentityConfig::default();
+        identity.accounts.insert("codex".into(), "work".into());
+        cfg.identities.insert("selected".into(), identity);
+        let mut fallback = crate::config::IdentityConfig::default();
+        fallback.accounts.insert("codex".into(), "fallback".into());
+        cfg.identities.insert("fallback".into(), fallback);
+        cfg.profiles.insert(
+            crate::profile::name(),
+            crate::config::ProfileConfig {
+                identity: "fallback".into(),
+                ..Default::default()
+            },
+        );
+        crate::identity::set_active(&db, crate::identity::Bind::Worktree, "/wt", None, "selected")
+            .unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, None);
+
+        assert!(!resolved.unreadable.is_empty());
+        assert!(resolved
+            .unreadable
+            .iter()
+            .any(|line| line.contains("identity \"selected\"")));
+        assert_eq!(get(&resolved.overrides, "CODEX_HOME"), Some("/creds/fallback"));
     }
 
     #[test]

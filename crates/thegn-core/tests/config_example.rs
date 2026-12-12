@@ -374,8 +374,8 @@ fn example_config_documents_every_section_and_key() {
 
 #[test]
 fn configuration_help_toml_keys_exist_in_config_schema() {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/help/configuration.md");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/help/configuration.md");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
     let (root, defs) = configuration_schema();
@@ -395,8 +395,7 @@ fn configuration_help_toml_keys_exist_in_config_schema() {
 #[test]
 fn configuration_help_schema_check_accepts_agent_env_maps() {
     let (root, defs) = configuration_schema();
-    let value = parse_toml_document(
-        r#"
+    let value = parse_toml_document(r#"
         [[agents]]
         name = "reviewer"
         env = { CLAUDE_CONFIG_DIR = "~/.thegn/accounts/review" }
@@ -404,8 +403,7 @@ fn configuration_help_schema_check_accepts_agent_env_maps() {
         [[agents.backends]]
         name = "pi-local"
         env = { PI_CODING_AGENT_DIR = "~/.pi" }
-    "#,
-    )
+    "#)
     .expect("agent TOML parses");
     let mut unknown = Vec::new();
     unknown_config_paths(&defs, &root, &value, &mut Vec::new(), &mut unknown);
@@ -415,13 +413,14 @@ fn configuration_help_schema_check_accepts_agent_env_maps() {
 #[test]
 fn configuration_help_schema_check_rejects_unknown_tables_and_nested_fields() {
     let (root, defs) = configuration_schema();
-    let unknown_table = parse_toml_document("[sandbox.typo_table]\n").expect("test TOML parses");
+    let unknown_table = parse_toml_document("[sandbox.typo_table]\n")
+        .expect("test TOML parses");
     let mut unknown = Vec::new();
     unknown_config_paths(&defs, &root, &unknown_table, &mut Vec::new(), &mut unknown);
     assert_eq!(unknown, vec!["sandbox.typo_table".to_string()]);
 
-    let unknown_field =
-        parse_toml_document("[hooks]\nunknown_hook = []\n").expect("test TOML parses");
+    let unknown_field = parse_toml_document("[hooks]\nunknown_hook = []\n")
+        .expect("test TOML parses");
     unknown.clear();
     unknown_config_paths(&defs, &root, &unknown_field, &mut Vec::new(), &mut unknown);
     assert_eq!(unknown, vec!["hooks.unknown_hook".to_string()]);

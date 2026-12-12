@@ -21,6 +21,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::store::{AccountStore, WorkspaceStore};
 use crate::util;
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Read;
@@ -470,7 +471,7 @@ pub fn infer_provider(command: &str) -> Option<&'static Provider> {
             // A Windows executable name is case-insensitive.
             base[..at].to_ascii_lowercase()
         }
-        _ => base.to_owned(),
+        _ => return provider(base),
     };
     provider(&stem)
 }
@@ -538,10 +539,33 @@ fn marked_authed(provider_id: &str, dir: &std::path::Path) -> bool {
 /// The credential-home dir for a named account: config entries first
 /// (adopted `dir`, or its managed dir), then the DB-managed table.
 pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Option<PathBuf> {
-    if validate_account_name(name).is_err() {
-        return None;
+    match account_dir_checked(cfg, db, provider_id, name) {
+        Ok(dir) => dir,
+        Err(error) => {
+            crate::msg::warn(&format!(
+                "account '{name}' has no safe credential home; refusing to use it: {error:#}"
+            ));
+            None
+        }
     }
-    let entries = resolved_entries(cfg, db, provider_id);
+}
+
+/// Resolve a named account while preserving refusal and registry-read errors.
+/// `Ok(None)` means the name is not registered; an error means a registered
+/// account was refused or the registry could not be read safely.
+pub fn account_dir_checked(
+    cfg: &Config,
+    db: &Db,
+    provider_id: &str,
+    name: &str,
+) -> anyhow::Result<Option<PathBuf>> {
+    if validate_account_name(name).is_err() {
+        return Ok(None);
+    }
+    let entries = resolved_entries_checked(cfg, db, provider_id)?;
+    if !entries.iter().any(|(entry_name, _, _)| entry_name == name) {
+        return Ok(None);
+    }
     let aliases = legacy_aliases(&entries, name);
     let shared = shared_dirs(
         &entries
@@ -550,35 +574,29 @@ pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Opti
             .collect::<Vec<_>>(),
     );
     if shared.contains(name) {
-        crate::msg::warn(&format!(
-            "account '{name}' shares a credential directory with another account; refusing to use it"
-        ));
-        return None;
+        anyhow::bail!("account '{name}' shares a credential directory with another account");
     }
-    let (_, dir, managed) = entries.into_iter().find(|(n, _, _)| n == name)?;
+    let (_, dir, managed) = entries
+        .into_iter()
+        .find(|(n, _, _)| n == name)
+        .ok_or_else(|| anyhow::anyhow!("account '{name}' is not registered"))?;
     if managed && let Err(error) = managed_home_check(provider_id, name, &dir) {
-        crate::msg::warn(&format!(
-            "account '{name}' has a relocated managed credential home; refusing to use it: {error}"
-        ));
-        return None;
+        return Err(error.into());
     }
     if managed {
         match ensure_managed_home_claiming(provider_id, name, &aliases) {
-            Ok(verified) => Some(verified),
-            Err(error) => {
-                crate::msg::warn(&format!(
-                    "account '{name}' has an unsafe credential home; refusing to use it: {error}"
-                ));
-                None
-            }
+            Ok(verified) => Ok(Some(verified)),
+            Err(error) => Err(error.into()),
         }
-    } else if dir.as_os_str().is_empty() {
-        crate::msg::warn(&format!(
-            "account '{name}' has an empty credential directory; refusing to use it"
-        ));
-        None
+    } else if cfg.accounts.iter().any(|account| {
+        account.provider == provider_id
+            && account.name == name
+            && account.dir.as_deref().is_some_and(|value| value.trim().is_empty())
+    }) || dir.as_os_str().is_empty()
+    {
+        anyhow::bail!("account '{name}' has an empty credential directory")
     } else {
-        Some(dir)
+        Ok(Some(dir))
     }
 }
 
@@ -613,22 +631,33 @@ fn managed_home_check(
 }
 
 fn resolved_entries(cfg: &Config, db: &Db, provider_id: &str) -> Vec<(String, PathBuf, bool)> {
+    resolved_entries_checked(cfg, db, provider_id).unwrap_or_default()
+}
+
+fn resolved_entries_checked(
+    cfg: &Config,
+    db: &Db,
+    provider_id: &str,
+) -> anyhow::Result<Vec<(String, PathBuf, bool)>> {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     for account in cfg.accounts.iter().filter(|a| a.provider == provider_id) {
         let dir = match &account.dir {
-            Some(d) => PathBuf::from(util::expand_tilde(d.trim())),
+            Some(d) => PathBuf::from(util::expand_tilde(d)),
             None => managed_dir(provider_id, &account.name),
         };
         seen.insert(account.name.clone());
         entries.push((account.name.clone(), dir, account.dir.is_none()));
     }
-    for (name, dir, managed) in db.list_accounts(provider_id).unwrap_or_default() {
+    for (name, dir, managed) in db
+        .list_accounts(provider_id)
+        .with_context(|| format!("read the {provider_id} account registry"))?
+    {
         if seen.insert(name.clone()) {
             entries.push((name, PathBuf::from(dir), managed));
         }
     }
-    entries
+    Ok(entries)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -698,6 +727,28 @@ fn resolve_config_dir(
 /// picker. Config entries take precedence on name collisions.
 pub fn list(cfg: &Config, db: &Db, provider_id: &str) -> Vec<AccountInfo> {
     let entries = resolved_entries(cfg, db, provider_id);
+    list_from_entries(cfg, provider_id, entries)
+}
+
+/// Checked picker listing. A failed account registry read is surfaced so the
+/// picker cannot present a partial list as complete.
+pub fn list_checked(
+    cfg: &Config,
+    db: &Db,
+    provider_id: &str,
+) -> anyhow::Result<Vec<AccountInfo>> {
+    Ok(list_from_entries(
+        cfg,
+        provider_id,
+        resolved_entries_checked(cfg, db, provider_id)?,
+    ))
+}
+
+fn list_from_entries(
+    cfg: &Config,
+    provider_id: &str,
+    entries: Vec<(String, PathBuf, bool)>,
+) -> Vec<AccountInfo> {
     let shared = shared_dirs(
         &entries
             .iter()
@@ -717,6 +768,11 @@ pub fn list(cfg: &Config, db: &Db, provider_id: &str) -> Vec<AccountInfo> {
         .filter(|(name, dir, _)| {
             !shared.contains(name)
                 && validate_account_name(name).is_ok()
+                && !cfg.accounts.iter().any(|account| {
+                    account.provider == provider_id
+                        && account.name == *name
+                        && account.dir.as_deref().is_some_and(|value| value.trim().is_empty())
+                })
                 && !dir.as_os_str().is_empty()
         })
         .map(|(name, dir, managed)| AccountInfo {
@@ -871,7 +927,7 @@ pub fn launch_env_checked(
     let Some(name) = active_name_checked(cfg, db, worktree, slug, p.id)? else {
         return Ok(None);
     };
-    let Some(dir) = account_dir(cfg, db, p.id, &name) else {
+    let Some(dir) = account_dir_checked(cfg, db, p.id, &name)? else {
         anyhow::bail!(
             "selected {} account {name:?} has no safe, uniquely owned credential home",
             p.id
@@ -1149,16 +1205,52 @@ mod tests {
     fn empty_adopted_dir_is_refused_not_injected_as_empty_home() {
         let _state = crate::testenv::IsolatedState::new();
         let db = Db::open_memory().unwrap();
-        let mut cfg = Config::default();
         for (name, dir) in [("blank", ""), ("spaces", "  ")] {
+            let mut cfg = Config::default();
+            cfg.agents.push(agent("codex", "codex", None));
             cfg.accounts.push(Account {
                 name: name.into(),
                 provider: "codex".into(),
                 dir: Some(dir.into()),
             });
+            set_active(&db, Bind::Worktree, "/wt", None, "codex", name).unwrap();
             assert_eq!(account_dir(&cfg, &db, "codex", name), None);
+            assert!(list(&cfg, &db, "codex").is_empty());
+            assert!(launch_env_checked(&cfg, &db, "/wt", None, "codex").is_err());
         }
-        assert!(list(&cfg, &db, "codex").is_empty());
+    }
+
+    #[test]
+    fn adopted_dir_spelling_is_preserved_in_resolver_and_picker() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.push(Account {
+            name: "work".into(),
+            provider: "codex".into(),
+            dir: Some("/creds/work ".into()),
+        });
+
+        let expected = PathBuf::from("/creds/work ");
+        assert_eq!(account_dir(&cfg, &db, "codex", "work"), Some(expected.clone()));
+        assert_eq!(list_checked(&cfg, &db, "codex").unwrap()[0].dir, expected);
+    }
+
+    #[test]
+    fn checked_account_resolution_propagates_registry_read_failure() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.push(agent("codex", "codex", None));
+        cfg.accounts.push(Account {
+            name: "work".into(),
+            provider: "codex".into(),
+            dir: Some("/creds/work".into()),
+        });
+        set_active(&db, Bind::Global, "/wt", None, "codex", "work").unwrap();
+        db.conn().execute_batch("DROP TABLE accounts;").unwrap();
+
+        assert!(launch_env_checked(&cfg, &db, "/wt", None, "codex").is_err());
+        assert!(list_checked(&cfg, &db, "codex").is_err());
     }
 
     #[test]

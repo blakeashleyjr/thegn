@@ -225,7 +225,7 @@ pub enum RetryDecision {
     /// Relaunch after `delay_ms`; `attempt` is the attempt number that just
     /// failed (1-based). The row's note is [`retry_note`].
     Retry { attempt: u32, delay_ms: u64 },
-    /// Park for a human — every non-transport category fails closed.
+/// Park for a human — every non-transport category fails closed.
     Park { note: String },
     /// Transport retries burned; park with the verdict.
     Exhausted { note: String },
@@ -393,7 +393,10 @@ mod tests {
         ];
         for screen in transport {
             assert!(
-                matches!(classify(true, screen, &d), Some(ExitHint::Transport { .. })),
+                matches!(
+                    classify(true, screen, &d),
+                    Some(ExitHint::Transport { .. })
+                ),
                 "{screen} must classify as transport"
             );
         }
