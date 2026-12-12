@@ -181,6 +181,34 @@ fn release_root(cwd: &Path) -> Result<PathBuf> {
     })
 }
 
+/// Refuse a `--from` the run cannot honour. The files are read from `--from`
+/// but written into the checkout, and the checkout only moves to `--from` when
+/// a new branch is created; working on the current branch from a different
+/// commit would silently overwrite it with the other commit's files. A ref
+/// that starts with `-` would be parsed by `git show`/`git switch` as an option.
+fn check_from(root: &Path, from: &str, target: &str, current: &str) -> Result<()> {
+    if from.is_empty() || from.starts_with('-') {
+        bail!("--from `{from}` is not a ref");
+    }
+    if from == "HEAD" || target != current {
+        return Ok(());
+    }
+    let head =
+        git_text(root, &["rev-parse", "--verify", "HEAD^{commit}"]).context("resolving HEAD")?;
+    let base = git_text(
+        root,
+        &["rev-parse", "--verify", &format!("{from}^{{commit}}")],
+    )
+    .with_context(|| format!("resolving --from {from}"))?;
+    if head != base {
+        bail!(
+            "--from {from} is not the current commit, but branch {target} is already checked out; \
+             pass a new --branch to cut it from {from}, or check out {from} first"
+        );
+    }
+    Ok(())
+}
+
 fn prepare(o: PrepareOpts) -> Result<()> {
     let cwd = std::env::current_dir().context("reading the current directory")?;
     let root = release_root(&cwd)?;
@@ -209,6 +237,7 @@ fn prepare(o: PrepareOpts) -> Result<()> {
     let old = workspace_version(&src.read("Cargo.toml")?)?;
     let new = old.next(o.kind)?;
     let target = o.branch.unwrap_or_else(|| format!("tg/release-{new}"));
+    check_from(&root, &o.from, &target, &current)?;
     let plan = BumpPlan {
         old: old.clone(),
         new: new.clone(),
@@ -352,6 +381,42 @@ mod tests {
             err.to_string().contains("git rev-parse --show-toplevel"),
             "{err}"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "creates an isolated git repository fixture"
+    )]
+    fn from_another_commit_is_refused_on_the_current_branch() {
+        let t = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = thegn_core::util::git_cmd(t.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let first = git(&["rev-parse", "HEAD"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "two"]);
+        let second = git(&["rev-parse", "HEAD"]);
+
+        let err = check_from(t.path(), &first, "main", "main").unwrap_err();
+        assert!(err.to_string().contains("not the current commit"), "{err}");
+        // A ref naming the current commit, plain HEAD, or a new branch is fine.
+        check_from(t.path(), &second, "main", "main").unwrap();
+        check_from(t.path(), "HEAD", "main", "main").unwrap();
+        check_from(t.path(), &first, "tg/release-x", "main").unwrap();
+        // Option-shaped refs never reach git.
+        let err = check_from(t.path(), "--output=x", "tg/release-x", "main").unwrap_err();
+        assert!(err.to_string().contains("is not a ref"), "{err}");
     }
 
     #[test]
