@@ -278,6 +278,44 @@ fn the_footprint_counts_every_retained_part() {
     );
 }
 
+/// Regression: a decoded (plugin) event's `recurrence_id` zone was not
+/// charged, although the iCalendar parser charges `RECURRENCE-ID` like
+/// `DTSTART`, so an arbitrarily long zone name escaped the per-event budget.
+#[test]
+fn the_footprint_counts_the_recurrence_id_zone() {
+    let base = event("a");
+    let (base_bytes, _) = event_footprint(&base).unwrap();
+    let mut over = event("a");
+    over.recurrence_id = Some(EventTime::Zoned {
+        local: NaiveDate::from_ymd_opt(2026, 9, 1)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap(),
+        zone: TzRef::new("z".repeat(MAX_EVENT_BYTES)),
+    });
+    let (bytes, _) = event_footprint(&over).unwrap();
+    assert!(bytes >= base_bytes + MAX_EVENT_BYTES);
+    let mut m = AdmissionMeter::isolated(budget(10));
+    assert_eq!(
+        m.admit_materialized(&over),
+        Err(AdmissionError::new(AdmissionLimit::EventBytes))
+    );
+}
+
+/// Regression: the byte-overflow advice named 4000, but every budget up to
+/// 4096 still sits on the byte floor, so following it changed nothing.
+#[test]
+fn the_account_bytes_advice_names_where_the_floor_ends() {
+    let floor_end = MIN_ACCOUNT_BYTES / ACCOUNT_BYTES_PER_EVENT;
+    assert_eq!(budget(floor_end).account_bytes(), MIN_ACCOUNT_BYTES);
+    assert!(budget(floor_end + 1).account_bytes() > MIN_ACCOUNT_BYTES);
+    let msg = AdmissionError::new(AdmissionLimit::AccountBytes).to_string();
+    assert!(
+        msg.contains(&format!("above {floor_end} ")),
+        "advice must name the floor's end ({floor_end}): {msg}"
+    );
+}
+
 #[test]
 fn errors_are_value_free_and_distinguish_contention() {
     for limit in [
@@ -320,7 +358,7 @@ fn errors_are_value_free_and_distinguish_contention() {
     assert!(
         AdmissionError::new(AdmissionLimit::AccountBytes)
             .to_string()
-            .contains("above 4000")
+            .contains("above 4096")
     );
 }
 

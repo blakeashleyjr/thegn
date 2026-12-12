@@ -147,7 +147,7 @@ impl std::fmt::Display for AdmissionError {
             AdmissionLimit::AccountBytes => {
                 // The byte budget has a floor, so a small max_events has to be
                 // raised well past it before the budget actually moves.
-                "calendar events are larger in total than the max_events budget allows; raise [calendar] max_events above 4000 (up to 10000) — the previous events were kept"
+                "calendar events are larger in total than the max_events budget allows; raise [calendar] max_events above 4096 (up to 10000) — the previous events were kept"
             }
             AdmissionLimit::EventBytes => "a calendar event exceeds the per-event size budget",
             AdmissionLimit::EventChildren => {
@@ -674,6 +674,9 @@ pub fn event_footprint(e: &CalEvent) -> Result<(usize, usize), AdmissionError> {
     }
     add(&mut bytes, time(&e.start))?;
     add(&mut bytes, time(&e.end))?;
+    if let Some(t) = &e.recurrence_id {
+        add(&mut bytes, time(t))?;
+    }
     for (k, v) in &e.extra {
         add(&mut bytes, k.len())?;
         add(&mut bytes, v.len())?;
