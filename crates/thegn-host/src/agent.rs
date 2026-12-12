@@ -2397,11 +2397,11 @@ pub(crate) fn detect_host_agents() -> Vec<String> {
 }
 
 pub fn native_shell_exec(cfg: &Config, worktree: &str) -> Option<NativeShell> {
-    native_exec_for(cfg, worktree, None).into_option()
+    native_exec_for(cfg, worktree, None, None).into_option()
 }
 
 pub(crate) fn native_shell_exec_for_pane(cfg: &Config, worktree: &str) -> PaneNativeExec {
-    native_exec_for(cfg, worktree, None)
+    native_exec_for(cfg, worktree, None, None)
 }
 
 pub(crate) enum PaneNativeExec {
@@ -2655,13 +2655,18 @@ pub(crate) fn native_agent_exec_for_pane(
             return PaneNativeExec::Unavailable;
         }
     };
-    native_exec_for(cfg, worktree, Some(cmd))
+    native_exec_for(cfg, worktree, Some(cmd), Some(choice))
 }
 
 /// Shared body: build a [`NativeShell`] for a native-exec provider worktree. With
 /// `agent_cmd = None` the inner command is the login shell; with `Some(cmd)` it's
 /// that agent command (run via the same `cd workdir; <cmd>` wrapper).
-fn native_exec_for(cfg: &Config, worktree: &str, agent_cmd: Option<String>) -> PaneNativeExec {
+fn native_exec_for(
+    cfg: &Config,
+    worktree: &str,
+    agent_cmd: Option<String>,
+    agent_choice: Option<&str>,
+) -> PaneNativeExec {
     use thegn_core::config::ProviderExecMode;
     // Config-only fast path: `resolve_env` only yields `Placement::Provider`
     // from an `[env.*]` with `placement = "provider"`, so without one this
@@ -2776,6 +2781,17 @@ fn native_exec_for(cfg: &Config, worktree: &str, agent_cmd: Option<String>) -> P
             return PaneNativeExec::Unavailable;
         }
     };
+    if let Some(choice) = agent_choice {
+        if crate::agent_configs::configured_claude_profile(cfg, choice).is_some() {
+            let Some(sprite_home) = crate::provider_workdir::cached_home(&sandbox_id) else {
+                tracing::warn!(target: "thegn::provider", agent = choice, "native exec refused: sprite home is not cached for Claude profile");
+                return PaneNativeExec::Unavailable;
+            };
+            let remote = crate::agent_configs::claude_profile_remote_home(&sprite_home, choice);
+            env.retain(|(key, _)| key != "CLAUDE_CONFIG_DIR");
+            env.push(("CLAUDE_CONFIG_DIR".to_string(), remote));
+        }
+    }
     // Resolve the pane cwd against the sandbox's cached `$HOME` (the workspace lives
     // under the login user's home — see `provider_workdir`), so `cd {workdir}` lands
     // in the repo and not a nonexistent `/workspace`.
@@ -3995,7 +4011,7 @@ fn provision_provider_env_inner_run(
             if !credential_free && grant.login_files {
                 crate::agent_configs::resync_agent_auth(
                     &provider, &id, cfg, worktree, &loc, env_name,
-                );
+                )?;
             }
             crate::remote_enqueue_auth::reconcile_provider_credential(
                 cfg,
@@ -4554,6 +4570,7 @@ fn provision_provider_env_inner_run(
                         &sprite_home,
                         agents,
                         &pc.login_homes,
+                        cfg,
                     );
                     crate::agent_configs::agent_configs_step_result(configs, &account_failures)
                 };

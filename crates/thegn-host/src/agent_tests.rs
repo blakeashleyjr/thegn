@@ -4155,13 +4155,13 @@ fn native_exec_opens_the_database_once_with_a_provider_env_and_never_without() {
     // profile all read through ONE handle (was four to five opens).
     let provider_cfg = cfg_with_envs(&[("cloud", PlacementMode::Provider)]);
     let before = thegn_core::db_open_stats::total_opens();
-    let _ = native_exec_for(&provider_cfg, &wt, None);
+    let _ = native_exec_for(&provider_cfg, &wt, None, None);
     assert_eq!(thegn_core::db_open_stats::total_opens() - before, 1);
 
     // No provider env: the config-only fast path opens nothing.
     let plain_cfg = cfg_with_envs(&[("box", PlacementMode::Ssh)]);
     let before = thegn_core::db_open_stats::total_opens();
-    let _ = native_exec_for(&plain_cfg, &wt, None);
+    let _ = native_exec_for(&plain_cfg, &wt, None, None);
     let _ = provider_proxy_target(&plain_cfg, &wt);
     let _ = sprite_ssh_connect(&plain_cfg, &wt);
     assert_eq!(thegn_core::db_open_stats::total_opens() - before, 0);

@@ -165,9 +165,14 @@ worktree-resolving `thegn env` commands, `thegn repo trust` and submodule init r
 fetch and merged-worktree cleanup skip it. On the dev channel, hibernation refuses and its
 bridge-key drop warns and skips; provider provisioning and attach, provider and host worktree
 pipelines, and host placement refuse too. A plain local worktree is unaffected unless a provider
-or host placement is configured. Also on the dev channel, failed auth-critical agent-login writes
-mark “Sync agent logins” Failed with the failed-write count; failed account-home uploads name each
-account. Non-critical config omissions remain best-effort, and provisioning continues. The resident
+or host placement is configured. For Sprites on any channel, a missing, unreadable,
+unusable or expired selected Claude login, or a failed credential upload, marks
+“Sync agent logins” Failed with the affected credential and a safe reason.
+Configured Claude credentials are copied to sprite-local homes and selected for
+the matching agent launch; the default login is copied to the sprite user's home.
+Optional settings and unrelated config omissions remain best-effort, and
+provisioning continues. Cached sprite refresh failures are surfaced on launch.
+Failed account-home uploads name each account. The resident
 bridge uses the pinned environment or workspace default; if that selection is unreadable, it skips
 connecting and logs a warning.
 On the dev channel, if the worktree location cannot be read, pane launches and

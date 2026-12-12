@@ -18,14 +18,21 @@ no UI and no remembered answer it MUST withhold, never block, and print the same
 #### Scenario: Upload sends
 
 - **WHEN** a sprites env sets `model_credentials = "upload"`
-- **THEN** credentials and logins are forwarded as before
+- **THEN** the default Claude login is copied from the host login home into the
+  actual sprite user's home
+- **AND** a selected Claude entry with `CLAUDE_CONFIG_DIR` gets its credential
+  copied to a separate sprite-local home and launched with that home
+- **AND** the host's absolute profile path is never used as the remote profile
 
-#### Scenario: Auth-critical login upload fails visibly
+#### Scenario: Claude credential sync fails visibly
 
-- **WHEN** an auth-critical agent login file cannot be written to the sprite
-- **THEN** the "Sync agent logins" provisioning step fails with the number of
-  failed auth-critical writes
-- **AND** it does not report a successful login sync because other config files uploaded
+- **WHEN** the selected Claude credential is missing, unreadable, unusable,
+  expired, or cannot be written to the sprite
+- **THEN** the "Sync agent logins" provisioning step fails with the affected
+  credential and a safe reason, without exposing token values
+- **AND** cached-sprite credential refresh failures are visible on launch
+- **AND** failures uploading optional settings or unrelated harness config do
+  not prevent the remaining best-effort config sync
 
 #### Scenario: Unset asks once per project
 
