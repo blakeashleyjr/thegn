@@ -378,6 +378,39 @@ fn configured_get_still_loads_file_and_runs_legacy_profile_startup() {
 }
 
 #[test]
+fn config_get_exposes_omitted_placement_preferences_with_and_without_preset() {
+    let mut fixture = Fixture::new();
+    let default_config = fixture.path("placement-default.toml");
+    fs::write(&default_config, "").unwrap();
+    let preset_config = fixture.path("placement-preset.toml");
+    fs::write(&preset_config, "[placement]\npreset = \"isolated\"\n").unwrap();
+
+    for (config, expected) in [
+        (&default_config, ["auto", "bin-pack", "queue"]),
+        (&preset_config, ["dedicated", "spread", "error"]),
+    ] {
+        for (key, value) in [
+            ("placement.mode", expected[0]),
+            ("placement.pack_strategy", expected[1]),
+            ("placement.on_exhaustion", expected[2]),
+        ] {
+            let plain = fixture.run(&["config", "get", key], Some(config), false);
+            success(&plain);
+            assert_eq!(plain.stdout.trim(), value, "plain config get for {key}");
+
+            let json = fixture.run(&["config", "get", key, "--json"], Some(config), false);
+            success(&json);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&json.stdout).unwrap(),
+                serde_json::json!(value),
+                "JSON config get for {key}"
+            );
+        }
+    }
+    fixture.close();
+}
+
+#[test]
 #[expect(
     clippy::disallowed_methods,
     reason = "synchronous integration test initializes an isolated Git fixture"

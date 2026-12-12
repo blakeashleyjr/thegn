@@ -257,11 +257,11 @@ pub fn config_candidates(kind: SourceKind, cfg: &Config) -> Vec<Candidate> {
 }
 
 /// Every dotted key `thegn config get|set` (and `--set KEY=VALUE`) accepts,
-/// derived from the config's own serialization so it can never drift from the
+/// derived from the config inspection tree so it can never drift from the
 /// struct. Both leaves (`theme.accent`) and the tables above them (`theme`) are
 /// offered — `config get theme` prints the whole table.
 pub fn config_key_candidates(cfg: &Config) -> Vec<Candidate> {
-    let Ok(value) = serde_json::to_value(cfg) else {
+    let Some(value) = cfg.inspection_tree() else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -503,6 +503,19 @@ mod tests {
         let keys =
             ConfigSource::new(SourceKind::ConfigKey, &cfg).candidates("theme.acc", &deadline);
         assert!(keys.iter().any(|key| key.value == "theme.accent"));
+        let placement_keys = config_key_candidates(&cfg);
+        for key in [
+            "placement.mode",
+            "placement.pack_strategy",
+            "placement.on_exhaustion",
+        ] {
+            assert!(
+                placement_keys
+                    .iter()
+                    .any(|candidate| candidate.value == key),
+                "missing effective placement preference completion for {key}"
+            );
+        }
     }
 
     /// A seeded temp DB, built through the real `Db::open_at` path (the

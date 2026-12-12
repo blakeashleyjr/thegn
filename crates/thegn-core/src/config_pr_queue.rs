@@ -64,8 +64,11 @@ config_enum! {
 /// entry leniently would turn a typo into an agent-arming CI watch.
 fn de_watch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PrWatchKind>, D::Error> {
     let raw = Vec::<String>::deserialize(d)?;
-    Ok(raw
-        .iter()
+    Ok(parse_watch(raw))
+}
+
+fn parse_watch(raw: Vec<String>) -> Vec<PrWatchKind> {
+    raw.iter()
         .filter_map(|s| match PrWatchKind::from_str_validated(s) {
             Ok(kind) => Some(kind),
             Err(e) => {
@@ -73,7 +76,7 @@ fn de_watch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PrWatchKind>, 
                 None
             }
         })
-        .collect())
+        .collect()
 }
 
 /// The overlay's `Option` form of `de_watch`; only called when the key is
@@ -81,7 +84,7 @@ fn de_watch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PrWatchKind>, 
 fn de_watch_opt<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Vec<PrWatchKind>>, D::Error> {
-    de_watch(d).map(Some)
+    Option::<Vec<String>>::deserialize(d).map(|raw| raw.map(parse_watch))
 }
 
 /// `[pr_queue]` — watch queued pull requests on the forge, optionally fixing
@@ -635,6 +638,10 @@ mod tests {
         assert_eq!(overlay.watch, Some(vec![]));
         let absent: PrQueueOverlay = toml::from_str("enabled = true\n").unwrap();
         assert_eq!(absent.watch, None, "an absent key still inherits");
+        let explicit_null: PrQueueOverlay = serde_json::from_str(r#"{"watch":null}"#).unwrap();
+        assert_eq!(explicit_null.watch, None, "null still inherits");
+        let explicit_empty: PrQueueOverlay = serde_json::from_str(r#"{"watch":[]}"#).unwrap();
+        assert_eq!(explicit_empty.watch, Some(vec![]), "empty still clears");
 
         // Aliases still parse.
         let cfg: PrQueueConfig = toml::from_str("watch = [\"checks\", \"base\"]\n").unwrap();

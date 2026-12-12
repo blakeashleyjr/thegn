@@ -334,10 +334,10 @@ onto already-paid hosts keeps serving.
 
 ### Requirement: Presets set preferences, never constraints
 
-thegn SHALL expand a named placement preset into only the preference keys
-still at their built-in defaults — an explicitly-set key always wins — and a
-preset MUST be structurally unable to touch constraint keys; every expansion
-still flows through the zone floor and mode clamp.
+thegn SHALL expand a named placement preset into only omitted preference keys
+— an explicitly-set key always wins, including when set to its built-in
+default. A preset MUST be structurally unable to touch constraint keys; every
+expansion still flows through the zone floor and mode clamp.
 
 #### Scenario: Explicit key beats the preset
 
@@ -345,6 +345,12 @@ still flows through the zone floor and mode clamp.
   `pack_strategy = "spread"`
 - **THEN** the effective strategy is spread, with the preset supplying the
   remaining preferences (packed mode, queue on exhaustion)
+
+#### Scenario: Explicit built-in default beats the preset
+
+- **WHEN** config sets `preset = "isolated"` and `mode = "auto"`
+- **THEN** the effective mode is auto, while the preset supplies spread packing
+  and error on exhaustion
 
 ### Requirement: An ssh host with systemd lingering off is flagged once
 

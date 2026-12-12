@@ -4464,9 +4464,10 @@ enabled = false
 # preset = "none"             # preference bundle: cost_optimized (pack hard,
 #                             #   queue on exhaustion) | latency_optimized
 #                             #   (spread, reject) | isolated (dedicated only,
-#                             #   halt) | balanced. Fills only keys still at
-#                             #   their built-in defaults — anything you set
-#                             #   explicitly wins; never touches constraints.
+#                             #   halt) | balanced. Fills only omitted
+#                             #   preferences — anything you set explicitly,
+#                             #   including its built-in default, wins; never
+#                             #   touches constraints.
 # mode = "auto"               # auto (broker chooses; packed when trust+capacity
 #                             #   allow, else an empty host) | packed | dedicated.
 #                             #   Per-env override: `[env.<n>] placement_mode`.
