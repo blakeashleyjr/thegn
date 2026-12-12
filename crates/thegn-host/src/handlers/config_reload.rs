@@ -328,7 +328,7 @@ fn bars(ctx: &mut ReloadCtx<'_>) {
 
 /// `[weather]`: a moved provider/location/units leaves the old reading on
 /// screen until the next scheduled poll (>= 10 min), so clear it and ask for
-/// one poll now.
+/// one poll now. Turning weather off clears the reading without a poll.
 fn weather(ctx: &mut ReloadCtx<'_>, out: &mut ReloadOutcome) {
     let new = &ctx.new_cfg.weather;
     if crate::hydrate_weather::reload_needs_poll(&ctx.model.weather_cfg, new, ctx.locale.as_deref())
@@ -340,6 +340,12 @@ fn weather(ctx: &mut ReloadCtx<'_>, out: &mut ReloadOutcome) {
             cfg: new.clone(),
             locale: ctx.locale.clone(),
         });
+    } else if !new.is_active() && ctx.model.weather.is_some() {
+        // Turned off live: the widget and popup block are documented as
+        // absent when disabled, and no poll will ever replace the reading.
+        ctx.model.weather = None;
+        out.bars_dirty = true;
+        out.dirty |= crate::detail::retick_open(ctx.bar_detail, None);
     }
     ctx.model.weather_cfg = new.clone();
 }
@@ -741,6 +747,21 @@ mod tests {
         assert!(out.bars_dirty);
         assert!(fx.model.weather.is_none(), "stale reading cleared");
         assert_eq!(fx.model.weather_cfg.location, "Reykjavik");
+    }
+
+    #[test]
+    fn disabling_weather_live_clears_the_reading() {
+        let old = cfg("[weather]\nenabled = true\nlocation = \"Oslo\"\n");
+        let new = cfg("[weather]\nenabled = false\nlocation = \"Oslo\"\n");
+        let mut fx = Fixture::new(&old);
+        fx.model.weather = Some(snapshot());
+        let out = fx.reload(&old, &new);
+        assert!(out.weather_poll.is_none(), "a disabled feature never polls");
+        assert!(out.bars_dirty);
+        assert!(
+            fx.model.weather.is_none(),
+            "a disabled weather widget must not keep showing the last reading"
+        );
     }
 
     #[test]

@@ -809,7 +809,7 @@ fn refresh_repo_inner(
         // Overdue is re-derived (not diffed) each refresh; the store-side
         // emit-once (`put_notification_once`) keeps it to one row per
         // (issue, due date).
-        for (source_ref, msg) in overdue_notifications(&issues, &linked, thegn_core::util::now()) {
+        for (source_ref, msg) in overdue_notifications_now(&issues, &linked) {
             let msg = account_qualified(msg, &source_ref, &shared, &account);
             // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
             if matches!(
@@ -1054,6 +1054,17 @@ pub(crate) fn overdue_notifications(
         .collect()
 }
 
+/// `overdue_notifications` against the wall clock. `due_at_ms` is epoch
+/// milliseconds, so the clock must be too: comparing it against epoch
+/// *seconds* made every real due date look a thousand-fold in the future and
+/// overdue notices never fired.
+fn overdue_notifications_now(
+    issues: &[thegn_core::issue::Issue],
+    linked: &std::collections::HashSet<String>,
+) -> Vec<(String, String)> {
+    overdue_notifications(issues, linked, thegn_core::util::now_ms())
+}
+
 pub(crate) fn shared_issue_ids(
     per_account: &[(String, ProviderListResult)],
 ) -> std::collections::HashSet<String> {
@@ -1102,12 +1113,15 @@ pub(crate) fn populate_tracker(
     panel: &mut crate::panel::PanelData,
 ) {
     let cached = db.get_all_issue_cache(repo_key);
+    // Failures are recorded (and cleared) under the refreshing worktree's own
+    // path, not the shared repo cache key, so read them back the same way: a
+    // linked worktree's failed refresh must not read as "loading…" forever.
     let load = tracker_load(
         cached.as_ref().map(|rows| rows.len()).map_err(|_| ()),
         tracker_failures()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(repo_key)
+            .get(cwd.to_string_lossy().as_ref())
             .map(String::as_str),
     );
     panel.tracker_load = load;
@@ -1142,7 +1156,7 @@ mod tests {
     use super::{
         BusyRetry, MAX_REPORT_ENTRY_CHARS, RefreshCoalescer, RefreshGuard, account_qualified,
         format_refresh_report, issue_refresh_key, move_on_merge_failure_message,
-        overdue_notifications, partial_cache_entry, populate_tracker,
+        overdue_notifications, overdue_notifications_now, partial_cache_entry, populate_tracker,
         prepare_tracker_toast_message, record_tracker_failure, safe_report_text, shared_issue_ids,
         tracker_failures, tracker_load,
     };
@@ -1751,6 +1765,57 @@ mod tests {
             tracker_load(Ok(0), Some(&message)),
             DocLoad::Failed("could not open issue cache".into())
         );
+    }
+
+    #[test]
+    fn linked_worktree_tracker_failure_reaches_its_panel() {
+        use crate::panel::gitui::DocLoad;
+        use std::path::Path;
+
+        // The refresh records failures under the worktree it ran in, while
+        // the panel reads the repo-wide cache key; a linked worktree's empty
+        // cache must still surface the error, not "loading…".
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let worktree = Path::new("/repo-linked-failure-test/worktree-a");
+        record_tracker_failure(worktree, "tracker token rejected", None);
+        let mut panel = crate::panel::PanelData::default();
+        populate_tracker(
+            &db,
+            "/repo-linked-failure-test/root",
+            worktree,
+            &thegn_core::config::Config::default(),
+            &mut panel,
+        );
+        tracker_failures()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&worktree.to_string_lossy().into_owned());
+        assert_eq!(
+            panel.tracker_load,
+            DocLoad::Failed("tracker token rejected".into())
+        );
+    }
+
+    #[test]
+    fn overdue_check_uses_the_millisecond_clock() {
+        use std::collections::HashSet;
+        use thegn_core::issue::Issue;
+
+        // Due one hour ago, in epoch milliseconds like every provider writes.
+        let issues = [Issue {
+            id: "linear:ENG-9".into(),
+            number: "ENG-9".into(),
+            due_at_ms: Some(thegn_core::util::now_ms() - 3_600_000),
+            ..Default::default()
+        }];
+        let linked = HashSet::from(["linear:ENG-9".to_owned()]);
+        let rows = overdue_notifications_now(&issues, &linked);
+        assert_eq!(
+            rows.len(),
+            1,
+            "an issue past due must be reported: {rows:?}"
+        );
+        assert_eq!(rows[0].0, "linear:ENG-9");
     }
 
     #[test]
