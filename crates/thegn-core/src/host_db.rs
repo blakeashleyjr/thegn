@@ -301,8 +301,8 @@ impl HostStore for Db {
         Ok(())
     }
 
-    /// Remove a host row + its inventory + events (the `host rm-cache` /
-    /// remove action; on-host artifacts are the caller's job).
+    /// Remove a host row + its inventory + events (the `host rm` action;
+    /// on-host artifacts are the caller's job).
     fn host_delete(&self, id: &HostId) -> Result<()> {
         self.conn().execute(
             "DELETE FROM host_inventory WHERE host_id=?1",
@@ -318,32 +318,34 @@ impl HostStore for Db {
     }
 
     fn host_forget_state(&self, id: &HostId, now: i64) -> Result<()> {
-        let tx = self.conn().unchecked_transaction()?;
-        let definition: Option<(String, String, Option<String>)> = tx
-            .query_row(
-                "SELECT name, reach_kind, config_json FROM hosts WHERE host_id=?1",
+        self.transaction_immediate(|db| {
+            let definition: Option<(String, String, Option<String>)> = db
+                .conn()
+                .query_row(
+                    "SELECT name, reach_kind, config_json FROM hosts WHERE host_id=?1",
+                    params![id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            db.conn().execute(
+                "DELETE FROM host_inventory WHERE host_id=?1",
                 params![id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        tx.execute(
-            "DELETE FROM host_inventory WHERE host_id=?1",
-            params![id.as_str()],
-        )?;
-        tx.execute(
-            "DELETE FROM host_events WHERE host_id=?1",
-            params![id.as_str()],
-        )?;
-        tx.execute("DELETE FROM hosts WHERE host_id=?1", params![id.as_str()])?;
-        if let Some((name, reach_kind, Some(config_json))) = definition {
-            tx.execute(
-                "INSERT INTO hosts (host_id, name, reach_kind, state, config_json, updated_at)
-                 VALUES (?1, ?2, ?3, 'unknown', ?4, ?5)",
-                params![id.as_str(), name, reach_kind, config_json, now],
             )?;
-        }
-        tx.commit()?;
-        Ok(())
+            db.conn().execute(
+                "DELETE FROM host_events WHERE host_id=?1",
+                params![id.as_str()],
+            )?;
+            db.conn()
+                .execute("DELETE FROM hosts WHERE host_id=?1", params![id.as_str()])?;
+            if let Some((name, reach_kind, Some(config_json))) = definition {
+                db.conn().execute(
+                    "INSERT INTO hosts (host_id, name, reach_kind, state, config_json, updated_at)
+                     VALUES (?1, ?2, ?3, 'unknown', ?4, ?5)",
+                    params![id.as_str(), name, reach_kind, config_json, now],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// Persist a USER-ADDED host definition (the in-TUI / CLI "add host"
@@ -707,6 +709,43 @@ mod tests {
         assert!(!matches!(row.state, HostState::Ready));
         assert!(db.host_events_recent(&defined, 8).unwrap().is_empty());
         assert!(db.host_get(&bare).unwrap().is_none());
+    }
+
+    #[test]
+    fn host_forget_state_waits_for_a_competing_writer_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.db");
+        let db = Db::open_at(&path).unwrap();
+        let writer = Db::open_at(&path).unwrap();
+        let defined = HostId::named("build-host-1");
+        db.put_host_def("build-host-1", &ssh_host("me@build-host-1", 22), 1)
+            .unwrap();
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_thread = std::thread::spawn(move || {
+            writer
+                .transaction_immediate(|_| {
+                    locked_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        locked_rx.recv().unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            release_tx.send(()).unwrap();
+        });
+
+        db.host_forget_state(&defined, 9).unwrap();
+        writer_thread.join().unwrap();
+        releaser.join().unwrap();
+        assert_eq!(db.host_defs().unwrap().len(), 1);
+        assert!(!matches!(
+            db.host_get(&defined).unwrap().unwrap().state,
+            HostState::Ready
+        ));
     }
 
     #[test]

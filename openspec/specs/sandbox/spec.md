@@ -1093,6 +1093,12 @@ retryable). Retrying a failed host resumes from the failed step.
 - **THEN** each step prints progress (including transfer bytes) and the exit
   code distinguishes ready, fatal, and retryable outcomes
 
+#### Scenario: Resetting provisioning cache preserves the host definition
+
+- **WHEN** `thegn host rm-cache <name>` resets a provisioned DB-backed host
+- **THEN** its cached state, inventory, and events are cleared while the stored
+  host definition remains available for the next probe and provision
+
 ### Requirement: Hosts are addable without editing configuration
 
 thegn SHALL let a user add a host by typing its target (`user@host[:port]`

@@ -756,10 +756,10 @@ fn check_tailnet_node_identity(
             && existing.tailnet_node_id.as_deref() != Some(node_id)
     });
     if config_has_conflict || db_has_conflict {
-        anyhow::bail!(
+        return Err(crate::public_refusal(format!(
             "tailnet host {fqdn:?} is already pinned to a different node id; choose a new authority \
              after reviewing the machine identity"
-        );
+        )));
     }
     Ok(())
 }
@@ -840,14 +840,14 @@ mod tests {
             thegn_core::host_config::parse_host_target("build-host-1.example", None).unwrap();
         existing.tailnet_node_id = Some("node:original".into());
         let definitions = vec![("build-host-1".into(), existing)];
-        let message = check_tailnet_node_identity(
+        let error = check_tailnet_node_identity(
             &Config::default(),
             "build-host-1.example",
             "node:replacement",
             &definitions,
         )
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+        let message = crate::user_error_message(&error);
         assert!(
             message.contains("\"build-host-1.example\""),
             "the refusal must interpolate the FQDN: {message}"

@@ -407,8 +407,8 @@ pub(crate) fn intercept_menu_choice(
             let name = arg.strip_prefix("host:").unwrap_or(arg);
             Some(format!("host {name}: install grant recorded"))
         }
-        // The panel's rm-cache confirm: drop the row + inventory + events; the
-        // next use re-probes and re-provisions from scratch.
+        // The panel's rm-cache confirm: reset provisioning state and retain the
+        // stored host definition; the next use re-probes and re-provisions.
         MenuChoice::Confirm {
             tag: "host-rm",
             arg,

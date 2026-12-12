@@ -327,7 +327,8 @@ pub(crate) fn no_tracker_message(skipped: &[String]) -> String {
 /// dropping it could leave an empty filter, which lists every status.
 fn parse_tracker_statuses(s: &str) -> Result<Vec<thegn_core::issue::IssueStatus>> {
     use thegn_core::issue::IssueStatus::{Backlog, Cancelled, Done, InProgress, Todo};
-    s.split(',')
+    let statuses = s
+        .split(',')
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .map(|p| match p {
@@ -336,11 +337,17 @@ fn parse_tracker_statuses(s: &str) -> Result<Vec<thegn_core::issue::IssueStatus>
             "in_progress" => Ok(InProgress),
             "done" => Ok(Done),
             "cancelled" => Ok(Cancelled),
-            other => Err(anyhow::anyhow!(
+            other => Err(crate::public_refusal(format!(
                 "unknown --status {other:?}; expected backlog, todo, in_progress, done or cancelled"
-            )),
+            ))),
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    if statuses.is_empty() {
+        return Err(crate::public_refusal(
+            "--status must name at least one status: backlog, todo, in_progress, done or cancelled",
+        ));
+    }
+    Ok(statuses)
 }
 
 /// Split `--labels` on commas, dropping blank entries (`"a,,b"`, `"a,"`).
@@ -579,6 +586,15 @@ mod repo_scope_tests {
             .to_string();
         assert!(error.contains("in-progress"), "{error}");
         assert!(parse_tracker_statuses("todo,bogus").is_err());
+        assert_eq!(
+            crate::user_error_message(&parse_tracker_statuses("in-progress").unwrap_err()),
+            "unknown --status \"in-progress\"; expected backlog, todo, in_progress, done or cancelled"
+        );
+        let blank = parse_tracker_statuses(" , \t,").unwrap_err();
+        assert_eq!(
+            crate::user_error_message(&blank),
+            "--status must name at least one status: backlog, todo, in_progress, done or cancelled"
+        );
     }
 
     #[test]

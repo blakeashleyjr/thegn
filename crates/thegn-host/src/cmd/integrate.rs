@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use thegn_core::config::Config;
 use thegn_core::db::Db;
 use thegn_core::outln;
+use thegn_core::util::sh_quote;
 
 pub(crate) fn gate_error_context(
     phase: Option<integrate::GatePhase>,
@@ -62,11 +63,15 @@ fn dropped_branch_tip(
 /// fold with `on_landed` lifecycle handling switched off.
 fn resume_hint(order: &str, used_into: bool, push_mode: bool, target: &str, from: &str) -> String {
     let into = if used_into && !push_mode {
-        format!(" --into {target}")
+        format!(" --into {}", sh_quote(target))
     } else {
         String::new()
     };
-    format!("Resume: thegn integrate --order {order}{into} --from {from}")
+    format!(
+        "Resume: thegn integrate --order {}{into} --from {}",
+        sh_quote(order),
+        sh_quote(from)
+    )
 }
 
 pub(crate) fn integration_outcome(
@@ -668,6 +673,10 @@ mod truth_surface_tests {
         assert_eq!(
             resume_hint("a,b", true, true, "main", "b"),
             "Resume: thegn integrate --order a,b --from b"
+        );
+        assert_eq!(
+            resume_hint("a, b", true, false, "stack; echo unsafe", "feature branch"),
+            "Resume: thegn integrate --order 'a, b' --into 'stack; echo unsafe' --from 'feature branch'"
         );
     }
 
