@@ -23,6 +23,12 @@ use thegn_core::usage;
 /// and the bound keeps the scan cheap — the same discipline as the token rollup.
 const MAX_SESSIONS: usize = 500;
 
+/// Cap on the transcript head read per session. The summary parsers only need
+/// the first user turn and the recorded cwd, which sit at the top of the file;
+/// a transcript body can run to hundreds of megabytes, so reading it whole
+/// would make the `MAX_SESSIONS` bound meaningless.
+const MAX_HEAD_BYTES: u64 = 256 * 1024;
+
 /// Narrow a discovery pass.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SessionFilter<'a> {
@@ -86,8 +92,7 @@ pub fn discover(
         };
         // A summary parse is best-effort — a session with an unreadable or
         // still-being-written head is listed with an empty summary, not dropped.
-        let summary = std::fs::read(&path)
-            .ok()
+        let summary = read_head(&path)
             .and_then(|bytes| h.parse_session_summary(&bytes))
             .unwrap_or_default();
         let worktree = summary.cwd.filter(|c| !c.is_empty());
@@ -116,6 +121,24 @@ pub fn discover(
     out
 }
 
+/// Read at most `MAX_HEAD_BYTES` from the start of a transcript, through a
+/// no-follow regular-file open so a FIFO, device or symlink planted in a store
+/// can neither block the scan nor redirect it. A cut that splits a UTF-8
+/// sequence is trimmed back to the last whole character, so the head stays
+/// parseable (the cut-off last line is simply not valid JSON and is skipped).
+fn read_head(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = thegn_core::fsperm::open_regular_file_nofollow(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_HEAD_BYTES).read_to_end(&mut bytes).ok()?;
+    if let Err(error) = std::str::from_utf8(&bytes)
+        && error.error_len().is_none()
+    {
+        bytes.truncate(error.valid_up_to());
+    }
+    Some(bytes)
+}
+
 /// Recursively collect a layout's transcript files (with mtimes) under `store`.
 /// Absent store is the normal case (a harness never launched here), not an error.
 fn collect_session_files(
@@ -133,6 +156,11 @@ fn collect_session_files(
             let Ok(ft) = entry.file_type() else { continue };
             if ft.is_dir() {
                 stack.push(path);
+                continue;
+            }
+            // Only regular files are transcripts; a FIFO named `*.jsonl` would
+            // block the read below and a symlink could point anywhere.
+            if !ft.is_file() {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -279,6 +307,84 @@ mod tests {
         assert_eq!(recs[0].worktree.as_deref(), Some("/srv/app"));
         assert_eq!(recs[0].summary, "Add a flag");
 
+        std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
+    }
+
+    const CLAUDE_HEAD: &str = concat!(
+        r#"{"type":"user","cwd":"/home/u/code/thegn","message":{"role":"user","content":"Fix the bug"}}"#,
+        "\n",
+    );
+
+    #[test]
+    fn a_non_utf8_byte_past_the_head_keeps_the_summary_and_worktree() {
+        // A long transcript whose body (past the head cap) holds one invalid
+        // UTF-8 byte: reading the whole file made the parser reject it, so the
+        // session lost its summary and cwd and fell out of a worktree filter.
+        let home = tmpdir("claude-tail");
+        let proj = home.join("projects").join("p");
+        std::fs::create_dir_all(&proj).unwrap();
+        let mut body = CLAUDE_HEAD.as_bytes().to_vec();
+        body.extend(std::iter::repeat_n(b'x', MAX_HEAD_BYTES as usize));
+        body.extend_from_slice(b"\n\xff\n");
+        std::fs::write(proj.join("tail-uuid.jsonl"), &body).unwrap();
+
+        let cfg = cfg_for("claude", &home);
+        let recs = discover(
+            &cfg,
+            &SessionFilter {
+                worktree: Some("/home/u/code/thegn"),
+                ..Default::default()
+            },
+            &HashSet::new(),
+        );
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].summary, "Fix the bug");
+        std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
+    }
+
+    #[test]
+    fn a_head_cut_inside_a_multibyte_character_stays_parseable() {
+        let home = tmpdir("claude-cut");
+        let path = home.join("cut.jsonl");
+        // Pad so the cap lands on the second byte of a two-byte `é`.
+        let mut body = CLAUDE_HEAD.as_bytes().to_vec();
+        let pad = MAX_HEAD_BYTES as usize - body.len() - 1;
+        body.extend(std::iter::repeat_n(b'x', pad));
+        body.extend("éé\n".as_bytes());
+        std::fs::write(&path, &body).unwrap();
+
+        let head = read_head(&path).unwrap();
+        assert_eq!(head.len(), MAX_HEAD_BYTES as usize - 1);
+        assert!(std::str::from_utf8(&head).is_ok());
+        let summary = thegn_core::harness::parse_claude_session_summary(&head).unwrap();
+        assert_eq!(summary.summary, "Fix the bug");
+        std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_the_store_neither_blocks_nor_lists() {
+        let home = tmpdir("claude-fifo");
+        let proj = home.join("projects").join("p");
+        std::fs::create_dir_all(&proj).unwrap();
+        let fifo = proj.join("fifo-uuid.jsonl");
+        match std::process::Command::new("mkfifo").arg(&fifo).status() {
+            Ok(status) if status.success() => {}
+            _ => return, // no mkfifo here: nothing to prove
+        }
+        std::fs::write(proj.join("real-uuid.jsonl"), CLAUDE_HEAD).unwrap();
+
+        let cfg = cfg_for("claude", &home);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(discover(&cfg, &SessionFilter::default(), &HashSet::new()))
+                .ok();
+        });
+        let recs = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("discovery blocked on a FIFO in the session store");
+        let ids: Vec<&str> = recs.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["real-uuid"], "{recs:?}");
         std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
     }
 

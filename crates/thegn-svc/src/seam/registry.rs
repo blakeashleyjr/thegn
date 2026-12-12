@@ -379,18 +379,11 @@ fn calendar_probes(cfg: &Config) -> Vec<ProbeReport> {
             }
             match a.provider {
                 CalendarProviderKind::None => ProbeReport::new("calendar", id, Availability::Ready),
-                CalendarProviderKind::Ics => {
-                    let ok = !a.path.trim().is_empty() && std::path::Path::new(&a.path).exists();
-                    ProbeReport::new(
-                        "calendar",
-                        id,
-                        if ok {
-                            Availability::Ready
-                        } else {
-                            Availability::Unavailable(format!("ics file not found: {}", a.path))
-                        },
-                    )
-                }
+                CalendarProviderKind::Ics => ProbeReport::new(
+                    "calendar",
+                    id,
+                    ics_availability(&a.path, &thegn_core::util::home()),
+                ),
                 CalendarProviderKind::IcsUrl | CalendarProviderKind::CalDav => {
                     ProbeReport::new("calendar", id, Availability::Ready)
                         .note("network provider; not probed offline")
@@ -413,6 +406,18 @@ fn calendar_probes(cfg: &Config) -> Vec<ProbeReport> {
             }
         })
         .collect()
+}
+
+/// An `ics` account's path as the backend reads it: a leading `~` expands
+/// against `home` (the backend's `expand_tilde`), so `path = "~/cal.ics"` is
+/// not reported missing while the calendar itself loads fine.
+fn ics_availability(path: &str, home: &std::path::Path) -> Availability {
+    let expanded = thegn_core::util::expand_tilde_in(path, home);
+    if !path.trim().is_empty() && std::path::Path::new(&expanded).exists() {
+        Availability::Ready
+    } else {
+        Availability::Unavailable(format!("ics file not found: {path}"))
+    }
 }
 
 /// The weather seam. Nothing is reported while `[weather] enabled = false` —
@@ -1002,6 +1007,17 @@ mod tests {
         let r = reports.iter().find(|r| r.seam == "weather").unwrap();
         assert_eq!(r.id, "open_meteo");
         assert!(matches!(&r.availability, Availability::Unavailable(w) if w.contains("reserved")));
+    }
+
+    #[test]
+    fn ics_probe_expands_a_leading_tilde_like_the_backend() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("cal.ics"), "BEGIN:VCALENDAR\n").unwrap();
+        assert!(ics_availability("~/cal.ics", home.path()).is_ready());
+        let abs = home.path().join("cal.ics").display().to_string();
+        assert!(ics_availability(&abs, home.path()).is_ready());
+        assert!(ics_availability("~/missing.ics", home.path()).is_unavailable());
+        assert!(ics_availability("  ", home.path()).is_unavailable());
     }
 
     #[test]
