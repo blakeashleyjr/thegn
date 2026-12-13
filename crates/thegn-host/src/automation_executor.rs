@@ -102,11 +102,17 @@ pub async fn execute(
                 .as_deref()
                 .context("merge.add requires event.worktree")?;
             let origin_json = serde_json::to_string(&origin)?;
-            with_merge_origin(worktree.to_string(), origin_json, async {
-                client().await?.merge_add(worktree).await?;
-                Ok(())
-            })
-            .await
+            let worktree = worktree.to_string();
+            // Keep the request and ancestry handoff alive if the runtime's
+            // outer timeout stops waiting for a late daemon reply.
+            let task = tokio::spawn(async move {
+                let dispatch_worktree = worktree.clone();
+                with_merge_origin(worktree, origin_json, async move {
+                    merge_add_and_reconcile(&dispatch_worktree).await
+                })
+                .await
+            });
+            task.await.context("merge.add task")?
         }
         "notify.push" => {
             let body = required(&action, "body")?;
@@ -135,32 +141,21 @@ pub async fn execute(
                 "configured tool {name:?} not found"
             );
             let client = client().await?;
-            let opened = client
-                .tools_run(&ToolRunRequest {
+            let request = ToolRunRequest {
                     name,
                     worktree: event.worktree.clone(),
                     automation_origin: Some(wire_origin),
-                })
-                .await?;
-            let session = opened.id.clone();
-            let outcome = wait_or_kill(
-                client.wait(&opened.id, serde_json::json!({"kind": "exited"}), None),
-                remaining(started, timeout_secs, std::time::Instant::now()),
-                || async {
-                    let _ = client.kill(&session).await;
-                },
-            )
-            .await
-            .map_err(|end| match end {
-                WaitEnd::TimedOut => anyhow::Error::new(ActionTimedOut(format!(
-                    "tools.run deadline {timeout_secs}s; session {} terminated",
-                    opened.id
-                ))),
-                WaitEnd::Failed(error) => error.context(format!(
-                    "tools.run wait failed; session {} terminated",
-                    opened.id
-                )),
-            })?;
+                };
+            let task = tokio::spawn(async move {
+                supervise_tools_run(
+                    client,
+                    request,
+                    timeout_secs,
+                    remaining(started, timeout_secs, std::time::Instant::now()),
+                )
+                .await
+            });
+            let outcome = task.await.context("tools.run supervisor task")??;
             anyhow::ensure!(
                 outcome.get("matched").and_then(serde_json::Value::as_bool) == Some(true),
                 "configured tool did not reach an exit outcome"
@@ -223,6 +218,65 @@ fn action_known(cap: &str) -> bool {
 enum WaitEnd {
     TimedOut,
     Failed(anyhow::Error),
+    CleanupFailed { end: Box<WaitEnd>, error: anyhow::Error },
+}
+
+async fn supervise_tools_run(
+    client: ControlClient,
+    request: ToolRunRequest,
+    timeout_secs: u64,
+    limit: std::time::Duration,
+) -> Result<serde_json::Value> {
+    let killer = client.clone();
+    let (opened, outcome) = launch_then_wait(
+        || client.tools_run(&request),
+        |opened| client.wait(&opened.id, serde_json::json!({"kind": "exited"}), None),
+        |opened| killer.kill(&opened.id),
+        limit,
+    )
+    .await
+    .map_err(|error| error.context("launching tools.run session"))?;
+    let outcome = outcome.map_err(|end| match end {
+        WaitEnd::TimedOut => anyhow::Error::new(ActionTimedOut(format!(
+            "tools.run deadline {timeout_secs}s; session cleanup completed"
+        ))),
+        WaitEnd::Failed(error) => error.context("tools.run wait failed; session cleanup completed"),
+        WaitEnd::CleanupFailed { end, error } => {
+            anyhow::anyhow!("tools.run session cleanup failed after {end:?}: {error:#}")
+        }
+    })
+    .map_err(|error| error.context(format!("tools.run session {}", opened.id)))?;
+    Ok(outcome)
+}
+
+async fn merge_add_and_reconcile(worktree: &str) -> Result<()> {
+    match client().await?.merge_add(worktree).await {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let key = worktree.to_string();
+            let accepted = tokio::task::spawn_blocking(move || -> Result<bool> {
+                use thegn_core::store::WorktreeAuxStore;
+                let db = thegn_core::db::Db::open()?;
+                Ok(db
+                    .list_merge_queue()?
+                    .iter()
+                    .any(|entry| entry.worktree == key))
+            })
+            .await
+            .context("checking merge queue after a missing enqueue reply")??;
+            if accepted {
+                tracing::warn!(
+                    target: "thegn::automation",
+                    %worktree,
+                    %error,
+                    "merge.add reply failed but its queue entry is present; preserving ancestry"
+                );
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 /// Time left before the action's own deadline, `timeout_secs` after
@@ -246,15 +300,43 @@ async fn wait_or_kill<T, W, K, KF>(
 where
     W: std::future::Future<Output = Result<T>>,
     K: FnOnce() -> KF,
-    KF: std::future::Future<Output = ()>,
+    KF: std::future::Future<Output = Result<()>>,
 {
     let end = match tokio::time::timeout(limit, wait).await {
         Ok(Ok(value)) => return Ok(value),
         Ok(Err(error)) => WaitEnd::Failed(error),
         Err(_) => WaitEnd::TimedOut,
     };
-    kill().await;
+    if let Err(error) = kill().await {
+        return Err(WaitEnd::CleanupFailed {
+            end: Box::new(end),
+            error,
+        });
+    }
     Err(end)
+}
+
+/// Keep a launched session ID in the supervising task before waiting. When
+/// the caller drops this task's join handle, the task continues through wait
+/// and cleanup, including a launch reply that arrives after the caller's
+/// outer timeout.
+async fn launch_then_wait<I, O, L, LF, W, WF, K, KF>(
+    launch: L,
+    wait: W,
+    kill: K,
+    limit: std::time::Duration,
+) -> Result<(I, std::result::Result<O, WaitEnd>)>
+where
+    LF: std::future::Future<Output = Result<I>>,
+    L: FnOnce() -> LF,
+    W: FnOnce(&I) -> WF,
+    WF: std::future::Future<Output = Result<O>>,
+    K: FnOnce(&I) -> KF,
+    KF: std::future::Future<Output = Result<()>>,
+{
+    let session = launch().await?;
+    let outcome = wait_or_kill(wait(&session), limit, || kill(&session)).await;
+    Ok((session, outcome))
 }
 
 const MERGE_ORIGIN_SCOPE: &str = "automation_merge_origin";
@@ -355,9 +437,7 @@ fn clear_merge_origin_if(worktree: &str, origin_json: &str) {
     let result = (|| -> Result<()> {
         use thegn_core::store::WorkspaceStore;
         let db = thegn_core::db::Db::open()?;
-        if db.get_ui_state(MERGE_ORIGIN_SCOPE, worktree)?.as_deref() == Some(origin_json) {
-            db.del_ui_state(MERGE_ORIGIN_SCOPE, worktree)?;
-        }
+        db.del_ui_state_if(MERGE_ORIGIN_SCOPE, worktree, origin_json)?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -430,6 +510,7 @@ mod tests {
         let kills = AtomicUsize::new(0);
         let kill = || async {
             kills.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         };
         let failed = wait_or_kill(
             async { Err::<(), _>(anyhow::anyhow!("socket closed")) },
@@ -449,9 +530,55 @@ mod tests {
         assert!(matches!(timed_out, Err(WaitEnd::TimedOut)));
         assert_eq!(kills.load(Ordering::SeqCst), 2);
 
+        let failed_cleanup = wait_or_kill(
+            std::future::pending::<Result<()>>(),
+            std::time::Duration::ZERO,
+            || async { Err(anyhow::anyhow!("kill transport failed")) },
+        )
+        .await;
+        assert!(matches!(
+            failed_cleanup,
+            Err(WaitEnd::CleanupFailed { error, .. }) if error.to_string().contains("kill transport failed")
+        ));
+
         let ok = wait_or_kill(async { Ok(7) }, std::time::Duration::from_secs(5), kill).await;
         assert_eq!(ok.unwrap(), 7);
         assert_eq!(kills.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn delayed_launch_reply_stays_owned_after_outer_waiter_times_out() {
+        use tokio::sync::oneshot;
+        let (started_tx, started_rx) = oneshot::channel();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let (killed_tx, killed_rx) = oneshot::channel();
+        let mut task = tokio::spawn(launch_then_wait(
+            || async move {
+                assert!(started_tx.send(()).is_ok());
+                reply_rx.await.map_err(anyhow::Error::from)?;
+                Ok::<_, anyhow::Error>("session-7".to_string())
+            },
+            |_session| std::future::pending::<Result<()>>(),
+            move |session| {
+                let id = session.clone();
+                async move {
+                    assert_eq!(id, "session-7");
+                    assert!(killed_tx.send(()).is_ok());
+                    Ok(())
+                }
+            },
+            std::time::Duration::ZERO,
+        ));
+        started_rx.await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), &mut task)
+            .await
+            .is_err());
+        drop(task);
+        assert!(reply_tx.send(()).is_ok());
+        tokio::time::timeout(std::time::Duration::from_secs(1), killed_rx)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     fn stored_origin(worktree: &str) -> Option<String> {
@@ -463,15 +590,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merge_origin_is_cleared_when_the_outer_timeout_drops_the_dispatch() {
+    async fn merge_origin_is_cleared_when_cancelled_after_the_origin_write() {
         let _state = crate::testenv::IsolatedState::new();
         drop(thegn_core::db::Db::open().unwrap());
-        let dropped = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            with_merge_origin("/wt/a".into(), "{\"run\":1}".into(), std::future::pending()),
-        )
-        .await;
-        assert!(dropped.is_err());
+        let (written_tx, written_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(with_merge_origin(
+            "/wt/a".into(),
+            "{\"run\":1}".into(),
+            async move {
+                assert!(written_tx.send(()).is_ok());
+                std::future::pending().await
+            },
+        ));
+        written_rx.await.unwrap();
+        task.abort();
         let mut cleared = false;
         for _ in 0..200 {
             if stored_origin("/wt/a").is_none() {
@@ -508,6 +640,60 @@ mod tests {
         assert!(cleared);
     }
 
+    #[tokio::test]
+    async fn late_merge_reply_preserves_accepted_ancestry_and_clears_rejection() {
+        let _state = crate::testenv::IsolatedState::new();
+        drop(thegn_core::db::Db::open().unwrap());
+
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let (accepted_reply_tx, accepted_reply_rx) = tokio::sync::oneshot::channel();
+        let accepted = tokio::spawn(with_merge_origin(
+            "/wt/accepted".into(),
+            "{\"run\":5}".into(),
+            async move {
+                assert!(accepted_tx.send(()).is_ok());
+                accepted_reply_rx.await.map_err(anyhow::Error::from)?;
+                Ok(())
+            },
+        ));
+        accepted_rx.await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), accepted)
+            .await
+            .is_err());
+        assert!(accepted_reply_tx.send(()).is_ok());
+        for _ in 0..100 {
+            if stored_origin("/wt/accepted").as_deref() == Some("{\"run\":5}") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(stored_origin("/wt/accepted").as_deref(), Some("{\"run\":5}"));
+
+        let (rejected_tx, rejected_rx) = tokio::sync::oneshot::channel();
+        let (rejected_reply_tx, rejected_reply_rx) = tokio::sync::oneshot::channel();
+        let rejected = tokio::spawn(with_merge_origin(
+            "/wt/rejected".into(),
+            "{\"run\":6}".into(),
+            async move {
+                assert!(rejected_tx.send(()).is_ok());
+                rejected_reply_rx.await.map_err(anyhow::Error::from)?;
+                Err(anyhow::anyhow!("daemon rejected enqueue"))
+            },
+        ));
+        rejected_rx.await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), rejected)
+            .await
+            .is_err());
+        assert!(rejected_reply_tx.send(()).is_ok());
+        for _ in 0..100 {
+            if stored_origin("/wt/rejected").is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(stored_origin("/wt/rejected").is_none());
+    }
+
     #[test]
     fn merge_origin_cleanup_spares_a_newer_origin() {
         use thegn_core::store::WorkspaceStore;
@@ -515,6 +701,8 @@ mod tests {
         let db = thegn_core::db::Db::open().unwrap();
         db.set_ui_state(MERGE_ORIGIN_SCOPE, "/wt/b", "newer")
             .unwrap();
+        clear_merge_origin_if("/wt/b", "older");
+        assert_eq!(stored_origin("/wt/b").as_deref(), Some("newer"));
         drop(MergeOriginGuard {
             handoff: Some(Arc::new(std::sync::Mutex::new(Handoff {
                 worktree: "/wt/b".into(),
@@ -527,18 +715,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merge_origin_is_cleared_when_cancelled_during_its_write() {
+    async fn merge_origin_is_cleared_when_cancelled_after_its_write() {
         let _state = crate::testenv::IsolatedState::new();
         drop(thegn_core::db::Db::open().unwrap());
-        // A zero timeout drops the future right after its first poll, while
-        // the blocking origin write is still in flight.
-        let dropped = tokio::time::timeout(
-            std::time::Duration::ZERO,
-            with_merge_origin("/wt/c".into(), "{\"run\":4}".into(), async { Ok(()) }),
-        )
-        .await;
-        assert!(dropped.is_err());
-        // Let the in-flight write (and its own cleanup) land.
+        // Synchronize on the dispatch future, which can only be polled after
+        // the origin write has completed.
+        let (written_tx, written_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(with_merge_origin(
+            "/wt/c".into(),
+            "{\"run\":4}".into(),
+            async move {
+                assert!(written_tx.send(()).is_ok());
+                std::future::pending().await
+            },
+        ));
+        written_rx.await.unwrap();
+        task.abort();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let mut cleared = false;
         for _ in 0..200 {

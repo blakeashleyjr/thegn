@@ -70,6 +70,15 @@ origin-tagged `automation_failed` notification.
 - **THEN** it continues without waiting and a `queue_overflow` audit outcome is
   persisted best-effort
 
+#### Scenario: Approved proposals consume spawn capacity atomically
+
+- **WHEN** an owner approves a stored `propose` pipeline start
+- **THEN** the approval consumes one `pipeline.start` spawn slot at `review`
+  autonomy in the same transaction that claims the proposal and inserts its
+  audit row
+- **AND** competing approvals and runtime admissions share one serialized
+  budget boundary, so they cannot reserve the same final slot
+
 ### Requirement: Current inspection and pure-test surfaces are cataloged
 
 `automations.list` SHALL report trusted rules, active/inert state, action, and
