@@ -120,7 +120,11 @@ executing (`--yes` for non-interactive use); volumes whose role labels mark
 persistent user state SHALL be skipped and named in the listing. With
 `--host <name>`, the same ownership-filtered prune SHALL execute on the
 provisioned host over its existing control channel with bounded timeouts.
-Cleanup MUST only ever run when explicitly invoked (or the specced startup
+A prune MUST report a resource as removed only when its removal command
+exited zero; resources the runtime refused SHALL be named and the command
+SHALL exit non-zero. A listing that fails (transport error or non-zero exit)
+for a requested kind MUST fail the prune with the runtime's error rather than
+read as "nothing to remove". Cleanup MUST only ever run when explicitly invoked (or the specced startup
 sweep) — never on a background schedule.
 
 #### Scenario: On-demand GC removes an orphan
@@ -140,6 +144,19 @@ sweep) — never on a background schedule.
 - **WHEN** the user runs `thegn sandbox prune --host build1 --yes`
 - **THEN** only `thegn.managed`-labelled resources on that host are removed,
   via the host control channel
+
+#### Scenario: A refused removal is not reported as removed
+
+- **WHEN** the user runs `thegn sandbox prune --yes` and the runtime refuses
+  to remove an image (for example, one still in use)
+- **THEN** that image is listed as failed, is not counted in the removed
+  totals or reclaimed size, and the command exits non-zero
+
+#### Scenario: An unreachable host is not "nothing to remove"
+
+- **WHEN** the user runs `thegn sandbox prune --host build1` and a requested
+  listing fails on that host
+- **THEN** the prune fails with the host's error and exits non-zero
 
 ### Requirement: Container management projects three scoped catalog rows
 

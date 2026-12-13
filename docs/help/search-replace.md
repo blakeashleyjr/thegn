@@ -70,3 +70,8 @@ thegn search '<ast-pattern>' --structural --lang rust --replace '<rw>' --apply
 ```
 
 `search.query` needs the read scope; `search.replace` needs write.
+
+When more matches exist than `--max` (default `[search] max_results`) allows,
+the output is marked `(truncated)` and `--apply` is refused rather than
+replacing only the first matches — re-run with `--max 0` (no cap) or a larger
+`--max` to replace every match.

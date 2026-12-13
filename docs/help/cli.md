@@ -275,6 +275,8 @@ Remote calendar account tokens appear in `thegn secret list` and `audit` as
 `calendar.accounts[<name>].token`. `thegn secret migrate` moves a literal token
 to a 0600 file reference and rewrites only that account's token; an account
 defined in another config layer is skipped with a message to move it by hand.
+Issue-account tokens (`issues.issue_accounts[<name>].token`) follow the same
+rule.
 
 ### Tailing the event feed
 

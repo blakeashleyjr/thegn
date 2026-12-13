@@ -2011,6 +2011,8 @@ fn repos_recents_order_by_seq() {
     let recents = db.recent_repos(10).unwrap();
     assert_eq!(recents, vec!["/a".to_string(), "/b".to_string()]);
     assert!(db.recent_repos(1).unwrap().len() == 1);
+    // A negative limit is not SQLite's "unlimited" (THE-3308).
+    assert!(db.recent_repos(-1).unwrap().is_empty());
     assert!(db.is_known_repo("/a").unwrap());
     assert!(!db.is_known_repo("/nope").unwrap());
     assert!(db.known_repos().unwrap().contains(&"/b".to_string()));
@@ -7030,4 +7032,20 @@ fn is_transient_lock_classifies_busy_and_locked() {
     assert!(!is_transient_lock(&io));
     assert!(!is_transient_lock(&anyhow::anyhow!("disk I/O error")));
     assert!(is_transient_lock(&busy.context("wrapped read")));
+}
+
+#[test]
+fn recent_repos_propagates_row_errors() {
+    // A non-text path (a BLOB) cannot decode as a String: the error surfaces
+    // instead of the row being silently dropped (THE-3308).
+    let db = db();
+    db.touch_repo("/a", "a").unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO repos(path,name,first_seen,last_opened,open_count,seq) \
+             VALUES(X'FF','bad',0,0,1,99)",
+            [],
+        )
+        .unwrap();
+    assert!(db.recent_repos(10).is_err());
 }
