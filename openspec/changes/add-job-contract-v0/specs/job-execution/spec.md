@@ -141,7 +141,7 @@ The authority SHALL require an exact worker, run and epoch match in the committi
 
 ### Requirement: SQLite command authority
 
-The local command authority SHALL admit one logical invocation per submit key, reject a changed request under that key, issue bounded claims with monotonically increasing epochs, and serialize heartbeat, release, cancellation and publication against the current attempt. Only the current unexpired worker and epoch may release an attempt; a successful release makes the logical command eligible for another claim. A failed attempt MAY be retried only by its current live worker, with the attempt retained and the next claim delayed until its persisted backoff deadline. Cancellation of a queued or leased run SHALL close its active attempt; completed and cancelled runs SHALL remain terminal. The authority SHALL retain physical attempt rows and retry deadlines across reopen, commit the receipt and completion outbox event atomically, expose pending work to restart scans, and hold an attempt whose external effect has an unknown outcome.
+The local command authority SHALL admit one logical invocation per submit key, reject a changed request under that key, issue bounded claims with monotonically increasing epochs, and serialize heartbeat, release, cancellation and publication against the current attempt. Only the current unexpired worker and epoch may release an attempt; a successful release makes the logical command eligible for another claim. A failed attempt MAY be retried only by its current live worker, with the attempt retained and the next claim delayed until its persisted backoff deadline. Cancellation of a queued or leased run SHALL close its active attempt; completed and cancelled runs SHALL remain terminal. The authority SHALL retain physical attempt rows and retry deadlines across reopen, commit the receipt and completion outbox event atomically, expose pending work to restart scans, and hold an attempt whose external effect has an unknown outcome. During an expiry sweep, a queued command at or past its deadline SHALL enter the terminal `timed_out` state and produce one `timed_out` outbox event in the same transaction, whether it was never claimed or returned to the queue by release or lease expiry. Acknowledging an outbox id the authority never issued SHALL fail as invalid; re-acknowledging a delivered event SHALL succeed.
 
 #### Scenario: Admission replay after deadline
 
@@ -177,6 +177,16 @@ The local command authority SHALL admit one logical invocation per submit key, r
 
 - **WHEN** a worker releases its live attempt, or a different worker or stale epoch attempts the release
 - **THEN** the live attempt is returned to the queue only for its current worker and epoch, and other releases are refused
+
+#### Scenario: Queued command passes its deadline
+
+- **WHEN** a queued command's deadline passes before any worker claims it, or after its lease expired or was released
+- **THEN** the next claim, reap or wake scan marks it `timed_out`, emits one `timed_out` outbox event, and never offers it for claim again
+
+#### Scenario: Unknown outbox acknowledgement
+
+- **WHEN** a consumer acknowledges an outbox id that does not exist
+- **THEN** the queue returns an invalid-request error and changes nothing
 
 #### Scenario: Lease time is checked after writer-lock acquisition
 
