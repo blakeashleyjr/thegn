@@ -16,6 +16,7 @@
 
 use super::{GitBackend, gpg_args, run_status, run_w};
 use anyhow::{Context, Result, anyhow, bail};
+use std::io::Read;
 use std::time::Duration;
 use thegn_core::git_operand as op;
 use thegn_core::rebase_todo::{
@@ -41,6 +42,7 @@ const APPLY_BACKEND_MARKERS: [&str; 3] = [
     "rebase-apply/rebasing",
     "rebase-apply/applying",
 ];
+const PENDING_TODO_READ_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Resolve and read the local live todo without following a final-component
 /// symlink. A missing path is distinct from an unreadable or non-regular one.
@@ -101,8 +103,10 @@ fn replace_local_pending_todo(path: &std::path::Path, expected: &[u8], bytes: &[
 }
 
 /// Re-read an already-resolved local todo path without following links.
-fn read_local_pending_todo_for_path(path: &std::path::Path) -> Result<Option<Vec<u8>>> {
-    let mut file = match thegn_core::fsperm::open_regular_file_nofollow(path) {
+pub(super) fn read_local_pending_todo_for_path(
+    path: &std::path::Path,
+) -> Result<Option<Vec<u8>>> {
+    let file = match thegn_core::fsperm::open_regular_file_nofollow(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             match std::fs::symlink_metadata(path) {
@@ -120,7 +124,12 @@ fn read_local_pending_todo_for_path(path: &std::path::Path) -> Result<Option<Vec
         Err(error) => return Err(error).context("open live rebase todo without following links"),
     };
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut bytes).context("read live rebase todo")?;
+    file.take(PENDING_TODO_READ_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .context("read live rebase todo")?;
+    if bytes.len() > PENDING_TODO_READ_LIMIT {
+        bail!("live rebase todo exceeds the {PENDING_TODO_READ_LIMIT}-byte read limit");
+    }
     Ok(Some(bytes))
 }
 
@@ -646,18 +655,30 @@ pub trait RebaseOps: GitBackend {
         classify(loc, run_w(loc, &[("GIT_EDITOR", ":")], &args))
     }
 
+    /// Continue a paused rebase. A patch that `move_patch_to_index` parked
+    /// for this rebase lands in the index once it completes.
     fn rebase_continue(&self, loc: &GitLoc) -> Result<RebaseOutcome> {
-        classify(
-            loc,
-            run_w(loc, &[("GIT_EDITOR", ":")], &["rebase", "--continue"]),
-        )
+        super::patch::with_mutation_txn(loc, &["rebase", "--continue"], || {
+            let pending = super::patch::read_pending_patch(loc)?;
+            let outcome = classify(
+                loc,
+                run_w(loc, &[("GIT_EDITOR", ":")], &["rebase", "--continue"]),
+            )?;
+            super::patch::finish_pending_patch(loc, pending, outcome)
+        })
     }
 
+    /// Skip the stopped commit; like [`RebaseOps::rebase_continue`], a parked
+    /// moved patch lands in the index once the rebase completes.
     fn rebase_skip(&self, loc: &GitLoc) -> Result<RebaseOutcome> {
-        classify(
-            loc,
-            run_w(loc, &[("GIT_EDITOR", ":")], &["rebase", "--skip"]),
-        )
+        super::patch::with_mutation_txn(loc, &["rebase", "--skip"], || {
+            let pending = super::patch::read_pending_patch(loc)?;
+            let outcome = classify(
+                loc,
+                run_w(loc, &[("GIT_EDITOR", ":")], &["rebase", "--skip"]),
+            )?;
+            super::patch::finish_pending_patch(loc, pending, outcome)
+        })
     }
 
     fn rebase_abort(&self, loc: &GitLoc) -> Result<()> {

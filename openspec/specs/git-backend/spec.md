@@ -301,3 +301,41 @@ execute the configured `gpg.program` or display verifier text.
   signature is opened in the detail view
 - **THEN** the detail read returns commit metadata without invoking the
   repository's configured signer or including verifier output
+
+### Requirement: Custom-patch rewrites never drop the selected lines
+
+Removing, splitting or moving a custom patch around an `edit` rebase stop
+SHALL keep the selected lines somewhere recoverable. A patch that covers the
+commit's whole diff SHALL drop the commit on remove and leave the commit
+unchanged on split, rather than failing an empty amend. A whole root commit
+SHALL be dropped when removed, including when it is the repository's only
+commit; splitting a whole root commit SHALL leave it unchanged. A whole-commit
+probe SHALL compare the complete index tree, including gitlinks, with the
+parent tree (or the empty tree for a root commit). When moving a patch to the
+index stops on a later conflict, the patch SHALL be parked inside the rebase's
+sequencer state and re-applied to the index when thegn's continue or skip
+completes the rebase; an abort discards it with the sequencer state, leaving
+the original commit intact. The stopped-operation message SHALL say that a
+patch has not yet moved to the index and direct users continuing Git outside
+thegn to recover it with `z`.
+
+#### Scenario: Move to index survives a replay conflict
+
+- **WHEN** moving a patch to the index stops because a later commit conflicts
+- **AND** the user resolves the conflict and continues in thegn
+- **THEN** the rebase completes and the selected lines are staged in the index
+
+#### Scenario: Whole-commit removal drops the commit
+
+- **WHEN** every changed line of a commit is selected and removed
+- **THEN** the commit is dropped and later commits replay on its parent
+
+#### Scenario: Whole-root removal drops the root
+
+- **WHEN** every changed line in a root commit is selected and removed
+- **THEN** the root commit is dropped, including when it is the only commit
+
+#### Scenario: Mixed text and gitlink commit is not mistaken for whole text
+
+- **WHEN** selected text is removed from a commit that also updates a gitlink
+- **THEN** the gitlink remains in the rewritten commit and no change remains staged
