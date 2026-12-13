@@ -140,7 +140,18 @@ pub(crate) fn commit_in(
         // captures no output, so a huge rewrite cannot hit the stdout cap.
         // Dirty submodule contents are ignored: `add -A` cannot stage them,
         // so they are never a hook rewrite.
-        let rewritten = match git(worktree, &["diff", "--quiet", "--ignore-submodules=dirty"]) {
+        // Configured diff helpers and text converters must not decide whether
+        // Git's worktree comparison found a rewrite.
+        let rewritten = match git(
+            worktree,
+            &[
+                "diff",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=dirty",
+            ],
+        ) {
             GitOutcome::Exit { code: Some(1), .. } => true,
             o if o.is_success() => false,
             outcome => bail!("git diff --quiet: {outcome}"),
@@ -271,6 +282,31 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_commit_retries_when_configured_external_diff_hides_rewrite() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (dir, root) = repo();
+        let helper = dir.path().join("diff-helper");
+        std::fs::write(&helper, "#!/bin/sh\nexit 0\n").unwrap();
+        crate::managed_tool::make_executable(&helper).unwrap();
+        sh_git(&root, &["config", "diff.external", helper.to_str().unwrap()]);
+        sh_git(&root, &["config", "diff.trustExitCode", "true"]);
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nif [ ! -f .git/hook-ran ]; then\n  touch .git/hook-ran\n  echo formatted >> a.txt\n  exit 1\nfi\nexit 0\n",
+        )
+        .unwrap();
+        crate::managed_tool::make_executable(&hook).unwrap();
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+        let m = msg(dir.path(), "feat: external diff rewrite\n");
+
+        let out = commit_in(&root, &m, &[]).unwrap();
+
+        assert!(out.committed && out.retried, "{out:?}");
+        assert!(sh_git(&root, &["status", "--porcelain"]).trim().is_empty());
+    }
+
+    #[test]
     fn dispatch_commit_second_failure_surfaces() {
         let _state = crate::testenv::IsolatedState::new();
         let (dir, root) = repo();
@@ -309,18 +345,18 @@ mod tests {
     fn dispatch_commit_rewrite_detection_survives_a_huge_path_list() {
         let _state = crate::testenv::IsolatedState::new();
         let (dir, root) = repo();
-        // Deep, long-named paths so a few thousand files list past the
+        // Deep, long-named paths so roughly ten thousand files list past the
         // 8 MiB stdout cap of `GitPolicy::read`.
-        let component = "d".repeat(250);
+        let component = "d".repeat(180);
         let mut deep = std::path::PathBuf::new();
-        for _ in 0..14 {
+        for _ in 0..4 {
             deep.push(&component);
         }
         std::fs::create_dir_all(root.join(&deep)).unwrap();
-        let rel_len = deep.as_os_str().len() + 252;
+        let rel_len = deep.as_os_str().len() + 202;
         let count = (8 * 1024 * 1024) / rel_len + 200;
         for i in 0..count {
-            let name = format!("{i:0>250}");
+            let name = format!("{i:0>200}");
             std::fs::write(root.join(&deep).join(name), "x\n").unwrap();
         }
         sh_git(&root, &["add", "-A"]);

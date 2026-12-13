@@ -970,6 +970,42 @@ mod tests {
     }
 
     #[test]
+    fn gate_row_refuses_an_unreadable_branch_and_retains_git_cause() {
+        let (_repo_dir, repo_path) = repo();
+        // symbolic-ref prints the malformed ref bytes successfully, and the
+        // typed Git text boundary reports the invalid UTF-8 to both callers.
+        std::fs::write(repo_path.join(".git/HEAD"), b"ref: refs/heads/\xff\n").unwrap();
+        let branch_error = observed_branch_ref(&repo_path).unwrap_err();
+        assert!(
+            branch_error.starts_with("could not read the worktree's branch: "),
+            "{branch_error}"
+        );
+        assert!(branch_error.contains("not valid UTF-8"), "{branch_error}");
+
+        let (db, id, cfg, _log_dir, logs) = setup(&repo_path);
+        let result = gate_row(
+            &db,
+            &cfg,
+            id,
+            &logs,
+            &|_, _, _| panic!("an unreadable branch must refuse before running the gate"),
+            &|| 100,
+        );
+        let error = match result {
+            Ok(_) => panic!("an unreadable branch must refuse before running the gate"),
+            Err(error) => error,
+        };
+        let refusal = error.downcast_ref::<super::GateRunRefusal>().unwrap();
+        assert_eq!(refusal.id, id);
+        assert!(
+            refusal.message.starts_with("could not read the worktree's branch: "),
+            "{}",
+            refusal.message
+        );
+        assert!(refusal.message.contains("not valid UTF-8"), "{}", refusal.message);
+    }
+
+    #[test]
     fn land_gate_refuses_an_unreadable_repository_with_typed_git_reason() {
         let (_repo_dir, repo_path) = repo();
         let (db, id, cfg, _log_dir, logs) = pipeline_setup(&repo_path);
