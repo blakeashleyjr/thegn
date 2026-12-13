@@ -209,8 +209,17 @@ pub(crate) fn raise_lifetime(db: &Db, target: &Target, now_ms: i64) -> Result<bo
     let Some(message) = remote_health::lifetime_warning(noun(&target.provider), left) else {
         return Ok(false);
     };
-    let expiry_ms = now_ms.saturating_add(left.saturating_mul(1000));
-    // Millisecond-exact expiry drifts with the tick; the minute is stable.
+    // The expiry instant is fixed by creation time and lifetime. Deriving it
+    // from the tick (`now + whole seconds left`) drifts by the sub-second
+    // remainder, which can cross a minute boundary between ticks and raise
+    // the warning twice.
+    let max_ms = i64::try_from(target.max_lifetime_secs)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1000);
+    let expiry_ms = target.created_ms.map_or_else(
+        || now_ms.saturating_add(left.saturating_mul(1000)),
+        |created| created.saturating_add(max_ms),
+    );
     let source = format!("remote:{}:lifetime:{}", target.key(), expiry_ms / 60_000);
     let kind = NotificationKind::ResourceAlert.as_str();
     if db.has_notification(kind, &source)? {
@@ -824,6 +833,21 @@ mod tests {
             Visit::Sampled(vec![])
         );
         assert_eq!(db.get_unread_notifications().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn lifetime_warning_is_raised_once_when_ticks_straddle_the_expiry_minute() {
+        let db = Db::open_memory().unwrap();
+        let mut t = target("running");
+        t.max_lifetime_secs = 3600;
+        // Expiry sits 500 ms before a minute boundary: a tick whose
+        // sub-second remainder is under 500 ms used to land in the earlier
+        // minute and one at 500 ms or more in the later one.
+        let boundary = NOW + 600_000;
+        t.created_ms = Some(boundary - 500 - 3_600_000);
+        assert!(raise_lifetime(&db, &t, NOW - 100).unwrap());
+        assert!(!raise_lifetime(&db, &t, NOW + 300_000).unwrap());
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
     }
 
     #[test]

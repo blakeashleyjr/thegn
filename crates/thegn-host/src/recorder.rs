@@ -1,4 +1,3 @@
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -31,7 +30,9 @@ impl Recorder {
         let (path, file) = (0u32..)
             .find_map(|suffix| {
                 let path = dir.join(format!("thegn_{timestamp}_{suffix}.cast"));
-                match OpenOptions::new().write(true).create_new(true).open(&path) {
+                // Casts hold raw terminal output (echoed secrets included), so
+                // they are owner-only like every other thegn recording.
+                match crate::platform::create_private_file_new(&path) {
                     Ok(file) => Some(Ok((path, file))),
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
                     Err(error) => Some(Err(error)),
@@ -124,6 +125,21 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Err(io::Error::other("injected flush failure"))
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cast_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("temporary recordings directory");
+        let recorder = Recorder::create_in(dir.path(), 80, 24).expect("start recorder");
+        let path = recorder.finish().expect("finalize recorder");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "cast file mode {mode:o} is group/world accessible"
+        );
     }
 
     #[test]
