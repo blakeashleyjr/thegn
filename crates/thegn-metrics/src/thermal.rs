@@ -21,7 +21,7 @@
 //! would produce a binary that will not launch at all. A private symbol is worth
 //! using only if its absence is survivable.
 //!
-//! Structure mirrors [`crate::gpu_monitor::GpuMonitor`]'s ioreg discovery: probe once, verify the backend
+//! Structure mirrors `crate::gpu_monitor::GpuMonitor`'s ioreg discovery: probe once, verify the backend
 //! actually yields a value before selecting it, and charge sampling to the slow
 //! tier.
 
@@ -110,10 +110,17 @@ mod cf_owned {
         /// # Safety
         /// `self` must refer to a live object the caller holds a reference on.
         unsafe fn release(&self);
-        /// The object's string value, or `None` if it is not a string.
+        /// The runtime CoreFoundation-compatible type identifier.
         ///
         /// # Safety
         /// `self` must refer to a live object.
+        unsafe fn type_id(&self) -> u64;
+        /// The type identifier for strings.
+        fn string_type_id(&self) -> u64;
+        /// The object's string value.
+        ///
+        /// # Safety
+        /// `self` must refer to a live string object.
         unsafe fn string_value(&self) -> Option<String>;
     }
 
@@ -160,8 +167,14 @@ mod cf_owned {
     /// treating a `CFData`/`CFNumber` as one is undefined behaviour.
     pub(crate) fn sensor_label<H: RefCounted>(i: usize, product: Option<Owned<H>>) -> String {
         product
-            // SAFETY: an `Owned` handle is live for as long as it exists.
-            .and_then(|p| unsafe { p.get().string_value() })
+            .and_then(|p| {
+                // SAFETY: an `Owned` handle is live for as long as it exists.
+                (unsafe { p.get().type_id() } == p.get().string_type_id()).then(|| {
+                    // SAFETY: the preceding type check establishes this is a string.
+                    unsafe { p.get().string_value() }
+                })
+                .flatten()
+            })
             .unwrap_or_else(|| format!("sensor {i}"))
     }
 
@@ -302,13 +315,20 @@ mod apple_hid {
             // SAFETY: the caller guarantees it holds a reference on `self.0`.
             unsafe { CFRelease(self.0) }
         }
+        unsafe fn type_id(&self) -> u64 {
+            // SAFETY: the caller guarantees `self.0` is live.
+            unsafe { CFGetTypeID(self.0) as u64 }
+        }
+        fn string_type_id(&self) -> u64 {
+            CFString::type_id() as u64
+        }
         unsafe fn string_value(&self) -> Option<String> {
             // SAFETY: the caller guarantees `self.0` is live; the type is
-            // checked before it is reinterpreted as a `CFString`, which is then
-            // wrapped under the get rule (retain + release, net zero).
+            // checked in `sensor_label` before it is reinterpreted as a
+            // `CFString`, which is then wrapped under the get rule (retain +
+            // release, net zero).
             unsafe {
-                (CFGetTypeID(self.0) == CFString::type_id())
-                    .then(|| CFString::wrap_under_get_rule(self.0 as CFStringRef).to_string())
+                Some(CFString::wrap_under_get_rule(self.0 as CFStringRef).to_string())
             }
         }
     }
@@ -482,6 +502,7 @@ mod tests {
     #[derive(Clone)]
     struct FakeRef {
         id: &'static str,
+        type_id: u64,
         string: Option<&'static str>,
         log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     }
@@ -493,7 +514,14 @@ mod tests {
         unsafe fn release(&self) {
             self.log.borrow_mut().push(format!("release {}", self.id));
         }
+        unsafe fn type_id(&self) -> u64 {
+            self.type_id
+        }
+        fn string_type_id(&self) -> u64 {
+            1
+        }
         unsafe fn string_value(&self) -> Option<String> {
+            assert!(self.string.is_some(), "attempted to convert non-string {}", self.id);
             self.string.map(str::to_string)
         }
     }
@@ -505,6 +533,7 @@ mod tests {
     ) -> FakeRef {
         FakeRef {
             id,
+            type_id: if string.is_some() { 1 } else { 2 },
             string,
             log: log.clone(),
         }
