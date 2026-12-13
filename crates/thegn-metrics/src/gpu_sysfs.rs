@@ -208,7 +208,7 @@ fn resolve(io: &dyn SysRead, card: &mut Card) {
     let mut monitors = io.list(&hwmon);
     monitors.sort();
     let monitor = monitors.into_iter().find(|name| name.starts_with("hwmon"));
-    let complete = monitor.is_some() && card.vram_total.is_some();
+    let has_monitor = monitor.is_some();
     if let Some(monitor) = monitor {
         let directory = hwmon.join(monitor);
         let mut temps = io
@@ -266,6 +266,11 @@ fn resolve(io: &dyn SysRead, card: &mut Card) {
             .map(|name| directory.join(name));
     }
     card.resolve_attempts = card.resolve_attempts.saturating_add(1);
+    let complete = has_monitor
+        && card.vram_total.is_some()
+        && (!card.apu || card.gtt_total.is_some())
+        && card.temp.is_some()
+        && card.power.is_some();
     card.resolved = complete || card.resolve_attempts >= RESOLVE_ATTEMPTS;
 }
 
@@ -504,6 +509,45 @@ mod tests {
         let late = gpu.sample(true);
         assert_eq!(late.temp_c, Some(80.0));
         assert_eq!(late.power_w, Some(17.458));
+        assert_eq!(late.mem_mib, Some((1124, 48440)));
+    }
+
+    #[test]
+    fn missing_sensor_inputs_are_retried_inside_existing_hwmon() {
+        let dir = fixture();
+        let hwmon = dir.path().join("card0/device/hwmon/hwmon0");
+        std::fs::remove_file(hwmon.join("temp1_input")).unwrap();
+        std::fs::remove_file(hwmon.join("temp2_input")).unwrap();
+        std::fs::remove_file(hwmon.join("power1_input")).unwrap();
+        std::fs::remove_file(hwmon.join("power2_input")).unwrap();
+        let gpu = GpuSysfs::new(dir.path());
+        let early = gpu.sample(true);
+        assert_eq!(early.temp_c, None);
+        assert_eq!(early.power_w, None);
+        put(dir.path(), "card0/device/hwmon/hwmon0/temp2_input", "80000");
+        put(
+            dir.path(),
+            "card0/device/hwmon/hwmon0/power2_input",
+            "17458000",
+        );
+        let late = gpu.sample(true);
+        assert_eq!(late.temp_c, Some(80.0));
+        assert_eq!(late.power_w, Some(17.458));
+    }
+
+    #[test]
+    fn missing_gtt_total_is_retried_after_vram_total_for_apu() {
+        let dir = fixture();
+        let device = dir.path().join("card0/device");
+        let gtt_total = std::fs::read_to_string(device.join("mem_info_gtt_total")).unwrap();
+        std::fs::remove_file(device.join("mem_info_gtt_total")).unwrap();
+        let gpu = GpuSysfs::new(dir.path());
+        let early = gpu.sample(true);
+        assert!(!early.mem_shared);
+        assert_eq!(early.mem_mib, None);
+        put(dir.path(), "card0/device/mem_info_gtt_total", &gtt_total);
+        let late = gpu.sample(true);
+        assert!(late.mem_shared);
         assert_eq!(late.mem_mib, Some((1124, 48440)));
     }
 

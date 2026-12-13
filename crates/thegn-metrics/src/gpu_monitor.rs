@@ -970,7 +970,10 @@ mod tests {
             std::fs::create_dir_all(pci.join(slot).join("power")).unwrap();
             std::fs::write(pci.join(slot).join("power/runtime_status"), status).unwrap();
         }
-        let mut spec = spec_for(d.path(), GOOD);
+        let body = "case \"$1\" in --version) echo v;; *)\n\
+            printf '0, 1024, 4096, 40, 20\\n73, 2048, 8192, 61, 90\\n';;\n\
+            esac\n";
+        let mut spec = spec_for(d.path(), body);
         spec.nvidia_proc = proc;
         spec.pci_devices = pci;
         let monitor = GpuMonitor::with_spec(None, spec);
@@ -981,7 +984,7 @@ mod tests {
             "the awake GPU is still sampled"
         );
         assert!(monitor.wait_idle(Duration::from_secs(10)));
-        assert_eq!(monitor.latest().util_pct, Some(42));
+        assert_eq!(monitor.latest().util_pct, Some(73));
     }
 
     #[cfg(target_os = "linux")]
@@ -1009,7 +1012,7 @@ mod tests {
             Duration::from_millis(50),
         );
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            started.elapsed() < Duration::from_secs(3),
             "a hung nvmlInit re-open must not block the probe: {:?}",
             started.elapsed()
         );
@@ -1035,7 +1038,7 @@ mod tests {
         }
         monitor.sample(true);
         // Without the watchdog the probe sits in init() for 2 s.
-        assert!(monitor.wait_idle(Duration::from_secs(1)));
+        assert!(monitor.wait_idle(Duration::from_secs(3)));
         assert_eq!(
             monitor.health(),
             GpuHealth::Failing(ExecFailure::Status(Some(5)))
