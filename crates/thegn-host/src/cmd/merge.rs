@@ -309,19 +309,53 @@ fn conflicts(issue: &str, summary: bool, json: bool, decision_args: &[String]) -
         );
         return Ok(());
     }
-    let mut decisions = std::collections::BTreeMap::new();
-    for arg in decision_args {
-        let (key, text) = arg
-            .split_once('=')
-            .filter(|(key, text)| !key.is_empty() && !text.trim().is_empty())
-            .with_context(|| format!("invalid --decision {arg:?}; expected KEY=TEXT"))?;
-        decisions.insert(key.to_string(), text.to_string());
-    }
+    let decisions = parse_decisions(&files, decision_args)?;
     outln!(
         "{}",
         thegn_core::merge_classify::render_chunk(issue, &files, &decisions)
     );
     Ok(())
+}
+
+/// Parse `--decision KEY=TEXT` arguments against the conflicted items.
+///
+/// Paths may themselves contain `=`, so splitting at the first `=` attached
+/// `cfg/a=b.toml:12=keep both` to the nonexistent key `cfg/a`. Instead the key
+/// is the LONGEST known item key (`path:line` for a hunk, `path` for an
+/// unclassified file) that the argument starts with, followed by `=`. An
+/// argument matching no known key falls back to the first `=` so a typo still
+/// reaches the chunk as an unmatched (and therefore non-READY) decision.
+fn parse_decisions(
+    files: &[thegn_core::merge_classify::FileConflicts],
+    decision_args: &[String],
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let known: Vec<String> = files
+        .iter()
+        .flat_map(|file| {
+            std::iter::once(file.path.clone()).chain(
+                file.hunks
+                    .iter()
+                    .map(move |hunk| format!("{}:{}", file.path, hunk.line)),
+            )
+        })
+        .collect();
+    let mut decisions = std::collections::BTreeMap::new();
+    for arg in decision_args {
+        let matched = known
+            .iter()
+            .filter(|key| {
+                arg.strip_prefix(key.as_str())
+                    .is_some_and(|rest| rest.starts_with('='))
+            })
+            .max_by_key(|key| key.len())
+            .map(|key| (key.as_str(), &arg[key.len() + 1..]));
+        let (key, text) = matched
+            .or_else(|| arg.split_once('='))
+            .filter(|(key, text)| !key.is_empty() && !text.trim().is_empty())
+            .with_context(|| format!("invalid --decision {arg:?}; expected KEY=TEXT"))?;
+        decisions.insert(key.to_string(), text.to_string());
+    }
+    Ok(decisions)
 }
 
 /// Ask Git for raw, NUL-delimited paths. Newline parsing and Git's display
@@ -572,6 +606,24 @@ fn queue_error_hint(err: &anyhow::Error) -> &'static str {
 fn queue_error_context(err: anyhow::Error) -> anyhow::Error {
     let hint = queue_error_hint(&err);
     err.context(format!("merge queue unavailable ({hint})"))
+}
+
+/// Emit the `--json` queue error document for `error` (when `json`) and hand
+/// the error back for the caller to return, so a failure never leaves a
+/// `--json` invocation without its one document on stdout.
+fn drain_json_error(json: bool, error: anyhow::Error) -> Result<anyhow::Error> {
+    drain_json_error_to(json, error, super::emit_json)
+}
+
+fn drain_json_error_to(
+    json: bool,
+    error: anyhow::Error,
+    emit: impl FnOnce(&serde_json::Value) -> Result<()>,
+) -> Result<anyhow::Error> {
+    if json {
+        emit(&queue_error_json(&error))?;
+    }
+    Ok(error)
 }
 
 fn queue_error_json(err: &anyhow::Error) -> serde_json::Value {
@@ -1257,7 +1309,12 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
         }
     }
 
-    let db = Db::open()?;
+    // `--json` promises exactly one document per invocation, so these late
+    // failures route through the same error document as the earlier DB paths.
+    let db = match Db::open() {
+        Ok(db) => db,
+        Err(error) => return Err(drain_json_error(json, error)?),
+    };
     // The run's effective target may differ from the one frozen on each row at
     // enqueue time (e.g. under `--set merge_queue.target_branch=…`), which is
     // why `merge list` used to keep showing the stale value. Re-stamp it.
@@ -1269,7 +1326,10 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
                 .chain()
                 .any(|cause| cause.is::<thegn_core::store::MergeClaimActive>());
             let observed = if active_error {
-                Some(db.observe_merge_claim(&it.worktree)?)
+                match db.observe_merge_claim(&it.worktree) {
+                    Ok(observed) => Some(observed),
+                    Err(error) => return Err(drain_json_error(json, error)?),
+                }
             } else {
                 None
             };
@@ -1713,8 +1773,44 @@ fn land(cfg: &Config, worktree: Option<String>) -> Result<()> {
 
 #[cfg(test)]
 mod conflict_tests {
-    use super::parse_conflicted_paths;
+    use super::{parse_conflicted_paths, parse_decisions};
     use std::path::PathBuf;
+    use thegn_core::merge_classify::{FileConflicts, classify_file};
+
+    fn conflicted(path: &str) -> FileConflicts {
+        let body = "a\n<<<<<<< ours\nx = 1\n||||||| base\n=======\ny = 2\n>>>>>>> theirs\nb\n";
+        FileConflicts {
+            path: path.to_string(),
+            hunks: classify_file(body),
+            inspection_error: None,
+        }
+    }
+
+    /// THE-3305: a path containing `=` must not be split at its first `=`.
+    #[test]
+    fn decision_key_with_equals_in_path_matches_the_known_item() {
+        let file = conflicted("cfg/a=b.toml");
+        let line = file.hunks.first().expect("one hunk").line;
+        let key = format!("cfg/a=b.toml:{line}");
+        let decisions = parse_decisions(
+            &[file, conflicted("cfg/a")],
+            &[format!("{key}=keep both"), "cfg/a=b=c".to_string()],
+        )
+        .unwrap();
+        assert_eq!(decisions.get(&key).map(String::as_str), Some("keep both"));
+        // `cfg/a=b=c`: the only known key it starts with (plus `=`) is the
+        // unclassified-file key `cfg/a`, so the text is `b=c`.
+        assert_eq!(decisions.get("cfg/a").map(String::as_str), Some("b=c"));
+        assert_eq!(decisions.len(), 2);
+    }
+
+    #[test]
+    fn unknown_decision_key_falls_back_to_first_equals_and_empty_text_errors() {
+        let decisions = parse_decisions(&[], &["x.rs:3=ours".to_string()]).unwrap();
+        assert_eq!(decisions.get("x.rs:3").map(String::as_str), Some("ours"));
+        assert!(parse_decisions(&[conflicted("x.rs")], &["x.rs=  ".to_string()]).is_err());
+        assert!(parse_decisions(&[], &["no-equals".to_string()]).is_err());
+    }
 
     #[test]
     fn nul_paths_preserve_whitespace_quotes_and_newlines() {
@@ -1835,6 +1931,42 @@ mod queue_error_tests {
             supported: 1,
         });
         assert_eq!(queue_error_kind(&error), ("queue_incompatible", false));
+    }
+
+    /// THE-3305: a late `drain --json` failure emits exactly one queue error
+    /// document and still returns the original error; without `--json`
+    /// nothing is written to stdout.
+    #[test]
+    fn drain_json_error_emits_one_document_only_under_json() {
+        let mut docs = Vec::new();
+        let error = super::drain_json_error_to(true, anyhow::anyhow!("db gone"), |doc| {
+            docs.push(doc.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(error.to_string(), "db gone");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["error"]["kind"], "queue_unavailable", "{}", docs[0]);
+
+        let error = super::drain_json_error_to(false, anyhow::anyhow!("db gone"), |_| {
+            panic!("no document without --json")
+        })
+        .unwrap();
+        assert_eq!(error.to_string(), "db gone");
+    }
+
+    /// THE-3305: every fallible DB step in `drain` after the banner must route
+    /// through the `--json` error document; a bare `?` on them returned with
+    /// no JSON on stdout.
+    #[test]
+    fn drain_has_no_bare_question_mark_db_steps() {
+        let source = include_str!("merge.rs");
+        let start = source.find("\nfn drain(").expect("drain exists");
+        let end = start + source[start..].find("\n}\n").expect("drain ends");
+        let body = &source[start..end];
+        for bare in ["Db::open()?", "observe_merge_claim(&it.worktree)?"] {
+            assert!(!body.contains(bare), "drain still has bare `{bare}`");
+        }
     }
 
     #[test]

@@ -4153,6 +4153,34 @@ fn delete_notification_removes_single_row() {
     assert_ne!(remaining[0].id, id);
 }
 
+/// THE-3305: `notify read`/`notify dismiss` must be able to tell "acted on"
+/// from "no such id", so the single-row writes report the affected-row count.
+#[test]
+fn single_notification_writes_report_whether_the_id_existed() {
+    let db = db();
+    let id = db
+        .put_notification("agent_done", "linear:A-1", "done", "/wt")
+        .unwrap();
+    assert_eq!(db.mark_notification_read(id).unwrap(), 1);
+    assert_eq!(db.mark_notification_read(id + 999_999).unwrap(), 0);
+    assert_eq!(db.delete_notification(id + 999_999).unwrap(), 0);
+    assert_eq!(db.delete_notification(id).unwrap(), 1);
+    assert_eq!(db.delete_notification(id).unwrap(), 0);
+}
+
+/// THE-3305: `notify dismiss-all` clears the tray in one statement.
+#[test]
+fn delete_all_notifications_clears_every_row_and_counts_them() {
+    let db = db();
+    for n in 0..3 {
+        db.put_notification("agent_done", &format!("linear:A-{n}"), "done", "/wt")
+            .unwrap();
+    }
+    assert_eq!(db.delete_all_notifications().unwrap(), 3);
+    assert!(db.get_all_notifications(10).unwrap().is_empty());
+    assert_eq!(db.delete_all_notifications().unwrap(), 0);
+}
+
 #[test]
 fn get_unread_counts_by_worktree_groups_by_path() {
     let db = db();

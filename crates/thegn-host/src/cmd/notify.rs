@@ -56,6 +56,10 @@ pub enum Action {
 
 pub fn run(action: Action) -> anyhow::Result<()> {
     let db = thegn_core::db::Db::open()?;
+    run_with(&db, action)
+}
+
+fn run_with(db: &thegn_core::db::Db, action: Action) -> anyhow::Result<()> {
     match action {
         Action::Push {
             kind,
@@ -63,7 +67,7 @@ pub fn run(action: Action) -> anyhow::Result<()> {
             message,
             worktree,
         } => {
-            let id = crate::automation_events::emit(&db, &kind, &source, &message, &worktree)?;
+            let id = crate::automation_events::emit(db, &kind, &source, &message, &worktree)?;
             println!("{id}");
         }
         Action::List { all, json, limit } => {
@@ -87,23 +91,32 @@ pub fn run(action: Action) -> anyhow::Result<()> {
             }
         }
         Action::Read { id } => {
-            db.mark_notification_read(id)?;
+            // A missing id is reported (exit 3) rather than silently accepted,
+            // so scripts can tell "marked read" from "nothing there".
+            if db.mark_notification_read(id)? == 0 {
+                return Err(not_found(id));
+            }
         }
         Action::ReadAll => {
             db.mark_all_notifications_read()?;
         }
         Action::Dismiss { id } => {
-            db.delete_notification(id)?;
+            if db.delete_notification(id)? == 0 {
+                return Err(not_found(id));
+            }
         }
         Action::DismissAll => {
-            // Delete all notifications (no confirmation — non-interactive context).
-            let all = db.get_all_notifications(usize::MAX)?;
-            for n in all {
-                db.delete_notification(n.id)?;
-            }
+            // Delete all notifications (no confirmation — non-interactive
+            // context) in ONE statement: a row-by-row loop let concurrently
+            // pushed rows survive and left a partial dismissal on error.
+            db.delete_all_notifications()?;
         }
     }
     Ok(())
+}
+
+fn not_found(id: i64) -> anyhow::Error {
+    anyhow::Error::new(super::NotFound(format!("no notification with id {id}")))
 }
 
 /// The `--kind` long help, generated from `NotificationKind::ALL` so the CLI
@@ -125,4 +138,47 @@ fn kind_help() -> String {
         .expect("writing to String cannot fail");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thegn_core::db::Db;
+
+    fn push(db: &Db, source: &str) -> i64 {
+        db.put_notification("agent_done", source, "done", "/wt")
+            .unwrap()
+    }
+
+    fn is_not_found(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<super::super::NotFound>().is_some()
+    }
+
+    #[test]
+    fn read_and_dismiss_of_a_missing_id_fail_as_not_found() {
+        let db = Db::open_memory().unwrap();
+        let id = push(&db, "linear:A-1");
+
+        let error = run_with(&db, Action::Read { id: id + 999_999 }).unwrap_err();
+        assert!(is_not_found(&error), "{error:#}");
+        let error = run_with(&db, Action::Dismiss { id: id + 999_999 }).unwrap_err();
+        assert!(is_not_found(&error), "{error:#}");
+
+        run_with(&db, Action::Read { id }).unwrap();
+        assert!(db.get_all_notifications(10).unwrap()[0].read);
+        run_with(&db, Action::Dismiss { id }).unwrap();
+        // A second dismiss of the same id now has nothing to delete.
+        let error = run_with(&db, Action::Dismiss { id }).unwrap_err();
+        assert!(is_not_found(&error), "{error:#}");
+    }
+
+    #[test]
+    fn dismiss_all_clears_the_tray_and_succeeds_when_empty() {
+        let db = Db::open_memory().unwrap();
+        push(&db, "linear:A-1");
+        push(&db, "linear:A-2");
+        run_with(&db, Action::DismissAll).unwrap();
+        assert!(db.get_all_notifications(10).unwrap().is_empty());
+        run_with(&db, Action::DismissAll).unwrap();
+    }
 }

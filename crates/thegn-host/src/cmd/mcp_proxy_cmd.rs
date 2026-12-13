@@ -528,7 +528,7 @@ fn wire_hooks_file(
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, rendered)?;
+        write_settings_atomic(path, rendered.as_bytes())?;
     }
     Ok(outcome)
 }
@@ -566,9 +566,52 @@ fn wire_file(
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, rendered)?;
+        write_settings_atomic(path, rendered.as_bytes())?;
     }
     Ok(outcomes)
+}
+
+/// Replace an agent settings / config file without ever leaving it truncated.
+///
+/// `std::fs::write` truncates first, so a crash or ENOSPC midway left e.g.
+/// `~/.claude.json` (which holds unrelated user state) empty or half-written.
+/// Instead the bytes go to a sibling temp file that is synced and then renamed
+/// over the target. A symlinked settings file (dotfile managers) is resolved
+/// first so the link survives and its target is what gets replaced, and an
+/// existing file's permissions are carried over to the replacement.
+fn write_settings_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let target = match std::fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => bail!("cannot resolve {}: {e}", path.display()),
+    };
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut staged = tempfile::Builder::new()
+        .prefix(&format!(".{name}.tmp-"))
+        .tempfile_in(parent)
+        .map_err(|e| anyhow::anyhow!("cannot stage {}: {e}", target.display()))?;
+    staged.write_all(bytes)?;
+    if let Ok(meta) = std::fs::metadata(&target) {
+        staged.as_file().set_permissions(meta.permissions())?;
+    }
+    staged.as_file().sync_all()?;
+    // `persist` renames over the target; on failure the temp file is dropped
+    // (and removed) and the original is untouched.
+    staged
+        .persist(&target)
+        .map_err(|e| anyhow::anyhow!("cannot replace {}: {}", target.display(), e.error))?;
+    if let Err(error) = thegn_core::fsperm::sync_parent_dir(parent) {
+        tracing::debug!(%error, path = %target.display(), "settings dir sync failed after replace");
+    }
+    Ok(())
 }
 
 // ── secret ──────────────────────────────────────────────────────────────────
@@ -673,13 +716,76 @@ fn append_preset_to_config(
     }
     body.push('\n');
     body.push_str(p.toml);
-    std::fs::write(config_path, body)?;
+    write_settings_atomic(config_path, body.as_bytes())?;
     Ok(())
 }
 
 #[cfg(test)]
 mod wire_tests {
     use super::*;
+
+    /// THE-3305: a settings write never truncates the target in place: the
+    /// new bytes arrive via a renamed sibling (a fresh inode), no staging file
+    /// is left behind, permissions are kept and a symlink stays a symlink.
+    #[test]
+    fn settings_write_replaces_via_rename_and_leaves_no_staging_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".claude.json");
+        std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+        // A second hard link observes the ORIGINAL inode: an in-place
+        // truncate+write would change what it reads, a rename does not.
+        let witness = tmp.path().join("witness");
+        std::fs::hard_link(&path, &witness).unwrap();
+
+        write_settings_atomic(&path, br#"{"theme":"light"}"#).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"theme":"light"}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(&witness).unwrap(),
+            r#"{"theme":"dark"}"#,
+            "target was rewritten in place instead of replaced by rename"
+        );
+        let names: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.contains(".tmp-")), "{names:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_write_keeps_mode_and_follows_symlinked_settings() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("dotfiles-claude.json");
+        std::fs::write(&real, "{}").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = tmp.path().join(".claude.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        write_settings_atomic(&link, b"{\"a\":1}").unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "{\"a\":1}");
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn settings_write_creates_a_missing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        write_settings_atomic(&path, b"x = 1\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "x = 1\n");
+    }
 
     fn no_env(_: &str) -> Option<String> {
         None
