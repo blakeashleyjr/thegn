@@ -936,6 +936,40 @@ fn transient_renewal_error_does_not_mark_the_claim_lost() {
 }
 
 #[test]
+fn repeated_renewal_errors_stop_the_next_attempt_after_the_confirmed_lease_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open_memory().unwrap();
+    let claim = std::sync::Mutex::new(held_claim(&db, dir.path()));
+    let lease_until_ms = claim.lock().unwrap().lease_until_ms;
+    let lost = AtomicBool::new(false);
+
+    for _ in 0..4 {
+        assert!(claim::renew_tick(&claim, &lost, |_| {
+            Err(anyhow::anyhow!("database is locked"))
+        }));
+    }
+
+    let claim = claim.lock().unwrap();
+    assert!(
+        !claim::claim_is_lost_at(&claim, &lost, lease_until_ms),
+        "failed renewals must leave the claim usable through its confirmed deadline"
+    );
+    let attempt_called = std::cell::Cell::new(false);
+    let attempt_callback = || attempt_called.set(true);
+    if !claim::claim_is_lost_at(&claim, &lost, lease_until_ms + 1) {
+        attempt_callback();
+    }
+    assert!(
+        !attempt_called.get(),
+        "the next attempt callback must be skipped after the confirmed lease expires"
+    );
+    assert!(
+        !lost.load(Ordering::Acquire),
+        "expiry detection must not depend on a renewal setting the loss flag"
+    );
+}
+
+#[test]
 fn fenced_renewal_refusal_marks_the_claim_lost() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open_memory().unwrap();

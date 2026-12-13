@@ -27,12 +27,11 @@ pub(super) fn heartbeat_joined(worktree: &str) -> bool {
         .contains(worktree)
 }
 
-/// One heartbeat renewal. Only a fenced `MERGE_CLAIM_LOST` refusal means another
-/// drain owns the row; any other error (a busy database, an I/O hiccup) leaves the
-/// lease standing, so the heartbeat retries on its next tick instead of declaring
-/// the claim lost. If the failures outlast the lease, the next renewal is refused
-/// with `MERGE_CLAIM_LOST` and the claim is then marked lost. Returns whether the
-/// heartbeat should keep running.
+/// One heartbeat renewal. A `MERGE_CLAIM_LOST` refusal means the held claim cannot
+/// be renewed because ownership changed or its lease expired; any other error (a
+/// busy database, an I/O hiccup) leaves the confirmed lease deadline unchanged, so
+/// the heartbeat retries on its next tick. Returns whether the heartbeat should
+/// keep running.
 pub(super) fn renew_tick(
     claim: &Mutex<MergeClaim>,
     lost: &AtomicBool,
@@ -282,7 +281,11 @@ impl RowClaim {
     }
 
     pub(super) fn lost(&self) -> bool {
-        self.lost.load(Ordering::Acquire)
+        let claim = self
+            .claim
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        claim_is_lost_at(&claim, &self.lost, thegn_core::util::now_ms())
     }
 
     /// The claim generation this drain holds; constant for the life of the claim (status writes keep it).
@@ -328,6 +331,10 @@ impl RowClaim {
                 );
         }
     }
+}
+
+pub(super) fn claim_is_lost_at(claim: &MergeClaim, lost: &AtomicBool, now_ms: i64) -> bool {
+    lost.load(Ordering::Acquire) || claim.lease_until_ms < now_ms
 }
 
 impl Drop for RowClaim {
