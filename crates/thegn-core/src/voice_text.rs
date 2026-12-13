@@ -81,6 +81,13 @@ pub fn strip_non_speech(text: &str, language: &str) -> String {
             while out.ends_with(' ') {
                 out.pop();
             }
+            let left = out.chars().next_back();
+            let right = rest[after..].chars().next();
+            if left.is_some_and(|c| c.is_alphanumeric() && !is_script_boundary(c))
+                && right.is_some_and(|c| c.is_alphanumeric() && !is_script_boundary(c))
+            {
+                out.push(' ');
+            }
             removed = true;
         } else {
             out.push_str(&rest[pos..after]);
@@ -299,7 +306,7 @@ fn collect_matches(pattern: &Regex, text: &str, rule: usize, out: &mut Vec<Candi
         let after_ok = text[end..].chars().next().is_none_or(|c| !is_word_char(c));
         if before_ok && after_ok {
             out.push(Candidate { start, end, rule });
-            position = end;
+            position = start + text[start..].chars().next().map_or(1, char::len_utf8);
         } else {
             // Retry one character later so an overlapping valid match is not lost.
             position = start + text[start..].chars().next().map_or(1, char::len_utf8);
@@ -371,6 +378,12 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_candidates_are_collected_before_precedence() {
+        let rules = [rule("prefix a", "P"), rule("a a", "X")];
+        assert_eq!(run(&rules, "prefix a a a"), "P X");
+    }
+
+    #[test]
     fn earlier_rule_wins_ties() {
         let rules = [rule("cat", "dog"), rule("CAT", "lion")];
         assert_eq!(run(&rules, "cat"), "dog");
@@ -425,6 +438,19 @@ mod tests {
     }
 
     #[test]
+    fn finalize_keeps_word_boundary_when_annotation_splits_words() {
+        use crate::config_voice::{VoiceConfig, VoiceKind};
+        let cfg = VoiceConfig {
+            kind: VoiceKind::Command,
+            language: "en".into(),
+            replacements: vec![rule("hello world", "greeting")],
+            ..VoiceConfig::default()
+        };
+        assert_eq!(finalize(&cfg, "hello [Music]world"), "greeting");
+        assert_eq!(finalize(&cfg, "hello[Music]world"), "greeting");
+    }
+
+    #[test]
     fn empty_from_is_ignored_and_empty_rules_pass_through() {
         assert_eq!(run(&[rule("", "x")], "hello"), "hello");
         assert_eq!(process(&[], "hello".into()), "hello");
@@ -447,6 +473,12 @@ mod strip_tests {
     #[test]
     fn removes_bracket_annotation_mid_sentence() {
         assert_eq!(en("hello [Music] world"), "hello world");
+    }
+
+    #[test]
+    fn annotation_between_words_preserves_a_separator() {
+        assert_eq!(en("hello [Music]world"), "hello world");
+        assert_eq!(en("hello[Music]world"), "hello world");
     }
 
     #[test]

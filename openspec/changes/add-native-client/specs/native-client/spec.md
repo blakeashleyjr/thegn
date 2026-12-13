@@ -1,0 +1,186 @@
+# Native Client
+
+## ADDED Requirements
+
+### Requirement: The graphical client is a paired thin client
+
+The graphical client SHALL reach a thegn instance only through the control
+API, authenticated by the existing pairing and scoped-token flow. It MUST NOT
+open the state database, spawn or own a PTY, or run git against the user's
+repositories. On desktop it MAY start the local daemon the same way the TUI
+does. The TUI and CLI MUST work with no graphical client installed.
+
+#### Scenario: A phone shows a session
+
+- **WHEN** a mobile client pairs with a serving instance
+- **THEN** it lists and attaches sessions and draws chrome using only control
+  API calls and streams
+
+#### Scenario: The graphical client is absent
+
+- **WHEN** no graphical client is installed or running
+- **THEN** the TUI, the CLI and the daemon behave exactly as before
+
+### Requirement: The graphical client keeps the TUI's structure
+
+The graphical client SHALL present the same zones as the TUI — masthead, tab
+bar, pin strip, sidebar, panel with its sections, status bar and overlays — and
+SHALL dispatch the same action ids through the shared action registry and the
+user's resolved keymap. Zone content SHALL be built by the shared builders and
+laid out by the client in pixels with its own text measurement.
+
+#### Scenario: A rebound key works in both frontends
+
+- **WHEN** a user rebinds an action in config
+- **THEN** the chord triggers that action in the TUI and in the graphical client
+
+#### Scenario: A panel section shows the same rows
+
+- **WHEN** the TUI and the graphical client show the same worktree's Changes
+  section
+- **THEN** both list the same rows in the same order, differing only in layout
+  and typography
+
+### Requirement: The graphical client is idle when nothing changes
+
+The graphical client's event loop SHALL block with no timeout when there is no
+input, no pane output and no view delta, and MUST NOT present a frame while the
+render decision is `Skip`. Pane output alone MUST update only that pane's
+drawing. Animation and cursor-blink timers MUST run only while a visible
+element owns a deadline.
+
+#### Scenario: A quiet window
+
+- **WHEN** a window is attached to an idle session for ten seconds
+- **THEN** the client performs no loop iteration and presents no frame
+
+#### Scenario: Output in one pane
+
+- **WHEN** one pane receives output and nothing else changes
+- **THEN** the client rewrites that pane's dirty rows only and rebuilds no zone
+
+### Requirement: Rendering is GPU-accelerated and paced to the display
+
+The graphical client SHALL draw every zone and pane on the GPU and SHALL pace
+frames to the refresh rate of the monitor the window is on, re-reading that
+rate when the window moves to another monitor. It MUST NOT assume a 60 Hz
+display: the per-frame budget SHALL be derived from the actual refresh
+interval. Wakes that arrive within one refresh interval MUST be coalesced into
+a single frame, and an input event MUST request a frame without waiting for a
+pacing timer. The client SHALL choose its presentation mode from the surface's
+reported capabilities so that variable-refresh displays are driven without
+tearing, and SHALL keep at most one queued frame of latency. The client MUST
+NOT fall back to software rendering silently.
+
+#### Scenario: A burst of output on a 120 Hz display
+
+- **WHEN** a pane receives many output chunks within one 8.3 ms refresh interval
+- **THEN** the client presents one frame for that interval, not one per chunk
+
+#### Scenario: The window moves to a faster monitor
+
+- **WHEN** the window is dragged from a 60 Hz monitor to a 144 Hz monitor
+- **THEN** subsequent animation and scrolling are paced at 144 Hz
+
+#### Scenario: A hidden window
+
+- **WHEN** the window is minimised or fully occluded
+- **THEN** the client presents no frames until it is visible again
+
+#### Scenario: No hardware adapter
+
+- **WHEN** only a software adapter is available
+- **THEN** the client reports that it is running without GPU acceleration
+
+### Requirement: Frame cost is bounded by what changed
+
+A frame's GPU work SHALL be proportional to what changed, not to what is
+visible. An unchanged scene MUST upload nothing. Pane output MUST upload only
+that pane's dirty rows. Scrolling a list or pane MUST NOT re-upload the
+instances that merely moved. Text MUST NOT be shaped or rasterised on a frame
+whose glyphs are already cached. These properties SHALL be asserted by tests on
+deterministic counters (draw calls, bytes uploaded, frames presented), with
+wall-clock benchmarks kept advisory.
+
+#### Scenario: One dirty row
+
+- **WHEN** one row of a 200-column, 50-row pane changes
+- **THEN** the bytes uploaded for that frame correspond to one row, not the grid
+
+#### Scenario: Re-presenting an unchanged scene
+
+- **WHEN** a frame is requested and no display list changed
+- **THEN** no buffer or atlas upload occurs
+
+### Requirement: The graphical client encodes terminal input itself
+
+The graphical client SHALL translate keyboard, paste and mouse input into the
+byte sequences the attached program expects, honouring the emulator's current
+modes: application cursor keys, the extended keyboard protocol, bracketed paste
+and SGR mouse reporting. Text composed through an input method SHALL be
+delivered as committed text.
+
+#### Scenario: Arrow keys in application-cursor mode
+
+- **WHEN** the attached program has enabled application cursor keys and the
+  user presses an arrow key
+- **THEN** the client sends the application-mode sequence
+
+#### Scenario: Paste into a program with bracketed paste
+
+- **WHEN** the user pastes while bracketed paste is enabled
+- **THEN** the client wraps the pasted text in the bracketed-paste markers
+
+### Requirement: The graphical client survives disconnection and skew
+
+The graphical client SHALL treat a lost connection, an expired token, a denied
+scope and a daemon of a different version as ordinary states. On reconnect it
+MUST resynchronize panes from a fresh snapshot and views from fresh topic
+snapshots. It MUST refuse a non-loopback plaintext origin and say why.
+
+#### Scenario: A phone returns from the background
+
+- **WHEN** the operating system closed the client's sockets while it was in the
+  background and the user returns to it
+- **THEN** the client reconnects and repaints every visible pane and zone from
+  snapshots without user action
+
+#### Scenario: A remote address without TLS
+
+- **WHEN** a user points the client at a non-loopback plaintext address
+- **THEN** the client refuses to connect and names the supported topologies
+
+### Requirement: The graphical client exposes an accessibility tree
+
+On platforms with an accessibility API the graphical client SHALL publish an
+accessibility tree whose nodes correspond to shared element ids: the sidebar as
+a tree, tabs as a tab list, hit targets as buttons, and each pane's visible
+lines as text.
+
+#### Scenario: A screen reader lands on the sidebar
+
+- **WHEN** a screen reader moves focus into the sidebar
+- **THEN** it reads the selected worktree's name and its position in the tree
+
+### Requirement: A worktree file drawer is shared session state
+
+Each worktree group SHALL carry the drawer's visibility, selected occupant and
+daemon pane-session identity in the shared session model. `SetDrawer` SHALL
+open or hide the worktree drawer while preserving the selected occupant when
+none is supplied. Hiding SHALL preserve its live pane session for reopen. A
+frontend's keyboard focus on the drawer SHALL remain client-local. Attaching a
+second frontend to the same worktree SHALL attach it to the existing drawer
+session; detaching one frontend SHALL leave the session available to its other
+attachments.
+
+#### Scenario: Two frontends share a drawer
+
+- **WHEN** a desktop and TUI attach to the same worktree with its drawer open
+- **THEN** both attach to the same daemon pane session, and detaching either
+  frontend leaves the other attached
+
+#### Scenario: Hide and reopen a drawer
+
+- **WHEN** a frontend hides and reopens the worktree drawer
+- **THEN** the drawer keeps its selected occupant and daemon pane session
+- **AND** keyboard focus remains local to the frontend that moved focus

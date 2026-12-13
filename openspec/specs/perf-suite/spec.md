@@ -10,6 +10,32 @@ as pure unit tests that CI does run.
 
 ## Requirements
 
+### Requirement: The five-minute idle benchmark measures native host and daemon resources
+
+The five-minute idle benchmark SHALL sample the thegn host and its isolated
+pane daemon over the same settled measurement window. On Darwin it SHALL report
+thread and descriptor start, end, and peak counts for each process, and enforce
+fixed thread-peak, descriptor-growth, and descriptor-peak ceilings. A required
+Darwin sample that is missing, malformed, or belongs to a process that
+disappeared SHALL fail the run rather than report zero. Linux SHALL continue to
+use its procfs resource sampler.
+
+#### Scenario: Darwin resource samples stay within their ceilings
+
+- **WHEN** a five-minute idle run completes on Darwin with valid host and daemon samples
+- **THEN** its JSON reports both processes' thread and descriptor counts over the shared window
+- **AND** the run fails with status 2 when a resource ceiling is exceeded
+
+#### Scenario: Darwin cannot provide a required resource sample
+
+- **WHEN** either process disappears or its thread or descriptor output is missing or malformed
+- **THEN** the run fails with status 1 and identifies the missing sample in its result
+
+#### Scenario: Linux resource sampling remains procfs-backed
+
+- **WHEN** the five-minute idle benchmark runs on Linux
+- **THEN** host and daemon resources continue to be read from procfs
+
 ### Requirement: Daemon idle resources are bounded and recovered after sessions
 
 The default Linux daemon SHALL document its idle process thread bound, including

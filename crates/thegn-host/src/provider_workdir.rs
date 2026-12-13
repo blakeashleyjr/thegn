@@ -176,6 +176,11 @@ pub fn is_provisioned_locally(id: &str) -> bool {
     false
 }
 
+/// Check either marker location without promoting legacy state.
+pub fn is_provisioned_locally_read_only(id: &str) -> bool {
+    provisioned_dir().join(id).exists() || legacy_provisioned_dir().join(id).exists()
+}
+
 /// Drop the local provisioned marker (sandbox destroyed/recycled) so a recreated
 /// bare VM under the same id isn't treated as provisioned.
 /// Removes both the shared-state marker and any legacy `thegn_dir()` one, so a
@@ -288,7 +293,8 @@ pub fn resolve(pc: &EnvProviderConfig, id: &str) -> String {
 mod tests {
     use super::{
         EnvProviderConfig, cache_home, cached_home, clear_provisioned, default_workdir,
-        extract_home, is_provisioned_locally, is_valid_home, legacy_cache_dir,
+        extract_home, is_provisioned_locally, is_provisioned_locally_read_only, is_valid_home,
+        legacy_cache_dir,
         legacy_provisioned_dir, mark_provisioned, probe_and_resolve_with, provisioned_dir, resolve,
         with_workdir_cd,
     };
@@ -453,6 +459,12 @@ mod tests {
         std::fs::create_dir_all(legacy_cache_dir()).unwrap();
         std::fs::write(legacy_cache_dir().join(id), "/home/nix\n").unwrap();
         assert!(!provisioned_dir().join(id).exists());
+
+        assert!(is_provisioned_locally_read_only(id));
+        assert!(
+            !provisioned_dir().join(id).exists(),
+            "read-only marker lookup does not promote legacy state"
+        );
 
         assert!(is_provisioned_locally(id), "legacy marker counts");
         assert!(

@@ -106,6 +106,9 @@ serializable form any external consumer can use. The row MUST be gated by
 `required_scope` and hidden when the serving scopes exclude reads. When no
 graph is available for the worktree the tool MUST return a "graph
 unavailable" result, per the degradation requirement.
+The tool MUST read caller data through the read-only state opener and MUST NOT
+create state database sidecars or write index rows in the mounted state
+directory.
 
 #### Scenario: The tool returns the blast-radius for the connection worktree
 
@@ -125,6 +128,13 @@ unavailable" result, per the degradation requirement.
 - **WHEN** the tool is called for a worktree with no persisted graph
 - **THEN** the result states the graph is unavailable instead of erroring or
   returning fabricated emptiness
+
+#### Scenario: Read-only state without a graph remains usable
+
+- **WHEN** a read-scope MCP client calls blast radius with a read-only state
+  directory and no saved graph
+- **THEN** the tool returns the graph-unavailable result without changing the
+  mounted state directory
 
 ### Requirement: The blast-radius degrades gracefully without an LSP
 
@@ -243,12 +253,22 @@ that implement it, MUST be gated by `required_scope` like every catalog
 verb (never a second policy table), and MUST be hidden when the serving
 scopes exclude reads. When the index is unavailable the tool MUST return a
 clear "index unavailable" result rather than an error or an empty fabrication.
+It MUST read persisted index and caller data through the read-only state opener.
+When the index is cold, it MUST build a bounded map in scratch state and MUST
+NOT write index rows or create database sidecars in the mounted state directory.
 
 #### Scenario: An MCP client reads the map
 
 - **WHEN** an MCP client with the read scope calls the map tool with a
   worktree argument
 - **THEN** it receives the ranked map rows for that worktree
+
+#### Scenario: A cold map works with read-only state
+
+- **WHEN** an MCP client with the read scope requests a map for an indexable
+  worktree whose index is cold while the state directory is read-only
+- **THEN** it receives a map built within the configured file and budget
+  limits, and the mounted state directory is unchanged
 
 #### Scenario: Scope gating hides the tool
 

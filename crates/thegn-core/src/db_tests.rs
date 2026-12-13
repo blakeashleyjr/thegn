@@ -961,6 +961,22 @@ fn read_only_current_missing_file_is_none() {
 }
 
 #[test]
+fn read_only_open_distinguishes_absence_from_a_non_file_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let absent = dir.path().join("absent.db");
+    assert!(Db::open_read_only_current_at(&absent).unwrap().is_none());
+
+    let wrong_type = dir.path().join("thegn.db");
+    std::fs::create_dir(&wrong_type).unwrap();
+    let error = match Db::open_read_only_current_at(&wrong_type) {
+        Ok(_) => panic!("a directory at the database path must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("not a regular file"));
+    assert!(Db::open_read_only_at(&wrong_type).is_err());
+}
+
+#[test]
 fn explicit_db_open_restricts_created_state_to_owner() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("profile/state/thegn");

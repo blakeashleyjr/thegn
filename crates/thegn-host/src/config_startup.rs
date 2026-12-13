@@ -6,8 +6,9 @@
 //! `--set` overrides), admits every non-DB layer strictly, only then installs
 //! the admitted `[database]` migration policy and opens the state store (so a
 //! legitimate older schema is upgraded, but never before the trusted layers
-//! were proven valid), captures host definitions strictly from the migrated
-//! store, admits the final candidate, and publishes it as generation 1 in the
+//! were proven valid). Explicitly read-only commands instead capture hosts
+//! through the current read-only DB view without installing that policy. The
+//! final candidate is then published as generation 1 in the
 //! process [`AdmissionStore`]. Only after publication are the admitted
 //! runtime effects installed. A trusted-layer failure is a typed hard error
 //! naming the source and key: there is no fallback to defaults. The one
@@ -362,12 +363,12 @@ pub(crate) struct ProcessInputs<'a> {
     pub(crate) profile: Option<&'a str>,
     pub(crate) overrides: &'a [String],
     pub(crate) actor: thegn_core::db::MigrationActor,
+    pub(crate) read_only_state: bool,
 }
 
-/// Capture the host-definition layer from the state store, after every
-/// non-DB layer was admitted. At startup (`install_policy`) the admitted
-/// `[database]` policy is installed before the first open, so an authorized
-/// controller upgrades a legitimate older schema here.
+/// Capture the host-definition layer after every non-DB layer was admitted.
+/// Mutating startup installs the admitted `[database]` policy before opening
+/// the store; an explicitly read-only command uses the existing schema view.
 ///
 /// No failure here is a refusal: a policy that cannot be installed, a
 /// refused migration, a newer schema, an unopenable store or an invalid
@@ -379,6 +380,7 @@ fn capture_hosts_from_store(
     cfg: &thegn_core::config::Config,
     actor: thegn_core::db::MigrationActor,
     install_policy: bool,
+    read_only_state: bool,
 ) -> HostLayer {
     use thegn_core::store::HostStore;
     let db_admission_t0 = std::time::Instant::now();
@@ -393,7 +395,16 @@ fn capture_hosts_from_store(
             &error.to_string(),
         )));
     }
-    let db = match thegn_core::db::Db::open() {
+    let open = if read_only_state {
+        match thegn_core::db::Db::open_read_only_current() {
+            Ok(Some(db)) => Ok(db),
+            Ok(None) => thegn_core::db::Db::open_memory(),
+            Err(error) => Err(error),
+        }
+    } else {
+        thegn_core::db::Db::open()
+    };
+    let db = match open {
         Ok(db) => db,
         Err(error) => {
             crate::perf_timing::early_startup_phase(
@@ -432,9 +443,18 @@ fn production_admit(
     actor: thegn_core::db::MigrationActor,
     install_policy: bool,
 ) -> Result<CapturedConfig, CaptureFailure> {
+    production_admit_with_state(seed, actor, install_policy, false)
+}
+
+fn production_admit_with_state(
+    seed: &ConfigCaptureSeed,
+    actor: thegn_core::db::MigrationActor,
+    install_policy: bool,
+    read_only_state: bool,
+) -> Result<CapturedConfig, CaptureFailure> {
     seed.admit_staged(
         &crate::platform::config_file_capture::startup_reader(),
-        |cfg| Ok(capture_hosts_from_store(cfg, actor, install_policy)),
+        |cfg| Ok(capture_hosts_from_store(cfg, actor, install_policy, read_only_state)),
     )
 }
 
@@ -459,8 +479,18 @@ pub(crate) fn admit_process(
         profile_paths: None,
         overrides: inputs.overrides,
     })?;
-    let (process, published) =
-        ProcessAdmission::admit_initial(seed, inputs.actor, &production_admit)?;
+    let read_only_state = inputs.read_only_state;
+    let admit = |seed: &ConfigCaptureSeed,
+                 actor: thegn_core::db::MigrationActor,
+                 install_policy: bool| {
+        production_admit_with_state(
+            seed,
+            actor,
+            install_policy && !read_only_state,
+            read_only_state,
+        )
+    };
+    let (process, published) = ProcessAdmission::admit_initial(seed, inputs.actor, &admit)?;
     let hosts_note = process.notes().hosts_unavailable.clone();
     if PROCESS.set(process).is_err() {
         // Unreachable in practice (startup is single-threaded and the early
