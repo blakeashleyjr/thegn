@@ -521,6 +521,28 @@ fn day_delta_marks_a_clock_on_a_different_calendar_date() {
 }
 
 #[test]
+fn day_delta_reports_the_full_two_day_world_clock_difference() {
+    let clocks = [ResolvedClock {
+        label: "remote".into(),
+        zone: Tz::Pacific__Kiritimati,
+        format: ClockFormat::H24,
+        show_date: false,
+        is_home: false,
+    }];
+    let now = utc(2026, 1, 2, 10, 30);
+
+    let ahead = read_clocks(&clocks, now, Tz::Pacific__Pago_Pago);
+    assert_eq!(ahead[0].day_delta, 2);
+
+    let clocks = [ResolvedClock {
+        zone: Tz::Pacific__Pago_Pago,
+        ..clocks[0].clone()
+    }];
+    let behind = read_clocks(&clocks, now, Tz::Pacific__Kiritimati);
+    assert_eq!(behind[0].day_delta, -2);
+}
+
+#[test]
 fn readings_carry_row_format_and_date_policy_without_changing_deltas() {
     let clocks = vec![
         ResolvedClock {

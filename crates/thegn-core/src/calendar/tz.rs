@@ -399,7 +399,7 @@ pub struct ClockReading {
     pub abbrev: String,
     /// Signed minutes this zone is ahead of home. Zero for the home row.
     pub delta_from_home_mins: i32,
-    /// Calendar-date difference from home: -1, 0 or +1.
+    /// Signed calendar-date difference from home, from -2 through +2.
     pub day_delta: i8,
     pub is_home: bool,
 }
@@ -432,11 +432,7 @@ pub fn read_clocks(clocks: &[ResolvedClock], now: DateTime<Utc>, home: Tz) -> Ve
                 // Computed from both offsets AT `now`, so half-hour zones and
                 // mismatched DST shoulder seasons need no special casing.
                 delta_from_home_mins: (off - home_offset) / 60,
-                day_delta: match date.num_days_from_ce() - home_date.num_days_from_ce() {
-                    d if d > 0 => 1,
-                    d if d < 0 => -1,
-                    _ => 0,
-                },
+                day_delta: (date.num_days_from_ce() - home_date.num_days_from_ce()) as i8,
                 is_home: c.is_home,
             }
         })

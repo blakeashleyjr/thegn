@@ -135,6 +135,8 @@ fn flatten_sorted(occurrences: Vec<std::sync::Arc<CalEvent>>, home: Tz) -> Vec<C
 }
 
 /// The home row followed by the configured world clocks, evaluated at `now`.
+/// Each row's `day_delta` is its signed local-date difference from home
+/// (`-2..=2`).
 pub(crate) fn clocks_json(cfg: &CalendarConfig, now: DateTime<Utc>) -> Value {
     let home = home_zone(cfg);
     let twelve_hour = thegn_core::calendar::resolve_time_format(
@@ -314,5 +316,22 @@ mod tests {
         assert_eq!(rows[0]["format"], "h12");
         assert_eq!(rows[0]["time"], "12:00pm");
         assert_eq!(rows[0]["show_date"], false);
+    }
+
+    #[test]
+    fn clocks_report_signed_day_delta_as_an_integer() {
+        let cfg = CalendarConfig {
+            home_zone: "Pacific/Pago_Pago".into(),
+            clocks: vec![thegn_core::config_calendar::WorldClock {
+                zone: "Pacific/Kiritimati".into(),
+                ..Default::default()
+            }],
+            ..CalendarConfig::default()
+        };
+        let now: DateTime<Utc> = "2026-01-02T10:30:00Z".parse().unwrap();
+        let v = clocks_json(&cfg, now);
+        let rows = v.as_array().unwrap();
+        assert_eq!(rows[1]["day_delta"], 2);
+        assert!(rows[1]["day_delta"].is_number());
     }
 }

@@ -372,6 +372,67 @@ fn world_clock_rows_honor_mixed_formats_dates_and_safe_narrow_output() {
     }
 }
 
+#[test]
+fn world_clock_rows_render_full_signed_day_deltas_unless_showing_date() {
+    use crate::detail::{Cell, Section};
+
+    let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+    let mut st = status_state(BTreeMap::new(), true, None);
+    st.ui.show_agenda = false;
+    st.ui.has_sources = false;
+    st.now = date.and_hms_opt(10, 30, 0).unwrap().and_utc();
+    st.home = Tz::Pacific__Pago_Pago;
+    st.clocks = vec![
+        ResolvedClock {
+            label: "kiritimati".into(),
+            zone: Tz::Pacific__Kiritimati,
+            format: ClockFormat::H24,
+            show_date: false,
+            is_home: false,
+        },
+        ResolvedClock {
+            label: "pago pago".into(),
+            zone: Tz::Pacific__Pago_Pago,
+            format: ClockFormat::H24,
+            show_date: false,
+            is_home: false,
+        },
+        ResolvedClock {
+            label: "kiritimati date".into(),
+            zone: Tz::Pacific__Kiritimati,
+            format: ClockFormat::H24,
+            show_date: true,
+            is_home: false,
+        },
+    ];
+    let sections = render::sections_of(&st);
+    let Some(Section::Table(table)) = sections.iter().find(|section| {
+        matches!(section, Section::Table(table) if table.rows.len() == 3)
+    }) else {
+        panic!("world-clock table missing")
+    };
+    let day_markers: Vec<&str> = table
+        .rows
+        .iter()
+        .map(|row| match &row[5] {
+            Cell::Text(value, _) => value.as_str(),
+            Cell::Bar(_, _, _) => panic!("day marker cell is not text"),
+        })
+        .collect();
+    assert_eq!(day_markers, vec!["+2d", "", ""]);
+    assert!(matches!(&table.rows[2][1], Cell::Text(value, _) if value == "2026-01-03"));
+
+    st.home = Tz::Pacific__Kiritimati;
+    st.clocks[0].zone = Tz::Pacific__Pago_Pago;
+    let sections = render::sections_of(&st);
+    let Some(Section::Table(table)) = sections.iter().find(|section| {
+        matches!(section, Section::Table(table) if table.rows.len() == 3)
+    }) else {
+        panic!("world-clock table missing")
+    };
+    assert!(matches!(&table.rows[0][5], Cell::Text(value, _) if value == "-2d"));
+}
+
 fn status_state(
     events: BTreeMap<NaiveDate, Vec<Arc<CalEvent>>>,
     loaded: bool,
