@@ -4975,6 +4975,10 @@ fn quit_key_opens_prompt_when_confirm_quit_is_on_and_runs_at_once_when_off() {
 
 #[cfg(unix)]
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: waits on a short harmless shell child, never on the event loop"
+)]
 fn custom_shell_action_never_writes_to_the_host_terminal() {
     // `output()` captures stdout/stderr only when they were left at their
     // default; a detached action must have them pinned to /dev/null, otherwise
@@ -4996,6 +5000,10 @@ fn custom_shell_action_never_writes_to_the_host_terminal() {
 
 #[cfg(unix)]
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: waits on a short harmless shell child, never on the event loop"
+)]
 fn custom_shell_action_runs_in_the_active_worktree() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("ran");
