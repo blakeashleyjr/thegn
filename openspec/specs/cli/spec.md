@@ -354,8 +354,10 @@ the write request and applied by the issue handler.
 #### Scenario: Invalid open state returns an error
 
 - **WHEN** session open cannot resolve its required worktree, agent stage, or
-  prompt state
-- **THEN** the command returns a named error instead of panicking
+  prompt state, or a brief file has an invalid binding or placeholder
+- **THEN** the command returns an actionable error naming `--vars` or the brief
+  path and reason, without echoing binding values or unvalidated placeholder
+  text, instead of panicking
 
 #### Scenario: The roster is scriptable
 
@@ -373,8 +375,15 @@ the write request and applied by the issue handler.
 
 - **WHEN** `thegn session open --track <issue>` or `thegn agent run --track
 <issue>` names an issue that already has an active dispatch row
-- **THEN** the command refuses before the session is opened, so no worker is
-  launched only to be killed by the post-open tracking admission
+- **THEN** the command refuses before the session is opened, names the active
+  dispatch row id, and launches no worker
+
+#### Scenario: A late tracking refusal reports cleanup outcome
+
+- **WHEN** an active row is admitted after the pre-open check but before the
+  newly opened session is tracked
+- **THEN** the command reports the refusal and whether cleanup killed the new
+  session; if cleanup fails, it names the session that may remain untracked
 
 #### Scenario: A tracked wait closes its row at the observed exit
 

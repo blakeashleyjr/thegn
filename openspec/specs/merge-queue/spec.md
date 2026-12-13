@@ -579,6 +579,13 @@ become an expiry-sweep candidate.
   ungrouped repo root — and the worktree directory and branch are left in
   place
 
+#### Scenario: Integration tracking canonicalizes whitespace worktree names
+
+- **WHEN** `thegn land` or `thegn integrate` records an outcome from a
+  worktree named `fix login:`
+- **THEN** the roster records the outcome under canonical issue id
+  `local:fix-login-` and does not report tracking as unavailable
+
 #### Scenario: Destructive on_landed degrades to filing for a land-in-place
 
 - **WHEN** `thegn land` lands a branch with `on_landed = "remove"`
