@@ -60,9 +60,13 @@ config_enum! {
 
 impl FailoverMode {
     /// A bring-up failure blocks the pane (raising a modal) rather than silently
-    /// degrading to the host — true for `halt` and `ask`.
+    /// degrading to the host. True for every mode: `auto` is a compatibility
+    /// alias that no longer authorizes a host shell (THE-418), so it halts like
+    /// `halt`; only `ask` adds the run-on-host choice to the modal.
     pub fn blocks(self) -> bool {
-        matches!(self, FailoverMode::Halt | FailoverMode::Ask)
+        match self {
+            FailoverMode::Halt | FailoverMode::Ask | FailoverMode::Auto => true,
+        }
     }
     /// Legacy bool mapping: `true` allowed a host fallback (`auto`), `false`
     /// halted.
@@ -120,6 +124,34 @@ config_enum! {
         Packed = "packed" | "pack",
         Dedicated = "dedicated" | "exclusive",
     } default = Auto;
+}
+
+/// Deserialize a placement-mode CONSTRAINT floor (`[placement]
+/// strictest_allowed_mode`, `[zone.<n>] placement_floor`). Unlike a preference,
+/// a typo here must not fall back to the enum default `auto` — that means "no
+/// floor" and would silently let every env pack onto shared hosts. Production
+/// admission rejects unknown values before Serde; a tolerant direct load warns
+/// and fails closed to the strictest class, `dedicated`.
+pub(crate) fn de_mode_floor<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<PlacementModePref, D::Error> {
+    let s = String::deserialize(d)?;
+    Ok(
+        PlacementModePref::from_str_validated(&s).unwrap_or_else(|e| {
+            config_warn(&format!(
+                "{e}; placement mode floor fails closed to \"dedicated\""
+            ));
+            PlacementModePref::Dedicated
+        }),
+    )
+}
+
+/// The `Option` form of `de_mode_floor` for the per-zone floor: only invoked
+/// when the key is present (absence ⇒ `None` via `#[serde(default)]`).
+pub(crate) fn de_mode_floor_opt<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<PlacementModePref>, D::Error> {
+    de_mode_floor(d).map(Some)
 }
 
 config_enum! {
@@ -391,7 +423,10 @@ pub struct PlacementConfig {
     /// overrides per env).
     pub mode: PlacementModePref,
     /// Constraint floor on the mode (trusted layers only): requests may be
-    /// stricter, never looser. `auto` = no floor.
+    /// stricter, never looser. `auto` = no floor. Production admission rejects
+    /// unknown values; tolerant direct loads fail closed to `dedicated` (see
+    /// `de_mode_floor`).
+    #[serde(deserialize_with = "de_mode_floor")]
     pub strictest_allowed_mode: PlacementModePref,
     pub pack_strategy: PackStrategy,
     pub on_exhaustion: OnExhaustion,
@@ -595,6 +630,42 @@ mod tests {
 
     fn cfg_from(toml: &str) -> Config {
         toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn unknown_mode_floor_fails_closed_to_dedicated() {
+        // THE-3352: a typo in a constraint floor used to resolve to the enum
+        // default `auto` ("no floor"), silently allowing packed placement.
+        let cfg = cfg_from(
+            r#"
+            [placement]
+            strictest_allowed_mode = "dedicate"
+            "#,
+        );
+        assert_eq!(
+            cfg.placement.strictest_allowed_mode,
+            PlacementModePref::Dedicated
+        );
+        // A packed request is clamped up to the (fail-closed) floor.
+        assert_eq!(
+            clamp_mode(
+                PlacementModePref::Packed,
+                cfg.placement.strictest_allowed_mode
+            ),
+            PlacementModePref::Dedicated
+        );
+        // Valid values and aliases still parse as written.
+        let cfg = cfg_from("[placement]\nstrictest_allowed_mode = \"pack\"\n");
+        assert_eq!(
+            cfg.placement.strictest_allowed_mode,
+            PlacementModePref::Packed
+        );
+        // The per-zone floor is a constraint too and fails closed the same way.
+        let z: crate::zone::ZoneConfig =
+            toml::from_str("placement_floor = \"exclusve\"\n").unwrap();
+        assert_eq!(z.placement_floor, Some(PlacementModePref::Dedicated));
+        let z: crate::zone::ZoneConfig = toml::from_str("").unwrap();
+        assert_eq!(z.placement_floor, None);
     }
 
     #[test]

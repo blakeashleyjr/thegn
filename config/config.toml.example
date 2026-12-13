@@ -4140,11 +4140,11 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # #    over the Sprites WSS exec API directly (no `sprite` CLI), and reattaches its
 # #    live session (replaying scrollback) across restarts. Set `exec = "cli"` to
 # #    use the `interactive_command` bridge (the only case it is used).
-# # FAILOVER — by default, if the sprite can't be brought up (bad/expired token,
-# #   API down, quota), the worktree's pane HALTS with a warning modal (the real
-# #   cause + a retry) rather than silently dropping to a host shell (see
-# #   [sandbox] failover). Override per-env to prompt or auto-degrade instead:
-# # failover = "ask"           # "halt" | "ask" (prompt: retry / run-on-host) | "auto"
+# # FAILOVER — if the sprite can't be brought up (bad/expired token, API down,
+# #   quota), the worktree's pane HALTS with a warning modal (the real cause + a
+# #   retry) rather than silently dropping to a host shell (see [sandbox]
+# #   failover). Set "ask" to offer an explicit retry / run-on-host choice:
+# # failover = "ask"           # "halt" | "ask" (prompt: retry / run-on-host) | "auto" (halts like halt)
 #
 # ── Example: Hetzner Cloud (experimental; live lifecycle unverified) ────────
 # The budget alternative to a managed sandbox provider: thegn provisions a VPS

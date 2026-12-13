@@ -353,6 +353,40 @@ pub fn resolve_present_cached(secret_ref: &str) -> bool {
     )
 }
 
+/// Return a token-presence result without starting provider credential I/O.
+/// Environment variables and literals are cheap to inspect directly; file and
+/// keyring refs are answered only when their TTL memo is already populated.
+/// `None` means this check has no cached answer; callers must not treat it as
+/// proof that the token is missing.
+pub fn resolve_present_nonblocking(secret_ref: &str) -> Option<bool> {
+    use std::time::{Duration, Instant};
+
+    let reference = SecretRef::parse(secret_ref, BareAs::EnvName);
+    match &reference {
+        SecretRef::Env { var } => {
+            return Some(
+                std::env::var(var)
+                    .ok()
+                    .is_some_and(|value| !value.trim().is_empty()),
+            );
+        }
+        SecretRef::Literal(_) => return Some(reference.is_configured()),
+        SecretRef::Keyring { .. } | SecretRef::File { .. } => {}
+    }
+
+    let now = Instant::now();
+    let guard = match presence_memo().try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    guard
+        .get(secret_ref)
+        .and_then(|(present, at)| {
+            (now.duration_since(*at) < Duration::from_secs(60)).then_some(*present)
+        })
+}
+
 /// Whether a typed [`SecretRef`] resolves, using the cached presence check —
 /// names/backends only, never fetching a value into a printable place. A
 /// literal is "present" iff configured (it carries its own value). For
@@ -2056,6 +2090,18 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn nonblocking_presence_does_not_resolve_cold_file_or_keyring_refs() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let file_ref = format!("file:/tmp/thegn-cold-presence-{nonce}");
+        let keyring_ref = format!("keyring:thegn-cold-presence-{nonce}");
+        assert_eq!(resolve_present_nonblocking(&file_ref), None);
+        assert_eq!(resolve_present_nonblocking(&keyring_ref), None);
     }
 
     #[test]
