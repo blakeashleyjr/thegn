@@ -6323,6 +6323,49 @@ fn test_shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Cut a detached helper off the host's controlling terminal. The TUI owns that
+/// tty in raw mode: an inherited stdout/stderr paints over the frame and an
+/// inherited stdin competes with the event loop for keystrokes.
+fn detach_helper_stdio(cmd: &mut std::process::Command) {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+}
+
+/// The detached command for a `[[actions]] run = "…"` keybind, in `cwd`.
+fn custom_shell_action_command(
+    run: &str,
+    cwd: Option<std::path::PathBuf>,
+) -> std::process::Command {
+    let argv = thegn_core::shellinv::run_argv(&thegn_core::util::shell(), run);
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    detach_helper_stdio(&mut cmd);
+    cmd
+}
+
+/// The shell line that follows a sandbox container's logs in a pane. Every
+/// argv element is shell-quoted: `[sandbox] oci_host` is free-form config (a
+/// podman URL can carry `?`/`&`), and a bare join hands it to `sh -c` raw.
+fn container_logs_command(
+    cfg: &thegn_core::config::SandboxConfig,
+    backend: thegn_core::sandbox::Backend,
+    name: &str,
+) -> String {
+    thegn_core::util::sh_join(&thegn_core::sandbox::container_logs_argv(
+        cfg, backend, name,
+    ))
+}
+
+/// A layout export/import path typed at the prompt: trimmed, with a leading
+/// `~` expanded like every other user-supplied path.
+fn layout_file_path(text: &str) -> String {
+    thegn_core::util::expand_tilde(text.trim())
+}
+
 /// Resolve a (possibly worktree-relative) failure path to an absolute path the
 /// editor can open.
 fn resolve_loc_path(worktree: &std::path::Path, path: &str) -> String {
@@ -22353,7 +22396,7 @@ async fn event_loop<T: Terminal>(
                                         }
                                     }
                                     HostInputKind::ExportLayout => {
-                                        let path = text.trim().to_string();
+                                        let path = layout_file_path(&text);
                                         match (
                                             active_tab_layout_spec(&session, &panes)
                                                 .and_then(|s| s.to_json().ok()),
@@ -22398,7 +22441,7 @@ async fn event_loop<T: Terminal>(
                                         }
                                     }
                                     HostInputKind::ImportLayout => {
-                                        let path = text.trim().to_string();
+                                        let path = layout_file_path(&text);
                                         let tx = layout_file_tx.clone();
                                         let wake = waker.clone();
                                         let result_path = path.clone();
@@ -24380,6 +24423,7 @@ async fn event_loop<T: Terminal>(
                                                 for name in clear_names {
                                                     c.env_remove(name);
                                                 }
+                                                detach_helper_stdio(&mut c);
                                                 let spawned =
                                                     crate::actions::spawn_detached_reaped(c);
                                                 model.status = if spawned {
@@ -27650,12 +27694,11 @@ async fn event_loop<T: Terminal>(
                                     let backend =
                                         thegn_core::sandbox::Backend::parse(&cont.backend)
                                             .unwrap_or(thegn_core::sandbox::Backend::Podman);
-                                    let argv = thegn_core::sandbox::container_logs_argv(
+                                    let cmd = container_logs_command(
                                         &keymap.config().sandbox,
                                         backend,
                                         &cont.name,
                                     );
-                                    let cmd = argv.join(" ");
                                     let cwd_o = active_cwd(&session);
                                     open_command_pane(
                                         &mut session,
@@ -28376,17 +28419,12 @@ async fn event_loop<T: Terminal>(
                                     Some(crate::keymap::HostCustomAction::Shell {
                                         run, ..
                                     }) => {
-                                        let argv = thegn_core::shellinv::run_argv(
-                                            &thegn_core::util::shell(),
-                                            &run,
+                                        crate::actions::spawn_detached_reaped(
+                                            custom_shell_action_command(
+                                                &run,
+                                                active_cwd(&session),
+                                            ),
                                         );
-                                        let mut cmd =
-                                            std::process::Command::new(&argv[0]);
-                                        cmd.args(&argv[1..]);
-                                        if let Some(dir) = active_cwd(&session) {
-                                            cmd.current_dir(dir);
-                                        }
-                                        crate::actions::spawn_detached_reaped(cmd);
                                     }
                                     Some(crate::keymap::HostCustomAction::Composite {
                                         action: composite,
