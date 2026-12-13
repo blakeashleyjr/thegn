@@ -7,6 +7,12 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Pairing rows can record a device kind, a device policy and the peer a device token is bound to (schema v125).
+  `thegn pair list` shows a device column, and `--json` includes the three fields. Restart a running daemon after
+  upgrading: it still has the v124 schema open.
+
 ## [0.1.0-alpha.161] — 2026-12-12
 
 A groundwork release. It tightens how thegn treats untrusted agent output and provider credentials, makes the

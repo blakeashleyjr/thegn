@@ -70,6 +70,13 @@ pub struct PairingRow {
     /// `NULL` until an in-app / `thegn pair approve` decision.
     pub approved_at: Option<i64>,
     pub revoked_at: Option<i64>,
+    /// `None` for an ordinary token; `Some("phone")` for a device token (v125).
+    pub device_kind: Option<String>,
+    /// The device policy JSON, stored verbatim. `None` for ordinary tokens (v125).
+    pub device_policy: Option<String>,
+    /// The iroh endpoint id this token is bound to. `None` until a device
+    /// token is redeemed and bound (v125).
+    pub bound_peer: Option<String>,
 }
 
 /// Daemon registry + session leases + pairings — the control-plane store.
@@ -149,4 +156,8 @@ pub trait ControlStore {
     /// Move a live pairing's `expires_at` (the Lead token's sliding refresh,
     /// b155). Only an unrevoked row moves; `Ok(false)` otherwise.
     fn slide_pairing_expiry(&self, pairing_id: &str, expires_at: i64) -> Result<bool>;
+    /// Bind an unrevoked `kind = "token"` row to `peer`, only while its
+    /// `bound_peer` is still NULL. Returns `Ok(false)` for a missing, revoked,
+    /// non-token or already-bound row; it never overwrites a bound peer.
+    fn bind_pairing_peer(&self, pairing_id: &str, peer: &str) -> Result<bool>;
 }

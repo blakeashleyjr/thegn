@@ -150,6 +150,9 @@ pub fn mint(
         redeemed_at: None,
         approved_at: Some(now_ms),
         revoked_at: None,
+        device_kind: None,
+        device_policy: None,
+        bound_peer: None,
     };
     Minted { token, row }
 }

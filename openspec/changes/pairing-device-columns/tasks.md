@@ -1,0 +1,5 @@
+- [x] Add the v125 `pairings` device columns with an idempotent migration and schema check.
+- [x] Carry `device_kind`, `device_policy` and `bound_peer` on `PairingRow` through every read and write.
+- [x] Add `ControlStore::bind_pairing_peer` (set once, never overwrite, tokens only, unrevoked only).
+- [x] Show the device kind in `thegn pair list` and the three fields in `--json`.
+- [x] Add migration, round-trip, bind and `pair list` regression tests.

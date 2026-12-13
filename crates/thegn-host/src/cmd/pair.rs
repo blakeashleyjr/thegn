@@ -11,7 +11,7 @@ use thegn_core::config::Config;
 use thegn_core::control::{PairingUrl, ScopeSet, TokenKind};
 use thegn_core::db::Db;
 use thegn_core::outln;
-use thegn_core::store::ControlStore;
+use thegn_core::store::{ControlStore, PairingRow};
 use thegn_svc::control::auth;
 
 #[derive(clap::Subcommand, Clone)]
@@ -186,23 +186,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
         PairAction::List { json } => {
             let rows = db.pairings()?;
             if json {
-                let out: Vec<_> = rows
-                    .iter()
-                    .map(|p| {
-                        serde_json::json!({
-                            "pairing_id": p.pairing_id,
-                            "kind": p.kind,
-                            "scopes": p.scope,
-                            "label": p.label,
-                            "parent_id": p.parent_id,
-                            "created_at": p.created_at,
-                            "expires_at": p.expires_at,
-                            "redeemed_at": p.redeemed_at,
-                            "approved_at": p.approved_at,
-                            "revoked_at": p.revoked_at,
-                        })
-                    })
-                    .collect();
+                let out: Vec<_> = rows.iter().map(pairing_json).collect();
                 outln!("{}", serde_json::to_string_pretty(&out)?);
             } else if rows.is_empty() {
                 outln!("no pairings");
@@ -221,9 +205,10 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
                         "live"
                     };
                     outln!(
-                        "{}  {:5}  [{}]  {}  {}",
+                        "{}  {:5}  {:5}  [{}]  {}  {}",
                         p.pairing_id,
                         p.kind,
+                        device_cell(&p),
                         p.scope,
                         state,
                         p.label
@@ -481,6 +466,38 @@ fn run_direct(action: DirectAction) -> Result<()> {
     Ok(())
 }
 
+/// The `device` cell of `thegn pair list`: the device kind, or `-` for an
+/// ordinary token.
+fn device_cell(p: &PairingRow) -> &str {
+    p.device_kind.as_deref().unwrap_or("-")
+}
+
+/// One `thegn pair list --json` object. The device policy is emitted as parsed
+/// JSON; a stored policy that does not parse is kept as a string so `--json`
+/// never fails on a bad row.
+fn pairing_json(p: &PairingRow) -> serde_json::Value {
+    let device_policy = match p.device_policy.as_deref() {
+        None => serde_json::Value::Null,
+        Some(raw) => serde_json::from_str::<serde_json::Value>(raw)
+            .unwrap_or_else(|_| serde_json::Value::String(raw.to_string())),
+    };
+    serde_json::json!({
+        "pairing_id": p.pairing_id,
+        "kind": p.kind,
+        "scopes": p.scope,
+        "label": p.label,
+        "parent_id": p.parent_id,
+        "created_at": p.created_at,
+        "expires_at": p.expires_at,
+        "redeemed_at": p.redeemed_at,
+        "approved_at": p.approved_at,
+        "revoked_at": p.revoked_at,
+        "device_kind": p.device_kind,
+        "device_policy": device_policy,
+        "bound_peer": p.bound_peer,
+    })
+}
+
 #[cfg(all(test, feature = "iroh"))]
 mod direct_tests {
     use super::*;
@@ -523,5 +540,62 @@ mod direct_tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row() -> PairingRow {
+        PairingRow {
+            pairing_id: "p1".into(),
+            kind: "token".into(),
+            token_hash: "h".into(),
+            scope: "read".into(),
+            label: String::new(),
+            parent_id: None,
+            created_at: 1,
+            expires_at: None,
+            redeemed_at: None,
+            approved_at: Some(1),
+            revoked_at: None,
+            device_kind: None,
+            device_policy: None,
+            bound_peer: None,
+        }
+    }
+
+    #[test]
+    fn pair_list_json_includes_device_fields_and_parses_policy() {
+        let plain = pairing_json(&row());
+        assert!(plain["device_kind"].is_null());
+        assert!(plain["device_policy"].is_null());
+        assert!(plain["bound_peer"].is_null());
+
+        let mut device = row();
+        device.device_kind = Some("phone".into());
+        device.device_policy = Some(r#"{"scopes":["read"]}"#.into());
+        device.bound_peer = Some("peer-a".into());
+        let json = pairing_json(&device);
+        assert_eq!(json["device_kind"], "phone");
+        assert_eq!(json["bound_peer"], "peer-a");
+        assert!(json["device_policy"].is_object(), "{json}");
+        assert_eq!(json["device_policy"]["scopes"][0], "read");
+    }
+
+    #[test]
+    fn pair_list_json_keeps_unparseable_policy_as_string() {
+        let mut device = row();
+        device.device_policy = Some("not json{".into());
+        assert_eq!(pairing_json(&device)["device_policy"], "not json{");
+    }
+
+    #[test]
+    fn pair_list_device_cell_dashes_when_absent() {
+        let mut p = row();
+        assert_eq!(device_cell(&p), "-");
+        p.device_kind = Some("phone".into());
+        assert_eq!(device_cell(&p), "phone");
     }
 }

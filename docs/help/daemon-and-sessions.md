@@ -429,8 +429,10 @@ machine (or another window) can attach.
    The code is printed **once**; only its hash is stored.
 3. The client redeems the URL for a token.
 
-`thegn pair list` shows every pairing and its state; `thegn pair revoke
-<id>` kills one (live streams drop on the next event).
+`thegn pair list` shows every pairing, its device kind (`phone`, or `-` for
+an ordinary token) and its state; `--json` also reports the device policy and
+the peer a device token is bound to. `thegn pair revoke <id>` kills one (live
+streams drop on the next event).
 
 > **The native backend is plaintext.** The control plane carries full PTY I/O
 > and bearer credentials, so direct mode is loopback-only. For remote access,
