@@ -525,6 +525,14 @@ impl BranchSet {
             .any(|t| t.starts_with(&b_slash) || branch.starts_with(&format!("{t}/")))
     }
 
+    /// Whether a taken name is a path ancestor of `branch` (`feat` blocks
+    /// `feat/x`). No `-N` suffix on `branch` can clear such a collision.
+    fn ancestor_taken(&self, branch: &str) -> bool {
+        branch
+            .match_indices('/')
+            .any(|(index, _)| self.taken.contains(&branch[..index]))
+    }
+
     /// Drop a name from the set — used when renaming a worktree so its own
     /// current branch doesn't count as a collision against the new name.
     pub fn remove(&mut self, branch: &str) {
@@ -559,8 +567,15 @@ pub fn human_base(human: &str, cfg: &Config) -> String {
 }
 
 /// Suffix `base` with `-1`, `-2`, … until it avoids every taken name.
+///
+/// When a taken branch is a path ancestor of `base` (`feat` exists and `base`
+/// is `feat/x`), no suffix can help; `base` is returned unchanged so Git
+/// refuses it with its own reason instead of this loop never terminating.
 pub fn dedupe(base: &str, taken: &BranchSet) -> String {
     let mut candidate = base.to_string();
+    if taken.ancestor_taken(base) {
+        return candidate;
+    }
     let mut n = 0;
     while taken.taken(&candidate) {
         n += 1;
@@ -580,7 +595,13 @@ pub fn branch_name_checked(
         Some(name) => human_base(name, cfg),
         None => candidate_name(cfg),
     };
-    Ok(dedupe(&base, &BranchSet::load_checked(root)?))
+    let taken = BranchSet::load_checked(root)?;
+    if taken.ancestor_taken(&base) {
+        return Err(format!(
+            "cannot create branch {base}: an existing branch is a path prefix of it"
+        ));
+    }
+    Ok(dedupe(&base, &taken))
 }
 
 /// Best effort; failures are logged at debug; use the `_checked` variant when
@@ -905,13 +926,22 @@ pub fn add_checked_with_state(
 ) -> Result<(), AddError> {
     if cfg.worktree_mode == WorktreeMode::InRepo {
         // Keep .worktrees out of git locally without touching tracked .gitignore.
-        let excl = root.join(".git/info/exclude");
+        // The common dir, not `<root>/.git`: a submodule checkout's `.git` is
+        // a gitdir file, and `info/exclude` lives in the common directory.
+        let excl = util::git_common_dir(root).join("info").join("exclude");
         if let Ok(contents) = std::fs::read_to_string(&excl)
-            && !contents.lines().any(|l| l == ".worktrees/")
+            && !contents.lines().any(|l| l.trim_end() == ".worktrees/")
         {
             use std::io::Write;
+            // Without a separator, a file lacking its final newline would
+            // glue the entry onto the last pattern and break both.
+            let sep = if contents.is_empty() || contents.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
             if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&excl) {
-                let _ = writeln!(f, ".worktrees/"); // best-effort: exclude-file append: advisory; worst case .worktrees/ shows in git status
+                let _ = writeln!(f, "{sep}.worktrees/"); // best-effort: exclude-file append: advisory; worst case .worktrees/ shows in git status
             }
         }
     }
@@ -998,7 +1028,9 @@ pub fn add_checked_with_state(
         // a remote credential helper would otherwise prompt for input.
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
-        .args(["worktree", "add", "--quiet", "-b", branch])
+        // `--` ends option parsing: a base (config, symbolic HEAD) or path
+        // starting with `-` must stay an operand, never become a flag.
+        .args(["worktree", "add", "--quiet", "-b", branch, "--"])
         .arg(path)
         .arg(base)
         .output();
@@ -2223,6 +2255,117 @@ mod tests {
         let taken = BranchSet::from_names(["a".into(), "a-1".into()]);
         assert_eq!(dedupe("a", &taken), "a-2");
         assert_eq!(dedupe("b", &taken), "b");
+    }
+
+    #[test]
+    fn dedupe_terminates_when_an_ancestor_branch_is_taken() {
+        // `feat` exists, so Git can never create `feat/x` or any `feat/x-N`;
+        // the suffix loop used to spin forever on this input.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let taken = BranchSet::from_names(["feat".into()]);
+            let _ = tx.send(dedupe("feat/x", &taken)); // best-effort: receiver may have timed out
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dedupe must terminate when an ancestor branch is taken");
+        assert_eq!(result, "feat/x");
+        let taken = BranchSet::from_names(["feat/x/y".into()]);
+        assert_eq!(dedupe("feat/x", &taken), "feat/x-1");
+    }
+
+    #[test]
+    fn branch_name_checked_refuses_a_taken_ancestor() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let cfg = Config {
+            branch_prefix: "lanes/".into(),
+            ..Default::default()
+        };
+        assert!(util::git_ok(&repo, &["branch", "lanes"]));
+        let error = branch_name_checked(&repo, Some("lane"), &cfg).unwrap_err();
+        assert!(error.contains("path prefix"), "{error}");
+    }
+
+    #[test]
+    fn add_keeps_a_dash_base_as_an_operand() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let path = scratch.path().join("lane");
+        // Unfenced, Git parsed this base as the `--no-checkout` flag and
+        // created a worktree off HEAD; it must be refused as a bad ref.
+        let error =
+            add_checked_with_state(&repo, "lane", "--no-checkout", &path, &Config::default())
+                .unwrap_err();
+        assert!(!error.branch_created, "{error:?}");
+        assert!(!path.exists(), "{error:?}");
+        assert_eq!(branch_exists_checked(&repo, "lane"), Ok(false));
+    }
+
+    #[test]
+    fn in_repo_add_keeps_an_unterminated_exclude_pattern_intact() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let exclude = repo.join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, "*.log").unwrap();
+        let cfg = Config {
+            worktree_mode: WorktreeMode::InRepo,
+            ..Default::default()
+        };
+        add_checked_with_state(&repo, "lane", "main", &repo.join(".worktrees/lane"), &cfg).unwrap();
+        let contents = std::fs::read_to_string(&exclude).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines, ["*.log", ".worktrees/"], "{contents:?}");
+    }
+
+    #[test]
+    fn in_repo_add_writes_the_exclude_of_a_gitdir_file_checkout() {
+        // A checkout whose `.git` is a gitdir file (submodule-style) keeps
+        // `info/exclude` in its common dir, not under `<root>/.git/`.
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let separate = scratch.path().join("separate.git");
+        assert!(util::git_ok(
+            &repo,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                &separate.to_string_lossy()
+            ]
+        ));
+        for args in [
+            &["config", "user.email", "t@t.t"][..],
+            &["config", "user.name", "t"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-q", "-m", "init"],
+        ] {
+            assert!(util::git_ok(&repo, args));
+        }
+        assert!(repo.join(".git").is_file());
+        let exclude = separate.join("info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, "").unwrap();
+        let cfg = Config {
+            worktree_mode: WorktreeMode::InRepo,
+            ..Default::default()
+        };
+        add_checked_with_state(&repo, "lane", "main", &repo.join(".worktrees/lane"), &cfg).unwrap();
+        let contents = std::fs::read_to_string(&exclude).unwrap();
+        assert!(
+            contents.lines().any(|line| line == ".worktrees/"),
+            "{contents:?}"
+        );
     }
 
     #[test]
