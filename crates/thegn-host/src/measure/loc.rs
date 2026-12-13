@@ -168,15 +168,10 @@ pub(crate) fn spawn_scan_with_generation(
             ) {
                 counted += 1;
             }
-            if is_active {
-                *ACTIVE_COUNTED
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some((path_s.clone(), now));
-            } else {
-                // Also covers an incomplete or empty walk: it is retried on
-                // the next window's examination, not on every pump.
-                remember_examined(path_s, now);
+            if !record_walk(path_s, is_active, now, generation.as_ref()) {
+                // A newer schedule superseded this round mid-walk and the
+                // result was discarded: the newer round owns this row.
+                return;
             }
             processed.insert(path_s.as_str());
         }
@@ -240,6 +235,31 @@ fn examined() -> std::sync::MutexGuard<'static, HashMap<String, i64>> {
 
 fn remember_examined(path: &str, at: i64) {
     examined().insert(path.to_owned(), at);
+}
+
+/// Note a finished walk in the process memos so later rounds and the watch
+/// pre-gate treat the row as fresh. Refused (`false`) once `generation` is
+/// stale: `apply_scan_result` discarded that walk's result, so recording it
+/// would hide a never-written row from the superseding round for a whole TTL.
+fn record_walk(
+    path: &str,
+    is_active: bool,
+    now: i64,
+    generation: Option<&crate::hydrate_schedule::ScheduleFence>,
+) -> bool {
+    if !crate::hydrate_schedule::generation_is_current(generation) {
+        return false;
+    }
+    if is_active {
+        *ACTIVE_COUNTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((path.to_owned(), now));
+    } else {
+        // Also covers an incomplete or empty walk: it is retried on the next
+        // window's examination, not on every pump.
+        remember_examined(path, now);
+    }
+    true
 }
 
 /// Non-active rows take `max(db stamp, examined)`; the active row keeps its DB
@@ -374,7 +394,9 @@ fn sweep_orphans(db: &Db) -> usize {
     let Ok(cached) = db.all_loc_cache_stamps() else {
         return 0;
     };
-    let live = super::live_paths(db);
+    let Some(live) = super::live_paths(db) else {
+        return 0;
+    };
     let gone = scan_sched::orphans(
         cached.keys().map(String::as_str),
         live.iter().map(String::as_str),
@@ -524,6 +546,37 @@ mod tests {
         let mut other = cfg.clone();
         other.max_scan_per_round = 3;
         assert_ne!(loc_fingerprint(&cfg), loc_fingerprint(&other));
+    }
+
+    /// Regression: a walk whose result was discarded because a config reload
+    /// superseded the round was still recorded as examined, so the next round
+    /// (`apply_examined`) saw the row as fresh and a never-counted worktree
+    /// stayed blank for a whole TTL.
+    #[test]
+    fn a_superseded_walk_is_not_recorded_as_examined() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+        let stale = (Arc::new(AtomicU64::new(2)), 1);
+        let bg = "/wt/hunt-107-superseded-bg";
+        assert!(!record_walk(bg, false, NOW, Some(&stale)));
+        assert!(!examined().contains_key(bg), "discarded walk must stay due");
+
+        let active = "/wt/hunt-107-superseded-active";
+        assert!(!record_walk(active, true, NOW, Some(&stale)));
+        let memo = ACTIVE_COUNTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            !watch_recently_counted(memo.as_ref(), active, NOW, 60),
+            "the watch pre-gate must not skip a discarded active count"
+        );
+
+        let current = (Arc::new(AtomicU64::new(1)), 1);
+        assert!(record_walk(bg, false, NOW, Some(&current)));
+        assert_eq!(examined().get(bg).copied(), Some(NOW));
+        assert!(record_walk(bg, false, NOW + 1, None));
+        assert_eq!(examined().get(bg).copied(), Some(NOW + 1));
     }
 
     #[test]

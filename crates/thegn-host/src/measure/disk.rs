@@ -244,7 +244,7 @@ pub(crate) fn spawn_scan(
     if !super::DISK_GATE.admit(thegn_core::util::now(), fp, trigger) {
         return;
     }
-    crate::sched::report_replaceable(super::DISK_LANE.submit(Box::new(move || {
+    let admission = super::DISK_LANE.submit(Box::new(move || {
         let Some(_round) = super::begin(&INFLIGHT, "disk") else {
             return;
         };
@@ -465,7 +465,25 @@ pub(crate) fn spawn_scan(
         {
             let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
-    })));
+    }));
+    restore_unadmitted_trigger(trigger, admission);
+    crate::sched::report_replaceable(admission);
+}
+
+/// A refused submission drops the round, but the trigger was already consumed
+/// from its one-shot latch. Put it back so the next submission carries it:
+/// otherwise a watcher signal arriving while a `du` is running and another
+/// round is queued is lost, and the active size stays stale until the
+/// ten-minute backstop; a lost kick likewise drops a new worktree's first walk.
+fn restore_unadmitted_trigger(trigger: RoundTrigger, admission: crate::sched::Admission) {
+    if admission == crate::sched::Admission::Admitted {
+        return;
+    }
+    match trigger {
+        RoundTrigger::Watch => signal_change(),
+        RoundTrigger::Kick => super::DISK_GATE.kick(),
+        RoundTrigger::Pump => {}
+    }
 }
 
 /// Every cached total, as owned paths for [`thegn_core::disk::net_root_bytes`].
@@ -485,7 +503,9 @@ fn sweep_orphans(db: &Db) -> usize {
     let Ok(cached) = db.all_worktree_disk() else {
         return 0;
     };
-    let live = super::live_paths(db);
+    let Some(live) = super::live_paths(db) else {
+        return 0;
+    };
     let gone = scan_sched::orphans(
         cached.keys().map(String::as_str),
         live.iter().map(String::as_str),
@@ -1407,6 +1427,83 @@ fn branch_of(db: &Db, path: &str) -> String {
         .find(|w| w.worktree == path)
         .map(|w| w.branch)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+
+    /// Regression: an unreadable worktree registry used to read as an empty
+    /// live set, so the orphan sweep deleted every cached size on a transient
+    /// DB error. An unreadable registry must reap nothing.
+    #[test]
+    fn orphan_sweep_reaps_nothing_when_the_registry_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("disk.db");
+        let db = Db::open_at(&db_path).unwrap();
+        db.put_worktree("repo/a", "/repo", "/wt/a", "a", None, None)
+            .unwrap();
+        db.put_worktree_disk("/wt/a", 10, 2).unwrap();
+        db.put_worktree_disk("/wt/gone", 10, 2).unwrap();
+        // Make the registry read fail on the live handle.
+        let sql = rusqlite::Connection::open(&db_path).unwrap();
+        sql.execute_batch("ALTER TABLE worktrees RENAME TO worktrees_unreadable;")
+            .unwrap();
+        drop(sql);
+        // The first read after a schema change fails at step time, which
+        // `worktrees()` swallows into an empty list (a separate finding);
+        // the next prepare reports the error this sweep must honour.
+        let _ = db.worktrees();
+        assert!(
+            db.worktrees().is_err(),
+            "fixture must break the registry read"
+        );
+
+        assert_eq!(sweep_orphans(&db), 0);
+        let cached = db.all_worktree_disk().unwrap();
+        assert!(cached.contains_key("/wt/a"), "{cached:?}");
+        assert!(cached.contains_key("/wt/gone"), "{cached:?}");
+    }
+
+    /// Regression: `spawn_scan` swaps the change latch before submitting, so
+    /// a `Saturated` lane used to drop the watcher signal for good.
+    #[test]
+    fn a_refused_watch_round_keeps_its_change_signal() {
+        use crate::sched::Admission;
+        use std::sync::atomic::Ordering;
+        CHANGE_SIGNAL.store(false, Ordering::Release);
+        restore_unadmitted_trigger(RoundTrigger::Watch, Admission::Admitted);
+        assert!(!CHANGE_SIGNAL.load(Ordering::Acquire), "admitted: consumed");
+        restore_unadmitted_trigger(RoundTrigger::Pump, Admission::Saturated);
+        assert!(
+            !CHANGE_SIGNAL.load(Ordering::Acquire),
+            "a pump carries none"
+        );
+        restore_unadmitted_trigger(RoundTrigger::Watch, Admission::Saturated);
+        assert!(
+            CHANGE_SIGNAL.swap(false, Ordering::AcqRel),
+            "the next round must still see the change"
+        );
+        let _ = super::super::DISK_GATE.take_kick();
+        restore_unadmitted_trigger(RoundTrigger::Kick, Admission::Unavailable);
+        assert!(
+            super::super::DISK_GATE.take_kick(),
+            "a refused kick is re-armed"
+        );
+    }
+
+    #[test]
+    fn orphan_sweep_still_reaps_rows_that_left_a_readable_registry() {
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("repo/a", "/repo", "/wt/a", "a", None, None)
+            .unwrap();
+        db.put_worktree_disk("/wt/a", 10, 2).unwrap();
+        db.put_worktree_disk("/wt/gone", 10, 2).unwrap();
+        assert_eq!(sweep_orphans(&db), 1);
+        let cached = db.all_worktree_disk().unwrap();
+        assert!(cached.contains_key("/wt/a"));
+        assert!(!cached.contains_key("/wt/gone"));
+    }
 }
 
 #[cfg(test)]
