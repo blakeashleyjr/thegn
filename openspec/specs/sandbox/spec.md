@@ -776,6 +776,10 @@ IPv4 via the Fly GraphQL API, and make the machine reachable over the managed
 ssh keypair (public IPv4 + guest sshd) so the provisioning pipeline runs over
 the ssh exec/files transport that satisfies the provider `files` capability. No
 Fly CLI (`flyctl`) is required; secrets MUST NOT appear on any command line.
+A 409 or 422 from app creation SHALL require a confirming app GET before
+provisioning proceeds. A confirmed 404 permits local intent and custody
+retirement; an inconclusive GET SHALL preserve both records for reconciliation
+and stop before IPv4 allocation.
 
 #### Scenario: Provisioning a Fly env yields an interactive pane over ssh
 
@@ -791,6 +795,13 @@ Fly CLI (`flyctl`) is required; secrets MUST NOT appear on any command line.
   image
 - **THEN** the created Machine boots from that image (toolchain + sshd already
   present) instead of building the toolchain on the cold start
+
+#### Scenario: An inconclusive app conflict confirmation preserves ownership
+
+- **WHEN** Fly app creation returns 409 or 422 and the confirming app GET fails
+  without confirming absence or presence
+- **THEN** provisioning stops before IPv4 allocation and keeps the intent and
+  managed SSH custody records for reconciliation
 
 ### Requirement: Fly envs are scale-to-zero, not destroy-on-idle
 

@@ -55,6 +55,10 @@ The GitHub forge SHALL be a ladder of a native GraphQL layer (over the shared tr
 
 On `github.com`, CLI poll operations (`pr_status`, `pr_list`, `issue_rows`, `search_prs`, and the background `mentions` poll) share a circuit that opens on rate limits, HTTP 5xx responses, or unparseable output, using the same failure window; while open, those polls and Actions run listing return the held error without running `gh`. Enterprise hosts are not wrapped.
 
+The `mentions` poll SHALL return a parse failure for malformed JSON or a
+non-array notification payload. A valid empty array SHALL return an empty
+mention list and count as a successful poll.
+
 #### Scenario: No token falls through
 
 - **WHEN** `GH_TOKEN`/`GITHUB_TOKEN`/`gh auth token` are all absent and `pr_list` is called
@@ -74,6 +78,11 @@ On `github.com`, CLI poll operations (`pr_status`, `pr_list`, `issue_rows`, `sea
 
 - **WHEN** three consecutive `pr_list` CLI polls fail with HTTP 502
 - **THEN** the next `issue_rows` returns the held error and `gh` is not run
+
+#### Scenario: Malformed mention output counts as a poll failure
+
+- **WHEN** the CLI `mentions` poll returns malformed JSON or a non-array payload
+- **THEN** it returns a parse error and records a circuit failure; a valid empty array succeeds and resets the circuit
 
 ### Requirement: Forge errors are seam errors
 
