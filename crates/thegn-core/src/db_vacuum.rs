@@ -326,23 +326,35 @@ impl Db {
     /// Other SQLite failures, including those from reading the space counters,
     /// are returned as raw errors.
     pub fn incremental_vacuum(&self, max_pages: u32) -> Result<u64> {
+        self.incremental_vacuum_then(max_pages, || {})
+    }
+
+    /// `incremental_vacuum` with `before_pragma` run after the mode check and
+    /// just before the pragma, so tests can interleave another writer there.
+    fn incremental_vacuum_then(&self, max_pages: u32, before_pragma: impl FnOnce()) -> Result<u64> {
         if self.space()?.auto_vacuum != AutoVacuum::Incremental {
             return Err(VacuumError::NotIncremental.into());
         }
-        let before = self.space()?.freelist_count;
-        if max_pages > 0 {
-            // The pragma yields one result row per page it frees, so it must be
-            // stepped to completion: `execute_batch` steps each statement once
-            // and would free a single page whatever `max_pages` says.
-            let mut stmt = self
-                .conn()
-                .prepare(&format!("PRAGMA incremental_vacuum({max_pages})"))
-                .map_err(map_busy)?;
-            let mut rows = stmt.query([]).map_err(map_busy)?;
-            while rows.next().map_err(map_busy)?.is_some() {}
+        before_pragma();
+        if max_pages == 0 {
+            return Ok(0);
         }
-        let after = self.space()?.freelist_count;
-        Ok(before.saturating_sub(after))
+        // The pragma yields one result row per page it frees, so it must be
+        // stepped to completion: `execute_batch` steps each statement once
+        // and would free a single page whatever `max_pages` says. Counting
+        // those rows, rather than diffing `freelist_count` read on separate
+        // statements, keeps the result exact while other connections free or
+        // allocate pages around the call.
+        let mut stmt = self
+            .conn()
+            .prepare(&format!("PRAGMA incremental_vacuum({max_pages})"))
+            .map_err(map_busy)?;
+        let mut rows = stmt.query([]).map_err(map_busy)?;
+        let mut freed = 0u64;
+        while rows.next().map_err(map_busy)?.is_some() {
+            freed += 1;
+        }
+        Ok(freed)
     }
 
     /// Convert a legacy DB. The normal five-second timeout is restored on all paths.
@@ -669,6 +681,29 @@ mod tests {
                 .downcast_ref::<VacuumError>(),
             Some(VacuumError::NotIncremental)
         ));
+    }
+
+    #[test]
+    fn incremental_vacuum_counts_freed_pages_despite_concurrent_frees() {
+        let (dir, db) = temp_db();
+        db.conn()
+            .execute("CREATE TABLE fixture(data BLOB)", [])
+            .unwrap();
+        db.conn()
+            .execute("INSERT INTO fixture(data) VALUES(zeroblob(2097152))", [])
+            .unwrap();
+        // Start from an empty freelist so only the other writer adds pages.
+        db.incremental_vacuum(u32::MAX).unwrap();
+        assert_eq!(db.space().unwrap().freelist_count, 0);
+        let other = Connection::open(dir.path().join("state.db")).unwrap();
+        let freed = db
+            .incremental_vacuum_then(2, || {
+                other.execute("DELETE FROM fixture", []).unwrap();
+            })
+            .unwrap();
+        // A freelist diff reads 0 before and hundreds after, saturating to 0.
+        assert_eq!(freed, 2);
+        assert!(db.space().unwrap().freelist_count > 0);
     }
 
     #[test]
