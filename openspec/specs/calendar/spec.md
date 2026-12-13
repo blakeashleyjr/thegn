@@ -163,6 +163,13 @@ a misconfigured value cannot poll a provider in a tight loop.
 - **THEN** the working account's events are stored and shown, and the failing
   account keeps its previously cached events
 
+#### Scenario: A command account has no program name
+
+- **WHEN** a command account has a missing, empty, or whitespace-only first
+  `command` entry
+- **THEN** configuration validation reports the account's `command` field as
+  required for provider `command`
+
 #### Scenario: A refresh interval of zero
 
 - **WHEN** an account configures a refresh interval below the minimum
