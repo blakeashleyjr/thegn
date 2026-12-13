@@ -746,6 +746,32 @@ fn json_has_no_ansi_or_color() {
     fixture.close();
 }
 
+#[test]
+fn search_apply_refusal_reaches_stderr_and_preserves_contents() {
+    let mut fixture = Fixture::new();
+    let root = fixture.path("cwd/search-root");
+    fs::create_dir_all(&root).unwrap();
+    let file = root.join("matches.txt");
+    fs::write(&file, "foo\nfoo\n").unwrap();
+    let config = fixture.path("search.toml");
+    fs::write(&config, "[search]\nmax_results = 1\n").unwrap();
+
+    let root_arg = root.to_string_lossy().into_owned();
+    let output = fixture.run(
+        &[
+            "search", "foo", "--replace", "bar", "--apply", "--max", "1", "--path",
+            &root_arg,
+        ],
+        Some(&config),
+        false,
+    );
+    assert!(!output.status.success());
+    assert!(output.stderr.contains("capped at 1"), "{}", output.stderr);
+    assert!(output.stderr.contains("--max 0"), "{}", output.stderr);
+    assert_eq!(fs::read_to_string(file).unwrap(), "foo\nfoo\n");
+    fixture.close();
+}
+
 #[cfg(unix)]
 #[path = "static_cli_support/unix.rs"]
 mod unix;

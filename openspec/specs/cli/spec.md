@@ -128,6 +128,22 @@ cannot drift.
 - **THEN** its output is byte-identical to `thegn wt list` and no deprecation
   breaks the invocation
 
+### Requirement: Recent repo counts are non-negative and rows are complete
+
+`thegn repo recent [count]` and the hidden legacy spelling `thegn recent
+[count]` SHALL accept only non-negative counts. The command MUST return an
+error if any database row cannot be read instead of silently omitting it.
+
+#### Scenario: Negative recent count is rejected
+
+- **WHEN** the user runs `thegn repo recent -- -1` or `thegn recent -- -1`
+- **THEN** clap rejects the count and the command does not list every repo
+
+#### Scenario: Recent row errors are returned
+
+- **WHEN** reading a selected recent-repo row fails
+- **THEN** the command exits with an error rather than returning a partial list
+
 ### Requirement: List-shaped read commands emit machine-readable JSON
 
 thegn SHALL accept `--json` on every list-shaped read surface (`wt

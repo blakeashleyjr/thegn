@@ -116,6 +116,21 @@ recorded as a listed gap until it lands.
 - **THEN** the plan (files, match counts, previews) prints and no file is
   modified
 
+#### Scenario: Headless apply refuses a truncated result
+
+- **WHEN** `thegn search --replace <tpl> --apply` (textual or `--structural`)
+  finds more matches than `--max` / `[search] max_results`
+- **THEN** no file is modified and the command fails naming the cap and
+  `--max 0` for a CLI result cap; the structural provider cap is named and
+  requires narrowing the query. Dry-run and query output mark the result
+  `(truncated)`.
+
+#### Scenario: Structural JSON identifies a bounded result
+
+- **WHEN** structural JSON query results exceed the CLI or provider limit
+- **THEN** the bounded JSON array remains on stdout and stderr identifies the
+  limit and signals truncation
+
 #### Scenario: Apply requires the write scope
 
 - **WHEN** a caller holding only the read scope invokes the

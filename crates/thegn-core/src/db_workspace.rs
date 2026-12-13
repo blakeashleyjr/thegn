@@ -423,11 +423,14 @@ impl WorkspaceStore for Db {
     }
 
     fn recent_repos(&self, limit: i64) -> Result<Vec<String>> {
+        // SQLite reads a negative LIMIT as "no limit"; a negative count means
+        // nothing here, not every repo.
+        let limit = limit.max(0);
         let mut stmt = self
             .conn()
             .prepare("SELECT path FROM repos ORDER BY seq DESC LIMIT ?1")?;
         let rows = stmt.query_map([limit], |r| r.get::<_, String>(0))?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     fn known_repos(&self) -> Result<Vec<String>> {

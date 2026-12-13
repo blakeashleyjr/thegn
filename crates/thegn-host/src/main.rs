@@ -621,7 +621,8 @@ pub enum Command {
     /// Hidden legacy spelling of `repo recent` (kept working forever).
     #[command(hide = true)]
     Recent {
-        count: Option<i64>,
+        /// How many repos to list (default 20).
+        count: Option<u32>,
         /// Emit one JSON array of paths instead of plain lines.
         #[arg(long)]
         json: bool,

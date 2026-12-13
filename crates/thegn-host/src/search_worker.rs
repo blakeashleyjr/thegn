@@ -127,14 +127,20 @@ pub fn search_collect(
             } else {
                 max_results.saturating_sub(all.len())
             };
-            if max_results != 0 && remaining == 0 {
+            // Keep scanning after exactly filling the cap. Ask for one
+            // sentinel hit so truncation means a match was actually omitted.
+            let scan_limit = if max_results == 0 {
+                0
+            } else {
+                remaining.saturating_add(1)
+            };
+            let mut hits = scan_content(&rel, &content, &matcher, scan_limit);
+            if max_results != 0 && hits.len() > remaining {
+                hits.truncate(remaining);
                 truncated = true;
-                return false;
             }
-            let hits = scan_content(&rel, &content, &matcher, remaining);
             all.extend(hits);
-            if max_results != 0 && all.len() >= max_results {
-                truncated = true;
+            if truncated {
                 return false;
             }
             true
@@ -196,11 +202,16 @@ pub fn spawn_search(
                 } else {
                     max_results.saturating_sub(total)
                 };
-                if max_results != 0 && remaining == 0 {
+                let scan_limit = if max_results == 0 {
+                    0
+                } else {
+                    remaining.saturating_add(1)
+                };
+                let mut hits = scan_content(&rel, &content, &matcher, scan_limit);
+                if max_results != 0 && hits.len() > remaining {
+                    hits.truncate(remaining);
                     truncated = true;
-                    return false;
                 }
-                let hits = scan_content(&rel, &content, &matcher, remaining);
                 total += hits.len();
                 batch.extend(hits);
                 if batch.len() >= BATCH {
@@ -218,8 +229,7 @@ pub fn spawn_search(
                     }
                     let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
                 }
-                if max_results != 0 && total >= max_results {
-                    truncated = true;
+                if truncated {
                     return false;
                 }
                 true
@@ -241,6 +251,35 @@ pub fn spawn_search(
         });
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_collect;
+    use thegn_core::search_replace::{SearchMode, SearchSpec, WalkFilter};
+
+    #[test]
+    fn search_collect_finds_an_extra_hit_in_a_later_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hit\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "hit\n").unwrap();
+        let spec = SearchSpec {
+            query: "hit".into(),
+            mode: SearchMode::Literal,
+            case_sensitive: true,
+            whole_word: false,
+        };
+        let filter = WalkFilter {
+            include_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            respect_gitignore: false,
+            include_hidden: false,
+        };
+
+        let (matches, truncated) = search_collect(dir.path(), &spec, &filter, 1).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert!(truncated, "the second file has a discarded hit");
+    }
 }
 
 #[cfg(test)]
