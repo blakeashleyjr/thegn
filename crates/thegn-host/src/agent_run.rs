@@ -3205,7 +3205,7 @@ mod tests {
             .unwrap();
 
         // The next prepare in the same worktree sweeps; the live file stays.
-        let directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
+        let _directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
         assert!(
             path.exists(),
             "a held prompt file must survive the age sweep"
@@ -3432,7 +3432,7 @@ mod tests {
         let worktree = tempfile::tempdir().unwrap();
         std::fs::create_dir(worktree.path().join(".git")).unwrap();
         let directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
-        let (name, path) = directory
+        let (_name, path) = directory
             .create_owner_only_temp_with_prefix("prompt-lease-", b"BOUNDARY")
             .unwrap();
         let now =

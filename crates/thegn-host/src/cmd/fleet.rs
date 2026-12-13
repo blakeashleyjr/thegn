@@ -830,6 +830,7 @@ fn ssh_worktree_records(
 /// Probe each distinct SSH placement once (worktrees sharing a host share its
 /// answer), running up to `SSH_PROBE_CONCURRENCY` probes at a time so N
 /// worktrees on unreachable hosts cost about one probe timeout, not N.
+#[cfg(test)]
 fn probe_ssh_candidates(
     candidates: Vec<SshCandidate>,
     probe: &(
@@ -840,6 +841,7 @@ fn probe_ssh_candidates(
     probe_ssh_candidates_with_budget(candidates, probe, SSH_PROBE_TIMEOUT)
 }
 
+#[cfg(test)]
 fn probe_ssh_candidates_with_budget(
     candidates: Vec<SshCandidate>,
     probe: &(

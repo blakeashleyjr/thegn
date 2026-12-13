@@ -107,6 +107,7 @@ fn entry_matches(l: &LogLine, threshold: Option<LogLevel>, filter_lc: Option<&st
 /// sibling file is read too and both are merged by timestamp. Each process
 /// stamps its own run id; a missing file contributes no entries, and an
 /// unreadable file is reported while the readable file still contributes.
+#[allow(clippy::type_complexity)]
 fn tail_entries(
     log_path: &std::path::Path,
     threshold: Option<LogLevel>,

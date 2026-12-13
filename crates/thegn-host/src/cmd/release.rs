@@ -286,7 +286,7 @@ fn stage_switch_replace(
     let staged = stage_release_files(root, files)?;
     switch()?;
     replace_staged_release_files(staged)
-        .map_err(|failure| anyhow::Error::new(failure))
+        .map_err(anyhow::Error::new)
 }
 
 fn stage_release_files(

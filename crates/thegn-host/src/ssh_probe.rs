@@ -58,6 +58,7 @@ pub(crate) fn probe_until(ssh: &SshPlacement, path: Option<&str>, deadline: Inst
 /// The cache lock is held only to read or record a sample, never across the
 /// SSH call itself. Callers for one placement wait on the same refresh while
 /// distinct placements probe concurrently.
+#[cfg(test)]
 fn probe_shared_with(
     cache: &std::sync::Mutex<ProbeCache>,
     ssh: &SshPlacement,
@@ -192,6 +193,7 @@ pub(crate) fn placement_key(ssh: &SshPlacement) -> String {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn probe_with(
     ssh: &SshPlacement,
     path: Option<&str>,

@@ -379,6 +379,7 @@ fn migrate(cfg: &Config, config_path: &std::path::Path, dry_run: bool) -> Result
 /// touched: an account from another config layer is skipped (the upsert would
 /// otherwise append a stub `[[issues.issue_accounts]]` with just name + token,
 /// shadowing the real account while the plaintext stays in the other layer).
+#[cfg(test)]
 fn migrate_issue_tokens(
     cfg: &Config,
     config_path: &std::path::Path,
@@ -447,6 +448,7 @@ fn migrate_issue_tokens_tracking(
 /// Migrate literal tokens for remote calendar accounts. The account must be
 /// present in this file before anything is stored, because another config
 /// layer may own the effective account definition.
+#[cfg(test)]
 fn migrate_calendar_tokens(
     cfg: &Config,
     config_path: &std::path::Path,

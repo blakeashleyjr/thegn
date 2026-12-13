@@ -489,6 +489,7 @@ fn stop(cfg: &Config, port: u16, worktree: Option<String>, forget: bool) -> Resu
     stop_with_store_target(cfg, &db, &wt, port, forget, worktree.as_deref())
 }
 
+#[cfg(test)]
 fn stop_with_store(
     cfg: &Config,
     store: &dyn WorktreeAuxStore,
