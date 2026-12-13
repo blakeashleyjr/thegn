@@ -152,8 +152,10 @@ opt into background destruction. It destroys only over-age `ready` records
 whose API status is `cold` or `warm`; it keeps worktree-bound sprites and
 sprites with unresolved worktree bindings. For environments sharing one
 account, every environment must opt in with a valid positive ceiling, and the
-largest configured ceiling applies. Without the opt-in, age does not trigger
-automatic destruction.
+largest configured ceiling applies. If an environment that does not opt in
+cannot be resolved (for example, its token is missing in the daemon), its
+account is unknown, so the reaper destroys nothing for age until it resolves.
+Without the opt-in, age does not trigger automatic destruction.
 
 ## Capacity and spend visibility
 

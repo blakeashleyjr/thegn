@@ -143,13 +143,13 @@ pub fn run(cfg: &Config, id: &str, cmd: &[String], hold: Option<Duration>) -> Re
         std::io::stdout().is_terminal(),
     ) {
         let code = run_tty(&provider, &env_name, id, argv)?;
-        std::process::exit(code);
+        std::process::exit(process_exit_code(code));
     }
     // Current-thread: one network call does not need a worker per core.
     // See `agent::provider_runtime`.
     let rt = crate::agent::provider_runtime()?;
     let code = rt.block_on(run_streaming(&provider, &env_name, id, argv))?;
-    std::process::exit(code);
+    std::process::exit(process_exit_code(code));
 }
 
 /// The sprites provider that owns sprite `id`, with its env name.
@@ -257,7 +257,7 @@ pub fn run_attach(cfg: &Config, id: &str, session: &str) -> Result<()> {
         )
         .await
     })?;
-    std::process::exit(code);
+    std::process::exit(process_exit_code(code));
 }
 
 /// `thegn sprite-exec <id> --status <session>`: print whether a detached
@@ -274,13 +274,22 @@ pub fn run_status(cfg: &Config, id: &str, session: &str) -> Result<()> {
     std::process::exit(code);
 }
 
+/// The process exit status for a remote exit code: Unix keeps only the low 8
+/// bits, so a code outside `0..=255` (256 would read as success) exits 1.
+pub(crate) fn process_exit_code(code: i32) -> i32 {
+    if (0..=255).contains(&code) { code } else { 1 }
+}
+
 /// The one status line and the exit code for a session state.
 pub(crate) fn status_line(session: &str, state: ExecSessionState) -> (String, i32) {
     match state {
         ExecSessionState::Running => (format!("session {session} running"), 0),
         ExecSessionState::Finished {
             exit_code: Some(code),
-        } => (format!("session {session} finished exit {code}"), code),
+        } => (
+            format!("session {session} finished exit {code}"),
+            process_exit_code(code),
+        ),
         ExecSessionState::Finished { exit_code: None } => {
             (format!("session {session} finished exit unknown"), 0)
         }
@@ -1287,6 +1296,25 @@ mod tests {
         let (line, code) = super::status_line("7", S::Absent);
         assert!(line.contains("not found"), "{line}");
         assert_eq!(code, EXIT_REMOTE_LOST);
+    }
+
+    /// THE-3476: a remote code outside 0..=255 must not exit as its low 8 bits
+    /// (256 would read as success).
+    #[test]
+    fn exit_codes_outside_a_byte_exit_nonzero() {
+        use thegn_svc::provider::ExecSessionState as S;
+        for (remote, exit) in [(0, 0), (3, 3), (255, 255), (256, 1), (512, 1), (-1, 1)] {
+            assert_eq!(super::process_exit_code(remote), exit, "{remote}");
+        }
+        assert_eq!(
+            super::status_line(
+                "7",
+                S::Finished {
+                    exit_code: Some(256)
+                }
+            ),
+            ("session 7 finished exit 256".to_owned(), 1)
+        );
     }
 
     #[test]

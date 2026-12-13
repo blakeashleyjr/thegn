@@ -428,13 +428,18 @@ pub(crate) fn pass(envs: &[ReapEnv<'_>], bound: &BoundSet, now_ms: i64) -> Summa
         scope: OwnerScope,
     }
     let mut accounts: BTreeMap<String, Account<'_>> = BTreeMap::new();
+    // Policies of envs whose account is unknown (no provider, or no scope):
+    // such an env could share any account, so its policy joins every
+    // account's lifetime (fail closed: one that does not opt in stops all
+    // lifetime destroys this pass).
+    let mut unresolved: Vec<(bool, u64)> = Vec::new();
     for env in envs {
         let Some(api) = env.api.as_deref() else {
-            tracing::debug!(target: "thegn::provider", env = %env.name, "sprites reaper: provider unavailable; skipped");
+            unresolved_env(&mut unresolved, env, "provider unavailable");
             continue;
         };
         let Some(scope) = api.scope() else {
-            tracing::debug!(target: "thegn::provider", env = %env.name, "sprites reaper: no ownership scope; skipped");
+            unresolved_env(&mut unresolved, env, "no ownership scope");
             continue;
         };
         let account = accounts
@@ -453,10 +458,12 @@ pub(crate) fn pass(envs: &[ReapEnv<'_>], bound: &BoundSet, now_ms: i64) -> Summa
 
     let mut summary = Summary::default();
     for account in accounts.values() {
-        let lifetime = account_lifetime(&account.policy);
         if !account.policy.iter().any(|&(reap, _)| reap) {
             continue; // no env of this account opts in
         }
+        let mut policy = account.policy.clone();
+        policy.extend_from_slice(&unresolved);
+        let lifetime = account_lifetime(&policy);
         // List first, so a create racing this pass has already written its
         // intent when the ledger is read below.
         let rows = match account.api.listing() {
@@ -509,6 +516,23 @@ pub(crate) fn pass(envs: &[ReapEnv<'_>], bound: &BoundSet, now_ms: i64) -> Summa
         }
     }
     summary
+}
+
+/// Note an env whose account is unknown, with why. One that does not opt in
+/// (or has no valid ceiling) disables lifetime destroys for every account.
+fn unresolved_env(unresolved: &mut Vec<(bool, u64)>, env: &ReapEnv<'_>, why: &str) {
+    let policy = (env.lifetime_reap, env.max_lifetime_secs);
+    if account_lifetime(&[policy]) == 0 {
+        tracing::info!(
+            target: "thegn::provider",
+            env = %env.name,
+            why,
+            "sprites reaper: an env that does not opt in has an unknown account; no lifetime destroys this pass"
+        );
+    } else {
+        tracing::debug!(target: "thegn::provider", env = %env.name, why, "sprites reaper: env skipped; its ceiling applies to every account");
+    }
+    unresolved.push(policy);
 }
 
 /// Remove a record the pass judged stale, after re-reading it: it must still
@@ -1088,6 +1112,71 @@ mod tests {
         assert_eq!(unscoped.lists.load(Ordering::Relaxed), 0);
         assert_eq!(off.lists.load(Ordering::Relaxed), 0);
         assert_eq!(summary, Summary::default());
+    }
+
+    /// THE-3476: a sibling env that does not opt in and whose provider (or
+    /// scope) cannot be resolved may share the account, so the opted-in env's
+    /// lifetime must not destroy anything; stale records are still dropped.
+    #[test]
+    fn pass_unresolved_non_opted_in_sibling_blocks_lifetime_destroys() {
+        for b_api in ["no provider", "no scope"] {
+            let _state = crate::testenv::IsolatedState::new();
+            write("sx-old", "ready", NOW_S - 7200, "ctl-a");
+            write("sx-gone", "ready", NOW_S - 600, "ctl-a");
+            let fake = fake(Listing::Complete(vec![row("sx-old", Some("warm"))]));
+            let unscoped = Arc::new(Fake {
+                scope: None,
+                listing: Mutex::new(None),
+                destroys: Mutex::new(Vec::new()),
+                lists: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let b = if b_api == "no provider" {
+                ReapEnv {
+                    name: "b".into(),
+                    api: None,
+                    lifetime_reap: false,
+                    max_lifetime_secs: 0,
+                }
+            } else {
+                reap_env("b", &unscoped, false, 0)
+            };
+            let summary = pass(
+                &[reap_env("a", &fake, true, 3600), b],
+                &BoundSet::default(),
+                NOW_MS,
+            );
+            assert!(fake.destroys.lock().unwrap().is_empty(), "{b_api}");
+            assert!(summary.destroyed.is_empty(), "{b_api}");
+            assert_eq!(summary.forgotten, vec!["sx-gone".to_string()], "{b_api}");
+            assert!(registry::read_checked("sx-old").unwrap().is_some());
+        }
+    }
+
+    /// An unresolved env that opts in with a valid ceiling does not block the
+    /// pass; its (larger) ceiling joins the account's most-permissive lifetime.
+    #[test]
+    fn pass_unresolved_opted_in_sibling_widens_the_lifetime() {
+        let _state = crate::testenv::IsolatedState::new();
+        write("sx-old", "ready", NOW_S - 7200, "ctl-a");
+        let fake = fake(Listing::Complete(vec![row("sx-old", Some("warm"))]));
+        let unresolved = |lifetime| ReapEnv {
+            name: "b".into(),
+            api: None,
+            lifetime_reap: true,
+            max_lifetime_secs: lifetime,
+        };
+        let summary = pass(
+            &[reap_env("a", &fake, true, 3600), unresolved(86_400)],
+            &BoundSet::default(),
+            NOW_MS,
+        );
+        assert!(summary.destroyed.is_empty());
+        let summary = pass(
+            &[reap_env("a", &fake, true, 3600), unresolved(60)],
+            &BoundSet::default(),
+            NOW_MS,
+        );
+        assert_eq!(summary.destroyed, vec!["sx-old".to_string()]);
     }
 
     #[test]
