@@ -115,9 +115,7 @@ pub fn parse_line(line: &str, known_tags: &[RunTag]) -> Option<SeatbeltViolation
     let rest = rest.strip_prefix(' ')?;
     let (operation, target) = rest
         .split_once(char::is_whitespace)
-        .map_or((rest, None), |(operation, target)| {
-            (operation, Some(target))
-        });
+        .map_or((rest, None), |(operation, target)| (operation, Some(target)));
 
     if process.is_empty()
         || operation.is_empty()
