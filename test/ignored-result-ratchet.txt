@@ -346,7 +346,6 @@ crates/thegn-svc/src/git/mod.rs
 crates/thegn-svc/src/git/undo.rs
 crates/thegn-svc/src/host/cloud.rs
 crates/thegn-svc/src/host/deliver.rs
-crates/thegn-svc/src/host_discovery/mod.rs
 crates/thegn-svc/src/host/mod.rs
 crates/thegn-svc/src/host/retry.rs
 crates/thegn-svc/src/ipc.rs

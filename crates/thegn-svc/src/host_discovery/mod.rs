@@ -14,7 +14,6 @@
 //! Discovery runs only on explicit user action and off the event loop; there is
 //! deliberately no polling path in this module.
 
-use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -300,42 +299,25 @@ fn run_timed(argv: &[&str]) -> Result<Captured, DiscoveryError> {
             )
         })?;
 
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
-        thegn_core::thread_name::spawn_named("thegn-disc-pipe", move || {
-            let mut s = String::new();
-            if let Some(mut p) = pipe {
-                // best-effort: whatever was read is still returned, and a
-                // partial read cannot pass as success — the caller parses this
-                // as JSON, so a truncated payload fails there with a real error.
-                let _ = p.read_to_string(&mut s); // best-effort: partial read fails the JSON parse below with a real error
-            }
-            s
-        })
-    };
-    let out_handle = drain(
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let err_handle = drain(
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
+    // A partial read cannot pass as success — the caller parses stdout as
+    // JSON, so a truncated payload fails there with a real error.
+    let out_handle = crate::host::PipeDrain::spawn("thegn-disc-pipe", child.stdout.take());
+    let err_handle = crate::host::PipeDrain::spawn("thegn-disc-pipe", child.stderr.take());
 
     let deadline = Instant::now() + CLIENT_TIMEOUT;
+    // Every reader wait is bounded by the same deadline (plus a short grace
+    // after a kill): a descendant the client left holding a pipe must not keep
+    // `discover` or `thegn doctor` past CLIENT_TIMEOUT.
+    let readers_until = || deadline.max(Instant::now() + READER_GRACE_AFTER_KILL);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    // best-effort: reap the wedged child (unblocks the readers).
-                    let _ = child.kill(); // best-effort: kill the wedged child (see above)
-                    let _ = child.wait(); // best-effort: reap-or-not is terminal here
-                    let _ = out_handle.join(); // best-effort: join failure must not mask the timeout
-                    let _ = err_handle.join(); // best-effort: join failure must not mask the timeout
+                    stop_child(&mut child);
+                    let until = readers_until();
+                    out_handle.finish_by(until);
+                    err_handle.finish_by(until);
                     return Err(DiscoveryError::new(
                         ErrorClass::Transient,
                         format!(
@@ -348,8 +330,10 @@ fn run_timed(argv: &[&str]) -> Result<Captured, DiscoveryError> {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
-                let _ = out_handle.join(); // best-effort: join failure must not mask the error below
-                let _ = err_handle.join(); // best-effort: join failure must not mask the error below
+                stop_child(&mut child);
+                let until = readers_until();
+                out_handle.finish_by(until);
+                err_handle.finish_by(until);
                 return Err(DiscoveryError::new(
                     ErrorClass::Other,
                     format!("waiting on `{}`: {e}", argv.join(" ")),
@@ -358,8 +342,10 @@ fn run_timed(argv: &[&str]) -> Result<Captured, DiscoveryError> {
         }
     };
 
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
+    // The client exited; its readers normally hit EOF at once. Wait no longer
+    // than the original deadline for a descendant still holding a pipe.
+    let stdout = out_handle.finish_by(deadline);
+    let stderr = err_handle.finish_by(deadline);
     Ok(Captured {
         ok: status.success(),
         stdout,
@@ -367,9 +353,52 @@ fn run_timed(argv: &[&str]) -> Result<Captured, DiscoveryError> {
     })
 }
 
+/// How long the readers may run on after a kill, when the deadline is spent.
+const READER_GRACE_AFTER_KILL: Duration = Duration::from_millis(500);
+
+/// Kill and reap a wedged or unobservable client (unblocks its readers).
+fn stop_child(child: &mut std::process::Child) {
+    if let Err(error) = child.kill() {
+        tracing::debug!(target: "thegn::host_discovery", %error, "failed to kill client");
+    }
+    if let Err(error) = child.wait() {
+        tracing::debug!(target: "thegn::host_discovery", %error, "failed to reap client");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_timed_is_bounded_when_a_descendant_holds_the_pipes() {
+        // Regression (HUNT-svc-22): after the client exited, the readers were
+        // joined with no bound, so a descendant still holding stdout kept
+        // `discover` / `thegn doctor` blocked far past CLIENT_TIMEOUT.
+        let started = Instant::now();
+
+        let captured = run_timed(&["sh", "-c", "sleep 30 & echo $! >&2; echo '{}'"])
+            .expect("the client itself exited cleanly");
+
+        let elapsed = started.elapsed();
+        if let Ok(pid) = captured.stderr.trim().parse::<u32>() {
+            let killed = Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status();
+            assert!(killed.is_ok(), "could not run kill: {killed:?}");
+        }
+        assert!(
+            elapsed < CLIENT_TIMEOUT + Duration::from_secs(3),
+            "blocked past CLIENT_TIMEOUT: {elapsed:?}"
+        );
+        assert!(captured.ok);
+        assert_eq!(
+            captured.stdout.trim(),
+            "{}",
+            "output read before the bound is kept"
+        );
+    }
 
     #[test]
     fn kind_coverage_pins_implemented_or_reserved() {
