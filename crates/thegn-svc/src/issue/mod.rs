@@ -522,10 +522,10 @@ pub(crate) fn backend_from_account(
                 (!a.project_id.is_empty()).then(|| a.project_id.clone()),
                 http_budget,
             );
-            // No configured key ⇒ fall back to a token stored by
-            // `thegn kaneo login` (device flow) for this instance. The lookup
-            // opens SQLite, so the backend defers it to the blocking pool on
-            // its first request; building a router stays I/O-free.
+            // No configured key ⇒ fall back to the stored device-flow token
+            // for this instance. The stored-token lookup opens SQLite, so the
+            // backend defers that lookup to the blocking pool on its first
+            // request; building a router stays free of token-store I/O.
             Some(Box::new(if no_key {
                 backend.with_stored_token_fallback(kaneo_stored_token)
             } else {
@@ -548,6 +548,13 @@ pub(crate) fn backend_from_account(
 ///
 /// Blocking (opens SQLite): the Kaneo backend calls this on the blocking pool.
 fn kaneo_stored_token(base_url: &str) -> Option<String> {
+    #[cfg(test)]
+    {
+        KANEO_STORED_TOKEN_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *KANEO_STORED_TOKEN_LOOKUP_THREAD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::thread::current().id());
+    }
     use thegn_core::store::CacheStore;
     let base = base_url.trim_end_matches('/');
     let (stored, _) = thegn_core::db::Db::open()
@@ -557,6 +564,13 @@ fn kaneo_stored_token(base_url: &str) -> Option<String> {
         .flatten()?;
     resolve_kaneo_stored_ref(&stored)
 }
+
+#[cfg(test)]
+static KANEO_STORED_TOKEN_LOOKUPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static KANEO_STORED_TOKEN_LOOKUP_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> =
+    std::sync::Mutex::new(None);
 
 fn resolve_kaneo_stored_ref(stored: &str) -> Option<String> {
     secret::resolve_account_token(stored, "kaneo").filter(|s| !s.trim().is_empty())
@@ -842,6 +856,9 @@ impl IssueRouter {
                     match b.inner.list_issues(filter).await {
                         Ok(issues) => match validate_issues(issues, &account, provider) {
                             (valid, false) => Ok(stamp_issues(valid, &account)),
+                            (valid, true) if valid.is_empty() => Err(IssueError::Policy(
+                                "tracker returned no issues with valid identity",
+                            )),
                             (valid, true) => Err(IssueError::PartialList {
                                 issues: stamp_issues(valid, &account),
                                 reason: "tracker rows failed identity validation",
@@ -3408,6 +3425,127 @@ mod tests {
         assert_eq!(ids(issues), ["linear:THE-1"]);
         assert_eq!(issues[0].account.as_deref(), Some("work"));
         assert_eq!(*reason, "tracker rows failed identity validation");
+    }
+
+    #[test]
+    fn complete_listing_with_only_invalid_rows_is_an_identity_error() {
+        let mut bad = fixed_issue("BAD-1");
+        bad.id = "github:owner/repo#9".into();
+        let router = fixed_router(vec![("work", vec![bad])]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let per_provider = runtime.block_on(router.list_per_provider(&IssueFilter::default()));
+        assert_eq!(per_provider.len(), 1);
+        assert!(matches!(
+            &per_provider[0].2,
+            Err(IssueError::Policy(
+                "tracker returned no issues with valid identity"
+            ))
+        ));
+
+        let empty_router = fixed_router(vec![("work", Vec::new())]);
+        let empty = runtime.block_on(empty_router.list_per_provider(&IssueFilter::default()));
+        assert!(matches!(&empty[0].2, Ok(issues) if issues.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn configured_kaneo_router_defers_stored_token_lookup_until_first_request() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::extract::Request;
+        use axum::http::{HeaderValue, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::any;
+        use thegn_core::store::CacheStore;
+
+        let state = tempfile::tempdir().unwrap();
+        let state_home = state.path().to_string_lossy().into_owned();
+        let _env =
+            thegn_core::testenv::EnvGuard::mutate_pairs(&[("XDG_STATE_HOME", Some(&state_home))]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let db = thegn_core::db::Db::open().unwrap();
+        db.put_kaneo_token(&base, "stored-fixture-token").unwrap();
+        drop(db);
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let route_seen = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |request: Request| {
+                let route_seen = Arc::clone(&route_seen);
+                async move {
+                    route_seen.lock().unwrap().push(
+                        request
+                            .headers()
+                            .get(reqwest::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                    let response = match request.uri().path() {
+                        "/project" => (StatusCode::OK, Body::from(r#"[{"id":"project-1"}]"#)),
+                        _ => (
+                            StatusCode::OK,
+                            Body::from(r#"{"data":{"columns":[],"workspaceId":"ws-1"}}"#),
+                        ),
+                    };
+                    let mut response = response.into_response();
+                    response.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let before = KANEO_STORED_TOKEN_LOOKUPS.load(std::sync::atomic::Ordering::SeqCst);
+        let router = IssueRouter::from_config(&IssuesConfig {
+            issue_accounts: vec![IssueAccount {
+                name: "work".into(),
+                provider: IssueProviderKind::Kaneo,
+                base_url: base,
+                workspace_id: "ws-1".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            KANEO_STORED_TOKEN_LOOKUPS.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "building the configured router must not query the stored token"
+        );
+
+        assert!(
+            router
+                .list_issues(&IssueFilter {
+                    assignee_me: false,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            KANEO_STORED_TOKEN_LOOKUPS.load(std::sync::atomic::Ordering::SeqCst),
+            before + 1,
+            "the first request must resolve the stored token exactly once"
+        );
+        assert_ne!(
+            *KANEO_STORED_TOKEN_LOOKUP_THREAD.lock().unwrap(),
+            Some(std::thread::current().id()),
+            "stored-token SQLite lookup must run off the runtime thread"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["Bearer stored-fixture-token", "Bearer stored-fixture-token"]
+        );
+        server.abort();
     }
 
     #[test]

@@ -82,6 +82,9 @@ individually. A row that fails validation SHALL be dropped with a warning and
 SHALL NOT remove the account's other rows from merged listings or search
 results. A per-account listing used for caching that dropped a row SHALL be
 reported as a partial listing carrying the remaining rows, never as complete.
+If a complete nonempty listing has no rows left after identity validation, the
+router SHALL return an identity error. A genuinely empty complete listing SHALL
+remain a successful empty result.
 
 By-ref reads and updates SHALL refuse a tracker response for any id other than
 the ref's. By-id reads and updates SHALL follow a tracker that answers with a
@@ -94,6 +97,18 @@ refuse a response from a provider other than the one the id routed to.
   match its provider
 - **THEN** `list` and `search` return the account's other rows
 - **AND** the per-account listing is partial with those rows
+
+#### Scenario: A complete listing contains only invalid rows
+
+- **WHEN** a complete listing contains one or more rows and every row fails
+  identity validation
+- **THEN** the per-account listing returns an identity error rather than an
+  empty successful result
+
+#### Scenario: A complete listing is genuinely empty
+
+- **WHEN** a complete listing contains no rows
+- **THEN** the per-account listing succeeds with an empty result
 
 #### Scenario: A by-id read follows a renamed key
 
