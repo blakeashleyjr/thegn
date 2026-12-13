@@ -178,7 +178,7 @@ fn reap_running(
     // Snapshot under the shared mutex, then release it before any filesystem
     // or git work. A large stale roster must not stop unrelated daemon DB
     // operations for the duration of hundreds of subprocesses.
-    let (rows, runs, attestations) = match db.lock() {
+    let (rows, runs, evidence) = match db.lock() {
         Ok(db) => {
             // Never include `Spawning`: a retry reserves the row that way
             // mid-relaunch without bumping `run_gen`, so its old session and
@@ -195,19 +195,8 @@ fn reap_running(
                     // Same lock as the roster snapshot: the generation each plan
                     // entry is fenced on. A row we cannot fence is not planned.
                     let runs = db.running_dispatch_run_refs().unwrap_or_default();
-                    let mut attestations = std::collections::HashMap::new();
-                    for row in &rows {
-                        match db.latest_gate_attestation(row.id) {
-                            Ok(Some(attestation)) => {
-                                attestations.insert(row.id, attestation);
-                            }
-                            Ok(None) => {}
-                            Err(error) => {
-                                tracing::debug!(target: "thegn::pipeline", row = row.id, %error, "reap could not read latest gate attestation")
-                            }
-                        }
-                    }
-                    (rows, runs, attestations)
+                    let evidence = crate::cmd::dispatch::reap_row_evidence(&db, &rows);
+                    (rows, runs, evidence)
                 }
                 Err(e) => {
                     tracing::debug!(target: "thegn::pipeline", error = %e, "reap pass could not snapshot");
@@ -217,7 +206,7 @@ fn reap_running(
         }
         Err(_) => return,
     };
-    let plan = crate::cmd::dispatch::reap_plan_rows(&rows, Some(live_ids), &attestations);
+    let plan = crate::cmd::dispatch::reap_plan_rows(&rows, Some(live_ids), &evidence);
     // One fresh liveness read for the whole apply phase.
     let fresh: Option<std::collections::HashSet<String>> =
         fresh_live().map(|v| v.into_iter().collect());
@@ -249,11 +238,21 @@ fn reap_running(
         };
         match &r.verdict {
             ReapVerdict::CloseDone => {
+                let Some(fence) = evidence
+                    .get(&r.id)
+                    .and_then(|row| row.done_fence.as_ref())
+                else {
+                    tracing::debug!(
+                        target: "thegn::pipeline", row = r.id,
+                        "reap skipped: done-gate evidence unavailable at apply"
+                    );
+                    continue;
+                };
                 if matches!(
-                    db.compare_and_set_dispatch_status_run(
+                    db.compare_and_set_dispatch_status_run_fenced(
                         run,
                         r.observed_status,
-                        AgentDispatchStatus::Done,
+                        fence,
                         None,
                     ),
                     Ok(true)

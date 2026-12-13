@@ -1265,7 +1265,7 @@ impl Db {
         status: AgentDispatchStatus,
         note: Option<&str>,
     ) -> Result<bool> {
-        self.cas_dispatch_status(id, None, expected, status, note)
+        self.cas_dispatch_status(id, None, None, expected, status, note)
     }
 
     /// [`Self::compare_and_set_dispatch_status`] fenced on the exact run the
@@ -1288,13 +1288,40 @@ impl Db {
                 to: status,
             }));
         }
-        self.cas_dispatch_status(run.id, Some(run), expected, status, note)
+        self.cas_dispatch_status(run.id, Some(run), None, expected, status, note)
+    }
+
+    /// Compare-and-set a run's status only while both its launch identity and
+    /// the done-gate evidence still match the snapshot used by the caller.
+    pub fn compare_and_set_dispatch_status_run_fenced(
+        &self,
+        run: &crate::issue::DispatchRunRef,
+        expected: AgentDispatchStatus,
+        fence: &DoneFence,
+        note: Option<&str>,
+    ) -> Result<bool> {
+        if !set_status_transition_allowed(expected, AgentDispatchStatus::Done) {
+            return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
+                id: run.id,
+                from: expected,
+                to: AgentDispatchStatus::Done,
+            }));
+        }
+        self.cas_dispatch_status(
+            run.id,
+            Some(run),
+            Some(fence),
+            expected,
+            AgentDispatchStatus::Done,
+            note,
+        )
     }
 
     fn cas_dispatch_status(
         &self,
         id: i64,
         fence: Option<&crate::issue::DispatchRunRef>,
+        done_fence: Option<&DoneFence>,
         expected: AgentDispatchStatus,
         status: AgentDispatchStatus,
         note: Option<&str>,
@@ -1305,6 +1332,16 @@ impl Db {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
+        if let Some(done_fence) = done_fence {
+            let Some(run) = fence else {
+                tx.rollback()?;
+                return Ok(false);
+            };
+            if done_fence.run != *run {
+                tx.rollback()?;
+                return Ok(false);
+            }
+        }
         let changed = match fence {
             None if expected == AgentDispatchStatus::Unknown => tx.execute(
                 "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND trim(status) NOT IN \
@@ -1330,6 +1367,31 @@ impl Db {
                 "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND status=?3",
                 rusqlite::params![status.as_str(), id, expected.as_str()],
             )?,
+            Some(run) if done_fence.is_some() => {
+                let Some(done_fence) = done_fence else {
+                    tx.rollback()?;
+                    return Ok(false);
+                };
+                tx.execute(
+                    "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND status=?3 \
+                     AND issue_id=?4 AND COALESCE(session_id,'')=?5 AND run_gen=?6 \
+                     AND stage IS ?7 AND artifact_path IS ?8 AND report IS ?9 \
+                     AND report_head_oid IS ?10 AND dispatch_kind IS ?11",
+                    rusqlite::params![
+                        status.as_str(),
+                        id,
+                        expected.as_str(),
+                        run.issue_id,
+                        run.session_id,
+                        run.run_gen,
+                        done_fence.stage,
+                        done_fence.artifact_path,
+                        done_fence.report,
+                        done_fence.report_head_oid,
+                        done_fence.dispatch_kind,
+                    ],
+                )?
+            }
             Some(run) => tx.execute(
                 "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND status=?3 \
                  AND COALESCE(session_id,'')=?4 AND run_gen=?5",

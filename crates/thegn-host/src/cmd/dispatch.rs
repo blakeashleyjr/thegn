@@ -100,9 +100,10 @@ pub enum Action {
         /// Dispatch even though the chunk-scope gate refused (a scope
         /// collision or an unmet `after:`). Chunk overrides also require
         /// `--force-reason`; the incoming scope still must be prepared and is
-        /// recorded. Non-chunk put keeps its historical behavior.
+        /// recorded. Without `--chunk`, `--force` is refused.
         #[arg(long)]
         force: bool,
+        /// Why a chunk put overrides its gate. Requires `--chunk --force`.
         #[arg(long, value_name = "REASON")]
         force_reason: Option<String>,
         /// The Lead lease this roster mutation is made under. Requires `--owner`
@@ -453,6 +454,10 @@ impl std::fmt::Display for WorkerCapabilityRefusal {
 impl std::error::Error for WorkerCapabilityRefusal {}
 
 pub fn run(cfg: &Config, action: Action) -> Result<()> {
+    run_with_db(cfg, action, None)
+}
+
+fn run_with_db(cfg: &Config, action: Action, db_override: Option<&Db>) -> Result<()> {
     fn worker_write_via_daemon(cfg: &Config, action: Action, token: String) -> Result<()> {
         let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(async {
@@ -590,8 +595,16 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             json,
         } => {
             refuse_stage_artifact_override(stage.as_deref(), artifact.as_deref())?;
+            check_put_force_flags(chunk.is_some(), force, force_reason.as_deref())?;
             let (issue_id, worktree_path) = dispatch_identity(&issue_id, &worktree_path)?;
-            let db = Db::open()?;
+            let opened_db;
+            let db = match db_override {
+                Some(db) => db,
+                None => {
+                    opened_db = Db::open()?;
+                    &opened_db
+                }
+            };
             check_parent_stage_before_admission(
                 &db,
                 &cfg.pipeline.stage_names(),
@@ -606,12 +619,6 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                 lease_gen,
             );
             if let Some(chunk_path) = chunk.as_deref() {
-                if force && force_reason.as_deref().is_none_or(|s| s.trim().is_empty()) {
-                    anyhow::bail!("dispatch put --chunk --force requires --force-reason <reason>");
-                }
-                if !force && force_reason.is_some() {
-                    anyhow::bail!("--force-reason requires --force");
-                }
                 let name = stage.as_deref().ok_or_else(|| {
                     anyhow::anyhow!("a chunk-bearing dispatch put requires --stage so admission can enforce that stage's capacity")
                 })?;
@@ -670,10 +677,6 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                 }
                 return Ok(());
             }
-            anyhow::ensure!(
-                !force,
-                "dispatch put --force only applies with --chunk (a put without a chunk has no gate to override); drop --force"
-            );
             let row = match put_led(
                 &db,
                 NewDispatch {
@@ -1143,6 +1146,30 @@ fn safe_repo_relative_name(value: &str) -> Option<String> {
         return None;
     }
     Some(thegn_core::pipeline_report::display_cell(value))
+}
+
+/// The `--force` / `--force-reason` combinations `dispatch put` accepts. Only a
+/// chunk put has an admission gate to override, so both flags are refused
+/// without `--chunk` rather than silently ignored (THE-3400).
+fn check_put_force_flags(has_chunk: bool, force: bool, force_reason: Option<&str>) -> Result<()> {
+    if !has_chunk {
+        anyhow::ensure!(
+            !force,
+            "dispatch put --force only applies with --chunk (a put without a chunk has no gate to override); drop --force"
+        );
+        anyhow::ensure!(
+            force_reason.is_none(),
+            "dispatch put --force-reason only applies with --chunk --force (a put without a chunk has no gate to override); drop --force-reason"
+        );
+        return Ok(());
+    }
+    if force && force_reason.is_none_or(|s| s.trim().is_empty()) {
+        anyhow::bail!("dispatch put --chunk --force requires --force-reason <reason>");
+    }
+    if !force && force_reason.is_some() {
+        anyhow::bail!("--force-reason requires --force");
+    }
+    Ok(())
 }
 
 pub(crate) fn dispatch_identity(issue_id: &str, worktree: &str) -> Result<(String, String)> {
@@ -2620,14 +2647,16 @@ pub(crate) fn reap_plan(
 ) -> Result<(
     Vec<pipeline_reap::Reap>,
     HashMap<i64, thegn_core::issue::DispatchRunRef>,
+    HashMap<i64, ReapRowEvidence>,
 )> {
-    let (plan, run_refs, truncated) = reap_plan_limited(db, live_ids, CLI_REAP_ROW_LIMIT)?;
+    let (plan, run_refs, evidence, truncated) =
+        reap_plan_limited(db, live_ids, CLI_REAP_ROW_LIMIT)?;
     if truncated {
         thegn_core::msg::warn(&format!(
             "dispatch reap plan covers only the oldest {CLI_REAP_ROW_LIMIT} active rows; re-run after --apply to continue"
         ));
     }
-    Ok((plan, run_refs))
+    Ok((plan, run_refs, evidence))
 }
 
 fn reap_plan_limited(
@@ -2637,6 +2666,7 @@ fn reap_plan_limited(
 ) -> Result<(
     Vec<pipeline_reap::Reap>,
     HashMap<i64, thegn_core::issue::DispatchRunRef>,
+    HashMap<i64, ReapRowEvidence>,
     bool,
 )> {
     let (rows, truncated) = db.reap_dispatches_with_status(
@@ -2655,23 +2685,93 @@ fn reap_plan_limited(
         })
         .map(|run| (run.id, run))
         .collect();
-    let mut attestations = HashMap::new();
-    for row in &rows {
-        match db.latest_gate_attestation(row.id) {
-            Ok(Some(attestation)) => {
-                attestations.insert(row.id, attestation);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::debug!(target: "thegn::pipeline", row = row.id, %error, "reap could not read latest gate attestation")
-            }
-        }
-    }
+    let evidence = reap_row_evidence(db, &rows);
     Ok((
-        reap_plan_rows(&rows, live_ids, &attestations),
+        reap_plan_rows(&rows, live_ids, &evidence),
         run_refs,
+        evidence,
         truncated,
     ))
+}
+
+/// The per-row database evidence the reap plan needs beyond the row snapshot:
+/// the latest gate attestation, plus the same row snapshot that `set-status
+/// done` checks (THE-3400). Read under the caller's database handle; the
+/// filesystem and git work happens later, in `reap_plan_rows`.
+#[derive(Debug, Default)]
+pub(crate) struct ReapRowEvidence {
+    pub(crate) attestation: Option<thegn_core::StoredGateAttestation>,
+    pub(crate) done_fence: Option<thegn_core::db::DoneFence>,
+    /// The done-gate evidence could not be read. A row whose evidence is
+    /// unreadable is never auto-closed.
+    pub(crate) unreadable: bool,
+}
+
+/// Read `ReapRowEvidence` for every row. Database reads only.
+pub(crate) fn reap_row_evidence(db: &Db, rows: &[AgentDispatch]) -> HashMap<i64, ReapRowEvidence> {
+    rows.iter()
+        .map(|row| {
+            let mut evidence = ReapRowEvidence::default();
+            match db.latest_gate_attestation(row.id) {
+                Ok(attestation) => evidence.attestation = attestation,
+                Err(error) => {
+                    tracing::debug!(target: "thegn::pipeline", row = row.id, %error, "reap could not read latest gate attestation")
+                }
+            }
+            match db.done_fence(row.id) {
+                Ok(fence) => evidence.done_fence = fence,
+                Err(error) => {
+                    tracing::debug!(
+                        target: "thegn::pipeline", row = row.id, %error,
+                        "reap could not read done-gate evidence"
+                    );
+                    evidence.unreadable = true;
+                }
+            }
+            (row.id, evidence)
+        })
+        .collect()
+}
+
+/// Why a row the reap policy would close as `done` must not be auto-closed:
+/// the checks `done_gate_bound` applies on top of the facts `pipeline_reap`
+/// sees (typed kind, report HEAD binding). `None` keeps the verdict.
+fn reap_close_done_override(
+    row: &AgentDispatch,
+    evidence: Option<&ReapRowEvidence>,
+    binding: pipeline_run::ReportCommitBinding,
+) -> Option<pipeline_reap::ReapVerdict> {
+    if evidence.is_some_and(|e| e.unreadable) {
+        return Some(pipeline_reap::ReapVerdict::Unknown {
+            why: "worker is gone but the row's dispatch kind or report binding could not be read; retry the reap, or reconcile this row by hand",
+        });
+    }
+    let (kind, stage, artifact) = match evidence.and_then(|e| e.done_fence.as_ref()) {
+        Some(fence) => (
+            fence.dispatch_kind.as_deref(),
+            fence.stage.as_deref(),
+            fence.artifact_path.as_deref(),
+        ),
+        None => (None, row.stage.as_deref(), row.artifact_path.as_deref()),
+    };
+    if pipeline_run::typed_kind_refusal(kind, stage, artifact).is_some() {
+        return Some(pipeline_reap::ReapVerdict::NeedsDecision {
+            why: "worker is gone but the row's typed dispatch kind refuses a gated close — run `thegn dispatch verify <row>` and decide by hand",
+        });
+    }
+    match binding {
+        pipeline_run::ReportCommitBinding::Stale => {
+            Some(pipeline_reap::ReapVerdict::NeedsDecision {
+                why: "worker is gone and its report is bound to an older or changed artifact commit — file a fresh report at the current HEAD, or decide by hand",
+            })
+        }
+        pipeline_run::ReportCommitBinding::Unknown => Some(pipeline_reap::ReapVerdict::Unknown {
+            why: "worker is gone but the report's commit binding could not be verified; retry the reap, or reconcile this row by hand",
+        }),
+        pipeline_run::ReportCommitBinding::Unbound | pipeline_run::ReportCommitBinding::Bound => {
+            None
+        }
+    }
 }
 
 fn reap_facts(
@@ -2703,10 +2803,24 @@ fn reap_facts(
 pub(crate) fn reap_plan_rows(
     rows: &[AgentDispatch],
     live_ids: Option<&[String]>,
-    attestations: &HashMap<i64, thegn_core::StoredGateAttestation>,
+    evidence: &HashMap<i64, ReapRowEvidence>,
 ) -> Vec<pipeline_reap::Reap> {
-    pipeline_reap::plan(rows, |r| {
-        let facts = verify_facts(r);
+    let mut bindings = HashMap::new();
+    let mut plan = pipeline_reap::plan(rows, |r| {
+        let mut verify_row = r.clone();
+        if let Some(fence) = evidence.get(&r.id).and_then(|e| e.done_fence.as_ref()) {
+            verify_row.stage.clone_from(&fence.stage);
+            verify_row.artifact_path.clone_from(&fence.artifact_path);
+            verify_row.report.clone_from(&fence.report);
+        }
+        let facts = verify_facts_with_report_head(
+            &verify_row,
+            evidence
+                .get(&r.id)
+                .and_then(|e| e.done_fence.as_ref())
+                .and_then(|fence| fence.report_head_oid.as_deref()),
+        );
+        bindings.insert(r.id, facts.report_commit_binding);
         let worker = if r
             .session_id
             .as_deref()
@@ -2723,14 +2837,32 @@ pub(crate) fn reap_plan_rows(
             && facts.report_gate_valid
             && facts.report_verdict == pipeline_report::Verdict::Pass
         {
-            attestations.get(&r.id).is_some_and(|attestation| {
-                gate::trusted_gate_for(r, Some(attestation)).is_satisfied()
-            })
+            evidence
+                .get(&r.id)
+                .and_then(|e| e.attestation.as_ref())
+                .is_some_and(|attestation| {
+                    gate::trusted_gate_for(r, Some(attestation)).is_satisfied()
+                })
         } else {
             false
         };
         reap_facts(&facts, worker, trusted_gate_ok)
-    })
+    });
+    // THE-3400: `CloseDone` is applied without the `set-status done` door, so
+    // the kind and report-binding refusals that door enforces apply here too.
+    for (reap, row) in plan.iter_mut().zip(rows) {
+        if reap.verdict != pipeline_reap::ReapVerdict::CloseDone {
+            continue;
+        }
+        let binding = bindings
+            .get(&row.id)
+            .copied()
+            .unwrap_or(pipeline_run::ReportCommitBinding::Unknown);
+        if let Some(verdict) = reap_close_done_override(row, evidence.get(&row.id), binding) {
+            reap.verdict = verdict;
+        }
+    }
+    plan
 }
 
 fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
@@ -2738,7 +2870,7 @@ fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
     let live_ids = rt.block_on(live_session_ids(cfg));
     let daemon_up = live_ids.is_some();
     let db = Db::open()?;
-    let (plan, run_refs) = reap_plan(&db, live_ids.as_deref())?;
+    let (plan, run_refs, evidence) = reap_plan(&db, live_ids.as_deref())?;
     let summary = pipeline_reap::summarize(&plan);
 
     if json {
@@ -2808,13 +2940,14 @@ fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
     if !apply {
         return Ok(());
     }
-    apply_reap_plan(&db, &plan, &run_refs)
+    apply_reap_plan(&db, &plan, &run_refs, &evidence)
 }
 
 fn apply_reap_plan(
     db: &Db,
     plan: &[pipeline_reap::Reap],
     run_refs: &HashMap<i64, thegn_core::issue::DispatchRunRef>,
+    evidence: &HashMap<i64, ReapRowEvidence>,
 ) -> Result<()> {
     for r in plan {
         match &r.verdict {
@@ -2828,10 +2961,17 @@ fn apply_reap_plan(
                     );
                     continue;
                 };
-                if db.compare_and_set_dispatch_status_run(
+                let Some(fence) = evidence.get(&r.id).and_then(|row| row.done_fence.as_ref()) else {
+                    outln!(
+                        "dispatch {} skipped (done-gate evidence changed or unavailable)",
+                        r.id
+                    );
+                    continue;
+                };
+                if db.compare_and_set_dispatch_status_run_fenced(
                     run,
                     r.observed_status,
-                    AgentDispatchStatus::Done,
+                    fence,
                     None,
                 )? {
                     outln!("dispatch {} → done", r.id);
@@ -6025,7 +6165,7 @@ mod tests {
         db.update_dispatch_status(newer.id, AgentDispatchStatus::Running)
             .unwrap();
 
-        let (plan, _run_refs, truncated) = reap_plan_limited(&db, None, 1).unwrap();
+        let (plan, _run_refs, _evidence, truncated) = reap_plan_limited(&db, None, 1).unwrap();
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].id, oldest.id);
         assert!(truncated, "the second active row must set truncation");
@@ -6055,10 +6195,10 @@ mod tests {
         db.update_dispatch_status(id, AgentDispatchStatus::Running)
             .unwrap();
 
-        let (plan, run_refs) = reap_plan(&db, None).unwrap();
+        let (plan, run_refs, evidence) = reap_plan(&db, None).unwrap();
         assert_eq!(plan[0].verdict.token(), "unknown");
         assert_eq!(pipeline_reap::summarize(&plan).actionable(), 0);
-        apply_reap_plan(&db, &plan, &run_refs).unwrap();
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
         assert_eq!(
             db.get_dispatch(id).unwrap().unwrap().status,
             AgentDispatchStatus::Running,
@@ -6081,7 +6221,7 @@ mod tests {
             .unwrap();
         let old_run = db.dispatch_run_ref(row.id).unwrap().unwrap();
         db.stamp_dispatch_exit(&old_run, Some(1)).unwrap();
-        let (plan, run_refs) = reap_plan(&db, Some(&[])).unwrap();
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
         assert!(matches!(
             &plan[0].verdict,
             pipeline_reap::ReapVerdict::MarkFailed { .. }
@@ -6105,7 +6245,7 @@ mod tests {
             .unwrap()
         );
 
-        apply_reap_plan(&db, &plan, &run_refs).unwrap();
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
         let after = db.get_dispatch(row.id).unwrap().unwrap();
         let new_run = db.dispatch_run_ref(row.id).unwrap().unwrap();
         assert_eq!(after.status, AgentDispatchStatus::Running);
@@ -6130,13 +6270,13 @@ mod tests {
         assert_eq!(run.session_id, "");
         db.stamp_dispatch_exit(&run, Some(1)).unwrap();
 
-        let (plan, run_refs) = reap_plan(&db, Some(&[])).unwrap();
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
         assert!(matches!(
             &plan[0].verdict,
             pipeline_reap::ReapVerdict::MarkFailed { .. }
         ));
         assert!(run_refs.contains_key(&row.id));
-        apply_reap_plan(&db, &plan, &run_refs).unwrap();
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
         assert_eq!(
             db.get_dispatch(row.id).unwrap().unwrap().status,
             AgentDispatchStatus::Failed
@@ -6168,13 +6308,13 @@ mod tests {
             .unwrap()
         );
 
-        let (plan, run_refs) = reap_plan(&db, Some(&[])).unwrap();
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
         assert!(matches!(
             &plan[0].verdict,
             pipeline_reap::ReapVerdict::MarkFailed { .. }
         ));
         assert!(!run_refs.contains_key(&row.id));
-        apply_reap_plan(&db, &plan, &run_refs).unwrap();
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
         assert_eq!(
             db.get_dispatch(row.id).unwrap().unwrap().status,
             AgentDispatchStatus::Spawning
@@ -7043,6 +7183,132 @@ mod tests {
         ));
     }
 
+    /// A trusted fixture whose worker exited: every fact the reap policy reads
+    /// says `CloseDone`.
+    fn exited_trusted_close_done_fixture(
+        name: &str,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Db,
+        AgentDispatch,
+        std::path::PathBuf,
+    ) {
+        let (repo_dir, db_dir, db, row, root) = trusted_done_fixture(name);
+        let log_path = db_dir.path().join("gate.log");
+        record_current_gate_attestation(&db, &row, &root, &log_path);
+        let run = db.dispatch_run_ref(row.id).unwrap().unwrap();
+        db.stamp_dispatch_exit(&run, Some(0)).unwrap();
+        let row = db.get_dispatch(row.id).unwrap().unwrap();
+        (repo_dir, db_dir, db, row, root)
+    }
+
+    #[test]
+    fn reap_closes_a_trusted_exited_row_done() {
+        let (_repo_dir, _db_dir, db, row, _root) =
+            exited_trusted_close_done_fixture("reap-close-done-baseline");
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
+        assert_eq!(plan[0].verdict, pipeline_reap::ReapVerdict::CloseDone);
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
+        assert_eq!(
+            db.get_dispatch(row.id).unwrap().unwrap().status,
+            AgentDispatchStatus::Done
+        );
+    }
+
+    #[test]
+    fn reap_report_replaced_after_planning_leaves_the_row_running() {
+        let (_repo_dir, _db_dir, db, row, _root) =
+            exited_trusted_close_done_fixture("reap-report-replaced-after-plan");
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
+        assert_eq!(plan[0].verdict, pipeline_reap::ReapVerdict::CloseDone);
+
+        db.set_dispatch_report(row.id, "FAIL\nreason: changed after planning")
+            .unwrap();
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
+
+        assert_eq!(
+            db.get_dispatch(row.id).unwrap().unwrap().status,
+            AgentDispatchStatus::Running,
+            "a report replacement after planning must fence the close"
+        );
+    }
+
+    /// THE-3400: `set-status done` refuses a report bound to an older artifact
+    /// commit; reap must not auto-close that row `done` either.
+    #[test]
+    fn reap_does_not_close_a_row_whose_report_binding_is_stale() {
+        let (_repo_dir, db_dir, db, row, root) = trusted_done_fixture("reap-stale-binding");
+        // The report was filed at the first artifact commit ...
+        let first = git_out_allow_empty(&root, &["rev-parse", "HEAD"]).unwrap();
+        db.set_dispatch_report_bound(
+            row.id,
+            "PASS\ngate: just test -- exit 0",
+            Some(first.trim()),
+        )
+        .unwrap();
+        // ... and the artifact changed in a later commit, which is attested.
+        let artifact = row.artifact_path.clone().unwrap();
+        std::fs::write(root.join(&artifact), "# rewritten handoff\n").unwrap();
+        assert!(git_ok(&root, &["commit", "-q", "-am", "rewrite artifact"]));
+        let log_path = db_dir.path().join("gate.log");
+        record_current_gate_attestation(&db, &row, &root, &log_path);
+        let run = db.dispatch_run_ref(row.id).unwrap().unwrap();
+        db.stamp_dispatch_exit(&run, Some(0)).unwrap();
+        let row = db.get_dispatch(row.id).unwrap().unwrap();
+
+        let done_error = done_gate_bound(&db, &row).unwrap_err().to_string();
+        assert!(done_error.contains("older or changed"), "{done_error}");
+
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
+        assert!(
+            matches!(
+                &plan[0].verdict,
+                pipeline_reap::ReapVerdict::NeedsDecision { why } if why.contains("older or changed")
+            ),
+            "{:?}",
+            plan[0].verdict
+        );
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
+        assert_eq!(
+            db.get_dispatch(row.id).unwrap().unwrap().status,
+            AgentDispatchStatus::Running
+        );
+    }
+
+    /// THE-3400: `set-status done` refuses a row whose typed dispatch kind does
+    /// not allow a gated close; reap must not auto-close it `done` either.
+    #[test]
+    fn reap_does_not_close_a_row_whose_dispatch_kind_refuses_done() {
+        let (_repo_dir, _db_dir, db, row, _root) =
+            exited_trusted_close_done_fixture("reap-kind-refusal");
+        let conn = rusqlite::Connection::open(db.file_path().unwrap()).unwrap();
+        conn.execute(
+            "UPDATE agent_dispatches SET dispatch_kind='bogus' WHERE id=?1",
+            rusqlite::params![row.id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let done_error = done_gate_bound(&db, &row).unwrap_err().to_string();
+        assert!(done_error.contains("unknown dispatch kind"), "{done_error}");
+
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
+        assert!(
+            matches!(
+                &plan[0].verdict,
+                pipeline_reap::ReapVerdict::NeedsDecision { why } if why.contains("dispatch kind")
+            ),
+            "{:?}",
+            plan[0].verdict
+        );
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
+        assert_eq!(
+            db.get_dispatch(row.id).unwrap().unwrap().status,
+            AgentDispatchStatus::Running
+        );
+    }
+
     fn poison_terminal_report(path: &std::path::Path, id: i64) {
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.execute(
@@ -7567,6 +7833,51 @@ mod tests {
             subdirectory_error.contains(&subdirectory.display().to_string()),
             "{subdirectory_error}"
         );
+    }
+
+    #[test]
+    fn put_entry_refuses_force_reason_without_chunk_without_writing_a_row() {
+        let _capability = thegn_core::testenv::EnvGuard::unset(&[DISPATCH_CAPABILITY_ENV]);
+        let (_repo_dir, root) = git_repo("put-force-reason-without-chunk");
+        let (_db_dir, db) = db("put-force-reason-without-chunk");
+        let error = run_with_db(
+            &Config::default(),
+            Action::Put {
+                issue_id: "linear:THE-3400".into(),
+                worktree_path: root.to_str().unwrap().to_owned(),
+                agent_name: "worker".into(),
+                stage: None,
+                parent: None,
+                session: None,
+                artifact: None,
+                chunk: None,
+                force: false,
+                force_reason: Some("reviewed".into()),
+                lease: None,
+                owner: None,
+                lease_gen: None,
+                admin: false,
+                why: None,
+                json: false,
+            },
+            Some(&db),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("--force-reason"), "{error}");
+        assert!(error.contains("--chunk"), "{error}");
+        assert!(db.list_dispatches().unwrap().is_empty());
+
+        let error = check_put_force_flags(false, true, Some("reviewed"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--force"), "{error}");
+        check_put_force_flags(false, false, None).unwrap();
+        check_put_force_flags(true, true, Some("reviewed")).unwrap();
+        check_put_force_flags(true, false, None).unwrap();
+        assert!(check_put_force_flags(true, true, None).is_err());
+        assert!(check_put_force_flags(true, true, Some("  ")).is_err());
+        assert!(check_put_force_flags(true, false, Some("reviewed")).is_err());
     }
 
     #[test]
