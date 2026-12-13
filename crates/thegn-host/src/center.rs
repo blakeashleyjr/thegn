@@ -300,7 +300,8 @@ impl CenterTree {
     /// that child. A nested stack emptied by the removal is dropped from its
     /// parent split. Returns `true` if removed. Returns `false` (tree untouched)
     /// when `target` is absent or is the root-level last pane (`Leaf(target)` or
-    /// a root `Stack` holding only `target`); the caller closes the tab instead.
+    /// a root `Stack` holding only `target`, or a deserialized root split whose
+    /// only pane is `target`); the caller closes the tab instead.
     pub fn remove(&mut self, target: PaneId) -> bool {
         match self {
             CenterTree::Leaf(_) => false,
@@ -320,12 +321,22 @@ impl CenterTree {
                 }
             }
             CenterTree::Split { children, .. } => {
-                // Direct child leaf (or a nested stack holding only `target`)?
-                if let Some(i) = children.iter().position(|b| match &b.child {
-                    CenterTree::Leaf(p) => *p == target,
-                    CenterTree::Stack { panes, .. } => *panes == [target],
-                    CenterTree::Split { .. } => false,
-                }) {
+                // Direct child whose only pane is `target`: a leaf, a nested
+                // stack holding only `target`, or a degenerate (deserialized)
+                // split that reduces to it.
+                if let Some(i) = children.iter().position(|b| b.child.holds_only(target)) {
+                    if children
+                        .iter()
+                        .enumerate()
+                        .all(|(j, b)| j == i || b.child.pane_ids().is_empty())
+                    {
+                        // `target` is this split's only pane — a one-child (or
+                        // empty-sibling) split, only reachable from a persisted
+                        // or imported tree. Removing it would leave a pane-less
+                        // tab: refuse, like a root `Leaf`; a parent split drops
+                        // this whole subtree instead.
+                        return false;
+                    }
                     children.remove(i);
                     if children.len() == 1 {
                         let only = children.pop().unwrap().child;
@@ -341,6 +352,15 @@ impl CenterTree {
                 }
                 false
             }
+        }
+    }
+
+    /// Whether `target` is the one and only pane in this subtree.
+    fn holds_only(&self, target: PaneId) -> bool {
+        match self {
+            CenterTree::Leaf(p) => *p == target,
+            CenterTree::Stack { panes, .. } => *panes == [target],
+            CenterTree::Split { .. } => self.pane_ids() == [target],
         }
     }
 
@@ -590,23 +610,58 @@ impl CenterTree {
         if a == b {
             return false;
         }
-        if self.positional_node_mut(a).is_none() || self.positional_node_mut(b).is_none() {
+        let (Some(pa), Some(pb)) = (self.positional_path(a), self.positional_path(b)) else {
+            return false;
+        };
+        if pa == pb {
+            // Both are members of the same stack: one positional unit.
             return false;
         }
-        // A sentinel pane id no live tree ever mints (ids are small counters).
-        const SENTINEL: PaneId = PaneId::MAX;
-        // Lift a into a sentinel, drop it where b was, then drop b where the
-        // sentinel is. Three fresh borrows sidestep two-&mut aliasing; the slots
-        // are disjoint because two visible panes never share a positional node.
-        let a_node = std::mem::replace(
-            self.positional_node_mut(a).expect("a present"),
-            CenterTree::Leaf(SENTINEL),
-        );
-        let b_node = std::mem::replace(self.positional_node_mut(b).expect("b present"), a_node);
-        *self
-            .positional_node_mut(SENTINEL)
-            .expect("sentinel present") = b_node;
+        // Lift a out (leaving a pane-less placeholder), drop it where b was,
+        // then put b back into a's slot. Slots are addressed by child-index
+        // path, never by a sentinel pane id, so a real pane with any id
+        // (even `PaneId::MAX` from corrupt resurrect JSON) cannot be confused
+        // with the placeholder. The paths are disjoint because positional
+        // nodes (leaves and stacks) never nest.
+        let a_node = std::mem::replace(self.node_at_path_mut(&pa), CenterTree::placeholder());
+        let b_node = std::mem::replace(self.node_at_path_mut(&pb), a_node);
+        *self.node_at_path_mut(&pa) = b_node;
         true
+    }
+
+    /// A pane-less temporary node (an empty split) used while moving subtrees.
+    fn placeholder() -> CenterTree {
+        CenterTree::Split {
+            dir: Dir::Row,
+            children: Vec::new(),
+        }
+    }
+
+    /// Child-index path from the root to the positional node of `p` (see
+    /// [`CenterTree::swap`]).
+    fn positional_path(&self, p: PaneId) -> Option<Vec<usize>> {
+        match self {
+            CenterTree::Leaf(id) => (*id == p).then(Vec::new),
+            CenterTree::Stack { panes, .. } => panes.contains(&p).then(Vec::new),
+            CenterTree::Split { children, .. } => children.iter().enumerate().find_map(|(i, b)| {
+                b.child.positional_path(p).map(|mut rest| {
+                    rest.insert(0, i);
+                    rest
+                })
+            }),
+        }
+    }
+
+    /// The node at a path produced by `positional_path` on this same tree.
+    fn node_at_path_mut(&mut self, path: &[usize]) -> &mut CenterTree {
+        let mut node = self;
+        for &i in path {
+            node = match node {
+                CenterTree::Split { children, .. } => &mut children[i].child,
+                _ => unreachable!("positional path descends only through splits"),
+            };
+        }
+        node
     }
 
     /// Re-anchor `dragged` as a new split on `side` of `target` (the
@@ -635,8 +690,9 @@ impl CenterTree {
             Side::Top => (Dir::Col, true),
             Side::Bottom => (Dir::Col, false),
         };
-        // A sentinel no live tree mints; overwritten immediately (no re-lookup).
-        let target_sub = std::mem::replace(node, CenterTree::Leaf(PaneId::MAX));
+        // A pane-less placeholder, overwritten through the same borrow below
+        // (never looked up by id, so no pane id is reserved as a sentinel).
+        let target_sub = std::mem::replace(node, CenterTree::placeholder());
         let dragged_leaf = CenterTree::Leaf(dragged);
         let (a, b) = if dragged_first {
             (dragged_leaf, target_sub)
@@ -1365,6 +1421,61 @@ mod tests {
     }
 
     #[test]
+    fn remove_refuses_last_pane_of_degenerate_one_child_root_split() {
+        // A persisted/imported tree can hold a one-child split (never minted
+        // by `split`). Removing its only pane would leave a pane-less tab.
+        let json = r#"{"Split":{"dir":"Row","children":[{"weight":1.0,"child":{"Leaf":1}}]}}"#;
+        let mut t: CenterTree = serde_json::from_str(json).unwrap();
+        assert!(!t.remove(1));
+        assert_eq!(t.pane_ids(), vec![1]);
+        // Same when the only sibling is an empty (pane-less) split.
+        let mut with_empty = CenterTree::Split {
+            dir: Dir::Row,
+            children: vec![
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Leaf(1),
+                },
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::placeholder(),
+                },
+            ],
+        };
+        assert!(!with_empty.remove(1));
+        assert_eq!(with_empty.pane_ids(), vec![1]);
+        // A one-child split nested in a real split is still removable as a
+        // unit, and the parent collapses as usual.
+        let mut nested = CenterTree::Split {
+            dir: Dir::Row,
+            children: vec![
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Leaf(1),
+                },
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Split {
+                        dir: Dir::Col,
+                        children: vec![Branch {
+                            weight: 1.0,
+                            child: CenterTree::Leaf(2),
+                        }],
+                    },
+                },
+            ],
+        };
+        assert!(nested.remove(2));
+        assert_eq!(nested, CenterTree::Leaf(1));
+        // An empty split has nothing to remove.
+        let mut empty = CenterTree::Split {
+            dir: Dir::Row,
+            children: vec![],
+        };
+        assert!(!empty.remove(1));
+    }
+
+    #[test]
     fn neighbor_navigates_geometrically() {
         // 1 | 2 side by side; 2 split into 2 (top) / 3 (bottom).
         let mut t = CenterTree::single(1);
@@ -1534,6 +1645,81 @@ mod tests {
         // Swapping with self or a missing pane is a no-op.
         assert!(!t.swap(1, 1));
         assert!(!t.swap(1, 99));
+    }
+
+    #[test]
+    fn swap_is_correct_when_a_real_pane_has_id_u32_max() {
+        // Corrupt resurrect JSON could carry a pane id of u32::MAX. A swap of
+        // two other panes must not mistake that real pane for a placeholder.
+        let mut t = CenterTree::Split {
+            dir: Dir::Row,
+            children: vec![
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Leaf(PaneId::MAX),
+                },
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Leaf(1),
+                },
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Leaf(2),
+                },
+            ],
+        };
+        assert!(t.swap(1, 2));
+        assert_eq!(t.pane_ids(), vec![PaneId::MAX, 2, 1]);
+        // And the u32::MAX pane itself swaps like any other.
+        assert!(t.swap(PaneId::MAX, 1));
+        assert_eq!(t.pane_ids(), vec![1, 2, PaneId::MAX]);
+    }
+
+    #[test]
+    fn swap_within_one_stack_is_a_noop() {
+        // Two members of one stack share a positional slot: nothing to swap.
+        let mut t = CenterTree::Split {
+            dir: Dir::Row,
+            children: vec![
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Leaf(1),
+                },
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Stack {
+                        panes: vec![2, 3],
+                        active: 0,
+                    },
+                },
+            ],
+        };
+        let before = t.clone();
+        assert!(!t.swap(2, 3));
+        assert_eq!(t, before);
+    }
+
+    #[test]
+    fn anchor_beside_a_real_u32_max_pane_keeps_every_pane() {
+        let mut t = CenterTree::Split {
+            dir: Dir::Row,
+            children: vec![
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Leaf(PaneId::MAX),
+                },
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Leaf(1),
+                },
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Leaf(2),
+                },
+            ],
+        };
+        assert!(t.anchor(2, PaneId::MAX, Side::Right));
+        assert_eq!(t.pane_ids(), vec![PaneId::MAX, 2, 1]);
     }
 
     #[test]
