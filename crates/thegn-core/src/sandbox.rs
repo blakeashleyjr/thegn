@@ -1708,7 +1708,13 @@ pub fn build_vpn_spec(cfg: &VpnConfig, name: &str, profile: SandboxProfile) -> O
         provider: cfg.provider,
         mode: cfg.mode,
         on_error: cfg.on_error,
-        dns_mode: cfg.dns,
+        // Reserved `filter-front` survives the lenient load (so validation can
+        // name it) but behaves as `tunnel` at runtime, fingerprint included.
+        dns_mode: if crate::seam::Kind::is_reserved(cfg.dns) {
+            VpnDnsMode::Tunnel
+        } else {
+            cfg.dns
+        },
         ready_timeout: Duration::from_secs(cfg.ready_timeout_secs),
         ephemeral: cfg.ephemeral,
         sidecar_image: {
