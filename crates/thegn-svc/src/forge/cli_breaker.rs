@@ -211,7 +211,12 @@ impl Forge for CliPollBreaker {
         self.inner.issue_comment(loc, number, body)
     }
     fn mentions(&self, loc: &GitLoc, repo: &RepoRef) -> Result<Vec<Mention>, ForgeError> {
-        self.inner.mentions(loc, repo)
+        // `mentions` is a background poll (thegn-host hydrate), so it shares
+        // the gh circuit like `issue_rows`.
+        if let Some(held) = self.held() {
+            return held;
+        }
+        self.poll(self.inner.mentions(loc, repo))
     }
     fn open_in_browser(&self, loc: &GitLoc, branch: Option<&str>) -> Result<(), ForgeError> {
         self.inner.open_in_browser(loc, branch)
@@ -300,6 +305,9 @@ mod tests {
         fn issue_rows(&self, _: &GitLoc, _: usize) -> Result<Vec<IssueRow>, ForgeError> {
             self.outcome().map(|()| Vec::new())
         }
+        fn mentions(&self, _: &GitLoc, _: &RepoRef) -> Result<Vec<Mention>, ForgeError> {
+            self.outcome().map(|()| Vec::new())
+        }
         fn merge_pr(
             &self,
             _: &GitLoc,
@@ -352,6 +360,9 @@ mod tests {
         }
         fn issue_rows(&self, loc: &GitLoc, limit: usize) -> Result<Vec<IssueRow>, ForgeError> {
             self.0.issue_rows(loc, limit)
+        }
+        fn mentions(&self, loc: &GitLoc, repo: &RepoRef) -> Result<Vec<Mention>, ForgeError> {
+            self.0.mentions(loc, repo)
         }
         fn merge_pr(
             &self,
@@ -462,6 +473,40 @@ mod tests {
         assert_eq!(mutation_calls, 2);
         assert!(contracts_match);
         assert!(poll_gate_observes_cli_circuit);
+    }
+
+    #[test]
+    fn mentions_poll_records_failures_and_is_held_while_circuit_is_open() {
+        let circuit = Arc::new(GhCircuit::with_seed(3));
+        circuit.record_success();
+        let inner = Arc::new(CountingForge::new(Some(ForgeError::Other(
+            "http 503: service unavailable".into(),
+        ))));
+        let breaker = CliPollBreaker::new(
+            Box::new(SharedCountingForge(Arc::clone(&inner))),
+            Arc::clone(&circuit),
+        );
+        let loc = GitLoc::Local(std::env::temp_dir());
+        let repo = RepoRef {
+            owner: "acme".into(),
+            repo: "repo".into(),
+        };
+        for _ in 0..3 {
+            assert!(matches!(
+                breaker.mentions(&loc, &repo),
+                Err(ForgeError::Other(_))
+            ));
+        }
+        let failures = circuit.failure_count();
+        let opened = circuit.active_error().is_some();
+        let spawned = inner.polls.load(Ordering::Relaxed);
+        let held_errors = (0..5).all(|_| breaker.mentions(&loc, &repo).is_err());
+        let held_spawned = inner.polls.load(Ordering::Relaxed);
+        circuit.record_success();
+        assert_eq!(failures, 3);
+        assert!(opened);
+        assert!(held_errors);
+        assert_eq!(held_spawned, spawned);
     }
 
     #[test]
