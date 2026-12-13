@@ -2649,6 +2649,13 @@ pub(crate) fn fleet_widget(
 /// (`https://github.com/owner/repo/pull/7` → `owner/repo`,
 /// `https://gitlab.com/group/sub/project/-/merge_requests/7` → `group/sub/project`).
 fn forge_repo_from_url(url: &str) -> Option<String> {
+    if let Some(identity) = thegn_core::forge::model::repo_identity_from_pr_url(url) {
+        return Some(identity.path);
+    }
+
+    // Keep the permissive display fallback for forge URL forms that the
+    // stricter PR suffix parser does not recognize (for example, URLs with
+    // additional suffix text after the number).
     let rest = url.split("://").nth(1)?;
     let mut parts = rest.split('/');
     let _host = parts.next()?;

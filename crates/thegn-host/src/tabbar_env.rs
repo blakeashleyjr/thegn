@@ -10,6 +10,7 @@
 
 use crate::chrome::{FrameModel, S, col, draw_text};
 use crate::compositor::Rect;
+use finl_unicode::grapheme_clusters::Graphemes;
 use termwiz::surface::Surface;
 use unicode_width::UnicodeWidthStr;
 
@@ -18,7 +19,9 @@ use unicode_width::UnicodeWidthStr;
 /// wide (CJK/emoji) and zero-width characters would otherwise skew the cluster
 /// boundary the tab chips stop at.
 fn chip_cols(chip: &str) -> usize {
-    UnicodeWidthStr::width(crate::chrome_text::chrome_safe_text(chip).as_ref())
+    Graphemes::new(crate::chrome_text::chrome_safe_text(chip).as_ref())
+        .map(|grapheme| UnicodeWidthStr::width(grapheme))
+        .sum()
 }
 
 /// The env-cluster chip labels for the active worktree, in reading order:
@@ -159,6 +162,38 @@ mod tests {
         assert_eq!(cells[39].str(), "]");
         assert_eq!(cells[34].str(), " ");
         assert_eq!(cells[35].str(), "[");
+    }
+
+    /// THE-3376: lam-alef is one column under whole-string width calculation,
+    /// while `draw_text` and the terminal surface paint its letters separately.
+    #[test]
+    fn devcontainer_chip_reservation_matches_painted_lam_alef_width() {
+        let status = "dc:.devcontainer/لا/devcontainer.json [ready]";
+        let model = FrameModel {
+            active_sandbox_backend: "devcontainer".into(),
+            sidebar_rows: vec![crate::sidebar::SidebarRow {
+                folder_gone: false,
+                active: true,
+                devcontainer_status: Some(status.into()),
+                ..crate::sidebar::SidebarRow::base(
+                    crate::sidebar::RowKind::PipelineWorktree,
+                    3,
+                    "feature",
+                    "repo",
+                )
+            }],
+            ..FrameModel::default()
+        };
+        let strip = Rect {
+            x: 0,
+            y: 0,
+            cols: 80,
+            rows: 1,
+        };
+        let mut surface = Surface::new(80, 1);
+        let start = draw_env_chips(&mut surface, strip, 80, &model);
+        assert_eq!(start, 80 - env_cluster_width(&model));
+        assert_eq!(surface.screen_cells()[0][79].str(), "]");
     }
 
     #[test]
