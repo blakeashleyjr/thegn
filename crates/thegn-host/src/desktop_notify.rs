@@ -600,7 +600,7 @@ mod tests {
                     let mut command = Command::new("/bin/sh");
                     command.args(["-c", "exit 0"]);
                     let mut child = crate::platform::DesktopChild::spawn(&mut command).unwrap();
-                    child.poison_group_for_test();
+                    child.inject_group_cleanup_error_for_test();
                     Some(child)
                 },
             );

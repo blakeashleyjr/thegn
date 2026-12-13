@@ -1275,6 +1275,8 @@ pub struct DesktopChild {
     child: Child,
     pgid: i32,
     state: DesktopChildState,
+    #[cfg(test)]
+    inject_group_cleanup_error_for_test: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1297,6 +1299,8 @@ impl DesktopChild {
             child,
             pgid,
             state: DesktopChildState::Live,
+            #[cfg(test)]
+            inject_group_cleanup_error_for_test: false,
         })
     }
 
@@ -1357,12 +1361,28 @@ impl DesktopChild {
                 ));
             }
         };
-        let group_error = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(self.pgid),
-            nix::sys::signal::Signal::SIGKILL,
-        )
-        .err()
-        .map(io::Error::from);
+        let group_error = {
+            #[cfg(test)]
+            if std::mem::replace(&mut self.inject_group_cleanup_error_for_test, false) {
+                Some(io::Error::other("injected process-group cleanup error"))
+            } else {
+                nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(self.pgid),
+                    nix::sys::signal::Signal::SIGKILL,
+                )
+                .err()
+                .map(io::Error::from)
+            }
+            #[cfg(not(test))]
+            {
+                nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(self.pgid),
+                    nix::sys::signal::Signal::SIGKILL,
+                )
+                .err()
+                .map(io::Error::from)
+            }
+        };
         let child_error = if exited {
             None
         } else {
@@ -1422,11 +1442,10 @@ impl DesktopChild {
         }
     }
 
-    /// Point group cleanup at an invalid process group so `killpg` fails with
-    /// `EINVAL` (no signal is sent) while the direct-child wait still succeeds.
+    /// Inject a group-cleanup failure before the real direct-child wait.
     #[cfg(test)]
-    pub(crate) fn poison_group_for_test(&mut self) {
-        self.pgid = -1;
+    pub(crate) fn inject_group_cleanup_error_for_test(&mut self) {
+        self.inject_group_cleanup_error_for_test = true;
     }
 
     #[cfg(test)]
@@ -1449,7 +1468,7 @@ mod desktop_child_tests {
         while !child.poll_exit().unwrap() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        child.poison_group_for_test();
+        child.inject_group_cleanup_error_for_test();
         assert!(child.terminate_and_wait().is_err());
         assert!(child.is_reaped());
     }

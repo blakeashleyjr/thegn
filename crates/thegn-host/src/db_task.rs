@@ -25,13 +25,14 @@
 //! process holds no writer `thegn.db` descriptors, then blocks again — zero
 //! steady idle wakes, and the 0%-idle contract is untouched.
 //!
-//! The FIFO is bounded. Channel overflow drops new best-effort writes and
-//! preserves the order of writes already queued. Writes retained across failed
-//! DB opens are capped separately: once the retained backlog reaches the cap,
-//! the OLDEST retained best-effort write is evicted (newer state supersedes
-//! older cache writes), so at most `MAX_QUEUED_JOBS - 1` best-effort writes
-//! stay retained while opens keep failing; critical writes are never evicted.
-//! Both overflow drops and retained evictions are counted, and
+//! The shared best-effort reservation limit counts jobs retained across failed
+//! DB opens together with jobs still in the channel; critical jobs bypass this
+//! cap. A best-effort channel append is dropped when it cannot reserve a slot.
+//! In the retained queue, a best-effort append evicts the oldest retained
+//! best-effort job when it leaves the retained length at or above the cap; a
+//! critical append evicts an oldest retained best-effort job only when the
+//! retained length was already at or above the cap. Critical jobs are never
+//! evicted. Overflow drops and retained evictions are counted, and
 //! [`shutdown_flush`] exposes the total for shutdown reporting and in-session
 //! notices.
 //! Replaceable writes retain one pending job per key, regardless of how often
