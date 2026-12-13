@@ -806,6 +806,9 @@ pub struct FrameModel {
     /// `sprite:<id>`); `None` when it runs locally. Shown in the System → Sandbox
     /// panel section (the terse `active_placement_kind` covers the tab-bar chip).
     pub active_placement_label: Option<String>,
+    /// The ssh transport of the active worktree's placement, when it has one:
+    /// the input a private browser-preview forward is built from.
+    pub active_preview_ssh: Option<thegn_core::placement::SshPlacement>,
     /// Running containers (thegn-owned first) for the SANDBOXES section.
     pub containers: Vec<thegn_core::sandbox::ContainerInfo>,
     /// False until the container worker has delivered a first listing. The
