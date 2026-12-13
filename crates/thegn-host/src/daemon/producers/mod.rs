@@ -380,12 +380,9 @@ fn take_over_if_dead(
     Ok(taken)
 }
 
-/// Release every lease this daemon holds (graceful shutdown). Blocking; a
-/// no-op unless the owner was installed.
+/// Release every producer lease held by this process (graceful shutdown).
+/// Blocking; matching holder pids make this safe before owner installation.
 pub(crate) fn release_all() {
-    if INSTALLED.get().is_none() {
-        return;
-    }
     let pid = i64::from(std::process::id());
     let _ops = lock(&LEASE_OPS);
     if let Ok(db) = thegn_core::db::Db::open() {
@@ -622,6 +619,7 @@ mod tests {
 
     #[test]
     fn the_uninstalled_owner_arms_nothing() {
+        let _state = crate::testenv::IsolatedState::new();
         rearm();
         assert!(!armed_any());
         assert!(status().iter().all(|(_, armed)| !armed));
@@ -910,6 +908,37 @@ mod tests {
         );
         assert_eq!(result, Pass::Paused);
         assert!(db.producer_lease(ProducerKind::PrQueue).unwrap().is_some());
+    }
+
+    #[test]
+    fn shutdown_during_a_tick_prevents_its_final_lease_renewal() {
+        let _state = crate::testenv::IsolatedState::new();
+        let cfg = Arc::new(Config::default());
+        let pid = i64::from(std::process::id());
+        let stop = CancellationToken::new();
+        let pass_stop = stop.clone();
+        let result = pass(
+            ProducerKind::Tracker,
+            pid,
+            60,
+            &cfg,
+            || !stop.is_cancelled(),
+            move |_| {
+                pass_stop.cancel();
+                std::thread::sleep(Duration::from_millis(20));
+                TickOutcome::Done { work: 1 }
+            },
+        );
+        assert_eq!(result, Pass::Ran(TickOutcome::Done { work: 1 }));
+        let db = thegn_core::db::Db::open().expect("isolated db");
+        let lease = db
+            .producer_lease(ProducerKind::Tracker)
+            .expect("lease query")
+            .expect("initial lease acquired");
+        assert!(
+            lease.expires_at_ms < now_ms() + ttl_ms(60) - 10,
+            "shutdown during the tick must skip its final renewal"
+        );
     }
 
     #[test]

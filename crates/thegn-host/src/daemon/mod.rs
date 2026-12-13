@@ -1745,6 +1745,20 @@ async fn run(
         }
     };
 
+    #[cfg(unix)]
+    let socket_identity = match std::fs::symlink_metadata(&sock) {
+        Ok(metadata) => Some((
+            std::os::unix::fs::MetadataExt::dev(&metadata),
+            std::os::unix::fs::MetadataExt::ino(&metadata),
+        )),
+        Err(error) => {
+            tracing::warn!(target: "thegn::daemon", %error, path = %sock.display(), "could not capture bound socket identity");
+            None
+        }
+    };
+    #[cfg(not(unix))]
+    let socket_identity = None;
+
     let daemon_id = {
         let mut b = [0u8; 8];
         getrandom::fill(&mut b).expect("csprng for daemon id");
@@ -1796,7 +1810,6 @@ async fn run(
             let _ = db.clear_daemon_leases(&stale); // best-effort: cache write: the daemon row is bookkeeping; the sweep below derives from live state
             let _ = db.del_daemon(&stale); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
         }
-        db.put_daemon(&daemon_row)?;
         // The session map below is created empty, so no hand raised by a
         // previous incarnation can still be up (THE-68).
         // best-effort: the table is disposable derived state.
@@ -1842,12 +1855,17 @@ async fn run(
         endpoint: ep.display(),
     });
 
-    // The registry row is written and the socket bound: from here on every
-    // exit, including a startup error (`thegn serve --bind` on a port in use,
-    // a failed registry or pairing write), must run the same teardown as a
-    // graceful stop, or a dead endpoint stays discoverable until the
-    // heartbeat TTL and producer leases wait out theirs.
+    // The socket is bound: from here on every exit, including a startup error
+    // (`thegn serve --bind` on a port in use, a failed registry or pairing
+    // write), must run teardown or a dead endpoint stays discoverable until
+    // the heartbeat TTL and producer leases wait out theirs.
     let body = async {
+        // Keep the first registry write inside teardown coverage: a failed
+        // write still owns the socket bound above and must release it.
+        {
+            let db = db.lock().expect("daemon db lock");
+            db.put_daemon(&daemon_row)?;
+        }
         // The resource ceiling has to be published *in this process*: the daemon is
         // spawned detached from `current_exe`, so `main.rs`/`run.rs` publishing it
         // in the compositor does nothing for the sessions the daemon owns. Without
@@ -2129,7 +2147,7 @@ async fn run(
         .with_graceful_shutdown(shutdown.cancelled_owned());
         serve.await.context("daemon serve")
     };
-    with_daemon_teardown(body, &svc, &sock).await
+    with_daemon_teardown(body, &svc, &sock, socket_identity).await
 }
 
 /// Run the daemon's post-bind body, then retire everything the daemon
@@ -2138,10 +2156,14 @@ async fn run(
 async fn with_daemon_teardown(
     body: impl std::future::Future<Output = Result<()>>,
     svc: &DaemonService,
-    sock: &std::path::Path,
+    _sock: &std::path::Path,
+    _socket_identity: Option<(u64, u64)>,
 ) -> Result<()> {
     let result = body.await;
 
+    // Stop child producer tasks before sweeping their leases. A blocking tick
+    // that finishes during session cleanup must not renew a lease afterwards.
+    svc.shutdown.cancel();
     // Signal and idle-exit paths notify the listener directly; this final
     // coordinator call ensures they share the same actor/process teardown as
     // the shutdown RPC before registry/lease state is retired.
@@ -2157,9 +2179,16 @@ async fn with_daemon_teardown(
         let _ = db.clear_daemon_leases(&svc.daemon_id); // best-effort: cache write: the daemon row is bookkeeping; the sweep below derives from live state
         let _ = db.del_daemon(&svc.daemon_id); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
     }
-    // best-effort: unlink the unix socket file; on Windows `sock` is only the
-    // pipe-name seed (no fs entry), so this is a harmless no-op failure.
-    let _ = std::fs::remove_file(sock); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    // On Unix, unlink only our socket inode while holding the same lock as
+    // binders. On Windows `sock` is a path seed, not a filesystem entry.
+    #[cfg(unix)]
+    if let Some((dev, ino)) = _socket_identity {
+        if let Err(error) =
+            thegn_svc::ipc::remove_bound_unix_socket_if_unchanged(_sock, dev, ino).await
+        {
+            tracing::warn!(target: "thegn::daemon", %error, path = %_sock.display(), "could not remove bound control socket during teardown");
+        }
+    }
     result
 }
 
@@ -2471,6 +2500,54 @@ fn daemon_busy(sessions: usize, schedule_or_producer_armed: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_startup_bind_failure_runs_real_daemon_cleanup() {
+        use thegn_core::store::ControlStore as _;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let socket = temp.path().join("daemon.sock");
+        let producer_db = Db::open().expect("isolated database");
+        assert!(
+            producer_db
+                .try_acquire_producer_lease(
+                    thegn_core::producer_lease::ProducerKind::Tracker,
+                    thegn_core::producer_lease::DAEMON_HOLDER,
+                    i64::from(std::process::id()),
+                    super::now_ms(),
+                    60_000,
+                )
+                .expect("seed daemon producer lease")
+        );
+        drop(producer_db);
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("reserve TCP port");
+        let bind = occupied.local_addr().expect("occupied address").to_string();
+        let config = thegn_core::config::Config::default();
+        let result = super::run(
+            &config,
+            Some(socket.clone()),
+            Some(super::ServeOpts {
+                bind: Some(bind),
+                no_pair_url: true,
+                unsafe_allow_plaintext_non_loopback: false,
+                advertise_host: None,
+                advertise_port: None,
+                #[cfg(feature = "iroh")]
+                iroh_direct: false,
+            }),
+        )
+        .await;
+
+        assert!(result.is_err(), "the occupied TCP port must fail startup");
+        assert!(!socket.exists(), "run cleanup removes its bound socket");
+        let db = Db::open().expect("isolated database");
+        assert!(db.daemons().expect("daemon rows").is_empty());
+        assert!(db.producer_leases().expect("producer leases").is_empty());
+    }
+
     #[tokio::test]
     async fn assembled_router_normalizes_fallback_and_serves_browser_assets() {
         use axum::body::Body;
