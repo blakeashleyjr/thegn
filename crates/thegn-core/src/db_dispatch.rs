@@ -20,14 +20,14 @@ use rusqlite::OptionalExtension as _;
 /// failure, so the root cause is never masked.
 fn end_immediate<T>(conn: &rusqlite::Connection, result: Result<T>, commit: bool) -> Result<T> {
     if commit {
-        if let Err(error) = conn.execute_batch("COMMIT") {
-            let error = anyhow::Error::from(error);
-            return Err(match conn.execute_batch("ROLLBACK") {
-                Ok(()) => error,
-                Err(rollback) => error.context(format!(
-                    "ROLLBACK after the failed COMMIT also failed: {rollback}"
-                )),
-            });
+        if let Err(commit_error) = conn.execute_batch("COMMIT") {
+            if let Err(rollback_error) = conn.execute_batch("ROLLBACK") {
+                tracing::debug!(
+                    %rollback_error,
+                    "best-effort ROLLBACK after failed COMMIT also failed"
+                );
+            }
+            return Err(commit_error.into());
         }
         return result;
     }
@@ -5386,13 +5386,20 @@ mod tests {
             )
             .unwrap();
 
-        db.set_dispatch_status_checked(
-            id,
-            AgentDispatchStatus::Queued,
-            AgentDispatchStatus::Running,
-            None,
-        )
-        .unwrap_err();
+        let commit_error = db
+            .set_dispatch_status_checked(
+                id,
+                AgentDispatchStatus::Queued,
+                AgentDispatchStatus::Running,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            commit_error
+                .to_string()
+                .contains("FOREIGN KEY constraint failed"),
+            "expected the deferred foreign-key violation from COMMIT, got: {commit_error}"
+        );
         assert!(
             db.conn().is_autocommit(),
             "a failed COMMIT must not leave the connection inside the transaction"
