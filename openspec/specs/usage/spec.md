@@ -43,6 +43,16 @@ Antigravity credential files SHALL be read only when
 network request. Credential values SHALL NOT be written to logs or included in
 debug bundles.
 
+Configured Antigravity homes SHALL provide their own OAuth token and remain
+distinct usage rows, including when quota fetching fails. The default
+`~/.gemini/antigravity-cli` home SHALL be used only when no enabled configured
+home is provided.
+
+The host-wide token rollup SHALL bound transcript line buffering. When a line
+exceeds the cap, or a transcript line contains invalid UTF-8, valid neighboring
+records SHALL still be counted and the affected transcript SHALL be reported as
+incomplete so displayed totals are identified as a floor.
+
 #### Scenario: Claude status-line data is absent or expired
 
 - **WHEN** the documented Claude snapshot has no usable rate-limit window

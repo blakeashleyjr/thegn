@@ -210,7 +210,7 @@ fn render_tokens(t: &TokensRow) -> String {
         t.records,
     );
     if t.skipped > 0 {
-        write!(line, " (floor: {} transcripts skipped)", t.skipped)
+        write!(line, " (floor: {} incomplete transcripts)", t.skipped)
             .expect("writing to String cannot fail");
     }
     line
@@ -369,7 +369,7 @@ mod tests {
         assert!(plain.contains("from 7 responses"), "{plain}");
         assert!(!plain.contains("floor"));
         t.skipped = 3;
-        assert!(render_tokens(&t).ends_with("(floor: 3 transcripts skipped)"));
+        assert!(render_tokens(&t).ends_with("(floor: 3 incomplete transcripts)"));
     }
 
     fn parse(args: &[&str]) -> Args {

@@ -46,9 +46,8 @@ pub struct UsagePayload {
     pub proxy_spend: Option<thegn_core::proxy::stats::Rollup>,
 }
 
-/// A rollup plus what the scan had to leave out. The skip count travels with the
-/// numbers so the UI can say the total is a floor — a truncated scan presented
-/// as complete is worse than no scan.
+/// A rollup plus how many transcripts contain omitted data. The count travels
+/// with the numbers so the UI can say the total is a floor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenRollupView {
     pub rollup: thegn_core::usage_tokens::TokenRollup,
@@ -288,7 +287,7 @@ fn token_sections(v: &TokenRollupView) -> Vec<Section> {
     }
     let note = match v.skipped {
         0 => format!("{} responses", r.records),
-        n => format!("{} responses (+{n} files not read)", r.records),
+        n => format!("{} responses (+{n} incomplete files)", r.records),
     };
     let mut secs = vec![Section::HeadingToned {
         label: "local tokens \u{2014} host-wide, not per account".into(),
@@ -1493,7 +1492,7 @@ mod usage_actions_regressions {
         let Section::HeadingToned { note, .. } = &secs[0] else {
             panic!("expected a heading");
         };
-        assert!(note.contains("+12 files not read"), "{note}");
+        assert!(note.contains("+12 incomplete files"), "{note}");
 
         // Nothing counted → no block at all.
         assert!(

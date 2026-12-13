@@ -237,8 +237,8 @@ fn token_rows(ctx: &SectionCtx, rows: &mut Vec<PanelRow>) {
     ])));
     let note = match v.skipped {
         0 => format!("{} responses", r.records),
-        // A truncated scan presented as a total is worse than no scan.
-        n => format!("{} responses (+{n} files not read)", r.records),
+        // An incomplete scan presented as a total is worse than no scan.
+        n => format!("{} responses (+{n} incomplete files)", r.records),
     };
     rows.push(PanelRow::plain(Line::segs(vec![
         sp(2),
