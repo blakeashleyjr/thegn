@@ -730,20 +730,37 @@ pub fn set_issue_account_token(config_path: &Path, name: &str, token_ref: &str) 
     })
 }
 
+/// The `name`d entry of the `[[<section>.<key>]]` array of tables in `doc`.
+/// Inline arrays and absent entries yield `None`.
+fn named_entry<'a>(
+    doc: &'a DocumentMut,
+    section: &str,
+    key: &str,
+    name: &str,
+) -> Option<&'a Table> {
+    doc.get(section)
+        .and_then(Item::as_table)
+        .and_then(|t| t.get(key))
+        .and_then(Item::as_array_of_tables)
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry.get("name").and_then(|v| v.as_str()) == Some(name.trim()))
+        })
+}
+
+fn named_entry_token(doc: &DocumentMut, section: &str, key: &str, name: &str) -> Option<String> {
+    named_entry(doc, section, key, name)
+        .and_then(|entry| entry.get("token"))
+        .and_then(Item::as_str)
+        .map(str::to_owned)
+}
+
 /// Return whether `name` is an existing `[[calendar.accounts]]` entry in this
 /// config file. Inline arrays and absent entries are not considered writable.
 pub fn calendar_account_in_file(config_path: &Path, name: &str) -> Result<bool> {
     let (doc, _) = read_doc(config_path)?;
-    Ok(doc
-        .get("calendar")
-        .and_then(Item::as_table)
-        .and_then(|calendar| calendar.get("accounts"))
-        .and_then(Item::as_array_of_tables)
-        .is_some_and(|accounts| {
-            accounts
-                .iter()
-                .any(|account| account.get("name").and_then(|v| v.as_str()) == Some(name.trim()))
-        }))
+    Ok(named_entry(&doc, "calendar", "accounts", name).is_some())
 }
 
 /// Return the token string for `name`'s `[[calendar.accounts]]` entry in this
@@ -751,19 +768,23 @@ pub fn calendar_account_in_file(config_path: &Path, name: &str) -> Result<bool> 
 /// `None`.
 pub fn calendar_account_token_in_file(config_path: &Path, name: &str) -> Result<Option<String>> {
     let (doc, _) = read_doc(config_path)?;
-    Ok(doc
-        .get("calendar")
-        .and_then(Item::as_table)
-        .and_then(|calendar| calendar.get("accounts"))
-        .and_then(Item::as_array_of_tables)
-        .and_then(|accounts| {
-            accounts
-                .iter()
-                .find(|account| account.get("name").and_then(|v| v.as_str()) == Some(name.trim()))
-        })
-        .and_then(|account| account.get("token"))
-        .and_then(Item::as_str)
-        .map(str::to_owned))
+    Ok(named_entry_token(&doc, "calendar", "accounts", name))
+}
+
+/// Return whether `name` is an existing `[[issues.issue_accounts]]` entry in
+/// this config file (so a token rewrite updates it rather than appending a
+/// stub). Inline arrays and absent entries are not considered writable.
+pub fn issue_account_in_file(config_path: &Path, name: &str) -> Result<bool> {
+    let (doc, _) = read_doc(config_path)?;
+    Ok(named_entry(&doc, "issues", "issue_accounts", name).is_some())
+}
+
+/// Return the token string for `name`'s `[[issues.issue_accounts]]` entry in
+/// this config file. Inline arrays, absent entries, and non-string tokens
+/// return `None`.
+pub fn issue_account_token_in_file(config_path: &Path, name: &str) -> Result<Option<String>> {
+    let (doc, _) = read_doc(config_path)?;
+    Ok(named_entry_token(&doc, "issues", "issue_accounts", name))
 }
 
 /// Rewrite only the token of an existing `[[calendar.accounts]]` entry.
