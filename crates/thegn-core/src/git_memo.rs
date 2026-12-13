@@ -924,6 +924,19 @@ pub fn memoised_checked<V: Clone>(
     v
 }
 
+/// A memo lookup that never computes: `Some(v)` only when `dir` already has an
+/// answer stored under its current fingerprint, else `None` (a miss, or a path
+/// that cannot be fingerprinted). For callers that must not spawn a subprocess.
+pub fn peek<V: Clone>(
+    memo: &Mutex<Option<Memo<V>>>,
+    dir: &Path,
+    fp: Option<Fingerprint>,
+) -> Option<V> {
+    let fp = fp?;
+    let guard = memo.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().and_then(|m| m.get(dir, &fp))
+}
+
 /// The fingerprint for the origin URL of `dir`; `None` = bypass the memo.
 pub fn origin_fingerprint(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<Fingerprint> {
     let base = fingerprint(dir)?;

@@ -188,6 +188,14 @@ exit nonzero.
   up, and `failover = "auto"`
 - **THEN** the launch halts rather than degrading to a host shell
 
+#### Scenario: Unreadable environment selection halts every worktree pane
+
+- **WHEN** a worktree pane is about to spawn and its environment selection
+  (worktree pin, sandbox profile pin) cannot be read from the state database
+- **THEN** the launch halts with a typed halt naming the read error and the
+  pin-clear recovery command, on every channel and for local worktrees too,
+  rather than resolving the default environment
+
 #### Scenario: Fallback is reported, not hidden
 
 - **WHEN** an explicit floor has `on_floor_miss = "degrade"` (or the floor is

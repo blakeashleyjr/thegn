@@ -44,7 +44,7 @@ fn halt_after_pending_connect_failures(
             );
         }
     }
-    crate::agent::env_halt_reason(cfg, worktree)
+    crate::agent::env_halt_reason_off_loop(cfg, worktree)
 }
 
 /// The event-loop locals the materialize kick mutates, borrowed for one call.

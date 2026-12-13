@@ -6177,9 +6177,8 @@ fn drain_drag_events(
         (first.x as usize).saturating_sub(1),
     );
     let mut last = first;
-    let mut crossed_slop = press.is_some_and(|(y, x)| {
-        first_position.0.abs_diff(y) > 1 || first_position.1.abs_diff(x) > 1
-    });
+    let mut crossed_slop = press
+        .is_some_and(|(y, x)| first_position.0.abs_diff(y) > 1 || first_position.1.abs_diff(x) > 1);
     loop {
         match next() {
             Some(InputEvent::Mouse(m))
@@ -6822,7 +6821,7 @@ fn prewarm_sandbox_chain(cfg: &thegn_core::config::Config, dir: Option<std::path
         }
         let wt = dir.to_string_lossy().into_owned();
         // A down/halted env has nothing warmable; a local env's chain is cheap.
-        if crate::agent::env_halt_reason(&cfg, &wt).is_some() {
+        if crate::agent::env_halt_reason_off_loop(&cfg, &wt).is_some() {
             return;
         }
         // A warm is not a choice of agent: resolve via the daemon-routed center
@@ -10684,7 +10683,9 @@ async fn event_loop<T: Terminal>(
                                 )
                                 .map(|spec| missing.iter().map(|id| (*id, spec.clone())).collect())
                                 .map_err(spec_err)
-                            } else if let Some(halt) = crate::agent::env_halt_reason(&cfg, &wt) {
+                            } else if let Some(halt) =
+                                crate::agent::env_halt_reason_off_loop(&cfg, &wt)
+                            {
                                 // Non-local env, failover off, known-down (token unset /
                                 // exec cooldown): halt rather than degrade to host.
                                 Err(SpecError::Halt(Box::new(halt)))

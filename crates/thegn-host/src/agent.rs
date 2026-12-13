@@ -5513,7 +5513,7 @@ fn tail_lines(out: &str, n: usize) -> String {
 }
 
 // `env_halt_reason` (cheap pre-spawn HALT check) lives in the `env_halt` sibling.
-pub use crate::env_halt::env_halt_reason;
+pub use crate::env_halt::{env_halt_reason, env_halt_reason_off_loop};
 
 /// Idempotently install and verify the resident bridge binary in a provider env
 /// before connecting to it. Work runs off-loop via `block_on_provider`; `None`

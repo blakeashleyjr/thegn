@@ -27,15 +27,40 @@ use crate::agent::{SandboxHalt, force_host_requested, native_exec_healthy};
 /// `prepare_sandbox_env` / the native relay, which flip the health flag so the
 /// next spawn halts here. An unreadable selection always halts rather than
 /// resolving a default environment.
+///
+/// The repo root comes from the worktree's DB row; without one it falls back to
+/// the MEMOISED `repo::main_worktree` answer only (never a `git` subprocess),
+/// and to the worktree path itself on a memo miss. Worker threads that can
+/// afford a `git rev-parse` call [`env_halt_reason_off_loop`] instead.
 pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
+    env_halt_reason_with(cfg, worktree, |dir| {
+        repo::main_worktree_memoised(dir).flatten()
+    })
+}
+
+/// [`env_halt_reason`] for callers OFF the event loop (`spawn_blocking`, the
+/// materialize/prewarm workers): a worktree with no `repo_root` row may resolve
+/// its repo through `git rev-parse --git-common-dir` on a memo miss.
+pub fn env_halt_reason_off_loop(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
+    env_halt_reason_with(cfg, worktree, repo::main_worktree)
+}
+
+fn env_halt_reason_with(
+    cfg: &Config,
+    worktree: &str,
+    main_worktree: impl FnOnce(&Path) -> Option<PathBuf>,
+) -> Option<SandboxHalt> {
     use thegn_core::config::ProviderExecMode;
     let loc = GitLoc::for_worktree(Path::new(worktree));
-    let repo_root: PathBuf = Db::open()
+    // One DB open serves both the repo-root lookup and the selection read below.
+    let db = Db::open();
+    let repo_root: PathBuf = db
+        .as_ref()
         .ok()
         .and_then(|db| db.repo_root_for(worktree).ok().flatten())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .or_else(|| repo::main_worktree(Path::new(worktree)))
+        .or_else(|| main_worktree(Path::new(worktree)))
         .unwrap_or_else(|| PathBuf::from(worktree));
     // Refuse to silently ignore a malformed repo `.thegn.*` overlay that was
     // SELECTING a non-local env: `load_repo_overlay` drops a file that fails to
@@ -83,7 +108,7 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
             sealed_home: false,
         });
     }
-    let selection = match Db::open()
+    let selection = match db
         .and_then(|db| db.effective_env_selection(worktree, &repo_root.to_string_lossy()))
     {
         Ok(selection) => selection,
@@ -172,7 +197,7 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
             return Some(SandboxHalt {
                 env_name: environment.name.clone(),
                 placement,
-                reason: format!("API token {var} could not be resolved"),
+                reason: missing_token_reason(&environment.name, &pc.provider, &var),
                 ask,
                 dormant: None,
                 sealed_home: false,
@@ -203,6 +228,20 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
         tracing::debug!(target: "thegn::sandbox", env = %environment.name, "env_halt_reason: provider OK, no halt");
     }
     None
+}
+
+/// The halt reason for a provider env whose API token is unavailable. An empty
+/// `var` means there is nothing to resolve at all: no `api_key_env` and no
+/// built-in default for the provider, so name the missing setting instead of a
+/// blank variable.
+fn missing_token_reason(env_name: &str, provider: &str, var: &str) -> String {
+    if var.is_empty() {
+        format!(
+            "no api_key_env set in [env.{env_name}.provider] and provider '{provider}' has no default token variable"
+        )
+    } else {
+        format!("API token {var} could not be resolved")
+    }
 }
 
 /// An unreadable worktree selection is a typed halt: the sandbox pin cannot be
