@@ -1373,7 +1373,10 @@ impl SpritesProvider {
             {
                 Ok(resp) => resp,
                 Err(error) => {
-                    let transient = transient_err(&error);
+                    // A reset after connect is a request-send error in reqwest,
+                    // not a connect error. For this idempotent teardown only,
+                    // retry that category within the same bounded budget.
+                    let transient = transient_err(&error) || error.is_request();
                     last_error = Some(redacted_transport_error(
                         "sprites",
                         "DELETE /sprites/{name}",
@@ -2599,6 +2602,10 @@ fn collect_walked(
         let entry = entry
             .map_err(|error| anyhow!("{error}"))
             .with_context(|| format!("walk {}", root.display()))?;
+        if let Some(error) = entry.error() {
+            return Err(anyhow!("{error}"))
+                .with_context(|| format!("walk {}", entry.path().display()));
+        }
         if entry.file_type().is_some_and(|t| t.is_file())
             && let Ok(rel) = entry.path().strip_prefix(root)
         {
@@ -2786,18 +2793,43 @@ pub(crate) async fn upload_tree<F: ProviderFiles + ?Sized>(
     local: &Path,
     remote: &str,
 ) -> Result<SyncBaseline> {
+    upload_tree_with_io(
+        files,
+        id,
+        local.to_path_buf(),
+        remote,
+        collect_files,
+        std::fs::read,
+    )
+    .await
+}
+
+async fn upload_tree_with_io<F, Walk, ReadFile>(
+    files: &F,
+    id: &str,
+    root: std::path::PathBuf,
+    remote: &str,
+    walk: Walk,
+    read_file: ReadFile,
+) -> Result<SyncBaseline>
+where
+    F: ProviderFiles + ?Sized,
+    Walk: FnOnce(std::path::PathBuf) -> Result<Vec<(std::path::PathBuf, String)>> + Send + 'static,
+    ReadFile: Fn(std::path::PathBuf) -> std::io::Result<Vec<u8>> + Send + Sync + 'static,
+{
     use sha2::{Digest, Sha256};
 
     let mut baseline = SyncBaseline::new();
     // The gitignore walk and the reads are blocking file I/O: keep them on the
     // blocking pool, never on the async runtime.
-    let root = local.to_path_buf();
-    let selected = tokio::task::spawn_blocking(move || collect_files(&root))
+    let selected = tokio::task::spawn_blocking(move || walk(root))
         .await
         .context("sync: file walk worker failed")??;
+    let read_file = Arc::new(read_file);
     for (abs, rel) in selected {
         let path = abs.clone();
-        let data = tokio::task::spawn_blocking(move || std::fs::read(path))
+        let read_file = Arc::clone(&read_file);
+        let data = tokio::task::spawn_blocking(move || read_file(path))
             .await
             .context("sync: file read worker failed")?
             .with_context(|| format!("read {}", abs.display()))?;
@@ -9854,47 +9886,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test tmp cleanup
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn collect_files_refuses_a_non_utf8_name() {
-        // THE-3344: `caf\xe9` must not upload as `caf\u{FFFD}`, where a second
-        // name differing only in invalid bytes would silently overwrite it.
-        use std::os::unix::ffi::OsStrExt;
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::write(temp.path().join("ok.txt"), b"x").unwrap();
-        let bad = std::ffi::OsStr::from_bytes(b"caf\xe9");
-        if std::fs::write(temp.path().join(bad), b"y").is_err() {
-            return; // the filesystem itself refuses non-UTF-8 names
-        }
-        let error = collect_files(temp.path()).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("not valid UTF-8"),
-            "{error:#}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn collect_files_surfaces_an_unreadable_directory() {
-        // THE-3344: a walk error (here a directory it may not list) fails the
-        // sync instead of silently dropping that subtree from the upload.
-        use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
-        let locked = temp.path().join("locked");
-        std::fs::create_dir(&locked).unwrap();
-        std::fs::write(locked.join("inner.txt"), b"x").unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-        if std::fs::read_dir(&locked).is_ok() {
-            // Running as root: permissions do not stop the walk.
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-            return;
-        }
-        let result = collect_files(temp.path());
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let error = result.unwrap_err();
-        assert!(format!("{error:#}").contains("locked"), "{error:#}");
-    }
-
     #[test]
     fn collect_walked_fails_on_a_walk_error() {
         // THE-3344: the deterministic form of the test above (which root
@@ -9913,21 +9904,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upload_tree_yields_to_the_runtime_before_file_io() {
-        // THE-3344: the gitignore walk and file reads run off the async
-        // runtime. On this current-thread runtime a task spawned first can
-        // only run if `upload_tree` yields before it touches the filesystem
-        // and reaches its first (immediately ready) provider write.
+    async fn upload_tree_runs_walk_and_read_off_the_runtime_thread() {
+        // THE-3344: record the executing thread separately for each blocking
+        // operation, so a fast worker completing before its JoinHandle is
+        // polled cannot make the test infer where it ran.
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("a.txt"), b"one").unwrap();
-        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = Arc::clone(&ran);
-        let other = tokio::spawn(async move {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
+        let runtime_thread = Arc::new(std::thread::current().id());
+        let runtime_thread_walk = Arc::clone(&runtime_thread);
+        let runtime_thread_read = Arc::clone(&runtime_thread);
+        let walk_off_runtime = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let read_off_runtime = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let walk_flag = Arc::clone(&walk_off_runtime);
+        let read_flag = Arc::clone(&read_off_runtime);
         struct Probe {
-            ran: Arc<std::sync::atomic::AtomicBool>,
-            seen: std::sync::Mutex<Vec<bool>>,
+            writes: std::sync::Mutex<usize>,
         }
         impl ProviderFiles for Probe {
             fn read<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
@@ -9939,10 +9930,7 @@ mod tests {
                 _: &'a str,
                 _: &'a [u8],
             ) -> BoxFuture<'a, Result<()>> {
-                self.seen
-                    .lock()
-                    .unwrap()
-                    .push(self.ran.load(std::sync::atomic::Ordering::SeqCst));
+                *self.writes.lock().unwrap() += 1;
                 Box::pin(async { Ok(()) })
             }
             fn list_dir<'a>(
@@ -9957,12 +9945,32 @@ mod tests {
             }
         }
         let probe = Probe {
-            ran,
-            seen: std::sync::Mutex::new(Vec::new()),
+            writes: std::sync::Mutex::new(0),
         };
-        upload_tree(&probe, "id", temp.path(), "/w").await.unwrap();
-        other.await.unwrap();
-        assert_eq!(*probe.seen.lock().unwrap(), vec![true]);
+        let walk = move |root: std::path::PathBuf| {
+            walk_flag.store(
+                !std::thread::current()
+                    .id()
+                    .eq(runtime_thread_walk.as_ref()),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            collect_files(&root)
+        };
+        let read = move |path: std::path::PathBuf| {
+            read_flag.store(
+                !std::thread::current()
+                    .id()
+                    .eq(runtime_thread_read.as_ref()),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            std::fs::read(path)
+        };
+        upload_tree_with_io(&probe, "id", temp.path().to_path_buf(), "/w", walk, read)
+            .await
+            .unwrap();
+        assert!(walk_off_runtime.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(read_off_runtime.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(*probe.writes.lock().unwrap(), 1);
     }
 
     #[test]

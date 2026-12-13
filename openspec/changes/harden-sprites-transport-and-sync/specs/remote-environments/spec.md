@@ -34,3 +34,15 @@ off the async runtime.
 
 - **WHEN** the worktree holds a file whose name is not valid UTF-8
 - **THEN** the upload fails before any write and names that file
+
+### Requirement: Empty checkpoint IDs are ignored
+
+The Sprites checkpoint stream parser SHALL ignore an `ID:` info line whose id
+is empty after trimming whitespace and SHALL use a valid id from a later
+`complete` line.
+
+#### Scenario: A whitespace-only ID line precedes completion
+
+- **WHEN** the stream has an info line containing `ID:` followed only by
+  whitespace and then a valid `complete` line
+- **THEN** the parser returns the id from the `complete` line

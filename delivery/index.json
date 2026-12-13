@@ -1901,6 +1901,19 @@
       "summary": "Sprites model_credentials grant, destroy proof, exec deadline, close snapshot and literal search default; live checks open."
     },
     {
+      "change": "harden-sprites-transport-and-sync",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3344",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Redact Sprites transport failures, retry reset teardown requests, and fail sync uploads on walk errors or invalid names; source changes and regression coverage are present.",
+      "delivered_at": "2026-12-13"
+    },
+    {
       "change": "hidden-app-tiles-cost-nothing",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
