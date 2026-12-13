@@ -6,6 +6,7 @@
 //! never a second preview source of truth.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use thegn_core::preview::{
@@ -20,7 +21,7 @@ use crate::chrome::PreviewView;
 const DIAGNOSTIC_TAIL_BYTES: usize = thegn_core::preview::MAX_PORT_HINT_CHARS;
 
 /// The retained buffer may grow to twice the diagnostic bound before it is
-/// front-trimmed back to [`DIAGNOSTIC_TAIL_BYTES`], so the trim memmove is
+/// front-trimmed back to `DIAGNOSTIC_TAIL_BYTES`, so the trim memmove is
 /// amortized over at least `DIAGNOSTIC_TAIL_BYTES` of output instead of being
 /// paid on every chunk once the tail is full.
 const TAIL_TRIM_THRESHOLD: usize = 2 * DIAGNOSTIC_TAIL_BYTES;
@@ -33,6 +34,10 @@ const WRAP_OVERLAP_MIN_BYTES: usize = 1024;
 /// A single unbroken line longer than this is not re-parsed from its start on
 /// every chunk; the window falls back to the wrap overlap before the new bytes.
 const MAX_LINE_LOOKBACK_BYTES: usize = 8 * 1024;
+
+/// Probe request generations must remain distinct after a candidate is
+/// removed and recreated, so allocate them independently of candidate state.
+static NEXT_PROBE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// One pane's retained (ANSI-stripped) output. Shared with the same-process
 /// diagnostic snapshot so a published snapshot stays live as output arrives
@@ -86,7 +91,7 @@ fn ceil_char_boundary(bytes: &[u8], index: usize) -> usize {
     index
 }
 
-/// The diagnostic view of a retained tail: at most [`DIAGNOSTIC_TAIL_BYTES`],
+/// The diagnostic view of a retained tail: at most `DIAGNOSTIC_TAIL_BYTES`,
 /// starting on a char boundary.
 fn bounded_tail(tail: &[u8]) -> &[u8] {
     let start = ceil_char_boundary(tail, tail.len().saturating_sub(DIAGNOSTIC_TAIL_BYTES));
@@ -107,7 +112,7 @@ fn is_line_break(byte: u8) -> bool {
 /// incomplete at the previous tail end lies on the line of the first new byte
 /// and is therefore re-parsed. A single line longer than
 /// `MAX_LINE_LOOKBACK_BYTES` instead starts the overlap before the new bytes,
-/// on a char boundary. The window never exceeds [`DIAGNOSTIC_TAIL_BYTES`].
+/// on a char boundary. The window never exceeds `DIAGNOSTIC_TAIL_BYTES`.
 fn parse_window_start(tail: &[u8], new_len: usize, cols: Option<u16>) -> usize {
     let first_new = tail.len().saturating_sub(new_len);
     let overlap = cols
@@ -246,6 +251,7 @@ impl PreviewSupervisor {
     pub(crate) fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
+            self.latest_scan_generation = self.latest_scan_generation.wrapping_add(1);
             self.candidates.clear();
             self.pane_tails.clear();
             self.pane_strippers.clear();
@@ -268,7 +274,7 @@ impl PreviewSupervisor {
     /// Apply only the newest requested scan. Static evidence is replaced for
     /// this worktree; pane/provider lifecycle evidence remains live.
     pub(crate) fn apply_scan(&mut self, scan: crate::preview_watch::ScanResult) -> bool {
-        if scan.generation != self.latest_scan_generation {
+        if !self.enabled || scan.generation != self.latest_scan_generation {
             return false;
         }
         let before = self.view(&scan.worktree);
@@ -419,7 +425,9 @@ impl PreviewSupervisor {
     }
 
     fn rearm(candidate: &mut Candidate) {
-        candidate.generation = candidate.generation.wrapping_add(1).max(1);
+        candidate.generation = NEXT_PROBE_GENERATION
+            .fetch_add(1, Ordering::Relaxed)
+            .max(1);
         candidate.probe_inflight = false;
         candidate.probe_spent = false;
         candidate.probe_ok = false;
@@ -480,16 +488,21 @@ impl PreviewSupervisor {
             .as_deref()
             .is_some_and(|last| last != worktree)
         {
+            let before = self.view(worktree);
             for ((candidate_worktree, _), candidate) in &mut self.candidates {
                 if candidate_worktree == worktree {
                     Self::rearm(candidate);
                 }
             }
+            self.republish_if_changed(worktree, before.as_ref());
         }
         self.last_probe_worktree = Some(worktree.to_string());
     }
 
     pub(crate) fn probe_requests(&mut self, worktree: &str) -> Vec<ProbeRequest> {
+        if !self.enabled {
+            return Vec::new();
+        }
         self.active_worktree(worktree);
         let keys: Vec<(String, u16)> = self
             .candidates
@@ -1014,6 +1027,73 @@ mod tests {
             ok: false
         }));
         assert!(sup.probe_requests("/repo").is_empty());
+    }
+
+    #[test]
+    fn stale_probe_reply_is_rejected_after_unwatch_and_rewatch() {
+        let mut sup = PreviewSupervisor::new();
+        sup.set_enabled(true);
+        assert!(sup.watch("/repo", 8765));
+        let old_request = sup.probe_requests("/repo").pop().unwrap();
+
+        assert!(sup.unwatch("/repo", 8765));
+        assert!(sup.watch("/repo", 8765));
+        assert!(!sup.apply_probe(ProbeResult {
+            request: old_request,
+            ok: true,
+        }));
+        assert_eq!(sup.view("/repo").unwrap().status, PreviewStatus::Unknown);
+    }
+
+    #[test]
+    fn late_scan_after_disable_does_not_restore_candidates_or_start_probes() {
+        let mut sup = PreviewSupervisor::new();
+        sup.set_enabled(true);
+        let generation = sup.next_scan_generation();
+        sup.set_enabled(false);
+
+        assert!(!sup.apply_scan(crate::preview_watch::ScanResult {
+            generation,
+            worktree: "/repo".into(),
+            configured: vec![PortHint::configured(3000).unwrap()],
+            package: Vec::new(),
+            diagnostic: None,
+        }));
+        assert!(sup.probe_requests("/repo").is_empty());
+        assert!(sup.view("/repo").is_none());
+    }
+
+    #[test]
+    fn returning_to_worktree_repoints_diagnostics_after_probe_rearm() {
+        let worktree = "/repo-returning-diagnostic";
+        let mut sup = PreviewSupervisor::new();
+        sup.set_enabled(true);
+        assert!(sup.pane_output(
+            71,
+            worktree,
+            None,
+            b"api pane http://localhost:3000/\n",
+            Some(80)
+        ));
+        assert!(sup.pane_output(
+            72,
+            worktree,
+            None,
+            b"web pane http://localhost:5173/\n",
+            Some(80)
+        ));
+        for request in sup.probe_requests(worktree) {
+            let ok = request.port == 5173;
+            sup.apply_probe(ProbeResult { request, ok });
+        }
+        assert_eq!(sup.view(worktree).unwrap().port, 5173);
+        assert!(diagnostic_snapshot(worktree).unwrap().contains("web pane"));
+
+        sup.active_worktree("/other");
+        sup.active_worktree(worktree);
+
+        assert_eq!(sup.view(worktree).unwrap().port, 3000);
+        assert!(diagnostic_snapshot(worktree).unwrap().contains("api pane"));
     }
 
     #[test]

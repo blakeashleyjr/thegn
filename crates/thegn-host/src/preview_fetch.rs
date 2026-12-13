@@ -239,6 +239,12 @@ fn redact_line(line: &str) -> String {
             if rhs_with_separator.len() == 1 {
                 break;
             }
+            // A sensitive assignment can itself be the key in a padded
+            // token, as in `Cookie:session= secret`. The secret starts in
+            // the next token even though the outer `Cookie:` has a suffix.
+            if rhs_with_separator.ends_with('=') {
+                redact_next = true;
+            }
             continue;
         }
 
@@ -436,6 +442,7 @@ mod tests {
             ("ERROR auth failed token:dGVzdA==", "dGVzdA"),
             ("failed password:a=b", "a=b"),
             ("error at http://localhost/?api_token=hunter2", "hunter2"),
+            ("ERROR Cookie:session= example-secret", "example-secret"),
         ] {
             let redacted = redact_line(line);
             assert!(!redacted.contains(secret), "leaked {secret}: {redacted}");
