@@ -1032,22 +1032,23 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
     // ownership of every key (no host key-stealing). Decoded through the
     // file_manager seam — a capless manager (custom) is never scanned. The
     // runtime carries an unterminated sequence across PTY reads.
-    if *ctx.drawer == Some(id)
-        && let Some(cmd) = ctx.drawer_runtime.decode_control(id, ctx.current_config, b)
-    {
-        crate::actions::dispatch_drawer_command(
-            cmd,
-            ctx.session,
-            ctx.panes,
-            ctx.drawer_runtime,
-            ctx.focus,
-            ctx.model,
-            ctx.sb,
-            ctx.keymap_config,
-            ctx.chrome_center,
-        );
-        *ctx.need_relayout = true;
-        *ctx.dirty = true;
+    if *ctx.drawer == Some(id) {
+        let commands = ctx.drawer_runtime.decode_control(id, ctx.current_config, b);
+        for cmd in commands {
+            crate::actions::dispatch_drawer_command(
+                cmd,
+                ctx.session,
+                ctx.panes,
+                ctx.drawer_runtime,
+                ctx.focus,
+                ctx.model,
+                ctx.sb,
+                ctx.keymap_config,
+                ctx.chrome_center,
+            );
+            *ctx.need_relayout = true;
+            *ctx.dirty = true;
+        }
     }
 }
 

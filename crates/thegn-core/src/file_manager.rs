@@ -159,6 +159,9 @@ pub trait FileManager: Probe + Send + Sync {
     fn control(&self, _bytes: &[u8]) -> Option<DrawerCmd> {
         None
     }
+    fn controls(&self, bytes: &[u8]) -> Vec<DrawerCmd> {
+        self.control(bytes).into_iter().collect()
+    }
 }
 
 /// The effective kind after back-compat resolution:
@@ -225,11 +228,9 @@ pub fn decode_control(cfg: &Config, bytes: &[u8]) -> Option<DrawerCmd> {
     }
 }
 
-/// Upper bound on the bytes [`DrawerControlStream`] carries between reads. A
-/// control message is a short verb plus one percent-encoded path, far below
-/// this; an unterminated `ESC ]` longer than the cap is ordinary output (or
-/// garbage) and is dropped rather than buffered forever.
-pub const DRAWER_CONTROL_CARRY_MAX: usize = 4096;
+/// Maximum encoded command frame size: a 4 KiB native path can expand to three
+/// wire bytes per byte when percent-encoded, plus the OSC header and terminator.
+pub const DRAWER_CONTROL_CARRY_MAX: usize = 3 * 4096 + 64;
 
 /// Per-drawer-pane decoder for the control channel across PTY reads. A PTY
 /// read boundary can fall anywhere inside `ESC ] 5379;… BEL`, so the bytes
@@ -244,10 +245,11 @@ pub struct DrawerControlStream {
 impl DrawerControlStream {
     /// Decode the next output chunk through [`decode_control`], with any
     /// carried prefix from the previous chunk in front of it.
-    pub fn feed(&mut self, cfg: &Config, bytes: &[u8]) -> Option<DrawerCmd> {
-        if !file_manager_for(cfg).caps().control_channel {
+    pub fn feed(&mut self, cfg: &Config, bytes: &[u8]) -> Vec<DrawerCmd> {
+        let fm = file_manager_for(cfg);
+        if !fm.caps().control_channel {
             self.carry.clear();
-            return None;
+            return Vec::new();
         }
         let joined;
         let window: &[u8] = if self.carry.is_empty() {
@@ -258,12 +260,12 @@ impl DrawerControlStream {
             joined = buf;
             &joined
         };
-        let cmd = decode_control(cfg, window);
+        let cmds = fm.controls(window);
         let tail = unterminated_osc_tail(window);
         if tail.len() <= DRAWER_CONTROL_CARRY_MAX {
             self.carry.extend_from_slice(tail);
         }
-        cmd
+        cmds
     }
 
     /// Bytes currently carried over (test/diagnostic view).
@@ -273,29 +275,36 @@ impl DrawerControlStream {
 }
 
 /// The suffix of `bytes` that may still become an OSC sequence once more bytes
-/// arrive: from the first `ESC ]` with no terminator after it, or a lone
-/// trailing `ESC` (its `]` may be in the next read). Empty otherwise. The
-/// suffix contains no terminator, so re-scanning it can never fire a command
-/// twice.
+/// arrive: from the latest unterminated `ESC ]`, or a lone trailing `ESC` (its
+/// `]` may be in the next read). Empty otherwise. The suffix contains no
+/// terminator, so re-scanning it can never fire a command twice.
 fn unterminated_osc_tail(bytes: &[u8]) -> &[u8] {
     let mut i = 0;
+    let mut tail = &[];
     while i < bytes.len() {
         if bytes[i] == 0x1b {
             match bytes.get(i + 1) {
-                None => return &bytes[i..],
-                Some(b']') => match osc_seq(&bytes[i + 2..]) {
-                    Some((_, len)) => {
-                        i += 2 + len;
+                None => tail = &bytes[i..],
+                Some(b']') => {
+                    if let Some(offset) = interrupted_osc_offset(&bytes[i + 2..]) {
+                        i += 2 + offset;
+                        tail = &bytes[i..];
                         continue;
                     }
-                    None => return &bytes[i..],
-                },
+                    match osc_seq(&bytes[i + 2..]) {
+                        Some((_, len)) => {
+                            i += 2 + len;
+                            continue;
+                        }
+                        None => tail = &bytes[i..],
+                    }
+                }
                 Some(_) => {}
             }
         }
         i += 1;
     }
-    &[]
+    tail
 }
 
 /// `Ready` when `program`'s binary resolves (an absolute/relative path that
@@ -383,13 +392,24 @@ const DRAWER_OSC: &[u8] = b"5379;";
 /// vocabulary — a provider whose caps declare a control channel decodes bytes
 /// through here.
 pub(crate) fn scan_drawer_control(bytes: &[u8]) -> Option<DrawerCmd> {
+    scan_drawer_controls(bytes).into_iter().next()
+}
+
+pub(super) fn scan_drawer_controls(bytes: &[u8]) -> Vec<DrawerCmd> {
+    let mut commands = Vec::new();
     let mut i = 0;
     while i + 1 < bytes.len() {
         if bytes[i] == 0x1b && bytes[i + 1] == b']' {
             let body = &bytes[i + 2..];
+            if let Some(offset) = interrupted_osc_offset(body) {
+                i += 2 + offset;
+                continue;
+            }
             if let Some((seq, len)) = osc_seq(body) {
                 if let Some(rest) = seq.strip_prefix(DRAWER_OSC) {
-                    return decode_drawer_cmd(rest);
+                    if let Some(command) = decode_drawer_cmd(rest) {
+                        commands.push(command);
+                    }
                 }
                 i += 2 + len;
                 continue;
@@ -397,7 +417,13 @@ pub(crate) fn scan_drawer_control(bytes: &[u8]) -> Option<DrawerCmd> {
         }
         i += 1;
     }
-    None
+    commands
+}
+
+fn interrupted_osc_offset(body: &[u8]) -> Option<usize> {
+    body.iter().enumerate().find_map(|(i, byte)| {
+        (*byte == 0x1b && body.get(i + 1).is_some_and(|next| *next != b'\\')).then_some(i)
+    })
 }
 
 /// Read one OSC sequence body up to its terminator (`BEL` or `ESC \`),
@@ -419,6 +445,7 @@ fn decode_drawer_cmd(rest: &[u8]) -> Option<DrawerCmd> {
         return Some(DrawerCmd::Close);
     }
     if let Some(encoded) = rest.strip_prefix(b"editor;") {
+        let encoded = encoded.strip_prefix(b"v1;")?;
         let path = decode_drawer_path(encoded)?;
         if path.is_absolute() {
             return Some(DrawerCmd::Editor(path));
@@ -441,6 +468,9 @@ fn decode_drawer_path(encoded: &[u8]) -> Option<PathBuf> {
             _ => None,
         }
     }
+    if encoded.len() > 3 * 4096 {
+        return None;
+    }
     let mut out = Vec::with_capacity(encoded.len());
     let mut i = 0;
     while i < encoded.len() {
@@ -461,18 +491,9 @@ fn decode_drawer_path(encoded: &[u8]) -> Option<PathBuf> {
     if out.is_empty() || out.contains(&0) {
         return None;
     }
-    Some(path_from_bytes(out))
-}
-
-#[cfg(unix)]
-fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
-    use std::os::unix::ffi::OsStringExt;
-    PathBuf::from(std::ffi::OsString::from_vec(bytes))
-}
-
-#[cfg(not(unix))]
-fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
-    PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    let path = crate::util::path_from_git_bytes(&out)?;
+    crate::util::native_path_bytes_bounded(&path, 4096).ok()?;
+    Some(path)
 }
 
 #[cfg(test)]
@@ -602,61 +623,125 @@ mod tests {
             scan_drawer_control(b"\x1b]5379;close\x07"),
             Some(DrawerCmd::Close)
         );
+        let path = std::env::temp_dir().join("a q.rs");
+        let frame = editor_frame(&path);
         assert_eq!(
-            scan_drawer_control(b"noise\x1b]5379;editor;/home/u/a%20q.rs\x1b\\more"),
-            Some(DrawerCmd::Editor("/home/u/a q.rs".into()))
+            scan_drawer_control(&[b"noise".as_slice(), &frame, b"more"].concat()),
+            Some(DrawerCmd::Editor(path))
         );
+    }
+
+    fn editor_frame(path: &Path) -> Vec<u8> {
+        let mut frame = b"\x1b]5379;editor;v1;".to_vec();
+        for byte in path.to_string_lossy().bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+                frame.push(byte);
+            } else {
+                frame.extend_from_slice(format!("%{byte:02X}").as_bytes());
+            }
+        }
+        frame.extend_from_slice(b"\x07");
+        frame
     }
 
     // THE-3377: the editor path is percent-encoded on the wire and decoded
     // byte-exact. Before, `from_utf8_lossy` turned a non-UTF-8 name into
     // U+FFFD and a raw BEL / `ESC \` in the name ended the OSC early.
-    #[cfg(unix)]
     #[test]
     fn drawer_editor_path_round_trips_non_utf8_and_terminator_bytes() {
-        use std::os::unix::ffi::OsStrExt;
-        let got = scan_drawer_control(b"\x1b]5379;editor;/w/caf%E9%07x%1B%5Cy.rs\x07");
+        let got = scan_drawer_control(b"\x1b]5379;editor;v1;/tmp/caf%E9%07x%1B%5Cy.rs\x07");
+        if !cfg!(unix) {
+            assert_eq!(got, None, "non-Unix native path decoding rejects invalid UTF-8");
+            return;
+        }
         let Some(DrawerCmd::Editor(path)) = got else {
             panic!("{got:?}");
         };
-        assert_eq!(path.as_os_str().as_bytes(), b"/w/caf\xe9\x07x\x1b\\y.rs");
+        assert_eq!(
+            crate::util::native_path_bytes_bounded(&path, 4096).unwrap(),
+            b"/tmp/caf\xe9\x07x\x1b\\y.rs"
+        );
     }
 
     #[test]
     fn drawer_editor_rejects_relative_malformed_or_raw_control_paths() {
         // Relative paths are refused (the plugin always sends absolute ones).
-        assert_eq!(scan_drawer_control(b"\x1b]5379;editor;src/a.rs\x07"), None);
+        assert_eq!(scan_drawer_control(b"\x1b]5379;editor;v1;src/a.rs\x07"), None);
+        assert_eq!(scan_drawer_control(b"\x1b]5379;editor;/tmp/a%20b\x07"), None);
         // Malformed escapes and embedded NULs are refused, not guessed at.
-        assert_eq!(scan_drawer_control(b"\x1b]5379;editor;/a%G1\x07"), None);
-        assert_eq!(scan_drawer_control(b"\x1b]5379;editor;/a%2\x07"), None);
-        assert_eq!(scan_drawer_control(b"\x1b]5379;editor;/a%00b\x07"), None);
+        assert_eq!(scan_drawer_control(b"\x1b]5379;editor;v1;/tmp/a%G1\x07"), None);
+        assert_eq!(scan_drawer_control(b"\x1b]5379;editor;v1;/tmp/a%2\x07"), None);
+        assert_eq!(scan_drawer_control(b"\x1b]5379;editor;v1;/tmp/a%00b\x07"), None);
         // A raw control byte means the payload was not encoded.
-        assert_eq!(scan_drawer_control(b"\x1b]5379;editor;/a\tb\x07"), None);
+        assert_eq!(scan_drawer_control(b"\x1b]5379;editor;v1;/tmp/a\tb\x07"), None);
     }
 
     // THE-3377: a control OSC split across two PTY reads still fires once.
     #[test]
     fn drawer_control_stream_joins_a_sequence_split_across_reads() {
         let cfg = cfg_with(None, "");
-        let msg: &[u8] = b"out\x1b]5379;editor;/w/a%20b.rs\x1b\\tail";
+        let path = std::env::temp_dir().join("a b.rs");
+        let mut msg = b"out".to_vec();
+        let mut frame = editor_frame(&path);
+        frame.pop();
+        frame.extend_from_slice(b"\x1b\\");
+        msg.extend_from_slice(&frame);
+        msg.extend_from_slice(b"tail");
         // Every split point, including inside `ESC ]` and inside `ESC \`.
         for cut in 1..msg.len() {
             let mut s = DrawerControlStream::default();
             let first = s.feed(&cfg, &msg[..cut]);
             let second = s.feed(&cfg, &msg[cut..]);
-            let fired: Vec<_> = [first, second].into_iter().flatten().collect();
+            let fired: Vec<_> = first.into_iter().chain(second).collect();
             assert_eq!(
                 fired,
-                vec![DrawerCmd::Editor("/w/a b.rs".into())],
+                vec![DrawerCmd::Editor(path.clone())],
                 "cut at {cut}"
             );
             assert_eq!(s.carried(), 0, "cut at {cut}");
         }
         // Three-way split of close.
         let mut s = DrawerControlStream::default();
-        assert_eq!(s.feed(&cfg, b"\x1b"), None);
-        assert_eq!(s.feed(&cfg, b"]5379;clo"), None);
-        assert_eq!(s.feed(&cfg, b"se\x07"), Some(DrawerCmd::Close));
+        assert!(s.feed(&cfg, b"\x1b").is_empty());
+        assert!(s.feed(&cfg, b"]5379;clo").is_empty());
+        assert_eq!(s.feed(&cfg, b"se\x07"), vec![DrawerCmd::Close]);
+    }
+
+    #[test]
+    fn drawer_control_stream_recovers_at_fresh_escape_and_yields_all_commands() {
+        let cfg = cfg_with(None, "");
+        let mut stream = DrawerControlStream::default();
+        assert!(stream.feed(&cfg, b"\x1b]0;unfinished title").is_empty());
+        assert_eq!(
+            stream.feed(&cfg, b"\x1b]5379;close\x07"),
+            vec![DrawerCmd::Close]
+        );
+
+        let mut stream = DrawerControlStream::default();
+        let path = std::env::temp_dir().join("a b");
+        let mut frame = editor_frame(&path);
+        let terminator = frame.pop().expect("editor frame has a terminator");
+        assert_eq!(terminator, 0x07);
+        assert!(stream.feed(&cfg, &frame).is_empty());
+        assert_eq!(
+            stream.feed(&cfg, b"\x07\x1b]5379;close\x07"),
+            vec![DrawerCmd::Editor(path), DrawerCmd::Close]
+        );
+    }
+
+    #[test]
+    fn drawer_control_stream_carries_expanded_percent_encoded_native_path() {
+        let cfg = cfg_with(None, "");
+        let path = std::env::temp_dir().join("é".repeat(980));
+        let frame = editor_frame(&path);
+        assert!(frame.len() > 4096);
+        let split = 5000;
+        let mut stream = DrawerControlStream::default();
+        assert!(stream.feed(&cfg, &frame[..split]).is_empty());
+        assert_eq!(
+            stream.feed(&cfg, &frame[split..]),
+            vec![DrawerCmd::Editor(path)]
+        );
     }
 
     #[test]
@@ -666,17 +751,17 @@ mod tests {
         // An unterminated OSC longer than the cap is dropped, not buffered.
         let mut long = b"\x1b]0;".to_vec();
         long.resize(DRAWER_CONTROL_CARRY_MAX + 10, b'x');
-        assert_eq!(s.feed(&cfg, &long), None);
+        assert!(s.feed(&cfg, &long).is_empty());
         assert_eq!(s.carried(), 0);
         // Completed sequences leave nothing carried.
-        assert_eq!(s.feed(&cfg, b"\x1b]0;title\x07plain"), None);
+        assert!(s.feed(&cfg, b"\x1b]0;title\x07plain").is_empty());
         assert_eq!(s.carried(), 0);
         // A capless manager neither decodes nor carries.
         let custom = cfg_with(Some(DrawerKind::Custom), "lf");
         let mut s = DrawerControlStream::default();
-        assert_eq!(s.feed(&custom, b"\x1b]5379;clo"), None);
+        assert!(s.feed(&custom, b"\x1b]5379;clo").is_empty());
         assert_eq!(s.carried(), 0);
-        assert_eq!(s.feed(&custom, b"se\x07"), None);
+        assert!(s.feed(&custom, b"se\x07").is_empty());
     }
 
     #[test]

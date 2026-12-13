@@ -672,12 +672,18 @@ impl DrawerRuntime {
         id: u32,
         cfg: &thegn_core::config::Config,
         bytes: &[u8],
-    ) -> Option<thegn_core::file_manager::DrawerCmd> {
+    ) -> Vec<thegn_core::file_manager::DrawerCmd> {
         if self.control.as_ref().map(|(pane, _)| *pane) != Some(id) {
             self.control = Some((id, Default::default()));
         }
         let (_, stream) = self.control.as_mut()?;
         stream.feed(cfg, bytes)
+    }
+
+    fn reset_control(&mut self, id: u32) {
+        if self.control.as_ref().is_some_and(|(pane, _)| *pane == id) {
+            self.control = None;
+        }
     }
 
     fn selection_scope(
@@ -746,6 +752,7 @@ impl DrawerRuntime {
 
     fn stash_visible(&mut self, cfg: &thegn_core::config::Config, panes: &mut Panes) {
         if let Some(visible) = self.visible.take() {
+            self.reset_control(visible.pane_id);
             self.pool
                 .stash_key(visible.key, visible.pane_id, cfg.drawer.pool_limit, panes);
         }
@@ -760,6 +767,7 @@ impl DrawerRuntime {
         dir: &Path,
     ) {
         if let Some(pane_id) = self.pool.take_key(&key) {
+            self.reset_control(pane_id);
             self.visible = Some(VisibleDrawer {
                 key,
                 scope,
@@ -1437,6 +1445,34 @@ mod tests {
     fn forget_fixture() -> (Panes, DrawerRuntime) {
         let (tx, _rx) = tokio_mpsc::channel(TEST_PANE_EVENT_CHANNEL_CAPACITY);
         (Panes::new(tx), DrawerRuntime::default())
+    }
+
+    #[test]
+    fn hiding_and_restoring_a_drawer_discards_its_partial_control_frame() {
+        let (mut panes, mut runtime) = forget_fixture();
+        let cfg = thegn_core::config::Config::default();
+        let dir = Path::new("/tmp/drawer-carry-reset");
+        let key = DrawerPoolKey::worktree(dir, FILES_OCCUPANT_ID);
+        runtime.visible = Some(VisibleDrawer {
+            key: key.clone(),
+            scope: DrawerScope::Worktree,
+            worktree: dir.to_path_buf(),
+            pane_id: 73,
+        });
+
+        assert!(runtime
+            .decode_control(73, &cfg, b"\x1b]5379;clo")
+            .is_empty());
+        runtime.stash_visible(&cfg, &mut panes);
+        runtime.show_target(
+            &cfg,
+            DrawerScope::Worktree,
+            key,
+            FILES_OCCUPANT_ID.to_string(),
+            dir,
+        );
+        assert_eq!(runtime.visible.as_ref().map(|visible| visible.pane_id), Some(73));
+        assert!(runtime.decode_control(73, &cfg, b"se\x07").is_empty());
     }
 
     #[test]

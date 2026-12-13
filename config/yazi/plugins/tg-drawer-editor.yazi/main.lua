@@ -1,4 +1,4 @@
---- thegn drawer control. Emits a private OSC 5379 "editor;<abs-path>" for the
+--- thegn drawer control. Emits a private OSC 5379 "editor;v1;<abs-path>" for the
 --- hovered file on yazi's own PTY; the thegn host sniffs it (see
 --- thegn-core/src/file_manager.rs `decode_drawer_cmd`) and opens that file in a
 --- fresh center editor tab. The path is percent-encoded (every byte outside
@@ -17,7 +17,7 @@ return {
 			local encoded = url:gsub("[^%w%-%._~/]", function(c)
 				return string.format("%%%02X", c:byte())
 			end)
-			io.write("\27]5379;editor;" .. encoded .. "\7")
+			io.write("\27]5379;editor;v1;" .. encoded .. "\7")
 			io.flush()
 		end
 	end,
