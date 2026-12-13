@@ -372,6 +372,8 @@ fn resume_command_override(
     if !entry.resume {
         return None;
     }
+    let effective_harness =
+        crate::daemon::agent_open::harness_for_agent_stage(cfg, name, stage)?;
     // The walker sorts newest-first and bounds itself (MAX_SESSIONS reads);
     // it never errors — an unreadable store contributes nothing. `known` only
     // sets each record's unlinked flag; a DB miss is an empty set.
@@ -383,7 +385,7 @@ fn resume_command_override(
         cfg,
         &thegn_svc::sessions::SessionFilter {
             worktree: Some(worktree),
-            harness: None,
+            harness: Some(effective_harness.id()),
         },
         &known,
     )
@@ -608,6 +610,19 @@ mod tests {
         .unwrap();
     }
 
+    /// Seed a Codex rollout whose recorded cwd is `wt`.
+    fn seed_codex_session(home: &std::path::Path, wt: &str, id: &str) -> std::path::PathBuf {
+        let sessions = home.join("sessions").join("2026").join("12");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let path = sessions.join(format!("{id}.jsonl"));
+        std::fs::write(
+            &path,
+            format!(r#"{{"type":"session_meta","payload":{{"cwd":"{wt}"}}}}"#),
+        )
+        .unwrap();
+        path
+    }
+
     #[test]
     fn shell_record_never_relaunches() {
         with_state("shell-record", |_| {
@@ -745,6 +760,70 @@ mod tests {
             assert!(
                 argv.contains("--resume 0c1f-uuid"),
                 "the newest session's id, shape-validated, in the harness resume form: {argv}"
+            );
+        });
+    }
+
+    #[test]
+    fn resume_discovery_ignores_newer_sessions_from_other_harnesses() {
+        with_state("resume-mixed-harness", |state| {
+            let mut cfg = cfg_with(&[("claude", true)]);
+            let home = state.join("mixed-harness-home");
+            cfg.usage = UsageConfig {
+                enabled: true,
+                allow_network: false,
+                discover_profiles: false,
+                profile_roots: Vec::new(),
+                providers: vec!["claude".into(), "codex".into()],
+                accounts: ["claude", "codex"]
+                    .into_iter()
+                    .map(|provider| thegn_core::usage::UsageAccount {
+                        name: provider.into(),
+                        provider: provider.into(),
+                        dir: home.display().to_string(),
+                        enabled: true,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let wt = worktree_path("resume-mixed-harness");
+            register(&wt, "claude");
+            seed_session(&home, &wt, "claude-older-session");
+            let claude_path = home
+                .join("projects")
+                .join("seeded")
+                .join("claude-older-session.jsonl");
+            std::fs::File::options()
+                .write(true)
+                .open(&claude_path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(30))
+                .unwrap();
+
+            let codex_path = seed_codex_session(
+                &home,
+                &wt,
+                "rollout-2026-12-13T10-00-00-abc",
+            );
+            std::fs::File::options()
+                .write(true)
+                .open(&codex_path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now())
+                .unwrap();
+
+            let (_, spec) = remembered_agent_relaunch(&cfg, &wt, 3)
+                .unwrap()
+                .expect("relaunches");
+            let argv = spec.argv.join(" ");
+            assert!(
+                argv.contains("--resume claude-older-session"),
+                "the Claude transcript must be selected: {argv}"
+            );
+            assert!(
+                !argv.contains("rollout-2026-12-13T10-00-00-abc"),
+                "a Codex rollout must not reach Claude's resume form: {argv}"
             );
         });
     }

@@ -54,6 +54,21 @@ listed, marked as unlinked.
 - **THEN** the response lists that worktree's sessions newest-first with ids,
   timestamps, and one-line summaries — and no credential contents
 
+#### Scenario: A worktree's older sessions survive newer sessions elsewhere
+
+- **WHEN** a caller invokes `agent.sessions` for a worktree whose sessions are
+  older than the newest record cap's worth of sessions in other projects, but
+  still within the separate filtered read budget
+- **THEN** the worktree-filtered scan keeps reading newest-first past the cap,
+  within a separate bounded read budget, and still lists that worktree's
+  sessions
+
+#### Scenario: One invalid byte costs only its line
+
+- **WHEN** a transcript head contains a line that is not valid UTF-8
+- **THEN** that line is skipped and the session's recorded worktree and summary
+  are still read from the remaining lines
+
 #### Scenario: A harness without a session store degrades honestly
 
 - **WHEN** the configured harness does not advertise the session-store
