@@ -12138,9 +12138,9 @@ async fn event_loop<T: Terminal>(
                         }
                     }
                 }
-                run_pending_db::PendingDbResult::Dropped { seq } => {
+                run_pending_db::PendingDbResult::Dropped { seq, status } => {
                     if pending_db_fence.accepts_layout(seq) {
-                        model.status = run_pending_db::dropped_layout_status().into();
+                        model.status = status;
                         dirty = true;
                     }
                 }
