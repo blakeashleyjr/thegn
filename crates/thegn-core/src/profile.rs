@@ -431,6 +431,16 @@ fn on_disk_name(base: &std::path::Path, name: &str) -> String {
 /// Single-threaded-startup invariant as above (same contract as
 /// [`util::scrub_git_env`]).
 pub fn reroot(cli_profile: Option<&str>) -> Result<(), RerootError> {
+    reroot_with_provisioning(cli_profile, true)
+}
+
+/// Resolve and apply profile paths without creating or changing profile directories.
+/// Use for commands whose state intent is read-only.
+pub fn reroot_read_only(cli_profile: Option<&str>) -> Result<(), RerootError> {
+    reroot_with_provisioning(cli_profile, false)
+}
+
+fn reroot_with_provisioning(cli_profile: Option<&str>, provision: bool) -> Result<(), RerootError> {
     if ACTIVE.get().is_some() {
         return Ok(());
     }
@@ -457,7 +467,9 @@ pub fn reroot(cli_profile: Option<&str>) -> Result<(), RerootError> {
     let paths = match profile_root(&base, &name) {
         // Named profile: reroot storage + advertise the name to children/config.
         Some(root) => {
-            prepare_profile_dirs(&base, &name)?;
+            if provision {
+                prepare_profile_dirs(&base, &name)?;
+            }
             let ssh_key = profile_ssh_key(&root)?;
             let state = root.join("state");
             unsafe {
