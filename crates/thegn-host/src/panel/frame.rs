@@ -73,6 +73,18 @@ fn hue(h: Hue) -> Tok {
 /// progress (chip, conflicts, resolved bar), a dirty summary otherwise,
 /// then the rule. Row count varies (2..=5); the budget gets the real number.
 pub(super) fn header_rows(model: &FrameModel, focused: bool, cols: usize) -> Vec<PanelRow> {
+    header_rows_reserving(model, focused, cols, 0)
+}
+
+/// [`header_rows`] with `reserved` cells of the branch row already promised
+/// to segments the caller prepends to its right side (the flow chips), so
+/// the zone chip is dropped before those push the branch name off the row.
+fn header_rows_reserving(
+    model: &FrameModel,
+    focused: bool,
+    cols: usize,
+    reserved: usize,
+) -> Vec<PanelRow> {
     let data = &model.panel;
     let mut rows: Vec<PanelRow> = Vec::new();
 
@@ -132,15 +144,9 @@ pub(super) fn header_rows(model: &FrameModel, focused: bool, cols: usize) -> Vec
         super::ZoneChip::Unknown => Some("zone ? ".to_string()),
     };
     if let Some(zt) = zone_text {
-        let used: usize = branch_l
-            .iter()
-            .map(|s| s.text.chars().count())
-            .sum::<usize>()
-            + branch_r
-                .iter()
-                .map(|s| s.text.chars().count())
-                .sum::<usize>();
-        if used + zt.chars().count() < cols {
+        // Display cells, not chars: a CJK branch name takes two cells a glyph.
+        let used = crate::seg::seg_width(&branch_l) + crate::seg::seg_width(&branch_r) + reserved;
+        if used + crate::seg::cells(&zt) < cols {
             branch_r.insert(0, seg(Tok::Slot(S::Ghost), zt));
         }
     }
@@ -223,7 +229,14 @@ pub(super) fn header_rows(model: &FrameModel, focused: bool, cols: usize) -> Vec
                     }
                 },
             );
+            // Binary rows add no lines, so a binary-only change set would
+            // otherwise sum to a misleading "+0 −0".
+            let binary_only = data
+                .changes
+                .iter()
+                .all(|c| c.count == thegn_svc::git::DiffCount::Binary);
             let right = match (added, deleted) {
+                _ if binary_only => vec![seg(hue(Hue::Amber), "bin")],
                 (thegn_svc::git::DiffCount::Capped, _) | (_, thegn_svc::git::DiffCount::Capped) => {
                     vec![seg(hue(Hue::Amber), "capped")]
                 }
@@ -239,6 +252,7 @@ pub(super) fn header_rows(model: &FrameModel, focused: bool, cols: usize) -> Vec
                     seg(Tok::Slot(S::Ghost), " "),
                     seg(hue(Hue::Red), format!("−{deleted}")),
                 ],
+                // Totals start Exact and only become Capped/Unavailable.
                 _ => vec![seg(hue(Hue::Amber), "bin")],
             };
             let mut line = vec![sp(1)];
@@ -332,9 +346,16 @@ fn flow_chips(ui: &PanelUi, merge_banner: bool) -> Vec<Seg> {
     chips
 }
 
-/// Prepend the flow chips to the header's branch row (its right side).
-fn with_flow_chips(mut header: Vec<PanelRow>, ui: &PanelUi, merge_banner: bool) -> Vec<PanelRow> {
-    let chips = flow_chips(ui, merge_banner);
+/// The header zone with the flow chips prepended to its branch row (its
+/// right side). The chips' width is reserved before the zone chip is placed.
+fn header_with_flow_chips(
+    model: &FrameModel,
+    ui: &PanelUi,
+    focused: bool,
+    cols: usize,
+) -> Vec<PanelRow> {
+    let chips = flow_chips(ui, model.panel.merge.is_some());
+    let mut header = header_rows_reserving(model, focused, cols, crate::seg::seg_width(&chips));
     if chips.is_empty() {
         return header;
     }
@@ -669,11 +690,7 @@ pub fn build_panel(
     let (tab_row, tab_spans, chip_hit) = tab_bar_row(model, ui, focused, cols);
     let rows_for_body = rows.saturating_sub(1);
 
-    let header = with_flow_chips(
-        header_rows(model, focused, cols),
-        ui,
-        model.panel.merge.is_some(),
-    );
+    let header = header_with_flow_chips(model, ui, focused, cols);
     let ctx = section_ctx(model, ui, cols, rows_for_body, header.len());
     let visible_secs: Vec<_> = ui
         .order
@@ -757,14 +774,8 @@ pub fn build_panel(
             let cursor_pos = content_raw
                 .iter()
                 .position(|r| r.hit == Some(PanelHit::Row(ui.open, ui.cursor)));
-            let (start, shown) = match cursor_pos {
-                Some(pos) if shown > 1 && pos >= shown => {
-                    let win = shown - 1; // one row goes to the indicator
-                    (pos + 1 - win, win)
-                }
-                _ => (0, shown),
-            };
-            if start > 0 {
+            let (start, shown, above) = cursor_window(cursor_pos, shown);
+            if above {
                 out.push(PanelRow::plain(Line::segs(vec![
                     sp(4),
                     seg(Tok::Slot(S::Ghost2), format!("… ↑{start} above")),
@@ -860,6 +871,22 @@ fn rail_rows_and_spans(ui: &PanelUi, cols: usize) -> (Vec<PanelRow>, Vec<RailSpa
     (rows, spans)
 }
 
+/// The cursor-following window over an overflowing body that may show
+/// `shown` rows: `(first row, rows shown, whether an "↑N above" indicator
+/// takes one of the `shown` rows)`. Shared by both frame layouts.
+fn cursor_window(cursor_pos: Option<usize>, shown: usize) -> (usize, usize, bool) {
+    match cursor_pos {
+        Some(pos) if shown > 1 && pos >= shown => {
+            let win = shown - 1; // one row goes to the indicator
+            (pos + 1 - win, win, true)
+        }
+        // A one-row window has no room for the indicator: show the cursor
+        // row alone rather than a row the cursor is not on.
+        Some(pos) if shown == 1 && pos >= shown => (pos, 1, false),
+        _ => (0, shown, false),
+    }
+}
+
 /// Apply the row-mode cursor highlight (shared by both frame layouts).
 fn cursor_tint(mut row: PanelRow, focused: bool, ui: &PanelUi) -> PanelRow {
     if focused && row.bg.is_none() && row.hit == Some(PanelHit::Row(ui.open, ui.cursor)) {
@@ -883,11 +910,7 @@ fn build_full(
     let (tab_row, tab_spans, chip_hit) = tab_bar_row(model, ui, focused, cols);
     let rows_for_body = rows.saturating_sub(1);
 
-    let header = with_flow_chips(
-        header_rows(model, focused, cols),
-        ui,
-        model.panel.merge.is_some(),
-    );
+    let header = header_with_flow_chips(model, ui, focused, cols);
     let (rail, mut spans) = rail_rows_and_spans(ui, cols);
     let plan = budget::allocate_full(rows_for_body, header.len(), rail.len());
 
@@ -938,18 +961,11 @@ fn build_full(
     if content.len() > plan.body_rows {
         // Same cursor-following window as the accordion layout: keep the
         // highlighted row on screen instead of always rendering the head.
-        let mut shown = plan.body_rows.saturating_sub(1);
         let cursor_pos = content
             .iter()
             .position(|r| r.hit == Some(PanelHit::Row(ui.open, ui.cursor)));
-        let start = match cursor_pos {
-            Some(pos) if shown > 1 && pos >= shown => {
-                shown -= 1; // one row goes to the "↑N above" indicator
-                pos + 1 - shown
-            }
-            _ => 0,
-        };
-        if start > 0 {
+        let (start, shown, above) = cursor_window(cursor_pos, plan.body_rows.saturating_sub(1));
+        if above {
             out.push(PanelRow::plain(Line::segs(vec![
                 sp(1),
                 seg(Tok::Slot(S::Ghost2), format!("… ↑{start} above")),
@@ -2081,5 +2097,128 @@ mod tests {
         let t = text_of(&flat.rows[0].line);
         assert!(t.trim_end().ends_with("normal"), "{t:?}");
         assert!(!t.contains("more"), "{t:?}");
+    }
+
+    #[test]
+    fn zone_chip_yields_to_flow_chips_before_the_branch_clips() {
+        let model = model_with(PanelData {
+            branch: "main".into(),
+            zone: crate::panel::ZoneChip::Named("z1".into()),
+            ..Default::default()
+        });
+        let mut ui = PanelUi::default();
+        ui.git.flow = crate::panel::gitui::GitFlow::Diffing("abcdef1234".into());
+        // " main" (5) + " DIFF vs abcdef1 " + pad (18) fills most of 24 cells:
+        // there is no room left for "zone z1 " (8) without clipping the branch.
+        let rows = header_with_flow_chips(&model, &ui, true, 24);
+        let t = text_of(&rows[0].line);
+        assert!(t.contains("DIFF vs abcdef1"), "{t}");
+        assert!(!t.contains("zone"), "{t}");
+        // With room for all three the zone chip stays.
+        let rows = header_with_flow_chips(&model, &ui, true, 40);
+        assert!(text_of(&rows[0].line).contains("zone z1"));
+    }
+
+    #[test]
+    fn zone_chip_fit_counts_wide_branch_glyphs_in_cells() {
+        let mut p = ab_panel(crate::panel::UpstreamRead::Fresh);
+        p.ahead_behind = None;
+        // 6 chars but 12 cells: " " + branch = 13 cells, + "zone z1 " = 21.
+        p.branch = "功能功能功能".into();
+        p.zone = crate::panel::ZoneChip::Named("z1".into());
+        let (t, _) = branch_row(p, 18);
+        assert!(!t.contains("zone"), "{t}");
+    }
+
+    #[test]
+    fn binary_only_changes_header_reads_bin_not_zero_counts() {
+        let mut bin = change("assets/logo.png", Stage::Unstaged);
+        bin.added = 0;
+        bin.deleted = 0;
+        bin.count = thegn_svc::git::DiffCount::Binary;
+        let model = model_with(PanelData {
+            branch: "main".into(),
+            changes: vec![bin.clone()],
+            ..Default::default()
+        });
+        let rows = header_rows(&model, true, 44);
+        let t = text_of(&rows[1].line);
+        assert!(t.contains("bin"), "{t}");
+        assert!(!t.contains("+0"), "{t}");
+        // A text change alongside keeps the exact line counts.
+        let model = model_with(PanelData {
+            branch: "main".into(),
+            changes: vec![bin, change("src/a.rs", Stage::Unstaged)],
+            ..Default::default()
+        });
+        let t = text_of(&header_rows(&model, true, 44)[1].line);
+        assert!(t.contains("+10") && t.contains("−2"), "{t}");
+    }
+
+    #[test]
+    fn cursor_window_keeps_the_cursor_inside_every_window_size() {
+        for shown in 0..6usize {
+            for pos in 0..20usize {
+                let (start, rows, above) = cursor_window(Some(pos), shown);
+                assert!(
+                    rows + usize::from(above) <= shown,
+                    "shown={shown} pos={pos}"
+                );
+                if shown > 0 {
+                    assert!(
+                        (start..start + rows).contains(&pos),
+                        "shown={shown} pos={pos} -> {start}+{rows}"
+                    );
+                }
+            }
+        }
+        assert_eq!(cursor_window(None, 4), (0, 4, false));
+        assert_eq!(cursor_window(Some(9), 4), (7, 3, true));
+    }
+
+    #[test]
+    fn one_row_accordion_window_still_shows_the_cursor_row() {
+        let model = model_with(PanelData {
+            diagnostics: (0..40)
+                .map(|i| crate::panel::DiagnosticItem {
+                    file: format!("src/{i}.rs"),
+                    line: i,
+                    col: None,
+                    severity: crate::panel::Severity::Error,
+                    message: format!("diagnostic-{i}"),
+                    source: "test".into(),
+                    code: None,
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let ui = PanelUi {
+            width: crate::layout::PanelWidth::Normal,
+            tab: crate::panel::PanelTab::Work,
+            open: crate::panel::Section::Problems,
+            problems_cursor: 35,
+            cursor: 35,
+            row_mode: true,
+            order: vec![crate::panel::Section::Problems],
+            ..Default::default()
+        };
+        // tab(1) + header(2) + section(1) + padding(2) leaves a 2-row grant:
+        // one list row plus the "+N more" row.
+        let frame = build_panel(&model, &ui, 44, 8, true);
+        let rendered = frame
+            .rows
+            .iter()
+            .map(|row| text_of(&row.line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            frame
+                .rows
+                .iter()
+                .any(|r| r.hit == Some(PanelHit::Row(Section::Problems, 35))),
+            "{rendered}"
+        );
+        assert!(rendered.contains("more"), "{rendered}");
+        assert!(frame.rows.len() <= 8, "{rendered}");
     }
 }
