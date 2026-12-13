@@ -238,11 +238,21 @@ fn reap_running(
         };
         match &r.verdict {
             ReapVerdict::CloseDone => {
+                let Some(fence) = evidence
+                    .get(&r.id)
+                    .and_then(|row| row.done_fence.as_ref())
+                else {
+                    tracing::debug!(
+                        target: "thegn::pipeline", row = r.id,
+                        "reap skipped: done-gate evidence unavailable at apply"
+                    );
+                    continue;
+                };
                 if matches!(
-                    db.compare_and_set_dispatch_status_run(
+                    db.compare_and_set_dispatch_status_run_fenced(
                         run,
                         r.observed_status,
-                        AgentDispatchStatus::Done,
+                        fence,
                         None,
                     ),
                     Ok(true)

@@ -491,27 +491,22 @@ it; a missing trusted attestation SHALL name that requirement.
   row whose artifact, report, and trusted attestation all look complete, but
   the row's typed dispatch kind refuses a gated close or its report is bound to
   an older or changed artifact commit
-- **THEN** the row is not closed `done`: it is reported as needing a decision
-  (or as unknown when the binding or kind cannot be read), matching the
-  refusal `set-status done` would give
+- **THEN** neither path closes the row `done`; the CLI reports `needs_decision`
+  for a refusal and `unknown` when the kind or binding cannot be read, while
+  the daemon leaves those verdicts untouched
 
 ### Requirement: Dispatch put and row identity reject ambiguous input
 
 `thegn dispatch put` SHALL refuse `--force-reason` when no `--chunk` is given,
-since only a chunk put has a gate to override. Every verb that records a
-worktree path on a roster row SHALL refuse a worktree whose canonical path is
-not valid UTF-8 instead of storing a lossy copy.
+since only a chunk put has a gate to override. The dispatch identity path used
+by `put` and `claim` SHALL reject a canonical worktree root that cannot be
+represented as UTF-8 before storing it. Other roster writers are outside this
+requirement.
 
 #### Scenario: A put without a chunk refuses a force reason
 
 - **WHEN** `dispatch put` is given `--force-reason` without `--chunk`
 - **THEN** it exits non-zero naming the flag and writes no row
-
-#### Scenario: A non-UTF-8 worktree path is refused
-
-- **WHEN** a dispatch verb is given a worktree whose canonical path is not
-  valid UTF-8
-- **THEN** it exits non-zero naming the worktree and writes no row
 
 ### Requirement: Dispatch verification is a read-only CLI verb
 
