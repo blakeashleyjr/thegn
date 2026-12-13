@@ -308,19 +308,24 @@ fn resolve_remote_cache_sync(
 }
 
 fn shims_dir() -> Option<PathBuf> {
-    let data = std::env::var_os("MISE_DATA_DIR").map(PathBuf::from);
-    let data = data.or_else(|| {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .map(|p| p.join("mise"))
-    });
-    let data = data.or_else(|| {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|p| p.join(".local/share/mise"))
-    })?;
-    let shims = data.join("shims");
+    let shims = shims_candidate(&|key| std::env::var_os(key))?;
     shims.is_dir().then_some(shims)
+}
+
+/// The shims directory mise would use. An empty or relative variable is
+/// treated as unset (as the XDG spec requires and as the remote `${VAR:-..}`
+/// probe does): a relative entry would land on the pane `PATH` and resolve
+/// against the pane's working directory, i.e. inside the repository.
+fn shims_candidate(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let absolute = |key: &str| {
+        env(key)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let data = absolute("MISE_DATA_DIR")
+        .or_else(|| absolute("XDG_DATA_HOME").map(|p| p.join("mise")))
+        .or_else(|| absolute("HOME").map(|p| p.join(".local/share/mise")))?;
+    Some(data.join("shims"))
 }
 
 fn executable_available() -> bool {
@@ -926,13 +931,23 @@ fn parse_missing_tools(raw: &str) -> Vec<String> {
             match value {
                 serde_json::Value::Array(items) => values.extend(items),
                 serde_json::Value::Object(object) => {
-                    if object.get("installed").and_then(|v| v.as_bool()) == Some(false)
-                        || object.get("missing").and_then(|v| v.as_bool()) == Some(true)
-                    {
+                    if missing_entry(object) {
                         for key in ["name", "tool", "plugin"] {
                             if let Some(name) = object.get(key).and_then(|v| v.as_str()) {
                                 names.insert(name.to_string());
                             }
+                        }
+                    }
+                    // `mise ls --json` keys each tool's version entries by the
+                    // tool name (`{"node": [{"version": .., "installed": false}]}`);
+                    // the entries themselves carry no name field.
+                    for (tool, entries) in object {
+                        if let serde_json::Value::Array(entries) = entries
+                            && entries
+                                .iter()
+                                .any(|entry| entry.as_object().is_some_and(missing_entry))
+                        {
+                            names.insert(tool.clone());
                         }
                     }
                     values.extend(object.values());
@@ -942,6 +957,11 @@ fn parse_missing_tools(raw: &str) -> Vec<String> {
         }
     }
     names.into_iter().collect()
+}
+
+fn missing_entry(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    object.get("installed").and_then(|v| v.as_bool()) == Some(false)
+        || object.get("missing").and_then(|v| v.as_bool()) == Some(true)
 }
 
 fn resolve_cached(worktree: &Path, identity: &ConfigSetIdentity) {
@@ -1460,6 +1480,51 @@ mod tests {
             r#"[{"name":"node","installed":false},{"tool":"python","missing":true},{"name":"ok","installed":true}]"#,
         );
         assert_eq!(tools, vec!["node", "python"]);
+    }
+
+    /// Regression: real `mise ls --missing --json` output is a map from tool
+    /// name to version entries, and the entries carry no name field.
+    #[test]
+    fn missing_tool_parser_reads_mise_tool_keyed_output() {
+        let tools = parse_missing_tools(
+            r#"{
+                "node": [{"version": "20.11.0", "requested_version": "20",
+                          "install_path": "/data/installs/node/20.11.0",
+                          "source": {"type": "mise.toml", "path": "/wt/mise.toml"},
+                          "installed": false, "active": true}],
+                "python": [{"version": "3.12.1", "install_path": "/p",
+                            "installed": true, "active": true}]
+            }"#,
+        );
+        assert_eq!(tools, vec!["node"]);
+    }
+
+    /// Regression: an empty or relative data-dir variable must not produce a
+    /// relative shims entry that resolves inside the pane's working directory.
+    #[test]
+    fn shims_candidate_ignores_empty_and_relative_data_dirs() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            }
+        };
+        let home_only = env(&[
+            ("MISE_DATA_DIR", ""),
+            ("XDG_DATA_HOME", "rel/data"),
+            ("HOME", "/home/build-host-1"),
+        ]);
+        assert_eq!(
+            shims_candidate(&home_only),
+            Some(PathBuf::from("/home/build-host-1/.local/share/mise/shims"))
+        );
+        let xdg = env(&[("MISE_DATA_DIR", "mise"), ("XDG_DATA_HOME", "/data")]);
+        assert_eq!(
+            shims_candidate(&xdg),
+            Some(PathBuf::from("/data/mise/shims"))
+        );
+        assert_eq!(shims_candidate(&env(&[("HOME", "")])), None);
     }
 
     #[test]
