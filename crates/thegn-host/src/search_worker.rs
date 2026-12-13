@@ -254,7 +254,7 @@ pub fn spawn_search(
 }
 
 #[cfg(test)]
-mod tests {
+mod collect_tests {
     use super::search_collect;
     use thegn_core::search_replace::{SearchMode, SearchSpec, WalkFilter};
 

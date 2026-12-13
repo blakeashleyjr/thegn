@@ -361,7 +361,8 @@ fn migrate(cfg: &Config, config_path: &std::path::Path, dry_run: bool) -> Result
             concat!(
                 "{skipped_plaintext} plaintext secret(s) were skipped; move them by hand ",
                 "into the config layer that defines each account"
-            )
+            ),
+            skipped_plaintext = skipped_plaintext
         ));
     } else if dry_run {
         msg::info(&format!(
