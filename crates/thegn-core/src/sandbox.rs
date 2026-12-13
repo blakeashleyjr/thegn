@@ -1849,6 +1849,9 @@ pub(crate) struct GitProbe {
     pub(crate) target: Option<String>,
     /// The repository's default branch, when known (never `HEAD`).
     pub(crate) default: Option<String>,
+    /// `core.ignorecase`, or `true` when the probe failed so ref policy is
+    /// conservative; case-insensitive comparisons then protect shared refs.
+    pub(crate) ignore_case: bool,
     /// `objects/info/alternates` lists at least one non-comment path (read
     /// before the read-only pin creates the file empty).
     pub(crate) alternates_nonempty: bool,
@@ -1963,6 +1966,7 @@ fn probe_git(loc: &GitLoc, worktree: &std::path::Path, common: &std::path::Path)
         .filter(|t| !t.is_empty() && t != "auto")
         .or_else(|| default.clone());
     let identity = cached_git_identity(repo_root, &|args| loc.git_out(args));
+    let ignore_case = git_ignore_case(loc.git_text(&["config", "--bool", "core.ignorecase"]));
     let (alternates, objects_symlinks, commondir_outside) =
         probe_object_store(common, admin.as_deref());
     GitProbe {
@@ -1971,11 +1975,30 @@ fn probe_git(loc: &GitLoc, worktree: &std::path::Path, common: &std::path::Path)
         branch,
         target,
         default,
+        ignore_case,
         alternates_nonempty: !alternates.is_empty(),
         alternates,
         objects_symlinks,
         commondir_outside,
         identity,
+    }
+}
+
+/// Treat a failed `core.ignorecase` probe conservatively: a case-insensitive
+/// comparison can only reduce a writable ref carve-out. Exit status 1 is git's
+/// successful indication that the setting is unset.
+fn git_ignore_case(result: Result<String, crate::git_run::GitTextError>) -> bool {
+    match result {
+        Ok(value) => match value.as_str() {
+            "true" => true,
+            "false" => false,
+            _ => true,
+        },
+        Err(crate::git_run::GitTextError::Failed(crate::git_run::GitOutcome::Exit {
+            code: Some(1),
+            ..
+        })) => false,
+        Err(_) => true,
     }
 }
 
@@ -2173,7 +2196,7 @@ fn git_policy_mounts(
     let plan = match (&structural, &probe.admin, &probe.branch) {
         // `read-only` confines nothing per lane, so any worktree qualifies.
         _ if git.mode == SandboxGitMode::ReadOnly => {
-            plan_git_mounts(git, common, common, worktree, "", None, None)
+            plan_git_mounts(git, common, common, worktree, "", None, None, false)
         }
         (None, Some(admin), Some(branch)) => plan_git_mounts(
             git,
@@ -2183,6 +2206,7 @@ fn git_policy_mounts(
             branch,
             probe.target.as_deref(),
             probe.default.as_deref(),
+            probe.ignore_case,
         ),
         (Some(reason), ..) => Err(reason.clone()),
         _ => Err("the lane branch could not be read".to_string()),
@@ -2200,8 +2224,9 @@ fn git_policy_mounts(
         Err(reason) => {
             let mut ro_git = git.clone();
             ro_git.mode = SandboxGitMode::ReadOnly;
-            let mut plan = plan_git_mounts(&ro_git, common, common, worktree, "", None, None)
-                .unwrap_or_default();
+            let mut plan =
+                plan_git_mounts(&ro_git, common, common, worktree, "", None, None, false)
+                    .unwrap_or_default();
             // Read-only git for the SHARED .git only: the worktree stays
             // writable unless the configured mode is itself `read-only`.
             plan.worktree_ro = git.mode == SandboxGitMode::ReadOnly;

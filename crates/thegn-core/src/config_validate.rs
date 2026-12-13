@@ -866,10 +866,30 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
             stop!();
         }};
     }
-    let max_load = cfg.sandbox.limits.max_load;
-    if !max_load.is_finite() || max_load < 0.0 {
-        errs.push("sandbox.limits.max_load must be a finite non-negative load average".to_string());
-        stop!();
+    // Every layer that can set `[sandbox.limits]`: a negative or NaN overlay
+    // value would silently disable the heavy gate once applied (THE-3355).
+    let limits_layers = std::iter::once(("sandbox".to_string(), Some(&cfg.sandbox.limits)))
+        .chain(cfg.profiles.iter().map(|(name, profile)| {
+            (
+                format!("profiles.{name}.sandbox"),
+                profile.sandbox.limits.as_ref(),
+            )
+        }))
+        .chain(
+            cfg.env
+                .iter()
+                .map(|(name, env)| (format!("env.{name}.sandbox"), env.sandbox.limits.as_ref())),
+        );
+    for (layer, limits) in limits_layers {
+        let Some(max_load) = limits.map(|limits| limits.max_load) else {
+            continue;
+        };
+        if !max_load.is_finite() || max_load < 0.0 {
+            errs.push(format!(
+                "{layer}.limits.max_load: must be a finite non-negative load average"
+            ));
+            stop!();
+        }
     }
     check_templates(cfg, &mut errs);
     stop!();
@@ -2898,6 +2918,42 @@ template = "image:registry.example/dev:1"
                 .any(|error| error.contains("sandbox.limits.max_load")),
             "{nan:?}"
         );
+    }
+
+    #[test]
+    fn heavy_gate_rejects_bad_load_limits_in_env_and_profile_overlays() {
+        // THE-3355: only the global table used to be checked.
+        let env = validate_str("[env.ci.sandbox.limits]\nmax_load = -1.0\n");
+        assert!(
+            env.iter().any(|error| {
+                error.contains("env.ci.sandbox.limits.max_load: must be")
+                    && error.ends_with("(line 2, column 12)")
+            }),
+            "{env:?}"
+        );
+        let profile = validate_str("[profiles.work.sandbox.limits]\nmax_load = -0.5\n");
+        assert!(
+            profile.iter().any(|error| {
+                error.contains("profiles.work.sandbox.limits.max_load: must be")
+                    && error.ends_with("(line 2, column 12)")
+            }),
+            "{profile:?}"
+        );
+        let mut cfg = Config::default();
+        cfg.env.entry("ci".into()).or_default().sandbox.limits =
+            Some(crate::config::SandboxLimits {
+                max_load: f64::NAN,
+                ..crate::config::SandboxLimits::default()
+            });
+        let nan = typed_semantic_errors(&cfg, SemanticMode::AllDiagnostics);
+        assert!(
+            nan.iter()
+                .any(|error| error.contains("env.ci.sandbox.limits.max_load")),
+            "{nan:?}"
+        );
+        // A valid overlay is not flagged.
+        let ok = validate_str("[env.ci.sandbox.limits]\nmax_load = 4.0\n");
+        assert!(!ok.iter().any(|error| error.contains("max_load")), "{ok:?}");
     }
 
     fn float_config(path: &str, value: f64) -> Config {
