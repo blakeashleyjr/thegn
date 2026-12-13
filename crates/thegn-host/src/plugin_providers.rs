@@ -189,18 +189,16 @@ fn issue_backends_with_ids() -> Vec<(String, String, Box<dyn IssueBackend>)> {
     .collect()
 }
 
-/// Append every registered plugin issue provider to `router`.
-pub(crate) fn extend_issue_router(router: &mut thegn_svc::issue::IssueRouter) {
-    extend_issue_router_scoped(router, None);
-}
-
-fn extend_issue_router_scoped(
+/// Append every registered plugin issue provider that `cfg`'s repo account
+/// scope admits to `router`. Repo account restrictions filter plugin
+/// providers exactly as they filter configured accounts, in every process.
+pub(crate) fn extend_issue_router(
     router: &mut thegn_svc::issue::IssueRouter,
-    cfg: Option<&thegn_core::config::IssuesConfig>,
+    cfg: &thegn_core::config::IssuesConfig,
 ) {
     for (plugin, account, backend) in issue_backends_with_ids() {
         let route_account = format!("plugin-{plugin}");
-        if cfg.is_some_and(|cfg| !plugin_allowed_by_scope(cfg, &plugin, &account, &route_account)) {
+        if !plugin_allowed_by_scope(cfg, &plugin, &account, &route_account) {
             continue;
         }
         if let Err(error) =
@@ -216,7 +214,7 @@ pub(crate) fn daemon_issue_router(
     cfg: &thegn_core::config::IssuesConfig,
 ) -> thegn_svc::issue::IssueRouter {
     let mut router = thegn_svc::issue::IssueRouter::from_config(cfg);
-    extend_issue_router_scoped(&mut router, Some(cfg));
+    extend_issue_router(&mut router, cfg);
     router
 }
 
@@ -334,6 +332,34 @@ mod tests {
             daemon_issue_router(&excluded_scope)
                 .provider_ids()
                 .is_empty()
+        );
+
+        // The UI's panel router obeys the same repo account restriction: a
+        // repo whose `[issues]` scope excludes the plugin's account must not
+        // list, read or write through the plugin provider.
+        let repo = tempfile::tempdir().expect("repo root without overlay");
+        let restricted_app = thegn_core::config::Config {
+            issues: excluded_scope.clone(),
+            ..Default::default()
+        };
+        assert!(
+            !crate::handlers::tracker::panel_issue_router(
+                &restricted_app,
+                repo.path(),
+                repo.path()
+            )
+            .provider_ids()
+            .contains(&"plugin:demo"),
+            "a restricted repo scope must filter plugin providers in the UI router"
+        );
+        let allowed_app = thegn_core::config::Config {
+            issues: allowed_scope.clone(),
+            ..Default::default()
+        };
+        assert!(
+            crate::handlers::tracker::panel_issue_router(&allowed_app, repo.path(), repo.path())
+                .provider_ids()
+                .contains(&"plugin:demo")
         );
 
         // Replacing the registry generation makes an already-built daemon

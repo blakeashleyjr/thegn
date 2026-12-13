@@ -655,7 +655,7 @@ fn refresh_repo_inner(
         scoped.accounts_restricted = true;
         let mut router = IssueRouter::from_config_at(&scoped, Some(&cwd));
         // Provider-as-plugin: append live plugin issue providers.
-        crate::plugin_providers::extend_issue_router(&mut router);
+        crate::plugin_providers::extend_issue_router(&mut router, &cfg);
         if !router.is_configured() {
             return Some(Vec::new());
         }

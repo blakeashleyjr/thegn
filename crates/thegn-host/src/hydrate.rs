@@ -5309,7 +5309,7 @@ fn pr_refresh_blocking_fenced(
                 let issues_cfg = crate::repo_issues::for_merge_refresh(cfg, local_cwd);
                 let mut router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
                 // Provider-as-plugin: append live plugin issue providers.
-                crate::plugin_providers::extend_issue_router(&mut router);
+                crate::plugin_providers::extend_issue_router(&mut router, &issues_cfg);
                 if router.is_configured() {
                     for (id, error) in
                         crate::handlers::tracker::move_linked_issues_done(&router, &linked)
@@ -6165,7 +6165,7 @@ pub(crate) fn spawn_my_work_refresh(
         // 1) Issues assigned to me, aggregated across configured providers.
         let mut router = thegn_svc::issue::IssueRouter::from_config_at(&issues_cfg, Some(&cwd));
         // Provider-as-plugin: append live plugin issue providers.
-        crate::plugin_providers::extend_issue_router(&mut router);
+        crate::plugin_providers::extend_issue_router(&mut router, &issues_cfg);
         if router.is_configured() {
             let mut filter = thegn_core::issue::IssueFilter::my_open(issues_cfg.max_issues.max(1));
             filter.repo = nwo.clone(); // GitHub repo scope; other providers ignore it.
