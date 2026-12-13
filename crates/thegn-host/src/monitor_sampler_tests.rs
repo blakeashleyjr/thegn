@@ -16,6 +16,10 @@ use thegn_metrics::collect::{
     health::{Absent, Health},
     schedule::{Cadence, Mode},
 };
+use thegn_core::{
+    client_scope::{HostRelation, Surface, Target, resolve},
+    config::{ClientScopeConfig, Scope},
+};
 
 #[test]
 fn all_demand_excludes_visible_only_gpu_clients() {
@@ -360,6 +364,72 @@ fn hidden_and_paused_use_untimed_parks_then_open_samples() {
     wait_phase(&h, Phase::Waiting);
     wait_until(|| h.samples.load(Ordering::SeqCst) > 0);
     assert!(h.clock.timed.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn client_perf_owner_parks_reopens_once_and_respects_scope_selection() {
+    use crate::client_caps::{selects_local_perf, should_create_perf};
+
+    let both = ClientScopeConfig {
+        perf_monitor: Scope::Both,
+        ..ClientScopeConfig::default()
+    };
+    for relation in [HostRelation::Same, HostRelation::Unknown, HostRelation::Different] {
+        let target = resolve(Surface::PerfMonitor, &both, relation);
+        assert!(selects_local_perf(target, relation));
+        let mut h = harness(false, false);
+        assert!(!should_create_perf(target, relation, Mode::Hidden, false));
+        assert_eq!(h.spawns.load(Ordering::SeqCst), 0);
+
+        assert!(should_create_perf(target, relation, Mode::Open, false));
+        h.sampler.sync(Mode::Open, demand());
+        wait_phase(&h, Phase::Waiting);
+        wait_until(|| h.samples.load(Ordering::SeqCst) > 0);
+        let prior_samples = h.samples.load(Ordering::SeqCst);
+
+        h.sampler.sync(Mode::Hidden, demand());
+        wait_phase(&h, Phase::Parked);
+        assert!(h.clock.untimed.load(Ordering::SeqCst) > 0);
+        h.sampler.sync(Mode::Open, demand());
+        wait_until(|| h.samples.load(Ordering::SeqCst) > prior_samples);
+        assert_eq!(h.spawns.load(Ordering::SeqCst), 1);
+
+        let server_only = ClientScopeConfig {
+            perf_monitor: Scope::Server,
+            ..ClientScopeConfig::default()
+        };
+        let remote_target = resolve(Surface::PerfMonitor, &server_only, HostRelation::Different);
+        assert_eq!(remote_target, Target::Remote);
+        assert!(!selects_local_perf(remote_target, HostRelation::Different));
+        h.sampler.sync(Mode::Closed, demand());
+        wait_phase(&h, Phase::Stopped);
+        assert_eq!(h.closes.load(Ordering::SeqCst), 1);
+    }
+
+    let server_only = ClientScopeConfig::default();
+    let same_host_default = resolve(Surface::PerfMonitor, &server_only, HostRelation::Same);
+    assert_eq!(same_host_default, Target::Remote);
+    assert!(selects_local_perf(
+        same_host_default,
+        HostRelation::Same
+    ));
+    let mut co_resident = harness(false, false);
+    assert!(should_create_perf(
+        same_host_default,
+        HostRelation::Same,
+        Mode::Open,
+        false
+    ));
+    co_resident.sampler.sync(Mode::Open, demand());
+    wait_phase(&co_resident, Phase::Waiting);
+    assert_eq!(co_resident.spawns.load(Ordering::SeqCst), 1);
+    co_resident.sampler.sync(Mode::Closed, demand());
+    wait_phase(&co_resident, Phase::Stopped);
+
+    let remote = resolve(Surface::PerfMonitor, &server_only, HostRelation::Different);
+    assert!(!should_create_perf(remote, HostRelation::Different, Mode::Open, false));
+    let h = harness(false, false);
+    assert_eq!(h.spawns.load(Ordering::SeqCst), 0);
 }
 
 #[test]

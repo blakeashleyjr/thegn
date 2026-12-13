@@ -69,11 +69,12 @@ System metrics SHALL be sampled on background threads only — the periodic
 `StatsSampler` on the refresh-ticker thread, the per-process `ProcSampler` on
 its own thread, and the deep `MonitorSampler` on the `thegn-monitor` thread
 with Utility QoS. Each worker SHALL deliver its snapshots or frames over a
-channel and pulse the terminal waker. The deep monitor sampler MUST exist only
-while the monitor is open and MUST park without a timed wait while the monitor
-is paused or covered. An open monitor surface MUST NOT add a timer or wake
-source of its own, and no sampling work may run on the event loop or before
-the first frame.
+channel and pulse the terminal waker. The UI-owned deep monitor sampler SHALL
+be created only after visible local demand and MUST park without a timed wait
+while the monitor is paused, covered, or closed. An open monitor surface MUST
+NOT add a timer or wake source of its own, and no sampling work may run on the
+event loop or before the first frame. When placement stops selecting the local
+host, the UI owner SHALL release and stop the sampler.
 
 #### Scenario: Idle stays idle with the monitor open
 
@@ -94,7 +95,36 @@ the first frame.
   the terminal waker is pulsed at most once for that published frame
 - **AND** while the monitor is paused or covered, the sampler parks without a
   timed wait
-- **AND** closing the monitor stops and joins the sampler
+- **AND** closing the monitor parks the sampler while local placement remains selected
+
+### Requirement: Client performance sampling follows UI-owned placement
+
+The UI host SHALL own the client-local performance sampler behind its internal
+client capability layer. The layer SHALL resolve `[client.scope].perf_monitor`
+using the active host relation supplied by the UI. It SHALL create the sampler
+only after visible demand selects the client, keep an existing sampler parked
+while the surface is hidden or closed, and release it when placement no longer
+selects the client. A same-host server selection SHALL preserve the existing
+co-resident UI route, with only one sampler on that host. A remote-only
+selection on a distinct host SHALL create no local sampler.
+
+#### Scenario: Hidden client monitor has no worker
+
+- **WHEN** the client monitor is hidden and placement selects the client
+- **THEN** no client performance handle or worker is created
+- **AND** first visible demand creates one worker
+- **AND** hiding and reopening parks and reuses that worker
+
+#### Scenario: Both scope selects one co-resident sampler
+
+- **WHEN** perf-monitor scope is `both` and the host relation is `Same` or
+  `Unknown`
+- **THEN** local placement is selected and at most one sampler runs
+
+#### Scenario: Distinct remote-only selection has no local worker
+
+- **WHEN** perf-monitor scope is `server` and the host relation is `Different`
+- **THEN** the client UI creates no local performance handle
 
 ### Requirement: A metric a platform cannot supply hides its surface
 
