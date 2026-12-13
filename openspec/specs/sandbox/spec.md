@@ -337,6 +337,26 @@ where the runner cannot terminate the whole process tree.
 - **THEN** the command is refused before spawn and reports that bounded process-tree
   termination is unavailable
 
+### Requirement: Sync projection re-pulls never discard unpushed local edits
+
+A `sync` projection that pulls into an existing working copy in place (with
+`--delete` mirroring) SHALL first push the local working copy to the remote
+without deleting remote files and without overwriting remote files that are
+newer. If that push fails, the mount SHALL fail before the in-place pull runs,
+leaving the local working copy untouched.
+
+#### Scenario: Mount runs again before local edits were pushed
+
+- **WHEN** a sync projection is mounted again after local edits that no refresh
+  or close pushed (for example after a crash or restart)
+- **THEN** those edits are pushed before the pull, and the working copy still
+  holds them afterwards
+
+#### Scenario: The pre-pull push fails
+
+- **WHEN** the push that precedes an in-place re-pull fails
+- **THEN** the mount reports the failure and no pull modifies the working copy
+
 ### Requirement: Sandboxing is per-worktree
 
 Isolation SHALL be configurable per worktree and MUST NOT be a single global setting for the whole session.

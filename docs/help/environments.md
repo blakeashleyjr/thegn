@@ -1181,6 +1181,13 @@ copy and close again. Files and directories excluded by `.gitignore`, `.ignore`,
 back (the upload skips them too), so build output never blocks the sync. Files
 deleted in the sandbox are not deleted locally.
 
+An SSH `sync` projection pulls the remote tree on mount and pushes local
+changes on refresh and close. When a mount pulls into a working copy that
+already exists (for example after a crash or restart skipped the close), it
+first pushes local files that are newer than the remote copy, so edits that
+were never pushed are not overwritten or deleted. If that push fails, the
+mount stops and leaves the working copy as it was.
+
 SSHFS mount and unmount, and the rsync transfers used by `data = "sync"`, have
 deadlines and bounded error output. A transport is refused on platforms where
 thegn cannot terminate its whole process tree safely.

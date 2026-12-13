@@ -547,16 +547,20 @@ fn local_dir(mountpoint: &str) -> String {
 /// Reference `sync` projection: stage the initial pull before replacing the
 /// empty local working copy, so a failed `--delete` mirror cannot damage the
 /// live tree. Later pulls sync in place to keep existing pane working
-/// directories valid. A changed-files manifest is what `rsync` computes
-/// internally; provider file-API adapters override this. One-direction-each
-/// (pull on mount, push on refresh/close) — true bidirectional conflict
-/// resolution is out of scope.
+/// directories valid; because that pull mirrors with `--delete`, it is
+/// preceded by an `--update` push so local edits not yet pushed (a crash or
+/// restart skipped the refresh/close push) reach the remote instead of being
+/// overwritten, while files newer on the remote are left alone. A failed push
+/// aborts the mount before anything local is touched. A changed-files manifest
+/// is what `rsync` computes internally; provider file-API adapters override
+/// this. True bidirectional conflict resolution is out of scope.
 fn mount_sync(spec: &ProjectionSpec) -> Result<Mounted> {
-    mount_sync_with(spec, run_rsync_pull)
+    mount_sync_with(spec, run_rsync_push, run_rsync_pull)
 }
 
 fn mount_sync_with(
     spec: &ProjectionSpec,
+    push: impl FnOnce(&[String]) -> Result<()>,
     run: impl FnOnce(&[String]) -> Result<()>,
 ) -> Result<Mounted> {
     let Placement::Ssh(s) = &spec.placement else {
@@ -573,6 +577,12 @@ fn mount_sync_with(
         )
     })?;
     if was_claimed || entries.next().is_some() {
+        push(&pre_pull_push_argv(s, spec)).map_err(|error| {
+            error.context(format!(
+                "refusing to re-pull sync projection {}: could not push local changes first",
+                spec.mountpoint
+            ))
+        })?;
         let mut argv = vec!["rsync".into(), "-az".into(), "--delete".into()];
         argv.extend(rsync_ssh_opt(s));
         argv.push(rsync_remote(s, &spec.remote_dir));
@@ -682,6 +692,17 @@ fn cleanup_projection_dir(path: &std::path::Path, description: &str) {
     if let Err(error) = std::fs::remove_dir_all(path) {
         tracing::warn!(path = %path.display(), %error, "could not remove {description}");
     }
+}
+
+/// Push run before an in-place re-pull: like `push_sync` it never deletes on
+/// the remote, and `--update` skips files that are newer on the remote so a
+/// stale local copy cannot clobber remote work.
+fn pre_pull_push_argv(s: &SshPlacement, spec: &ProjectionSpec) -> Vec<String> {
+    let mut argv = vec!["rsync".into(), "-az".into(), "--update".into()];
+    argv.extend(rsync_ssh_opt(s));
+    argv.push(local_dir(&spec.mountpoint));
+    argv.push(rsync_remote(s, &spec.remote_dir));
+    argv
 }
 
 /// Push the local working copy back to the remote (no `--delete`: never reaches
@@ -1160,10 +1181,14 @@ mod tests {
         projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
         let mut captured = Vec::new();
 
-        mount_sync_with(&projection, |argv| {
-            captured = argv.to_vec();
-            Ok(())
-        })
+        mount_sync_with(
+            &projection,
+            |_: &[String]| -> Result<()> { panic!("an initial staged pull must not push") },
+            |argv| {
+                captured = argv.to_vec();
+                Ok(())
+            },
+        )
         .unwrap();
 
         assert!(captured.iter().any(|arg| arg == "--delete"));
@@ -1191,11 +1216,15 @@ mod tests {
         let mut projection = spec(DataMode::Sync, ssh());
         projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
 
-        let result = mount_sync_with(&projection, |argv| {
-            let destination = std::path::Path::new(argv.last().unwrap().trim_end_matches('/'));
-            std::fs::write(destination.join("partial.txt"), b"partial").unwrap();
-            Err(anyhow::anyhow!("simulated rsync failure"))
-        });
+        let result = mount_sync_with(
+            &projection,
+            |_: &[String]| -> Result<()> { panic!("an initial staged pull must not push") },
+            |argv| {
+                let destination = std::path::Path::new(argv.last().unwrap().trim_end_matches('/'));
+                std::fs::write(destination.join("partial.txt"), b"partial").unwrap();
+                Err(anyhow::anyhow!("simulated rsync failure"))
+            },
+        );
 
         assert!(result.is_err());
         let working_copy = std::path::Path::new(&projection.mountpoint);
@@ -1215,22 +1244,35 @@ mod tests {
         let mut projection = spec(DataMode::Sync, ssh());
         projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
 
-        mount_sync_with(&projection, |argv| {
-            let destination = std::path::Path::new(argv.last().unwrap().trim_end_matches('/'));
-            std::fs::write(destination.join("keep.txt"), b"keep").unwrap();
-            Ok(())
-        })
+        mount_sync_with(
+            &projection,
+            |_: &[String]| -> Result<()> { panic!("an initial staged pull must not push") },
+            |argv| {
+                let destination = std::path::Path::new(argv.last().unwrap().trim_end_matches('/'));
+                std::fs::write(destination.join("keep.txt"), b"keep").unwrap();
+                Ok(())
+            },
+        )
         .unwrap();
         let mountpoint = std::path::Path::new(&projection.mountpoint);
         let before = thegn_core::util::file_identity(mountpoint).unwrap();
         let mut second_destination = String::new();
-        mount_sync_with(&projection, |argv| {
-            second_destination = argv.last().unwrap().clone();
-            let destination = std::path::Path::new(argv.last().unwrap().trim_end_matches('/'));
-            std::fs::write(destination.join("new.txt"), b"new").unwrap();
-            Ok(())
-        })
+        let mut pushed = false;
+        mount_sync_with(
+            &projection,
+            |_| {
+                pushed = true;
+                Ok(())
+            },
+            |argv| {
+                second_destination = argv.last().unwrap().clone();
+                let destination = std::path::Path::new(argv.last().unwrap().trim_end_matches('/'));
+                std::fs::write(destination.join("new.txt"), b"new").unwrap();
+                Ok(())
+            },
+        )
         .unwrap();
+        assert!(pushed);
 
         let working_copy = std::path::Path::new(&projection.mountpoint);
         assert_eq!(second_destination, local_dir(&projection.mountpoint));
@@ -1251,6 +1293,112 @@ mod tests {
         assert!(!siblings.iter().any(|name| name.contains(".thegn-stage-")));
         assert!(!siblings.iter().any(|name| name.contains(".thegn-old-")));
         assert!(manifest::verify(&projection).is_ok());
+    }
+
+    /// Copy every regular file under `from` into `to` (overwriting), standing in
+    /// for an rsync push/pull in the mount tests.
+    fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+
+    fn clear_tree(dir: &std::path::Path) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+    }
+
+    #[test]
+    fn re_pull_pushes_unpushed_local_edits_before_the_deleting_pull() {
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        let remote = temp.path().join("remote");
+        std::fs::create_dir(&remote).unwrap();
+        std::fs::write(remote.join("tracked.txt"), b"v1").unwrap();
+        let mut projection = spec(DataMode::Sync, ssh());
+        projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
+        let mountpoint = std::path::PathBuf::from(&projection.mountpoint);
+
+        mount_sync_with(
+            &projection,
+            |_: &[String]| -> Result<()> { panic!("an initial staged pull must not push") },
+            |argv| {
+                copy_tree(&remote, std::path::Path::new(argv.last().unwrap()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        // Local edits made after the pull, never pushed (crash before refresh/close).
+        std::fs::write(mountpoint.join("tracked.txt"), b"local edit").unwrap();
+        std::fs::write(mountpoint.join("new.txt"), b"new local file").unwrap();
+
+        let calls = std::cell::RefCell::new(Vec::new());
+        mount_sync_with(
+            &projection,
+            |argv| {
+                calls.borrow_mut().push(("push", argv.to_vec()));
+                copy_tree(&mountpoint, &remote);
+                Ok(())
+            },
+            |argv| {
+                calls.borrow_mut().push(("pull", argv.to_vec()));
+                // `rsync --delete remote/ mountpoint/`: mirror the remote exactly.
+                clear_tree(&mountpoint);
+                copy_tree(&remote, &mountpoint);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read(mountpoint.join("tracked.txt")).unwrap(),
+            b"local edit"
+        );
+        assert_eq!(
+            std::fs::read(mountpoint.join("new.txt")).unwrap(),
+            b"new local file"
+        );
+        let calls = calls.into_inner();
+        let kinds = calls.iter().map(|(kind, _)| *kind).collect::<Vec<_>>();
+        assert_eq!(kinds, ["push", "pull"]);
+        let push = &calls[0].1;
+        assert!(push.iter().any(|arg| arg == "--update"));
+        assert!(!push.iter().any(|arg| arg == "--delete"));
+        assert_eq!(push[push.len() - 2], local_dir(&projection.mountpoint));
+        assert_eq!(push.last().unwrap(), &calls[1].1[calls[1].1.len() - 2]);
+    }
+
+    #[test]
+    fn failed_pre_pull_push_refuses_the_in_place_pull() {
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        let mut projection = spec(DataMode::Sync, ssh());
+        projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
+        let mountpoint = std::path::PathBuf::from(&projection.mountpoint);
+        mount_sync_with(
+            &projection,
+            |_: &[String]| -> Result<()> { panic!("an initial staged pull must not push") },
+            |_| Ok(()),
+        )
+        .unwrap();
+        std::fs::write(mountpoint.join("unpushed.txt"), b"keep me").unwrap();
+
+        let error = mount_sync_with(
+            &projection,
+            |_| Err(anyhow::anyhow!("simulated push failure")),
+            |_: &[String]| -> Result<()> { panic!("must not pull after a failed push") },
+        )
+        .unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(message.contains("refusing to re-pull"), "{message}");
+        assert!(message.contains("simulated push failure"), "{message}");
+        assert_eq!(
+            std::fs::read(mountpoint.join("unpushed.txt")).unwrap(),
+            b"keep me"
+        );
     }
 
     #[test]
