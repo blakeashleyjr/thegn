@@ -2533,6 +2533,7 @@ fn a_row_local_defect_never_fails_the_whole_expansion() {
     }
     assert!(!ExpansionError::Arithmetic.is_row_local());
     assert!(!ExpansionError::InvalidWindow.is_row_local());
+    assert!(ExpansionError::UnsupportedRecurrence.is_row_local());
     let mut budget = ExpansionBudget::limited(31, 2, 0, 2, 2, MAX_EXPANSION_BYTES);
     assert_eq!(
         expand_with(&rows, d(2026, 8, 20), d(2026, 8, 20), &mut budget),
@@ -2790,6 +2791,10 @@ fn expansion_errors_render_fixed_labels() {
         (
             ExpansionError::InvalidSpan,
             "calendar event span or recurrence value is invalid",
+        ),
+        (
+            ExpansionError::UnsupportedRecurrence,
+            "calendar recurrence form is not supported",
         ),
         (
             ExpansionError::Arithmetic,

@@ -249,8 +249,10 @@ occurrence limit.
 
 Week numbers MUST count weeks starting on the rule's week start, with week 1
 being the first week that has at least four days in the year. A set-position
-selection MUST apply to each interval of the rule's frequency, including
-secondly, minutely and hourly rules.
+selection MUST apply to each interval of the rule's frequency. When BYSETPOS is
+present on a secondly, minutely or hourly rule that uses BYMINUTE/BYSECOND
+expansion, the expander MUST return a typed refusal until it can select from
+the resulting candidate set.
 
 Expansion MUST be bounded by the requested window, so a rule with no end costs
 no more than one with an end.

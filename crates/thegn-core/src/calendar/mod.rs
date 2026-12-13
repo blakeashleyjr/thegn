@@ -149,6 +149,8 @@ pub enum ExpansionError {
     InvalidWindow,
     /// The event span or a recurrence value cannot be represented safely.
     InvalidSpan,
+    /// This recurrence form is valid but is not supported by the expander.
+    UnsupportedRecurrence,
     Arithmetic,
     Budget(ExpansionLimit),
 }
@@ -169,6 +171,7 @@ impl ExpansionError {
         matches!(
             self,
             Self::InvalidSpan
+                | Self::UnsupportedRecurrence
                 | Self::Budget(ExpansionLimit::EventPayload)
                 | Self::Budget(ExpansionLimit::EventChildren)
         )
@@ -180,6 +183,7 @@ impl fmt::Display for ExpansionError {
         match self {
             Self::InvalidWindow => f.write_str("calendar window is invalid"),
             Self::InvalidSpan => f.write_str("calendar event span or recurrence value is invalid"),
+            Self::UnsupportedRecurrence => f.write_str("calendar recurrence form is not supported"),
             Self::Arithmetic => f.write_str("calendar date arithmetic overflowed"),
             Self::Budget(limit) => write!(f, "calendar expansion budget exhausted ({limit})"),
         }
