@@ -17,7 +17,6 @@ use finl_unicode::grapheme_clusters::Graphemes;
 use termwiz::cell::{CellAttributes, Intensity, Underline};
 use termwiz::color::{ColorAttribute, SrgbaTuple};
 use termwiz::surface::{Change, Position, Surface};
-use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
 use crate::chrome::{self, S};
@@ -356,19 +355,11 @@ pub(crate) fn clip_end(s: &str, max: usize) -> String {
     if max < 2 {
         return String::new();
     }
-    // Reserve one cell for the ellipsis, then take whole chars until the next
-    // would exceed the budget.
-    let budget = max - 1;
-    let mut out = String::new();
-    let mut used = 0usize;
-    for c in s.chars() {
-        let w = UnicodeWidthChar::width(c).unwrap_or(0);
-        if used + w > budget {
-            break;
-        }
-        out.push(c);
-        used += w;
-    }
+    // Reserve one cell for the ellipsis, then take whole grapheme clusters,
+    // measured the way `cells` measures them, until the next would exceed the
+    // budget. Per-`char` widths count a control character as 0 (so the result
+    // could exceed `max`) and split a ZWJ emoji mid-cluster.
+    let mut out = take_cols(s, max - 1).to_string();
     out.push('…');
     out
 }
@@ -487,6 +478,18 @@ pub(crate) fn wrap(segs: &[Seg], width: usize, cont_indent: usize) -> Vec<Vec<Se
                 let room = width.saturating_sub(cur_w);
                 let chunk = take_cols(rest, room);
                 if chunk.is_empty() {
+                    if cur_w <= line_indent {
+                        // Even a fresh line's body cannot seat this grapheme
+                        // (a 2-wide glyph into a 1-cell body): breaking again
+                        // would loop forever, growing `lines` without bound.
+                        // Drop the grapheme; nothing narrower can show it.
+                        let skip = Graphemes::new(rest).next().map_or(rest.len(), str::len);
+                        rest = &rest[skip..];
+                        if rest.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
                     // No room for even one cell (a 2-wide glyph with 1 left);
                     // break to a fresh line and retry.
                     break_line!();
@@ -928,6 +931,44 @@ mod tests {
         for l in &lines {
             assert!(seg_width(l) <= 3);
         }
+    }
+
+    /// A body narrower than one wide glyph used to break lines forever
+    /// (`take_cols` returned empty on every fresh line), hanging the render
+    /// thread and growing memory without bound.
+    #[test]
+    fn wrap_terminates_when_a_wide_glyph_cannot_fit_the_body() {
+        let t = Tok::Slot(S::Text);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let narrow = wrap(&[seg(t, "a\u{4f60}b")], 1, 0);
+            let indented = wrap(&[seg(t, "abc \u{4f60}\u{597d}")], 3, 2);
+            tx.send((narrow, indented))
+                .expect("test thread still waiting");
+        });
+        let (narrow, indented) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("wrap must terminate");
+        for l in narrow.iter().chain(indented.iter()) {
+            assert!(seg_width(l) <= 3, "{:?}", line_text(l));
+        }
+        let joined: String = narrow.iter().map(|l| line_text(l)).collect();
+        assert_eq!(joined, "ab");
+        assert!(line_text(&indented[0]).starts_with("abc"));
+    }
+
+    /// `clip_end` measures what it keeps the same way it measured the
+    /// input: control characters count, and a ZWJ cluster stays whole.
+    #[test]
+    fn clip_end_counts_controls_and_keeps_clusters_whole() {
+        let controls = clip_end("\u{1}\u{1}\u{1}abcdef", 4);
+        assert!(
+            cells(&controls) <= 4,
+            "{controls:?} is {} cells",
+            cells(&controls)
+        );
+        let emoji = "\u{1F469}\u{200D}\u{1F4BB}\u{1F469}\u{200D}\u{1F4BB}abc";
+        assert_eq!(clip_end(emoji, 4), "\u{1F469}\u{200D}\u{1F4BB}…");
     }
 
     #[test]
