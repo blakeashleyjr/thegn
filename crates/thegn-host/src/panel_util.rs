@@ -92,10 +92,21 @@ pub(crate) fn open_editor(
 }
 
 /// Parse a `path:line` failure location; bare messages yield `None`.
+///
+/// The Tests section falls back to a failure message's first line when a test
+/// has no location, so a message such as `expected: 3` must not parse as the
+/// file `expected` at line 3: the line must be bare digits hugging the colon
+/// and the path may not end in whitespace.
 pub(crate) fn parse_file_line(at: &str) -> Option<(String, usize)> {
     let (path, line) = at.rsplit_once(':')?;
-    let line: usize = line.trim().parse().ok()?;
-    (!path.is_empty()).then(|| (path.to_string(), line))
+    if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if path.is_empty() || path.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let line: usize = line.parse().ok()?;
+    Some((path.to_string(), line))
 }
 
 /// The cursor-th row of the files accordion tree (dir or file), matching the
@@ -255,5 +266,20 @@ mod tests {
         assert_eq!(parse_file_line("src/main.rs:notanumber"), None);
         assert_eq!(parse_file_line(":42"), None, "empty path");
         assert_eq!(parse_file_line(""), None);
+    }
+
+    /// A location-less failure falls back to its message's first line; a
+    /// message that happens to end in `: <number>` is not a file location.
+    #[test]
+    fn parse_file_line_rejects_messages_ending_in_a_number() {
+        assert_eq!(parse_file_line("expected: 3"), None);
+        assert_eq!(parse_file_line("timed out after: 30"), None);
+        assert_eq!(parse_file_line("retries :4"), None);
+        assert_eq!(parse_file_line("src/lib.rs:+4"), None, "signed line");
+        assert_eq!(
+            parse_file_line("tests/my case.rs:7"),
+            Some(("tests/my case.rs".to_string(), 7)),
+            "a space inside the path is still a path"
+        );
     }
 }
