@@ -194,7 +194,10 @@ there).
   any read.
 - Before the first byte is written, the sandbox egress policy is narrowed to
   the model hosts plus the env's own `[sandbox.network]` allow domains (plus
-  `registry.npmjs.org` when agents are installed). If the policy cannot be
+  `registry.npmjs.org` when agents are installed). Allow entries are read in
+  the [[sandbox-network]] host-pattern grammar (`x.com` is the apex and its
+  subdomains, `=x.com` that host only); `*` and entries with a port suffix are
+  left out. If the policy cannot be
   applied, nothing is uploaded. An allow-all policy is replaced in upload mode.
 - The env is resolved from the sandbox's owner worktree and its bound env; if
   that fails and exactly one vercel env exists, that one is used; otherwise

@@ -20,6 +20,11 @@ the env's allowed domains, only to a tmpfs directory, with dir mode 0700 and
 file mode 0600, and MUST NOT upload in capture mode, the reaper, provisioning,
 doctor, fleet or any read.
 
+#### Scenario: Allowed domains are host patterns
+
+- **WHEN** the env's `[sandbox] network_allow` holds `x.com`, `=y.com`, `*.z.com`, `w.com:443` or `*`
+- **THEN** the narrowed list carries `x.com` and `*.x.com`, `y.com` and `*.z.com`, and drops the port-suffixed and catch-all entries
+
 #### Scenario: Egress narrowing fails
 
 - **WHEN** the egress policy cannot be applied

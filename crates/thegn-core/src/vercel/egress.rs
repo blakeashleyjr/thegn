@@ -66,7 +66,7 @@ fn err(reason: &'static str) -> AdmitError {
 /// Vercel's allow list takes: a bare `x.com` is the apex and every subdomain,
 /// so it becomes `x.com` and `*.x.com`. A catch-all `*` and port suffixes are
 /// refused (allow-all is the explicit `egress = "allow-all"` choice).
-fn expand_entry(raw: &str) -> Result<Vec<String>, AdmitError> {
+pub(crate) fn expand_entry(raw: &str) -> Result<Vec<String>, AdmitError> {
     let pattern = HostPattern::parse(raw).map_err(|_| err("each entry must be a host pattern"))?;
     if pattern.kind == PatternKind::Any {
         return Err(err(
