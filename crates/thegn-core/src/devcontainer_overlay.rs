@@ -817,12 +817,15 @@ fn lifecycle_request(dc: &DevContainer) -> Option<GatedRequest> {
     let keys =
         |cmds: &[Command]| -> Vec<serde_json::Value> { cmds.iter().map(command_key).collect() };
     let value = json!({
-        "initialize": keys(&dc.lifecycle.initialize),
-        "onCreate": keys(&dc.lifecycle.on_create),
-        "updateContent": keys(&dc.lifecycle.update_content),
-        "postCreate": keys(&dc.lifecycle.post_create),
-        "postStart": keys(&dc.lifecycle.post_start),
-        "postAttach": keys(&dc.lifecycle.post_attach),
+        "format": 2,
+        "commands": {
+            "initialize": keys(&dc.lifecycle.initialize),
+            "onCreate": keys(&dc.lifecycle.on_create),
+            "updateContent": keys(&dc.lifecycle.update_content),
+            "postCreate": keys(&dc.lifecycle.post_create),
+            "postStart": keys(&dc.lifecycle.post_start),
+            "postAttach": keys(&dc.lifecycle.post_attach),
+        },
     });
     // The summary highlights host execution — `initializeCommand` runs on the
     // HOST (outside any sandbox), which is strictly more dangerous.
@@ -2385,7 +2388,7 @@ mod tests {
             r#"{ "image": "x", "features": {
                 "ghcr.io/devcontainers/features/node:1": { "version": "20" },
                 "ghcr.io/devcontainers/features/go:1": {} },
-                "overrideFeatureInstallOrder": ["ghcr.io/devcontainers/features/go"] }"#,
+                "overrideFeatureInstallOrder": ["ghcr.io/devcontainers/features/node"] }"#,
         )
         .unwrap();
         assert!(gated_feature_steps(&order, "root", &approved).is_empty());
@@ -2418,6 +2421,35 @@ mod tests {
             argv_two.summary
         );
         assert_ne!(argv_one.summary, argv_two.summary);
+    }
+
+    #[test]
+    fn legacy_lifecycle_approval_does_not_cover_shell_command_or_run_steps() {
+        let shell = parse(r#"{ "image": "x", "postCreateCommand": "sh -c a b" }"#).unwrap();
+        // The old joined display for argv ["sh", "-c", "a b"] was this shell string.
+        let legacy = GatedRequest {
+            key: "devcontainer.lifecycle".into(),
+            value: json!({
+                "initialize": [],
+                "onCreate": [],
+                "updateContent": [],
+                "postCreate": ["sh -c a b"],
+                "postStart": [],
+                "postAttach": [],
+            }),
+            summary: String::new(),
+        };
+        let approvals = Approvals::from_canonical([legacy.canonical()]);
+        let mut sb = SandboxConfig::default();
+        let overlay = apply_gated(&shell, &mut sb, &ctx(), "/w", &approvals);
+
+        assert!(
+            overlay
+                .pending
+                .iter()
+                .any(|request| request.key == "devcontainer.lifecycle")
+        );
+        assert!(overlay.steps.is_empty());
     }
 
     #[test]
