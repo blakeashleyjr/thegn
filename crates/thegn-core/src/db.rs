@@ -2008,7 +2008,11 @@ impl Db {
         // Fast/current opens retain a process-lifetime shared lease instead.
         let schema_access = if let Some(path) = shared_path {
             prepare_schema_access(&conn, path, initial_ver).map_err(|error| {
-                if initial_ver > SCHEMA_VERSION {
+                // Only a refused (non-overridden) newer schema is reported as
+                // `NewerSchema`. Under the downgrade override, a lock or I/O
+                // failure must surface as itself: mapping it to the refusal
+                // would tell the operator to set the override they already set.
+                if schema_refusal(initial_ver, SCHEMA_VERSION, allow_downgrade).is_some() {
                     MigrationAccessError::NewerSchema {
                         observed: initial_ver,
                         supported: SCHEMA_VERSION,
@@ -3200,7 +3204,10 @@ impl Db {
             ))
         })?;
         let mut out = Vec::new();
-        for row in rows.filter_map(|r| r.ok()) {
+        // Propagate decode/step errors: silently skipping a bad row would
+        // return a short inbox with no indication anything was lost.
+        for row in rows {
+            let row = row?;
             if out.len() >= limit {
                 break;
             }
@@ -3244,7 +3251,9 @@ impl Db {
         let rows = stmt.query_map(rusqlite::params_from_iter(kinds.iter()), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })?;
-        for row in rows.filter_map(|r| r.ok()) {
+        // Propagate decode/step errors rather than under-counting the badge.
+        for row in rows {
+            let row = row?;
             counts.insert(row.0, row.1 as usize);
         }
         Ok(counts)

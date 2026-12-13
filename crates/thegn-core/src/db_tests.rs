@@ -368,6 +368,52 @@ fn migration_policy_subprocess_child() {
             assert_eq!(stored_user_version(&canonical), SCHEMA_VERSION - 1);
             assert_eq!(std::fs::read(&canonical).unwrap(), before);
         }
+        "newer-override-lock-error" => {
+            install_migration_policy(
+                &crate::config::DatabaseConfig::default(),
+                MigrationActor::Controller,
+            )
+            .unwrap();
+            std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+            {
+                let conn = Connection::open(&canonical).unwrap();
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION + 5)
+                    .unwrap();
+            }
+            // A directory where the schema lease file belongs makes opening
+            // the lease fail with an I/O error on every platform.
+            let mut lock = canonical.as_os_str().to_os_string();
+            lock.push(".schema.lock");
+            std::fs::create_dir_all(&lock).unwrap();
+
+            let error = match Db::open_at_allowing_older_build(&canonical) {
+                Ok(_) => panic!("an unopenable schema lease must fail the open"),
+                Err(error) => error,
+            };
+            assert!(
+                !matches!(
+                    error.downcast_ref::<MigrationAccessError>(),
+                    Some(MigrationAccessError::NewerSchema { .. })
+                ),
+                "the override must not misreport a lease failure as a newer schema: {error:#}"
+            );
+            let msg = format!("{error:#}");
+            assert!(msg.contains("schema lease"), "{msg}");
+            assert!(!msg.contains(ALLOW_OLD_BUILD_ENV), "{msg}");
+
+            // Without the override the refusal is still the typed NewerSchema.
+            let error = match Db::open_at(&canonical) {
+                Ok(_) => panic!("a newer schema must refuse without the override"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(
+                    error.downcast_ref::<MigrationAccessError>(),
+                    Some(MigrationAccessError::NewerSchema { .. })
+                ),
+                "{error:#}"
+            );
+        }
         "bootstrap" => {
             let db = Db::open().expect("a fresh canonical DB may bootstrap without a controller");
             assert_eq!(query_user_version(db.conn()).unwrap(), SCHEMA_VERSION);
@@ -475,6 +521,7 @@ fn canonical_migration_without_policy_is_file_backed_and_fail_closed() {
         "canonical",
         "lexical-alias",
         "tolerant-api",
+        "newer-override-lock-error",
         "bootstrap",
         "temporary",
         "concurrent-bootstrap",
@@ -3556,6 +3603,49 @@ fn notifications_query_pushes_limit_into_sql() {
     assert_eq!(db.get_all_notifications(100).unwrap().len(), 5);
     // The unread feed (usize::MAX) is uncapped.
     assert_eq!(db.get_unread_notifications().unwrap().len(), 5);
+}
+
+#[test]
+fn notifications_query_reports_undecodable_rows() {
+    let db = db();
+    db.put_notification("status_changed", "good", "m", "/wt")
+        .unwrap();
+    db.put_notification("status_changed", "bad", "m", "/wt")
+        .unwrap();
+    // INTEGER affinity keeps a non-numeric text value as TEXT, so the `read`
+    // column of this row no longer decodes as i64.
+    db.conn()
+        .execute(
+            "UPDATE notifications SET read='corrupt' WHERE issue_id='bad'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        db.get_all_notifications(100).is_err(),
+        "a row that fails to decode must surface as an error, not a short inbox"
+    );
+}
+
+#[test]
+fn unread_counts_report_undecodable_rows() {
+    let db = db();
+    db.put_notification("status_changed", "good", "m", "/wt")
+        .unwrap();
+    db.put_notification("status_changed", "bad", "m", "/wt")
+        .unwrap();
+    // A BLOB keeps its storage class under TEXT affinity, so this group's
+    // key no longer decodes as a String.
+    db.conn()
+        .execute(
+            "UPDATE notifications SET worktree_path=X'00FF' WHERE issue_id='bad'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        db.get_unread_counts_by_worktree(&["status_changed"])
+            .is_err(),
+        "a group that fails to decode must surface as an error, not a short badge map"
+    );
 }
 
 #[test]

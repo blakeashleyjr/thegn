@@ -202,7 +202,10 @@ pub fn meta_identity(meta: &std::fs::Metadata) -> (u64, i64) {
 ///
 /// Canonical paths are not enough: a bind mount resolves to a different
 /// canonical path for the same inode, so identity has to come from the
-/// filesystem. Unix uses `(st_dev, st_ino)`; elsewhere the canonical path is
+/// filesystem. Unix uses `(st_dev, st_ino)`; Windows uses the volume serial
+/// number and file index from `GetFileInformationByHandle`, so a file
+/// replaced in place (for example a state DB restored from backup) gets a new
+/// identity. Elsewhere, or when the handle query fails, the canonical path is
 /// the best available approximation.
 pub fn file_identity(path: &std::path::Path) -> Option<String> {
     #[cfg(unix)]
@@ -213,6 +216,10 @@ pub fn file_identity(path: &std::path::Path) -> Option<String> {
     }
     #[cfg(not(unix))]
     {
+        #[cfg(windows)]
+        if let Some(identity) = windows_file_identity(path) {
+            return Some(identity);
+        }
         Some(
             std::fs::canonicalize(path)
                 .ok()?
@@ -220,6 +227,33 @@ pub fn file_identity(path: &std::path::Path) -> Option<String> {
                 .into_owned(),
         )
     }
+}
+
+/// Volume serial number plus 64-bit file index of `path` (file or directory).
+#[cfg(windows)]
+fn windows_file_identity(path: &std::path::Path) -> Option<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+    };
+    // Metadata-only access (no read/write rights) with backup semantics so
+    // directories open too; std's default share mode never blocks others.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: `file` owns a live kernel handle and `info` is valid output
+    // storage for the fixed-size Win32 structure.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    // SAFETY: the call above initialized all fields on success.
+    let info = unsafe { info.assume_init() };
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some(format!("{:x}:{index:x}", info.dwVolumeSerialNumber))
 }
 
 /// Describe why a configuration source's observed metadata is not a regular
@@ -2231,6 +2265,26 @@ fn platform_hostname() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_identity_changes_when_a_file_is_replaced_in_place() {
+        // THE-3367: the DB open memo keys verification on this identity, so a
+        // state DB restored from backup over the live path must not keep the
+        // old identity (it did on Windows when identity was path-only).
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("state.db");
+        let backup = dir.path().join("backup.db");
+        std::fs::write(&live, b"live").unwrap();
+        std::fs::write(&backup, b"backup").unwrap();
+        let before = file_identity(&live).unwrap();
+        assert_eq!(file_identity(&live).as_deref(), Some(before.as_str()));
+        std::fs::rename(&backup, &live).unwrap();
+        let after = file_identity(&live).unwrap();
+        assert_ne!(before, after, "a replaced file needs a fresh identity");
+        // Directories still have an identity (callers key directories too).
+        assert!(file_identity(dir.path()).is_some());
+        assert!(file_identity(&dir.path().join("absent")).is_none());
+    }
 
     #[test]
     fn kvm_probe_opens_read_write_without_touching_the_device() {
