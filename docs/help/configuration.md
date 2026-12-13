@@ -188,7 +188,9 @@ missing or unavailable; presence checks do not cache that result as absent.
 - `[sandbox.limits] heavy_slots` and `max_load` serialize heavyweight merge
   and dispatch gates on the local host; both are off by default. `heavy_slots`
   is a slot count, while `max_load` is an absolute one-minute load-average
-  ceiling.
+  ceiling. `max_load` must be finite and non-negative in the global table and
+  in every `[profiles.<name>.sandbox.limits]` / `[env.<name>.sandbox.limits]`
+  overlay.
 - `[ci]` — cached, bounded CI run/log reads. `log_cache_runs = 0` disables
   persistence; `[ci.autofix] mode = "off"|"suggest"|"auto"` defaults to off
   and reuses the existing trusted PR-queue agent policy.

@@ -68,6 +68,16 @@ Diagnostics SHALL preserve source locations without echoing config values.
 - **WHEN** a trusted config contains an unsupported `sandbox.git.deny_refs` glob
 - **THEN** admission fails at the source location instead of accepting a deny rule that can never match
 
+#### Scenario: Invalid overlay load limit
+
+- **WHEN** a `[profiles.<name>.sandbox.limits]` or `[env.<name>.sandbox.limits]` overlay sets `max_load` to a negative or non-finite value
+- **THEN** validation reports an error naming that layer (for example `env.ci.sandbox.limits.max_load`), as it does for the global `[sandbox.limits]`, instead of letting the applied overlay silently disable the load gate
+
+#### Scenario: Sandbox ref policy on a case-insensitive git dir
+
+- **WHEN** the repository has `core.ignorecase = true` and a sandbox ref differs from the merge target, the default branch or a `sandbox.git.deny_refs` glob only in ASCII case (for example `refs/heads/MAIN` against `main`, or a `TG/x` lane against target `tg/main`)
+- **THEN** pull-back, push-lane and the commit-only carve-out treat it as the protected ref, because the loose ref is the same file
+
 #### Scenario: Final config symlink
 
 - **WHEN** a config source is a final symlink, even when its target is an ordinary file

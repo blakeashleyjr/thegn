@@ -1843,6 +1843,9 @@ pub(crate) struct GitProbe {
     pub(crate) target: Option<String>,
     /// The repository's default branch, when known (never `HEAD`).
     pub(crate) default: Option<String>,
+    /// The repository's `core.ignorecase` (a case-insensitive filesystem):
+    /// ref-policy comparisons are then ASCII case-insensitive (THE-3355).
+    pub(crate) ignore_case: bool,
     /// `objects/info/alternates` lists at least one non-comment path (read
     /// before the read-only pin creates the file empty).
     pub(crate) alternates_nonempty: bool,
@@ -1957,6 +1960,9 @@ fn probe_git(loc: &GitLoc, worktree: &std::path::Path, common: &std::path::Path)
         .filter(|t| !t.is_empty() && t != "auto")
         .or_else(|| default.clone());
     let identity = cached_git_identity(repo_root, &|args| loc.git_out(args));
+    let ignore_case = loc
+        .git_out(&["config", "--bool", "core.ignorecase"])
+        .is_some_and(|v| v == "true");
     let (alternates, objects_symlinks, commondir_outside) =
         probe_object_store(common, admin.as_deref());
     GitProbe {
@@ -1965,6 +1971,7 @@ fn probe_git(loc: &GitLoc, worktree: &std::path::Path, common: &std::path::Path)
         branch,
         target,
         default,
+        ignore_case,
         alternates_nonempty: !alternates.is_empty(),
         alternates,
         objects_symlinks,
@@ -2167,7 +2174,7 @@ fn git_policy_mounts(
     let plan = match (&structural, &probe.admin, &probe.branch) {
         // `read-only` confines nothing per lane, so any worktree qualifies.
         _ if git.mode == SandboxGitMode::ReadOnly => {
-            plan_git_mounts(git, common, common, worktree, "", None, None)
+            plan_git_mounts(git, common, common, worktree, "", None, None, false)
         }
         (None, Some(admin), Some(branch)) => plan_git_mounts(
             git,
@@ -2177,6 +2184,7 @@ fn git_policy_mounts(
             branch,
             probe.target.as_deref(),
             probe.default.as_deref(),
+            probe.ignore_case,
         ),
         (Some(reason), ..) => Err(reason.clone()),
         _ => Err("the lane branch could not be read".to_string()),
@@ -2194,8 +2202,9 @@ fn git_policy_mounts(
         Err(reason) => {
             let mut ro_git = git.clone();
             ro_git.mode = SandboxGitMode::ReadOnly;
-            let mut plan = plan_git_mounts(&ro_git, common, common, worktree, "", None, None)
-                .unwrap_or_default();
+            let mut plan =
+                plan_git_mounts(&ro_git, common, common, worktree, "", None, None, false)
+                    .unwrap_or_default();
             // Read-only git for the SHARED .git only: the worktree stays
             // writable unless the configured mode is itself `read-only`.
             plan.worktree_ro = git.mode == SandboxGitMode::ReadOnly;
