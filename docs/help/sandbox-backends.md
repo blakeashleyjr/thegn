@@ -278,11 +278,12 @@ repository's git directory: `read-only`, `commit-only` (the default: the
 object store, the worktree's own metadata and the lane branch's ref directory
 such as `refs/heads/tg/`, with `main`, tags, hooks and config kept
 read-only), `push-lane` or `full`. `push_refs` and `deny_refs` take ref globs
-with a trailing `/*` (one level) or `/**` (any depth), and the merge target
-and default branches are always denied. When the repository sets
-`core.ignorecase` (case-insensitive filesystems such as default macOS APFS),
-these comparisons ignore ASCII case, since `MAIN` and `main` are then the same
-ref file. Only `refs/heads/` branches are accepted back from a sandbox. Set it globally or per `[env.<name>.sandbox.git]`; a
+with a trailing `/*` (one level) or `/**` (any depth). The merge target and
+default branch are always denied, and a matching `deny_refs` entry is denied.
+When the repository sets `core.ignorecase` (case-insensitive filesystems such as
+default macOS APFS), those comparisons ignore ASCII case, since `MAIN` and
+`main` are then the same ref file. `push_refs` keeps its exact matching rules. Only
+`refs/heads/` branches are accepted back from a sandbox. Set it globally or per `[env.<name>.sandbox.git]`; a
 repository's `.thegn.toml` cannot set it. `mode = "full"` still lets a sandbox
 move refs.
 

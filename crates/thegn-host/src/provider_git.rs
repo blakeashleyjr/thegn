@@ -274,9 +274,25 @@ pub(crate) fn push_decision(
 /// The worktree's `core.ignorecase`: on a case-insensitive filesystem the
 /// loose refs `refs/heads/MAIN` and `refs/heads/main` are one file, so the
 /// `[sandbox.git]` ref checks must compare case-insensitively (THE-3355).
-/// Unset or unreadable reads as `false` (git's own default).
-fn git_ignore_case(worktree: &Path) -> bool {
-    git_read(worktree, &["config", "--bool", "core.ignorecase"]).is_ok_and(|v| v == "true")
+/// An unset setting is `false`; a failed read refuses pull-back.
+fn git_ignore_case(worktree: &Path) -> anyhow::Result<bool> {
+    git_ignore_case_with(|| {
+        thegn_core::util::git_out_result(worktree, &["config", "--bool", "core.ignorecase"])
+    })
+}
+
+fn git_ignore_case_with(
+    read: impl FnOnce() -> Result<String, thegn_core::git_run::GitOutcome>,
+) -> anyhow::Result<bool> {
+    match read() {
+        Ok(value) if value == "true" => Ok(true),
+        Ok(value) if value == "false" => Ok(false),
+        Ok(value) => anyhow::bail!("unexpected core.ignorecase value {value:?}"),
+        Err(thegn_core::git_run::GitOutcome::Exit {
+            code: Some(1), ..
+        }) => Ok(false),
+        Err(error) => Err(anyhow::anyhow!("could not read core.ignorecase: {error}")),
+    }
 }
 
 /// The worktree env's effective `[sandbox.git]`: the global table with the
@@ -897,7 +913,7 @@ pub(crate) fn pull_back_counted(
     // check_pull_target has failed closed on an unknown default branch.
     let known_default = default_branch.as_deref().ok();
     let git = env_git_policy(cfg, env_name);
-    let ignore_case = git_ignore_case(wt);
+    let ignore_case = git_ignore_case(wt)?;
     check_pull_policy(&git, &branch, known_default, &merge_target, ignore_case)
         .map_err(anyhow::Error::msg)?;
     let local_tip = branch_tip(wt, &branch)?;
@@ -1017,7 +1033,7 @@ pub(crate) fn pull_back_ssh(
         Err(_) => None,
     };
     let git = env_git_policy(cfg, env_name);
-    let ignore_case = git_ignore_case(wt);
+    let ignore_case = git_ignore_case(wt)?;
     check_pull_policy(&git, &branch, known_default, &merge_target, ignore_case)
         .map_err(anyhow::Error::msg)?;
     let local_tip = branch_tip(wt, &branch)?;
@@ -1732,9 +1748,9 @@ mod tests {
     use super::{
         MAX_SEED_BUNDLE_BYTES, PULL_REF_PREFIX, PreLandOps, PullOutcome, PullReport, SeedTransport,
         apply_pulled_bundle, branch_tip, bundle_branch, check_pull_policy, check_pull_target,
-        classify_pull, is_protected_branch, land_binding, no_exec_channel_message, pull_back_ssh,
-        pull_ref_for, push_decision, seed_cap_message, seed_from_bundle_with, should_pull_on_exit,
-        try_begin_pull,
+        classify_pull, git_ignore_case_with, is_protected_branch, land_binding,
+        no_exec_channel_message, pull_back_ssh, pull_ref_for, push_decision, seed_cap_message,
+        seed_from_bundle_with, should_pull_on_exit, try_begin_pull,
     };
     use std::path::Path;
     use thegn_core::config::{SandboxGitConfig, SandboxGitMode};
@@ -1858,6 +1874,22 @@ mod tests {
             push_decision(&push_lane, "Main", Some("main"), "auto", true),
             Some(Err(_))
         ));
+    }
+
+    #[test]
+    fn ignore_case_probe_failure_refuses_pull_back() {
+        use thegn_core::git_run::GitOutcome;
+
+        assert!(!git_ignore_case_with(|| Ok("false".into())).unwrap());
+        assert!(!git_ignore_case_with(|| {
+            Err(GitOutcome::Exit {
+                code: Some(1),
+                stderr_tail: String::new(),
+            })
+        })
+        .unwrap());
+        let result = git_ignore_case_with(|| Err(GitOutcome::Timeout));
+        assert!(result.is_err());
     }
 
     #[test]

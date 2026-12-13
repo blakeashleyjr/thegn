@@ -884,7 +884,7 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
         };
         if !max_load.is_finite() || max_load < 0.0 {
             errs.push(format!(
-                "{layer}.limits.max_load must be a finite non-negative load average"
+                "{layer}.limits.max_load: must be a finite non-negative load average"
             ));
             stop!();
         }
@@ -2880,15 +2880,18 @@ template = "image:registry.example/dev:1"
         // THE-3355: only the global table used to be checked.
         let env = validate_str("[env.ci.sandbox.limits]\nmax_load = -1.0\n");
         assert!(
-            env.iter()
-                .any(|error| error.contains("env.ci.sandbox.limits.max_load")),
+            env.iter().any(|error| {
+                error.contains("env.ci.sandbox.limits.max_load: must be")
+                    && error.ends_with("(line 2, column 12)")
+            }),
             "{env:?}"
         );
         let profile = validate_str("[profiles.work.sandbox.limits]\nmax_load = -0.5\n");
         assert!(
-            profile
-                .iter()
-                .any(|error| error.contains("profiles.work.sandbox.limits.max_load")),
+            profile.iter().any(|error| {
+                error.contains("profiles.work.sandbox.limits.max_load: must be")
+                    && error.ends_with("(line 2, column 12)")
+            }),
             "{profile:?}"
         );
         let mut cfg = Config::default();

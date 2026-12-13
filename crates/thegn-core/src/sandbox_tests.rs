@@ -7596,6 +7596,30 @@ fn git_probe(fx: &GitFixture, branch: &str, target: Option<&str>) -> GitProbe {
     }
 }
 
+#[test]
+fn git_ignorecase_read_failure_keeps_protected_carve_out_read_only() {
+    use crate::config::SandboxGitMode;
+    use crate::git_run::{GitOutcome, GitTextError};
+
+    let fx = git_fixture();
+    let mut probe = git_probe(&fx, "TG/lane", Some("tg/main"));
+    assert!(!git_ignore_case(Ok("false".into())));
+    assert!(!git_ignore_case(Err(GitTextError::Failed(GitOutcome::Exit {
+        code: Some(1),
+        stderr_tail: String::new(),
+    }))));
+    probe.ignore_case = git_ignore_case(Err(GitTextError::Failed(GitOutcome::Timeout)));
+
+    let (mounts, warning) = git_policy_mounts(&git_cfg(SandboxGitMode::CommitOnly), &fx.wt, &probe);
+    assert!(probe.ignore_case);
+    assert!(warning.is_some());
+    assert!(
+        !mounts
+            .iter()
+            .any(|mount| !mount.ro && mount.host.ends_with("/refs/heads/TG"))
+    );
+}
+
 fn git_cfg(mode: crate::config::SandboxGitMode) -> crate::config::SandboxGitConfig {
     crate::config::SandboxGitConfig {
         mode,

@@ -1843,8 +1843,8 @@ pub(crate) struct GitProbe {
     pub(crate) target: Option<String>,
     /// The repository's default branch, when known (never `HEAD`).
     pub(crate) default: Option<String>,
-    /// The repository's `core.ignorecase` (a case-insensitive filesystem):
-    /// ref-policy comparisons are then ASCII case-insensitive (THE-3355).
+    /// `core.ignorecase`, or `true` when the probe failed so ref policy is
+    /// conservative; case-insensitive comparisons then protect shared refs.
     pub(crate) ignore_case: bool,
     /// `objects/info/alternates` lists at least one non-comment path (read
     /// before the read-only pin creates the file empty).
@@ -1960,9 +1960,7 @@ fn probe_git(loc: &GitLoc, worktree: &std::path::Path, common: &std::path::Path)
         .filter(|t| !t.is_empty() && t != "auto")
         .or_else(|| default.clone());
     let identity = cached_git_identity(repo_root, &|args| loc.git_out(args));
-    let ignore_case = loc
-        .git_out(&["config", "--bool", "core.ignorecase"])
-        .is_some_and(|v| v == "true");
+    let ignore_case = git_ignore_case(loc.git_text(&["config", "--bool", "core.ignorecase"]));
     let (alternates, objects_symlinks, commondir_outside) =
         probe_object_store(common, admin.as_deref());
     GitProbe {
@@ -1977,6 +1975,24 @@ fn probe_git(loc: &GitLoc, worktree: &std::path::Path, common: &std::path::Path)
         objects_symlinks,
         commondir_outside,
         identity,
+    }
+}
+
+/// Treat a failed `core.ignorecase` probe conservatively: a case-insensitive
+/// comparison can only reduce a writable ref carve-out. Exit status 1 is git's
+/// successful indication that the setting is unset.
+fn git_ignore_case(result: Result<String, crate::git_run::GitTextError>) -> bool {
+    match result {
+        Ok(value) => match value.as_str() {
+            "true" => true,
+            "false" => false,
+            _ => true,
+        },
+        Err(crate::git_run::GitTextError::Failed(crate::git_run::GitOutcome::Exit {
+            code: Some(1),
+            ..
+        })) => false,
+        Err(_) => true,
     }
 }
 
