@@ -69,7 +69,7 @@ pub fn x_ticks(grid: &mut CellGrid, rect: Rect, labels: &[&str]) {
         let x = (i * stride).min(cols.saturating_sub(1));
         // `last_end` is already one past the previous label's gap cell, so a
         // tick exactly there is free. The left edge (i == 0) carries no tick.
-        if i > 0 && x >= last_end {
+        if x > 0 && x >= last_end {
             v.put(
                 x,
                 0,
