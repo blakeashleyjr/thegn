@@ -244,7 +244,7 @@ fn host_discovery_probes(cfg: &Config, detail: IdentityDetail) -> Vec<ProbeRepor
 
 fn ci_probes(cfg: &Config) -> Vec<ProbeReport> {
     use crate::ci::{client_for_system_with_config, system_for_kind};
-    use crate::ci_credential_report::{self, CredentialMode, Placement, Provider};
+    use crate::ci_credential_report;
     use thegn_core::config::CiProviderKind;
 
     let gitlab_mode = || {
@@ -257,13 +257,12 @@ fn ci_probes(cfg: &Config) -> Vec<ProbeReport> {
             ),
         )
     };
-    let with_credential_notes =
-        |mut report: ProbeReport, provider: Provider, mode: CredentialMode| {
-            for placement in Placement::ALL {
-                report = report.note(ci_credential_report::report(provider, mode, placement).note);
-            }
-            report
-        };
+    let with_credential_notes = |mut report: ProbeReport, kind: CiProviderKind| {
+        for row in ci_credential_report::placement_rows(kind, gitlab_mode) {
+            report = report.note(row.note());
+        }
+        report
+    };
     let kind = cfg.ci.provider;
     if kind.is_reserved() {
         return vec![ProbeReport::reserved("ci", kind.as_str())];
@@ -272,27 +271,16 @@ fn ci_probes(cfg: &Config) -> Vec<ProbeReport> {
         CiProviderKind::None => {
             vec![ProbeReport::new("ci", "none", Availability::Ready).note("CI inspection disabled")]
         }
+        // `auto` resolves per worktree, so both providers' placement rows show.
         CiProviderKind::Auto => vec![with_credential_notes(
             ProbeReport::new("ci", "auto", Availability::Ready)
                 .note("resolved per worktree from the origin host / CI files"),
-            Provider::Gitlab,
-            gitlab_mode(),
+            CiProviderKind::Auto,
         )],
         explicit => match system_for_kind(explicit)
             .and_then(|system| client_for_system_with_config(system, &cfg.ci))
         {
-            Some(c) => {
-                let provider = match explicit {
-                    CiProviderKind::Github => Provider::Github,
-                    CiProviderKind::Gitlab => Provider::Gitlab,
-                    _ => return vec![c.probe()],
-                };
-                let mode = match provider {
-                    Provider::Github => CredentialMode::GithubCliManaged,
-                    Provider::Gitlab => gitlab_mode(),
-                };
-                vec![with_credential_notes(c.probe(), provider, mode)]
-            }
+            Some(c) => vec![with_credential_notes(c.probe(), explicit)],
             None => vec![ProbeReport::new(
                 "ci",
                 explicit.as_str(),
@@ -1036,7 +1024,13 @@ mod tests {
                 .iter()
                 .filter(|note| note.starts_with("credential placement:"))
                 .count(),
-            3
+            6,
+            "auto shows both GitHub and GitLab placement rows"
+        );
+        assert!(
+            auto.notes
+                .iter()
+                .any(|note| note.starts_with("credential placement: github/local"))
         );
         assert!(
             auto.notes

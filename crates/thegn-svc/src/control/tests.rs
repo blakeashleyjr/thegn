@@ -899,6 +899,36 @@ fn token(rig: &Rig, scopes: &str) -> String {
     m.token
 }
 
+/// An authenticated route must leave a current-thread executor schedulable
+/// while its control-store mutex is held by another thread.
+#[tokio::test(flavor = "current_thread")]
+async fn authenticated_http_route_waits_for_store_without_blocking_executor() {
+    let r = rig(false);
+    let bearer = token(&r, "read");
+    let db = Arc::clone(&r.db);
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        held_tx.send(()).unwrap();
+        release_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_ok()
+    });
+    held_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        release_tx.send(()).unwrap();
+    });
+    assert_eq!(call(&r, "GET", "/v1/me", Some(&bearer)).await, StatusCode::OK);
+    release.await.unwrap();
+    assert!(
+        holder.join().unwrap(),
+        "current-thread executor could not release the deliberately held store"
+    );
+}
+
 fn token_with_label(rig: &Rig, scopes: &str, label: String) -> String {
     let m = auth::mint(
         TokenKind::Control,
@@ -2702,6 +2732,66 @@ async fn pairing_lifecycle_publishes_feed_frames() {
             "publish_pairing:Revoked".to_string(),
         ]
     );
+}
+
+/// Once the pair job has started, dropping its HTTP waiter must not lose the
+/// Requested event for a redeemed token parked for operator approval.
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_pair_request_still_publishes_requested_after_redemption() {
+    let r = rig(false);
+    let code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    {
+        use thegn_core::store::ControlStore;
+        r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+    }
+    let mut state = r.state.clone();
+    state.require_approval = true;
+
+    let db = Arc::clone(&r.db);
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        held_tx.send(()).unwrap();
+        release_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+    });
+    held_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/pair")
+        .header("content-type", "application/json")
+        .body(Body::from(format!(
+            r#"{{"code":"{}","label":"phone"}}"#,
+            code.token
+        )))
+        .unwrap();
+    let request = tokio::spawn(async move { router(state).oneshot(request).await });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    request.abort();
+    let _ = request.await;
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if r.api.calls().iter().any(|call| call == "publish_pairing:Requested") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancelled pair request lost the Requested event");
 }
 
 /// The two client-API verbs that used to be SURFACE_GAPS excuses: the PR
