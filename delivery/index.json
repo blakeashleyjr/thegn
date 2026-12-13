@@ -1864,6 +1864,19 @@
       "summary": "THE-2242 resolves duplicate terminal matches by logical line distance, keeps the post-Enter mark steppable with n/N, and preserves the missing-line replay fallback; live wrapped-history proof remains unchecked."
     },
     {
+      "change": "fix-git-svc-hunt-followups",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-3430",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "delivered_at": "2026-12-13",
+      "summary": "Harden Git branch and revision operands, filter-process cleanup and pathname validation, and cherry-pick documentation; centralized Rust verification remains."
+    },
+    {
       "change": "fix-host-daemon-hunt-followups",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

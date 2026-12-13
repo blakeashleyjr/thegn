@@ -2083,6 +2083,13 @@
       "changes": [
         "fix-host-daemon-hunt-followups"
       ]
+    },
+    {
+      "issue": "THE-3430",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "fix-git-svc-hunt-followups"
+      ]
     }
   ]
 }
