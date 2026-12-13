@@ -1062,6 +1062,10 @@ struct DateWindow {
 /// from DTSTART (fast-forwarded to the window when there is no COUNT) and
 /// every `BY*` part acts as a **filter** (RFC 5545: a part finer than the
 /// frequency limits, it does not expand).
+///
+/// BYSETPOS is applied per interval of the frequency, as RFC 5545 defines it.
+/// Because nothing here expands, each interval's set holds at most the one
+/// stepped instant, so only position 1 or -1 can select it.
 fn expand_subdaily(
     r: &RRule,
     start: NaiveDateTime,
@@ -1127,7 +1131,8 @@ fn expand_subdaily(
             && (r.by_month.is_empty() || r.by_month.contains(&cur.month()))
             && (r.by_hour.is_empty() || r.by_hour.contains(&cur.hour()))
             && (r.by_minute.is_empty() || r.by_minute.contains(&cur.minute()))
-            && (r.by_second.is_empty() || r.by_second.contains(&cur.second()));
+            && (r.by_second.is_empty() || r.by_second.contains(&cur.second()))
+            && subdaily_set_pos_selects(r);
         if keep {
             if let Some(c) = r.count {
                 if emitted >= c {
@@ -1147,6 +1152,11 @@ fn expand_subdaily(
         cur = next;
     }
     Ok(out)
+}
+
+/// Whether BYSETPOS keeps the lone candidate of a sub-daily interval's set.
+fn subdaily_set_pos_selects(r: &RRule) -> bool {
+    r.by_set_pos.is_empty() || r.by_set_pos.iter().any(|p| *p == 1 || *p == -1)
 }
 
 /// Move to the next period start; `None` past the representable calendar.
@@ -1278,12 +1288,13 @@ fn day_matches(r: &RRule, d: NaiveDate) -> bool {
         return false;
     }
     if !r.by_week_no.is_empty() {
-        let wk = d.iso_week().week() as i8;
-        let weeks_in_year = weeks_in_iso_year(d.year()) as i8;
+        let Some((wk, weeks_in_year)) = week_number(d, r.wkst) else {
+            return false;
+        };
         if !r
             .by_week_no
             .iter()
-            .any(|n| *n == wk || (*n < 0 && weeks_in_year + n + 1 == wk))
+            .any(|n| i32::from(*n) == wk || (*n < 0 && weeks_in_year + i32::from(*n) + 1 == wk))
         {
             return false;
         }
@@ -1409,8 +1420,10 @@ fn year_dates(r: &RRule, start: NaiveDateTime, period: NaiveDate) -> Vec<NaiveDa
         }
     }
 
-    if !r.by_week_no.is_empty() {
-        let weeks = weeks_in_iso_year(y) as i32;
+    if !r.by_week_no.is_empty()
+        && let Some(week_one) = week_one_start(y, r.wkst)
+    {
+        let weeks = weeks_in_year(y, r.wkst).unwrap_or(52);
         for n in &r.by_week_no {
             let wk = if *n > 0 {
                 *n as i32
@@ -1426,7 +1439,8 @@ fn year_dates(r: &RRule, start: NaiveDateTime, period: NaiveDate) -> Vec<NaiveDa
                 r.by_day.iter().map(|b| b.weekday).collect()
             };
             for wd in days {
-                if let Some(d) = NaiveDate::from_isoywd_opt(y, wk as u32, wd) {
+                let offset = (wk as u64 - 1) * 7 + days_after_wkst(wd, r.wkst);
+                if let Some(d) = week_one.checked_add_days(Days::new(offset)) {
                     out.push(d);
                 }
             }
@@ -1513,11 +1527,40 @@ fn is_leap(y: i32) -> bool {
     NaiveDate::from_ymd_opt(y, 2, 29).is_some()
 }
 
-/// ISO weeks in a year: 52, or 53 when the year has one.
-fn weeks_in_iso_year(y: i32) -> u32 {
-    NaiveDate::from_ymd_opt(y, 12, 28)
-        .map(|d| d.iso_week().week())
-        .unwrap_or(52)
+/// How many days `wd` falls after the week start `wkst` (0..=6).
+fn days_after_wkst(wd: Weekday, wkst: Weekday) -> u64 {
+    u64::from((wd.num_days_from_monday() + 7 - wkst.num_days_from_monday()) % 7)
+}
+
+/// The first day of week 1 of `y` for weeks starting on `wkst`.
+///
+/// RFC 5545: week 1 is the first week with at least four days in the year.
+/// That week always contains January 4th. With `wkst` Monday this is the ISO
+/// week calendar.
+fn week_one_start(y: i32, wkst: Weekday) -> Option<NaiveDate> {
+    NaiveDate::from_ymd_opt(y, 1, 4).map(|jan4| week_start_of(jan4, wkst))
+}
+
+/// Weeks (52 or 53) in the week-numbering year `y` for weeks starting on `wkst`.
+fn weeks_in_year(y: i32, wkst: Weekday) -> Option<i32> {
+    let this = week_one_start(y, wkst)?;
+    let next = week_one_start(y.checked_add(1)?, wkst)?;
+    i32::try_from(next.signed_duration_since(this).num_days() / 7).ok()
+}
+
+/// `d`'s week number and its week-numbering year's week count, for weeks
+/// starting on `wkst`. Days before week 1 belong to the previous year's last
+/// week; days from the next year's week 1 on belong to that week.
+fn week_number(d: NaiveDate, wkst: Weekday) -> Option<(i32, i32)> {
+    let mut y = d.year();
+    if d < week_one_start(y, wkst)? {
+        y = y.checked_sub(1)?;
+    } else if d >= week_one_start(y.checked_add(1)?, wkst)? {
+        y = y.checked_add(1)?;
+    }
+    let days = d.signed_duration_since(week_one_start(y, wkst)?).num_days();
+    let wk = i32::try_from(days / 7 + 1).ok()?;
+    Some((wk, weeks_in_year(y, wkst)?))
 }
 
 /// The recurrence frame a DTSTART is seeded from: its wall time for Zoned,

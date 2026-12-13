@@ -1874,3 +1874,73 @@ fn a_date_series_utc_until_is_independent_of_the_home_zone() {
             .collect::<Vec<_>>()
     );
 }
+
+// --- THE-3371: sub-daily BYSETPOS and BYWEEKNO under WKST ------------------
+
+#[test]
+fn subdaily_bysetpos_selects_within_each_frequency_interval() {
+    // RFC 5545 applies BYSETPOS to the set of each FREQ interval. An HOURLY
+    // rule with only limiting parts has one candidate per hour, so position 2
+    // selects nothing; ignoring BYSETPOS would emit every kept hour.
+    let hourly = |rule: &str| {
+        let rec = Recurrence {
+            rules: vec![RRule::parse(rule).unwrap()],
+            ..Default::default()
+        };
+        expand_local(&rec, dt(2026, 8, 1, 0, 0), d(2026, 8, 1), d(2026, 8, 1))
+    };
+    assert_eq!(hourly("FREQ=HOURLY;BYHOUR=9,10,11;BYSETPOS=2"), vec![]);
+    assert_eq!(
+        hourly("FREQ=MINUTELY;BYHOUR=9;BYMINUTE=0;BYSETPOS=3"),
+        vec![]
+    );
+    // Position 1 (or -1) is the interval's lone candidate, so it is kept.
+    let all = vec![
+        dt(2026, 8, 1, 9, 0),
+        dt(2026, 8, 1, 10, 0),
+        dt(2026, 8, 1, 11, 0),
+    ];
+    assert_eq!(hourly("FREQ=HOURLY;BYHOUR=9,10,11;BYSETPOS=1"), all);
+    assert_eq!(hourly("FREQ=HOURLY;BYHOUR=9,10,11;BYSETPOS=-1,2"), all);
+}
+
+#[test]
+fn yearly_byweekno_numbers_weeks_from_wkst() {
+    // 2026-01-01 is a Thursday. ISO week 1 starts Monday 2025-12-29, but with
+    // WKST=SU week 1 is the Sunday-start week holding Jan 4: 2026-01-04..10.
+    let got = dates(
+        "FREQ=YEARLY;BYWEEKNO=1;BYDAY=MO;WKST=SU",
+        dt(2025, 6, 2, 9, 0),
+        d(2025, 12, 1),
+        d(2026, 1, 31),
+    );
+    assert_eq!(got, vec![d(2026, 1, 5)]);
+    // WKST=MO (the default) is still the ISO calendar.
+    let iso = dates(
+        "FREQ=YEARLY;BYWEEKNO=1;BYDAY=MO",
+        dt(2025, 6, 2, 9, 0),
+        d(2025, 12, 1),
+        d(2026, 1, 31),
+    );
+    assert_eq!(iso, vec![d(2025, 12, 29)]);
+}
+
+#[test]
+fn byweekno_filter_numbers_weeks_from_wkst() {
+    let got = dates(
+        "FREQ=DAILY;BYWEEKNO=1;WKST=SU",
+        dt(2025, 12, 20, 9, 0),
+        d(2025, 12, 20),
+        d(2026, 1, 20),
+    );
+    assert_eq!(got, (4..=10).map(|day| d(2026, 1, day)).collect::<Vec<_>>());
+    // The last Sunday-start week of 2025 is week 53: 2025-12-28..2026-01-03.
+    let last = dates(
+        "FREQ=DAILY;BYWEEKNO=-1;WKST=SU",
+        dt(2025, 12, 20, 9, 0),
+        d(2025, 12, 20),
+        d(2026, 1, 20),
+    );
+    assert_eq!(last.first(), Some(&d(2025, 12, 28)));
+    assert!(last.contains(&d(2026, 1, 3)) && !last.contains(&d(2026, 1, 4)));
+}
