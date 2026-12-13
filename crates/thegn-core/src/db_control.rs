@@ -90,10 +90,12 @@ pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
             |row| row.get(0),
         )?;
         if !exists {
-            tx.execute(
-                &format!("ALTER TABLE pairings ADD COLUMN {column} TEXT"),
-                [],
-            )?;
+            let definition = if column == "device_kind" {
+                "device_kind TEXT CHECK (device_kind IS NULL OR device_kind = 'phone')"
+            } else {
+                column
+            };
+            tx.execute(&format!("ALTER TABLE pairings ADD COLUMN {definition}"), [])?;
         }
     }
     tx.commit()?;
@@ -583,11 +585,21 @@ mod tests {
 
         let mut code = pairing("code-d", "code", "hash-c", Some(9_000));
         code.device_kind = Some("phone".into());
+        code.device_policy = Some(r#"{"scopes":["read"]}"#.into());
         db.put_pairing(&code).unwrap();
         let redeemed = db.redeem_pairing_code("code-d", 2_000).unwrap().unwrap();
         assert_eq!(redeemed.device_kind.as_deref(), Some("phone"));
-        assert_eq!(redeemed.device_policy, None);
+        assert_eq!(redeemed.device_policy.as_deref(), Some(r#"{"scopes":["read"]}"#));
         assert_eq!(redeemed.bound_peer, None);
+    }
+
+    #[test]
+    fn pairing_rejects_unsupported_device_kind() {
+        let db = Db::open_memory().unwrap();
+        let mut device = pairing("dev", "token", "hash-d", Some(9_000));
+        device.device_kind = Some("laptop".into());
+
+        assert!(db.put_pairing(&device).is_err());
     }
 
     #[test]

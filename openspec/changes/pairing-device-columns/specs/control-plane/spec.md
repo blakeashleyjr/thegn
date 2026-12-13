@@ -4,9 +4,17 @@
 
 A pairing row SHALL store an optional device kind, an optional device policy
 (JSON text, stored verbatim) and an optional bound peer (an iroh endpoint id).
-All three SHALL be absent for ordinary tokens and for rows written before
-schema v125. Binding a peer SHALL succeed only for an unrevoked token row whose
-bound peer is absent, and SHALL never replace a bound peer.
+For ordinary issuance, all three fields SHALL be NULL. After migration from
+schema v124, existing rows SHALL read back with all three fields NULL. A device
+kind SHALL be NULL or `phone`. Binding a peer SHALL succeed only for an
+unrevoked token row whose bound peer is absent, and SHALL never replace a bound
+peer.
+
+`thegn pair list` SHALL display the device kind in its `device` column, using
+`-` when no kind is stored. `thegn pair list --json` SHALL include the
+`device_kind`, `device_policy` and `bound_peer` keys for every row. The policy
+SHALL be emitted as parsed JSON when valid and as its stored string when it is
+not valid JSON.
 
 #### Scenario: A v124 row reads back with no device fields
 

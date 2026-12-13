@@ -569,9 +569,9 @@ mod tests {
     #[test]
     fn pair_list_json_includes_device_fields_and_parses_policy() {
         let plain = pairing_json(&row());
-        assert!(plain["device_kind"].is_null());
-        assert!(plain["device_policy"].is_null());
-        assert!(plain["bound_peer"].is_null());
+        assert_eq!(plain.get("device_kind"), Some(&serde_json::Value::Null));
+        assert_eq!(plain.get("device_policy"), Some(&serde_json::Value::Null));
+        assert_eq!(plain.get("bound_peer"), Some(&serde_json::Value::Null));
 
         let mut device = row();
         device.device_kind = Some("phone".into());

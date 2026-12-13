@@ -2477,6 +2477,19 @@
       "summary": "THE-2486 owns direct Iroh control pairing; all proposal tasks remain unchecked, so delivery and protocol acceptance stay active."
     },
     {
+      "change": "pairing-device-columns",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3141",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Schema v125 stores pairing device metadata and a set-once bound peer; migration, store, binding and pair-list contract are implemented.",
+      "delivered_at": "2026-12-13"
+    },
+    {
       "change": "pane-memory-watch",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
