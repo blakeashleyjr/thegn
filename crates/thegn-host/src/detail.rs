@@ -524,6 +524,10 @@ pub struct DetailOverlay {
     ci_autofix: Option<CiAutofixAvailability>,
     /// The grouped/foldable model when this is the unified notifications list.
     notif: Option<notif_tree::NotifTree>,
+    /// The `(cols, rows)` content cap `fit_to_screen` last applied, kept so an
+    /// in-place drill that swaps content (and resizes the box) stays within
+    /// what the layer will draw. `None` until the overlay has been fitted.
+    screen_cap: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1117,6 +1121,16 @@ impl DetailOverlay {
         l.lines.get(idx).map(|ln| ln.raw.clone())
     }
 
+    /// Re-clamp `cols`/`rows` to the cap the last `fit_to_screen` recorded, so
+    /// key-driven scroll state (`scroll_max`/`scroll_to_sel`) reasons about the
+    /// box that is actually drawn. No-op for an overlay never fitted.
+    fn apply_screen_cap(&mut self) {
+        if let Some((cols, rows)) = self.screen_cap {
+            self.cols = self.cols.min(cols).max(1);
+            self.rows = self.rows.min(rows).max(1);
+        }
+    }
+
     /// Swap this overlay's content in place for the log viewer over `lines`
     /// (the notification → log drilldown). Opens error-gated and pinned to the
     /// most-recent matching line; grows the box to the log size.
@@ -1132,6 +1146,7 @@ impl DetailOverlay {
         self.title = log_title(level);
         self.cols = 72;
         self.rows = 18;
+        self.apply_screen_cap();
         self.hint = None;
         self.notif = None;
         self.scroll = 0;
@@ -1166,6 +1181,7 @@ impl DetailOverlay {
         self.title = "Notification".into();
         self.cols = 72;
         self.rows = (n + 2).clamp(5, 22);
+        self.apply_screen_cap();
         self.hint = None;
         self.notif = None;
         self.scroll = 0;
@@ -1703,6 +1719,7 @@ fn graph(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        screen_cap: None,
     }
 }
 
@@ -1727,6 +1744,7 @@ fn keyval(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        screen_cap: None,
     }
 }
 
@@ -1745,6 +1763,7 @@ fn table(title: &str, t: TableDetail, cols: usize, height: usize) -> DetailOverl
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        screen_cap: None,
     }
 }
 
@@ -1795,6 +1814,7 @@ fn sections_detail(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        screen_cap: None,
     };
     fit_to_screen(&mut ov, screen);
     ov.set_sections(detail);
@@ -1828,6 +1848,7 @@ fn list(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        screen_cap: None,
     }
 }
 
@@ -2745,8 +2766,8 @@ fn row_width(r: &DetailRow) -> usize {
 /// `screen` (mirrors [`layer::box_dims`]), so `rows` — which `scroll_max`
 /// measures the content against — never exceeds the visible window.
 fn fit_to_screen(ov: &mut DetailOverlay, screen: Rect) {
-    ov.cols = ov.cols.min(screen.cols.saturating_sub(6)).max(1);
-    ov.rows = ov.rows.min(screen.rows.saturating_sub(3)).max(1);
+    ov.screen_cap = Some((screen.cols.saturating_sub(6), screen.rows.saturating_sub(3)));
+    ov.apply_screen_cap();
 }
 
 /// One Merge-queue row for the unified surface. Marker glyph + hue come from the

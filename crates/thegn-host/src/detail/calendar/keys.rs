@@ -47,6 +47,11 @@ fn nav(st: &mut CalState, n: CalNav) -> DetailOutcome {
     // Moving the day cursor resets the agenda cursor: the old row index means
     // nothing against a different day's event list.
     st.agenda_sel = 0;
+    // An empty day has nothing for the agenda cursor to walk: drop focus back
+    // to the grid so j/k move by week again instead of doing nothing.
+    if st.pane == CalPane::Agenda && st.selected_events().is_empty() {
+        st.pane = CalPane::Grid;
+    }
     if st.cursor.visible_month() != before {
         return ensure_loaded(st);
     }

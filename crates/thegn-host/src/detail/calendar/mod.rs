@@ -226,6 +226,7 @@ pub(super) fn open(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        screen_cap: None,
     })
 }
 
@@ -384,6 +385,8 @@ pub(crate) fn hit(
         && (y as i64) < y0 + rows as i64
         && y >= inner.y
         && y < inner.y + inner.rows
+        && x >= inner.x
+        && x < inner.x + inner.cols
     {
         return Some(layout::CalHit::AgendaRow(
             window.start + (y as i64 - y0) as usize,
@@ -493,6 +496,7 @@ mod request_tests {
             live_ci: None,
             ci_autofix: None,
             notif: None,
+            screen_cap: None,
         }
     }
 

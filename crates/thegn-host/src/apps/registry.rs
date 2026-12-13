@@ -103,8 +103,8 @@ mod tests {
 
     #[test]
     fn stable_channel_hides_observe_palette_and_tab_navigation() {
-        use thegn_core::channel::{Channel, Feature};
         use termwiz::input::{KeyCode, Modifiers};
+        use thegn_core::channel::{Channel, Feature};
 
         let _channel_guard = crate::handlers::plugins::app_tests::channel_guard(Channel::Stable);
         let mut cfg = Config::default();

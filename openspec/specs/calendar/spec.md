@@ -67,6 +67,12 @@ day-of-month when paging on to a month long enough for it.
 - **THEN** the selection is the 28th in the short month and the 31st in the next
   long one
 
+#### Scenario: Day navigation from the agenda onto an empty day
+
+- **WHEN** the agenda has focus and the user moves to a day with no events
+- **THEN** focus returns to the grid, so the up/down keys move by week instead
+  of walking an empty event list
+
 #### Scenario: Mouse navigation
 
 - **WHEN** the user clicks a day cell, a month chevron, or the today chip, or

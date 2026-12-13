@@ -2540,6 +2540,70 @@ fn enter_on_a_notification_shows_its_full_text_in_place() {
     assert_eq!(ov.title(), "Notification");
 }
 
+/// Open the notifications surface on a `cols × rows` terminal.
+fn open_notifications_on(model: &FrameModel, cols: usize, rows: usize) -> DetailOverlay {
+    let hist = TelemetryHistory::default();
+    let screen = Rect {
+        x: 0,
+        y: 0,
+        cols,
+        rows,
+    };
+    open_detail_for(
+        &BarItemId::Badge(BarBadge::Notifications),
+        item_at(39),
+        model,
+        &StatusCtx::new_for_test_on(&hist, screen),
+    )
+    .expect("notifications always opens")
+}
+
+/// THE-3440: the in-place log drill swaps in a fixed 18-row box; on a short
+/// terminal it must keep the screen clamp, or the tail-pinned scroll reasons
+/// about rows that are never drawn.
+#[test]
+fn log_drill_keeps_the_screen_clamp() {
+    let lines: Vec<LogLine> = (0..40).map(|i| err_line(&format!("boom {i}"))).collect();
+    let model = notif_model(
+        vec![notif(
+            NotificationKind::LogError,
+            "log:thegn",
+            "40 errors in thegn.log",
+            5,
+        )],
+        lines,
+    );
+    let mut ov = open_notifications_on(&model, 80, 12);
+    assert_eq!(
+        ov.handle_key(&KeyCode::Enter, Modifiers::NONE),
+        DetailOutcome::Pending
+    );
+    assert!(matches!(ov.content, DetailContent::Log(_)));
+    assert_eq!(ov.rows, 12 - 3, "clamped to screen − 3");
+    // Tail-pinned: the last match sits on the last drawn body row.
+    assert_eq!(ov.sel, 39);
+    assert_eq!(ov.scroll, 40 - ov.visible_rows());
+}
+
+/// THE-3440: the notification full-text drill sizes to its wrapped text (up
+/// to 22 rows) and must not outgrow the screen either.
+#[test]
+fn notification_drill_keeps_the_screen_clamp() {
+    let long = format!("spawn failed: {} end-marker", "word ".repeat(200));
+    let model = notif_model(
+        vec![notif(NotificationKind::LogError, "pane", &long, 5)],
+        vec![],
+    );
+    let mut ov = open_notifications_on(&model, 80, 12);
+    assert_eq!(
+        ov.handle_key(&KeyCode::Enter, Modifiers::NONE),
+        DetailOutcome::Pending
+    );
+    assert_eq!(ov.title(), "Notification");
+    assert_eq!(ov.rows, 12 - 3, "clamped to screen − 3");
+    assert_eq!(ov.cols, 72);
+}
+
 #[test]
 fn wrap_full_text_keeps_every_word_and_breaks_long_tokens() {
     let lines = super::wrap_full_text("aaa bbb\nccc", 8);

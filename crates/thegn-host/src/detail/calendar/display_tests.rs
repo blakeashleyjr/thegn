@@ -675,6 +675,64 @@ fn agenda_click_maps_through_the_window() {
     );
 }
 
+#[test]
+fn agenda_click_outside_the_inner_columns_is_not_a_row() {
+    let st = busy_day(8, 3);
+    let inner = Rect {
+        x: 4,
+        y: 0,
+        cols: 60,
+        rows: 40,
+    };
+    let mut y = inner.y;
+    let mut agenda_y = None;
+    for (i, sec) in render::sections_of(&st).iter().enumerate() {
+        if i == 3 {
+            agenda_y = Some(y);
+        }
+        y += sec.height();
+    }
+    let agenda_y = agenda_y.expect("agenda table located");
+    assert_eq!(
+        hit(inner, 0, &st, inner.x, agenda_y),
+        Some(layout::CalHit::AgendaRow(0))
+    );
+    // The popup's padding columns either side of `inner` are not the agenda.
+    assert_eq!(hit(inner, 0, &st, inner.x - 1, agenda_y), None);
+    assert_eq!(hit(inner, 0, &st, inner.x + inner.cols, agenda_y), None);
+}
+
+#[test]
+fn day_nav_onto_an_empty_day_drops_agenda_focus_to_the_grid() {
+    use termwiz::input::{KeyCode, Modifiers};
+    // Events on the 13th only; the 14th is empty.
+    let mut st = busy_day(3, 3);
+    let day = st.cursor.selected();
+    assert_eq!(st.pane, CalPane::Agenda);
+    keys::handle_calendar_key(&mut st, &KeyCode::Char('l'), Modifiers::NONE);
+    assert_eq!(st.cursor.selected(), day.succ_opt().unwrap());
+    assert_eq!(st.pane, CalPane::Grid, "nothing to walk on an empty day");
+    // j now moves by week instead of walking an empty list.
+    keys::handle_calendar_key(&mut st, &KeyCode::Char('j'), Modifiers::NONE);
+    assert_eq!(
+        st.cursor.selected(),
+        day.succ_opt().unwrap() + chrono::Duration::days(7)
+    );
+}
+
+#[test]
+fn day_nav_onto_a_day_with_events_keeps_agenda_focus() {
+    use termwiz::input::{KeyCode, Modifiers};
+    let mut st = busy_day(3, 3);
+    let day = st.cursor.selected();
+    let next = day.succ_opt().unwrap();
+    let ev = st.events.get(&day).unwrap()[0].clone();
+    st.events.insert(next, vec![ev]);
+    keys::handle_calendar_key(&mut st, &KeyCode::Char('l'), Modifiers::NONE);
+    assert_eq!(st.cursor.selected(), next);
+    assert_eq!(st.pane, CalPane::Agenda);
+}
+
 fn agenda_day(st: &CalState) -> NaiveDate {
     st.cursor.selected()
 }
@@ -791,7 +849,8 @@ fn agenda_pane_home_end_and_paging_page_the_grid_not_the_list() {
         NaiveDate::from_ymd_opt(2026, 9, 1).unwrap()
     );
     assert_eq!(st.agenda_sel, 0);
-    assert_eq!(st.pane, CalPane::Agenda);
+    // Sep 1 has no events, so focus falls back to the grid (THE-3440).
+    assert_eq!(st.pane, CalPane::Grid);
 
     let mut st = busy_day(8, 3);
     st.agenda_sel = 5;
