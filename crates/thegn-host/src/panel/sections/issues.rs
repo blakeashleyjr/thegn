@@ -310,7 +310,7 @@ fn normal_view(ctx: &SectionCtx) -> Vec<PanelRow> {
             .saturating_sub(account_width)
             .saturating_sub(project_width)
             .saturating_sub(1) // space
-            .saturating_sub(link_mark.len());
+            .saturating_sub(UnicodeWidthStr::width(link_mark));
         let title = display_clip(&issue.title, budget);
 
         let row = PanelRow::plain(Line::segs(vec![
@@ -416,7 +416,7 @@ fn half_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     );
 
     for (i, issue) in issues.iter().enumerate() {
-        let linked = data.tracker_links.contains(&issue.id);
+        let linked = linked_for_identity(data, issue);
         let selected = i == cursor;
 
         // Line 1: status glyph (⊘ if blocked) + number + title
@@ -596,7 +596,7 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         .iter()
         .enumerate()
         .map(|(i, issue)| {
-            let linked = data.tracker_links.contains(&issue.id);
+            let linked = linked_for_identity(data, issue);
             let sel_mark = if i == cursor { "▶ " } else { "  " };
             let link_mark = if linked { "◈" } else { " " };
             let number = display_clip(&issue.number, 10);
@@ -1769,5 +1769,87 @@ mod tests {
         assert!(text.contains("scope [team THE] · T switches"), "{text}");
         assert!(text.contains("THE-1"), "{text}");
         assert!(!text.contains("AGE-1"), "{text}");
+    }
+
+    #[test]
+    fn half_and_full_link_marks_follow_the_linked_account() {
+        let mut home = issue("linear:AGE-67", IssuePriority::High, IssueStatus::Todo, "");
+        home.number = "AGE-67".into();
+        home.provider = "linear".into();
+        home.account = Some("home".into());
+        let mut work = home.clone();
+        work.account = Some("work".into());
+        let mut panel = panel_with(vec![home, work.clone()]);
+        // The id-only link list names the issue; only the work account's
+        // identity is actually linked to this worktree.
+        panel.tracker_links = vec!["linear:AGE-67".into()];
+        panel.tracker_link_worktree = "/repo".into();
+        panel.tracker_link_metadata = vec![(
+            "/repo".into(),
+            work.id.clone(),
+            thegn_core::issue::IssueRef::of(&work),
+            1,
+        )];
+        let model = crate::chrome::FrameModel {
+            panel,
+            ..Default::default()
+        };
+        for (width, cols) in [
+            (crate::layout::PanelWidth::Normal, 60),
+            (crate::layout::PanelWidth::Half, 75),
+            (crate::layout::PanelWidth::Full, 150),
+        ] {
+            let ui = crate::panel::PanelUi {
+                open: Section::Issues,
+                width,
+                cursor: 1,
+                ..Default::default()
+            };
+            let text = rendered_text(&content(&SectionCtx {
+                model: &model,
+                ui: &ui,
+                cols,
+                rows: 24,
+            }));
+            let row = |account: &str| {
+                text.lines()
+                    .find(|line| line.contains(account))
+                    .unwrap_or_else(|| panic!("{account} row missing at {width:?}: {text}"))
+                    .to_string()
+            };
+            assert!(row("(work)").contains('◈'), "{width:?}: {text}");
+            assert!(!row("(home)").contains('◈'), "{width:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn normal_view_title_budget_counts_link_mark_columns_not_bytes() {
+        let mut linked = issue("ENG-1", IssuePriority::High, IssueStatus::Todo, "");
+        linked.title = "abcdefghij".into();
+        let mut panel = panel_with(vec![linked.clone()]);
+        panel.tracker_link_worktree = "/repo".into();
+        panel.tracker_link_metadata = vec![("/repo".into(), linked.id.clone(), None, 1)];
+        let model = crate::chrome::FrameModel {
+            panel,
+            ..Default::default()
+        };
+        let ui = crate::panel::PanelUi {
+            open: Section::Issues,
+            ..Default::default()
+        };
+        // glyph + space + "◈ " (2 columns) + "ENG-1" + space + 10-column title.
+        let cols = 1 + 1 + 2 + 5 + 1 + 10;
+        let text = rendered_text(&content(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols,
+            rows: 24,
+        }));
+        let row = text
+            .lines()
+            .find(|line| line.contains("ENG-1"))
+            .expect("issue row");
+        assert!(row.contains("◈ ENG-1 abcdefghij"), "{row:?}");
+        assert!(UnicodeWidthStr::width(row) <= cols, "{row:?}");
     }
 }
