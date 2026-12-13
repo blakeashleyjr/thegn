@@ -371,8 +371,6 @@ fn project_native_table<F: ProcFs>(
     )
 }
 
-/// Fold one process into an owner bucket. CPU counts only when a delta
-/// exists; one unreadable RSS makes the bucket's RSS unknown.
 /// Resident bytes for a `/proc/<pid>/stat` RSS page count. A negative or
 /// corrupt count clamps to zero and an overflowing product saturates, so a bad
 /// stat line can never panic (debug) or wrap (release).
@@ -382,6 +380,8 @@ fn rss_bytes(rss_pages: i64, page_size: u64) -> u64 {
         .saturating_mul(page_size)
 }
 
+/// Fold one process into an owner bucket. CPU counts only when a delta
+/// exists; one unreadable RSS makes the bucket's RSS unknown.
 fn fold_owner_totals(
     totals: &mut ProcOwnerTotals,
     cpu_sample_count: &mut usize,

@@ -189,19 +189,20 @@ fn counter_reset_with_a_known_range_is_discarded_not_reported_as_a_huge_wrap() {
         "intel-rapl:0",
         "package-0",
         "262143328850",
-        "100000000000",
+        "150000000000",
     );
     let mut collector = PowercapCollector::at(dir.path());
     assert_eq!(collector.discover(&Env::default()), Health::Ok);
     let mut frame = MonitorFrame::default();
     sample(&mut collector, &mut frame, 1_000).unwrap();
-    // Reset after resume: the counter restarts near zero one second later.
+    // A reset after resume can resemble a plausible counter wrap over the
+    // monitor's 15-second sampling interval, but implies more than 1 kW.
     fs::write(package.join("energy_uj"), "10\n").unwrap();
-    sample(&mut collector, &mut frame, 2_000).unwrap();
+    sample(&mut collector, &mut frame, 16_000).unwrap();
     assert_eq!(frame.parts.powercap.zones[0].watts, None);
-    // The reset value is the new baseline: 20 W over the next second.
-    fs::write(package.join("energy_uj"), "20000010\n").unwrap();
-    sample(&mut collector, &mut frame, 3_000).unwrap();
+    // The reset value is the new baseline: plausible 20 W over 15 seconds.
+    fs::write(package.join("energy_uj"), "300000010\n").unwrap();
+    sample(&mut collector, &mut frame, 31_000).unwrap();
     assert!((frame.parts.powercap.zones[0].watts.unwrap() - 20.0).abs() < 0.001);
 }
 

@@ -115,6 +115,50 @@ MUST never report recovery.
   disk unmounted)
 - **THEN** the tab hides and focus moves to a tab that still has content
 
+### Requirement: Linux monitor collectors preserve partial readings
+
+Linux PSI sampling SHALL keep successfully read resources when another
+resource is unreadable or malformed, and SHALL update each healthy resource's
+previous totals independently. When a held PSI descriptor is gone, the
+collector SHALL reopen only that resource and establish a fresh baseline
+without resetting healthy resources. A station dump that returns ENODEV for a
+Wi-Fi interface removed after interface enumeration SHALL omit that interface
+while retaining rows for the remaining interfaces.
+
+Power-supply selection at the non-device cap SHALL be stable across scans,
+ordered by supply kind (Battery, Mains, USB, then Other) and then directory
+name. Device-scoped supplies SHALL remain outside that cap. A RAPL zone SHALL
+omit a derived watts reading above 1,000 W at every supported sampling
+interval, and SHALL use the current energy counter as the next baseline.
+
+#### Scenario: One PSI resource fails during a partial sample
+
+- **WHEN** one PSI resource cannot be read or parsed and another resource has
+  a valid counter delta
+- **THEN** the failed resource is absent for that sample and the healthy
+  resource reports its delta
+- **AND** a gone PSI descriptor is reopened independently and starts with a
+  fresh baseline
+
+#### Scenario: A Wi-Fi interface vanishes during station sampling
+
+- **WHEN** a station dump returns ENODEV for one enumerated interface
+- **THEN** that interface is omitted and station rows for other interfaces
+  remain available
+
+#### Scenario: More power supplies exist than the cap allows
+
+- **WHEN** more than sixteen non-device supplies are discovered
+- **THEN** the same supplies are selected on every scan using kind rank and
+  directory name order
+
+#### Scenario: A RAPL delta exceeds plausible power
+
+- **WHEN** a zone's derived power exceeds 1,000 W, including after a counter
+  reset that resembles a wrap
+- **THEN** that sample has no watts reading and its current energy starts the
+  next delta baseline
+
 ### Requirement: Doctor reports per-platform metric coverage
 
 `thegn doctor` SHALL report, for each metric family the sampler models (cpu,

@@ -12,7 +12,7 @@ use crate::collect::{
 use std::io;
 use std::sync::{
     Arc,
-    atomic::{AtomicI32, AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 #[derive(Clone)]
@@ -21,7 +21,7 @@ struct FakeTransport {
     open_errno: Option<i32>,
     interfaces: Vec<Interface>,
     station: Option<Station>,
-    station_errno: Arc<AtomicI32>,
+    station_error: Arc<AtomicU64>,
     open_count: Arc<AtomicUsize>,
     resolve_count: Arc<AtomicUsize>,
     interface_count: Arc<AtomicUsize>,
@@ -73,13 +73,30 @@ impl WifiTransport for FakeTransport {
 
     fn station(&mut self, family: u16, ifindex: u32) -> io::Result<Option<Station>> {
         assert_eq!(family, 37);
-        assert_eq!(ifindex, 7);
+        assert!(self
+            .interfaces
+            .iter()
+            .any(|interface| interface.ifindex == Some(ifindex)));
         self.station_count.fetch_add(1, Ordering::SeqCst);
         if self.station_enoent_once {
             self.station_enoent_once = false;
             return Err(io::Error::from_raw_os_error(libc::ENOENT));
         }
-        let errno = self.station_errno.swap(0, Ordering::SeqCst);
+        let encoded_error = self.station_error.load(Ordering::SeqCst);
+        let error_ifindex = u32::try_from(encoded_error >> 32).unwrap_or(0);
+        let errno = if error_ifindex == ifindex {
+            let claimed = self
+                .station_error
+                .compare_exchange(encoded_error, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok();
+            if claimed {
+                encoded_error as u32 as i32
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         if errno != 0 {
             return Err(io::Error::from_raw_os_error(errno));
         }
@@ -137,19 +154,19 @@ fn fixture(
     NetWifiCollector,
     Arc<AtomicUsize>,
     Arc<AtomicUsize>,
-    Arc<AtomicI32>,
+    Arc<AtomicU64>,
 ) {
     let open_count = Arc::new(AtomicUsize::new(0));
     let resolve_count = Arc::new(AtomicUsize::new(0));
     let interface_count = Arc::new(AtomicUsize::new(0));
     let station_count = Arc::new(AtomicUsize::new(0));
-    let station_errno = Arc::new(AtomicI32::new(0));
+    let station_error = Arc::new(AtomicU64::new(0));
     let transport = FakeTransport {
         open_error,
         open_errno,
         interfaces,
         station,
-        station_errno: station_errno.clone(),
+        station_error: station_error.clone(),
         open_count: open_count.clone(),
         resolve_count: resolve_count.clone(),
         interface_count,
@@ -162,7 +179,7 @@ fn fixture(
         NetWifiCollector::with_transport(Box::new(transport)),
         open_count,
         resolve_count,
-        station_errno,
+        station_error,
     )
 }
 
@@ -308,7 +325,7 @@ fn station_enoent_reresolves_family_and_sample_succeeds_through_registry() {
 
 #[test]
 fn sample_permission_error_becomes_absent_after_registry_rediscovery() {
-    let (collector, opens, _, station_errno) = fixture(
+    let (collector, opens, _, station_error) = fixture(
         vec![managed_interface()],
         Some(connected_station()),
         None,
@@ -316,7 +333,7 @@ fn sample_permission_error_becomes_absent_after_registry_rediscovery() {
         false,
         false,
     );
-    station_errno.store(libc::EPERM, Ordering::SeqCst);
+    station_error.store((7_u64 << 32) | libc::EPERM as u32 as u64, Ordering::SeqCst);
     let mut registry = Registry::new(vec![Box::new(collector)]);
     registry.discover(&Env::default());
     let mut demand = CollectorSet::empty();
@@ -407,7 +424,8 @@ fn interface_rows_are_bounded_and_report_truncation() {
 fn station_enodev_for_a_vanished_interface_skips_only_that_interface() {
     let mut vanished = managed_interface();
     vanished.name = Some(bytes::<IFNAME_LEN>(b"wlan1"));
-    let (mut collector, _, _, station_errno) = fixture(
+    vanished.ifindex = Some(8);
+    let (mut collector, _, _, station_error) = fixture(
         vec![vanished, managed_interface()],
         Some(connected_station()),
         None,
@@ -417,7 +435,7 @@ fn station_enodev_for_a_vanished_interface_skips_only_that_interface() {
     );
     assert_eq!(collector.discover(&Env::default()), Health::Warming);
     // The first station dump (for wlan1) races its removal.
-    station_errno.store(libc::ENODEV, Ordering::SeqCst);
+    station_error.store((8_u64 << 32) | libc::ENODEV as u32 as u64, Ordering::SeqCst);
     let mut frame = MonitorFrame::default();
     collector.sample(&TickCtx::default(), &mut frame).unwrap();
     assert_eq!(frame.parts.net_wifi.ifaces.len(), 1);

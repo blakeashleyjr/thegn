@@ -25,7 +25,7 @@ const BUFFER_LEN: usize = 64;
 /// resume) looks exactly like a wrap when `max_energy_range_uj` is known, and
 /// would otherwise report roughly `max_range / dt` watts; no RAPL zone draws
 /// anywhere near this, so such a delta is discarded and the zone re-primes.
-const MAX_PLAUSIBLE_WATTS: f64 = 10_000.0;
+const MAX_PLAUSIBLE_WATTS: f64 = 1_000.0;
 
 pub trait PowercapFs: Send {
     type Handle: Send;

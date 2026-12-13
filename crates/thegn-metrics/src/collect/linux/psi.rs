@@ -13,9 +13,23 @@ use std::path::{Path, PathBuf};
 
 type PreviousTotals = (u64, Option<u64>, Option<u64>);
 
+trait PsiFile: Send {
+    fn read(&mut self) -> Result<Vec<u8>, CollectError>;
+}
+
+impl PsiFile for ProcFile {
+    fn read(&mut self) -> Result<Vec<u8>, CollectError> {
+        match self.read_all().map(<[u8]>::to_vec) {
+            Ok(bytes) => Ok(bytes),
+            Err(_error) if self.needs_reopen() => Err(CollectError::Gone),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
 pub struct PsiCollector {
     root: PathBuf,
-    files: [Option<ProcFile>; 4],
+    files: [Option<Box<dyn PsiFile>>; 4],
     previous: [Option<PreviousTotals>; 4],
 }
 impl PsiCollector {
@@ -33,11 +47,7 @@ impl PsiCollector {
         let Some(file) = self.files[index].as_mut() else {
             return Ok(PsiResource::default());
         };
-        let bytes = match file.read_all().map(<[u8]>::to_vec) {
-            Ok(bytes) => bytes,
-            Err(_error) if file.needs_reopen() => return Err(CollectError::Gone),
-            Err(error) => return Err(error.into()),
-        };
+        let bytes = file.read()?;
         let parsed = psi::parse(&bytes);
         if parsed.some.is_none() && parsed.full.is_none() {
             return Err(CollectError::Parse("pressure"));
@@ -80,7 +90,7 @@ impl Collector for PsiCollector {
         self.close();
         for (index, name) in Self::names().into_iter().enumerate() {
             if let Ok(file) = ProcFile::open(self.root.join(name)) {
-                self.files[index] = Some(file);
+                self.files[index] = Some(Box::new(file));
             }
         }
         if self.files.iter().any(Option::is_some) {
@@ -98,7 +108,12 @@ impl Collector for PsiCollector {
         let mut any_ok = false;
         for (index, slot) in resources.iter_mut().enumerate() {
             if self.files[index].is_none() {
-                continue;
+                if let Ok(file) = ProcFile::open(self.root.join(Self::names()[index])) {
+                    self.files[index] = Some(Box::new(file));
+                    self.previous[index] = None;
+                } else {
+                    continue;
+                }
             }
             match self.resource(index, ctx.now_ms) {
                 Ok(resource) => {
@@ -106,6 +121,13 @@ impl Collector for PsiCollector {
                     any_ok = true;
                 }
                 Err(error) => {
+                    if let CollectError::Gone = &error {
+                        self.files[index] = None;
+                        self.previous[index] = None;
+                        if let Ok(file) = ProcFile::open(self.root.join(Self::names()[index])) {
+                            self.files[index] = Some(Box::new(file));
+                        }
+                    }
                     first_error.get_or_insert(error);
                 }
             }
@@ -133,6 +155,15 @@ impl Collector for PsiCollector {
 mod tests {
     use super::*;
     use std::fs;
+
+    struct StalePsiFile;
+
+    impl PsiFile for StalePsiFile {
+        fn read(&mut self) -> Result<Vec<u8>, CollectError> {
+            Err(CollectError::Gone)
+        }
+    }
+
     #[test]
     fn partial_directory_is_ok_and_missing_resources_are_not_present() {
         let dir = tempfile::tempdir().unwrap();
@@ -248,5 +279,53 @@ mod tests {
             collector.sample(&TickCtx::default(), &mut MonitorFrame::default()),
             Err(CollectError::Parse("pressure"))
         ));
+    }
+
+    #[test]
+    fn stale_resource_reopens_without_losing_later_resource_deltas() {
+        let dir = tempfile::tempdir().unwrap();
+        let cpu = dir.path().join("cpu");
+        let memory = dir.path().join("memory");
+        fs::write(&cpu, b"some avg10=0 avg60=0 avg300=0 total=100\n").unwrap();
+        fs::write(&memory, b"some avg10=0 avg60=0 avg300=0 total=200\n").unwrap();
+        let mut collector = PsiCollector::at(dir.path());
+        assert_eq!(collector.discover(&Env::default()), Health::Ok);
+        collector.files[0] = Some(Box::new(StalePsiFile));
+
+        let mut frame = MonitorFrame::default();
+        collector
+            .sample(
+                &TickCtx {
+                    tick: 0,
+                    now_ms: 1_000,
+                },
+                &mut frame,
+            )
+            .unwrap();
+        fs::write(&memory, b"some avg10=0 avg60=0 avg300=0 total=50_200\n").unwrap();
+        collector
+            .sample(
+                &TickCtx {
+                    tick: 1,
+                    now_ms: 2_000,
+                },
+                &mut frame,
+            )
+            .unwrap();
+        assert_eq!(frame.parts.psi.memory.some_stall_centi, Some(500));
+        assert!(frame.parts.psi.cpu.present);
+        assert_eq!(frame.parts.psi.cpu.some_stall_centi, None);
+
+        fs::write(&cpu, b"some avg10=0 avg60=0 avg300=0 total=50_100\n").unwrap();
+        collector
+            .sample(
+                &TickCtx {
+                    tick: 2,
+                    now_ms: 3_000,
+                },
+                &mut frame,
+            )
+            .unwrap();
+        assert_eq!(frame.parts.psi.cpu.some_stall_centi, Some(500));
     }
 }
