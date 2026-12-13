@@ -306,7 +306,7 @@ pub fn time_axis(span_secs: f32, w: usize) -> String {
 fn age_unit(step: u64) -> (u64, char) {
     let step = step.max(1);
     for (div, suffix) in [(86_400u64, 'd'), (3_600, 'h'), (60, 'm')] {
-        if step % div == 0 {
+        if step.is_multiple_of(div) {
             return (div, suffix);
         }
     }
