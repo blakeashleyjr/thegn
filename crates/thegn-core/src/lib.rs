@@ -103,8 +103,8 @@ pub mod config_ui;
 pub mod config_validate;
 pub mod config_voice;
 pub mod config_vpn;
-pub mod config_weather;
 pub mod config_workers;
+pub mod config_weather;
 pub mod config_write;
 pub mod connections;
 pub mod connectivity;
@@ -430,8 +430,8 @@ pub mod secret_audit;
 pub mod secret_scan;
 // The SecretStore provider seam (keyring/file/env impl, exec reserved).
 pub mod search_replace;
-pub mod seatbelt_probe;
 pub mod secret_store;
+pub mod seatbelt_probe;
 // The typed secret-reference vocabulary (keyring/env/file/literal), parsed once
 // at config load; redacted Debug, no Display/Serialize of a literal value.
 #[cfg(test)]
