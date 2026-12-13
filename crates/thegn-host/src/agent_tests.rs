@@ -3,53 +3,150 @@ use super::*;
 #[cfg(target_os = "linux")]
 #[test]
 fn local_bwrap_pipeline_handoff_is_host_visible_and_worktree_scoped() {
-    if !thegn_core::testenv::require_or_skip("bwrap on PATH", thegn_core::util::have("bwrap")) {
+    let Some(bwrap) = thegn_core::util::which_path("bwrap") else {
+        assert!(!thegn_core::testenv::require_or_skip(
+            "bwrap on PATH",
+            false
+        ));
+        return;
+    };
+    let probe = std::process::Command::new(&bwrap)
+        .args([
+            "--unshare-user",
+            "--uid",
+            "0",
+            "--gid",
+            "0",
+            "--ro-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--",
+            "true",
+        ])
+        .output()
+        .expect("probe bwrap user namespaces");
+    if !probe.status.success() {
+        assert!(!thegn_core::testenv::require_or_skip(
+            "working bwrap user namespaces",
+            false
+        ));
         return;
     }
-    let _state = crate::testenv::IsolatedState::new();
+    let cli = std::env::current_exe()
+        .ok()
+        .and_then(|test_exe| {
+            let candidate = test_exe.parent()?.parent()?.join("thegn");
+            candidate.is_file().then_some(candidate)
+        })
+        .map(|path| path.to_string_lossy().into_owned())
+        .or_else(|| thegn_core::util::which_path("thegn"))
+        .expect("built thegn CLI beside test artifacts or on PATH");
+    let cli = std::fs::canonicalize(cli).expect("canonical thegn CLI");
+    let state = crate::testenv::IsolatedState::new();
     let first = tempfile::tempdir().expect("first worktree");
     let second = tempfile::tempdir().expect("second worktree");
-    let mut spec = thegn_core::sandbox::SandboxSpec {
-        backend: thegn_core::sandbox::Backend::Bwrap,
-        placement: thegn_core::placement::Placement::Local,
-        worktree: first.path().to_path_buf(),
-        file_access: thegn_core::config::FileAccess::Worktree,
-        ..Default::default()
-    };
-    add_pipeline_handoff_mount(
-        &mut spec,
-        first.path().to_str().expect("UTF-8 fixture"),
-        "THE-3117",
-    )
-    .expect("prepare first handoff mount");
-    let first_handoff = crate::cmd::issue::issue_handoff_dir(first.path(), "THE-3117")
-        .expect("first handoff path");
-    let other_handoff = crate::cmd::issue::issue_handoff_dir(second.path(), "THE-3117")
-        .expect("other handoff path");
-    let note = first_handoff.join("pipeline-note.md");
-    let script = format!(
-        "printf 'pipeline note' > {}; cat {}; if printf 'wrong' > {} 2>/dev/null; then echo OTHER_WRITABLE; fi",
-        thegn_core::util::sh_quote(&note.to_string_lossy()),
-        thegn_core::util::sh_quote(&note.to_string_lossy()),
-        thegn_core::util::sh_quote(&other_handoff.join("must-not-exist").to_string_lossy()),
+    let agent_home = tempfile::tempdir().expect("agent home");
+    assert!(
+        thegn_core::util::git_cmd(first.path())
+            .args(["init", "-q"])
+            .status()
+            .expect("initialize first worktree")
+            .success()
     );
-    let argv = thegn_core::sandbox::enter_argv(&spec, &script).expect("compose bwrap argv");
-    let output = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
+    assert!(
+        thegn_core::util::git_cmd(second.path())
+            .args(["init", "-q"])
+            .status()
+            .expect("initialize second worktree")
+            .success()
+    );
+    let state_home = state.state_home();
+    let shared_db = state_home.join("thegn/thegn.db");
+    std::fs::create_dir_all(shared_db.parent().expect("database parent"))
+        .expect("database directory");
+    std::fs::write(&shared_db, "shared database").expect("database fixture");
+    let cli_destination = first.path().join(".thegn-test-cli");
+    std::fs::copy(&cli, &cli_destination).expect("copy CLI into test worktree");
+    let first_handoff =
+        crate::cmd::issue::issue_handoff_dir_at(first.path(), "THE-3117", &state_home)
+            .expect("first handoff path");
+    let other_handoff =
+        crate::cmd::issue::issue_handoff_dir_at(second.path(), "THE-3117", &state_home)
+            .expect("other handoff path");
+    std::fs::create_dir_all(&other_handoff).expect("host-provisioned other handoff");
+    let cli = thegn_core::util::sh_quote(&cli_destination.to_string_lossy());
+    let agent_home = thegn_core::util::sh_quote(&agent_home.path().to_string_lossy());
+    let other_note =
+        thegn_core::util::sh_quote(&other_handoff.join("must-not-exist").to_string_lossy());
+    let db_marker = thegn_core::util::sh_quote(&shared_db.to_string_lossy());
+    let script = format!(
+        "export HOME={agent_home}; unset XDG_STATE_HOME; reported=$({cli} issue handoff THE-3117) || exit; printf 'CLI_PATH=%s\\n' \"$reported\"; printf 'pipeline note' > \"$reported/pipeline-note.md\"; printf 'NOTE='; cat \"$reported/pipeline-note.md\"; if printf 'wrong' > {other_note} 2>/dev/null; then echo OTHER_WRITABLE; fi; if printf 'wrong' > {db_marker} 2>/dev/null; then echo DB_WRITABLE; fi"
+    );
+    let mut cfg = Config::default();
+    cfg.sandbox.backend = thegn_core::config::SandboxBackend::Bwrap;
+    cfg.sandbox.default_backend = thegn_core::config::SandboxBackend::Bwrap;
+    cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
+    cfg.sandbox.file_access = thegn_core::config::FileAccess::Worktree;
+    cfg.sandbox.inject_devshell = false;
+    cfg.sandbox.auto_caches = false;
+    cfg.sandbox.mounts.push(format!(
+        "{}:{}:ro",
+        shared_db.display(),
+        shared_db.display()
+    ));
+    cfg.pipeline
+        .stages
+        .push(thegn_core::config_pipeline::PipelineStage {
+            name: "worker".into(),
+            agent: "shell".into(),
+            ..Default::default()
+        });
+    let launch = crate::agent::launch_spec_full(
+        &cfg,
+        &first.path().to_string_lossy(),
+        None,
+        "shell",
+        false,
+        LaunchExtras {
+            cmd_override: Some(&script),
+            stage: Some("worker"),
+            handoff_issue: Some("THE-3117"),
+            suppress_agent_record: true,
+            ..LaunchExtras::default()
+        },
+    )
+    .expect("resolve staged local bwrap launch");
+    let output = std::process::Command::new(&launch.argv[0])
+        .args(&launch.argv[1..])
+        .envs(launch.env.clone())
         .output()
-        .expect("start bwrap process");
-    if !output.status.success() {
-        assert!(!thegn_core::testenv::require_or_skip("working bwrap user namespaces", false));
-        return;
-    }
-
-    assert!(String::from_utf8_lossy(&output.stdout).contains("pipeline note"));
+        .expect("start staged bwrap process");
+    assert!(
+        output.status.success(),
+        "staged bwrap launch failed after the independent probe: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!("CLI_PATH={}", first_handoff.display())),
+        "{stdout}"
+    );
+    assert!(stdout.contains("NOTE=pipeline note"), "{stdout}");
     assert_eq!(
-        std::fs::read_to_string(&note).expect("host note"),
+        std::fs::read_to_string(first_handoff.join("pipeline-note.md")).expect("host note"),
         "pipeline note"
     );
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("OTHER_WRITABLE"));
+    assert!(!stdout.contains("OTHER_WRITABLE"));
+    assert!(!stdout.contains("DB_WRITABLE"));
     assert!(!other_handoff.join("must-not-exist").exists());
+    assert_eq!(
+        std::fs::read_to_string(shared_db).expect("shared database"),
+        "shared database"
+    );
 }
 
 #[test]

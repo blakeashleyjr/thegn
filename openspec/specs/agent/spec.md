@@ -923,7 +923,9 @@ a process exit.
 `thegn issue handoff THE-123` SHALL return the current worktree's canonical
 per-issue handoff directory without opening the state database. A local bwrap
 pipeline agent SHALL receive a writable bind of only its issue directory, and
-the host SHALL provision that directory before the agent starts.
+the host SHALL provision that directory before the agent starts. The sealed
+mount exception SHALL require the exact selected-worktree path to exist on the
+host and SHALL reject symlink redirections in or beneath that issue directory.
 
 #### Scenario: Pipeline handoff is visible on the host
 

@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -91,6 +93,32 @@ class AgentWorkflowTests(unittest.TestCase):
                 handoffs = delivery_state.issue_handoff_dir(root, "THE-1")
             self.assertTrue(handoffs.is_absolute())
             self.assertFalse(handoffs.is_relative_to(root))
+
+    def test_issue_handoff_cli_matches_agent_context_full_path(self):
+        cli = shutil.which("thegn")
+        if cli is None:
+            self.skipTest("thegn CLI is not on PATH")
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            name = "checkout with trailing space " if os.name != "nt" else "checkout"
+            root = base / name
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            state_home = base / "state-home"
+            env = os.environ.copy()
+            env["XDG_STATE_HOME"] = str(state_home)
+            output = subprocess.run(
+                [cli, "issue", "handoff", "THE-3117"],
+                cwd=root,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.rstrip("\n")
+            self.assertEqual(
+                Path(output),
+                delivery_state.issue_handoff_dir(root, "THE-3117", state_home),
+            )
 
     def test_counter_is_cumulative_and_counts_session_once(self):
         with tempfile.TemporaryDirectory() as temp:

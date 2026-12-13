@@ -7720,9 +7720,11 @@ fn add_pipeline_handoff_mount(
     if spec.backend != sandbox::Backend::Bwrap || !spec.placement.is_local() {
         return Ok(());
     }
-    let handoff = crate::cmd::issue::issue_handoff_dir(Path::new(worktree), issue)?;
+    let state_home = crate::cmd::issue::host_handoff_state_home();
+    let handoff = crate::cmd::issue::issue_handoff_dir_at(Path::new(worktree), issue, &state_home)?;
     std::fs::create_dir_all(&handoff)
         .map_err(|error| anyhow::Error::new(error).context("prepare issue handoff directory"))?;
+    ensure_handoff_tree_has_no_symlinks(&handoff)?;
     let path = handoff.to_string_lossy().into_owned();
     spec.mounts.retain(|mount| mount.dest != path);
     spec.mounts.push(sandbox::Mount {
@@ -7731,7 +7733,47 @@ fn add_pipeline_handoff_mount(
         ro: false,
         cache: false,
     });
+    let state_home = state_home.to_string_lossy().into_owned();
+    spec.env
+        .retain(|(key, _)| key != crate::cmd::issue::HANDOFF_STATE_HOME_ENV);
+    spec.env
+        .push((crate::cmd::issue::HANDOFF_STATE_HOME_ENV.into(), state_home));
     Ok(())
+}
+
+fn ensure_handoff_tree_has_no_symlinks(root: &Path) -> anyhow::Result<()> {
+    fn walk(path: &Path) -> anyhow::Result<()> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        anyhow::ensure!(
+            !metadata.file_type().is_symlink(),
+            "issue handoff contains a symlink: {}",
+            path.display()
+        );
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                walk(&entry?.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    let stop = crate::cmd::issue::host_handoff_state_home();
+    let mut current = root;
+    loop {
+        let metadata = std::fs::symlink_metadata(current)?;
+        anyhow::ensure!(
+            !metadata.file_type().is_symlink(),
+            "issue handoff path contains a symlink: {}",
+            current.display()
+        );
+        if current == stop.as_path() {
+            break;
+        }
+        current = current
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("issue handoff path has no state root"))?;
+    }
+    walk(root)
 }
 
 fn apply_activation_sandbox(

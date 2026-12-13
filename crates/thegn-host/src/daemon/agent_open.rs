@@ -32,7 +32,7 @@ use thegn_core::command_authority::{
 };
 use thegn_core::config::Config;
 use thegn_core::db::Db;
-use thegn_core::store::WorkspaceStore;
+use thegn_core::store::{NotificationStore, WorkspaceStore};
 use thegn_svc::control::{AgentLaunch, OpenSpec};
 
 use crate::agent::{LaunchExtras, LaunchSpec};
@@ -433,10 +433,9 @@ fn resolve_inner(
                 let row = value
                     .parse::<i64>()
                     .context("pipeline launch has an invalid dispatch row id")?;
-                db.get_dispatch(row)?
-                    .and_then(|row| {
-                        crate::cmd::issue::handoff_issue_from_dispatch_id(&row.issue_id)
-                    })
+                db.get_dispatch(row)?.and_then(|row| {
+                    crate::cmd::issue::handoff_issue_from_dispatch_id(&row.issue_id)
+                })
             }
             None => None,
         }

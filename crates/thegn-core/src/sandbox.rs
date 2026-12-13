@@ -1121,6 +1121,7 @@ pub fn sealed_view(spec: &SandboxSpec) -> std::borrow::Cow<'_, SandboxSpec> {
         return std::borrow::Cow::Borrowed(spec);
     };
     let home = std::path::Path::new(home);
+    let allow_issue_handoff = spec.backend == Backend::Bwrap && spec.placement.is_local();
     // Warn once per path per process, and never for the built-in agent-config
     // carve (`~/.claude`/`~/.codex`), which a sealed launch always drops.
     let ok = |m: &Mount| {
@@ -1128,6 +1129,7 @@ pub fn sealed_view(spec: &SandboxSpec) -> std::borrow::Cow<'_, SandboxSpec> {
             m,
             home,
             &spec.worktree,
+            allow_issue_handoff,
         );
         if !keep && !crate::sandbox_mounts::is_builtin_agent_carve(&m.host) {
             warn_dropped_mount_once(
@@ -1138,13 +1140,14 @@ pub fn sealed_view(spec: &SandboxSpec) -> std::borrow::Cow<'_, SandboxSpec> {
         }
         keep
     };
-    if spec
-        .mounts
-        .iter()
-        .all(|m| {
-            crate::sandbox_mounts::sealed_mount_still_ok_for_worktree(m, home, &spec.worktree)
-        })
-    {
+    if spec.mounts.iter().all(|m| {
+        crate::sandbox_mounts::sealed_mount_still_ok_for_worktree(
+            m,
+            home,
+            &spec.worktree,
+            allow_issue_handoff,
+        )
+    }) {
         return std::borrow::Cow::Borrowed(spec);
     }
     let mut v = spec.clone();
