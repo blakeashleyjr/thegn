@@ -27,7 +27,8 @@ pub enum SourceKind {
     // --- implemented, config-derived ----------------------------------------
     /// `[env.<name>]` execution environments.
     Env,
-    /// `[profiles.<name>]` keybind profiles.
+    /// Process profiles: roots under `<base>/profiles/` plus `[profiles.<name>]`
+    /// config tables.
     Profile,
     /// Built-in and valid local user themes.
     Theme,
