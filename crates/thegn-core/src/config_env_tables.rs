@@ -642,13 +642,13 @@ impl EnvProviderKind {
         )
     }
 
-    /// Graduated to the **stable** release channel: Sprites and Vercel Sandbox
-    /// environments (interactive worktrees and `thegn job run` selected
-    /// runners). Plain SSH/mosh envs are not providers and are stable through
-    /// the `Remote` clamp instead. Every other provider — and the managed
-    /// `[host.*]` pool —
-    /// stays behind the dev-only [`crate::channel::Feature::Providers`] gate,
-    /// so `Config::clamp_to_channel` keeps exactly these kinds on stable.
+    /// The provider kinds the env wizard and `thegn fleet` offer on the
+    /// **stable** release channel: Sprites and Vercel Sandbox environments
+    /// (interactive worktrees and `thegn job run` selected runners). Plain
+    /// SSH/mosh envs are not providers. [`crate::channel::Feature::Providers`]
+    /// itself is stable (THE-2633), so `Config::clamp_to_channel` keeps every
+    /// provider env and the `[host.*]` pool; this list only narrows what the
+    /// stable wizard and fleet read path surface.
     pub fn stable_channel(self) -> bool {
         matches!(self, Self::Sprites | Self::Vercel)
     }

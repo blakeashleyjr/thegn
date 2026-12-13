@@ -3784,7 +3784,8 @@ mod tests {
     #[test]
     fn unknown_gitlab_status_is_kept_and_mapped_to_unknown() {
         let (runs, discarded) =
-            parse_gitlab_pipelines_with_discarded(r#"[{"id":9,"status":"canceling"}]"#).unwrap();
+            parse_gitlab_pipelines_with_discarded(r#"[{"id":9,"status":"future_status"}]"#)
+                .unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].state, CiState::Pending);
         assert_eq!(discarded, 0);

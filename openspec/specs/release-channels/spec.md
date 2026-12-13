@@ -32,9 +32,12 @@ and to non-interactive CLI verbs so a user sees one consistent view.
 
 In the `stable` channel thegn SHALL neutralise every experimental subsystem at
 config load so an experimental key left in a user's config is inert rather than
-half-active. The gated set includes remote worktrees (`[sandbox.remote]`),
-execution providers (`[host.*]`), the LLM proxy (`[llm_proxy]`), the Observe
-dashboards (`[observe]`), and the placement engine (`[placement]`). Observe is
+half-active. The gated set includes the LLM proxy (`[llm_proxy]`), the Observe
+dashboards (`[observe]`), and the Lead meta agent (`[lead]`). Remote offload
+graduated to stable (THE-2633): remote worktrees (`[sandbox.remote]`, SSH and
+Kubernetes `[env.*]` placements), every execution-provider env, the managed
+host pool (`[host.*]`), and the placement engine (`[placement]`) MUST NOT be
+clamped in the stable channel. Observe is
 experimental until its screen is redesigned, so stable MUST hide its app tab,
 palette entry points, tab-switch shortcut, and help entry points. Voice mode
 (`[voice]`) is stable and opt-in: it MUST NOT be clamped, and defaults to
@@ -43,18 +46,20 @@ PR/issue viewing MUST remain available in both channels, and the `[[agents]]`
 launcher list (which includes the plain-shell entry) MUST NOT be cleared. In
 the `dev` channel the clamp MUST be a no-op and Observe stays available.
 
-SSH placements are stable. When a stable config has `[env.<name>] placement =
-"ssh"` and `host = "<alias>"` referencing an SSH `[host.<alias>]` table, the
-clamp SHALL copy that table's SSH connection settings into the env before
-dropping the managed host pool, so env resolution retains a non-empty target.
-
 #### Scenario: Stable clamps experimental toggles
 
-- **WHEN** a stable binary loads a config with `[llm_proxy] enabled = true`,
-  `[observe] enabled = true`, `[placement] enabled = true`, and
-  `[sandbox.remote] host = "box"`
-- **THEN** each of those master toggles reads back as off (`host` empty), and a
-  one-line status note reports which features were disabled
+- **WHEN** a stable binary loads a config with `[llm_proxy] enabled = true` and
+  `[observe] enabled = true`
+- **THEN** each of those master toggles reads back as off, and a one-line
+  status note reports which features were disabled
+
+#### Scenario: Stable keeps remote offload config
+
+- **WHEN** a stable binary loads a config with `[placement] enabled = true`,
+  `[sandbox.remote] host = "box"`, a `[host.<alias>]` table, and `[env.*]`
+  entries using `ssh`, `k8s` and any `provider` placement
+- **THEN** every one of those reads back unchanged and none of the remote,
+  providers or placement features is reported as disabled
 
 #### Scenario: Dev honours experimental toggles
 
@@ -93,10 +98,12 @@ disabled?".
 
 ### Requirement: Experimental CLI verbs are refused in the stable channel
 
-thegn SHALL refuse experimental non-interactive verbs (`proxy`, `agent`, `host`,
-`placement`, `kaneo`) in the stable channel with a clear error naming the
-feature and how to enable it (the dev build or `THEGN_CHANNEL=dev`), rather than
-silently doing nothing. In the `dev` channel those verbs MUST run normally.
+thegn SHALL refuse experimental non-interactive verbs (`proxy`, `agent`,
+`kaneo`) in the stable channel with a clear error naming the feature and how to
+enable it (the dev build or `THEGN_CHANNEL=dev`), rather than silently doing
+nothing. In the `dev` channel those verbs MUST run normally. Verbs gated on a
+graduated feature — `host`, `placement`, `serve --iroh-direct` and
+`pair direct` (remote offload, THE-2633) — MUST run in both channels.
 
 #### Scenario: A gated verb in the stable build
 
@@ -108,7 +115,7 @@ silently doing nothing. In the `dev` channel those verbs MUST run normally.
 
 `thegn job` and `thegn fleet list|cost|inspect` SHALL NOT be refused in the
 stable channel; `thegn fleet` SHALL read only Sprites and Vercel environments
-there. `thegn host` and `thegn placement` SHALL remain refused. The "New
+there. `thegn host` and `thegn placement` SHALL NOT be refused either. The "New
 environment…" wizard SHALL offer only the kinds the current channel allows:
 `local`, `ssh`, `sprites` and `vercel` on stable (SSH added by `ship-ssh-clientserver-on-stable`).
 

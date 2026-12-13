@@ -95,8 +95,13 @@ impl fmt::Display for Refusal {
         match self {
             Refusal::EmptyCommand => f.write_str("command is empty"),
             Refusal::BadCwd(p) => write!(f, "cwd `{p}` must be workspace-relative (no `..`)"),
-            Refusal::BadOutput(p) => write!(f, "output `{p}` must be workspace-relative (no `..`)"),
-            Refusal::ZeroDeadline => f.write_str("deadline must be greater than zero"),
+            Refusal::BadOutput(p) => write!(
+                f,
+                "output `{p}` must be a workspace-relative path below the root (no `..`)"
+            ),
+            Refusal::ZeroDeadline => {
+                f.write_str("deadline, ready window and lease must be greater than zero")
+            }
             Refusal::NoPorts => f.write_str("a service must declare at least one port"),
             Refusal::InvalidPort(port) => {
                 write!(f, "service port {port} must be between 1 and 65535")
@@ -144,6 +149,14 @@ fn relative_ok(p: &str) -> bool {
             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
+/// True when `p` has no `Normal` component, i.e. it canonicalises to the
+/// workspace root itself.
+fn names_workspace_root(p: &str) -> bool {
+    !Path::new(p)
+        .components()
+        .any(|c| matches!(c, Component::Normal(_)))
+}
+
 fn validate(spec: &CommandSpec) -> Result<(), Refusal> {
     match &spec.shape {
         Shape::Argv(a) if a.is_empty() || a[0].trim().is_empty() => {
@@ -155,7 +168,13 @@ fn validate(spec: &CommandSpec) -> Result<(), Refusal> {
     if !spec.cwd.is_empty() && !relative_ok(&spec.cwd) {
         return Err(Refusal::BadCwd(spec.cwd.clone()));
     }
-    if let Some(o) = spec.outputs.iter().find(|o| !relative_ok(o)) {
+    // An output whose canonical form is empty (`""`, `"."`, `"./"`) names the
+    // whole workspace root, which is never a declared artifact.
+    if let Some(o) = spec
+        .outputs
+        .iter()
+        .find(|o| !relative_ok(o) || names_workspace_root(o))
+    {
         return Err(Refusal::BadOutput(o.clone()));
     }
     Ok(())
@@ -281,18 +300,21 @@ pub fn admit_service(
     if let Some(port) = ports.iter().find(|port| **port == 0) {
         return Err(Refusal::InvalidPort(*port));
     }
+    // A zero readiness window or lease would expire on admission; refuse it
+    // like `admit_command` refuses a zero deadline rather than clamping up.
+    if ready_secs == Some(0) || ttl_secs == Some(0) {
+        return Err(Refusal::ZeroDeadline);
+    }
     if !caps.live_leasing {
         return Err(Refusal::Unsupported(
             "start_service (live environment leasing)",
         ));
     }
     let lifetime = Lifetime::Service {
-        ready_secs: ready_secs
-            .unwrap_or(DEFAULT_READY_SECS)
-            .clamp(1, MAX_READY_SECS),
+        ready_secs: ready_secs.unwrap_or(DEFAULT_READY_SECS).min(MAX_READY_SECS),
         ttl_secs: ttl_secs
             .unwrap_or(DEFAULT_SERVICE_TTL_SECS)
-            .clamp(1, MAX_SERVICE_TTL_SECS),
+            .min(MAX_SERVICE_TTL_SECS),
     };
     Ok(Receipt {
         key: receipt_key(spec, lifetime, ports),
@@ -563,6 +585,45 @@ mod tests {
             admit_service(Source::Mcp, &shell("x"), &[0], None, None, live),
             Err(Refusal::InvalidPort(0))
         );
+    }
+
+    #[test]
+    fn zero_service_ready_window_or_ttl_is_refused_not_clamped() {
+        let live = Caps {
+            live_leasing: true,
+            ..Caps::default()
+        };
+        for (ready, ttl) in [(Some(0), None), (None, Some(0)), (Some(0), Some(0))] {
+            assert_eq!(
+                admit_service(Source::Mcp, &shell("x"), &[8080], ready, ttl, live),
+                Err(Refusal::ZeroDeadline),
+                "ready={ready:?} ttl={ttl:?}"
+            );
+        }
+        let r = admit_service(Source::Mcp, &shell("x"), &[8080], Some(1), Some(1), live).unwrap();
+        assert_eq!(
+            r.lifetime,
+            Lifetime::Service {
+                ready_secs: 1,
+                ttl_secs: 1
+            }
+        );
+    }
+
+    #[test]
+    fn output_naming_the_workspace_root_is_refused() {
+        for root in ["", ".", "./", "./."] {
+            let mut s = shell("ls");
+            s.outputs = vec![root.into()];
+            assert_eq!(
+                admit_command(Source::Mcp, &s, None, Caps::default()),
+                Err(Refusal::BadOutput(root.into())),
+                "{root:?}"
+            );
+        }
+        let mut s = shell("ls");
+        s.outputs = vec!["./target/out".into(), "dist".into()];
+        assert!(admit_command(Source::Mcp, &s, None, Caps::default()).is_ok());
     }
 
     #[test]
