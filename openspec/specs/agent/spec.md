@@ -282,7 +282,19 @@ When a headless command template uses `{prompt_file}`, the runner SHALL write
 the prompt to an owner-only file and SHALL NOT add its contents to the rendered
 command or task-prompt environment variables. The path remains part of the
 rendered command. The runner SHALL remove the file when the run ends and sweep
-stale prompt files when preparing the directory for a later run.
+stale prompt files when preparing the directory for a later run. A
+daemon-owned session launched with `{prompt_file}` SHALL hold its file for the
+session's whole life and remove it when the session ends; the stale-file sweep
+SHALL NOT remove a prompt file whose run or session is still alive, however
+old it is.
+
+#### Scenario: A long-lived daemon session keeps its prompt file
+
+- **WHEN** a daemon-owned `{prompt_file}` session is still running after its
+  prompt file has passed the stale-file age
+- **AND** a later agent run prepares the same worktree's prompt directory
+- **THEN** the session's prompt file is kept, and is removed when the session
+  ends
 
 #### Scenario: A sibling pane reads a prompt-file launch through procfs
 

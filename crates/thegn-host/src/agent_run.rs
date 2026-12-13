@@ -198,14 +198,21 @@ pub(crate) fn prompt_file_dir(
     Ok(directory)
 }
 
-/// An owner-only prompt file, removed on drop unless [`PromptFile::persist`]
-/// hands it to a longer-lived owner (a daemon session).
+/// An owner-only prompt file, removed on drop. Whoever holds it (a queue run,
+/// or a daemon session for its whole life) owns the file's lifetime.
+///
+/// While held it keeps a shared advisory lock on the file, so the age sweep in
+/// any process ([`sweep_stale_prompt_files`]) leaves a live file alone however
+/// old it is. The lock dies with the holder, so a crash-left file is swept.
 #[cfg(unix)]
+#[derive(Debug)]
 pub(crate) struct PromptFile {
     directory: thegn_core::fsperm::PrivateDir,
     name: String,
     path: std::path::PathBuf,
-    armed: bool,
+    /// The open handle carrying the shared lock; `None` where the filesystem
+    /// refused the lock (the sweep then falls back to age alone).
+    _lease: Option<std::fs::File>,
 }
 
 #[cfg(unix)]
@@ -213,22 +220,11 @@ impl PromptFile {
     pub(crate) fn path(&self) -> &std::path::Path {
         &self.path
     }
-
-    /// Disarm the drop-time removal and return the path. The file then lives
-    /// until [`sweep_stale_prompt_files`] removes it once it is older than
-    /// `bounded::MAX_TIMEOUT` (on the next prepare in the same worktree).
-    pub(crate) fn persist(mut self) -> std::path::PathBuf {
-        self.armed = false;
-        std::mem::take(&mut self.path)
-    }
 }
 
 #[cfg(unix)]
 impl Drop for PromptFile {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
         if let Err(error) = self.directory.remove_file(&self.name) {
             tracing::debug!(%error, "unable to remove prompt file");
         }
@@ -238,6 +234,7 @@ impl Drop for PromptFile {
 /// Non-unix hosts cannot hold a prompt file: the type is uninhabited so the
 /// daemon path compiles and [`write_session_prompt_file`] refuses instead.
 #[cfg(not(unix))]
+#[derive(Debug)]
 pub(crate) struct PromptFile {
     never: std::convert::Infallible,
 }
@@ -247,17 +244,13 @@ impl PromptFile {
     pub(crate) fn path(&self) -> &std::path::Path {
         match self.never {}
     }
-
-    pub(crate) fn persist(self) -> std::path::PathBuf {
-        match self.never {}
-    }
 }
 
 /// Write `prompt` to an owner-only prompt file under the local worktree's git
 /// dir for a daemon-owned session. The caller has already checked that the
-/// worktree's placement is local. The returned file is still armed: the caller
-/// [`PromptFile::persist`]s it once the launch is committed, so a refused
-/// launch leaves nothing behind.
+/// worktree's placement is local. The caller hands the returned file to the
+/// session it launches, which removes it when the session ends; a refused
+/// launch drops it, so nothing is left behind.
 #[cfg(unix)]
 pub(crate) fn write_session_prompt_file(
     worktree: &str,
@@ -281,7 +274,9 @@ pub(crate) fn write_session_prompt_file(
 
 /// Sweep crash-left prompt files older than `bounded::MAX_TIMEOUT`, the longest
 /// permitted agent deadline. Only regular `prompt-*` files are touched; links
-/// and other names are left alone. This runs in the agent worker, off the UI loop.
+/// and other names are left alone, and so is a file whose [`PromptFile`] is
+/// still held (its shared lock refuses the sweep's exclusive one): a daemon
+/// session can outlive any deadline. This runs in the agent worker, off the UI loop.
 #[cfg(unix)]
 pub(crate) fn sweep_stale_prompt_files(
     directory: &thegn_core::fsperm::PrivateDir,
@@ -311,10 +306,16 @@ pub(crate) fn sweep_stale_prompt_files(
         let result = (|| {
             let file = directory.open_regular_nofollow(name)?;
             let modified = file.metadata()?.modified()?;
-            if now.duration_since(modified).is_ok_and(|age| age >= max_age) {
-                directory.remove_file(name)
-            } else {
-                Ok(false)
+            if !now.duration_since(modified).is_ok_and(|age| age >= max_age) {
+                return Ok(false);
+            }
+            match file.try_lock() {
+                // No holder: crash-left. The lock is released when `file` drops.
+                Ok(()) => directory.remove_file(name),
+                // A live holder (a running session) still owns it.
+                Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+                // No lock support here: age is all there is to go on.
+                Err(std::fs::TryLockError::Error(_)) => directory.remove_file(name),
             }
         })();
         match result {
@@ -347,11 +348,25 @@ pub(crate) fn write_prompt_file(
                 directory.path().display()
             )
         })?;
+    // The lease: a separate open file description with a shared lock, so the
+    // sweep's exclusive `try_lock` on its own handle fails while this lives,
+    // even in the same process.
+    let lease = directory
+        .open_regular_nofollow(&name)
+        .and_then(|file| file.try_lock_shared().map(|()| file).map_err(Into::into));
+    let lease = match lease {
+        Ok(file) => Some(file),
+        Err(error) => {
+            // best-effort: without the lock the sweep falls back to age alone.
+            tracing::debug!(target: "thegn::agent", %error, "unable to lock prompt file");
+            None
+        }
+    };
     Ok(PromptFile {
         directory,
         name,
         path,
-        armed: true,
+        _lease: lease,
     })
 }
 
@@ -1349,7 +1364,11 @@ pub(crate) fn run_command_bounded(
     #[cfg(unix)]
     {
         let run = bounded::run_bounded(cmd, bounded::effective_timeout(timeout_secs), cancel);
-        match bounded::verdict(&run.outcome, true) {
+        // Not sandboxed in the exit-code sense: no container engine sits in
+        // front of this command (the headless Lead's bwrap/seatbelt wrapper
+        // reports its own setup failures as exit 1), so an exit 125 is the
+        // command's own and must not read as a sandbox-engine refusal.
+        match bounded::verdict(&run.outcome, false) {
             AgentRunVerdict::Exited(Some(0)) => Ok(()),
             other => {
                 let tail = &run.stderr.bytes[run.stderr.bytes.len().saturating_sub(2048)..];
@@ -3095,23 +3114,73 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn persist_disarms_the_prompt_file_drop() {
+    fn prompt_file_lives_exactly_as_long_as_its_holder() {
         let worktree = tempfile::tempdir().unwrap();
         std::fs::create_dir(worktree.path().join(".git")).unwrap();
         let directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
-        let file = write_prompt_file(directory, "KEPT-PROMPT").unwrap();
-        let expected = file.path().to_path_buf();
-        let path = file.persist();
-        assert_eq!(path, expected);
-        assert_eq!(std::fs::read(&path).unwrap(), b"KEPT-PROMPT");
+        let file = write_prompt_file(directory, "HELD-PROMPT").unwrap();
+        let path = file.path().to_path_buf();
+        assert_eq!(std::fs::read(&path).unwrap(), b"HELD-PROMPT");
+        drop(file);
+        assert!(!path.exists(), "dropping the holder removes the file");
+    }
 
-        // An armed file still removes itself on drop.
+    /// THE-3302: a daemon session holds its prompt file for its whole life,
+    /// which can exceed `bounded::MAX_TIMEOUT`; the age sweep must not remove
+    /// it while it is held, and must once the holder is gone (crash-left).
+    #[cfg(unix)]
+    #[test]
+    fn prompt_file_sweep_keeps_an_aged_file_whose_holder_is_alive() {
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::create_dir(worktree.path().join(".git")).unwrap();
+        let held = write_session_prompt_file(worktree.path().to_str().unwrap(), "LIVE").unwrap();
+        let path = held.path().to_path_buf();
+        let aged = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
+
+        // The next prepare in the same worktree sweeps; the live file stays.
         let directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
-        let armed = write_prompt_file(directory, "DROPPED-PROMPT").unwrap();
-        let armed_path = armed.path().to_path_buf();
-        drop(armed);
-        assert!(!armed_path.exists());
-        assert!(path.exists(), "the persisted file outlives its guard");
+        assert!(
+            path.exists(),
+            "a held prompt file must survive the age sweep"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"LIVE");
+
+        // The holder vanishes without its drop (a crashed daemon): the lock
+        // dies with the handle, and the aged file is swept again.
+        let mut held = held;
+        drop(held._lease.take());
+        std::mem::forget(held);
+        let removed = sweep_stale_prompt_files(
+            &directory,
+            std::time::SystemTime::now(),
+            bounded::MAX_TIMEOUT,
+        );
+        assert_eq!(removed, 1);
+        assert!(!path.exists());
+    }
+
+    /// THE-3302: `run_command_bounded` runs a plain host command (a headless
+    /// Lead turn), with no container engine in front of it, so an exit 125 is
+    /// the command's own exit, never "sandbox engine refused".
+    #[cfg(unix)]
+    #[test]
+    fn run_command_bounded_reports_exit_125_as_the_commands_own() {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "exit 125"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            run_command_bounded(&mut cmd, 30, &cancel),
+            Err("exited 125".to_string())
+        );
     }
 
     #[test]

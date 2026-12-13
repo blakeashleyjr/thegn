@@ -2276,6 +2276,12 @@ impl DaemonService {
                     None,
                 ),
             };
+            // The `{prompt_file}` (if any) rides to the session, which holds it
+            // for its whole life (THE-3302).
+            let (resolved, prompt_file) = match resolved {
+                Some(r) => (Some(r.spec), r.prompt_file),
+                None => (None, None),
+            };
             // A Lead worker must actually have entered a sandbox: judged on
             // the resolved launch (its argv-reconciled backend), never on the
             // configured intent. Nothing has been spawned yet.
@@ -2407,6 +2413,7 @@ impl DaemonService {
                     recipe,
                     forked_from: None,
                     handoff: None,
+                    prompt_file,
                 },
             )
             .await
@@ -6320,6 +6327,7 @@ mod tests {
                 recipe: None,
                 forked_from: None,
                 handoff: None,
+                prompt_file: None,
             },
         )
         .await
@@ -12931,6 +12939,7 @@ mod tests {
                 recipe: None,
                 forked_from: None,
                 handoff: None,
+                prompt_file: None,
             },
         );
         let child_pid_file = temp.path().join("c.pid");
