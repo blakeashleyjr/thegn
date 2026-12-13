@@ -17,7 +17,7 @@ pub use selected::{
     SelectedFailure, SelectedJobResult, SelectedRunner, selected_job_readback, submit_selected,
 };
 mod validation;
-pub use validation::{byte_quantity, duration_ms};
+pub use validation::{MAX_SHARDS, MAX_TIMEOUT_MS, byte_quantity, duration_ms};
 
 type Env = BTreeMap<String, String>;
 

@@ -14,6 +14,11 @@ The submission parser SHALL validate the version, reject unknown execution field
 - **WHEN** a job names an unknown execution field or supplies both a script and an argv vector for one step
 - **THEN** submission fails before placement
 
+#### Scenario: Out-of-policy limits and degenerate paths
+
+- **WHEN** a job asks for a run or step timeout above 168 hours or more than 1024 shards, names a guest path that is blank, padded with whitespace or contains a blank, `.` or `..` component, or gives a cache restore key containing a `${` expression
+- **THEN** submission fails before placement
+
 ### Requirement: Canonical snapshot identity
 
 The CAS library SHALL encode REAPI Directory objects with entries sorted within each kind, unique names across kinds, and SHA-256 digests including byte size.
