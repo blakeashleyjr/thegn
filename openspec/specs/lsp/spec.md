@@ -279,6 +279,17 @@ LSP and bridge readers SHALL use bounded header, body, buffer and dispatch work 
 - **WHEN** the decoder rejects malformed framing
 - **THEN** LSP and bridge clients SHALL close their reader and release existing pending request waiters, and the bridge agent SHALL stop accepting following requests
 
+#### Scenario: Over-budget or unparseable message
+
+- **WHEN** a framed body is within the framing cap but exceeds the JSON bounds
+- **THEN** the client SHALL recover only its top-level envelope with a linear scan: a server-to-client request (top-level `method` plus a complete integer or recoverable string `id`) SHALL be offered a JSON-RPC `-32600` error reply; a response SHALL fail only the pending request whose `id` is exactly that integer (a fractional, exponent, or malformed `id` matches none)
+- **AND** the reply SHALL be serialized within the 64 MiB outbound body cap and admitted only when the bounded writer queue (64 messages, 64 MiB total queued body bytes) has capacity; when admission fails, the reply may be dropped and the stream remains open
+
+#### Scenario: Poisoned request table
+
+- **WHEN** the pending request table's lock has been poisoned by a panicking holder
+- **THEN** the reader and writer SHALL keep using the table, so a closed stream still latches closed and releases every waiter
+
 ### Requirement: File URI conversion preserves platform path identity
 
 LSP OS-path identities SHALL use typed file-URL conversion. Conversion SHALL
@@ -303,6 +314,13 @@ text SHALL occur only when projecting into string-based UI models.
   absolute Unix file URI containing a percent-encoded non-UTF-8 filename byte
 - **THEN** the service location and diagnostic publication retain the decoded
   OS path bytes, even when a later UI projection needs display text
+
+#### Scenario: Lost publication for a non-UTF-8 document
+
+- **WHEN** a diagnostics publication for a file URI containing a
+  percent-encoded non-UTF-8 filename byte exceeds the JSON bounds
+- **THEN** the loss is marked for that decoded OS path, superseding its pending
+  publication, rather than for the whole stream
 
 #### Scenario: Platform file URI handling
 
