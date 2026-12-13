@@ -34,9 +34,13 @@ hook-veto override and offline remote branch resolution for this compatibility
 period. A provider-confirmed not-found sandbox MAY be removed under `--yes` and
 MUST be reported as already gone. A `wt rm` short-name target that matches a
 local worktree's `{branch_prefix}{target}` branch MUST resolve without live
-reads of remote rows; that local match takes precedence over a remote row whose
-live branch is literally `target`, while among local rows an exact branch match
-still wins over a prefixed one.
+reads of remote rows; in ordinary mode that local match takes precedence over
+a remote row whose live branch is literally `target`, while among local rows
+an exact branch match still wins over a prefixed one. With `--force` or
+`--yes --discard-sandbox`, an offline remote row recorded with the exact branch
+name MUST retain legacy exact-match precedence over a local prefixed match.
+An explicitly supplied `--repos` filter for `wt new --program` MUST contain at
+least one non-empty member name; an empty filter is a public usage refusal.
 
 #### Scenario: Headless creation
 
@@ -94,11 +98,25 @@ still wins over a prefixed one.
 - **THEN** it resolves that local worktree without reading any remote row's
   live branch, so an unreachable host cannot stall the removal
 
+#### Scenario: Offline force retains exact remote precedence
+
+- **WHEN** `wt rm fix-one --force` or `wt rm fix-one --yes --discard-sandbox`
+  sees a local `tg/fix-one` row and an offline remote row recorded as `fix-one`
+- **THEN** it resolves the recorded remote exact match before the local short
+  match without reading the remote branch live
+
+#### Scenario: Empty program repo filter is refused
+
+- **WHEN** `thegn wt new feature --program example-program --repos ""` or
+  `--repos ,` runs
+- **THEN** it exits non-zero with `--repos needs at least one member name`
+  before looking up the program or probing member repositories
+
 #### Scenario: Unknown remote branch is not reported as torn down early
 
 - **WHEN** `wt rm <remote path> --delete-branch` cannot learn the row's branch
-- **THEN** it warns that the branch will be kept before confirming, and reports
-  the sandbox torn down only after teardown succeeded
+- **THEN** it warns that the branch will be kept for the matched checkout path
+  before confirming, and leaves sandbox outcome reporting to the lifecycle
 
 ### Requirement: Worktree creation filing retries locks against the registered identity
 

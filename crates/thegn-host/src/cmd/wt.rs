@@ -1179,7 +1179,9 @@ fn parse_repos_filter(repos: Option<&str>) -> Result<Option<Vec<String>>> {
         .filter(|r| !r.is_empty())
         .collect();
     if names.is_empty() {
-        anyhow::bail!("--repos needs at least one member name");
+        return Err(crate::public_refusal(
+            "--repos needs at least one member name",
+        ));
     }
     Ok(Some(names))
 }
@@ -1208,6 +1210,7 @@ fn new_batched(
 ) -> Result<()> {
     use thegn_core::project::{self, MemberPlan};
     use thegn_core::store::ProjectStore;
+    let repos_filter = parse_repos_filter(repos.as_deref())?;
     let profile = profile
         .as_deref()
         .map(thegn_core::sandbox_pin::parse_pin)
@@ -1268,7 +1271,6 @@ fn new_batched(
         .map_err(|e| anyhow::anyhow!(e))?;
     let probes = member_branch_states(&members, &branch);
 
-    let repos_filter = parse_repos_filter(repos.as_deref())?;
     let (plan, unreadable) = plan_member_probes(&branch, &probes, repos_filter.as_deref());
 
     if let Some(name) = folder.as_deref() {
@@ -1691,6 +1693,17 @@ fn should_observe_remote_rows(force: bool, local_hit: bool) -> bool {
     !force && !local_hit
 }
 
+fn observe_remote_rows_if_needed<T>(
+    force: bool,
+    local_hit: bool,
+    rows: &[T],
+    mut observe: impl FnMut(&[T]),
+) {
+    if should_observe_remote_rows(force, local_hit) && !rows.is_empty() {
+        observe(rows);
+    }
+}
+
 /// Whether local rows already resolve `wt rm <target>`, so remote rows need no
 /// live read. A local live branch equal to `target` or to its prefixed short
 /// form (`fix-one` → `tg/fix-one`) both count: either is a match the user can
@@ -1717,6 +1730,85 @@ fn recorded_remote_branch_matches(
         || (force
             && live_branch.is_none()
             && (row.branch == target || row.branch == prefixed_target))
+}
+
+fn rm_row_exact_match(
+    row: &thegn_core::models::WorktreeRow,
+    target: &str,
+    prefixed_target: &str,
+    live_branch: &mut impl FnMut(&thegn_core::models::WorktreeRow) -> Option<String>,
+    is_remote: &mut impl FnMut(&thegn_core::models::WorktreeRow) -> bool,
+    legacy_force: bool,
+) -> bool {
+    recorded_remote_branch_matches(
+        row,
+        target,
+        prefixed_target,
+        live_branch(row).as_deref(),
+        legacy_force && is_remote(row),
+    )
+}
+
+fn resolve_rm_matches<'a>(
+    rows: &'a [thegn_core::models::WorktreeRow],
+    target: &str,
+    prefixed_target: &str,
+    mut live_branch: impl FnMut(&thegn_core::models::WorktreeRow) -> Option<String>,
+    mut is_remote: impl FnMut(&thegn_core::models::WorktreeRow) -> bool,
+    legacy_force: bool,
+) -> Vec<&'a thegn_core::models::WorktreeRow> {
+    if legacy_force {
+        let exact_matches: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                rm_row_exact_match(
+                    row,
+                    target,
+                    prefixed_target,
+                    &mut live_branch,
+                    &mut is_remote,
+                    legacy_force,
+                )
+            })
+            .collect();
+        if !exact_matches.is_empty() {
+            return exact_matches;
+        }
+    } else {
+        let local_exact: Vec<_> = rows
+            .iter()
+            .filter(|row| !is_remote(row) && live_branch(row).as_deref() == Some(target))
+            .collect();
+        if !local_exact.is_empty() {
+            return local_exact;
+        }
+        let local_prefixed: Vec<_> = rows
+            .iter()
+            .filter(|row| !is_remote(row) && live_branch(row).as_deref() == Some(prefixed_target))
+            .collect();
+        if !local_prefixed.is_empty() {
+            return local_prefixed;
+        }
+    }
+    let exact_matches: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            rm_row_exact_match(
+                row,
+                target,
+                prefixed_target,
+                &mut live_branch,
+                &mut is_remote,
+                legacy_force,
+            )
+        })
+        .collect();
+    if !exact_matches.is_empty() {
+        return exact_matches;
+    }
+    rows.iter()
+        .filter(|row| live_branch(row).as_deref() == Some(prefixed_target))
+        .collect()
 }
 
 /// `rm` with control over the stdout `removed <path>` line (`wt prune --json`
@@ -1807,47 +1899,34 @@ pub(super) fn rm_with(
         target,
         &worktree::human_base(target, cfg),
     );
-    if should_observe_remote_rows(legacy_force, local_hit) && !remote_rows.is_empty() {
+    observe_remote_rows_if_needed(legacy_force, local_hit, &remote_rows, |remote_rows| {
         observations.extend(crate::worktree_snapshot::observe_rows(
             &*crate::git_handle::get(),
-            &remote_rows,
+            remote_rows,
             crate::worktree_snapshot::RemoteRead::Live,
         ));
-    }
+    });
     let live_branch = |row: &thegn_core::models::WorktreeRow| {
         observations
             .get(&row.worktree)
             .and_then(|observation| observation.branch().map(str::to_owned))
     };
     let matches: Vec<_> = path_match.map(|row| vec![row]).unwrap_or_else(|| {
-        let prefixed_target = worktree::human_base(target, cfg);
-        let exact: Vec<_> = rows
-            .iter()
-            .filter(|row| {
-                recorded_remote_branch_matches(
-                    row,
-                    target,
-                    &prefixed_target,
-                    live_branch(row).as_deref(),
-                    legacy_force && is_remote(row),
-                )
-            })
-            .collect();
-        if !exact.is_empty() {
-            return exact;
-        }
         // `wt list` and the docs show the short name (`fix-one` for the branch
-        // `tg/fix-one`): accept `{branch_prefix}{target}` when no branch is
-        // literally `target`. Several hits still fall to the ambiguity error.
-        let prefixed = worktree::human_base(target, cfg);
-        rows.iter()
-            .filter(|row| live_branch(row).as_deref() == Some(prefixed.as_str()))
-            .collect()
+        // `tg/fix-one`). In ordinary mode a local exact or short match wins
+        // without remote reads. Legacy `--force` keeps its offline exception:
+        // recorded remote exact matches retain the historical exact-first pass.
+        let prefixed_target = worktree::human_base(target, cfg);
+        resolve_rm_matches(
+            &rows,
+            target,
+            &prefixed_target,
+            live_branch,
+            is_remote,
+            legacy_force,
+        )
     });
     // (path, live branch, repo root, the matched row's own tab, recorded branch)
-    // Set when `--delete-branch` was dropped because the remote row's branch is
-    // unknown; the teardown outcome is reported only once it has succeeded.
-    let mut branch_kept_unknown = false;
     let (path, branch, repo_root, row_tab, recorded_branch) = match matches.as_slice() {
         [w] => {
             let mut branch = live_branch(w);
@@ -1866,9 +1945,8 @@ pub(super) fn rm_with(
                     BranchChoice::Live(b) => branch = Some(b),
                     BranchChoice::Skip => {
                         if remote {
-                            msg::warn(&rm_unknown_branch_warning(&target_path));
+                            msg::warn(&rm_unknown_branch_warning(&w.worktree));
                             delete_branch = false;
-                            branch_kept_unknown = true;
                         } else {
                             anyhow::bail!(
                                 "cannot delete branch for {target_path}: Git did not provide a live branch"
@@ -2049,9 +2127,6 @@ pub(super) fn rm_with(
     // path so a renamed display group can't leave a resurrecting row behind.
     let _ = db.delete_tab_groups_for_worktree(&root_s, &path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
 
-    if branch_kept_unknown {
-        msg::warn(&rm_unknown_branch_kept_note(&path));
-    }
     if announce {
         outln!("{}", rm_success_line(&path, &message));
     }
@@ -2061,11 +2136,6 @@ pub(super) fn rm_with(
 /// Printed before confirmation and teardown, so it must not claim either ran.
 fn rm_unknown_branch_warning(path: &str) -> String {
     format!("branch unknown for {path}; the branch will be kept")
-}
-
-/// Printed only after teardown succeeded.
-fn rm_unknown_branch_kept_note(path: &str) -> String {
-    format!("sandbox torn down for {path}; branch kept (unknown)")
 }
 
 fn require_rm_confirmation_tty(has_tty: bool, prompt: &str) -> Result<()> {
@@ -2198,6 +2268,37 @@ mod rm_tests {
     }
 
     #[test]
+    fn program_new_empty_repo_filters_return_public_usage_refusal_before_db_access() {
+        for repos in ["", ","] {
+            let error = run_with_config(
+                &Config::default(),
+                Action::New {
+                    name: Some("feature".to_string()),
+                    batch: None,
+                    repo: None,
+                    base: None,
+                    env: None,
+                    profile: None,
+                    program: Some("example-program".to_string()),
+                    repos: Some(repos.to_string()),
+                    from_issue: None,
+                    account: None,
+                    exact_branch: false,
+                    json: false,
+                    folder: None,
+                },
+                std::path::Path::new("/tmp/thegn.toml"),
+            )
+            .expect_err("command dispatch must refuse before opening the project DB");
+
+            assert_eq!(
+                crate::user_error_message(&error),
+                "--repos needs at least one member name"
+            );
+        }
+    }
+
+    #[test]
     fn wt_rm_no_tty_no_force_exits_nonzero() {
         let error = require_rm_confirmation_tty(false, "remove worktree /srv/work/feature?")
             .expect_err("wt rm without --force must refuse without a TTY");
@@ -2298,6 +2399,88 @@ mod rm_tests {
         ));
     }
 
+    fn rm_test_row(path: &str, branch: &str, remote: bool) -> thegn_core::models::WorktreeRow {
+        thegn_core::models::WorktreeRow {
+            worktree: path.into(),
+            branch: branch.into(),
+            agent: String::new(),
+            created_at: 0,
+            repo_root: "/tmp/repo".into(),
+            tab_name: String::new(),
+            session_name: String::new(),
+            location: if remote {
+                thegn_core::remote::GitLoc::remote_db_string("example-host", 22, false, path)
+            } else {
+                String::new()
+            },
+            position: 0,
+            sandbox_backend: None,
+            observed_backend: None,
+            folder_id: None,
+            env_name: None,
+            sandbox_profile: None,
+        }
+    }
+
+    #[test]
+    fn resolver_selects_local_short_match_over_remote_exact_and_skips_remote_reads() {
+        let local = rm_test_row("/tmp/local", "", false);
+        let remote = rm_test_row("/tmp/remote", "fix-one", true);
+        let rows = [local, remote];
+        let local_hit = local_rm_hit(
+            false,
+            [Some("tg/fix-one")].into_iter(),
+            "fix-one",
+            "tg/fix-one",
+        );
+        let mut remote_reads = 0;
+        let mut remote_observations = std::collections::HashMap::new();
+        observe_remote_rows_if_needed(false, local_hit, &["remote"], |_| {
+            remote_reads += 1;
+            remote_observations.insert("/tmp/remote", Some("fix-one"));
+        });
+        let selected = resolve_rm_matches(
+            &rows,
+            "fix-one",
+            "tg/fix-one",
+            |row| {
+                if row.worktree == "/tmp/local" {
+                    Some("tg/fix-one".to_string())
+                } else {
+                    remote_observations
+                        .get(row.worktree.as_str())
+                        .copied()
+                        .flatten()
+                        .map(str::to_string)
+                }
+            },
+            |row| !row.location.is_empty(),
+            false,
+        );
+
+        assert_eq!(remote_reads, 0);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].worktree, "/tmp/local");
+    }
+
+    #[test]
+    fn legacy_force_keeps_offline_remote_exact_precedence_over_local_short_match() {
+        let local = rm_test_row("/tmp/local", "", false);
+        let remote = rm_test_row("/tmp/remote", "fix-one", true);
+        let rows = [local, remote];
+        let selected = resolve_rm_matches(
+            &rows,
+            "fix-one",
+            "tg/fix-one",
+            |_| None,
+            |row| !row.location.is_empty(),
+            true,
+        );
+
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].worktree, "/tmp/remote");
+    }
+
     #[test]
     fn local_short_name_match_skips_remote_reads() {
         // `wt rm fix-one` matches local `tg/fix-one` via the branch_prefix
@@ -2329,15 +2512,17 @@ mod rm_tests {
     }
 
     #[test]
-    fn unknown_branch_warning_does_not_claim_teardown_before_it_runs() {
-        let before = rm_unknown_branch_warning("/srv/work/feature");
-        assert!(!before.contains("torn down"), "{before}");
-        assert!(before.contains("the branch will be kept"), "{before}");
-        let after = rm_unknown_branch_kept_note("/srv/work/feature");
-        assert!(
-            after.contains("torn down") && after.contains("branch kept"),
-            "{after}"
+    fn unknown_branch_warning_names_matched_path_and_leaves_sandbox_outcome_to_lifecycle() {
+        let warning = rm_unknown_branch_warning("/srv/work/feature");
+        assert_eq!(
+            warning,
+            "branch unknown for /srv/work/feature; the branch will be kept"
         );
+        assert!(!warning.contains("torn down"));
+        assert!(!warning.contains("sandbox"));
+        let success = rm_success_line("/srv/work/feature", "removed");
+        assert_eq!(success, "removed /srv/work/feature");
+        assert!(!success.contains("sandbox"));
     }
 
     #[test]
