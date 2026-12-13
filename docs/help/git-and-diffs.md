@@ -223,7 +223,8 @@ flags regardless of this setting. Provide `difft` on PATH or via
 `[managed_tools.difft] path`; `thegn doctor` shows which one resolved. Its
 **Source-control workflow posture** section also reports the git version against
 the merge-queue fold's floor, jj colocation, and custom merge drivers, which
-folds refuse to run.
+folds refuse to run. The driver probe has a three-second deadline; when its
+output exceeds the cap, doctor reports the probe as incomplete.
 
 ## Coexisting with jujutsu
 
