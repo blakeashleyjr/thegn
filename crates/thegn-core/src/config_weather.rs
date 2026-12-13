@@ -83,8 +83,9 @@ impl Default for WeatherConfig {
             enabled: false,
             // NOT `WeatherProviderKind::default()` — see the type's doc. A
             // *missing* `provider` key is filled from here (⇒ the sane keyless
-            // default), while a present-but-invalid one falls back to the
-            // enum's default (⇒ `none` ⇒ inert).
+            // default), while an unknown value falls back to the enum's default
+            // (⇒ `none` ⇒ inert). Reserved values are retained and kept inert
+            // by the runtime guard.
             provider: WeatherProviderKind::WttrIn,
             location: String::new(),
             units: WeatherUnits::Auto,
@@ -158,11 +159,11 @@ config_enum! {
     /// **The enum default is `None` while [`WeatherConfig`]'s field default is
     /// `WttrIn`, deliberately.** `#[serde(default)]` on the container fills a
     /// *missing* `provider` key from `WeatherConfig::default()` (⇒ `wttr_in`,
-    /// the sane keyless default), whereas a *present-but-invalid or reserved*
-    /// value goes through this enum's infallible `Deserialize`, which warns and
-    /// yields the **enum** default (⇒ `none` ⇒ inert). Without the split,
-    /// writing `provider = "open_meteo"` would warn and then silently produce
-    /// unexpected egress to wttr.in — a provider the user did not choose.
+    /// the sane keyless default), whereas an unknown value warns and yields the
+    /// **enum** default (⇒ `none` ⇒ inert). Reserved values are retained with a
+    /// warning and `poll_secs` keeps them inert. The distinct defaults ensure
+    /// an omitted provider selects `wttr_in`, while unknown and reserved values
+    /// stay inert instead of causing unrequested egress.
     pub enum WeatherProviderKind : "weather provider" {
         None           = "none",
         WttrIn         = "wttr_in" | "wttr",

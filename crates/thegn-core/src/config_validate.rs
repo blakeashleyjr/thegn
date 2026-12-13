@@ -1808,7 +1808,7 @@ fn value_matches_type(value: &serde_json::Value, expected: &str) -> bool {
 /// values then aliases, and reproduce its exact error message on a miss.
 fn check_enum(obj: &SchemaObject, marker: &serde_json::Value, raw: &str) -> Result<(), String> {
     let norm = raw.trim().to_ascii_lowercase();
-    // Reserved spellings are accepted by the lenient loader (warn + default)
+    // Reserved spellings are accepted by the lenient loader (warn + keep)
     // but are a strict-validation error: the value names a provider this
     // build does not implement, and silently defaulting is not what the user
     // asked for.
@@ -2687,9 +2687,8 @@ template = "image:registry.example/dev:1"
             ("[search]\nstructural = \"gritql\"\n", true),
             ("[search]\nstructural = \"ast-grep\"\n", false),
             ("[search]\nstructural = \"none\"\n", false),
-            // A reserved kind lenient-loads as the default `command` kind, so
-            // the fixture carries an argv: the reserved error must be the
-            // only (and first) one.
+            // The fixture carries an argv so the reserved error is the only
+            // (and first) one whichever way the lenient load lands.
             (
                 "[[inbox.accounts]]\nname = \"m\"\nkind = \"gmail\"\ncommand = [\"feed\"]\n",
                 true,

@@ -267,7 +267,7 @@ pub fn host_snapshots(cfg: &Config, db: &Db) -> Vec<HostSnapshot> {
                     .collect(),
                 ..HostSnapshot::default()
             };
-            snap.job_runner = snap.envs.contains(&cfg.jobs.runner);
+            snap.job_runner = snap.envs.iter().any(|e| e == cfg.jobs.runner.trim());
             if let Some(HostState::Failed(f)) = row.map(|r| &r.state) {
                 snap.error = crate::host_flow::failure_reason(f);
                 snap.retryable = f.retryable;
@@ -529,6 +529,25 @@ mod tests {
         assert!(s.consent.contains("will ask"), "{}", s.consent);
         // No [host.*] entries ⇒ no snapshots (and no DB reads worth making).
         assert!(host_snapshots(&Config::default(), &db).is_empty());
+    }
+
+    #[test]
+    fn job_runner_indicator_trims_the_configured_runner() {
+        // `[jobs] runner = " sp "` passes validation and resolves (both
+        // trim), so the host UI indicator must trim too.
+        let mut cfg = cfg_with_host("box");
+        cfg.env.insert(
+            "sp".into(),
+            thegn_core::config::EnvConfig {
+                host: "box".into(),
+                ..Default::default()
+            },
+        );
+        cfg.jobs.runner = " sp ".into();
+        let db = Db::open_memory().unwrap();
+        let s = &host_snapshots(&cfg, &db)[0];
+        assert_eq!(s.envs, vec!["sp".to_string()]);
+        assert!(s.job_runner, "trimmed runner should mark the host");
     }
 
     #[test]

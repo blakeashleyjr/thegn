@@ -5084,7 +5084,7 @@ fn post_process_pure_resets_calendar_row_formats_without_warning() {
 mod coverage;
 
 #[test]
-fn config_enum_reserved_marker_emits_kind_and_lenient_default() {
+fn config_enum_reserved_marker_emits_kind_and_lenient_keeps_reserved() {
     use crate::config_ci::CiProviderKind;
     use crate::seam::Kind;
     assert_eq!(CiProviderKind::ALL.len(), 8);
@@ -5107,9 +5107,13 @@ fn config_enum_reserved_marker_emits_kind_and_lenient_default() {
     // Strict parse rejects by name…
     let e = CiProviderKind::from_str_validated("jenkins").unwrap_err();
     assert!(e.contains("\"jenkins\" is reserved"), "{e}");
-    // …but the lenient loader warns and takes the default so a launch is
-    // never blocked by a forward-compatible config.
+    // …but the lenient loader warns and keeps the reserved kind, so a launch
+    // is never blocked and runtime `is_reserved()` guards can diagnose or
+    // skip it (THE-3351: it used to silently become the default kind).
     let cfg: Config = toml::from_str("[ci]\nprovider = \"jenkins\"\n").unwrap();
+    assert_eq!(cfg.ci.provider, CiProviderKind::Jenkins);
+    // Only an unknown spelling falls back to the default.
+    let cfg: Config = toml::from_str("[ci]\nprovider = \"no-such-ci\"\n").unwrap();
     assert_eq!(cfg.ci.provider, CiProviderKind::Auto);
     // Serialization of an implemented kind is unchanged.
     assert_eq!(CiProviderKind::Gitlab.as_str(), "gitlab");

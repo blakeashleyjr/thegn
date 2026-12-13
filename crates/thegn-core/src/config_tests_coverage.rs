@@ -336,10 +336,12 @@ fn load_capturing(body: &str) -> (Config, Vec<String>) {
 }
 
 #[test]
-fn smol_config_value_warns_reserved_and_resolves_auto() {
+fn smol_config_value_warns_reserved_and_is_retained() {
     for spelling in ["smol", "smolmachines"] {
         let (cfg, warnings) = load_capturing(&format!("[sandbox]\nbackend = \"{spelling}\"\n"));
-        assert_eq!(cfg.sandbox.backend, SandboxBackend::Auto, "{spelling}");
+        // Kept (not defaulted) so backend resolution can name it as reserved
+        // and fall through the chain (THE-3351).
+        assert_eq!(cfg.sandbox.backend, SandboxBackend::Smol, "{spelling}");
         assert!(
             warnings
                 .iter()
@@ -353,7 +355,11 @@ fn smol_config_value_warns_reserved_and_resolves_auto() {
 fn appcontainer_config_value_warns_reserved() {
     for spelling in ["appcontainer", "winappcontainer"] {
         let (cfg, warnings) = load_capturing(&format!("[sandbox]\nbackend = \"{spelling}\"\n"));
-        assert_eq!(cfg.sandbox.backend, SandboxBackend::Auto, "{spelling}");
+        assert_eq!(
+            cfg.sandbox.backend,
+            SandboxBackend::WinAppContainer,
+            "{spelling}"
+        );
         assert!(
             warnings
                 .iter()
@@ -2224,8 +2230,15 @@ fn filter_front_is_reserved_and_strict_rejects() {
 
 #[test]
 fn filter_front_lenient_load_behaves_as_tunnel() {
+    // The reserved value survives the lenient load (THE-3351)…
     let cfg: Config = toml::from_str("[sandbox.vpn]\ndns = \"filter-front\"\n").unwrap();
-    assert_eq!(cfg.sandbox.vpn.dns, VpnDnsMode::Tunnel);
+    assert_eq!(cfg.sandbox.vpn.dns, VpnDnsMode::FilterFront);
+    // …but the runtime spec treats it as `tunnel`.
+    let mut vpn = cfg.sandbox.vpn.clone();
+    vpn.provider = crate::config_vpn::VpnProviderKind::Tailscale;
+    let spec = crate::sandbox::build_vpn_spec(&vpn, "c", crate::config::SandboxProfile::Hardened)
+        .expect("enabled vpn yields a spec");
+    assert_eq!(spec.dns_mode, VpnDnsMode::Tunnel);
 }
 
 #[test]
