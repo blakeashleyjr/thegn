@@ -575,6 +575,19 @@ impl PaletteSession {
         } else if let Some(source) = mode.source() {
             self.palette.set_source_query(source, inner.to_string());
             self.searching = false;
+        } else if inner.is_empty()
+            && matches!(
+                mode,
+                PaletteMode::Files | PaletteMode::Content | PaletteMode::Symbols
+            )
+        {
+            // `kick_palette_search` spawns no worker for an empty query in these
+            // modes, so nothing would ever clear the spinner, and the previous
+            // query's rows would stay on screen (and selectable).
+            self.async_results.content.clear();
+            self.async_results.content_done = true;
+            self.async_results.symbols.clear();
+            self.searching = false;
         }
         (mode, inner.to_string())
     }
@@ -770,6 +783,7 @@ impl PaletteSession {
                 } if g == sg => {
                     self.async_results.content.extend(matches);
                     if done {
+                        self.async_results.content_done = true;
                         self.searching = false;
                     }
                     dirty = true;
@@ -799,6 +813,17 @@ impl PaletteSession {
             }
         }
         dirty
+    }
+
+    /// Whether the prompt has no query text beyond the mode prefix. Only the
+    /// one leading prefix character is stripped, so `///` (Content mode,
+    /// query `//`) is not mistaken for an empty prompt.
+    fn query_is_empty(&self) -> bool {
+        if self.mode == PaletteMode::All {
+            self.raw_query.is_empty()
+        } else {
+            PaletteMode::parse(&self.raw_query).1.is_empty()
+        }
     }
 
     /// Draw the palette layer. Two-line rows for content/symbol/file matches.
@@ -879,10 +904,7 @@ impl PaletteSession {
         // (see `crate::caret`). Marking an existing cell as the caret claims it
         // without changing the layout: the placeholder's first cell when empty,
         // otherwise a trailing space that lands where padding already was.
-        if display_query
-            .trim_start_matches(self.mode.prefix())
-            .is_empty()
-        {
+        if self.query_is_empty() {
             prompt.push(seg(Tok::Slot(S::Ghost3), "type to search…").into_caret());
         } else {
             prompt.push(seg(Tok::Slot(S::Text), display_query));
@@ -1592,29 +1614,21 @@ pub fn spawn_git_search(
         if let Ok(out) = thegn_core::util::git_cmd(&root)
             .args([
                 "for-each-ref",
-                "--format=%(refname:short) %(objecttype)",
-                "refs/",
+                "--format=%(refname)",
+                "refs/heads/",
+                "refs/remotes/",
+                "refs/tags/",
             ])
             .output()
         {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let mut parts = line.splitn(2, ' ');
-                let name = parts.next().unwrap_or("").trim();
-                let kind_s = parts.next().unwrap_or("").trim();
-                if name.is_empty() {
+                let Some((kind, name)) = classify_ref(line.trim()) else {
                     continue;
-                }
+                };
                 let name_lower = name.to_ascii_lowercase();
                 if !q_lower.is_empty() && !name_lower.contains(&q_lower) {
                     continue;
                 }
-                let kind = if kind_s == "tag" {
-                    GitRefKind::Tag
-                } else if name.starts_with("origin/") || name.contains('/') {
-                    GitRefKind::RemoteBranch
-                } else {
-                    GitRefKind::Branch
-                };
                 matches.push(GitRefMatch {
                     kind,
                     name: name.to_string(),
@@ -1673,6 +1687,24 @@ pub fn spawn_git_search(
         let _ = tx.send(AsyncSearchResult::GitMatches { sg, matches }); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
     });
+}
+
+/// Classify a full ref name (`refs/heads/…`, `refs/remotes/…`, `refs/tags/…`)
+/// by its namespace and return the short name. Lightweight tags point straight
+/// at a commit, so the object type cannot tell a tag from a branch; and local
+/// branches may contain `/`. Anything outside the three namespaces (e.g.
+/// `refs/stash`, listed separately) yields `None`.
+fn classify_ref(full: &str) -> Option<(GitRefKind, &str)> {
+    let (kind, name) = if let Some(n) = full.strip_prefix("refs/heads/") {
+        (GitRefKind::Branch, n)
+    } else if let Some(n) = full.strip_prefix("refs/remotes/") {
+        (GitRefKind::RemoteBranch, n)
+    } else if let Some(n) = full.strip_prefix("refs/tags/") {
+        (GitRefKind::Tag, n)
+    } else {
+        return None;
+    };
+    (!name.is_empty()).then_some((kind, name))
 }
 
 pub(crate) struct SymbolSearchContext {
@@ -3008,5 +3040,114 @@ mod tests {
         session.mark_db_pending(key.into(), 9);
         session.clear_db_pending(key, 9);
         assert!(!session.db_pending);
+    }
+
+    #[test]
+    fn content_batch_with_done_marks_content_done() {
+        let mut s = PaletteSession::new_main(vec![]);
+        for c in "/needle".chars() {
+            s.push_char(c);
+        }
+        let _ = s.result_tx.send(AsyncSearchResult::ContentMatches {
+            sg: s.search_gen,
+            matches: vec![ContentMatch {
+                path: "src/a.rs".into(),
+                line_no: 3,
+                line_text: "needle".into(),
+            }],
+            done: true,
+        });
+        assert!(s.drain_results());
+        assert!(!s.searching);
+        // Without this the footer reads "1+ matches" forever.
+        assert!(s.async_results.content_done);
+    }
+
+    #[test]
+    fn emptied_async_query_clears_stale_rows_and_spinner() {
+        let mut s = PaletteSession::new_main(vec![]);
+        for c in "/a".chars() {
+            s.push_char(c);
+        }
+        s.async_results.content.push(ContentMatch {
+            path: "src/a.rs".into(),
+            line_no: 1,
+            line_text: "a".into(),
+        });
+        s.backspace();
+        assert_eq!(s.mode, PaletteMode::Content);
+        assert!(s.async_results.content.is_empty(), "stale content row kept");
+        assert_eq!(s.selected_key(), None);
+        assert!(!s.searching, "spinner left running with no worker");
+        assert!(s.async_results.content_done);
+
+        let mut s = PaletteSession::new_main(vec![]);
+        for c in "#a".chars() {
+            s.push_char(c);
+        }
+        s.async_results.symbols.push(SymbolMatch {
+            path: "src/a.rs".into(),
+            line_no: 1,
+            symbol: "a".into(),
+            kind: None,
+        });
+        s.backspace();
+        assert!(s.async_results.symbols.is_empty(), "stale symbol row kept");
+        assert!(!s.searching);
+
+        let mut s = PaletteSession::new_main(vec![]);
+        s.push_char('>');
+        assert!(!s.searching);
+    }
+
+    #[test]
+    fn repeated_prefix_char_query_is_not_rendered_as_placeholder() {
+        let mut s = PaletteSession::new_main(vec![]);
+        for c in "///".chars() {
+            s.push_char(c);
+        }
+        assert_eq!(s.mode, PaletteMode::Content);
+        assert!(!s.query_is_empty());
+        let mut surface = Surface::new(90, 20);
+        s.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 20,
+            },
+        );
+        let text = surface.screen_chars_to_string();
+        assert!(text.contains("///"), "query hidden: {text}");
+        assert!(
+            !text.contains("type to search"),
+            "placeholder shown: {text}"
+        );
+
+        let mut s = PaletteSession::new_main(vec![]);
+        s.push_char('/');
+        assert!(s.query_is_empty());
+    }
+
+    #[test]
+    fn git_refs_are_classified_by_namespace() {
+        // A lightweight tag's object type is "commit"; it must still be a tag
+        // (selecting a branch runs `git checkout` in the focused pane).
+        assert_eq!(
+            classify_ref("refs/tags/v1.0"),
+            Some((GitRefKind::Tag, "v1.0"))
+        );
+        // A local branch with a slash is still local.
+        assert_eq!(
+            classify_ref("refs/heads/feature/x"),
+            Some((GitRefKind::Branch, "feature/x"))
+        );
+        assert_eq!(
+            classify_ref("refs/remotes/origin/main"),
+            Some((GitRefKind::RemoteBranch, "origin/main"))
+        );
+        assert_eq!(classify_ref("refs/stash"), None);
+        assert_eq!(classify_ref("refs/heads/"), None);
     }
 }
