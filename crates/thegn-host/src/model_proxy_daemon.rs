@@ -25,10 +25,6 @@ pub fn runtime_dir() -> PathBuf {
     thegn_core::util::xdg_state_home().join("thegn/model_proxy")
 }
 
-fn config_path() -> PathBuf {
-    runtime_dir().join("config.json")
-}
-
 fn pid_path() -> PathBuf {
     runtime_dir().join("tgproxy.pid")
 }
@@ -38,37 +34,40 @@ fn secret_path() -> PathBuf {
 }
 
 fn host_secret() -> Result<Vec<u8>> {
-    let dir = runtime_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    secret_for_path(&secret_path())
+    let dir = private_runtime_dir()?;
+    secret_for_dir(&dir)
 }
 
-fn secret_for_path(path: &std::path::Path) -> Result<Vec<u8>> {
+fn private_runtime_dir() -> Result<thegn_core::fsperm::PrivateDir> {
+    let state_home = thegn_core::util::xdg_state_home();
+    std::fs::create_dir_all(&state_home)
+        .with_context(|| format!("create state directory {}", state_home.display()))?;
+    thegn_core::fsperm::ensure_private_dir_beneath(
+        &state_home,
+        std::path::Path::new("thegn/model_proxy"),
+    )
+    .context("open private model-proxy runtime directory")
+}
+
+fn secret_for_dir(dir: &thegn_core::fsperm::PrivateDir) -> Result<Vec<u8>> {
     let mut random = [0u8; 32];
     getrandom::fill(&mut random).context("generate model-proxy secret")?;
     let hex: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    let parent = path
-        .parent()
-        .context("model-proxy secret path has no parent")?;
-    let name = path
-        .file_name()
-        .context("model-proxy secret path has no filename")?
-        .to_string_lossy();
-    let temporary = parent.join(format!(".{name}.tmp-{}-{hex}", std::process::id()));
-    thegn_core::fsperm::write_owner_only_new(&temporary, hex.as_bytes())
-        .with_context(|| format!("write temporary model-proxy secret {}", temporary.display()))?;
-    match std::fs::hard_link(&temporary, path) {
-        Ok(()) => {
-            std::fs::remove_file(&temporary)
-                .with_context(|| format!("remove temporary secret {}", temporary.display()))?;
+    match dir.create_owner_only_exclusive("secret") {
+        Ok(mut file) => {
+            use std::io::Write as _;
+            if let Err(error) = file.write_all(hex.as_bytes()).and_then(|()| file.sync_all()) {
+                if let Err(cleanup_error) = dir.remove_file("secret") {
+                    tracing::debug!(%cleanup_error, "unable to remove incomplete model-proxy secret");
+                }
+                return Err(error).context("write model-proxy secret");
+            }
             Ok(random.to_vec())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            std::fs::remove_file(&temporary)
-                .with_context(|| format!("remove temporary secret {}", temporary.display()))?;
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             let mut last_error = None;
             for _ in 0..200 {
-                match read_host_secret(path) {
+                match read_host_secret_from_dir(dir) {
                     Ok(secret) => return Ok(secret),
                     Err(error) => last_error = Some(error),
                 }
@@ -76,11 +75,7 @@ fn secret_for_path(path: &std::path::Path) -> Result<Vec<u8>> {
             }
             Err(last_error.expect("at least one read attempt"))
         }
-        Err(e) => {
-            std::fs::remove_file(&temporary)
-                .with_context(|| format!("remove temporary secret {}", temporary.display()))?;
-            Err(e).with_context(|| format!("create owner-only proxy secret {}", path.display()))
-        }
+        Err(error) => Err(error).context("create owner-only model-proxy secret"),
     }
 }
 
@@ -90,11 +85,14 @@ fn secret_for_path(path: &std::path::Path) -> Result<Vec<u8>> {
 /// credentials and can be replayed until expiry.
 const ATTRIBUTION_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
-fn read_host_secret(path: &std::path::Path) -> Result<Vec<u8>> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("read proxy secret {}", path.display()))?;
+fn read_host_secret_from_dir(dir: &thegn_core::fsperm::PrivateDir) -> Result<Vec<u8>> {
+    let raw = dir
+        .read_regular("secret", 256)
+        .context("read model-proxy secret")?
+        .context("model-proxy secret file is missing")?;
+    let raw = std::str::from_utf8(&raw).context("model-proxy secret is not UTF-8")?;
     thegn_core::proxy::attribution::parse_secret_hex(raw.trim())
-        .with_context(|| format!("invalid model-proxy secret file {}", path.display()))
+        .context("invalid model-proxy secret file")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,22 +373,48 @@ pub fn probe_up(cfg: &ModelProxyConfig) -> bool {
 /// Writes the resolved (keys-by-reference) config to the runtime file, returning
 /// its path for the `THEGN_MODEL_PROXY_CONFIG` env var.
 fn write_config(cfg: &ModelProxyConfig) -> Result<PathBuf> {
-    let dir = runtime_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let path = config_path();
-    write_config_to(&path, cfg)?;
-    Ok(path)
+    let dir = private_runtime_dir()?;
+    write_config_to_dir(&dir, "config.json", cfg)
 }
 
-/// Publishes the serialized config owner-only and atomically. A valid config
-/// carries SecretRef strings (env:/file:), but the host writes it before
-/// `tgproxy` validates it, so a rejected raw-literal `api_key` would otherwise
-/// sit in a umask-readable file. Atomic replacement also keeps a starting
-/// daemon from parsing a half-written file.
-fn write_config_to(path: &std::path::Path, cfg: &ModelProxyConfig) -> Result<()> {
+/// Publishes a validated SecretRef config owner-only and atomically. The host
+/// writes it before `tgproxy` validates it, so raw-literal keys must be rejected
+/// here before they can reach disk. Atomic replacement keeps a starting daemon
+/// from parsing a half-written file.
+fn write_config_to_dir(
+    dir: &thegn_core::fsperm::PrivateDir,
+    name: &str,
+    cfg: &ModelProxyConfig,
+) -> Result<PathBuf> {
+    for provider in &cfg.providers {
+        for raw in std::iter::once(&provider.api_key).chain(provider.api_keys.iter()) {
+            if !raw.trim().is_empty()
+                && thegn_core::secretref::SecretRef::parse(
+                    raw.trim(),
+                    thegn_core::secretref::BareAs::Literal,
+                )
+                .is_literal()
+            {
+                anyhow::bail!(
+                    "[[model_proxy.providers]] name = {:?}: api_key must be a secret reference (env:VAR or file:PATH), not a raw literal",
+                    provider.name
+                );
+            }
+        }
+    }
     let json = serde_json::to_string_pretty(cfg).context("serialize model-proxy config")?;
-    thegn_core::fsperm::write_owner_only_atomic(path, json.as_bytes())
-        .with_context(|| format!("write {}", path.display()))
+    dir.write_owner_only_atomic(name, json.as_bytes())
+        .with_context(|| format!("write {}", dir.path().join(name).display()))
+}
+
+fn write_pid_state(
+    dir: &thegn_core::fsperm::PrivateDir,
+    pid: u32,
+    start_time: Option<u64>,
+) -> Result<()> {
+    dir.write_owner_only_atomic("tgproxy.pid", encode_pid_state(pid, start_time).as_bytes())
+        .context("publish tgproxy pid state")?;
+    Ok(())
 }
 
 /// Kills a just-spawned child whose identity could not be published and reaps
@@ -399,10 +423,38 @@ fn write_config_to(path: &std::path::Path, cfg: &ModelProxyConfig) -> Result<()>
 // is bounded; `spawn` runs on the supervisor thread or a one-shot CLI verb,
 // never the event loop.
 #[expect(clippy::disallowed_methods)]
-fn discard_unpublished_child(child: &mut std::process::Child) {
-    let _ = child.kill();
-    if let Err(error) = child.wait() {
-        tracing::debug!(target: "thegn::proxy", %error, "could not reap discarded tgproxy child");
+fn discard_unpublished_child_with(
+    child: &mut std::process::Child,
+    terminate: impl FnOnce(&mut std::process::Child) -> std::io::Result<()>,
+) -> bool {
+    match terminate(child) {
+        Ok(()) => match child.wait() {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::debug!(target: "thegn::proxy", %error, "could not reap discarded tgproxy child");
+                false
+            }
+        },
+        Err(kill_error) => match child.try_wait() {
+            Ok(Some(_)) => true,
+            Ok(None) => {
+                tracing::debug!(target: "thegn::proxy", %kill_error, "could not terminate discarded tgproxy child; retaining ownership");
+                false
+            }
+            Err(wait_error) => {
+                tracing::debug!(target: "thegn::proxy", %kill_error, %wait_error, "could not terminate or inspect discarded tgproxy child; retaining ownership");
+                false
+            }
+        },
+    }
+}
+
+fn discard_unpublished_child(child: std::process::Child) {
+    let mut child = child;
+    if !discard_unpublished_child_with(&mut child, std::process::Child::kill) {
+        *SPAWNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child);
     }
 }
 
@@ -428,16 +480,15 @@ pub fn spawn(cfg: &ModelProxyConfig) -> Result<bool> {
     if crate::platform::proxy_identity_required() && start_time.is_none() {
         // The child is still ours here, so use its owned handle for bounded
         // cleanup rather than publishing an unverified pid state.
-        discard_unpublished_child(&mut child);
+        discard_unpublished_child(child);
         return Err(anyhow::anyhow!("cannot establish tgproxy process identity"));
     }
     // Publish identity-bound state only after the child identity was captured.
-    if let Err(error) = thegn_core::fsperm::write_owner_only_atomic(
-        &pid_path(),
-        encode_pid_state(child.id(), start_time).as_bytes(),
-    ) {
+    let pid_publish = private_runtime_dir()
+        .and_then(|dir| write_pid_state(&dir, child.id(), start_time));
+    if let Err(error) = pid_publish {
         // Do not leave an untracked daemon behind if state publication fails.
-        discard_unpublished_child(&mut child);
+        discard_unpublished_child(child);
         return Err(error).with_context(|| format!("write {}", pid_path().display()));
     }
     *SPAWNED
@@ -1334,12 +1385,19 @@ mod tests {
             std::thread::current().name().unwrap_or("test")
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("secret");
-        let a = path.clone();
-        let b = path.clone();
-        let first = std::thread::spawn(move || secret_for_path(&a).unwrap());
-        let second = std::thread::spawn(move || secret_for_path(&b).unwrap());
+        thegn_core::fsperm::ensure_private_dir(&root).unwrap();
+        let a = root.clone();
+        let b = root.clone();
+        let first = std::thread::spawn(move || {
+            let dir = thegn_core::fsperm::open_private_dir(&a).unwrap();
+            secret_for_dir(&dir).unwrap()
+        });
+        let second = std::thread::spawn(move || {
+            let dir = thegn_core::fsperm::open_private_dir(&b).unwrap();
+            secret_for_dir(&dir).unwrap()
+        });
         assert_eq!(first.join().unwrap(), second.join().unwrap());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1750,11 +1808,10 @@ mod tests {
     }
 
     #[test]
-    fn written_config_is_owner_only_even_with_a_rejected_raw_key() {
+    fn raw_api_keys_are_rejected_without_replacing_config_and_valid_refs_are_private() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        // A pre-existing world-readable file must not keep its loose mode.
-        std::fs::write(&path, b"{}").unwrap();
+        let private = thegn_core::fsperm::open_private_dir(dir.path()).unwrap();
         let cfg = ModelProxyConfig {
             enabled: true,
             providers: vec![thegn_core::config_model_proxy::ProviderEntry {
@@ -1764,10 +1821,44 @@ mod tests {
             }],
             ..Default::default()
         };
-        write_config_to(&path, &cfg).unwrap();
+        let previous = serde_json::to_vec(&ModelProxyConfig::default()).unwrap();
+        std::fs::write(&path, &previous).unwrap();
+        let error = write_config_to_dir(&private, "config.json", &cfg).unwrap_err();
+        assert!(error.to_string().contains("anthropic"));
+        assert!(!error.to_string().contains("sk-raw-literal-test-key"));
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+
+        let raw_multi_key = ModelProxyConfig {
+            providers: vec![thegn_core::config_model_proxy::ProviderEntry {
+                name: "openai".into(),
+                api_keys: vec!["sk-another-raw-test-key".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let error = write_config_to_dir(&private, "config.json", &raw_multi_key).unwrap_err();
+        assert!(error.to_string().contains("openai"));
+        assert!(!error.to_string().contains("sk-another-raw-test-key"));
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+
+        let valid = ModelProxyConfig {
+            providers: vec![thegn_core::config_model_proxy::ProviderEntry {
+                name: "anthropic".into(),
+                api_key: "env:ANTHROPIC_API_KEY".into(),
+                api_keys: vec!["file:/run/secrets/anthropic".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        write_config_to_dir(&private, "config.json", &valid).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
         let parsed: ModelProxyConfig = serde_json::from_str(&raw).unwrap();
-        assert_eq!(parsed, cfg);
+        assert_eq!(parsed, valid);
         if let Some(mode) = thegn_core::fsperm::mode_bits(&path).unwrap() {
             assert_eq!(
                 mode & 0o077,
@@ -1777,8 +1868,47 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
+    fn pid_publication_keeps_open_reader_on_complete_previous_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = thegn_core::fsperm::open_private_dir(dir.path()).unwrap();
+        write_pid_state(&private, 101, Some(1001)).unwrap();
+        let mut old_reader = std::fs::File::open(dir.path().join("tgproxy.pid")).unwrap();
+
+        write_pid_state(&private, 202, Some(2002)).unwrap();
+
+        let mut old_record = String::new();
+        old_reader.read_to_string(&mut old_record).unwrap();
+        assert_eq!(old_record, encode_pid_state(101, Some(1001)));
+        let new_record = std::fs::read_to_string(dir.path().join("tgproxy.pid")).unwrap();
+        assert_eq!(new_record, encode_pid_state(202, Some(2002)));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn discarded_unpublished_child_is_reaped_not_left_a_zombie() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn long-lived fixture child");
+        let pid = child.id();
+        assert!(crate::platform::proxy_process_start_time(pid).is_some());
+        discard_unpublished_child(child);
+        // A zombie keeps its /proc entry (and so its start time) until reaped.
+        assert_eq!(
+            crate::platform::proxy_process_start_time(pid),
+            None,
+            "discarded child {pid} was left unreaped"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods)]
+    fn failed_termination_does_not_wait_for_live_child() {
         if !crate::platform::sound_process::test_support::UNIX {
             return;
         }
@@ -1786,15 +1916,18 @@ mod tests {
             .arg("30")
             .spawn()
             .expect("spawn long-lived fixture child");
-        let pid = child.id();
-        discard_unpublished_child(&mut child);
-        drop(child);
-        // A zombie keeps its /proc entry (and so its start time) until reaped.
-        assert_eq!(
-            crate::platform::proxy_process_start_time(pid),
-            None,
-            "discarded child {pid} was left unreaped"
-        );
+        let started = std::time::Instant::now();
+        let reaped = discard_unpublished_child_with(&mut child, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected termination failure",
+            ))
+        });
+        assert!(!reaped);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]
