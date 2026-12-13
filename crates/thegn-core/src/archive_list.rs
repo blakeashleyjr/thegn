@@ -92,15 +92,7 @@ fn zip_read_cd<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<(Vec<u8>, u16
     let total_entries = le16(&tail, eocd + 10).ok_or("zip EOCD truncated")?;
     let cd_size = le32(&tail, eocd + 12).ok_or("zip EOCD truncated")?;
     let cd_offset = le32(&tail, eocd + 16).ok_or("zip EOCD truncated")?;
-    // 0xFFFF is also a legal entry count: only a zip64 locator directly
-    // before the EOCD makes it the zip64 marker.
-    let zip64_locator = eocd
-        .checked_sub(ZIP64_LOCATOR_LEN)
-        .is_some_and(|at| le32(&tail, at) == Some(ZIP64_LOCATOR_SIG));
-    if (total_entries == 0xFFFF && zip64_locator)
-        || cd_size == 0xFFFF_FFFF
-        || cd_offset == 0xFFFF_FFFF
-    {
+    if cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
         return Err("zip64 archive: listing not supported".into());
     }
     let (cd_size, cd_offset) = (u64::from(cd_size), u64::from(cd_offset));
@@ -112,6 +104,26 @@ fn zip_read_cd<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<(Vec<u8>, u16
     }
     if cd_size > CD_CAP {
         return Err("zip central directory too large".into());
+    }
+    // 0xFFFF is also a legal entry count: only a locator directly before the
+    // EOCD and outside the declared central directory makes it a zip64 marker.
+    // Read by absolute offset because the locator can fall just before the
+    // maximum EOCD search window when the EOCD comment is 65,535 bytes long.
+    let locator_offset = tail_start
+        .checked_add(u64::try_from(eocd).map_err(|_| "zip EOCD offset out of range")?)
+        .and_then(|offset| offset.checked_sub(ZIP64_LOCATOR_LEN as u64));
+    let zip64_locator = if let Some(at) = locator_offset.filter(|at| *at >= cd_end) {
+        let mut locator = [0u8; ZIP64_LOCATOR_LEN];
+        r.seek(SeekFrom::Start(at))
+            .map_err(|e| format!("zip seek failed: {e}"))?;
+        r.read_exact(&mut locator)
+            .map_err(|e| format!("zip read failed: {e}"))?;
+        le32(&locator, 0) == Some(ZIP64_LOCATOR_SIG)
+    } else {
+        false
+    };
+    if total_entries == 0xFFFF && zip64_locator {
+        return Err("zip64 archive: listing not supported".into());
     }
     r.seek(SeekFrom::Start(cd_offset))
         .map_err(|e| format!("zip seek failed: {e}"))?;
@@ -374,7 +386,7 @@ pub fn tar_listing<R: Read>(
             listing.truncated = Some(Truncation::Cancelled);
             return Ok(listing);
         }
-        if scanned >= max_scan_bytes {
+        if max_scan_bytes.saturating_sub(scanned) < 512 {
             listing.truncated = Some(Truncation::ScanLimit);
             return Ok(listing);
         }
@@ -403,15 +415,66 @@ pub fn tar_listing<R: Read>(
         let flag = block[156];
         match flag {
             b'L' => {
+                let padded = pad512(size);
+                let room = max_scan_bytes.saturating_sub(scanned);
+                if padded > room {
+                    match skip_bytes(r, room, cancel)
+                        .map_err(|e| format!("tar read failed: {e}"))?
+                    {
+                        None => listing.truncated = Some(Truncation::Cancelled),
+                        Some(got) => {
+                            scanned = scanned.saturating_add(got);
+                            if got < room {
+                                return Err("tar data truncated".into());
+                            }
+                            listing.truncated = Some(Truncation::ScanLimit);
+                        }
+                    }
+                    return Ok(listing);
+                }
                 long_name = Some(tar_read_long(r, size, &mut scanned, "name")?);
                 continue;
             }
             b'K' => {
+                let padded = pad512(size);
+                let room = max_scan_bytes.saturating_sub(scanned);
+                if padded > room {
+                    match skip_bytes(r, room, cancel)
+                        .map_err(|e| format!("tar read failed: {e}"))?
+                    {
+                        None => listing.truncated = Some(Truncation::Cancelled),
+                        Some(got) => {
+                            scanned = scanned.saturating_add(got);
+                            if got < room {
+                                return Err("tar data truncated".into());
+                            }
+                            listing.truncated = Some(Truncation::ScanLimit);
+                        }
+                    }
+                    return Ok(listing);
+                }
                 long_link = Some(tar_read_long(r, size, &mut scanned, "link name")?);
                 continue;
             }
             b'x' | b'g' => {
-                match skip_bytes(r, pad512(size), cancel)
+                let padded = pad512(size);
+                let room = max_scan_bytes.saturating_sub(scanned);
+                if padded > room {
+                    match skip_bytes(r, room, cancel)
+                        .map_err(|e| format!("tar read failed: {e}"))?
+                    {
+                        None => listing.truncated = Some(Truncation::Cancelled),
+                        Some(got) => {
+                            scanned = scanned.saturating_add(got);
+                            if got < room {
+                                return Err("tar data truncated".into());
+                            }
+                            listing.truncated = Some(Truncation::ScanLimit);
+                        }
+                    }
+                    return Ok(listing);
+                }
+                match skip_bytes(r, padded, cancel)
                     .map_err(|e| format!("tar read failed: {e}"))?
                 {
                     None => {
@@ -686,6 +749,41 @@ mod tests {
     }
 
     #[test]
+    fn zip64_locator_before_maximum_comment_is_detected() {
+        let comment = vec![b'c'; 0xFFFF];
+        let mut z = zip_bytes(&[("a", 1)], &comment);
+        let eocd = z.len() - 22 - comment.len();
+        z[eocd + 10..eocd + 12].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        let mut locator = ZIP64_LOCATOR_SIG.to_le_bytes().to_vec();
+        locator.resize(ZIP64_LOCATOR_LEN, 0);
+        z.splice(eocd..eocd, locator);
+        assert!(zl(&z, 10).unwrap_err().contains("zip64"));
+    }
+
+    #[test]
+    fn zip_classic_last_entry_comment_can_start_with_locator_signature() {
+        let names: Vec<String> = (0..0xFFFF).map(|i| format!("{i:05}")).collect();
+        let entries: Vec<(&str, u32)> = names.iter().map(|n| (n.as_str(), 1)).collect();
+        let mut z = zip_bytes(&entries, b"");
+        let eocd = z.len() - 22;
+        let cd_size = le32(&z, eocd + 12).unwrap() as usize;
+        let cd_offset = le32(&z, eocd + 16).unwrap() as usize;
+        let last = z[cd_offset..cd_offset + cd_size]
+            .windows(4)
+            .rposition(|window| window == CDH_SIG.to_le_bytes().as_slice())
+            .map(|offset| cd_offset + offset)
+            .unwrap();
+        z[last + 32..last + 34].copy_from_slice(&20u16.to_le_bytes());
+        let faux_locator = ZIP64_LOCATOR_SIG.to_le_bytes().into_iter().chain([0u8; 16]);
+        z.splice(eocd..eocd, faux_locator);
+        let new_eocd = z.len() - 22;
+        let new_cd_size = cd_size + 20;
+        z[new_eocd + 12..new_eocd + 16]
+            .copy_from_slice(&(new_cd_size as u32).to_le_bytes());
+        assert_eq!(zl(&z, 10).unwrap().total_hint, Some(0xFFFF));
+    }
+
+    #[test]
     fn zip_flags_encrypted_and_lossy_names() {
         let mut z = zip_bytes(&[("x\u{1b}[31m", 1)], b"");
         let cd = z.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
@@ -822,6 +920,19 @@ mod tests {
         assert_eq!(l.entries[0].name, "ln");
         assert_eq!(l.entries[0].kind, EntryKind::Symlink(target));
         assert_eq!(l.entries[1].kind, EntryKind::Symlink("short".into()));
+    }
+
+    #[test]
+    fn tar_pax_lookahead_respects_scan_limit() {
+        let mut t = tar_file("retained", b"x");
+        t.extend_from_slice(&tar_header("pax", b"00000364000\0", b'x', "", ""));
+        t.extend_from_slice(&vec![b'p'; 4096]);
+        let scan_limit = 1024 + 512 + 64;
+        let mut input = Cursor::new(&t);
+        let listing = tar_listing(&mut input, 1, scan_limit, &AtomicBool::new(false)).unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.truncated, Some(Truncation::ScanLimit));
+        assert_eq!(input.position(), scan_limit);
     }
 
     #[test]
