@@ -18,7 +18,7 @@
 //! so the normal sweep lifecycle can collect the worktree.
 
 use anyhow::{Context, Result, bail};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thegn_core::config::Config;
 use thegn_core::db::{CompatibleDb, Db, SchemaOperation};
 use thegn_core::merge_lifecycle::{LifecycleAction, LifecycleEvent, decide};
@@ -270,6 +270,19 @@ fn land_branch_pinned_with_options(
     Ok((branch, target, outcome, trusted_audit))
 }
 
+/// The key `run` files its bookkeeping under: Git's own registered path for
+/// the worktree (THE-3298). An explicit `--worktree ../wt` would otherwise be
+/// passed verbatim as the registry key and match no row. Git's registered
+/// path is what the registry was keyed by when the worktree was created, so it
+/// is preferred over a plain `canonicalize` (macOS `/var` vs `/private/var`).
+/// A path Git does not list falls back to its absolute form.
+fn land_worktree_key(wt: PathBuf) -> PathBuf {
+    match thegn_core::worktree::inspect_registered(&wt, &wt) {
+        Ok(identity) => identity.registered_path().as_path().to_path_buf(),
+        Err(_) => std::path::absolute(&wt).unwrap_or(wt),
+    }
+}
+
 /// `release_sandbox` (`--release-sandbox`): destroy a provider worktree's
 /// proven sandbox after a successful land. Off by default: a sandbox holds
 /// gitignored state that exists nowhere else, so landing alone never deletes it.
@@ -284,7 +297,7 @@ pub fn run(
     trust_gate: bool,
     release_sandbox: bool,
 ) -> Result<()> {
-    let wt = super::resolve_worktree(worktree);
+    let wt = land_worktree_key(super::resolve_worktree(worktree));
     let root = integrate::main_checkout(&wt).context("not inside a git repository")?;
     let mq = cfg.repo_merge_queue(&root);
     let non_root = Path::new(&wt) != root;
@@ -1490,5 +1503,93 @@ mod landed_row_tests {
             "{}",
             fake.said()
         );
+    }
+}
+
+#[cfg(test)]
+mod worktree_key_tests {
+    use std::path::Path;
+
+    /// THE-3298: `thegn land --worktree <non-canonical path>` must file its
+    /// bookkeeping under Git's registered worktree path, not the argument
+    /// verbatim. Before the fix `run` keyed the registry by `resolve_worktree`'s
+    /// output, which returns an explicit argument unchanged, so the landed row
+    /// and sidebar filing matched no registry row.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "creates an isolated git worktree fixture"
+    )]
+    fn explicit_worktree_argument_resolves_to_the_registered_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let wt = temp.path().join("wt");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let output = thegn_core::util::git_cmd(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@e")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@e")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                wt.to_str().unwrap(),
+            ],
+        );
+        let registered = super::land_worktree_key(wt.clone());
+
+        // A `..` alias of the same worktree, as `--worktree ../wt` from inside
+        // `repo` would name it.
+        let alias = repo.join("..").join("wt");
+        let resolved = crate::cmd::resolve_worktree(Some(alias.to_string_lossy().into_owned()));
+        assert_eq!(
+            resolved, alias,
+            "resolve_worktree keeps the argument verbatim"
+        );
+        assert_eq!(super::land_worktree_key(resolved), registered);
+
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("wt-link");
+            std::os::unix::fs::symlink(&wt, &link).unwrap();
+            assert_eq!(super::land_worktree_key(link), registered);
+        }
+
+        // Git's registered path is the one `git worktree add` recorded.
+        assert_eq!(
+            registered.canonicalize().unwrap(),
+            wt.canonicalize().unwrap()
+        );
+        assert!(!registered.to_string_lossy().contains(".."));
     }
 }
