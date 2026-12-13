@@ -241,7 +241,8 @@ pub fn run_detach(cfg: &Config, id: &str, cmd: &[String], max: Option<Duration>)
 
 /// `thegn sprite-exec <id> --attach <session>`: stream a detached session's
 /// output from its start, reattaching across dropped streams, and exit with its
-/// code. Never runs the command again.
+/// code in `0..=255`, or 1 for an out-of-range code. Never runs the command
+/// again.
 pub fn run_attach(cfg: &Config, id: &str, session: &str) -> Result<()> {
     let (provider, env_name) = select_provider(cfg, id)?;
     let rt = crate::agent::provider_runtime()?;
@@ -262,7 +263,8 @@ pub fn run_attach(cfg: &Config, id: &str, session: &str) -> Result<()> {
 
 /// `thegn sprite-exec <id> --status <session>`: print whether a detached
 /// session is still running. Exits 0 while running or finished with 0, the
-/// session's own code when finished with one, and 75 when it is gone.
+/// session's code in `0..=255` when finished, 1 for an out-of-range code, and
+/// 75 when it is gone. The status line always prints the original remote code.
 pub fn run_status(cfg: &Config, id: &str, session: &str) -> Result<()> {
     let (provider, _env) = select_provider(cfg, id)?;
     let rt = crate::agent::provider_runtime()?;

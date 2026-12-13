@@ -428,18 +428,16 @@ pub(crate) fn pass(envs: &[ReapEnv<'_>], bound: &BoundSet, now_ms: i64) -> Summa
         scope: OwnerScope,
     }
     let mut accounts: BTreeMap<String, Account<'_>> = BTreeMap::new();
-    // Policies of envs whose account is unknown (no provider, or no scope):
-    // such an env could share any account, so its policy joins every
-    // account's lifetime (fail closed: one that does not opt in stops all
-    // lifetime destroys this pass).
-    let mut unresolved: Vec<(bool, u64)> = Vec::new();
+    // An unresolved env could share any account. Fail closed when it lacks a
+    // valid opt-in, but do not let a valid ceiling change other accounts' policy.
+    let mut unresolved_veto = false;
     for env in envs {
         let Some(api) = env.api.as_deref() else {
-            unresolved_env(&mut unresolved, env, "provider unavailable");
+            unresolved_env(&mut unresolved_veto, env, "provider unavailable");
             continue;
         };
         let Some(scope) = api.scope() else {
-            unresolved_env(&mut unresolved, env, "no ownership scope");
+            unresolved_env(&mut unresolved_veto, env, "no ownership scope");
             continue;
         };
         let account = accounts
@@ -461,9 +459,11 @@ pub(crate) fn pass(envs: &[ReapEnv<'_>], bound: &BoundSet, now_ms: i64) -> Summa
         if !account.policy.iter().any(|&(reap, _)| reap) {
             continue; // no env of this account opts in
         }
-        let mut policy = account.policy.clone();
-        policy.extend_from_slice(&unresolved);
-        let lifetime = account_lifetime(&policy);
+        let lifetime = if unresolved_veto {
+            0
+        } else {
+            account_lifetime(&account.policy)
+        };
         // List first, so a create racing this pass has already written its
         // intent when the ledger is read below.
         let rows = match account.api.listing() {
@@ -520,9 +520,10 @@ pub(crate) fn pass(envs: &[ReapEnv<'_>], bound: &BoundSet, now_ms: i64) -> Summa
 
 /// Note an env whose account is unknown, with why. One that does not opt in
 /// (or has no valid ceiling) disables lifetime destroys for every account.
-fn unresolved_env(unresolved: &mut Vec<(bool, u64)>, env: &ReapEnv<'_>, why: &str) {
+fn unresolved_env(veto: &mut bool, env: &ReapEnv<'_>, why: &str) {
     let policy = (env.lifetime_reap, env.max_lifetime_secs);
     if account_lifetime(&[policy]) == 0 {
+        *veto = true;
         tracing::info!(
             target: "thegn::provider",
             env = %env.name,
@@ -530,9 +531,8 @@ fn unresolved_env(unresolved: &mut Vec<(bool, u64)>, env: &ReapEnv<'_>, why: &st
             "sprites reaper: an env that does not opt in has an unknown account; no lifetime destroys this pass"
         );
     } else {
-        tracing::debug!(target: "thegn::provider", env = %env.name, why, "sprites reaper: env skipped; its ceiling applies to every account");
+        tracing::debug!(target: "thegn::provider", env = %env.name, why, "sprites reaper: env skipped; its account ceiling is unresolved");
     }
-    unresolved.push(policy);
 }
 
 /// Remove a record the pass judged stale, after re-reading it: it must still
@@ -1152,10 +1152,10 @@ mod tests {
         }
     }
 
-    /// An unresolved env that opts in with a valid ceiling does not block the
-    /// pass; its (larger) ceiling joins the account's most-permissive lifetime.
+    /// A valid ceiling from an unresolved env does not change a resolved
+    /// account's lifetime policy.
     #[test]
-    fn pass_unresolved_opted_in_sibling_widens_the_lifetime() {
+    fn pass_unresolved_opted_in_sibling_does_not_widen_lifetime() {
         let _state = crate::testenv::IsolatedState::new();
         write("sx-old", "ready", NOW_S - 7200, "ctl-a");
         let fake = fake(Listing::Complete(vec![row("sx-old", Some("warm"))]));
@@ -1167,12 +1167,6 @@ mod tests {
         };
         let summary = pass(
             &[reap_env("a", &fake, true, 3600), unresolved(86_400)],
-            &BoundSet::default(),
-            NOW_MS,
-        );
-        assert!(summary.destroyed.is_empty());
-        let summary = pass(
-            &[reap_env("a", &fake, true, 3600), unresolved(60)],
             &BoundSet::default(),
             NOW_MS,
         );
