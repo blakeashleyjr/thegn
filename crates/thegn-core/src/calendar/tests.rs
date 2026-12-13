@@ -2193,6 +2193,23 @@ fn a_dst_gap_start_before_a_valid_end_is_a_point_not_an_error() {
 }
 
 #[test]
+fn case_variant_zone_gap_span_uses_wall_time_order_for_occupied_dates() {
+    let e = CalEvent::new(
+        "g-case",
+        "gap",
+        zoned(2026, 3, 8, 2, 30, "America/New_York"),
+        zoned(2026, 3, 8, 3, 10, "america/new_york"),
+    );
+    let home: Tz = "America/New_York".parse().unwrap();
+    let got: Vec<_> = e
+        .occupied_dates_in(d(2026, 3, 1), d(2026, 3, 31), home)
+        .unwrap()
+        .collect();
+
+    assert_eq!(got, vec![d(2026, 3, 8)]);
+}
+
+#[test]
 fn a_count_one_or_rdate_instance_from_decades_ago_still_overlaps_today() {
     // 20 years long, ending tomorrow: today's narrow query must see it, and
     // cheaply — without a 7,000-day walk.

@@ -252,9 +252,10 @@ occurrence limit.
 
 Provider events with zoned endpoints whose references resolve to the same zone
 MUST be treated as sharing one wall-time frame, even when the zone spellings
-differ in case. Unknown endpoint zones MUST still be rejected during admission,
-and recurring endpoints resolving to genuinely different zones MUST still be
-rejected as an incompatible recurrence shape.
+differ in case. Unknown explicit endpoint zones MUST still be rejected during
+admission, and otherwise valid recurring spans whose endpoints resolve to
+genuinely different zones MUST still be rejected as an incompatible recurrence
+shape.
 
 Expansion MUST be bounded by the requested window, so a rule with no end costs
 no more than one with an end.
