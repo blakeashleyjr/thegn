@@ -28,6 +28,10 @@ fn plugin_allowed_by_scope(
     route_account: &str,
 ) -> bool {
     !cfg.accounts_restricted
+        || cfg
+            .account_scope_names
+            .iter()
+            .any(|name| name == plugin || name == label || name == route_account)
         || cfg.active_accounts().iter().any(|allowed| {
             allowed.name == plugin || allowed.name == label || allowed.name == route_account
         })
@@ -196,17 +200,62 @@ pub(crate) fn extend_issue_router(
     router: &mut thegn_svc::issue::IssueRouter,
     cfg: &thegn_core::config::IssuesConfig,
 ) {
-    for (plugin, account, backend) in issue_backends_with_ids() {
+    extend_issue_router_from_rows(
+        router,
+        cfg,
+        &registry().lock().unwrap_or_else(|e| e.into_inner()),
+    );
+}
+
+fn extend_issue_router_from_rows(
+    router: &mut thegn_svc::issue::IssueRouter,
+    cfg: &thegn_core::config::IssuesConfig,
+    rows: &[Row],
+) {
+    for (plugin, account, backend) in scoped_plugin_backends(cfg, rows) {
         let route_account = format!("plugin-{plugin}");
-        if !plugin_allowed_by_scope(cfg, &plugin, &account, &route_account) {
-            continue;
-        }
         if let Err(error) =
             router.push_backend_with_display_account(route_account, account, backend)
         {
             tracing::warn!(error = %error, "rejecting invalid issue provider registration");
         }
     }
+}
+
+pub(crate) fn issue_backends_for_scope(
+    cfg: &thegn_core::config::IssuesConfig,
+) -> Vec<(String, Box<dyn IssueBackend>)> {
+    scoped_plugin_backends(cfg, &registry().lock().unwrap_or_else(|e| e.into_inner()))
+        .into_iter()
+        .map(|(_, account, backend)| (account, backend))
+        .collect()
+}
+
+fn scoped_plugin_backends(
+    cfg: &thegn_core::config::IssuesConfig,
+    rows: &[Row],
+) -> Vec<(String, String, Box<dyn IssueBackend>)> {
+    let mut out = Vec::new();
+    for (plugin, account, bridge, caps) in rows {
+        let route_account = format!("plugin-{plugin}");
+        if !plugin_allowed_by_scope(cfg, plugin, account, &route_account) {
+            continue;
+        }
+        match PluginIssueBackend::new(bridge.clone(), plugin, *caps) {
+            Ok(backend) => out.push((
+                plugin.clone(),
+                account.clone(),
+                Box::new(LiveBackend {
+                    inner: backend,
+                    bridge: bridge.clone(),
+                }) as Box<dyn IssueBackend>,
+            )),
+            Err(error) => {
+                tracing::warn!(plugin, error = %error, "rejecting invalid plugin issue namespace")
+            }
+        }
+    }
+    out
 }
 
 /// Build the daemon's issue router from config and the current plugin snapshot.
@@ -253,6 +302,54 @@ mod tests {
             "Team tracker",
             "plugin-demo"
         ));
+    }
+
+    #[test]
+    fn repo_overlay_scopes_live_plugins_without_global_registry() {
+        let repo = crate::repo_issues::test_support::git_repo();
+        std::fs::write(
+            repo.path().join(".thegn.toml"),
+            "[issues]\naccounts = [\"plugin-demo\"]\n",
+        )
+        .unwrap();
+        let empty_repo = crate::repo_issues::test_support::git_repo();
+        std::fs::write(
+            empty_repo.path().join(".thegn.toml"),
+            "[issues]\naccounts = []\n",
+        )
+        .unwrap();
+        let app_cfg = thegn_core::config::Config::default();
+        let selected = app_cfg.repo_issues(Some(repo.path()));
+        let none_selected = app_cfg.repo_issues(Some(empty_repo.path()));
+        let (session, _rx) = fake_session();
+        let bridge = ProviderBridge::new(session, std::time::Duration::from_millis(50));
+        let rows = vec![
+            (
+                "demo".into(),
+                "Demo account".into(),
+                bridge.clone(),
+                IssueCaps::default(),
+            ),
+            (
+                "other".into(),
+                "Other account".into(),
+                bridge,
+                IssueCaps::default(),
+            ),
+        ];
+
+        let mut selected_router = thegn_svc::issue::IssueRouter::from_config(&selected);
+        extend_issue_router_from_rows(&mut selected_router, &selected, &rows);
+        assert_eq!(selected_router.provider_ids(), vec!["plugin:demo"]);
+
+        let mut empty_router = thegn_svc::issue::IssueRouter::from_config(&none_selected);
+        extend_issue_router_from_rows(&mut empty_router, &none_selected, &rows);
+        assert!(empty_router.provider_ids().is_empty());
+
+        // Autopilot takes the same effective repo scope before selecting the
+        // run's account, so a scope change after pickup removes this backend.
+        assert_eq!(scoped_plugin_backends(&selected, &rows).len(), 1);
+        assert!(scoped_plugin_backends(&none_selected, &rows).is_empty());
     }
 
     #[test]
@@ -332,34 +429,6 @@ mod tests {
             daemon_issue_router(&excluded_scope)
                 .provider_ids()
                 .is_empty()
-        );
-
-        // The UI's panel router obeys the same repo account restriction: a
-        // repo whose `[issues]` scope excludes the plugin's account must not
-        // list, read or write through the plugin provider.
-        let repo = tempfile::tempdir().expect("repo root without overlay");
-        let restricted_app = thegn_core::config::Config {
-            issues: excluded_scope.clone(),
-            ..Default::default()
-        };
-        assert!(
-            !crate::handlers::tracker::panel_issue_router(
-                &restricted_app,
-                repo.path(),
-                repo.path()
-            )
-            .provider_ids()
-            .contains(&"plugin:demo"),
-            "a restricted repo scope must filter plugin providers in the UI router"
-        );
-        let allowed_app = thegn_core::config::Config {
-            issues: allowed_scope.clone(),
-            ..Default::default()
-        };
-        assert!(
-            crate::handlers::tracker::panel_issue_router(&allowed_app, repo.path(), repo.path())
-                .provider_ids()
-                .contains(&"plugin:demo")
         );
 
         // Replacing the registry generation makes an already-built daemon

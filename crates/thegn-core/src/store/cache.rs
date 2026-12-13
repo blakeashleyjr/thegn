@@ -91,6 +91,12 @@ pub trait CacheStore {
     /// (one per `(provider, account)`; the account is not surfaced since callers
     /// only concatenate for display).
     fn get_all_issue_cache(&self, repo_root: &str) -> Result<Vec<(String, String)>>;
+    /// All cached provider payloads for a repo, retaining their provider and
+    /// account keys for callers that apply account-specific visibility rules.
+    fn get_all_issue_cache_with_accounts(
+        &self,
+        repo_root: &str,
+    ) -> Result<Vec<(String, String, String)>>;
     /// Replace the issue-tracker cache for `(repo, provider, account)`.
     fn put_issue_cache(
         &self,

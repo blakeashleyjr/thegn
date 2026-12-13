@@ -105,12 +105,13 @@ fn rule_issue(
             return Ok(issue);
         }
     }
+    let repo_tracker_cfg = cfg.repo_issues(Some(repo_root));
     let tracker_cfg = tracker_config_for_account(cfg, repo_root, &facts.account);
     let router = autopilot_issue_router(
         &tracker_cfg,
         cwd,
         &facts.account,
-        crate::plugin_providers::issue_backends(),
+        crate::plugin_providers::issue_backends_for_scope(&repo_tracker_cfg),
     );
     anyhow::ensure!(
         router.is_configured(),
@@ -652,12 +653,13 @@ fn drive_claim(
 
     // This edge is best-effort and never releases the durable claim. A
     // provider outage is carried forward as a note on the worker-start edge.
+    let repo_tracker_cfg = cfg.repo_issues(Some(repo_root));
     let tracker_cfg = tracker_config_for_account(cfg, repo_root, account);
     let router = autopilot_issue_router(
         &tracker_cfg,
         cwd,
         account,
-        crate::plugin_providers::issue_backends(),
+        crate::plugin_providers::issue_backends_for_scope(&repo_tracker_cfg),
     );
     let tracker_note = tracker_in_progress_note(&router, &issue.id, account);
     let worker_reason = worker_start_reason(tracker_note.as_deref());
@@ -1392,12 +1394,13 @@ pub(crate) fn on_pr_merged(cfg: &Config, repo_root: &Path, number: u64) {
     };
     let policy = cfg.repo_autopilot(repo_root);
     if policy.done_on_merge {
+        let repo_tracker_cfg = cfg.repo_issues(Some(repo_root));
         let tracker_cfg = tracker_config_for_account(cfg, repo_root, &run.key.account);
         let router = autopilot_issue_router(
             &tracker_cfg,
             repo_root,
             &run.key.account,
-            crate::plugin_providers::issue_backends(),
+            crate::plugin_providers::issue_backends_for_scope(&repo_tracker_cfg),
         );
         if !router.is_configured() {
             mark_needs_human(

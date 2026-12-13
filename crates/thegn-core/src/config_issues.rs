@@ -49,6 +49,11 @@ pub struct IssuesConfig {
     /// Runtime-only; never read from / written to a config file.
     #[serde(skip)]
     pub accounts_restricted: bool,
+    /// Account names selected by the repo overlay, including names owned by
+    /// live plugin providers that have no native `IssueAccount` config row.
+    /// Runtime-only: never read from / written to a config file.
+    #[serde(skip)]
+    pub account_scope_names: Vec<String>,
 }
 
 impl Default for IssuesConfig {
@@ -66,6 +71,7 @@ impl Default for IssuesConfig {
             jira: JiraConfig::default(),
             kaneo: KaneoConfig::default(),
             accounts_restricted: false,
+            account_scope_names: Vec::new(),
         }
     }
 }
@@ -495,6 +501,7 @@ impl IssuesOverlay {
             base.providers = kept;
         }
         if let Some(names) = self.accounts {
+            base.account_scope_names = names.clone();
             base.issue_accounts.retain(|a| names.contains(&a.name));
             // Mark the accounts restricted so `active_accounts` skips the legacy
             // synthesis fallback (an empty/typo'd restriction ⇒ zero accounts).
