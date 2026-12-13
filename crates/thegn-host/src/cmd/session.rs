@@ -239,7 +239,7 @@ pub enum SessionAction {
         /// Configured agent name for the child launch context.
         #[arg(long)]
         agent: Option<String>,
-        /// Child working-directory override.
+        /// Child working-directory override (an absolute path).
         #[arg(long)]
         cwd: Option<String>,
         /// Child worktree override.
@@ -249,7 +249,7 @@ pub enum SessionAction {
         #[arg(long)]
         scrollback: bool,
         /// Create a new worktree first, then fork into it.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "worktree")]
         fork_worktree: bool,
         /// Adopt the child in a new tab.
         #[arg(long)]
@@ -649,6 +649,9 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
         } => {
             let db = Db::open()?;
             resume_preflight(cfg, &db, *row_id)?;
+        }
+        SessionAction::Fork { cwd: Some(cwd), .. } => {
+            crate::cmd::session_fork::refuse_relative_cwd(cwd)?;
         }
         _ => {}
     }

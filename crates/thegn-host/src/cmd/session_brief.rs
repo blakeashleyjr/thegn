@@ -1,6 +1,6 @@
 //! Resolve a plain session-open prompt from an optional brief file.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::io::Read;
 use std::path::Path;
 
@@ -24,37 +24,49 @@ pub(crate) fn resolve_brief(
 ) -> Result<String> {
     let Some(path) = brief_file else {
         if !raw_vars.is_empty() {
-            anyhow::bail!("--vars requires --brief-file");
+            return Err(crate::public_refusal("--vars requires --brief-file"));
         }
         return Ok(prompt.to_string());
     };
 
+    // Every refusal below is a caller mistake about their own brief file, so
+    // it is a public refusal: main's error reporter shows only typed public
+    // text, and a plain anyhow error would be replaced by the generic
+    // "could not complete" message (THE-3310).
     let path = Path::new(path);
     let display_path = path.display().to_string();
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("reading brief file `{display_path}`"))?;
+    let read_refusal = |error: std::io::Error| {
+        crate::public_refusal(format!("cannot read brief file `{display_path}`: {error}"))
+    };
+    let file = std::fs::File::open(path).map_err(read_refusal)?;
     let mut bytes = Vec::new();
     file.take((MAX_BRIEF_FILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
-        .with_context(|| format!("reading brief file `{display_path}`"))?;
+        .map_err(read_refusal)?;
     if bytes.len() > MAX_BRIEF_FILE_BYTES {
-        anyhow::bail!("brief file `{display_path}` exceeds the 256 KiB limit");
+        return Err(crate::public_refusal(format!(
+            "brief file `{display_path}` exceeds the 256 KiB limit"
+        )));
     }
-    let template = String::from_utf8(bytes)
-        .with_context(|| format!("brief file `{display_path}` is not valid UTF-8"))?;
+    let template = String::from_utf8(bytes).map_err(|_| {
+        crate::public_refusal(format!("brief file `{display_path}` is not valid UTF-8"))
+    })?;
     if template.trim().is_empty() {
-        anyhow::bail!("brief file `{display_path}` is empty");
+        return Err(crate::public_refusal(format!(
+            "brief file `{display_path}` is empty"
+        )));
     }
 
     let vars = raw_vars
         .iter()
         .map(|binding| {
-            thegn_core::brief_render::parse_var(binding)
-                .map_err(|error| anyhow::anyhow!("invalid --vars `{binding}`: {error}"))
+            thegn_core::brief_render::parse_var(binding).map_err(|error| {
+                crate::public_refusal(format!("invalid --vars `{binding}`: {error}"))
+            })
         })
         .collect::<Result<Vec<_>>>()?;
     let rendered = thegn_core::brief_render::render_brief(&template, &vars)
-        .map_err(|error| anyhow::anyhow!("brief file `{display_path}`: {error}"))?;
+        .map_err(|error| crate::public_refusal(format!("brief file `{display_path}`: {error}")))?;
     if rendered.truncated {
         eprintln!(
             "{}",
@@ -172,6 +184,58 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    /// THE-3310: every brief refusal must reach the terminal through main's
+    /// error reporter, which replaces any non-public error with a generic
+    /// "could not complete" line.
+    #[test]
+    fn brief_refusals_reach_the_user_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.md");
+        fs::write(&empty, "  \n").unwrap();
+        let oversized = dir.path().join("big.md");
+        fs::write(&oversized, vec![b'x'; 256 * 1024 + 1]).unwrap();
+        let non_utf8 = dir.path().join("bytes.md");
+        fs::write(&non_utf8, [0xff, 0xfe]).unwrap();
+        let template = dir.path().join("brief.md");
+        fs::write(&template, "Hello {name}").unwrap();
+        let missing = dir.path().join("missing.md");
+
+        let cases: Vec<(anyhow::Error, &str)> = vec![
+            (
+                resolve_brief("", missing.to_str(), &[]).unwrap_err(),
+                "missing.md",
+            ),
+            (
+                resolve_brief("", empty.to_str(), &[]).unwrap_err(),
+                "is empty",
+            ),
+            (
+                resolve_brief("", oversized.to_str(), &[]).unwrap_err(),
+                "256 KiB",
+            ),
+            (
+                resolve_brief("", non_utf8.to_str(), &[]).unwrap_err(),
+                "not valid UTF-8",
+            ),
+            (
+                resolve_brief("", template.to_str(), &["novalue".to_string()]).unwrap_err(),
+                "invalid --vars `novalue`",
+            ),
+            (
+                resolve_brief("p", None, &["name=x".to_string()]).unwrap_err(),
+                "--vars requires --brief-file",
+            ),
+        ];
+        for (error, needle) in cases {
+            let shown = crate::user_error_message(&error);
+            assert!(
+                shown.contains(needle),
+                "expected {needle:?} in user-facing message {shown:?}"
+            );
+            assert!(!shown.contains("could not complete"), "{shown}");
+        }
     }
 
     #[test]

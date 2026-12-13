@@ -75,7 +75,7 @@ pub(crate) fn track_integration(
     agent_name: &str,
     outcome: IntegrationOutcome,
 ) -> Result<()> {
-    let issue_id = format!("local:{label}");
+    let issue_id = integration_issue_id(label);
     let (issue_id, canonical_worktree) =
         crate::cmd::dispatch::dispatch_identity(&issue_id, worktree)?;
     let existing_plain =
@@ -122,6 +122,25 @@ pub(crate) fn track_integration(
     db.set_dispatch_status_checked(row_id, AgentDispatchStatus::Running, target, Some(label))
 }
 
+/// The roster issue id for an integration of the worktree labelled `label`
+/// (its basename). Canonical issue ids refuse whitespace and control
+/// characters, which a directory name may legitimately contain, so each such
+/// character becomes `-` (THE-3310): a worktree named `fix login` tracks as
+/// `local:fix-login` instead of making every land/integrate untrackable.
+fn integration_issue_id(label: &str) -> String {
+    let key: String = label
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() || c.is_control() {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    format!("local:{key}")
+}
+
 /// Fail closed when `issue_id` already has an active row, or when the active
 /// roster exceeds `limit` rows so a duplicate cannot be ruled out.
 fn refuse_active_issue(db: &Db, issue_id: &str, limit: usize) -> Result<()> {
@@ -137,15 +156,15 @@ fn refuse_active_issue(db: &Db, issue_id: &str, limit: usize) -> Result<()> {
         .iter()
         .find(|row| thegn_core::pipeline_identity::same_issue(&row.issue_id, issue_id))
     {
-        anyhow::bail!(
+        return Err(crate::public_refusal(format!(
             "issue {issue_id} already has an active dispatch row {}; finish, fail, or abandon it before tracking another plain session",
             row.id
-        );
+        )));
     }
     if truncated {
-        anyhow::bail!(
+        return Err(crate::public_refusal(format!(
             "more than {limit} active dispatch rows; refusing to track a plain session because a duplicate cannot be ruled out"
-        );
+        )));
     }
     Ok(())
 }
@@ -653,6 +672,13 @@ mod tests {
         let error = super::refuse_duplicate_track(&db, "LINEAR:THE-1976", path)
             .expect_err("a duplicate tracked open must be refused before launch");
         assert!(format!("{error:#}").contains("already has an active dispatch row"));
+        // THE-3310: the refusal must survive main's public-text filter instead
+        // of collapsing to the generic "could not complete" line.
+        let shown = crate::user_error_message(&error);
+        assert!(
+            shown.contains("issue linear:THE-1976 already has an active dispatch row"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -672,6 +698,21 @@ mod tests {
         .expect("close the row");
         super::refuse_duplicate_track(&db, "LINEAR:THE-1976", path)
             .expect("a terminal row no longer blocks a tracked open");
+    }
+
+    #[test]
+    fn track_integration_records_a_worktree_whose_basename_has_whitespace() {
+        let state = crate::testenv::IsolatedState::new();
+        let (_repo_dir, worktree) = git_repo();
+        let db = db(&state);
+        let path = worktree.to_str().expect("utf8 worktree");
+        track_integration(&db, path, "fix login", "land", IntegrationOutcome::Landed)
+            .expect("a whitespace basename must still be trackable");
+        let rows = db.list_dispatches().expect("roster list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].issue_id, "local:fix-login");
+        assert_eq!(rows[0].status, AgentDispatchStatus::Landed);
+        assert_eq!(super::integration_issue_id("a\tb\nc"), "local:a-b-c");
     }
 
     #[test]
