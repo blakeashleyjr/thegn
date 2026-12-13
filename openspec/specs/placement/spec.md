@@ -196,7 +196,9 @@ their count; `fleet list --all` SHALL show them.
   masthead `fleet` widget prefixes its burn with `≥`, its popup shows a
   "sprites usage: partial window: lower bound" total, `thegn fleet cost`
   appends "partial usage window (lower bound)" to its sprites line, and the
-  JSON report sets `cost.sprites.partial` to `true`
+  JSON report sets `cost.sprites.partial` to `true`; the widget rounds a
+  partial hourly lower bound down to cents and keeps a zero-valued partial
+  reading visible, even when the fleet has no rows
 
 #### Scenario: Fleet list hides down records by default
 

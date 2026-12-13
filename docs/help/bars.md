@@ -100,8 +100,11 @@ an `est.` suffix (`$0.12/h est.`). The read is account-wide, so sprites that
 another host or session created on the same account count too (they show as
 unrecorded in `thegn fleet list`). Spend billed today keeps the widget on the
 bar even while nothing burns. When the usage API reports an incomplete window,
-the figure is a lower bound: the widget shows `≥` before it (`≥$0.12/h est.`)
-and its popup lists "sprites usage: partial window: lower bound". A
+the figure is a lower bound: the widget shows `≥` before it (`≥$0.12/h est.`),
+rounding partial hourly values down to cents (`$0.004/h` displays as
+`≥$0.00/h`). The marker remains visible for a zero-valued partial reading,
+including with an empty fleet. Its popup lists "sprites usage: partial window:
+lower bound". A
 `[placement.price]` entry for `sprites` takes precedence over usage pricing.
 
 The meter is one combined burn: provider VMs plus **metered AI spend**, the

@@ -34,7 +34,8 @@
 //! - `cost.budget[]`: `provider`, `level` (`"warn"` | `"max"`), `hourly`,
 //!   `limit` — providers whose burn reached a `[placement.fleet_budget]`
 //!   limit (empty under `fleet list --env`, which reads only one env).
-//! - `cost.sprites` (`null` when no Sprites usage was read): `today_usd`,
+//! - `cost.sprites` (`null` when no Sprites usage was read, or when a
+//!   configured Sprites rate already prices a row): `today_usd`,
 //!   `mtd_usd`, `burn_usd_per_hour` (an estimate), `unrecorded`, `partial`
 //!   (`true` when the usage API reported an incomplete window: the amounts
 //!   are a lower bound).

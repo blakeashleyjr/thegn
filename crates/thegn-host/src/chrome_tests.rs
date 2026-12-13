@@ -6680,6 +6680,46 @@ fn fleet_widget_marks_a_partial_sprites_window_as_a_lower_bound() {
 }
 
 #[test]
+fn fleet_widget_keeps_zero_partial_sprites_usage_visible_without_fleet_rows() {
+    use thegn_core::placement::fleet_cost::SpritesSpend;
+    let mut snap = fleet_snap(0, 0.0, 0, 0);
+    snap.cost.sprites = Some(SpritesSpend {
+        partial: true,
+        ..SpritesSpend::default()
+    });
+    assert_eq!(
+        fleet_widget(&snap, true),
+        Some(("≥$0.00/h".to_string(), false))
+    );
+}
+
+#[test]
+fn fleet_widget_rounds_partial_burn_down_to_a_lower_bound() {
+    use thegn_core::placement::fleet_cost::SpritesSpend;
+    let mut snap = fleet_snap(1, 0.004, 0, 0);
+    snap.cost.sprites = Some(SpritesSpend {
+        burn_usd_per_hour: 0.004,
+        partial: true,
+        ..SpritesSpend::default()
+    });
+    assert_eq!(
+        fleet_widget(&snap, false),
+        Some(("≥$0.00/h est.".to_string(), false))
+    );
+
+    snap.cost.total_hourly = 0.116;
+    snap.cost.sprites = Some(SpritesSpend {
+        burn_usd_per_hour: 0.116,
+        partial: true,
+        ..SpritesSpend::default()
+    });
+    assert_eq!(
+        fleet_widget(&snap, false),
+        Some(("≥$0.11/h est.".to_string(), false))
+    );
+}
+
+#[test]
 fn fleet_widget_includes_metered_ai_burn() {
     let ai = |burn: f64| thegn_core::proxy::stats::AiSpend {
         burn_hourly: burn,

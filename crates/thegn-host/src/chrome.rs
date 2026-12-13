@@ -2615,24 +2615,27 @@ pub(crate) fn fleet_widget(
     // over the trailing hour. The zero-hide rule applies to the total.
     let burn = cost.total_hourly + snap.ai.burn_hourly.max(0.0);
     let warn = view.orphans > 0 || !view.missing.is_empty() || !cost.budget.is_empty();
+    let partial = cost.sprites.is_some_and(|s| s.partial);
     // Sprites billed today from the usage API keeps the meter on the bar even
     // when nothing burns right now (it is real spend, not an estimate).
     let billed = cost.sprites.is_some_and(|s| s.today_usd > 0.0);
-    if view.rows.is_empty() && burn <= 0.0 && !warn && !billed {
+    if view.rows.is_empty() && burn <= 0.0 && !warn && !billed && !partial {
         return None;
     }
     // A zero burn with nothing to flag (no unpriced VM, no warning) is hidden
     // unless `[bars] fleet_always_show` keeps the meter on the bar.
-    if !always_show && burn <= 0.0 && cost.unpriced == 0 && !warn && !billed {
+    if !always_show && burn <= 0.0 && cost.unpriced == 0 && !warn && !billed && !partial {
         return None;
     }
-    let mut text = if burn > 0.0 && burn < 0.01 {
+    let mut text = if partial {
+        format!("${:.2}/h", (burn.max(0.0) * 100.0).floor() / 100.0)
+    } else if burn > 0.0 && burn < 0.01 {
         "<$0.01/h".to_string()
     } else {
         format!("${:.2}/h", burn.max(0.0))
     };
     // An incomplete Sprites usage window makes the figure a lower bound.
-    if cost.sprites.is_some_and(|s| s.partial) {
+    if partial {
         text.insert(0, '≥');
     }
     // Sprites burn is estimated from recent usage at the published rates.

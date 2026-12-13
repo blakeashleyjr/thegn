@@ -280,12 +280,12 @@ fn file_search_paths(
         .filter(|(index, _)| only_ignored || !ignored.contains(source[*index].rel.as_path()))
         .map(|(index, score)| {
             let entry = &source[index];
-            let abs = root.join(&entry.display);
+            let abs = root.join(&entry.rel);
             let boost = frecency
                 .get(&abs)
                 .copied()
                 .unwrap_or(0)
-                .saturating_add(combo.get(&entry.display).copied().unwrap_or(0));
+                .saturating_add(combo.get(&path_identity(&entry.rel)).copied().unwrap_or(0));
             PathHit {
                 path: entry.display.clone(),
                 rel_path: entry.rel.clone(),
@@ -316,7 +316,9 @@ fn ranking_boosts(root: &Path, query: &str) -> (HashMap<PathBuf, u32>, HashMap<S
     for (key, count, last_used) in usage {
         let score = thegn_core::frecency::score(count, last_used, now);
         if let Some(path) = key.strip_prefix(&path_prefix) {
-            frecency.insert(root.join(path), (score * 20.0).min(20_000.0) as u32);
+            if let Some(path) = path_from_identity(path) {
+                frecency.insert(root.join(path), (score * 20.0).min(20_000.0) as u32);
+            }
         } else if let Some(path) = key.strip_prefix(&query_prefix) {
             combo.insert(path.to_string(), (score * 1000.0).min(100_000.0) as u32);
         }
@@ -327,6 +329,7 @@ fn ranking_boosts(root: &Path, query: &str) -> (HashMap<PathBuf, u32>, HashMap<S
 /// A content (grep) match, in thegn's shape.
 pub struct ContentHit {
     pub path: String,
+    pub rel_path: PathBuf,
     pub line_no: u64,
     pub line_text: String,
 }
@@ -339,6 +342,7 @@ pub fn content_search(root: &Path, query: &str, limit: usize) -> Vec<ContentHit>
     grep_collect(root, &matcher, limit, |entry, line_no, line_text| {
         ContentHit {
             path: entry.display.clone(),
+            rel_path: entry.rel.clone(),
             line_no,
             line_text,
         }
@@ -511,15 +515,68 @@ fn glob_match(glob: &str, path: &str) -> bool {
 
 /// Record that `rel_path` (relative to `root`) was opened for `query`.
 /// Best-effort; never fails the open.
-pub fn record_open(root: &Path, query: &str, rel_path: &str) {
+pub fn record_open(root: &Path, query: &str, rel_path: &Path) {
     let Ok(db) = thegn_core::db::Db::open() else {
         return;
     };
     let root_key = root.to_string_lossy();
-    let path_key = format!("file-search:path:{root_key}:{rel_path}");
-    let query_key = format!("file-search:query:{root_key}:{query}:{rel_path}");
+    let identity = path_identity(rel_path);
+    let path_key = format!("file-search:path:{root_key}:{identity}");
+    let query_key = format!("file-search:query:{root_key}:{query}:{identity}");
     let _ = db.bump_palette_usage(&path_key);
     let _ = db.bump_palette_usage(&query_key);
+}
+
+/// Preserve distinct OS paths in frecency keys. New UTF-8 keys are tagged so
+/// they cannot collide with the non-UTF-8 byte encoding.
+fn path_identity(path: &Path) -> String {
+    if let Some(path) = path.to_str() {
+        return format!("@utf8:{path}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::fmt::Write as _;
+        let mut encoded = String::from("@raw:");
+        for byte in path.as_os_str().as_bytes() {
+            write!(encoded, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        encoded
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+fn path_from_identity(identity: &str) -> Option<PathBuf> {
+    if let Some(path) = identity.strip_prefix("@utf8:") {
+        return Some(PathBuf::from(path));
+    }
+    if let Some(hex) = identity.strip_prefix("@raw:") {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let encoded = hex.as_bytes();
+            if encoded.len() % 2 != 0 {
+                return None;
+            }
+            let bytes = encoded
+                .chunks_exact(2)
+                .map(|pair| {
+                    let pair = std::str::from_utf8(pair).ok()?;
+                    u8::from_str_radix(pair, 16).ok()
+                })
+                .collect::<Option<Vec<_>>>()?;
+            return Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = hex;
+            return None;
+        }
+    }
+    Some(PathBuf::from(identity))
 }
 
 // ── In-memory list fuzzing (nucleo replacement, via neo_frizbee) ──────────────
@@ -573,26 +630,56 @@ mod tests {
         };
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        std::fs::write(root.join(&name), "needle\n").unwrap();
+        assert!(
+            thegn_core::util::git_cmd(root)
+                .args(["init", "--quiet"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(root.join(".gitignore"), b"caf\xe9.txt\n").unwrap();
+        if let Err(error) = std::fs::write(root.join(&name), "needle\n") {
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) {
+                return; // this filesystem rejects invalid UTF-8 names
+            }
+            panic!("writing non-UTF-8 fixture failed: {error}");
+        }
+        let colliding = PathBuf::from("caf\u{FFFD}.txt");
+        std::fs::write(root.join(&colliding), "needle\n").unwrap();
 
         let walked = walk_paths(root);
-        assert_eq!(walked.len(), 1);
-        assert_eq!(walked[0].rel, PathBuf::from(&name));
-        assert_eq!(walked[0].display, "caf\u{FFFD}.txt");
+        assert!(walked.iter().any(|path| path.rel == colliding));
+        assert!(walked.iter().any(|path| path.rel == PathBuf::from(&name)));
 
         rebuild(root);
         let hits = file_search(root, "caf", 10);
-        assert_eq!(hits.len(), 1, "{hits:?}");
-        assert_eq!(hits[0].path, "caf\u{FFFD}.txt", "display stays lossy text");
-        assert!(
-            root.join(&hits[0].rel_path).is_file(),
-            "file search hit must name the real file, got {:?}",
-            hits[0].rel_path
+        assert_eq!(hits.len(), 2, "ignored and colliding paths both searchable: {hits:?}");
+        assert!(hits.iter().all(|hit| hit.path == "caf\u{FFFD}.txt"));
+        assert!(hits.iter().all(|hit| root.join(&hit.rel_path).is_file()));
+        assert!(hits.iter().any(|hit| hit.rel_path == PathBuf::from(&name)));
+        assert!(hits.iter().any(|hit| hit.rel_path == colliding));
+        assert_eq!(
+            hits.last().map(|hit| &hit.rel_path),
+            Some(&PathBuf::from(&name))
         );
 
+        // Files search above proves the ignored pass retained the exact name.
+        // Remove the ignore rule so the content walker can return both labels.
+        std::fs::write(root.join(".gitignore"), b"").unwrap();
         let grep = content_search(root, "needle", 10);
-        assert_eq!(grep.len(), 1);
-        assert_eq!(grep[0].path, "caf\u{FFFD}.txt");
+        assert_eq!(grep.len(), 2);
+        assert!(grep.iter().all(|hit| hit.path == "caf\u{FFFD}.txt"));
+        assert!(grep.iter().any(|hit| hit.rel_path == PathBuf::from(&name)));
+
+        let exact_identity = path_identity(&PathBuf::from(&name));
+        assert_ne!(exact_identity, path_identity(&colliding));
+        assert_eq!(
+            path_from_identity(&exact_identity),
+            Some(PathBuf::from(&name))
+        );
     }
 
     /// THE-3460: a full root cache evicts the least recently used root, so a
@@ -604,17 +691,29 @@ mod tests {
         for i in 0..MAX_ROOTS {
             cache.insert(&root(i), Arc::new(Vec::new()));
         }
-        // Touch every root except root-7, newest-first, so a HashMap's
-        // arbitrary iteration order cannot pick the right victim by luck.
-        for i in (0..MAX_ROOTS).rev().filter(|&i| i != 7) {
-            assert!(cache.get(&root(i)).is_some());
+        let arbitrary_first = cache.entries.keys().next().unwrap().clone();
+        let victim = if arbitrary_first == root(7) {
+            root(8)
+        } else {
+            root(7)
+        };
+        // Touch every root except the expected victim, newest-first, so a
+        // HashMap's arbitrary iteration order cannot pick it by luck.
+        for i in (0..MAX_ROOTS).rev() {
+            let candidate = root(i);
+            if candidate != victim {
+                assert!(cache.get(&candidate).is_some());
+            }
         }
         cache.insert(&root(MAX_ROOTS), Arc::new(Vec::new()));
 
         assert_eq!(cache.entries.len(), MAX_ROOTS);
-        assert!(cache.get(&root(7)).is_none(), "LRU root-7 is evicted");
-        for i in (0..=MAX_ROOTS).filter(|&i| i != 7) {
-            assert!(cache.get(&root(i)).is_some(), "root-{i} must survive");
+        assert!(cache.get(&victim).is_none(), "least-recent root is evicted");
+        for i in 0..=MAX_ROOTS {
+            let candidate = root(i);
+            if candidate != victim {
+                assert!(cache.get(&candidate).is_some(), "{candidate:?} must survive");
+            }
         }
     }
 

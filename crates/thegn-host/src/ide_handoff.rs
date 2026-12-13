@@ -209,6 +209,15 @@ pub(crate) fn active_target(
     line: Option<usize>,
     col: Option<usize>,
 ) -> Result<(EditorTarget, String), String> {
+    active_target_path(session, path.map(Path::new), line, col)
+}
+
+pub(crate) fn active_target_path(
+    session: &crate::session::Session,
+    path: Option<&Path>,
+    line: Option<usize>,
+    col: Option<usize>,
+) -> Result<(EditorTarget, String), String> {
     let group = session
         .active_group()
         .filter(|group| !group.path.trim().is_empty())
@@ -243,6 +252,23 @@ pub(crate) fn dispatch_active(
     waker: &TerminalWaker,
 ) -> Result<(), String> {
     let (target, workspace_slug) = active_target(session, path, line, col)?;
+    dispatch(target, workspace_slug, source, placement, cfg, tx, waker);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_active_path(
+    session: &crate::session::Session,
+    path: &Path,
+    line: Option<usize>,
+    col: Option<usize>,
+    source: &'static str,
+    placement: PanePlacement,
+    cfg: &thegn_core::config::Config,
+    tx: &UnboundedSender<Outcome>,
+    waker: &TerminalWaker,
+) -> Result<(), String> {
+    let (target, workspace_slug) = active_target_path(session, Some(path), line, col)?;
     dispatch(target, workspace_slug, source, placement, cfg, tx, waker);
     Ok(())
 }
