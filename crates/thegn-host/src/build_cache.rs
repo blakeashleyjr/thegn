@@ -50,6 +50,7 @@ fn sanitize_segment(raw: &str) -> String {
                 '_'
             }
         })
+        .take(96)
         .collect()
 }
 
@@ -57,7 +58,11 @@ fn sanitize_segment(raw: &str) -> String {
 /// that sanitize to the same text (`x y` and `x_y`, `/a/b_c` and `/a_b/c`) on
 /// distinct private directories.
 fn short_hash(raw: &str) -> String {
-    let digest = thegn_core::util::hex_lower(Sha256::digest(raw.as_bytes()));
+    short_hash_bytes(raw.as_bytes())
+}
+
+fn short_hash_bytes(raw: &[u8]) -> String {
+    let digest = thegn_core::util::hex_lower(Sha256::digest(raw));
     digest[..12].to_string()
 }
 
@@ -82,6 +87,13 @@ fn isolated_cache_root(sandbox: &str) -> std::path::PathBuf {
         seg = "_".to_string();
     }
     sandbox_caches_base().join(format!("{seg}-{}", short_hash(sandbox)))
+}
+
+fn sandbox_identity(name: &str, worktree: &Path) -> String {
+    format!(
+        "{name}-{}",
+        short_hash_bytes(worktree.as_os_str().as_encoded_bytes())
+    )
 }
 
 /// Rewrite a writable cache mount so its host source is the sandbox-private copy
@@ -116,6 +128,14 @@ const LOG_DIR: &str = "compiler-cache-log";
 
 fn compiler_cache_dirs(sandbox: &str) -> CompilerCacheDirs {
     let root = isolated_cache_root(sandbox);
+    compiler_cache_dirs_at_root(root)
+}
+
+fn compiler_cache_dirs_for_spec(spec: &SandboxSpec) -> CompilerCacheDirs {
+    compiler_cache_dirs(&sandbox_identity(&spec.name, &spec.worktree))
+}
+
+fn compiler_cache_dirs_at_root(root: std::path::PathBuf) -> CompilerCacheDirs {
     CompilerCacheDirs {
         wrapper: root.join(WRAPPER_DIR),
         log: root.join(LOG_DIR),
@@ -136,7 +156,10 @@ fn compiler_cache_mounts(existing: &[Mount], dirs: &CompilerCacheDirs) -> Vec<Mo
     };
     // A read-only bind is valid over any parent, writable or not, so it is
     // kept unless the exact path is already mounted.
-    if !existing.iter().any(|m| m.host == wrapper.host) {
+    if !existing
+        .iter()
+        .any(|m| m.host == wrapper.host && m.dest == wrapper.dest && m.ro)
+    {
         out.push(wrapper);
     }
     let log = Mount {
@@ -156,17 +179,20 @@ fn compiler_cache_mounts(existing: &[Mount], dirs: &CompilerCacheDirs) -> Vec<Mo
 fn latest_fallback_line(base: &Path) -> Option<String> {
     let entries = std::fs::read_dir(base).ok()?;
     entries
-        .take(4096)
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let log = entry.path().join(LOG_DIR).join(FALLBACK_LOG);
             let modified = std::fs::symlink_metadata(&log).ok()?.modified().ok()?;
-            Some((modified, log))
+            let bytes = read_bounded_regular_file(&log, 4096)?;
+            let text = String::from_utf8(bytes).ok()?;
+            let line = text.lines().last()?.trim();
+            if line.is_empty() {
+                return None;
+            }
+            Some((modified, line.to_string()))
         })
         .max_by_key(|(modified, _)| *modified)
-        .and_then(|(_, log)| read_bounded_regular_file(&log, 4096))
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|text| text.lines().last().map(str::to_string))
+        .map(|(_, line)| line)
 }
 
 /// Prepare an isolated cache overmount: create the private source and make sure
@@ -186,8 +212,12 @@ fn prepare_isolated_mount(existing: &[Mount], m: &Mount) -> bool {
     thegn_core::sandbox_mounts::keep_cfg_mount(existing, &at_dest)
 }
 
-fn write_fail_soft_wrapper_in(sccache: &str, dir: &Path, log_dir: &Path) -> Option<String> {
-    let timeout = thegn_core::util::which_path("timeout")?;
+fn write_fail_soft_wrapper_in(
+    sccache: &str,
+    dir: &Path,
+    log_dir: &Path,
+    timeout: &str,
+) -> Option<String> {
     for d in [dir, log_dir] {
         std::fs::create_dir_all(d).ok()?;
         crate::platform::restrict_dir_owner_only_checked(d).ok()?;
@@ -485,6 +515,32 @@ fn apply_sandbox_compiler_cache_with<F>(
 where
     F: FnOnce(&[String]) -> bool,
 {
+    apply_sandbox_compiler_cache_with_tools(
+        spec,
+        cfg,
+        repo_root,
+        agent_env,
+        thegn_core::util::which_path("sccache"),
+        thegn_core::util::which_path("timeout"),
+        write_fail_soft_wrapper_in,
+        probe,
+    )
+}
+
+fn apply_sandbox_compiler_cache_with_tools<F, W>(
+    spec: &mut SandboxSpec,
+    cfg: &Config,
+    repo_root: &Path,
+    agent_env: &[(String, String)],
+    sccache: Option<String>,
+    timeout: Option<String>,
+    write_wrapper: W,
+    probe: F,
+) -> SandboxCacheDecision
+where
+    F: FnOnce(&[String]) -> bool,
+    W: FnOnce(&str, &Path, &Path, &str) -> Option<String>,
+{
     if cfg.sandbox.compiler_cache == SandboxCompilerCache::Off {
         strip_sccache(spec, agent_env);
         return SandboxCacheDecision {
@@ -502,7 +558,7 @@ where
             reason: "custom compiler wrapper preserved; sccache policy not applied".to_string(),
         };
     }
-    let Some(binary) = thegn_core::util::which_path("sccache") else {
+    let Some(binary) = sccache else {
         strip_sccache(spec, agent_env);
         return SandboxCacheDecision {
             active: false,
@@ -527,9 +583,40 @@ where
             ),
         };
     }
-    let dirs = compiler_cache_dirs(&spec.name);
-    let Some(fail_soft_wrapper) = write_fail_soft_wrapper_in(&binary, &dirs.wrapper, &dirs.log)
-    else {
+    if matches!(
+        spec.file_access,
+        thegn_core::config::FileAccess::All | thegn_core::config::FileAccess::Host
+    ) {
+        strip_sccache(spec, agent_env);
+        return SandboxCacheDecision {
+            active: false,
+            reason: "compiler wrapper cannot be protected under unrestricted file access; using rustc directly".to_string(),
+        };
+    }
+    let dirs = compiler_cache_dirs_for_spec(spec);
+    if spec.mounts.iter().any(|mount| {
+        !mount.ro
+            && (Path::new(&dirs.wrapper).starts_with(&mount.host)
+                || Path::new(&dirs.wrapper).starts_with(&mount.dest)
+                || Path::new(&mount.host).starts_with(&dirs.wrapper)
+                || Path::new(&mount.dest).starts_with(&dirs.wrapper))
+    }) {
+        strip_sccache(spec, agent_env);
+        return SandboxCacheDecision {
+            active: false,
+            reason:
+                "compiler wrapper source overlaps a writable sandbox mount; using rustc directly"
+                    .to_string(),
+        };
+    }
+    let Some(timeout) = timeout else {
+        strip_sccache(spec, agent_env);
+        return SandboxCacheDecision {
+            active: false,
+            reason: "timeout is not available; using rustc directly".to_string(),
+        };
+    };
+    let Some(fail_soft_wrapper) = write_wrapper(&binary, &dirs.wrapper, &dirs.log, &timeout) else {
         strip_sccache(spec, agent_env);
         return SandboxCacheDecision {
             active: false,
@@ -546,7 +633,7 @@ where
             ro: false,
             cache: true,
         },
-        &spec.name,
+        &sandbox_identity(&spec.name, &spec.worktree),
     );
     if prepare_isolated_mount(&spec.mounts, &mount) {
         spec.mounts.push(mount);
@@ -759,7 +846,12 @@ fn sandbox_cache_mounts_at_home(
 /// `$HOME` bind in the already-resolved spec, so we never add a redundant mount
 /// where `$HOME` is already writable.
 pub(crate) fn inject_cache_mounts(spec: &mut SandboxSpec, cfg: &Config, repo_root: &Path) {
-    overmount_caches(&mut spec.mounts, cfg, repo_root, &spec.name);
+    overmount_caches(
+        &mut spec.mounts,
+        cfg,
+        repo_root,
+        &sandbox_identity(&spec.name, &spec.worktree),
+    );
 }
 
 /// Core of [`inject_cache_mounts`], on the raw mount list so it's testable
@@ -943,7 +1035,7 @@ mod tests {
         let mut cfg = Config::default();
         assert_eq!(resolved_sccache_dir(&cfg, Path::new("/repo")), None);
         cfg.disk.sccache = true;
-        if let Ok(home) = std::env::var("HOME") {
+        if let Some(home) = std::env::var("HOME").ok().filter(|home| !home.is_empty()) {
             assert_eq!(
                 resolved_sccache_dir(&cfg, Path::new("/repo")),
                 Some(format!("{home}/.cache/sccache"))
@@ -957,10 +1049,24 @@ mod tests {
     }
 
     #[test]
+    fn empty_home_is_unresolved_through_pane_and_sandbox_entry_points() {
+        let _env = crate::testenv::EnvVarGuard::set(&[("HOME", "")]);
+        let mut cfg = Config::default();
+        cfg.disk.sccache = true;
+        assert_eq!(resolved_sccache_dir(&cfg, Path::new("/repo")), None);
+        assert!(
+            !build_env_vars(&cfg, Path::new("/repo"))
+                .iter()
+                .any(|(key, _)| key == "SCCACHE_DIR" || key == "RUSTC_WRAPPER")
+        );
+        assert_eq!(sandbox_sccache_dir(&cfg, Path::new("/repo")), None);
+    }
+
+    #[test]
     fn sandbox_cache_mounts_always_covers_the_hook_frameworks() {
         let cfg = Config::default(); // sccache off, no shared target
         let mounts = sandbox_cache_mounts(&cfg, Path::new("/repo"));
-        if let Ok(home) = std::env::var("HOME") {
+        if let Some(home) = std::env::var("HOME").ok().filter(|home| !home.is_empty()) {
             // The prek / pre-commit hook-framework caches are mounted regardless
             // of sccache, and always read-write & path-preserving.
             for name in ["prek", "pre-commit"] {
@@ -1136,6 +1242,30 @@ mod tests {
         assert_eq!(isolated_cache_root("x y"), isolated_cache_root("x y"));
         let root = isolated_cache_root("../..");
         assert_eq!(root.parent(), Some(sandbox_caches_base().as_path()));
+        let long_a = format!("{}a", "x".repeat(249));
+        let long_b = format!("{}b", "x".repeat(249));
+        let bounded_a = format!("{}-{}", sanitize_segment(&long_a), short_hash(&long_a));
+        let bounded_b = format!("{}-{}", sanitize_segment(&long_b), short_hash(&long_b));
+        assert!(bounded_a.len() <= 255 && bounded_b.len() <= 255);
+        assert_ne!(bounded_a, bounded_b, "digest covers the full raw value");
+        let long_dest = format!("/{}", "d".repeat(250));
+        let isolated = isolate_cache_mount(
+            Mount {
+                host: long_dest.clone(),
+                dest: long_dest,
+                ro: false,
+                cache: true,
+            },
+            &"sandbox".repeat(40),
+        );
+        assert!(Path::new(&isolated.host).file_name().unwrap().len() <= 255);
+        assert!(
+            isolated_cache_root(&"sandbox".repeat(40))
+                .file_name()
+                .unwrap()
+                .len()
+                <= 255
+        );
     }
 
     #[test]
@@ -1170,6 +1300,7 @@ mod tests {
         assert!(!a.log.starts_with(&a.wrapper) && !a.wrapper.starts_with(&a.log));
 
         let tmp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
         let fake_sccache = tmp.path().join("sccache");
         let wrapper_dir = tmp.path().join("root").join(WRAPPER_DIR);
         let log_dir = tmp.path().join("root").join(LOG_DIR);
@@ -1177,16 +1308,23 @@ mod tests {
             wrapper: wrapper_dir.clone(),
             log: log_dir.clone(),
         };
-        let wrapper =
-            write_fail_soft_wrapper_in(&fake_sccache.to_string_lossy(), &wrapper_dir, &log_dir)
-                .expect("timeout(1) is required to materialize the wrapper");
-        assert!(Path::new(&wrapper).starts_with(&wrapper_dir));
-        let script = std::fs::read_to_string(&wrapper).unwrap();
-        assert!(
-            script.contains(&*log_dir.join(FALLBACK_LOG).to_string_lossy()),
-            "the wrapper logs into the writable log directory: {script}"
-        );
-        assert!(!script.contains(&*wrapper_dir.join(FALLBACK_LOG).to_string_lossy()));
+        #[cfg(unix)]
+        {
+            let wrapper = write_fail_soft_wrapper_in(
+                &fake_sccache.to_string_lossy(),
+                &wrapper_dir,
+                &log_dir,
+                "/fixture/timeout",
+            )
+            .expect("the injected timeout path permits script materialization");
+            assert!(Path::new(&wrapper).starts_with(&wrapper_dir));
+            let script = std::fs::read_to_string(&wrapper).unwrap();
+            assert!(
+                script.contains(&*log_dir.join(FALLBACK_LOG).to_string_lossy()),
+                "the wrapper logs into the writable log directory: {script}"
+            );
+            assert!(!script.contains(&*wrapper_dir.join(FALLBACK_LOG).to_string_lossy()));
+        }
 
         // Under a read-only parent (the hardened $HOME bind) and with no parent
         // at all, the wrapper is read-only and only the log is writable.
@@ -1208,7 +1346,7 @@ mod tests {
                 mounts
                     .iter()
                     .filter(|m| !m.ro)
-                    .all(|m| !Path::new(&wrapper).starts_with(&m.host)),
+                    .all(|m| !Path::new(&dirs.wrapper).starts_with(&m.host)),
                 "no writable mount may contain the wrapper: {mounts:?}"
             );
             assert!(
@@ -1221,27 +1359,153 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_cache_auto_gives_each_sandbox_its_own_read_only_wrapper() {
-        if thegn_core::util::which_path("sccache").is_none() {
-            return;
+    fn wrapper_mount_is_rendered_read_only_with_conflicting_writable_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = CompilerCacheDirs {
+            wrapper: tmp.path().join("private/wrapper"),
+            log: tmp.path().join("private/log"),
+        };
+        let writable_parent = Mount {
+            host: tmp.path().join("private").to_string_lossy().into_owned(),
+            dest: tmp.path().join("private").to_string_lossy().into_owned(),
+            ro: false,
+            cache: false,
+        };
+        let conflicting = Mount {
+            host: dirs.wrapper.to_string_lossy().into_owned(),
+            dest: tmp
+                .path()
+                .join("other-destination")
+                .to_string_lossy()
+                .into_owned(),
+            ro: false,
+            cache: false,
+        };
+        std::fs::create_dir_all(&dirs.wrapper).unwrap();
+        std::fs::create_dir_all(&conflicting.dest).unwrap();
+        let mut spec = policy_bwrap_spec();
+        spec.mounts
+            .extend([writable_parent.clone(), conflicting.clone()]);
+        spec.mounts
+            .extend(compiler_cache_mounts(&spec.mounts, &dirs));
+        let argv =
+            thegn_core::sandbox::enter_argv(&spec, "true").expect("fixture bwrap plan renders");
+        assert!(
+            argv.windows(3).any(|args| {
+                args[0] == "--ro-bind"
+                    && args[1] == dirs.wrapper.to_string_lossy()
+                    && args[2] == dirs.wrapper.to_string_lossy()
+            }),
+            "effective argv must bind the wrapper read-only: {argv:?}"
+        );
+        assert!(argv.windows(3).any(|args| {
+            args[0] == "--bind"
+                && args[1] == writable_parent.host
+                && args[2] == writable_parent.dest
+        }));
+        assert!(argv.windows(3).any(|args| {
+            args[0] == "--bind" && args[1] == conflicting.host && args[2] == conflicting.dest
+        }));
+
+        let cfg = Config {
+            sandbox: thegn_core::config::SandboxConfig {
+                compiler_cache: SandboxCompilerCache::Auto,
+                ..Default::default()
+            },
+            disk: thegn_core::config::DiskConfig {
+                sccache_dir: "/tmp/cache-policy-test".into(),
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let mut unsafe_spec = policy_bwrap_spec();
+        let unsafe_dirs = compiler_cache_dirs_for_spec(&unsafe_spec);
+        unsafe_spec.mounts.push(Mount {
+            host: unsafe_dirs
+                .wrapper
+                .parent()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            dest: unsafe_dirs
+                .wrapper
+                .parent()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            ro: false,
+            cache: false,
+        });
+        unsafe_spec.mounts.push(Mount {
+            host: unsafe_dirs.wrapper.to_string_lossy().into_owned(),
+            dest: unsafe_dirs.wrapper.to_string_lossy().into_owned(),
+            ro: false,
+            cache: false,
+        });
+        let decision = apply_sandbox_compiler_cache_with_tools(
+            &mut unsafe_spec,
+            &cfg,
+            Path::new("/repo"),
+            &[],
+            Some("/fixture/sccache".into()),
+            Some("/fixture/timeout".into()),
+            |_, _, _, _| Some("/fixture/wrapper".into()),
+            |_| panic!("unprotected wrapper source must decline before probe"),
+        );
+        assert!(!decision.active);
+        assert!(decision.reason.contains("writable sandbox mount"));
+
+        for access in [
+            thegn_core::config::FileAccess::All,
+            thegn_core::config::FileAccess::Host,
+        ] {
+            let mut unrestricted = policy_bwrap_spec();
+            unrestricted.file_access = access;
+            let decision = apply_sandbox_compiler_cache_with_tools(
+                &mut unrestricted,
+                &cfg,
+                Path::new("/repo"),
+                &[],
+                Some("/fixture/sccache".into()),
+                Some("/fixture/timeout".into()),
+                |_, _, _, _| Some("/fixture/wrapper".into()),
+                |_| panic!("unrestricted file access must decline before probe"),
+            );
+            assert!(!decision.active);
+            assert!(decision.reason.contains("unrestricted file access"));
         }
+    }
+
+    #[test]
+    fn sandbox_cache_auto_gives_each_sandbox_its_own_read_only_wrapper() {
         let mut cfg = Config::default();
         cfg.sandbox.compiler_cache = SandboxCompilerCache::Auto;
         cfg.disk.sccache_dir = "/tmp/thegn-sccache-policy-test-wrapper".into();
-        let launch = |name: &str| {
-            let mut spec = SandboxSpec {
-                name: name.into(),
-                ..policy_bwrap_spec()
-            };
-            let decision =
-                apply_sandbox_compiler_cache_with(&mut spec, &cfg, Path::new("/repo"), &[], |_| {
-                    true
-                });
+        let tools = tempfile::tempdir().unwrap();
+        let binary = tools.path().join("sccache");
+        let timeout = tools.path().join("timeout");
+        std::fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&timeout, "#!/bin/sh\nexit 0\n").unwrap();
+        let launch = |worktree: &str| {
+            let mut spec = policy_bwrap_spec();
+            spec.name = thegn_core::sandbox::container_name_for_config_profile(worktree, "default");
+            spec.worktree = Path::new(worktree).to_path_buf();
+            let decision = apply_sandbox_compiler_cache_with_tools(
+                &mut spec,
+                &cfg,
+                Path::new("/repo"),
+                &[],
+                Some(binary.to_string_lossy().into_owned()),
+                Some(timeout.to_string_lossy().into_owned()),
+                |_, wrapper, _, _| Some(wrapper.to_string_lossy().into_owned()),
+                |_| true,
+            );
             assert!(decision.active, "{}", decision.reason);
             spec
         };
-        let a = launch("wrapper-a");
-        let b = launch("wrapper-b");
+        let a = launch("/tmp/work_x");
+        let b = launch("/tmp/work-x");
+        assert_eq!(a.name, b.name, "slugged launch names collide");
         let wrapper_a = &a.env_overrides["RUSTC_WRAPPER"];
         assert_ne!(wrapper_a, &b.env_overrides["RUSTC_WRAPPER"]);
         for spec in [&a, &b] {
@@ -1275,7 +1539,19 @@ mod tests {
             .set_modified(old)
             .unwrap();
         write("newer", "newer fallback");
-        std::fs::create_dir_all(base.path().join("no-log")).unwrap();
+        let invalid = base.path().join("invalid").join(LOG_DIR);
+        std::fs::create_dir_all(&invalid).unwrap();
+        let invalid_log = invalid.join(FALLBACK_LOG);
+        std::fs::write(&invalid_log, [0xff, 0xfe]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&invalid_log)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
+            .unwrap();
+        for index in 0..4097 {
+            std::fs::create_dir_all(base.path().join(format!("no-log-{index}"))).unwrap();
+        }
         assert_eq!(
             latest_fallback_line(base.path()).as_deref(),
             Some("newer fallback")
@@ -1463,9 +1739,13 @@ mod tests {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let fallback_log = temp.path().join("fallback.log");
-        let wrapper =
-            write_fail_soft_wrapper_in(&fake_sccache.to_string_lossy(), temp.path(), temp.path())
-                .unwrap();
+        let wrapper = write_fail_soft_wrapper_in(
+            &fake_sccache.to_string_lossy(),
+            temp.path(),
+            temp.path(),
+            "/usr/bin/timeout",
+        )
+        .unwrap();
 
         #[expect(
             clippy::disallowed_methods,
@@ -1596,7 +1876,7 @@ mod tests {
             "contained repeated compile did not produce a real sccache hit"
         );
 
-        let fallback_log = compiler_cache_dirs(&spec.name).log.join(FALLBACK_LOG);
+        let fallback_log = compiler_cache_dirs_for_spec(&spec).log.join(FALLBACK_LOG);
         let _ = std::fs::remove_file(&fallback_log);
         let compiler_error = format!(
             "mkdir -p /tmp/thegn-cache-error-out; \

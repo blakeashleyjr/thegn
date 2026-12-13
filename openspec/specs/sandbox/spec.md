@@ -1744,14 +1744,22 @@ Auto SHALL verify the wrapper and transport through the effective containment;
 when that probe is unreachable or unwritable, launch SHALL remove the wrapper,
 compile directly, and expose a degradation diagnostic rather than fail solely
 because the optional cache is absent. The fail-soft wrapper a sandbox executes
-SHALL be private to that sandbox and bound read-only; only its own fallback log
-directory SHALL be writable. Private cache sources SHALL stay distinct for
-distinct sandbox names and destinations, even when their sanitized names match.
+SHALL be private to that launch identity and bound read-only; its host source
+SHALL not be inside any writable sandbox mount. Only its own fallback log
+directory SHALL be writable. If effective file access or a conflicting mount
+prevents that protection, auto mode SHALL use direct rustc. Private cache
+sources SHALL stay distinct for distinct worktree identities, sandbox names and
+destinations, even when their display or sanitized names match.
 
 #### Scenario: One sandbox cannot replace another's compiler wrapper
 
 - **WHEN** two sandboxes launch with compiler cache auto and one renames a file over its wrapper path
 - **THEN** the attempt fails on the read-only bind, and the other sandbox runs only the host-written wrapper from its own private directory
+
+#### Scenario: Unrestricted access cannot protect the wrapper source
+
+- **WHEN** compiler cache auto is requested with unrestricted file access or a writable mount covering the wrapper source
+- **THEN** the launch uses direct rustc without applying the compiler wrapper
 
 #### Scenario: The dev shell injects a disabled wrapper
 
