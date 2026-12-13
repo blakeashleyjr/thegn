@@ -2672,7 +2672,11 @@ fn reap_plan_limited(
         .map(|run| (run.id, run))
         .collect();
     let evidence = reap_row_evidence(db, &rows);
-    Ok((reap_plan_rows(&rows, live_ids, &evidence), run_refs, truncated))
+    Ok((
+        reap_plan_rows(&rows, live_ids, &evidence),
+        run_refs,
+        truncated,
+    ))
 }
 
 /// The per-row database evidence the reap plan needs beyond the row snapshot:
@@ -2691,10 +2695,7 @@ pub(crate) struct ReapRowEvidence {
 }
 
 /// Read `ReapRowEvidence` for every row. Database reads only.
-pub(crate) fn reap_row_evidence(
-    db: &Db,
-    rows: &[AgentDispatch],
-) -> HashMap<i64, ReapRowEvidence> {
+pub(crate) fn reap_row_evidence(db: &Db, rows: &[AgentDispatch]) -> HashMap<i64, ReapRowEvidence> {
     rows.iter()
         .map(|row| {
             let mut evidence = ReapRowEvidence::default();
@@ -2750,11 +2751,9 @@ fn reap_close_done_override(
                 why: "worker is gone and its report is bound to an older or changed artifact commit — file a fresh report at the current HEAD, or decide by hand",
             })
         }
-        pipeline_run::ReportCommitBinding::Unknown => {
-            Some(pipeline_reap::ReapVerdict::Unknown {
-                why: "worker is gone but the report's commit binding could not be verified; retry the reap, or reconcile this row by hand",
-            })
-        }
+        pipeline_run::ReportCommitBinding::Unknown => Some(pipeline_reap::ReapVerdict::Unknown {
+            why: "worker is gone but the report's commit binding could not be verified; retry the reap, or reconcile this row by hand",
+        }),
         pipeline_run::ReportCommitBinding::Unbound | pipeline_run::ReportCommitBinding::Bound => {
             None
         }
@@ -7193,8 +7192,12 @@ mod tests {
         let (_repo_dir, db_dir, db, row, root) = trusted_done_fixture("reap-stale-binding");
         // The report was filed at the first artifact commit ...
         let first = git_out_allow_empty(&root, &["rev-parse", "HEAD"]).unwrap();
-        db.set_dispatch_report_bound(row.id, "PASS\ngate: just test -- exit 0", Some(first.trim()))
-            .unwrap();
+        db.set_dispatch_report_bound(
+            row.id,
+            "PASS\ngate: just test -- exit 0",
+            Some(first.trim()),
+        )
+        .unwrap();
         // ... and the artifact changed in a later commit, which is attested.
         let artifact = row.artifact_path.clone().unwrap();
         std::fs::write(root.join(&artifact), "# rewritten handoff\n").unwrap();
