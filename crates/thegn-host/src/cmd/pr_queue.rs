@@ -123,13 +123,13 @@ fn repo_root() -> Result<PathBuf> {
 
 fn rows(root: &Path) -> Result<Vec<PrQueueRow>> {
     let db = Db::open()?;
-    Ok(pr_driver::rows_for_repo(&db, root))
+    pr_driver::rows_for_repo(&db, root)
 }
 
 fn list(json: bool) -> Result<()> {
     let root = repo_root()?;
     let db = Db::open()?;
-    let rows = pr_driver::rows_for_repo(&db, &root);
+    let rows = pr_driver::rows_for_repo(&db, &root)?;
     let listed = listed_rows(&db, &rows)?;
     if json {
         return super::emit_json(&listed);
@@ -315,7 +315,7 @@ fn rm(number: u64) -> Result<()> {
         .canonicalize()
         .context("canonicalize repo root")?;
     let db = Db::open()?;
-    let mut matches: Vec<_> = pr_driver::rows_for_repo(&db, &root)
+    let mut matches: Vec<_> = pr_driver::rows_for_repo(&db, &root)?
         .into_iter()
         .filter(|row| row.number == number)
         .collect();
@@ -345,7 +345,7 @@ fn rebind(number: u64, worktree: Option<String>, no_worktree: bool) -> Result<()
         .canonicalize()
         .context("canonicalize repo root")?;
     let db = Db::open()?;
-    let rows = pr_driver::rows_for_repo(&db, &root);
+    let rows = pr_driver::rows_for_repo(&db, &root)?;
     let old = rebind_target(&rows, number)?;
     let explicit = worktree.is_some();
     let wt_path = if no_worktree {
@@ -489,7 +489,7 @@ fn drain(cfg: &Config, json: bool) -> Result<()> {
     let pq = cfg.repo_pr_queue(&root);
     let db = Db::open()?;
 
-    let items: Vec<PrItem> = pr_driver::rows_for_repo(&db, &root)
+    let items: Vec<PrItem> = pr_driver::rows_for_repo(&db, &root)?
         .iter()
         // Settled rows are done with — re-queue one explicitly to look again.
         .filter(|r| !matches!(r.status.as_str(), "merged" | "closed" | "needs_human"))

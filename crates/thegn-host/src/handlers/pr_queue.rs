@@ -303,7 +303,14 @@ pub(crate) fn drive_blocking(
                 return;
             }
         };
-        let items: Vec<PrItem> = pr_driver::rows_for_repo(&db, &root)
+        let rows = match pr_driver::rows_for_repo(&db, &root) {
+            Ok(rows) => rows,
+            Err(e) => {
+                send(PrqMsg::Failed(format!("db: {e}")));
+                return;
+            }
+        };
+        let items: Vec<PrItem> = rows
             .iter()
             .filter(|r| !matches!(r.status.as_str(), "merged" | "closed" | "needs_human"))
             .map(PrItem::from)
