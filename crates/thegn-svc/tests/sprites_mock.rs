@@ -41,58 +41,89 @@ fn start_delete_mock_get(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let deletes = Arc::new(Mutex::new(0usize));
-    let accepted = Arc::new(Mutex::new(false));
     let d = deletes.clone();
-    let a = accepted.clone();
+    thread::spawn(move || serve_delete_mock(listener, fail_first, get_status, d));
+    (format!("http://127.0.0.1:{port}/v1"), deletes)
+}
+
+/// A port nothing listens on (bound, then released): a connection to it is
+/// refused, which reqwest reports as a transient connect error.
+fn dead_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Like [`start_delete_mock`], but nothing listens for the first `delay`:
+/// the first DELETE meets a refused connection (a transport error, not a
+/// status), and later attempts reach a server that answers `204`.
+fn start_late_delete_mock(delay: Duration) -> (String, Arc<Mutex<usize>>) {
+    let port = dead_port();
+    let deletes = Arc::new(Mutex::new(0usize));
+    let d = deletes.clone();
     thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let d = d.clone();
-            let a = a.clone();
-            thread::spawn(move || {
-                let mut writer = stream.try_clone().unwrap();
-                let mut reader = stream;
-                let mut line = String::new();
-                if read_line(&mut reader, &mut line).is_none() {
-                    return;
-                }
-                let method = line.split_whitespace().next().unwrap_or("").to_string();
-                // Drain the headers so the client's request completes cleanly.
-                loop {
-                    let mut h = String::new();
-                    if read_line(&mut reader, &mut h).is_none() {
-                        break;
-                    }
-                    if h.trim_end().is_empty() {
-                        break;
-                    }
-                }
-                let (status, body): (&str, &[u8]) = if method == "DELETE" {
-                    let mut n = d.lock().unwrap();
-                    *n += 1;
-                    if *n <= fail_first {
-                        ("500 Internal Server Error", b"boom")
-                    } else {
-                        *a.lock().unwrap() = true;
-                        ("204 No Content", b"")
-                    }
-                } else if *a.lock().unwrap() {
-                    ("404 Not Found", b"no route")
-                } else if get_status.starts_with("200") {
-                    (get_status, b"{}")
-                } else {
-                    (get_status, b"no route")
-                };
-                let head = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = writer.write_all(head.as_bytes()); // best-effort: client may have disconnected
-                let _ = writer.write_all(body); // best-effort: client may have disconnected
-                let _ = writer.flush(); // best-effort: client may have disconnected
-            });
-        }
+        thread::sleep(delay);
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        serve_delete_mock(listener, 0, "404 Not Found", d);
     });
     (format!("http://127.0.0.1:{port}/v1"), deletes)
+}
+
+fn serve_delete_mock(
+    listener: TcpListener,
+    fail_first: usize,
+    get_status: &'static str,
+    d: Arc<Mutex<usize>>,
+) {
+    let a = Arc::new(Mutex::new(false));
+    for stream in listener.incoming().flatten() {
+        let d = d.clone();
+        let a = a.clone();
+        thread::spawn(move || {
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = stream;
+            let mut line = String::new();
+            if read_line(&mut reader, &mut line).is_none() {
+                return;
+            }
+            let method = line.split_whitespace().next().unwrap_or("").to_string();
+            // Drain the headers so the client's request completes cleanly.
+            loop {
+                let mut h = String::new();
+                if read_line(&mut reader, &mut h).is_none() {
+                    break;
+                }
+                if h.trim_end().is_empty() {
+                    break;
+                }
+            }
+            let (status, body): (&str, &[u8]) = if method == "DELETE" {
+                let mut n = d.lock().unwrap();
+                *n += 1;
+                if *n <= fail_first {
+                    ("500 Internal Server Error", b"boom")
+                } else {
+                    *a.lock().unwrap() = true;
+                    ("204 No Content", b"")
+                }
+            } else if *a.lock().unwrap() {
+                ("404 Not Found", b"no route")
+            } else if get_status.starts_with("200") {
+                (get_status, b"{}")
+            } else {
+                (get_status, b"no route")
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = writer.write_all(head.as_bytes()); // best-effort: client may have disconnected
+            let _ = writer.write_all(body); // best-effort: client may have disconnected
+            let _ = writer.flush(); // best-effort: client may have disconnected
+        });
+    }
 }
 
 /// A mock for destroy-without-proof: `GET /v1/sprites/<name>` answers
@@ -448,6 +479,65 @@ fn destroy_gives_up_bounded_on_persistent_500() {
         3,
         "exactly the bounded number of attempts, then give up"
     );
+}
+
+#[test]
+fn destroy_retries_a_transient_transport_error_on_delete() {
+    // THE-3344: the first DELETE meets a refused connection (no HTTP status).
+    // Like a transient 5xx, that is retried within the bounded budget instead
+    // of returning at once and leaving a paid sprite running.
+    let (base, deletes) = start_late_delete_mock(Duration::from_millis(250));
+    let (p, _ledger) = recorded(&base, "tgtest1");
+    rt().block_on(p.destroy("tgtest1"))
+        .expect("a refused first DELETE is retried");
+    assert_eq!(
+        *deletes.lock().unwrap(),
+        1,
+        "the retry reached the server once it was up"
+    );
+}
+
+#[test]
+fn transport_errors_never_echo_the_endpoint_url() {
+    // THE-3344: reqwest's Display names the full request URL (query included:
+    // continuation tokens, fs `path=` values). Provider errors keep only a
+    // value-free category, whichever operation failed and however rendered.
+    let base = format!("http://127.0.0.1:{}/v1", dead_port());
+    let rt = rt();
+    let (p, _ledger) = recorded(&base, "tgtest1");
+    let errors = [
+        ("list", rt.block_on(p.list()).unwrap_err()),
+        (
+            "read",
+            rt.block_on(p.read("tgtest1", "/workspace/secret-name.txt"))
+                .unwrap_err(),
+        ),
+        (
+            "list_dir",
+            rt.block_on(p.list_dir("tgtest1", "/workspace/secret-dir"))
+                .unwrap_err(),
+        ),
+        (
+            "delete",
+            rt.block_on(ProviderFiles::delete(
+                &p,
+                "tgtest1",
+                "/workspace/secret-name.txt",
+            ))
+            .unwrap_err(),
+        ),
+        ("destroy", rt.block_on(p.destroy("tgtest1")).unwrap_err()),
+    ];
+    let (fresh, _fresh_ledger) = scoped(&base, "newone");
+    let create = rt.block_on(fresh.create()).unwrap_err();
+    for (operation, error) in errors.iter().chain([("create", create)].iter()) {
+        for rendered in [format!("{error:#}"), format!("{error:?}")] {
+            assert!(
+                !rendered.contains("127.0.0.1") && !rendered.contains("path="),
+                "{operation} leaked the endpoint: {rendered}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -4,7 +4,7 @@
 
 use super::{
     CONTROL_TIMEOUT, ExecControl, ExecSpec, ExecStderr, Provider, SpritesProvider, StderrTail,
-    StreamingExec,
+    StreamingExec, redacted_transport_error,
 };
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -119,14 +119,12 @@ impl SpritesProvider {
             .timeout(CONTROL_TIMEOUT)
             .send()
             .await
-            .context("sprites: kill exec session")?;
+            .map_err(|error| redacted_transport_error("sprites", "kill exec session", &error))?;
         const MAX_KILL_BODY_BYTES: usize = 64 * 1024;
         let mut body_len = 0;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .context("sprites: read kill exec response")?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            redacted_transport_error("sprites", "read kill exec response", &error)
+        })? {
             if chunk.len() > MAX_KILL_BODY_BYTES.saturating_sub(body_len) {
                 bail!("sprites: kill exec response exceeds size limit");
             }
@@ -210,7 +208,7 @@ impl SpritesProvider {
             .timeout(CONTROL_TIMEOUT)
             .send()
             .await
-            .context("sprites: query session roster")?;
+            .map_err(|error| redacted_transport_error("sprites", "query session roster", &error))?;
         if response.status() != reqwest::StatusCode::OK {
             bail!(
                 "sprites: session roster request failed ({})",
@@ -222,7 +220,7 @@ impl SpritesProvider {
         while let Some(chunk) = response
             .chunk()
             .await
-            .context("sprites: read session roster")?
+            .map_err(|error| redacted_transport_error("sprites", "read session roster", &error))?
         {
             if chunk.len() > MAX_ROSTER_BYTES.saturating_sub(bytes.len()) {
                 bail!("sprites: session roster exceeds size limit");
