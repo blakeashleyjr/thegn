@@ -220,6 +220,13 @@ unresolved.
 - **THEN** the active row is recorded as `gate_error` with class `cancelled`,
   later rows remain queued, and no candidate is blamed
 
+#### Scenario: Cancellation after a failed fold does not start a fixing agent
+
+- **WHEN** cancellation arrives while a row's fold or gate is running and that
+  attempt still reports a conflict or a red gate with agent handoff enabled
+- **THEN** no fixing agent is started, the row is held `agent_blocked` without
+  spending an agent attempt, and later rows remain queued
+
 #### Scenario: A descendant retains a reused gate pipe
 
 - **WHEN** a command's direct child exits but a descendant retains stdout or

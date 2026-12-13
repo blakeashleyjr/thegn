@@ -1480,6 +1480,23 @@ fn drive_queue_with(
 
             // A land failure. Dispatch the agent to fix it, if we still can.
             if use_agent && agent_runs < cfg.agent_max_attempts {
+                // A cancel that arrived while the fold or gate ran must not
+                // start a fixing agent: hold the row without spending an
+                // attempt; the top of the item loop then stops the drain.
+                if crate::fold_cancel::requested() {
+                    let reason = "merge drain cancelled before the fixing agent started; held, no attempt spent";
+                    let fields = set(db, MqStatus::AgentBlocked, None, Some(reason));
+                    stop_on_write_error!('attempt);
+                    progress(&DriveStep {
+                        fields: &fields,
+                        worktree: &item.worktree,
+                        branch: &item.branch,
+                        status: MqStatus::AgentBlocked.as_str(),
+                        detail: reason,
+                    });
+                    out.agent_blocked.push(item.branch.clone());
+                    break;
+                }
                 // The queue stores remote worktree identifiers as opaque host
                 // identities. Until a remote executor exists, never reinterpret
                 // one as a target-host path for sandbox resolution or `current_dir`.
@@ -1912,7 +1929,7 @@ fn compose(
             TaskKind::GateFailure,
             TaskVars::new()
                 .set("target_base", target_base.as_str())
-                .set("log", tail_line(log)),
+                .set("log", log_tail(log)),
         ),
     };
     let vars = vars
@@ -1955,6 +1972,27 @@ fn detail_with_log(headline: &str, log: &str) -> String {
 }
 
 const MAX_LOG_LINE_BYTES: usize = 2000;
+
+/// Byte budget for the gate-output tail handed to a fixing agent as `{log}`.
+const MAX_PROMPT_LOG_BYTES: usize = 16 * 1024;
+
+/// The bounded tail of a gate log for the agent prompt: the last
+/// `MAX_PROMPT_LOG_BYTES` of output, several lines rather than only the final
+/// one (which is usually a summary such as "aborting due to previous error").
+fn log_tail(log: &str) -> String {
+    let log = log.trim_end();
+    if log.trim().is_empty() {
+        return tail_line(log);
+    }
+    if log.len() <= MAX_PROMPT_LOG_BYTES {
+        return log.to_owned();
+    }
+    let mut cut = log.len() - MAX_PROMPT_LOG_BYTES;
+    while !log.is_char_boundary(cut) {
+        cut += 1;
+    }
+    format!("... earlier gate output omitted ...\n{}", &log[cut..])
+}
 
 /// The last non-empty line of a log (for a one-line status detail), falling back
 /// to a headline when the command produced no output at all — a bare `exit 1`
@@ -2313,7 +2351,38 @@ mod tests {
         .unwrap();
         assert_eq!(kind, thegn_core::agent_task::TaskKind::GateFailure);
         assert!(prompt.len() <= thegn_core::agent_task::MAX_RENDERED_PROMPT_BYTES);
-        assert!(prompt.contains("task data omitted"));
+        assert!(prompt.contains("earlier gate output omitted"));
+    }
+
+    #[test]
+    fn gate_prompt_carries_the_log_tail_not_only_its_last_line() {
+        let cfg = MergeQueueConfig::default();
+        let log = "error[E0308]: mismatched types\n --> src/lib.rs:3:5\n\nerror: aborting due to 1 previous error\n";
+        let (_, vars, prompt) = compose(
+            &cfg,
+            "/work/feature",
+            "feature",
+            "main",
+            &Failure::Gate {
+                target_base: "0123456789abcdef".into(),
+                log: log.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(vars.get("log"), Some(log.trim_end()));
+        assert!(prompt.contains("mismatched types"));
+        assert!(prompt.contains("src/lib.rs:3:5"));
+        assert!(prompt.contains("aborting due to 1 previous error"));
+    }
+
+    #[test]
+    fn log_tail_keeps_the_end_of_a_long_multibyte_log() {
+        let log = format!("{}\nlast: 界", "界".repeat(MAX_PROMPT_LOG_BYTES));
+        let tail = log_tail(&log);
+        assert!(tail.starts_with("... earlier gate output omitted ...\n"));
+        assert!(tail.ends_with("last: 界"));
+        assert!(tail.len() <= MAX_PROMPT_LOG_BYTES + 64);
+        assert!(log_tail("  \n").contains("no output"));
     }
 
     #[test]
