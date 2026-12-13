@@ -657,7 +657,10 @@ and immutable object id match the listed resource.
 Missing or unreadable records, and legacy instances carrying only `tg-host`,
 SHALL be quarantined regardless of age. The reaper drops ledger records with
 no live instance only after a complete provider inventory, and enforces the
-env's `max_lifetime_secs` ceiling. Creates MUST be refused beyond the env's
+env's `max_lifetime_secs` ceiling. Ledger cleanup SHALL remove an absent
+instance's record only under the registry lock and only if the record still
+matches the cleanup snapshot; pool cache cleanup SHALL follow successful
+record retirement. Creates MUST be refused beyond the env's
 `max_instances` cap (default 5).
 
 #### Scenario: Missing ledger state cannot authorize deletion
@@ -678,6 +681,13 @@ env's `max_lifetime_secs` ceiling. Creates MUST be refused beyond the env's
 
 - **WHEN** two thegn hosts share one vendor account
 - **THEN** the reaper only considers instances whose host label matches its own
+
+#### Scenario: A replacement ledger record survives stale cleanup
+
+- **WHEN** a create publishes a replacement ledger record after cleanup takes
+  its snapshot of an absent instance
+- **THEN** cleanup preserves the replacement record and its host-key pin
+- **AND** it does not remove the replacement's pool row
 
 #### Scenario: The instance cap refuses runaway creates
 

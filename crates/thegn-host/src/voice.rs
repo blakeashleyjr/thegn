@@ -895,33 +895,13 @@ fn native_session(
     request.push(b'\n');
     let mut command = Command::new(argv[0].as_str());
     command.args(&argv[1..]);
-    let mut capture_error = None;
+    let mut deferred_terminal_events = Vec::new();
     // Events are forwarded as soon as they are framed, so previews and the
-    // capture-stopped transition reach the loop while the worker still runs.
+    // capture-stopped transition reach the loop while the worker still
+    // runs. Terminal events wait until supervision proves shutdown is settled.
     let mut on_event = |event: Event| match event {
         Event::Failed(_) => {}
-        Event::Captured(encoded) => {
-            use base64::Engine;
-            if !matches!(
-                cfg.kind,
-                thegn_core::config::VoiceKind::Command | thegn_core::config::VoiceKind::Hex
-            ) {
-                capture_error = Some("unexpected capture from transcription worker".to_string());
-            } else {
-                match base64::engine::general_purpose::STANDARD.decode(encoded) {
-                    Ok(wav) if wav.len() <= MAX_CAPTURE_BYTES => send_capture(
-                        tx,
-                        waker,
-                        VoiceMessage::CaptureComplete {
-                            pane_id,
-                            generation,
-                            wav,
-                        },
-                    ),
-                    _ => capture_error = Some("invalid native capture payload".to_string()),
-                }
-            }
-        }
+        Event::Captured(_) | Event::Final(_) => deferred_terminal_events.push(event),
         Event::Timing {
             final_pass,
             decode_ms,
@@ -951,10 +931,15 @@ fn native_session(
         },
         &mut on_event,
     )?;
-    let result = match capture_error {
-        Some(error) => Err(error),
-        None => worker.result,
-    };
+    let mut result = worker.result;
+    let terminal_messages = native_terminal_messages(
+        deferred_terminal_events,
+        cfg.kind,
+        pane_id,
+        generation,
+        request_id,
+        !worker.unresolved && result.is_ok(),
+    );
     // `on_reaped`: the runner has returned, so the worker's fate is settled.
     if worker.reaped {
         send_capture(tx, waker, VoiceMessage::CaptureReaped { generation });
@@ -970,7 +955,63 @@ fn native_session(
             },
         );
     }
+    match terminal_messages {
+        Ok(messages) => {
+            for message in messages {
+                send_capture(tx, waker, message);
+            }
+        }
+        Err(error) => result = Err(error),
+    }
     result
+}
+
+fn decode_native_capture(
+    encoded: &str,
+    kind: thegn_core::config::VoiceKind,
+) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    if !matches!(
+        kind,
+        thegn_core::config::VoiceKind::Command | thegn_core::config::VoiceKind::Hex
+    ) {
+        return Err("unexpected capture from transcription worker".into());
+    }
+    match base64::engine::general_purpose::STANDARD.decode(encoded) {
+        Ok(wav) if wav.len() <= MAX_CAPTURE_BYTES => Ok(wav),
+        _ => Err("invalid native capture payload".into()),
+    }
+}
+
+fn native_terminal_messages(
+    events: Vec<crate::voice_worker::Event>,
+    kind: thegn_core::config::VoiceKind,
+    pane_id: u32,
+    generation: u64,
+    request_id: u64,
+    supervision_resolved: bool,
+) -> Result<Vec<VoiceMessage>, String> {
+    use crate::voice_worker::Event;
+    if !supervision_resolved {
+        return Ok(Vec::new());
+    }
+    events
+        .into_iter()
+        .map(|event| match event {
+            Event::Captured(encoded) => Ok(VoiceMessage::CaptureComplete {
+                pane_id,
+                generation,
+                wav: decode_native_capture(&encoded, kind)?,
+            }),
+            Event::Final(transcript) => Ok(VoiceMessage::Session {
+                pane_id,
+                generation,
+                request_id,
+                event: Event::Final(transcript),
+            }),
+            _ => Err("non-terminal event reached native terminal delivery".into()),
+        })
+        .collect()
 }
 
 /// Bounds of one voice worker run.
@@ -1742,6 +1783,33 @@ mod tests {
                 .as_ref()
                 .is_some_and(|worker| !worker.is_finished())
         );
+    }
+
+    #[test]
+    fn native_terminal_events_wait_for_supervision_before_delivery() {
+        use crate::voice_worker::Event;
+
+        let mut controller = VoiceController::new(VoiceConfig::default());
+        controller.capture_generation = 1;
+        controller.capture_terminal = false;
+        controller.capture_worker = Some(thread::spawn(|| {
+            thread::sleep(Duration::from_millis(150));
+        }));
+
+        // A quick worker terminal line arrives while native process-group
+        // supervision is still delayed and has not confirmed shutdown.
+        let messages = native_terminal_messages(
+            vec![Event::Captured("UklGRg==".into()), Event::Final("text".into())],
+            thegn_core::config::VoiceKind::Command,
+            1,
+            1,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(messages.is_empty(), "no adapter or transcript event is delivered");
+        assert!(controller.messages().try_recv().is_err());
+        assert!(controller.shutdown_pending());
     }
 
     #[test]
