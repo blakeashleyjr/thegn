@@ -608,6 +608,11 @@ async fn pump_conn_with_deadlines(
     // shared read loop never blocks on this connection's full inbound channel
     // while the Close frame waits for a sink slot.
     inbound.close();
+    while inbound.try_recv().is_ok() {}
+    if let Err(error) = wr.shutdown().await {
+        tracing::debug!(target: "thegn::revtunnel", %error, "local tunnel stream shutdown failed");
+    }
+    drop(wr);
     if let Some(reason) = reason {
         report_global_rejection("connection", reason);
     }
@@ -615,9 +620,6 @@ async fn pump_conn_with_deadlines(
         && let Err(error) = sink.send(encode(&Frame::Close(id))).await
     {
         tracing::debug!(target: "thegn::revtunnel", %error, "connection close frame dropped");
-    }
-    if let Err(error) = wr.shutdown().await {
-        tracing::debug!(target: "thegn::revtunnel", %error, "local tunnel stream shutdown failed");
     }
 }
 
@@ -2741,11 +2743,19 @@ mod tests {
         // The sink stays full for well past the write-stall deadline.
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert_eq!(
-            sink_rx.recv().await.unwrap(),
+            tokio::time::timeout(Duration::from_secs(2), sink_rx.recv())
+                .await
+                .expect("queued frame was not available")
+                .unwrap(),
             b"queued-by-another-connection".to_vec()
         );
         let mut decoder = FrameDecoder::new();
-        decoder.push(&sink_rx.recv().await.expect("connection was closed"));
+        decoder.push(
+            &tokio::time::timeout(Duration::from_secs(2), sink_rx.recv())
+                .await
+                .expect("connection frame did not arrive")
+                .expect("connection was closed"),
+        );
         assert_eq!(
             decoder.next_frame().unwrap(),
             Some(Frame::Data(96, b"hello".to_vec()))
@@ -2753,7 +2763,12 @@ mod tests {
         assert_eq!(rejection_counts().write_stall, before);
         drop(client);
         let mut decoder = FrameDecoder::new();
-        decoder.push(&sink_rx.recv().await.unwrap());
+        decoder.push(
+            &tokio::time::timeout(Duration::from_secs(2), sink_rx.recv())
+                .await
+                .expect("connection Close frame did not arrive")
+                .unwrap(),
+        );
         assert_eq!(decoder.next_frame().unwrap(), Some(Frame::Close(96)));
         task.abort();
     }
@@ -2764,13 +2779,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn deadline_close_refuses_peer_data_while_close_frame_waits() {
         let _guard = WRITE_STALL_TEST_LOCK.lock().await;
-        let (local, _client) = tokio::io::duplex(128);
+        let (local, mut client) = tokio::io::duplex(128);
         // A full sink that is never drained: the Close frame cannot be queued.
-        let (sink, _sink_rx) = channel(1);
+        let (sink, mut sink_rx) = channel(1);
         sink.send(b"queued-by-another-connection".to_vec())
             .await
             .unwrap();
         let (in_tx, in_rx) = channel(CHANNEL_DEPTH);
+        in_tx.send(vec![0xAB; 1024]).await.unwrap();
+        in_tx.send(vec![0xCD; 16]).await.unwrap();
         let task = tokio::spawn(pump_conn_with_deadlines(
             97,
             Box::new(local),
@@ -2786,7 +2803,33 @@ mod tests {
             .await
             .expect("inbound stayed open after the idle deadline");
         assert!(in_tx.send(vec![0x5A]).await.is_err());
+        let mut local_data = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            client.read_to_end(&mut local_data),
+        )
+        .await
+        .expect("local socket stayed open while Close waited")
+        .unwrap();
+        assert!(
+            !local_data.contains(&0xCD),
+            "queued inbound payload should be discarded after the deadline"
+        );
         assert!(!task.is_finished(), "close frame should still be pending");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), sink_rx.recv())
+                .await
+                .expect("queued frame was not available")
+                .unwrap(),
+            b"queued-by-another-connection".to_vec()
+        );
+        let close = tokio::time::timeout(Duration::from_secs(2), sink_rx.recv())
+            .await
+            .expect("peer Close was not enqueued after a slot opened")
+            .unwrap();
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&close);
+        assert_eq!(decoder.next_frame().unwrap(), Some(Frame::Close(97)));
         task.abort();
     }
 
