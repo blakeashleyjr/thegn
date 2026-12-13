@@ -231,20 +231,30 @@ fn diag_detail_segs(d_item: &crate::panel::DiagnosticItem, w: usize) -> Vec<Vec<
         seg(t(), display_cell(&d_item.source)).bold(),
     ]);
 
-    // Full message (may wrap across lines)
-    for (i, chunk) in d_item
-        .message
-        .chars()
-        .collect::<Vec<_>>()
-        .chunks(w.max(1))
-        .enumerate()
-    {
-        let s: String = chunk.iter().collect();
-        if i == 0 {
-            out.push(vec![seg(t(), display_cell(&s))]);
-        } else {
-            out.push(vec![sp(2), seg(d(), display_cell(&s))]);
+    // Full message (may wrap across lines). Chunk by display cells, not chars:
+    // a wide (CJK) char is two cells, so a char-count chunk overflowed the
+    // detail column and its tail was clipped away. Continuation lines carry a
+    // 2-cell indent, so they get 2 fewer cells.
+    let message = display_cell(&d_item.message);
+    let mut rest = message.as_str();
+    let mut first = true;
+    while !rest.is_empty() {
+        let budget = if first { w } else { w.saturating_sub(2) }.max(2);
+        let mut chunk = crate::seg::take_cols(rest, budget);
+        if chunk.is_empty() {
+            // A single glyph wider than the budget: emit it rather than loop.
+            chunk = rest
+                .char_indices()
+                .nth(1)
+                .map_or(rest, |(at, _)| &rest[..at]);
         }
+        if first {
+            out.push(vec![seg(t(), chunk)]);
+        } else {
+            out.push(vec![sp(2), seg(d(), chunk)]);
+        }
+        rest = &rest[chunk.len()..];
+        first = false;
     }
 
     // File:line[:col]
@@ -374,6 +384,27 @@ mod tests {
             "row 1 bg: {:?}",
             rows[1].bg
         );
+    }
+
+    #[test]
+    fn full_detail_wraps_wide_messages_by_display_width_without_losing_text() {
+        let message = "日本語のエラー".repeat(6);
+        let d_item = make_diag(Severity::Error, &message, "src/main.rs");
+        let w = 20;
+        let detail = diag_detail_segs(&d_item, w);
+        // Message lines sit between the severity row and the `at` row.
+        let body = &detail[1..detail.len() - 1];
+        let mut joined = String::new();
+        for line in body {
+            let width: usize = line.iter().map(|segment| segment.width()).sum();
+            assert!(width <= w, "detail line is {width} cells wide: {line:?}");
+            joined.extend(
+                line.iter()
+                    .filter(|segment| !segment.text.trim().is_empty())
+                    .map(|segment| segment.text.as_str()),
+            );
+        }
+        assert_eq!(joined, message);
     }
 
     #[test]

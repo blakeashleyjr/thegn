@@ -496,7 +496,10 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     if counts.info > 0 {
         count_parts.push(format!("{} low", counts.info));
     }
-    count_parts.push(format!("{} shown", ctx.model.panel.notifications.len()));
+    // "shown" is the rows the list actually renders: the loaded set also holds
+    // up to the retained read rows, which the show-read toggle and `/` filter
+    // hide.
+    count_parts.push(format!("{} shown", items.len()));
     if ctx.ui.notifications_show_read && ctx.model.panel.notifications_hidden_read > 0 {
         count_parts.push(format!(
             "+{} older read",
@@ -981,5 +984,49 @@ mod tests {
             .map(|part| part.text.as_str())
             .collect::<String>();
         assert!(chip.contains("⚑ 2"));
+    }
+
+    #[test]
+    fn full_header_shown_counts_only_listed_rows() {
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.notifications = vec![
+            test_notification(NotificationKind::AgentFailed, false, "alpha unread"),
+            Notification {
+                id: 2,
+                ..test_notification(NotificationKind::Assigned, false, "beta unread")
+            },
+            Notification {
+                id: 3,
+                ..test_notification(NotificationKind::AgentDone, true, "alpha read")
+            },
+        ];
+        let render = |ui: &crate::panel::PanelUi| {
+            rendered_text(&content(&SectionCtx {
+                model: &model,
+                ui,
+                cols: 150,
+                rows: 20,
+            }))
+        };
+        let base = || crate::panel::PanelUi {
+            open: Section::Notifications,
+            width: crate::layout::PanelWidth::Full,
+            ..Default::default()
+        };
+        // The retained read row is hidden while show-read is off.
+        let text = render(&base());
+        assert!(text.contains("2 shown"), "{text}");
+        // Show-read lists it.
+        let text = render(&crate::panel::PanelUi {
+            notifications_show_read: true,
+            ..base()
+        });
+        assert!(text.contains("3 shown"), "{text}");
+        // A committed filter narrows what is listed.
+        let text = render(&crate::panel::PanelUi {
+            notifications_filter: "beta".into(),
+            ..base()
+        });
+        assert!(text.contains("1 shown"), "{text}");
     }
 }
