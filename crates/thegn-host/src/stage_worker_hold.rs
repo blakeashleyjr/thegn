@@ -34,9 +34,8 @@ pub(crate) fn stage_git_common_dir(worktree: &Path) -> Option<PathBuf> {
     // Compare like with like: `common` is canonical, so a worktree reached
     // through a symlink (`/tmp` on macOS, a symlinked `$HOME`) must be
     // canonicalized too, or a main checkout's own `.git` looks external.
-    let canonical_worktree = std::fs::canonicalize(worktree).ok();
-    let inside =
-        common.starts_with(worktree) || canonical_worktree.is_some_and(|wt| common.starts_with(wt));
+    let inside = common.starts_with(worktree)
+        || std::fs::canonicalize(worktree).is_ok_and(|wt| common.starts_with(wt));
     (!inside).then_some(common)
 }
 
