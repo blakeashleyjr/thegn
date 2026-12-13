@@ -994,3 +994,31 @@ fn physical_device_rows_paint_read_write_minicores_and_degrade_when_narrow() {
         drop(render(&model, cols, 30));
     }
 }
+
+#[test]
+fn io_history_plots_do_not_overwrite_the_trend_scale_line() {
+    let mut model = DiskModel::default();
+    let mut frame = frame_fixture();
+    for tick in 0..240_u32 {
+        let factor = f64::from(tick % 7 + 1);
+        frame.parts.diskstats.aggregate.read_bps = Some(4_000_000.0 * factor);
+        frame.parts.diskstats.aggregate.write_bps = Some(1_000_000.0 * factor);
+        for device in &mut frame.parts.diskstats.devices {
+            device.read_bps = Some(2_000_000.0 * factor);
+            device.write_bps = Some(500_000.0 * factor);
+        }
+        model.absorb_frame(&frame);
+    }
+    let (cols, rows) = (80, 24);
+    let mut grid = CellGrid::new(cols, rows);
+    crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Full, || {
+        super::paint_io(&mut grid, Rect::full(cols, rows), &model);
+    });
+    let line: String = (1..cols - 1)
+        .map(|x| grid.get(x, 4).map_or(' ', |cell| cell.ch))
+        .collect();
+    assert!(
+        line.starts_with("device trend scale: each row peak, labeled"),
+        "history plots must start below the header lines: {line:?}"
+    );
+}
