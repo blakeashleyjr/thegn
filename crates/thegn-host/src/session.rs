@@ -2583,19 +2583,14 @@ mod tests {
             .build()
             .unwrap();
         let handle = runtime.handle().clone();
-        let prepared = std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    Session::prepare_workspace_switch(
-                        repo,
-                        &db,
-                        &thegn_core::config::Config::default(),
-                        Some(handle),
-                    )
-                })
-                .join()
-                .unwrap()
-        })
+        // The test thread, like the DB writer, has no ambient runtime.
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let prepared = Session::prepare_workspace_switch(
+            repo,
+            &db,
+            &thegn_core::config::Config::default(),
+            Some(handle),
+        )
         .unwrap();
 
         assert!(

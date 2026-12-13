@@ -211,7 +211,7 @@ pub(crate) fn request_workspace_create(
                     tracing::debug!(target: "thegn::workspace_switch", %error, "workspace create preview wake failed");
                 }
                 let enqueued_at = std::time::Instant::now();
-                let rt = tokio::runtime::Handle::try_current().ok();
+                let rt = crate::handlers::daemon_lifecycle::current_runtime();
                 crate::db_task::persist_critical(move |db| {
                     let queue_wait_ms = enqueued_at.elapsed().as_millis() as u64;
                     let seed_started = std::time::Instant::now();
@@ -320,7 +320,7 @@ pub(crate) fn request_workspace_switch(
     let cfg = cfg.clone();
     // The DB writer has no ambient runtime: hand it the loop's handle so the
     // resurrect can kill daemon sessions of the foreign groups it prunes.
-    let rt = tokio::runtime::Handle::try_current().ok();
+    let rt = crate::handlers::daemon_lifecycle::current_runtime();
     crate::db_task::persist_critical(move |db| {
         let result = Session::prepare_workspace_switch(&job_request.target, db, &cfg, rt);
         if let Err(error) = job_tx.send(SwitchResult::Cold {
