@@ -125,13 +125,7 @@ async fn run() {
         let Some(earliest) = next.values().copied().min() else {
             // Nothing scheduled (or nothing ever due): exit. A rearm that
             // raced the exit is picked up by the zero-wait permit check.
-            ARMED.store(false, Ordering::SeqCst);
-            RUNNING.store(false, Ordering::SeqCst);
-            let raced = tokio::time::timeout(Duration::ZERO, REARM.notified())
-                .await
-                .is_ok();
-            if raced && !RUNNING.swap(true, Ordering::SeqCst) {
-                ARMED.store(true, Ordering::SeqCst);
+            if exit_or_resume(&RUNNING, &ARMED, &REARM).await {
                 rules = reload().await;
                 continue;
             }
@@ -148,6 +142,34 @@ async fn run() {
             }
         }
     }
+}
+
+/// The exiting producer's hand-off: release `running`, then take any rearm
+/// that raced the exit. Returns whether this task should keep running (it
+/// re-owns `running`). When the rearm permit is taken but another task already
+/// owns `running` (a `rearm` saw it free and started one), the permit was
+/// meant for that task: hand it back with `notify_one` so the new task still
+/// reloads after that rule write.
+async fn exit_or_resume(running: &AtomicBool, armed: &AtomicBool, rearm: &Notify) -> bool {
+    armed.store(false, Ordering::SeqCst);
+    running.store(false, Ordering::SeqCst);
+    // A `rearm` may start a new task (and another nudge it) right here.
+    resume_after_release(running, armed, rearm).await
+}
+
+async fn resume_after_release(running: &AtomicBool, armed: &AtomicBool, rearm: &Notify) -> bool {
+    let raced = tokio::time::timeout(Duration::ZERO, rearm.notified())
+        .await
+        .is_ok();
+    if !raced {
+        return false;
+    }
+    if running.swap(true, Ordering::SeqCst) {
+        rearm.notify_one();
+        return false;
+    }
+    armed.store(true, Ordering::SeqCst);
+    true
 }
 
 async fn fire(next: &BTreeMap<String, i64>, now: i64) {
@@ -190,6 +212,49 @@ mod tests {
             vec!["a".to_string(), "c".to_string()]
         );
         assert!(due_rules(&next, 98).is_empty());
+    }
+
+    /// THE-3415: the old task released `running`; `rearm` A started a new
+    /// task (running=true) and `rearm` B stored a permit. The old task's
+    /// permit check takes B's permit but must not swallow it.
+    #[tokio::test]
+    async fn exiting_task_hands_a_raced_rearm_to_the_new_owner() {
+        let running = AtomicBool::new(true);
+        let armed = AtomicBool::new(true);
+        let rearm = Notify::new();
+        rearm.notify_one();
+        assert!(!resume_after_release(&running, &armed, &rearm).await);
+        assert!(
+            running.load(Ordering::SeqCst),
+            "the new task still owns running"
+        );
+        assert!(
+            tokio::time::timeout(Duration::ZERO, rearm.notified())
+                .await
+                .is_ok(),
+            "the swallowed rearm is handed back to the new owner"
+        );
+    }
+
+    #[tokio::test]
+    async fn exiting_task_resumes_on_a_raced_rearm_when_running_is_free() {
+        let running = AtomicBool::new(true);
+        let armed = AtomicBool::new(true);
+        let rearm = Notify::new();
+        rearm.notify_one();
+        assert!(exit_or_resume(&running, &armed, &rearm).await);
+        assert!(running.load(Ordering::SeqCst));
+        assert!(armed.load(Ordering::SeqCst));
+        assert!(
+            tokio::time::timeout(Duration::ZERO, rearm.notified())
+                .await
+                .is_err(),
+            "the permit was consumed by the resuming task"
+        );
+        let running = AtomicBool::new(true);
+        assert!(!exit_or_resume(&running, &armed, &Notify::new()).await);
+        assert!(!running.load(Ordering::SeqCst));
+        assert!(!armed.load(Ordering::SeqCst));
     }
 
     #[test]

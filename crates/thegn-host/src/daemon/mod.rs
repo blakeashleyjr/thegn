@@ -1897,7 +1897,14 @@ async fn run(
     // configured `[jobs] runner`. One pass on the blocking pool; inert (no
     // thread, no I/O) with no runner configured.
     crate::selected_runner::spawn_startup_reconcile(cfg);
-    crate::automation_runtime::subscribe_daemon_events(svc.events.subscribe(), cfg);
+    let live_sessions: crate::automation_runtime::LiveSessions = {
+        let sessions = Arc::clone(&svc.sessions);
+        Arc::new(move || {
+            let sessions = Arc::clone(&sessions);
+            Box::pin(async move { sessions.lock().await.keys().cloned().collect() })
+        })
+    };
+    crate::automation_runtime::subscribe_daemon_events(svc.events.subscribe(), cfg, live_sessions);
     // `schedule_due` producer (THE-2193): spawns nothing unless an enabled
     // rule has a schedule.
     crate::automation_schedule::spawn(cfg);

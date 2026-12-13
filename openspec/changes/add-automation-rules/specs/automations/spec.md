@@ -70,6 +70,31 @@ origin-tagged `automation_failed` notification.
 - **THEN** it continues without waiting and a `queue_overflow` audit outcome is
   persisted best-effort
 
+#### Scenario: A dead runtime is audited distinctly
+
+- **WHEN** a producer submits after the automation runtime thread has exited
+  (the queue is closed)
+- **THEN** it continues without waiting, logs at error level, and persists a
+  `dropped` audit with skip reason `runtime_closed` (not `queue_overflow`)
+
+#### Scenario: One persistence failure does not abandon an event's plans
+
+- **WHEN** an event admits several planned actions and writing one action's
+  terminal audit row or inbox notification fails
+- **THEN** the failure is logged and every remaining planned action still
+  executes and is finished; an action that cannot run to an outcome is
+  finished `failed`, never left `started`
+
+#### Scenario: A lagged daemon event feed is reconciled
+
+- **WHEN** the daemon event broadcast overruns and the automation subscriber
+  skips frames
+- **THEN** it reads the live session list, exits every tracked session that
+  is no longer live (submitting its exit facts with an unknown code and
+  releasing its automation origin), and after a grace re-check drops the
+  origins of untracked sessions that are still not live, so a lost
+  `SessionExit` cannot keep a rule `skipped_live`
+
 ### Requirement: Current inspection and pure-test surfaces are cataloged
 
 `automations.list` SHALL report trusted rules, active/inert state, action, and
