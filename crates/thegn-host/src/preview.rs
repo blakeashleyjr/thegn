@@ -431,6 +431,7 @@ impl PreviewSupervisor {
         if port == 0 {
             return false;
         }
+        let before = self.view(worktree);
         let candidate = self
             .candidates
             .entry((worktree.to_string(), port))
@@ -445,10 +446,12 @@ impl PreviewSupervisor {
             source: PortHintSource::PackageScript,
         });
         Self::rearm(candidate);
+        self.republish_if_changed(worktree, before.as_ref());
         true
     }
 
     pub(crate) fn unwatch(&mut self, worktree: &str, port: u16) -> bool {
+        let before = self.view(worktree);
         let Some(candidate) = self.candidates.get_mut(&(worktree.to_string(), port)) else {
             return false;
         };
@@ -461,6 +464,7 @@ impl PreviewSupervisor {
         if candidate.empty() {
             self.candidates.remove(&(worktree.to_string(), port));
         }
+        self.republish_if_changed(worktree, before.as_ref());
         true
     }
 
@@ -524,9 +528,23 @@ impl PreviewSupervisor {
     }
 
     pub(crate) fn rearm_port(&mut self, worktree: &str, port: u16) {
+        let before = self.view(worktree);
         if let Some(candidate) = self.candidates.get_mut(&(worktree.to_string(), port)) {
             Self::rearm(candidate);
         }
+        self.republish_if_changed(worktree, before.as_ref());
+    }
+
+    /// Re-point the response snapshot when a lifecycle change moved the
+    /// selected target (status ranks first in `select_target`, so a probe or
+    /// provider event can switch which pane's tail is the diagnostic source).
+    /// Returns whether the selected view changed.
+    fn republish_if_changed(&self, worktree: &str, before: Option<&PreviewView>) -> bool {
+        let changed = before != self.view(worktree).as_ref();
+        if changed {
+            self.publish_diagnostic(worktree);
+        }
+        changed
     }
 
     /// Snapshot the selected target for an open/copy action, then re-arm its
@@ -553,7 +571,7 @@ impl PreviewSupervisor {
         candidate.probe_inflight = false;
         candidate.probe_spent = true;
         candidate.probe_ok = result.ok;
-        before_view != self.view(&worktree)
+        self.republish_if_changed(&worktree, before_view.as_ref())
     }
 
     pub(crate) fn has_live_pane_evidence(&self, worktree: &str) -> bool {
@@ -609,7 +627,7 @@ impl PreviewSupervisor {
         {
             candidate.configured = PortHint::configured(port);
         }
-        before != self.view(worktree)
+        self.republish_if_changed(worktree, before.as_ref())
     }
 
     pub(crate) fn provider_down(&mut self, worktree: &str, port: u16) -> bool {
@@ -619,7 +637,7 @@ impl PreviewSupervisor {
             candidate.provider_ended = true;
             Self::rearm(candidate);
         }
-        before != self.view(worktree)
+        self.republish_if_changed(worktree, before.as_ref())
     }
 
     pub(crate) fn view(&self, worktree: &str) -> Option<PreviewView> {
@@ -996,6 +1014,48 @@ mod tests {
             ok: false
         }));
         assert!(sup.probe_requests("/repo").is_empty());
+    }
+
+    #[test]
+    fn probe_that_moves_the_selection_repoints_the_diagnostic_snapshot() {
+        // The snapshot map is process-global: use a worktree no other test
+        // touches.
+        let worktree = "/repo-probe-moves-diagnostic";
+        let mut sup = PreviewSupervisor::new();
+        sup.set_enabled(true);
+        assert!(sup.pane_output(
+            61,
+            worktree,
+            None,
+            b"api pane http://localhost:3000/\n",
+            Some(80)
+        ));
+        // A second, higher port does not move the selection.
+        assert!(!sup.pane_output(
+            62,
+            worktree,
+            None,
+            b"web pane http://localhost:5173/\n",
+            Some(80)
+        ));
+        // Both are `seen`; the lower port wins and its pane is the source.
+        assert_eq!(sup.view(worktree).unwrap().port, 3000);
+        assert!(diagnostic_snapshot(worktree).unwrap().contains("api pane"));
+
+        // Only 5173 answers, so it becomes the `up` selected target. The
+        // fetch diagnostics must follow it instead of serving pane 61.
+        for request in sup.probe_requests(worktree) {
+            let ok = request.port == 5173;
+            sup.apply_probe(ProbeResult { request, ok });
+        }
+        assert_eq!(sup.view(worktree).unwrap().port, 5173);
+        assert_eq!(sup.diagnostic(worktree), diagnostic_snapshot(worktree));
+        assert!(diagnostic_snapshot(worktree).unwrap().contains("web pane"));
+
+        // A provider event that moves the selection back is followed too.
+        assert!(sup.provider_up(worktree, 3000, "http://localhost:4100".into()));
+        assert_eq!(sup.view(worktree).unwrap().port, 3000);
+        assert!(diagnostic_snapshot(worktree).unwrap().contains("api pane"));
     }
 
     #[test]

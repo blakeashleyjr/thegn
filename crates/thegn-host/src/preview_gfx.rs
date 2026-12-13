@@ -73,7 +73,7 @@ impl PreviewGfx {
         } else {
             match (&self.img, panel, open_path) {
                 (Some((rel, raster)), Some(rect), Some(open)) if rel == open => {
-                    Some((placement(rect), raster))
+                    placement(rect).map(|place| (place, raster))
                 }
                 _ => None,
             }
@@ -136,14 +136,18 @@ impl PreviewGfx {
 }
 
 /// Placement inside the panel rect: inset for the panel border and the caption
-/// row, scaling the raster to the remaining cell area.
-fn placement(panel: Rect) -> Placement {
-    Placement {
-        origin_col: panel.x.saturating_add(1) as u16,
-        origin_row: panel.y.saturating_add(2) as u16, // border + caption line
-        cols: panel.cols.saturating_sub(2).max(1) as u16,
-        rows: panel.rows.saturating_sub(3).max(1) as u16,
-    }
+/// row, scaling the raster to the remaining cell area. `None` when the panel
+/// leaves no inner cell (the image would land on the border or outside the
+/// panel) or a coordinate does not fit the kitty `u16` cell fields.
+fn placement(panel: Rect) -> Option<Placement> {
+    let cols = panel.cols.checked_sub(2).filter(|cols| *cols > 0)?;
+    let rows = panel.rows.checked_sub(3).filter(|rows| *rows > 0)?;
+    Some(Placement {
+        origin_col: u16::try_from(panel.x.checked_add(1)?).ok()?,
+        origin_row: u16::try_from(panel.y.checked_add(2)?).ok()?, // border + caption line
+        cols: u16::try_from(cols).ok()?,
+        rows: u16::try_from(rows).ok()?,
+    })
 }
 
 #[cfg(test)]
@@ -216,7 +220,7 @@ mod tests {
         assert_eq!(g.encodes, 0);
         assert_eq!(
             drawn,
-            graphics::kitty_image(&rgba, 1, 1, placement(panel())).unwrap()
+            graphics::kitty_image(&rgba, 1, 1, placement(panel()).unwrap()).unwrap()
         );
     }
 
@@ -251,7 +255,7 @@ mod tests {
             redraw[graphics::delete_preview().len()..].to_vec(),
             graphics::kitty_place(
                 g.img.as_ref().unwrap().1.kitty.as_ref().unwrap(),
-                placement(resized)
+                placement(resized).unwrap()
             )
         );
     }
@@ -429,6 +433,54 @@ mod tests {
         // A different file is open now → the stale image is deleted.
         assert_eq!(
             g.frame(Some(panel()), Some("b.rs"), false, true),
+            graphics::delete_preview()
+        );
+    }
+
+    #[test]
+    fn panel_without_inner_area_draws_nothing_outside_it() {
+        // Two rows hold only the border and caption; the old `max(1)` clamp
+        // placed a one-row image at `y + 2`, below the panel, over whatever
+        // chrome sits there. Likewise a two-column panel has no inner column.
+        for tiny in [
+            Rect {
+                x: 50,
+                y: 3,
+                cols: 30,
+                rows: 2,
+            },
+            Rect {
+                x: 50,
+                y: 3,
+                cols: 2,
+                rows: 20,
+            },
+            Rect {
+                x: 50,
+                y: 3,
+                cols: 0,
+                rows: 0,
+            },
+        ] {
+            assert_eq!(placement(tiny), None, "{tiny:?}");
+            let mut g = PreviewGfx::new();
+            g.set("a.png".to_string(), raster());
+            assert!(
+                g.frame(Some(tiny), Some("a.png"), false, true).is_empty(),
+                "{tiny:?}"
+            );
+        }
+
+        // Shrinking a drawn preview to no inner area deletes the image.
+        let mut g = PreviewGfx::new();
+        g.set("a.png".to_string(), raster());
+        assert!(
+            !g.frame(Some(panel()), Some("a.png"), false, true)
+                .is_empty()
+        );
+        let squashed = Rect { rows: 3, ..panel() };
+        assert_eq!(
+            g.frame(Some(squashed), Some("a.png"), false, true),
             graphics::delete_preview()
         );
     }

@@ -216,25 +216,30 @@ fn redact_line(line: &str) -> String {
             continue;
         }
 
-        let separator = token.find('=').or_else(|| token.find(':'));
-        if let Some(index) = separator {
+        // Try both separators, earliest first: `token:dGVzdA==` must split at
+        // the `:` (the value's base64 padding is not a key separator), while
+        // `http://host/?token=abc` only names its key before the `=`.
+        let mut separators = [token.find(':'), token.find('=')];
+        separators.sort_unstable_by_key(|index| index.unwrap_or(usize::MAX));
+        let sensitive_split = separators.into_iter().flatten().find(|&index| {
+            let key = token[..index]
+                .trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-');
+            thegn_core::log_redact::is_sensitive_key(key)
+        });
+        if let Some(index) = sensitive_split {
             let (lhs, rhs_with_separator) = token.split_at(index);
-            let key =
-                lhs.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-');
-            if thegn_core::log_redact::is_sensitive_key(key) {
-                let separator = &rhs_with_separator[..1];
-                redacted.push(format!(
-                    "{lhs}{separator}{}",
-                    thegn_core::log_redact::REDACTED
-                ));
-                // A key-only `Authorization:` / `password:` shape carries its
-                // value in the remaining tokens. Dropping the remainder is the
-                // only safe treatment for arbitrary diagnostic prose.
-                if rhs_with_separator.len() == 1 {
-                    break;
-                }
-                continue;
+            let separator = &rhs_with_separator[..1];
+            redacted.push(format!(
+                "{lhs}{separator}{}",
+                thegn_core::log_redact::REDACTED
+            ));
+            // A key-only `Authorization:` / `password:` shape carries its
+            // value in the remaining tokens. Dropping the remainder is the
+            // only safe treatment for arbitrary diagnostic prose.
+            if rhs_with_separator.len() == 1 {
+                break;
             }
+            continue;
         }
 
         let flag_key = token.trim_start_matches('-');
@@ -421,6 +426,26 @@ mod tests {
             ),
             Err(FetchError::Transport(_))
         ));
+    }
+
+    #[test]
+    fn colon_secret_whose_value_contains_equals_is_redacted() {
+        // Base64 padding (`=`) used to win the separator search, so the key
+        // became `token:dGVzdA` and the secret passed through verbatim.
+        for (line, secret) in [
+            ("ERROR auth failed token:dGVzdA==", "dGVzdA"),
+            ("failed password:a=b", "a=b"),
+            ("error at http://localhost/?api_token=hunter2", "hunter2"),
+        ] {
+            let redacted = redact_line(line);
+            assert!(!redacted.contains(secret), "leaked {secret}: {redacted}");
+            assert!(redacted.contains(thegn_core::log_redact::REDACTED));
+        }
+        // A non-sensitive URL keeps its text.
+        assert_eq!(
+            redact_line("error at http://localhost:3000/?page=2"),
+            "error at http://localhost:3000/?page=2"
+        );
     }
 
     #[test]
