@@ -55,6 +55,47 @@ malformed supplied values.
 - **THEN** it is handled by that field's path validation and is not checked as
   a worktree, branch, environment, or agent name
 
+### Requirement: The new-worktree wizard keeps branch-name feedback actionable
+
+The interactive new-worktree wizard SHALL use a selected template's branch
+prefix for edited names as well as its speculative candidate. On submit, it
+MUST refuse a name whose slug contains no ASCII letters or digits, explain the
+requirement in the form, and leave the form editable. Pasted name text MUST
+have control characters removed, including ESC, before it is appended; other
+printable text from a pasted escape sequence may remain in the name.
+
+#### Scenario: An edited template name keeps the template prefix
+
+- **WHEN** the wizard is opened from a template with branch prefix `feat/` and
+  the user submits the edited name `login`
+- **THEN** the optimistic tab and the created worktree use branch `feat/login`
+
+#### Scenario: A name normalizing to empty is refused interactively
+
+- **WHEN** the user submits a branch name such as `!! -` or `修正`
+- **THEN** the wizard explains that at least one ASCII letter or digit is
+  required and keeps the form open for correction
+
+#### Scenario: Paste strips controls without interpreting terminal escapes
+
+- **WHEN** the user pastes text containing tabs, newlines, ESC, or other
+  control characters into the branch-name field
+- **THEN** those control characters are removed and the remaining printable
+  text is appended without submitting the form
+
+### Requirement: The wizard retains its generated-name accept-default path
+
+The non-interactive accept-default action SHALL keep the wizard's generated
+branch name when the user leaves the prefilled name untouched. This default
+path remains distinct from interactive refusal of an edited name that
+normalizes to empty.
+
+#### Scenario: An untouched generated name remains the default
+
+- **WHEN** the user accepts the wizard's generated branch-name prefill without
+  editing it
+- **THEN** the generated name is submitted as-is without an empty-name error
+
 ### Requirement: Create a workspace from a path or git URL
 
 The native host SHALL let the user create a workspace by entering a local path or a git URL, cloning a URL into the workspaces directory and validating a path as an existing git repository before registering the workspace and switching to it, and MUST reject invalid input (empty, non-existent path, or failed clone) with a clear error rather than registering a broken workspace.
