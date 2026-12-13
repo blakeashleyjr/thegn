@@ -529,6 +529,57 @@ mod tests {
     }
 
     #[test]
+    fn nix_flake_key_changes_when_flake_lock_changes() {
+        // THE-3290: `nix flake update` rewrites only flake.lock; the key must
+        // follow it or a stale toolchain image is reused.
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "flake.nix",
+            "{ outputs = { self }: { devShells.default = {}; }; }",
+        );
+        let unlocked = detect_root(dir.path()).unwrap();
+        write(dir.path(), "flake.lock", r#"{"nodes":{"nixpkgs":"a"}}"#);
+        let first = detect_root(dir.path()).unwrap();
+        assert_eq!(first.source, file(SourceKind::NixFlake, "flake.nix"));
+        assert_ne!(unlocked.image_key, first.image_key);
+        write(dir.path(), "flake.lock", r#"{"nodes":{"nixpkgs":"b"}}"#);
+        let updated = detect_root(dir.path()).unwrap();
+        assert_ne!(first.image_key, updated.image_key);
+    }
+
+    #[test]
+    fn devenv_key_changes_when_devenv_lock_or_yaml_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "devenv.nix", "{ pkgs, ... }: { }\n");
+        write(dir.path(), "devenv.lock", r#"{"nodes":{"nixpkgs":"a"}}"#);
+        let first = detect_root(dir.path()).unwrap();
+        assert_eq!(first.source, file(SourceKind::Devenv, "devenv.nix"));
+        write(dir.path(), "devenv.lock", r#"{"nodes":{"nixpkgs":"b"}}"#);
+        let relocked = detect_root(dir.path()).unwrap();
+        assert_ne!(first.image_key, relocked.image_key);
+        write(dir.path(), "devenv.yaml", "inputs: {}\n");
+        let configured = detect_root(dir.path()).unwrap();
+        assert_ne!(relocked.image_key, configured.image_key);
+    }
+
+    #[test]
+    fn classic_nix_key_ignores_flake_lock() {
+        // NixClassic does not read flake.lock, so it must not move the key.
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "shell.nix",
+            "{ pkgs ? import <nixpkgs> {} }: pkgs.mkShell {}\n",
+        );
+        let first = detect_root(dir.path()).unwrap();
+        assert_eq!(first.source, file(SourceKind::NixClassic, "shell.nix"));
+        write(dir.path(), "flake.lock", "{}");
+        let again = detect_root(dir.path()).unwrap();
+        assert_eq!(first.image_key, again.image_key);
+    }
+
+    #[test]
     fn empty_repo_yields_no_spec() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(detect_root(dir.path()), None);

@@ -553,6 +553,23 @@ mod tests {
     }
 
     #[test]
+    fn time_axis_terminates_for_spans_past_u32_seconds() {
+        // THE-3290: the fallback step was `span as u32`, so a span of exactly
+        // 2^32 s wrapped to a zero step and the label loop never ended, and
+        // slightly larger spans stepped by a tiny wrapped remainder.
+        for span in [
+            4_294_967_296.0f32,
+            4_294_967_296.0 + 1024.0,
+            1.0e12,
+            f32::MAX,
+        ] {
+            let row = time_axis(span, 40);
+            assert_eq!(row.chars().count(), 40, "span {span}");
+            assert!(row.ends_with("now"), "span {span}: {row:?}");
+        }
+    }
+
+    #[test]
     fn age_unit_follows_the_step_not_the_label() {
         assert_eq!(age_unit(10), (1, 's'));
         assert_eq!(age_unit(30), (1, 's'));
