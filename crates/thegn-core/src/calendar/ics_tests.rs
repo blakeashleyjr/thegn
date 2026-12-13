@@ -793,3 +793,32 @@ fn an_oversized_line_with_a_folded_name_is_refused_inside_an_event() {
     r.unwrap();
     assert_eq!(out.len(), 1);
 }
+
+#[test]
+fn last_modified_wins_over_an_earlier_dtstamp() {
+    // Google Calendar exports DTSTAMP (the fetch time) before LAST-MODIFIED.
+    let ms = |s: &str| parse_ics_datetime(s).unwrap().and_utc().timestamp_millis();
+    let input = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:x\nDTSTART:20261012T090000Z\nDTSTAMP:20261212T120000Z\nLAST-MODIFIED:20261001T080000Z\nEND:VEVENT\nEND:VCALENDAR";
+    let evs = parse_ics(input, "UTC");
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].updated_at_ms, ms("20261001T080000Z"));
+
+    let reversed = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:x\nDTSTART:20261012T090000Z\nLAST-MODIFIED:20261001T080000Z\nDTSTAMP:20261212T120000Z\nEND:VEVENT\nEND:VCALENDAR";
+    assert_eq!(
+        parse_ics(reversed, "UTC")[0].updated_at_ms,
+        ms("20261001T080000Z")
+    );
+}
+
+#[test]
+fn dtstamp_is_the_fallback_without_last_modified() {
+    let input = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:x\nDTSTART:20261012T090000Z\nDTSTAMP:20261212T120000Z\nEND:VEVENT\nEND:VCALENDAR";
+    let evs = parse_ics(input, "UTC");
+    assert_eq!(
+        evs[0].updated_at_ms,
+        parse_ics_datetime("20261212T120000Z")
+            .unwrap()
+            .and_utc()
+            .timestamp_millis()
+    );
+}
