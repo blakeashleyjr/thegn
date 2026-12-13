@@ -3718,7 +3718,7 @@ mod tests {
         // The next publication for a.rs failed the JSON bounds upstream.
         inner
             .diag_tx
-            .mark_lost(Path::new("/p"), "rust", g, Some("/p/a.rs"));
+            .mark_lost(Path::new("/p"), "rust", g, Some(Path::new("/p/a.rs")));
         let outcome = drain_diagnostics(
             &rx,
             &mut store,

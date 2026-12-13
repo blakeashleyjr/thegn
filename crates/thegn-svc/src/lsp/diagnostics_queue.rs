@@ -509,7 +509,7 @@ impl DiagnosticsSender {
     /// pending value for it is superseded and the document is marked lost;
     /// without it, the whole stream is marked lost. Either way the host never
     /// presents the previous state as current.
-    pub fn mark_lost(&self, root: &Path, identity: &str, generation: u64, path: Option<&str>) {
+    pub fn mark_lost(&self, root: &Path, identity: &str, generation: u64, path: Option<&Path>) {
         let Some(mut state) = self.shared.lock() else {
             return;
         };
@@ -521,13 +521,16 @@ impl DiagnosticsSender {
             return;
         }
         state.health.dropped = state.health.dropped.saturating_add(1);
-        match path.filter(|path| !path.is_empty() && path.len() <= limits::MAX_IDENTITY_BYTES) {
+        match path.filter(|path| {
+            let len = path.as_os_str().len();
+            len != 0 && len <= limits::MAX_IDENTITY_BYTES
+        }) {
             Some(path) => {
                 let key = DiagnosticKey {
                     root: root.to_path_buf(),
                     server_identity: identity.to_string(),
                     generation,
-                    path: PathBuf::from(path),
+                    path: path.to_path_buf(),
                 };
                 state.remove_pending(&key); // superseded by the lost publication
                 state.mark_loss(key);
@@ -1546,7 +1549,12 @@ mod tests {
         fn counts_stale_lost_publications_and_defensive_delivery_rejection() {
             let (tx, rx) = diagnostics_channel();
             let generation = tx.register(Path::new("/r"), "rust").unwrap();
-            tx.mark_lost(Path::new("/r"), "rust", generation + 1, Some("/r/a.rs"));
+            tx.mark_lost(
+                Path::new("/r"),
+                "rust",
+                generation + 1,
+                Some(Path::new("/r/a.rs")),
+            );
             assert_eq!(rx.queue_stats().unwrap().counters.stale_rejected, 1);
 
             tx.publish(pd("/r", "rust", generation, 1, "/r/a.rs", vec![]));
@@ -1560,7 +1568,12 @@ mod tests {
             let (tx, rx) = diagnostics_channel();
             let generation = tx.register(Path::new("/r"), "rust").unwrap();
             tx.publish(pd("/r", "rust", generation, 1, "/r/a.rs", vec![]));
-            tx.mark_lost(Path::new("/r"), "rust", generation, Some("/r/a.rs"));
+            tx.mark_lost(
+                Path::new("/r"),
+                "rust",
+                generation,
+                Some(Path::new("/r/a.rs")),
+            );
 
             let stats = rx.queue_stats().unwrap();
             assert_eq!(stats.pending_documents, 0);
