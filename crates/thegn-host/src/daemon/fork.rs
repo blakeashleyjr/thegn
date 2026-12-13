@@ -338,8 +338,12 @@ pub(crate) fn run<'a>(
         // Resolve the complete launch before creating a handoff file. If a
         // fresh-config/provider lookup rejects a native fork, no orphaned
         // context file should remain in the state directory.
-        let handoff = match history.as_deref().filter(|text| !text.is_empty()) {
-            Some(text) => Some(write_handoff(&child_id, text).map_err(ControlError::Internal)?),
+        let handoff = match history.filter(|text| !text.is_empty()) {
+            Some(text) => Some(
+                persist_handoff(child_id.clone(), text, write_handoff)
+                    .await
+                    .map_err(ControlError::Internal)?,
+            ),
             None => None,
         };
         let handoff_s = handoff
@@ -391,12 +395,13 @@ pub(crate) fn run<'a>(
             &plan,
             super::now_ms() / 1000,
         );
-        let _ = service
+        let persisted = service
             .with_db(move |db| {
                 use thegn_core::store::SessionForkStore;
                 db.put_session_fork(&record)
             })
             .await;
+        report_fork_record(&child_id, persisted);
         Ok(info)
     })
 }
@@ -464,6 +469,29 @@ pub(crate) fn write_handoff(child_id: &str, text: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Run a handoff writer on the blocking pool. `write_handoff` creates the
+/// state directory, chmods it and writes up to the history bound — on a slow
+/// or networked state dir that would stall a daemon runtime worker if run
+/// inline in the async `sessions.fork` handler.
+async fn persist_handoff(
+    child_id: String,
+    text: String,
+    write: fn(&str, &str) -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    tokio::task::spawn_blocking(move || write(&child_id, &text))
+        .await
+        .map_err(|error| anyhow::anyhow!("fork handoff task join: {error}"))?
+}
+
+/// Log a failed lineage write: the fork itself already succeeded, so the
+/// error must not fail the request, but losing the record silently would
+/// leave `forked_from` history with no trace of why.
+fn report_fork_record<E: std::fmt::Display>(child_id: &str, result: Result<(), E>) {
+    if let Err(error) = result {
+        tracing::warn!(target: "thegn::daemon", "fork lineage for {child_id} failed: {error}");
+    }
+}
+
 /// Best-effort lifecycle cleanup when the child exits.
 pub(crate) fn cleanup_handoff(path: Option<&std::path::Path>) {
     if let Some(path) = path {
@@ -490,7 +518,10 @@ pub(crate) fn agent_recipe(
 
 #[cfg(test)]
 mod tests {
-    use super::{cleanup_handoff, handoff_path, source_geometry, write_handoff};
+    use super::{
+        cleanup_handoff, handoff_path, persist_handoff, report_fork_record, source_geometry,
+        write_handoff,
+    };
     use crate::daemon::session::LiveMeta;
 
     #[test]
@@ -543,5 +574,79 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(source_geometry(&live), (41, 137));
+    }
+    /// THE-3410: a failed fork-lineage write is logged at warn, not dropped.
+    #[test]
+    fn failed_fork_lineage_write_is_logged() {
+        use std::io::{self, Write};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            report_fork_record("child-ok", Ok::<(), &str>(()));
+            report_fork_record("child-1", Err("database is locked"));
+        });
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("WARN"), "log: {log}");
+        assert!(log.contains("child-1"), "log: {log}");
+        assert!(log.contains("database is locked"), "log: {log}");
+        assert!(!log.contains("child-ok"), "log: {log}");
+    }
+
+    /// THE-3410: the handoff write runs off the async runtime. On a
+    /// current-thread runtime an inline blocking write would starve the only
+    /// worker, so a task it waits on could never run; on the blocking pool the
+    /// task runs and the writer finishes.
+    #[test]
+    fn handoff_write_runs_off_the_async_runtime() {
+        use std::sync::Mutex;
+        static READY: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
+        fn writer(_child: &str, _text: &str) -> anyhow::Result<std::path::PathBuf> {
+            let ready = READY.lock().unwrap().take().expect("receiver");
+            ready
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|_| anyhow::anyhow!("handoff write blocked the runtime worker"))?;
+            Ok(std::path::PathBuf::from("handoff.txt"))
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        *READY.lock().unwrap() = Some(rx);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let path = runtime.block_on(async move {
+            tokio::spawn(async move {
+                let _ = tx.send(());
+            });
+            persist_handoff("child".into(), "context".into(), writer).await
+        });
+        assert_eq!(
+            path.expect("handoff written"),
+            std::path::PathBuf::from("handoff.txt")
+        );
     }
 }
