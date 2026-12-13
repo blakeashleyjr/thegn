@@ -134,7 +134,7 @@ pub fn validate_grants(servers: &BTreeMap<String, McpServerConfig>) -> Vec<Strin
         for (index, grant) in cfg.grants.iter().enumerate() {
             if GrantKind::parse(&grant.kind).is_none() {
                 errs.push(format!(
-                    "mcp_servers.{name}.grants[{index}].kind {:?} is not a known grant kind (expected one of: {})",
+                    "mcp_servers.{name}.grants[{index}].kind: unknown grant kind {:?} (expected one of: {})",
                     grant.kind,
                     GrantKind::ALL.map(GrantKind::token).join(", ")
                 ));

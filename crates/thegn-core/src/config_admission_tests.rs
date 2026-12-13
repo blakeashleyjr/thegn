@@ -1215,6 +1215,30 @@ fn rejection_detail_names_source_and_key_without_values() {
 }
 
 #[test]
+fn unknown_grant_kind_refusal_names_field_and_line_without_value() {
+    let body = br#"[mcp_servers.git]
+command = ["npx"]
+grants = [{ kind = "npm-install", scope = "**" }]
+"#;
+    let detail = rejection_detail(&LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, body),
+        profile: None,
+        env: &TestEnv::default(),
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("unknown grant kind refusal detail");
+
+    assert!(
+        detail.contains("mcp_servers.git.grants[0].kind"),
+        "{detail}"
+    );
+    assert!(detail.contains("line 3"), "{detail}");
+    assert!(!detail.contains("npm-install"), "{detail}");
+}
+
+#[test]
 fn rejection_detail_names_semantically_invalid_client_scope_override() {
     let clean = TestEnv::default();
     let overrides = ["client.scope.media=both".to_string()];
