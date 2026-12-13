@@ -45,18 +45,54 @@ pub(crate) fn resolve_or_reserve(
     legacy_candidate: &str,
     verify_candidate: impl Fn(&str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<String> {
+    resolve_or_reserve_with_legacy_marker_check(
+        key,
+        legacy_key,
+        candidate,
+        legacy_candidate,
+        false,
+        verify_candidate,
+    )
+}
+
+pub(crate) fn resolve_or_reserve_native(
+    key: IdentityKey,
+    legacy_key: IdentityKey,
+    candidate: &str,
+    legacy_candidate: &str,
+    verify_candidate: impl Fn(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<String> {
+    resolve_or_reserve_with_legacy_marker_check(
+        key,
+        legacy_key,
+        candidate,
+        legacy_candidate,
+        true,
+        verify_candidate,
+    )
+}
+
+fn resolve_or_reserve_with_legacy_marker_check(
+    key: IdentityKey,
+    legacy_key: IdentityKey,
+    candidate: &str,
+    legacy_candidate: &str,
+    verify_legacy_marker: bool,
+    verify_candidate: impl Fn(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<String> {
     let state_home = thegn_core::util::xdg_state_home();
     let directory = thegn_core::fsperm::ensure_private_dir_beneath(
         &state_home,
         Path::new("thegn/vps/provider-identities"),
     )
     .context("open private provider identity registry")?;
-    resolve_or_reserve_at(
+    resolve_or_reserve_at_checked(
         &directory,
         key,
         legacy_key,
         candidate,
         legacy_candidate,
+        verify_legacy_marker,
         verify_candidate,
     )
 }
@@ -67,6 +103,26 @@ fn resolve_or_reserve_at(
     legacy_key: IdentityKey,
     candidate: &str,
     legacy_candidate: &str,
+    verify_candidate: impl Fn(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<String> {
+    resolve_or_reserve_at_checked(
+        directory,
+        key,
+        legacy_key,
+        candidate,
+        legacy_candidate,
+        false,
+        verify_candidate,
+    )
+}
+
+fn resolve_or_reserve_at_checked(
+    directory: &thegn_core::fsperm::PrivateDir,
+    key: IdentityKey,
+    legacy_key: IdentityKey,
+    candidate: &str,
+    legacy_candidate: &str,
+    verify_legacy_marker: bool,
     verify_candidate: impl Fn(&str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<String> {
     thegn_core::envbuild::ProviderId::parse(candidate)
@@ -105,7 +161,11 @@ fn resolve_or_reserve_at(
         legacy_matches.len() <= 1,
         "legacy provider identity marker is ambiguous for this exact owner"
     );
-    if let Some(position) = legacy_matches.first().copied() {
+    if let Some(position) = legacy_matches.first().copied()
+        && (!verify_legacy_marker
+            || verify_candidate(&index.markers[position].provider_id)
+                .context("legacy marker ownership evidence is unavailable")?)
+    {
         let provider_id = index.markers[position].provider_id.clone();
         let old_digest = key_digest(&legacy_key)?;
         let new_digest = key_digest(&key)?;
@@ -418,6 +478,71 @@ mod tests {
             .unwrap(),
             "old-second-id"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lossy_legacy_id_is_adopted_only_for_its_native_worktree_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let directory =
+            thegn_core::fsperm::ensure_private_dir_beneath(root.path(), Path::new("identity"))
+                .unwrap();
+        use std::os::unix::ffi::OsStrExt;
+        let worktree_a = Path::new(std::ffi::OsStr::from_bytes(b"/w/\xff/main"));
+        let worktree_b = Path::new(std::ffi::OsStr::from_bytes(b"/w/\xfe/main"));
+        assert_eq!(worktree_a.to_string_lossy(), worktree_b.to_string_lossy());
+        let key_for = |path: &Path| {
+            let encoded = path
+                .as_os_str()
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            IdentityKey {
+                derivation_version: 2,
+                ..key(&format!("native-path-v1:{encoded}"))
+            }
+        };
+        let owner_a = thegn_svc::vps::registry::worktree_owner(worktree_a.as_os_str().as_bytes());
+        let owner_b = thegn_svc::vps::registry::worktree_owner(worktree_b.as_os_str().as_bytes());
+        let key_a = key_for(worktree_a);
+        let key_b = key_for(worktree_b);
+        let old_marker_key = key(&worktree_a.to_string_lossy());
+        let recorded_owner = owner_a.clone();
+        resolve_or_reserve_at(
+            &directory,
+            old_marker_key.clone(),
+            old_marker_key.clone(),
+            "legacy-lossy-id",
+            "legacy-lossy-id",
+            |_| Ok(recorded_owner == owner_a),
+        )
+        .unwrap();
+
+        let adopted = resolve_or_reserve_at_checked(
+            &directory,
+            key_a.clone(),
+            old_marker_key.clone(),
+            "new-a",
+            "legacy-lossy-id",
+            true,
+            |candidate| Ok(candidate == "legacy-lossy-id" && recorded_owner == owner_a),
+        )
+        .unwrap();
+        assert_eq!(adopted, "legacy-lossy-id");
+
+        let second = resolve_or_reserve_at_checked(
+            &directory,
+            key_b,
+            old_marker_key,
+            "new-b",
+            "legacy-lossy-id",
+            true,
+            |candidate| Ok(candidate == "legacy-lossy-id" && owner_b == owner_a),
+        )
+        .unwrap();
+        assert_eq!(second, "new-b");
+        assert_ne!(owner_a, owner_b);
     }
 
     #[test]
