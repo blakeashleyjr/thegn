@@ -1874,9 +1874,9 @@ mod tests {
         CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY, TAIL_BYTES,
         TAIL_LINES, TailRing, TrackedClose, WaitStatus, agent_program, cli_check_argv,
         cli_check_outcome, cli_missing_warning, close_result, close_tracked_row,
-        credential_refusal_blocking, env_choice, exit_hint, fallback_json, local_fallback_env,
+        credential_refusal, credential_refusal_blocking, env_choice, exit_hint, fallback_json, local_fallback_env,
         model_credentials_required, other_live_sessions, output_tail, pin_env_for_run,
-        process_exit_code, progress_line, pull_result, remembered_consent, repo_root_of,
+        process_exit_code, progress_line, pull_result, quota_retry_gate, remembered_consent,
         run_harness, should_stop_after_run, stop_result, strip_ansi, tail_lines,
         tracked_exit_status,
     };

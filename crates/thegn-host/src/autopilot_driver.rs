@@ -1490,7 +1490,7 @@ fn close_merged_run_with(
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTOPILOT_RULE_PREFIX, BUDGET_WARN_EVERY, PickupRefusal, admit_pickup_at,
+        AUTOPILOT_RULE_PREFIX, BUDGET_WARN_EVERY, PickupRefusal, admit_pickup_at, close_merged_run_with,
         autopilot_rule_id, budget_warn_due, finish_pickup_row, rule_target, run_from_rule,
     };
     use super::{

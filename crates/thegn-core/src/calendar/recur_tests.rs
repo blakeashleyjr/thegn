@@ -1974,8 +1974,10 @@ fn subdaily_bysetpos_scans_are_charged_to_recurrence_work() {
         rules: vec![rule],
         ..Default::default()
     };
-    let mut budget = ExpansionBudget::default();
-    budget.max_recurrence_work = 500_000;
+    let mut budget = ExpansionBudget {
+        max_recurrence_work: 500_000,
+        ..Default::default()
+    };
     assert_eq!(
         expand_local_bounded(
             &rec,

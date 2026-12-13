@@ -1965,8 +1965,8 @@ pub fn default_keymap_for(
     }
 
     map.keybind_layers = cfg.effective_keybinds(repo_root, slug);
-    for layer in &map.keybind_layers {
-        apply_keybind_layer(&mut map, layer);
+    for layer in map.keybind_layers.clone() {
+        apply_keybind_layer(&mut map, &layer);
     }
 
     // Per-program host-action overlays: `[program_keybinds.<prog>] action = "Chord"`.

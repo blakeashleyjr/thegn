@@ -204,15 +204,15 @@ fn unreadable_worktree_isolation(worktree: &str, error: &anyhow::Error) -> anyho
 /// `${containerWorkspaceFolder}` both resolve to `worktree`.
 fn subst_ctx<'a>(
     worktree: &str,
-    dc: &'a thegn_core::devcontainer::DevContainer,
     local_env: &'a dyn Fn(&str) -> Option<String>,
+    container_env: &'a dyn Fn(&str) -> Option<String>,
 ) -> SubstCtx<'a> {
     let wt = worktree.to_string();
     SubstCtx {
         local_workspace_folder: wt.clone(),
         container_workspace_folder: wt,
         local_env,
-        container_env: &|key| dc.container_env.get(key).cloned(),
+        container_env,
     }
 }
 
@@ -262,7 +262,8 @@ fn overlay_devcontainer(
     };
     let allow_local_env =
         |key: &str| local_env_admitted(&allowed, key, |name| firewall.admits(name));
-    let ctx = subst_ctx(worktree, dc, &local_env);
+    let container_env = |key: &str| dc.container_env.get(key).cloned();
+    let ctx = subst_ctx(worktree, &local_env, &container_env);
     let outcome = devcontainer_overlay::apply_gated_with_policy(
         dc,
         sb,
@@ -394,7 +395,8 @@ pub(crate) fn devcontainer_lifecycle_steps(
             .then(|| std::env::var(key).ok())
             .flatten()
     };
-    let ctx = subst_ctx(worktree, &dc, &local_env);
+    let container_env = |key: &str| dc.container_env.get(key).cloned();
+    let ctx = subst_ctx(worktree, &local_env, &container_env);
     devcontainer_overlay::gated_steps(&dc, workdir, &ctx, &approvals)
 }
 
@@ -550,7 +552,8 @@ mod tests {
         )
         .unwrap();
         let local_env = |_: &str| None;
-        let ctx = subst_ctx("/work/example", &dc, &local_env);
+        let container_env = |key: &str| dc.container_env.get(key).cloned();
+        let ctx = subst_ctx("/work/example", &local_env, &container_env);
         let mut sandbox = SandboxConfig::default();
         let result = devcontainer_overlay::apply_gated_with_policy(
             &dc,

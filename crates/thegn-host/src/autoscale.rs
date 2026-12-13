@@ -1332,7 +1332,7 @@ mod tests {
 
     #[test]
     fn orphan_cleanup_only_removes_the_matching_engine_authority() {
-        use thegn_core::host_config::EnvSshConfig;
+        use thegn_core::config_env_tables::EnvSshConfig;
         let _state = crate::testenv::IsolatedState::new();
         let db = Db::open_memory().expect("in-memory database");
         let name = "tg-auto-cx22-0000000000000009";

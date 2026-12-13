@@ -92,7 +92,7 @@ async fn interactive(
     // return so it can observe `done` and tear the terminal down cleanly.
     let waker = term.waker();
     let done = Arc::new(AtomicBool::new(false));
-    let (tty_tx, mut tty_rx) = tokio::sync::mpsc::channel::<FromTty>(256);
+    let (tty_tx, tty_rx) = tokio::sync::mpsc::channel::<FromTty>(256);
     let input_thread = {
         let done = done.clone();
         thegn_core::thread_name::spawn_named("thegn-attach-in", move || {

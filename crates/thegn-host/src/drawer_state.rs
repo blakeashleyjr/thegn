@@ -676,7 +676,9 @@ impl DrawerRuntime {
         if self.control.as_ref().map(|(pane, _)| *pane) != Some(id) {
             self.control = Some((id, Default::default()));
         }
-        let (_, stream) = self.control.as_mut()?;
+        let Some((_, stream)) = self.control.as_mut() else {
+            return Vec::new();
+        };
         stream.feed(cfg, bytes)
     }
 

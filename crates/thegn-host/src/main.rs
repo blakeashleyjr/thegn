@@ -2101,7 +2101,9 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             let root = repo_root.as_deref();
             let slug = root.and_then(|path| {
                 let db = thegn_core::db::Db::open_read_only_current().ok().flatten()?;
-                db.repo_slug_lookup(&path.to_string_lossy()).ok().flatten()
+                thegn_core::store::WorkspaceStore::repo_slug_lookup(&db, &path.to_string_lossy())
+                    .ok()
+                    .flatten()
             });
             cmd::keys::run_with_context(&cfg, &action, root, slug.as_deref())
         }

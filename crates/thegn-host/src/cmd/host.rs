@@ -308,7 +308,6 @@ fn rm(cfg: &Config, name: &str, force: bool) -> Result<()> {
             return Ok(());
         }
         RmDecision::ReleaseThenDelete(names) => {
-            use thegn_core::store::PlacementStore;
             for name in &names {
                 let _ = crate::autoscale::release_tenancy(&db, name, now()); // best-effort cache write
             }

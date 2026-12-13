@@ -908,7 +908,7 @@ mod tests {
                     std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
                 ) =>
             {
-                eprintln!("skipping symlink acknowledgement regression: {error}");
+                tracing::warn!(%error, "skipping symlink acknowledgement regression");
                 let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
                 return;
             }

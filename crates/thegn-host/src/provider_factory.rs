@@ -867,7 +867,7 @@ pub(crate) fn provider_sandbox_name_for_path(
         worktree_path: legacy_worktree_path,
         ..key.clone()
     };
-    let verify = |candidate| {
+    let verify = |candidate: &str| {
         verify_generated_candidate(provider_kind, &account, candidate, worktree)
     };
     if worktree.to_str().is_none() {
