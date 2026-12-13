@@ -2609,10 +2609,6 @@ fn map_directory_open_error(error: nix::errno::Errno) -> std::io::Error {
     }
 }
 
-/// Longest prefix of the destination name kept in the path-based writer's
-/// temporary sibling name.
-const PATH_TEMP_NAME_BYTES: usize = 128;
-
 /// Atomically replace `path` with owner-only contents using an unpredictable
 /// same-directory temporary, file and directory sync, and cleanup limited to
 /// the object this call created. A directory sync error is returned after
@@ -2629,12 +2625,16 @@ const PATH_TEMP_NAME_BYTES: usize = 128;
 /// repository's git common dir, for example). A caller that needs a private
 /// directory makes it one first with [`ensure_private_dir`].
 pub fn write_owner_only_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{} has no parent directory", path.display()),
-        )
-    })?;
+    let parent = match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} has no parent directory", path.display()),
+            ));
+        }
+    };
     let name = path
         .file_name()
         .ok_or_else(|| {
@@ -2644,13 +2644,9 @@ pub fn write_owner_only_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()>
             )
         })?
         .to_string_lossy();
-    // Keep `.{name}.tmp-{32 hex}` under the common 255-byte NAME_MAX for any
-    // valid destination name by shortening the name part on a char boundary.
-    let mut keep = name.len().min(PATH_TEMP_NAME_BYTES);
-    while !name.is_char_boundary(keep) {
-        keep -= 1;
-    }
-    let temporary = parent.join(format!(".{}.tmp-{}", &name[..keep], temp_token()));
+    // Keep the temporary basename short regardless of the destination's valid
+    // filesystem-specific name limit.
+    let temporary = parent.join(format!(".thegn-tmp-{}", temp_token()));
     let file = write_owner_only_new_handle(&temporary, bytes)?;
 
     match std::fs::symlink_metadata(path) {
@@ -3577,10 +3573,11 @@ mod tests {
     }
 
     #[test]
-    fn owner_only_atomic_accepts_the_longest_valid_destination_name() {
-        // THE-3379: a 255-byte name is valid; the temporary sibling must fit too.
+    fn owner_only_atomic_accepts_long_destination_names() {
+        // THE-3379: keep within eCryptfs's 143-byte limit while ensuring the
+        // old destination-derived temporary name would exceed that limit.
         let temp = tempfile::tempdir().unwrap();
-        for name in ["a".repeat(255), "é".repeat(127)] {
+        for name in ["a".repeat(128), "é".repeat(60)] {
             let destination = temp.path().join(&name);
             write_owner_only_atomic(&destination, b"long").unwrap();
             assert_eq!(std::fs::read(&destination).unwrap(), b"long");
@@ -3599,18 +3596,40 @@ mod tests {
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o2775)).unwrap();
         let full_mode =
             |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        #[cfg(target_os = "linux")]
         assert_eq!(
             full_mode(&parent) & 0o2000,
             0o2000,
-            "setgid not settable here"
+            "Linux must allow the setgid test fixture"
         );
         let normal = parent.join("normal");
         let staging = parent.join("staging");
         std::fs::create_dir(&normal).unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            full_mode(&normal) & 0o2000,
+            0o2000,
+            "Linux mkdir under a setgid directory must inherit setgid"
+        );
         ensure_private_dir(&staging).unwrap();
         restore_normal_directory_mode(&staging).unwrap();
         assert_eq!(full_mode(&staging), full_mode(&normal));
-        assert_eq!(full_mode(&staging) & 0o2000, 0o2000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_only_atomic_publishes_bare_relative_name_and_syncs_current_dir() {
+        // THE-3379: `Path::parent()` for a bare filename is an empty path.
+        let name = format!(
+            "thegn-relative-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let destination = Path::new(&name);
+        write_owner_only_atomic(destination, b"relative").unwrap();
+        assert_eq!(std::fs::read(destination).unwrap(), b"relative");
+        assert_eq!(mode_bits(destination).unwrap(), Some(0o600));
+        std::fs::remove_file(destination).unwrap();
     }
 
     #[test]
