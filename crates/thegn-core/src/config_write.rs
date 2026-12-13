@@ -410,6 +410,16 @@ fn put_str(tbl: &mut Table, key: &str, v: Option<&String>) {
     }
 }
 
+/// Return whether `[env.<name>]` exists in this config file. An absent file
+/// has no envs; an unreadable or invalid one is an error.
+pub fn env_in_file(config_path: &Path, name: &str) -> Result<bool> {
+    let (doc, _) = read_doc(config_path)?;
+    Ok(doc
+        .get("env")
+        .and_then(Item::as_table_like)
+        .is_some_and(|env| env.contains_key(name.trim())))
+}
+
 /// Remove `[env.<name>]` from the global config. Ok if it wasn't there.
 pub fn remove_env(config_path: &Path, name: &str) -> Result<()> {
     let (mut doc, expected) = read_doc(config_path)?;
