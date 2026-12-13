@@ -272,6 +272,11 @@ or verifies the managed copy regardless of an override or `bs` on `PATH`.
 sandbox or placement. The command inherits the invoking process context; it
 does not create a separate remote placement.
 
+If `thegn debug setup` cannot safely run its managed installer because
+containment is unavailable, install the `bs` executable yourself and put it on
+`PATH` or set `[managed_tools.bugstalker].path`; `thegn debug run` and
+`thegn debug attach` can then use that executable directly.
+
 Overrides and PATH binaries are user-trusted executables and run with the
 invoking process's operating-system authority. BugStalker itself is not
 separately sandboxed by the debug command.

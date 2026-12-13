@@ -28,6 +28,14 @@ host-install option.
 - **THEN** the installer is refused before package code runs unless the user
   explicitly opts into an interactive unsafe host install
 
+#### Scenario: Rust installers retain the host toolchain
+
+- **WHEN** a Rust-based managed installer runs with no explicit
+  `RUSTUP_HOME`
+- **THEN** the installer keeps its synthetic `HOME`, uses the resolved host
+  home's absolute `.rustup` directory, and exposes that same toolchain path to
+  containment
+
 #### Scenario: Explicit unsafe install bypasses containment
 
 - **WHEN** the user selects `--unsafe-host-install` from an interactive
