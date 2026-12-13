@@ -162,6 +162,21 @@ where
 // also carries non-spoofable connection identity.
 type HeaderMap = RequestAuth;
 
+/// Run a short blocking section (control-store SQLite I/O under its std
+/// Mutex) from a sync helper an async handler calls. On the multi-threaded
+/// runtime the worker hands its queued tasks to another thread first
+/// (`block_in_place`), so other requests keep running; elsewhere (no runtime,
+/// or a current-thread test runtime, where `block_in_place` would panic) it
+/// runs inline as before.
+pub(super) fn off_async_worker<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -447,18 +462,22 @@ pub(super) fn authed_shaped(
                 "missing bearer token",
             ));
         };
-        let store = state.store.lock().expect("control store lock");
-        let now = now_ms();
-        match auth::verify(&*store, &token, now) {
-            Some(ctx) => {
+        // SQLite reads (and the Lead slide's write) under the std Mutex: run
+        // them off the async worker so a slow disk never stalls tokio.
+        let verified = off_async_worker(|| {
+            let store = state.store.lock().expect("control store lock");
+            let now = now_ms();
+            auth::verify(&*store, &token, now).map(|ctx| {
                 let ctx = ctx.on_listener(state.lead_listener);
                 if ctx.lead_confined && state.lead_token_ttl_secs > 0 {
                     auth::slide_lead_expiry(&*store, &ctx, now, state.lead_token_ttl_secs);
                 }
                 ctx
-            }
+            })
+        });
+        match verified {
+            Some(ctx) => ctx,
             None => {
-                drop(store);
                 audit_anon(verb, target, AuditOutcome::Unauthorized);
                 return Err(error_json(
                     StatusCode::UNAUTHORIZED,
@@ -688,15 +707,19 @@ pub(super) async fn pair(
     State(state): State<ControlState>,
     body: axum::Json<PairBody>,
 ) -> Response {
-    let minted = {
-        let store = state.store.lock().expect("control store lock");
-        auth::redeem(
-            &*store,
-            &body.code,
-            &body.label,
-            state.require_approval,
-            now_ms(),
-        )
+    // Store I/O (lookup, consume, mint) runs on the blocking pool: this route
+    // is unauthenticated and must not tie up an async worker on SQLite.
+    let store = Arc::clone(&state.store);
+    let require_approval = state.require_approval;
+    let axum::Json(PairBody { code, label }) = body;
+    let minted = match tokio::task::spawn_blocking(move || {
+        let store = store.lock().expect("control store lock");
+        auth::redeem(&*store, &code, &label, require_approval, now_ms())
+    })
+    .await
+    {
+        Ok(minted) => minted,
+        Err(join) => Err(anyhow::anyhow!("pairing redeem task failed: {join}")),
     };
     match minted {
         Ok(Some(m)) => {
@@ -2841,6 +2864,41 @@ async fn pump_attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// THE-3333: the control-store section of request auth must not pin the
+    /// async worker. On a one-worker runtime, a blocking wait inside
+    /// `off_async_worker` must still let a task queued behind it run; done
+    /// inline, the queued task never runs and the wait times out.
+    #[test]
+    fn off_async_worker_lets_queued_tasks_run_on_a_single_worker() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let got = rt.block_on(async {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let blocked = tokio::spawn(async move {
+                let _ = started_tx.send(());
+                off_async_worker(|| rx.recv_timeout(std::time::Duration::from_secs(3)))
+            });
+            started_rx.await.unwrap();
+            tokio::spawn(async move {
+                let _ = tx.send(());
+            });
+            blocked.await.unwrap()
+        });
+        assert!(
+            got.is_ok(),
+            "queued task was starved by the blocking section"
+        );
+    }
+
+    #[tokio::test]
+    async fn off_async_worker_runs_inline_on_a_current_thread_runtime() {
+        assert_eq!(off_async_worker(|| 7), 7);
+    }
 
     #[test]
     fn expiry_defaults_to_15_minutes() {

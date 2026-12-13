@@ -82,6 +82,10 @@ impl ProbeEvidence {
 }
 
 /// One value-free credential placement row.
+///
+/// The human-facing line is rendered by [`Row::note`] from `detail` and the
+/// current `probe`, so a bounded probe that replaces `probe` after
+/// [`report`] can never leave the text and JSON evidence disagreeing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub provider: Provider,
@@ -89,7 +93,9 @@ pub struct Row {
     pub placement: Placement,
     pub reachable: bool,
     pub probe: ProbeEvidence,
-    pub note: String,
+    /// The placement-specific wording, without the provider/placement prefix
+    /// or the probe evidence suffix.
+    pub detail: &'static str,
 }
 
 impl Placement {
@@ -128,6 +134,32 @@ pub fn gitlab_mode(raw: &str, resolution: &SecretResolution) -> CredentialMode {
         }
         SecretResolution::Absent | SecretResolution::Failed => CredentialMode::GitlabTokenRefAbsent,
     }
+}
+
+/// Every placement row the selected `[ci] provider` can use. `auto` resolves
+/// per worktree from the origin, so it gets both providers' rows: GitHub
+/// first, then GitLab (each row's note names its provider). `gitlab_mode` is
+/// only evaluated when GitLab rows are emitted. Other kinds have no rows.
+pub fn placement_rows(
+    kind: thegn_core::config::CiProviderKind,
+    gitlab_mode: impl FnOnce() -> CredentialMode,
+) -> Vec<Row> {
+    use thegn_core::config::CiProviderKind;
+    let providers: Vec<(Provider, CredentialMode)> = match kind {
+        CiProviderKind::Github => vec![(Provider::Github, CredentialMode::GithubCliManaged)],
+        CiProviderKind::Gitlab => vec![(Provider::Gitlab, gitlab_mode())],
+        CiProviderKind::Auto => vec![
+            (Provider::Github, CredentialMode::GithubCliManaged),
+            (Provider::Gitlab, gitlab_mode()),
+        ],
+        _ => Vec::new(),
+    };
+    providers
+        .into_iter()
+        .flat_map(|(provider, mode)| {
+            Placement::ALL.map(|placement| report(provider, mode, placement))
+        })
+        .collect()
 }
 
 /// Build one value-free credential placement row.
@@ -190,16 +222,23 @@ pub fn report(provider: Provider, credential_mode: CredentialMode, placement: Pl
         // process merely to fill in this evidence. An existing bounded local
         // probe can replace this state at the call site when one is available.
         probe: ProbeEvidence::ConfiguredNotProbed,
-        note: format!(
-            "credential placement: {}/{} — {detail}; {}",
-            provider.label(),
-            placement.label(),
-            ProbeEvidence::ConfiguredNotProbed.text()
-        ),
+        detail,
     }
 }
 
 impl Row {
+    /// The human-facing placement line, with evidence taken from the row's
+    /// current `probe`.
+    pub fn note(&self) -> String {
+        format!(
+            "credential placement: {}/{} — {}; {}",
+            self.provider.label(),
+            self.placement.label(),
+            self.detail,
+            self.probe.text()
+        )
+    }
+
     /// Additive JSON representation for `doctor --json` credential rows.
     /// Values and references are intentionally absent.
     pub fn json(&self) -> serde_json::Value {
@@ -208,7 +247,7 @@ impl Row {
             "credential_mode": self.credential_mode.label(),
             "placement": self.placement.label(),
             "reachable": self.reachable,
-            "note": self.note,
+            "note": self.note(),
             "probe": self.probe.json_state(),
         })
     }
@@ -238,13 +277,13 @@ mod tests {
         for (provider, mode) in cases {
             for placement in Placement::ALL {
                 let row = report(provider, mode, placement);
-                assert!(!row.note.contains(secret));
-                assert!(row.note.contains(placement.label()));
+                assert!(!row.note().contains(secret));
+                assert!(row.note().contains(placement.label()));
                 if matches!(mode, CredentialMode::GitlabTokenRefUnresolvable) {
                     assert!(!row.reachable);
                 }
                 if provider == Provider::Gitlab && mode == CredentialMode::GitlabTokenRefAbsent {
-                    assert!(row.note.contains("account identity unresolved"));
+                    assert!(row.note().contains("account identity unresolved"));
                 }
                 assert_eq!(row.probe.text(), "configured (not probed)");
                 assert_eq!(row.probe.json_state(), "not_probed");
@@ -259,7 +298,7 @@ mod tests {
         assert!(!remote.reachable);
         assert!(
             remote
-                .note
+                .note()
                 .contains("configured token is never forwarded to a remote")
         );
     }
@@ -279,6 +318,57 @@ mod tests {
         );
         let failed = gitlab_mode("keyring:missing", &SecretResolution::Failed);
         assert_eq!(failed, CredentialMode::GitlabTokenRefUnresolvable);
+    }
+
+    #[test]
+    fn auto_provider_reports_both_github_and_gitlab_rows() {
+        use thegn_core::config::CiProviderKind;
+        let providers = |kind| {
+            placement_rows(kind, || CredentialMode::GitlabTokenRefAbsent)
+                .into_iter()
+                .map(|row| (row.provider, row.placement))
+                .collect::<Vec<_>>()
+        };
+        let github = Placement::ALL.map(|p| (Provider::Github, p));
+        let gitlab = Placement::ALL.map(|p| (Provider::Gitlab, p));
+        assert_eq!(providers(CiProviderKind::Github), github.to_vec());
+        assert_eq!(providers(CiProviderKind::Gitlab), gitlab.to_vec());
+        assert_eq!(
+            providers(CiProviderKind::Auto),
+            [github, gitlab].concat(),
+            "auto may resolve to either provider, so both providers' rows show"
+        );
+        assert!(providers(CiProviderKind::None).is_empty());
+        let mut called = false;
+        let rows = placement_rows(CiProviderKind::Github, || {
+            called = true;
+            CredentialMode::GitlabTokenRefAbsent
+        });
+        assert_eq!(rows.len(), 3);
+        assert!(
+            !called,
+            "a GitHub-only selection never resolves the GitLab token"
+        );
+    }
+
+    #[test]
+    fn note_and_json_follow_a_replaced_probe_state() {
+        let mut row = report(
+            Provider::Github,
+            CredentialMode::GithubCliManaged,
+            Placement::Local,
+        );
+        assert!(row.note().ends_with("configured (not probed)"));
+        row.probe = ProbeEvidence::ProbedOk;
+        assert!(row.note().ends_with("probed: ok"), "{}", row.note());
+        assert!(!row.note().contains("not probed"));
+        let json = row.json();
+        assert_eq!(json["probe"], "ok");
+        assert!(json["note"].as_str().unwrap().ends_with("probed: ok"));
+
+        row.probe = ProbeEvidence::ProbedFailed("auth".into());
+        assert_eq!(row.json()["probe"], "failed");
+        assert!(row.note().ends_with("probed: failed (auth)"));
     }
 
     #[test]

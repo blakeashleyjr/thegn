@@ -616,7 +616,9 @@ thegn keys hints --zone sidebar   # what that zone's hint strip renders
 
 When GitHub or GitLab CI is selected, `thegn doctor` prints a value-free `CI credential placement` section with
 `credential placement: github/local`, `github/ssh`, `github/provider` (or the
-matching `gitlab/...` rows) under `Providers`; `--json` keeps these notes under
+matching `gitlab/...` rows) under `Providers`. With `provider = "auto"` the
+provider is resolved per worktree origin, so both the `github/...` and the
+`gitlab/...` rows are shown; `--json` keeps these notes under
 `providers` and adds matching `credential_placements` rows with a stable
 `probe` state. The placement rows say `configured (not probed)` unless an
 existing bounded local probe supplies stronger evidence; `thegn doctor` does
