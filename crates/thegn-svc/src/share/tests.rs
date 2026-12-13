@@ -3390,3 +3390,191 @@ fn verified_teardown_survives_a_failed_clear() {
     // No record: the clear fails, the verified teardown still succeeds.
     assert!(apply_teardown_outcome(Ok(()), "c-missing", worktree.path(), 443, None).is_ok());
 }
+
+// ── THE-3464: share startup follow-ups ──────────────────────────────────────
+
+#[cfg(unix)]
+fn assert_pid_gone(pid: i32, what: &str) {
+    let mut gone = false;
+    for _ in 0..200 {
+        // SAFETY: signal zero checks process existence and does not deliver a signal.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(gone, "{what} must be killed and reaped");
+}
+
+#[cfg(unix)]
+fn fixed_probe_failure_kills_client(grouping: ProcessGrouping) {
+    let state = tempfile::tempdir().expect("private temporary state");
+    let pid_path = state.path().join("client.pid");
+    let plan = SharePlan {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            format!("echo $$ > '{}'; exec sleep 30", pid_path.display()),
+        ],
+        env: Vec::new(),
+        files: Vec::new(),
+        url_rule: UrlRule::Fixed("http://fixed.example".into()),
+    };
+    super::FAIL_NEXT_EXIT_PROBE.with(|cell| cell.set(Some(libc::ECHILD)));
+    let error = start_with_ambient(
+        &plan,
+        state.path(),
+        Duration::from_secs(3),
+        std::iter::empty(),
+        &AtomicBool::new(false),
+        grouping,
+    )
+    .expect_err("a failed exit probe must fail startup");
+    super::FAIL_NEXT_EXIT_PROBE.with(|cell| cell.set(None));
+    assert!(
+        format!("{error:#}").contains("failed to observe"),
+        "unexpected error: {error:#}"
+    );
+    // The child may not have written its pid yet if the probe failed first;
+    // wait briefly for it — a killed child never writes it, which is also fine.
+    let mut pid = None;
+    for _ in 0..50 {
+        if let Some(parsed) = std::fs::read_to_string(&pid_path)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+        {
+            pid = Some(parsed);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(pid) = pid {
+        assert_pid_gone(pid, "fixed-URL client after a failed exit probe");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fixed_url_exit_probe_failure_aborts_the_foreground_client() {
+    fixed_probe_failure_kills_client(ProcessGrouping::Foreground);
+}
+
+#[cfg(unix)]
+#[test]
+fn fixed_url_exit_probe_failure_aborts_the_grouped_client() {
+    fixed_probe_failure_kills_client(ProcessGrouping::OwnGroup);
+}
+
+#[test]
+fn startup_timeout_message_keeps_sub_second_precision() {
+    assert_eq!(
+        super::format_startup_timeout(Duration::from_millis(500)),
+        "0.5s"
+    );
+    assert_eq!(
+        super::format_startup_timeout(Duration::from_secs(30)),
+        "30.0s"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn start_timeout_error_reports_sub_second_timeout() {
+    let state = tempfile::tempdir().expect("temporary state");
+    let plan = SharePlan {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), "exec sleep 30".into()],
+        env: vec![],
+        files: vec![],
+        url_rule: UrlRule::AfterMarker {
+            marker: "listening at ".into(),
+            scheme: "http".into(),
+        },
+    };
+    let error = start(&plan, state.path(), Duration::from_millis(500))
+        .expect_err("no URL within the timeout");
+    let text = error.to_string();
+    assert!(text.contains("within 0.5s"), "unexpected error: {text}");
+    assert!(!text.contains("within 0s"), "unexpected error: {text}");
+}
+
+#[cfg(unix)]
+fn unreadable_secret_ref(dir: &std::path::Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("secret");
+    std::fs::write(&path, "world-readable-secret").expect("secret fixture");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    format!("file:{}", path.display())
+}
+
+#[cfg(unix)]
+#[test]
+fn bore_refuses_a_configured_secret_ref_that_resolves_to_nothing() {
+    let dir = tempfile::tempdir().expect("temporary dir");
+    let refs = [
+        format!("file:{}", dir.path().join("missing").display()),
+        unreadable_secret_ref(dir.path()),
+        "env:THEGN_TEST_3464_BORE_SECRET_UNSET".to_string(),
+    ];
+    for secret in refs {
+        let spec = spec_with(
+            BoreConfig {
+                secret: secret.clone(),
+                ..BoreConfig::default()
+            },
+            3000,
+        );
+        let error = for_provider(&spec)
+            .launch()
+            .expect_err("unresolved configured secret must fail planning");
+        let text = error.to_string();
+        assert!(text.contains("bore") && text.contains("secret"), "{text}");
+        assert!(!text.contains("world-readable-secret"), "{text}");
+    }
+}
+
+#[test]
+fn bore_default_and_empty_secret_mean_no_secret() {
+    for secret in [String::new(), BoreConfig::default().secret] {
+        let resolved = super::resolve_configured_secret(
+            "bore",
+            "secret",
+            &secret,
+            &BoreConfig::default().secret,
+            || None,
+        )
+        .expect("default or empty secret is not an error");
+        assert_eq!(resolved, None);
+    }
+}
+
+#[test]
+fn frp_refuses_a_non_default_token_ref_that_resolves_to_nothing() {
+    let frp = FrpConfig {
+        server_addr: "frps.example.com".into(),
+        subdomain_host: "share.example.com".into(),
+        token: "file:~/.frp/token".into(),
+        ..FrpConfig::default()
+    };
+    let spec = frp_spec(frp.clone(), "wt", 3000);
+    let error = super::plan_frp_resolving_token(&spec, &frp, || None)
+        .expect_err("an unresolved token ref must fail planning");
+    let text = error.to_string();
+    assert!(text.contains("frp") && text.contains("token"), "{text}");
+}
+
+#[test]
+fn frp_default_token_ref_unresolved_means_no_auth() {
+    let frp = FrpConfig {
+        server_addr: "frps.example.com".into(),
+        subdomain_host: "share.example.com".into(),
+        ..FrpConfig::default()
+    };
+    assert_eq!(frp.token, "env:FRP_TOKEN");
+    let spec = frp_spec(frp.clone(), "wt", 3000);
+    let plan = super::plan_frp_resolving_token(&spec, &frp, || None)
+        .expect("default token unset means no token");
+    assert!(!plan.files[0].contents.expose().contains("[auth]"));
+}

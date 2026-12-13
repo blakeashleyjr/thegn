@@ -100,6 +100,10 @@ and provider credentials (other than the client's own channel above). Literal
 `secret` or `token` values in `config.toml` are
 stored in plain text; move them to `"env:NAME"` or `"file:PATH"`. Move any bore
 secret passed through `extra_args` to `[share.bore] secret` instead.
+A `secret` or `token` reference other than the default (`env:BORE_SECRET`,
+`env:FRP_TOKEN`) must resolve: an unset variable, or a missing, empty or
+refused file, stops the share with an error naming the setting instead of
+starting it without credentials.
 
 ## Auto port forwards (`[forward]`)
 

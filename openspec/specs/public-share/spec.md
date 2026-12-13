@@ -157,6 +157,16 @@ credentials.
 - **THEN** its argv and environment contain no token and the token is present
   only in its private generated configuration file
 
+#### Scenario: A configured credential reference that resolves to nothing fails planning
+
+- **WHEN** Bore `secret` or FRP `token` is set to an `env:` or `file:` reference
+  other than the provider default (`env:BORE_SECRET`, `env:FRP_TOKEN`), and the
+  variable is unset or the file is missing, empty or refused
+- **THEN** planning fails with an error naming the provider and field, and no
+  client is started without the configured credential
+- **AND** an empty setting, or the default reference left unset, still means
+  "no credential"
+
 #### Scenario: Legacy secret argv configuration is migrated safely
 
 - **WHEN** legacy Bore `extra_args` contains `--secret`, `--secret=…`, `-s` or

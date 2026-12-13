@@ -675,7 +675,13 @@ fn plan_bore(spec: &ShareSpec, b: &BoreConfig) -> Result<SharePlan> {
         );
     }
 
-    let secret = expand_env_ref(&b.secret);
+    let secret = resolve_configured_secret(
+        "bore",
+        "secret",
+        &b.secret,
+        &BoreConfig::default().secret,
+        || expand_env_ref(&b.secret),
+    )?;
     let mut env = vec![("RUST_LOG".into(), "info".into())];
     if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
         env.push(("BORE_SECRET".into(), SecretString::new(secret)));
@@ -692,6 +698,33 @@ fn plan_bore(spec: &ShareSpec, b: &BoreConfig) -> Result<SharePlan> {
             scheme: "http".into(),
         },
     })
+}
+
+/// Resolve a provider secrets-ref, refusing a configured ref that resolves to
+/// nothing.
+///
+/// An empty value, or the provider's default ref left unresolved (for example
+/// `env:FRP_TOKEN` unset), means "no secret". Any other ref that yields no
+/// value — an unset variable, a missing, empty or refused file — fails planning
+/// with an error naming the field, instead of launching unauthenticated.
+fn resolve_configured_secret(
+    provider: &str,
+    field: &str,
+    configured: &str,
+    default_ref: &str,
+    resolve: impl FnOnce() -> Option<String>,
+) -> Result<Option<String>> {
+    let configured = configured.trim();
+    if configured.is_empty() {
+        return Ok(None);
+    }
+    match resolve().filter(|value| !value.is_empty()) {
+        Some(value) => Ok(Some(value)),
+        None if configured == default_ref.trim() => Ok(None),
+        None => bail!(
+            "{provider}: [share.{provider}] {field} = {configured:?} resolved to no value (unset variable, or missing, empty or refused file)"
+        ),
+    }
 }
 
 fn bore_secret_flag(extra_args: &[String]) -> Option<&'static str> {
@@ -800,7 +833,13 @@ fn plan_frp_resolving_token(
     // Build and immediately reparse a typed frpc.toml document. The same
     // deny-unknown-fields structs own both serializer and parser, so generated
     // text cannot silently acquire an unreviewed table/key.
-    let token = resolve_token();
+    let token = resolve_configured_secret(
+        "frp",
+        "token",
+        &f.token,
+        &FrpConfig::default().token,
+        resolve_token,
+    )?;
     let document = FrpDocument {
         server_addr: server.clone(),
         server_port: f.server_port,
@@ -2250,12 +2289,17 @@ fn start_inner(
                 abort_child(child, grouping);
                 return Err(ShareStartCancelled.into());
             }
-            let exited = if matches!(grouping, ProcessGrouping::OwnGroup)
-                && crate::plugin::proc::bounded_group_termination_supported()
-            {
-                crate::plugin::proc::leader_exited_nowait(child.id())?
-            } else {
-                child.try_wait()?.is_some()
+            let exited = match fixed_grace_exit_probe(&mut child, grouping) {
+                Ok(exited) => exited,
+                Err(error) => {
+                    // A failed observation (ECHILD, EINTR, ...) must not drop
+                    // a live, unreaped client with credentials materialized.
+                    abort_child(child, grouping);
+                    return Err(anyhow::Error::new(error).context(format!(
+                        "share: failed to observe '{}' during startup",
+                        plan.program
+                    )));
+                }
             };
             if exited {
                 abort_child(child, grouping);
@@ -2303,9 +2347,9 @@ fn start_inner(
                 return Err(ShareStartCancelled.into());
             }
             anyhow::bail!(
-                "share: '{}' did not report a URL within {}s",
+                "share: '{}' did not report a URL within {}",
                 plan.program,
-                timeout.as_secs()
+                format_startup_timeout(timeout)
             );
         }
         if let Ok(url) = url_rx.try_recv() {
@@ -2414,6 +2458,36 @@ fn reject_duplicate_announcement(
 
 /// Perform best-effort startup cleanup, including the supervised group when
 /// one was created. Startup reader joins remain outside this teardown path.
+/// Render a startup timeout for diagnostics without truncating sub-second
+/// values to `0s`.
+fn format_startup_timeout(timeout: Duration) -> String {
+    format!("{:.1}s", timeout.as_secs_f64())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only injection: when set, the next fixed-URL grace probe on this
+    /// thread fails with this errno instead of observing the child.
+    static FAIL_NEXT_EXIT_PROBE: std::cell::Cell<Option<i32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether the startup client has exited, observed without reaping it when the
+/// client leads its own process group.
+fn fixed_grace_exit_probe(child: &mut Child, grouping: ProcessGrouping) -> std::io::Result<bool> {
+    #[cfg(test)]
+    if let Some(errno) = FAIL_NEXT_EXIT_PROBE.with(std::cell::Cell::take) {
+        return Err(std::io::Error::from_raw_os_error(errno));
+    }
+    if matches!(grouping, ProcessGrouping::OwnGroup)
+        && crate::plugin::proc::bounded_group_termination_supported()
+    {
+        crate::plugin::proc::leader_exited_nowait(child.id())
+    } else {
+        Ok(child.try_wait()?.is_some())
+    }
+}
+
 fn abort_child(mut child: Child, grouping: ProcessGrouping) {
     let pid = child.id();
     if matches!(grouping, ProcessGrouping::OwnGroup)
