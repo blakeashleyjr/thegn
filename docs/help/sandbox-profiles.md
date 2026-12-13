@@ -62,7 +62,9 @@ effective profile for locally resolved launches.
 
 A zone groups workspaces under one egress ceiling, sandbox floor and credential
 sub-vault. Zones only tighten: egress is intersected down and the sandbox floor
-only rises. Create zones with `thegn zone create <name>`.
+only rises. If none of a member's allowed hosts falls within the zone ceiling,
+the member gets no egress at all (a `*` block), not an unrestricted allow list.
+Create zones with `thegn zone create <name>`.
 
 The command palette action **Assign workspace to zone…** (`zone-assign`) lists
 the zones for the active repository workspace. The current zone is marked

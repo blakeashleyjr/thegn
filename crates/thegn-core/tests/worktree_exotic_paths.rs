@@ -237,7 +237,7 @@ fn wt_prune_merged_only() {
     assert_eq!(
         thegn_core::wt_prune::decide(&facts),
         PruneDecision::Remove {
-            delete_branch: true
+            delete_branch: false
         }
     );
     assert!(!facts.tip_equals_target);

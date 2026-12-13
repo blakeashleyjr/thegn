@@ -108,6 +108,16 @@ pub fn apply_zone_ceilings(
                     });
                 }
             }
+            if kept.is_empty() {
+                // Every member entry fell outside the ceiling: the intersection
+                // is empty. An empty `network_allow` means "allow everything",
+                // so leaving it empty would widen past the zone ceiling. Encode
+                // deny-all as the universal block, like the repo clamp engine
+                // (`config_resolve`) does for an empty intersection.
+                if !sb.network_block.iter().any(|b| b.trim() == "*") {
+                    sb.network_block.push("*".to_string());
+                }
+            }
             sb.network_allow = kept;
         }
     }
@@ -181,6 +191,29 @@ mod tests {
         assert_eq!(s.network_allow, vec!["api.clienta.com".to_string()]);
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].entry, "evil.com");
+    }
+
+    #[test]
+    fn fully_dropped_member_allow_denies_all_instead_of_allowing_all() {
+        let mut s = sb();
+        s.network_allow = vec!["evil.com".into(), "other.org".into()];
+        let zc = ZoneConfig {
+            network_allow: vec!["*.clienta.com".into()],
+            ..Default::default()
+        };
+        let dropped = apply_zone_ceilings(&mut s, "clientA", &zc);
+        assert_eq!(dropped.len(), 2);
+        // An empty allow list alone would mean "allow everything"; the empty
+        // intersection must instead deny all egress.
+        assert!(s.network_allow.is_empty());
+        assert_eq!(s.network_block, vec!["*".to_string()]);
+
+        // A member that already denies all keeps a single universal block.
+        let mut s2 = sb();
+        s2.network_allow = vec!["evil.com".into()];
+        s2.network_block = vec!["*".into()];
+        apply_zone_ceilings(&mut s2, "clientA", &zc);
+        assert_eq!(s2.network_block, vec!["*".to_string()]);
     }
 
     #[test]

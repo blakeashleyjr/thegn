@@ -56,10 +56,27 @@ pub struct PruneFacts {
 /// Untracked files inside thegn's root metadata directory are disposable state;
 /// every other porcelain entry, including tracked changes under `.thegn/`, is
 /// still dirty.
+///
+/// The host reads `git status --porcelain=v1` through a trimming text helper,
+/// so a first entry whose index column is a space (` M path`) can arrive as
+/// `M path`; that shape is recognised so the reported path stays the path.
+/// Git C-quotes paths with control or non-ASCII bytes (`?? ".thegn/caf\303\251"`),
+/// and a quoted `.thegn/` entry is metadata like an unquoted one.
 pub fn status_dirty_path(status: &str) -> Option<String> {
     status.lines().find_map(|line| {
         if line.is_empty() {
             return None;
+        }
+        // A trimmed ` X path` entry: one status letter, one space, then the
+        // path. A real two-column code with a blank second column is always
+        // followed by two spaces, so this shape cannot be an untrimmed entry.
+        // Its code is never `??`, so the entry is dirty.
+        if let Some((x, rest)) = line.split_at_checked(1)
+            && x != " "
+            && let Some(path) = rest.strip_prefix(' ')
+            && !path.starts_with(' ')
+        {
+            return Some(path.to_string());
         }
         let Some((code, path)) = line.split_at_checked(2) else {
             return Some(line.to_string());
@@ -67,7 +84,7 @@ pub fn status_dirty_path(status: &str) -> Option<String> {
         let Some(path) = path.strip_prefix(' ') else {
             return Some(line.to_string());
         };
-        if code == "??" && path.starts_with(".thegn/") {
+        if code == "??" && (path.starts_with(".thegn/") || path.starts_with("\".thegn/")) {
             None
         } else {
             Some(path.to_string())
@@ -127,6 +144,8 @@ impl KeepReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PruneDecision {
     /// Remove the worktree; `delete_branch` also deletes its eligible branch.
+    /// [`decide`] never sets it: deleting branches is the caller's explicit
+    /// opt-in (`--delete-branch`), so the policy verdict leaves branches alone.
     Remove {
         delete_branch: bool,
     },
@@ -164,7 +183,7 @@ pub fn decide(f: &PruneFacts) -> PruneDecision {
         return PruneDecision::Keep(LiveSession);
     }
     PruneDecision::Remove {
-        delete_branch: true,
+        delete_branch: false,
     }
 }
 
@@ -224,12 +243,50 @@ mod tests {
     }
 
     #[test]
-    fn merged_clean_idle_is_removed_with_branch() {
+    fn merged_clean_idle_is_removed_without_branch() {
+        // Branch deletion is opt-in (`--delete-branch`); the policy verdict
+        // must not claim it, or the dry run prints `(and branch)` for a
+        // branch that is then kept.
+        let d = decide(&removable());
         assert_eq!(
-            decide(&removable()),
+            d,
             PruneDecision::Remove {
-                delete_branch: true
+                delete_branch: false
             }
+        );
+        assert_eq!(render("/w/a", &d), "remove /w/a");
+    }
+
+    #[test]
+    fn status_dirty_path_names_trimmed_first_worktree_change() {
+        // `git_text` trims the output, turning ` M src/lib.rs` into
+        // `M src/lib.rs`; the reported path must not include the status code.
+        assert_eq!(
+            status_dirty_path("M src/lib.rs\n?? notes.txt").as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(status_dirty_path("D gone.txt").as_deref(), Some("gone.txt"));
+        // Untrimmed and staged shapes are unchanged.
+        assert_eq!(
+            status_dirty_path(" M src/lib.rs").as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            status_dirty_path("M  staged.rs").as_deref(),
+            Some("staged.rs")
+        );
+        assert_eq!(status_dirty_path("MM both.rs").as_deref(), Some("both.rs"));
+    }
+
+    #[test]
+    fn status_dirty_path_ignores_quoted_untracked_thegn_metadata() {
+        // Git C-quotes non-ASCII and control bytes in porcelain v1 paths.
+        let status = "?? \".thegn/caf\\303\\251.json\"\n?? \".thegn/a\\tb\"";
+        assert_eq!(status_dirty_path(status), None);
+        // A quoted user file outside `.thegn/` is still dirty.
+        assert_eq!(
+            status_dirty_path("?? \"caf\\303\\251.txt\"").as_deref(),
+            Some("\"caf\\303\\251.txt\"")
         );
     }
 
