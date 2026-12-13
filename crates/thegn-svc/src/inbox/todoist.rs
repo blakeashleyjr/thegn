@@ -8,8 +8,8 @@
 //! written from the published docs and NOT verified live (unverified until
 //! live step I-2).
 //!
-//! Transport policy mirrors `issue/http.rs`: 20 s operation deadline (one
-//! deadline across every page of a fetch, not per request), 5 s connect,
+//! Transport policy mirrors `issue/http.rs`: 20 s async operation deadline
+//! (one deadline across every page of timed I/O, not per request), 5 s connect,
 //! 1 MiB body cap, no redirects, no ambient proxy. The token is
 //! resolved per fetch and never appears in an error string.
 
@@ -23,6 +23,7 @@ use thegn_core::secretref::BareAs;
 
 const DEFAULT_BASE: &str = "https://api.todoist.com";
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(20);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const PAGE_LIMIT: usize = 200;
@@ -34,7 +35,7 @@ pub(super) struct TodoistBackend {
     token: String,
     filter: String,
     base: String,
-    /// The deadline for one whole fetch, every page included.
+    /// The deadline for timed async I/O across every page.
     operation_timeout: Duration,
 }
 
@@ -51,7 +52,7 @@ impl TodoistBackend {
         })
     }
 
-    /// The whole fetch under one operation deadline, so a slow or endlessly
+    /// The async fetch under one operation deadline, so a slow or endlessly
     /// paginating server cannot hold it for `MAX_PAGES` request timeouts.
     async fn fetch_bounded(&self, max_items: usize) -> Result<InboxPage, InboxError> {
         tokio::time::timeout(self.operation_timeout, self.fetch_inner(max_items))
@@ -74,7 +75,7 @@ impl TodoistBackend {
             .no_brotli()
             .no_deflate()
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(self.operation_timeout)
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|_| InboxError::Network("http client configuration failed".into()))?;
         let mut items = Vec::new();

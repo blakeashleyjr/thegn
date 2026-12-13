@@ -38,8 +38,10 @@ workspace or profile overlay, and the Lead cannot set it.
 Each `[[inbox.accounts]]` entry has a `name` (lowercase letters, digits, `_`
 and `-`, up to 40 characters), a `kind`, and the common keys `enabled`,
 `poll_interval_secs` (`0` inherits), `max_items` (1 to 500, default 50) and
-`timeout_secs` (1 to 120, default 30). `timeout_secs` bounds a whole fetch,
-every request or page included, in the daemon and in `thegn inbox test`.
+`timeout_secs` (1 to 120, default 30). `timeout_secs` bounds backend I/O for
+one fetch, including every request and page, in the daemon and in `thegn inbox
+test`. Synchronous secret resolution can finish before the runtime observes
+an expired deadline.
 
 ### Gmail or any mail server over IMAP
 
@@ -143,6 +145,8 @@ senders, labels, URLs and ids are stripped of control, bidi and zero-width
 characters, whitespace is collapsed, and lengths are capped (title 300, sender
 120, URL 2048 and `http(s)` only or dropped, id 128 characters of
 `A-Za-z0-9._:@+=-` or the item is dropped, up to 16 labels of 64 characters).
+For IMAP messages with multiple `From` mailboxes, the displayed sender uses
+the first mailbox; comments do not supply its address or name.
 Item text never becomes a command, environment value, path, scope, rule,
 autonomy level or approval.
 

@@ -358,10 +358,12 @@ fn now_ms() -> i64 {
 /// request (a paginating API) cannot hold the command past `timeout_secs`.
 async fn test_fetch(
     backend: &dyn thegn_svc::inbox::InboxBackend,
-    max_items: usize,
-    timeout: std::time::Duration,
+    account: &InboxAccount,
 ) -> Result<thegn_core::inbox::InboxPage, thegn_svc::inbox::InboxError> {
-    tokio::time::timeout(timeout, backend.fetch("", max_items))
+    tokio::time::timeout(
+        crate::daemon::producers::inbox::fetch_timeout(account),
+        backend.fetch("", account.max_items),
+    )
         .await
         .unwrap_or(Err(thegn_svc::inbox::InboxError::Timeout))
 }
@@ -392,8 +394,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                         .build()?;
                     rt.block_on(test_fetch(
                         backend.as_ref(),
-                        acct.max_items,
-                        crate::daemon::producers::inbox::fetch_timeout(acct),
+                        acct,
                     ))
                 }
                 Err(e) => Err(e),
@@ -575,9 +576,9 @@ mod tests {
         );
     }
 
-    /// A backend that never answers.
-    struct Hung;
-    impl thegn_svc::inbox::InboxBackend for Hung {
+    /// A finite slow backend models a request that exceeds the configured limit.
+    struct FiniteSlow;
+    impl thegn_svc::inbox::InboxBackend for FiniteSlow {
         fn kind(&self) -> &'static str {
             "todoist"
         }
@@ -592,19 +593,33 @@ mod tests {
             'a,
             Result<thegn_core::inbox::InboxPage, thegn_svc::inbox::InboxError>,
         > {
-            Box::pin(std::future::pending())
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                Ok(thegn_core::inbox::InboxPage {
+                    items: Vec::new(),
+                    removed: Vec::new(),
+                    cursor: None,
+                    mode: thegn_core::inbox::PageMode::Snapshot,
+                    truncated: false,
+                })
+            })
         }
     }
 
     #[test]
-    fn inbox_test_fetch_is_bounded_by_the_account_timeout() {
+    fn inbox_test_fetch_uses_the_selected_accounts_limit() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
+        let mut cfg = cfg_with("work", true);
+        let account = cfg.inbox.accounts.first_mut().unwrap();
+        account.timeout_secs = 1;
+        account.max_items = 7;
+        let account = test_target(&cfg, TestEnv::default(), "work").unwrap();
         let started = std::time::Instant::now();
-        let result = rt.block_on(test_fetch(&Hung, 10, std::time::Duration::from_millis(200)));
+        let result = rt.block_on(test_fetch(&FiniteSlow, account));
         assert_eq!(result, Err(thegn_svc::inbox::InboxError::Timeout));
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(started.elapsed() < std::time::Duration::from_millis(1400));
     }
 }

@@ -21,6 +21,14 @@ fn reader_splits_tagged_untagged_and_continuation_lines() {
 }
 
 #[test]
+fn continuation_with_literal_shaped_text_is_complete_at_crlf() {
+    let (response, used) = parse_response(b"+ Ready for literal {10}\r\n").unwrap().unwrap();
+    assert_eq!(response.tag, Tag::Continuation);
+    assert_eq!(response.body, b"Ready for literal {10}");
+    assert_eq!(used, b"+ Ready for literal {10}\r\n".len());
+}
+
+#[test]
 fn reader_waits_for_a_whole_line_and_a_whole_literal() {
     assert_eq!(parse_response(b"* OK rea").unwrap(), None);
     assert_eq!(
@@ -218,6 +226,12 @@ fn sender_display_shows_only_the_first_of_several_mailboxes() {
     // A comma inside a quoted name is part of the name.
     assert_eq!(sender_display("\"Doe, Jane\" <j@x>, b <b@y>"), "Doe, Jane");
     assert_eq!(sender_display("\"x\\\", y\" <j@x>, b <b@y>"), "x\", y");
+}
+
+#[test]
+fn sender_display_ignores_comments_when_finding_name_or_address() {
+    assert_eq!(sender_display("(Ops, Team) a@x, b@y"), "a@x");
+    assert_eq!(sender_display("a@x (alias <z@y>), b@y"), "a@x");
 }
 
 #[test]

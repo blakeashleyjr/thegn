@@ -83,20 +83,31 @@ to render.
 
 ### Requirement: Fetches honour the account's limits
 
-One fetch of an account, whether by the daemon or by `thegn inbox test`, SHALL
-end within the account's `timeout_secs`, however many requests or pages it
-takes. Every implemented kind SHALL return up to `max_items` items (1 to 500).
+The timed backend I/O for one account fetch, whether by the daemon or by
+`thegn inbox test`, SHALL end within the account's `timeout_secs`, however
+many requests or pages it takes. Synchronous secret resolution may complete
+before the runtime can observe timeout expiry. Every implemented kind SHALL
+return up to `max_items` items (1 to 500).
 A `command` account whose configured `cwd` is not a directory SHALL fail to
 start and its probe SHALL report it unavailable, rather than running in the
-daemon's directory. An IMAP account SHALL send non-ASCII credentials as
-literals and a non-ASCII mailbox name in modified UTF-7.
+daemon's directory. An IMAP account using `LOGIN` SHALL send non-ASCII
+credentials as literals; `AUTHENTICATE PLAIN` continues to use its base64
+SASL payload. A non-ASCII mailbox name SHALL use modified UTF-7. The sender
+display SHALL use only the first mailbox and ignore comments when identifying
+its address or display name.
 
 #### Scenario: Endless pagination
 
 - **WHEN** a Todoist server keeps returning a next cursor and `thegn inbox
   test` runs against it
-- **THEN** the command fails with a timeout no later than the account's
-  `timeout_secs`
+- **THEN** timed backend I/O fails with a timeout no later than the account's
+  `timeout_secs`, including all pagination
+
+#### Scenario: First mailbox sender display
+
+- **WHEN** an IMAP `From` header contains multiple mailboxes or an angle
+  address inside a comment
+- **THEN** sender display uses the first mailbox and ignores comment text
 
 #### Scenario: Misspelled cwd
 

@@ -242,8 +242,8 @@ impl ImapBackend {
         let truncated = uids.len() > take;
         let wanted: Vec<u32> = uids[uids.len() - take..].to_vec();
 
-        // 6. UID FETCH (BODY.PEEK), at most MAX_UIDS UIDs per command so every
-        // reply stays inside the per-command bounds, up to max_items in all.
+        // 6. UID FETCH (BODY.PEEK), at most MAX_UIDS UIDs per command, up to
+        // max_items in all. MAX_RESPONSE independently caps reply bytes.
         let mut by_uid = BTreeMap::new();
         for chunk in wanted.chunks(proto::MAX_UIDS) {
             let reply = s

@@ -24,7 +24,7 @@ pub const MAX_LITERAL: usize = 64 * 1024;
 /// The most bytes the whole reply to one command may take (untagged
 /// responses plus the tagged completion).
 pub const MAX_RESPONSE: usize = 2 * 1024 * 1024;
-/// The most UIDs one `UID FETCH` names.
+/// The per-command UID count limit for `UID FETCH`.
 pub const MAX_UIDS: usize = 200;
 /// The most untagged responses one command's reply may carry.
 pub const MAX_UNTAGGED: usize = 4 * MAX_UIDS + 64;
@@ -143,6 +143,13 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<(Response, usize)>, ProtoErro
         let seg_end = pos + rel;
         if seg_end + 2 > MAX_RESPONSE {
             return Err(ProtoError::BodyLimit("response"));
+        }
+        // A continuation is a complete request line even when its text ends
+        // in braces. Literal announcements apply to server data responses,
+        // not to `+` continuation text (RFC 3501 section 9).
+        if pos == 0 && buf[pos..seg_end].starts_with(b"+") {
+            let response = split_tag(&buf[..seg_end])?;
+            return Ok(Some((response, seg_end + 2)));
         }
         match trailing_literal(&buf[pos..seg_end])? {
             Some(n) => {
@@ -758,22 +765,71 @@ fn q_decode(text: &str) -> Option<Vec<u8>> {
 /// several mailboxes (`a <a@x>, b <b@y>`) only the first is shown.
 pub fn sender_display(raw_from: &str) -> String {
     let v = first_mailbox(raw_from.trim()).trim();
-    if let Some(lt) = v.rfind('<')
-        && let Some(gt) = v[lt..].find('>')
+    if let Some((lt, gt)) = mailbox_angle_range(v)
     {
-        let addr = v[lt + 1..lt + gt].trim();
-        let name = unquote(decode_words(v[..lt].trim()).trim());
+        let addr = v[lt + 1..gt].trim();
+        let name = unquote(decode_words(strip_comments(&v[..lt]).trim()).trim());
         return if name.is_empty() {
             addr.to_owned()
         } else {
             name
         };
     }
-    let addr = match v.find('(') {
-        Some(p) => v[..p].trim(),
-        None => v,
-    };
-    decode_words(addr)
+    decode_words(strip_comments(v).trim())
+}
+
+/// Locate the first angle address outside quoted strings and comments.
+fn mailbox_angle_range(v: &str) -> Option<(usize, usize)> {
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut comment = 0usize;
+    let mut open = None;
+    for (i, c) in v.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if quoted || comment > 0 => escaped = true,
+            '"' if comment == 0 => quoted = !quoted,
+            '(' if !quoted => comment += 1,
+            ')' if !quoted => comment = comment.saturating_sub(1),
+            '<' if !quoted && comment == 0 && open.is_none() => open = Some(i),
+            '>' if !quoted && comment == 0 => return open.map(|start| (start, i)),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Remove nested comments while preserving quoted text and escaped chars.
+fn strip_comments(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut comment = 0usize;
+    for c in v.chars() {
+        if escaped {
+            if comment == 0 {
+                out.push('\\');
+                out.push(c);
+            }
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if quoted || comment > 0 => escaped = true,
+            '"' if comment == 0 => {
+                quoted = !quoted;
+                out.push(c);
+            }
+            '(' if !quoted => comment += 1,
+            ')' if !quoted => comment = comment.saturating_sub(1),
+            _ if comment == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The text before the first top-level comma: one that is not inside a
@@ -901,7 +957,11 @@ pub fn mailbox_name(name: &str) -> String {
 /// value is 7-bit, otherwise a synchronizing literal (`{n}` CRLF, then after
 /// the server's continuation the raw bytes). NUL is refused either way, and
 /// CR/LF as well (no credential or name the client sends contains them).
-fn push_astring(parts: &mut Vec<Zeroizing<Vec<u8>>>, value: &str) -> Result<(), ProtoError> {
+fn push_astring(
+    parts: &mut Vec<Zeroizing<Vec<u8>>>,
+    value: &str,
+    literal_suffix_capacity: usize,
+) -> Result<(), ProtoError> {
     if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
         return Err(ProtoError::Unquotable);
     }
@@ -911,7 +971,9 @@ fn push_astring(parts: &mut Vec<Zeroizing<Vec<u8>>>, value: &str) -> Result<(), 
         current.extend_from_slice(quoted.as_bytes());
     } else {
         current.extend_from_slice(format!("{{{}}}\r\n", value.len()).as_bytes());
-        parts.push(Zeroizing::new(value.as_bytes().to_vec()));
+        let mut literal = Zeroizing::new(Vec::with_capacity(value.len() + literal_suffix_capacity));
+        literal.extend_from_slice(value.as_bytes());
+        parts.push(literal);
     }
     Ok(())
 }
@@ -935,18 +997,45 @@ pub fn cmd_capability(tag: &str) -> Zeroizing<Vec<u8>> {
 /// so every part but the first goes only after a `+` continuation from the
 /// server.
 pub fn cmd_login(tag: &str, user: &str, pass: &str) -> Result<Vec<Zeroizing<Vec<u8>>>, ProtoError> {
-    let mut first = Zeroizing::new(Vec::with_capacity(tag.len() + user.len() + pass.len() + 16));
+    let user_wire_len = astring_wire_len(user);
+    let pass_wire_len = astring_wire_len(pass);
+    let prefix_len = tag.len() + b" LOGIN ".len();
+    let user_literal = !user.is_ascii();
+    let pass_literal = !pass.is_ascii();
+    let first_capacity = prefix_len + user_wire_len + if user_literal {
+        0
+    } else {
+        1 + pass_wire_len + if pass_literal { 0 } else { 2 }
+    };
+    let mut first = Zeroizing::new(Vec::with_capacity(first_capacity));
     first.extend_from_slice(tag.as_bytes());
     first.extend_from_slice(b" LOGIN ");
     let mut parts = vec![first];
-    push_astring(&mut parts, user)?;
+    let user_literal_suffix = if pass_literal {
+        1 + literal_marker_len(pass.len())
+    } else {
+        1 + pass_wire_len + 2
+    };
+    push_astring(&mut parts, user, user_literal_suffix)?;
     parts.last_mut().expect("parts is never empty").push(b' ');
-    push_astring(&mut parts, pass)?;
+    push_astring(&mut parts, pass, 2)?;
     parts
         .last_mut()
         .expect("parts is never empty")
         .extend_from_slice(b"\r\n");
     Ok(parts)
+}
+
+fn astring_wire_len(value: &str) -> usize {
+    if !value.is_ascii() {
+        literal_marker_len(value.len())
+    } else {
+        2 + value.len() + value.bytes().filter(|b| matches!(b, b'"' | b'\\')).count()
+    }
+}
+
+fn literal_marker_len(len: usize) -> usize {
+    2 + len.to_string().len() + 1 + 2
 }
 
 /// `AUTHENTICATE PLAIN <base64(\0user\0pass)>` (SASL-IR, RFC 4959).
