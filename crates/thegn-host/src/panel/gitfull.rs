@@ -285,7 +285,7 @@ fn status_rows(model: &FrameModel, ui: &PanelUi, _focused: bool) -> Vec<PanelRow
 /// continuation lines — the display width of the fixed prefix (gutter, status
 /// glyph / head marker / stash index) before the primary text, so wrapped text
 /// aligns under the name rather than the gutter. No tint/hit — the caller
-/// attaches those and wraps via [`item_block`].
+/// attaches those and wraps via `item_block`.
 fn item_segs(data: &PanelData, view: GitView, src: usize) -> (Vec<Seg>, usize) {
     match view {
         GitView::Files => {
@@ -437,7 +437,7 @@ fn allocate_side(needs: &[usize; 4], focus: usize, body: usize) -> [usize; 4] {
 
 /// The four stacked side lists: `[n] NAME` headers (accent when focused),
 /// items with `PanelHit::Row(section, display_idx)`, cursor/range tints on
-/// the focused list, and [`allocate_side`] spreading the column's full
+/// the focused list, and `allocate_side` spreading the column's full
 /// height across them.
 fn side_rows(
     model: &FrameModel,
@@ -788,16 +788,21 @@ impl HunkState {
 fn diff_text_rows(text: &str, scroll: usize, body: usize) -> Vec<PanelRow> {
     let lines: Vec<&str> = text.lines().collect();
     let start = scroll.min(lines.len().saturating_sub(1));
-    // Classify every line from the top: a scrolled window still needs the
-    // hunk state of the lines above it.
+    if body == 0 {
+        return Vec::new();
+    }
+    // A scrolled window needs the hunk state of preceding lines, but only
+    // lines in the visible window need classification and rendering.
     let mut state = HunkState::default();
-    let headers: Vec<bool> = lines.iter().map(|l| state.is_file_header(l)).collect();
+    for line in lines.iter().take(start) {
+        state.is_file_header(line);
+    }
     lines
         .iter()
-        .zip(headers)
         .skip(start)
         .take(body)
-        .map(|(line, header)| {
+        .map(|line| {
+            let header = state.is_file_header(line);
             let tok = if header {
                 d()
             } else if line.starts_with('+') {
@@ -811,7 +816,7 @@ fn diff_text_rows(text: &str, scroll: usize, body: usize) -> Vec<PanelRow> {
             } else {
                 f()
             };
-            PanelRow::plain(Line::segs(vec![seg(tok, (*line).to_string())]))
+            PanelRow::plain(Line::segs(vec![seg(tok, line.to_string())]))
         })
         .collect()
 }
@@ -950,7 +955,7 @@ fn half_commits_rows(data: &PanelData, ui: &PanelUi, focused: bool, body: usize)
 }
 
 /// The selected stash's display index and stable SHA (filter-aware) — this
-/// MUST mirror [`stash_region`]'s selection exactly.
+/// MUST mirror `stash_region`'s selection exactly.
 pub(crate) fn selected_stash(ui: &PanelUi, data: &PanelData) -> Option<(usize, String)> {
     let ix = list_indices(ui, data, GitView::Stash);
     let cur = ui
@@ -973,7 +978,7 @@ pub(crate) fn stash_diff_wanted(ui: &PanelUi, data: &PanelData) -> Option<String
 }
 
 /// The selected branch's name and observed tip (filter-aware) — the loop's
-/// demand-driven branch-log fetch keys on both; mirrors [`branches_region`].
+/// demand-driven branch-log fetch keys on both; mirrors `branches_region`.
 pub(crate) fn selected_branch(ui: &PanelUi, data: &PanelData) -> Option<(String, String)> {
     let ix = list_indices(ui, data, GitView::Branches);
     let cur = ui
@@ -1520,7 +1525,7 @@ fn help_row(view: GitView) -> PanelRow {
     PanelRow::plain(Line::Segs(segs))
 }
 
-/// [`help_row`] with the panel-width word right-aligned when it fits (these
+/// `help_row` with the panel-width word right-aligned when it fits (these
 /// frames have no tab bar). The returned `ColHit` sits on `row` and resolves
 /// to `Expand`, the same as the tab-row chip.
 fn help_row_with_chip(
@@ -2784,28 +2789,25 @@ mod tests {
     }
 
     #[test]
-    fn narrow_half_keeps_the_help_bar_when_the_file_diff_is_long() {
-        // Narrow Half stacks side over main; an unwindowed Files summary (one
-        // row per hunk line) overflowed its share and the final truncate cut
-        // the context help bar off the bottom.
+    fn narrow_half_stash_patch_keeps_the_help_bar_visible() {
+        // The Half-width Files view uses the accordion, but Stash reaches the
+        // stacked git frame and can overflow its main share with a long patch.
         let m = model();
-        let mut u = ui(GitView::Files);
+        let mut u = ui(GitView::Stash);
+        u.open = Section::Stash;
         u.width = PanelWidth::Half;
-        u.hunks.insert(
-            "src/a.rs".into(),
-            vec![thegn_svc::git::Hunk {
-                header: "@@ -1,80 +1,80 @@".into(),
-                func: String::new(),
-                lines: (0..80).map(|i| ('+', format!("line {i}"))).collect(),
-                truncated: false,
-            }],
-        );
-        let rows = 30;
-        let frame = build_git_full(&m, &u, 60, rows, true);
-        assert!(frame.rows.len() <= rows);
+        u.git.stash_diff = Some((
+            m.panel.stashes[0].sha.clone(),
+            (0..20)
+                .map(|i| format!("+patch line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ));
+
+        let frame = super::super::frame::build_panel(&m, &u, 60, 10, true);
         let last = text_of(&frame.rows.last().expect("rows").line);
         assert!(
-            last.contains("stage lines"),
+            last.contains("enter diff"),
             "help bar must be the last row, got {last:?}\n{}",
             all_text(&frame)
         );
@@ -2825,11 +2827,19 @@ mod tests {
             "--- sql comment\n",
             "+++counter\n",
             " keep\n",
+            "diff --git a/next.rs b/next.rs\n",
+            "index 1234567..89abcde 100644\n",
+            "--- a/next.rs\n",
+            "+++ b/next.rs\n",
+            "@@ -1 +1 @@\n",
+            "-before\n",
+            "+after\n",
         );
         let rows = commit_stat_rows(text, 8);
         let rendered: Vec<String> = rows.iter().map(|r| text_of(&r.line)).collect();
-        assert_eq!(rendered[0], "FILES · 1", "{rendered:?}");
+        assert_eq!(rendered[0], "FILES · 2", "{rendered:?}");
         assert_eq!(rendered[1], "q.sql|+1 −1", "{rendered:?}");
+        assert_eq!(rendered[2], "next.rs|+1 −1", "{rendered:?}");
     }
 
     #[test]
@@ -2841,6 +2851,13 @@ mod tests {
             "@@ -1 +1 @@\n",
             "--- sql comment\n",
             "+++counter\n",
+            "diff --git a/next.rs b/next.rs\n",
+            "index 1234567..89abcde 100644\n",
+            "--- a/next.rs\n",
+            "+++ b/next.rs\n",
+            "@@ -1 +1 @@\n",
+            "-before\n",
+            "+after\n",
         );
         let rows = diff_text_rows(text, 0, 10);
         let tok = |i: usize| match &rows[i].line {
@@ -2851,6 +2868,10 @@ mod tests {
         assert_eq!(tok(2), d(), "real file header stays dim");
         assert_eq!(tok(4), hue(Hue::Red), "deleted content line");
         assert_eq!(tok(5), hue(Hue::Green), "added content line");
+        assert_eq!(tok(9), d(), "next file's old header stays dim");
+        assert_eq!(tok(10), d(), "next file's new header stays dim");
+        assert_eq!(tok(12), hue(Hue::Red), "next file deletion is red");
+        assert_eq!(tok(13), hue(Hue::Green), "next file addition is green");
         // Scrolled past the hunk header, state still holds.
         let rows = diff_text_rows(text, 4, 10);
         match &rows[0].line {
