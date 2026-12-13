@@ -65,7 +65,7 @@ fn stored_inbox_items(
     db: &thegn_core::db::Db,
 ) -> Result<Vec<thegn_core::notification::Notification>> {
     use thegn_core::store::NotificationStore;
-    Ok(db.get_inbox_item_notifications(INBOX_SCAN)?)
+    db.get_inbox_item_notifications(INBOX_SCAN)
 }
 
 /// Inbox rows from notification rows: `inbox_item` kind only, the account
