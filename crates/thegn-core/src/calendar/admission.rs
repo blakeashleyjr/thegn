@@ -405,7 +405,7 @@ impl Drop for AdmissionLease {
 }
 
 /// Per-event charges accumulated while one event is being parsed.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct EventCharge {
     bytes: usize,
     children: usize,
@@ -416,6 +416,9 @@ struct EventCharge {
 pub struct AdmissionCheckpoint {
     records: usize,
     retained: usize,
+    /// The event in progress at the checkpoint (its generation and charge), so
+    /// a rollback releases only what was charged to it afterwards.
+    event: Option<(u64, EventCharge)>,
 }
 
 /// Accounting for one account's fetch.
@@ -431,6 +434,9 @@ pub struct AdmissionMeter {
     retained: usize,
     transient: usize,
     event: Option<EventCharge>,
+    /// Generation of the live event's charges: bumped whenever an event starts
+    /// or is abandoned (not when it is admitted, since its bytes stay retained).
+    event_generation: u64,
 }
 
 impl AdmissionMeter {
@@ -442,6 +448,7 @@ impl AdmissionMeter {
             retained: 0,
             transient: 0,
             event: None,
+            event_generation: 0,
         }
     }
 
@@ -518,12 +525,14 @@ impl AdmissionMeter {
     /// Start accounting a new event, abandoning any unfinished one.
     pub fn begin_event(&mut self) {
         self.abandon_event();
+        self.event_generation += 1;
         self.event = Some(EventCharge::default());
     }
 
     /// Charge retained payload to the in-progress event (and through it the
     /// account and the pool). Call **before** storing the value.
     pub fn charge_event(&mut self, bytes: usize, children: usize) -> Result<(), AdmissionError> {
+        let started = self.event.is_none();
         let cur = self.event.unwrap_or_default();
         let next = EventCharge {
             bytes: cur
@@ -542,6 +551,9 @@ impl AdmissionMeter {
             return Err(AdmissionError::new(AdmissionLimit::EventChildren));
         }
         self.reserve_retained(bytes)?;
+        if started {
+            self.event_generation += 1;
+        }
         self.event = Some(next);
         Ok(())
     }
@@ -557,6 +569,7 @@ impl AdmissionMeter {
     /// Drop the in-progress event's charges (it will not be retained).
     pub fn abandon_event(&mut self) {
         if let Some(ev) = self.event.take() {
+            self.event_generation += 1;
             let bytes = ev.bytes.min(self.retained);
             self.lease.release(0, bytes);
             self.retained -= bytes;
@@ -608,17 +621,32 @@ impl AdmissionMeter {
         AdmissionCheckpoint {
             records: self.records,
             retained: self.retained,
+            event: self.event.map(|ev| (self.event_generation, ev)),
         }
     }
 
     /// Release everything admitted since `cp`.
+    ///
+    /// An event already in progress at `cp` whose charges are still live (it is
+    /// still open, or was admitted after `cp`) is restored to its charge at
+    /// `cp`: only bytes charged to it afterwards are released. Any other
+    /// in-progress event began after `cp` and is abandoned whole.
     pub fn rollback(&mut self, cp: AdmissionCheckpoint) {
-        self.abandon_event();
+        let resumed = cp
+            .event
+            .filter(|(generation, _)| *generation == self.event_generation)
+            .map(|(_, ev)| ev);
+        if resumed.is_none() {
+            self.abandon_event();
+        }
         let records = self.records.saturating_sub(cp.records);
         let bytes = self.retained.saturating_sub(cp.retained);
         self.lease.release(records, bytes);
         self.records -= records;
         self.retained -= bytes;
+        if resumed.is_some() {
+            self.event = resumed;
+        }
     }
 
     /// Whether one more record fits the account budget — a cheap pre-check

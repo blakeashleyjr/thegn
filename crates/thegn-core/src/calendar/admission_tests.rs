@@ -330,3 +330,50 @@ fn the_global_pool_is_one_process_wide_instance() {
     let b = AdmissionPool::global();
     assert!(std::sync::Arc::ptr_eq(&a, &b));
 }
+
+#[test]
+fn rollback_keeps_charges_of_an_event_begun_before_the_checkpoint() {
+    let pool = AdmissionPool::new(100, 10_000);
+    let mut m = AdmissionMeter::new(budget(10), pool.clone());
+    m.begin_event();
+    m.charge_event(100, 0).unwrap();
+    let cp = m.checkpoint();
+    m.charge_event(50, 0).unwrap();
+    m.rollback(cp);
+    assert_eq!(m.retained_bytes(), 100);
+    assert_eq!(pool.in_use(), (0, 100));
+    // The event is still in progress with its pre-checkpoint charge.
+    m.admit_event().unwrap();
+    assert_eq!((m.records(), m.retained_bytes()), (1, 100));
+}
+
+#[test]
+fn rollback_reopens_a_pre_checkpoint_event_admitted_after_it() {
+    let pool = AdmissionPool::new(100, 10_000);
+    let mut m = AdmissionMeter::new(budget(10), pool.clone());
+    m.begin_event();
+    m.charge_event(100, 0).unwrap();
+    let cp = m.checkpoint();
+    m.charge_event(20, 0).unwrap();
+    m.admit_event().unwrap();
+    m.rollback(cp);
+    assert_eq!((m.records(), m.retained_bytes()), (0, 100));
+    m.abandon_event();
+    assert_eq!(pool.in_use(), (0, 0));
+}
+
+#[test]
+fn rollback_abandons_an_event_begun_after_the_checkpoint() {
+    let pool = AdmissionPool::new(100, 10_000);
+    let mut m = AdmissionMeter::new(budget(10), pool.clone());
+    m.begin_event();
+    m.charge_event(100, 0).unwrap();
+    let cp = m.checkpoint();
+    // The pre-checkpoint event is replaced (its charge released), then a new
+    // smaller one is charged: the rollback must drop the new one entirely.
+    m.begin_event();
+    m.charge_event(30, 0).unwrap();
+    m.rollback(cp);
+    assert_eq!(m.retained_bytes(), 0);
+    assert_eq!(pool.in_use(), (0, 0));
+}
