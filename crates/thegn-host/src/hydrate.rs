@@ -2015,9 +2015,13 @@ fn collect_sidebar_status(
     let gate_remote_scans = lifecycle.enabled && lifecycle.serve_cached_glyphs;
 
     // Badge counts (item 28): unread + alert notifications grouped by worktree.
-    status.unread_counts = db
-        .get_unread_counts_by_worktree(counted_kinds)
-        .unwrap_or_default();
+    status.unread_counts = match db.get_unread_counts_by_worktree(counted_kinds) {
+        Ok(counts) => counts,
+        Err(error) => {
+            tracing::warn!(%error, "unread notification badge query failed during hydration");
+            Default::default()
+        }
+    };
     status.alert_counts = db
         .get_alert_counts_by_worktree(alert_kinds)
         .unwrap_or_default();

@@ -331,7 +331,7 @@ fn migration_policy_subprocess_child() {
         return;
     };
     let state_home = std::path::PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());
-    let canonical = state_home.join("thegn/thegn.db");
+    let canonical = db_path();
 
     match case.as_str() {
         "canonical" => {
@@ -546,6 +546,8 @@ fn canonical_migration_without_policy_is_file_backed_and_fail_closed() {
             ])
             .env(MIGRATION_POLICY_CHILD_CASE, case)
             .env("XDG_STATE_HOME", state_home.path())
+            .env("LOCALAPPDATA", state_home.path())
+            .env_remove(ALLOW_OLD_BUILD_ENV)
             .output()
             .unwrap();
         assert!(

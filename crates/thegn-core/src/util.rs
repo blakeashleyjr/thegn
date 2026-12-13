@@ -203,7 +203,7 @@ pub fn meta_identity(meta: &std::fs::Metadata) -> (u64, i64) {
 /// Canonical paths are not enough: a bind mount resolves to a different
 /// canonical path for the same inode, so identity has to come from the
 /// filesystem. Unix uses `(st_dev, st_ino)`; Windows uses the volume serial
-/// number and file index from `GetFileInformationByHandle`, so a file
+/// number and full 128-bit file ID from `GetFileInformationByHandleEx`, so a file
 /// replaced in place (for example a state DB restored from backup) gets a new
 /// identity. Elsewhere, or when the handle query fails, the canonical path is
 /// the best available approximation.
@@ -229,13 +229,13 @@ pub fn file_identity(path: &std::path::Path) -> Option<String> {
     }
 }
 
-/// Volume serial number plus 64-bit file index of `path` (file or directory).
+/// Volume serial number plus full file ID of `path` (file or directory).
 #[cfg(windows)]
 fn windows_file_identity(path: &std::path::Path) -> Option<String> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+        FILE_ID_INFO, FILE_FLAG_BACKUP_SEMANTICS, FileIdInfo, GetFileInformationByHandleEx,
     };
     // Metadata-only access (no read/write rights) with backup semantics so
     // directories open too; std's default share mode never blocks others.
@@ -244,16 +244,45 @@ fn windows_file_identity(path: &std::path::Path) -> Option<String> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .ok()?;
-    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    let mut info = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
     // SAFETY: `file` owns a live kernel handle and `info` is valid output
     // storage for the fixed-size Win32 structure.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
         return None;
     }
     // SAFETY: the call above initialized all fields on success.
     let info = unsafe { info.assume_init() };
-    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    Some(format!("{:x}:{index:x}", info.dwVolumeSerialNumber))
+    Some(format!(
+        "{:x}:{:02x?}",
+        info.VolumeSerialNumber, info.FileId.Identifier
+    ))
+}
+
+/// Return a filesystem identity suitable for memoizing schema verification.
+/// A path-only fallback is useful to callers that group filesystem paths, but
+/// cannot prove that a database was not replaced in place.
+pub(crate) fn file_identity_for_memo(path: &std::path::Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        file_identity(path)
+    }
+    #[cfg(windows)]
+    {
+        windows_file_identity(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// Describe why a configuration source's observed metadata is not a regular

@@ -200,6 +200,16 @@ Each notification's priority (Alert / Notice / Info) SHALL be derived from its `
 
 The red attention flag SHALL count only unread Alert notifications, the neutral unread count SHALL be unread Alert+Notice, Info MUST never increment any counter (but still appears in the inbox), and toast urgency MUST follow priority (Alert→Critical, Notice→Normal, Info→Low). Priority is the _effective_ priority (`[notifications.priority]` overrides applied) everywhere it is read — badge counts, the statusbar chip, and the unified surface's grouping MUST agree.
 
+Inbox and unread-count database query failures SHALL be reported through a
+diagnostic during hydration. A failed row decode SHALL fail that query, leaving
+its hydrated inbox or badge data empty while preserving the diagnostic.
+
+#### Scenario: A corrupt notification row is reported during hydration
+
+- **WHEN** an inbox or unread-count query encounters a row it cannot decode
+- **THEN** hydration records a diagnostic for the failed query instead of
+  silently presenting a partial inbox or badge count
+
 #### Scenario: Info-only inbox raises no flag
 
 - **WHEN** the only unread notifications are Info (e.g. worktree created)
