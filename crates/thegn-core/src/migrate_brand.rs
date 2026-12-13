@@ -121,7 +121,7 @@ impl MigrationReport {
 pub(crate) fn plan_root(old: &Path, new: &Path) -> RootAction {
     if new.exists() {
         RootAction::NewExists
-    } else if old.exists() {
+    } else if path_entry_exists(old) {
         RootAction::Migrate
     } else {
         RootAction::OldAbsent
@@ -139,11 +139,20 @@ pub(crate) fn migrate_root(old: &Path, new: &Path) -> std::io::Result<()> {
             // Lost a benign race (another thegn process migrated first)? Only
             // when `old` is really gone: if `new` appeared but `old` is still
             // here (e.g. ENOTEMPTY), nothing moved and the error stands.
-            if new.exists() && !old.exists() {
+            if new.exists() && !path_entry_exists(old) {
                 return Ok(());
             }
             Err(e)
         }
+    }
+}
+
+/// Check whether a directory entry exists without following a symlink.
+/// Errors other than `NotFound` count as present so callers fail closed.
+fn path_entry_exists(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
@@ -167,7 +176,7 @@ fn record_migrate_result(
 ) {
     match result {
         Ok(()) => report.moved.push((old.to_path_buf(), new.to_path_buf())),
-        Err(_) if new.exists() && old.exists() => {
+        Err(_) if new.exists() && path_entry_exists(old) => {
             report.notices.push(both_exist_notice(old, new));
         }
         Err(e) => {
@@ -366,7 +375,7 @@ pub(crate) fn migrate_at(
         match plan_root(old, new) {
             RootAction::OldAbsent => {}
             RootAction::NewExists => {
-                if old.exists() {
+                if path_entry_exists(old) {
                     report.notices.push(both_exist_notice(old, new));
                 }
             }
@@ -508,6 +517,33 @@ mod tests {
         assert_eq!(report.notices.len(), 1, "{report:?}");
         assert!(report.notices[0].contains("both"), "{report:?}");
         assert!(old.join("worktrees").join("f").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_old_symlink_after_planning_is_reported_not_moved() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let target = t.path().join("mounted");
+        std::fs::create_dir(&target).unwrap();
+        let old = home.join(".superzej");
+        let new = home.join(".thegn");
+        symlink(&target, &old).unwrap();
+
+        assert_eq!(plan_root(&old, &new), RootAction::Migrate);
+        std::fs::remove_dir(&target).unwrap();
+        touch(&new.join("other"));
+
+        let mut report = MigrationReport::default();
+        record_migrate_result(&mut report, &old, &new, migrate_root(&old, &new));
+        assert!(report.moved.is_empty(), "nothing moved: {report:?}");
+        assert!(!report.migrated_anything());
+        assert_eq!(report.notices.len(), 1, "{report:?}");
+        assert!(report.notices[0].contains("both"), "{report:?}");
+        assert!(std::fs::symlink_metadata(&old).is_ok());
     }
 
     #[test]

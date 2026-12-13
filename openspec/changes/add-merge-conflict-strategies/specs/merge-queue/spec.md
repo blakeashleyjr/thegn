@@ -34,6 +34,13 @@ unresolved.
 - **THEN** the strategy returns an error rather than treating the empty array
   as unchanged; identical additions still merge
 
+#### Scenario: A dotted object key does not match a nested registry path
+
+- **WHEN** `array_path` selects `registry.entries` and the document also has a
+  literal top-level key named `registry.entries`
+- **THEN** only the nested `registry.entries` array is selected for union, and
+  conflicting additions to the literal key return an error
+
 #### Scenario: A JSON side is malformed
 
 - **WHEN** the base or either side is invalid JSON, or a non-array value has

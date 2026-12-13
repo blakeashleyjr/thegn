@@ -122,7 +122,7 @@ fn json_array_union_at_path(
         sort_key,
         array_path,
         sort_order,
-        "",
+        &[],
     )?;
     if let Some(path) = array_path
         && !value_at_dotted_key(&merged, path).is_some_and(Value::is_array)
@@ -148,11 +148,11 @@ fn merge_json(
     sort_key: Option<&str>,
     array_path: Option<&str>,
     sort_order: Option<&str>,
-    current_path: &str,
+    current_path: &[String],
 ) -> Result<Value, String> {
     match (base, ours, theirs) {
         (Value::Array(base), Value::Array(ours), Value::Array(theirs)) => {
-            if array_path.is_none_or(|selected| selected == current_path) {
+            if array_path.is_none_or(|selected| array_path_matches(selected, current_path)) {
                 merge_arrays(base, ours, theirs, identity_key, sort_key, sort_order)
                     .map(Value::Array)
             } else if ours == theirs {
@@ -163,7 +163,8 @@ fn merge_json(
                 Ok(Value::Array(ours.clone()))
             } else {
                 Err(format!(
-                    "JSON array at {current_path:?} is outside the selected registry"
+                    "JSON array at {:?} is outside the selected registry",
+                    current_path.join(".")
                 ))
             }
         }
@@ -176,11 +177,8 @@ fn merge_json(
             }
             let mut merged = serde_json::Map::new();
             for key in keys {
-                let child_path = if current_path.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{current_path}.{key}")
-                };
+                let mut child_path = current_path.to_vec();
+                child_path.push(key.clone());
                 let value = merge_optional(
                     base.get(key),
                     ours.get(key),
@@ -213,7 +211,7 @@ fn merge_optional(
     sort_key: Option<&str>,
     array_path: Option<&str>,
     sort_order: Option<&str>,
-    current_path: &str,
+    current_path: &[String],
 ) -> Result<Option<Value>, String> {
     match (base, ours, theirs) {
         (_, Some(ours), Some(theirs)) => {
@@ -222,12 +220,13 @@ fn merge_optional(
             // as "unchanged" and let the other side win silently.
             if base.is_none()
                 && matches!((ours, theirs), (Value::Array(_), Value::Array(_)))
-                && array_path.is_some_and(|selected| selected != current_path)
+                && array_path.is_some_and(|selected| !array_path_matches(selected, current_path))
                 && ours != theirs
             {
                 return Err(format!(
-                    "JSON array at {current_path:?} was added differently on both sides \
-                     outside the selected registry"
+                    "JSON array at {:?} was added differently on both sides \
+                     outside the selected registry",
+                    current_path.join(".")
                 ));
             }
             let empty = match (ours, theirs) {
@@ -286,13 +285,13 @@ fn merge_optional(
 
 fn validate_optional_array(
     value: &Value,
-    current_path: &str,
+    current_path: &[String],
     array_path: Option<&str>,
     identity_key: Option<&str>,
     sort_key: Option<&str>,
     sort_order: Option<&str>,
 ) -> Result<(), String> {
-    if array_path == Some(current_path) {
+    if array_path.is_some_and(|selected| array_path_matches(selected, current_path)) {
         if let Value::Array(entries) = value {
             let mut identities = std::collections::BTreeSet::new();
             for entry in entries {
@@ -313,11 +312,18 @@ fn validate_optional_array(
             }
         } else {
             return Err(format!(
-                "configured registry at {current_path:?} is not an array"
+                "configured registry at {:?} is not an array",
+                current_path.join(".")
             ));
         }
     }
     Ok(())
+}
+
+fn array_path_matches(selected: &str, current_path: &[String]) -> bool {
+    selected
+        .split('.')
+        .eq(current_path.iter().map(String::as_str))
 }
 
 fn merge_arrays(
@@ -589,6 +595,22 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&merged).expect("merged JSON parses"),
             serde_json::json!({"entries":[],"x":[1]})
         );
+    }
+
+    #[test]
+    fn json_array_union_distinguishes_dotted_key_from_selected_path() {
+        let rule = crate::config_merge::MergeStrategyRule {
+            strategy: crate::config_merge::MergeStrategyKind::JsonArrayUnion,
+            identity_key: None,
+            sort_key: None,
+            array_path: Some("registry.entries".to_owned()),
+            sort_order: None,
+        };
+        let base = r#"{"registry":{"entries":[]}}"#;
+        let ours = r#"{"registry":{"entries":[]},"registry.entries":[]}"#;
+        let theirs = r#"{"registry":{"entries":[]},"registry.entries":[1]}"#;
+
+        assert!(json_array_union_with_rule(base, ours, theirs, &rule).is_err());
     }
 
     #[test]
