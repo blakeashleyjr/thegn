@@ -339,7 +339,8 @@ fn create(
     match forges().for_loc(&loc).create_pr(&loc, &opts) {
         Ok(out) => {
             if !out.is_empty() {
-                outln!("{out}");
+                // The forge CLI's echo is never meant for a pipe; always make it inert.
+                outln!("{}", forge_stdout_text(&out, true));
             }
             msg::info("PR created");
         }
@@ -540,7 +541,7 @@ fn rerun(worktree: Option<String>) -> Result<()> {
 fn reviews(worktree: Option<String>) -> Result<()> {
     let loc = GitLoc::for_worktree(&target_worktree(worktree)?);
     match forges().for_loc(&loc).reviews_json(&loc) {
-        Ok(json) => outln!("{json}"),
+        Ok(json) => outln!("{}", forge_stdout_text(&json, stdout_is_terminal())),
         Err(e) => msg::die(&format!("pr reviews failed: {}", e.describe())),
     }
     Ok(())
@@ -590,17 +591,36 @@ fn diff(worktree: Option<String>, json: bool) -> Result<()> {
     let loc = GitLoc::for_worktree(&target_worktree(worktree)?);
     if json {
         match forges().for_loc(&loc).pr_diff(&loc, PrRef::Current) {
-            Ok(d) => outln!("{}", serde_json::to_string_pretty(&d).unwrap_or_default()),
+            Ok(d) => {
+                let json = serde_json::to_string_pretty(&d).unwrap_or_default();
+                outln!("{}", forge_stdout_text(&json, stdout_is_terminal()));
+            }
             Err(e) => msg::die(&format!("pr diff failed: {}", e.describe())),
         }
     } else {
         // Raw unified diff text from the forge.
         match forges().for_loc(&loc).pr_diff_raw(&loc, PrRef::Current) {
-            Ok(raw) => outln!("{raw}"),
+            // Byte-exact when piped so `thegn pr diff | git apply` still works.
+            Ok(raw) => outln!("{}", forge_stdout_text(&raw, stdout_is_terminal())),
             Err(e) => msg::die(&format!("pr diff failed: {}", e.describe())),
         }
     }
     Ok(())
+}
+
+fn stdout_is_terminal() -> bool {
+    std::io::IsTerminal::is_terminal(&std::io::stdout())
+}
+
+/// Forge-supplied text (diffs, titles, CLI echoes) bound for stdout: control
+/// sequences are made inert when a terminal will interpret them, and the bytes
+/// pass through unchanged when stdout is a pipe or file.
+fn forge_stdout_text(text: &str, terminal: bool) -> std::borrow::Cow<'_, str> {
+    if terminal {
+        thegn_core::terminal_text::log_text(text)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
 }
 
 fn ready(worktree: Option<String>, undo: bool) -> Result<()> {
@@ -630,8 +650,8 @@ fn auto_merge(worktree: Option<String>, disable: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ReviewedPr, merge_outcome_text, merge_reviewed_head, review_reviewed_head,
-        target_worktree_with,
+        ReviewedPr, forge_stdout_text, merge_outcome_text, merge_reviewed_head,
+        review_reviewed_head, target_worktree_with,
     };
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -1174,5 +1194,19 @@ mod tests {
         assert!(body.contains(".put_pr_cache_if("));
         assert!(body.contains("&json, None)"));
         assert!(!body.contains(".put_pr_cache("));
+    }
+
+    #[test]
+    fn forge_text_is_inert_on_a_terminal_and_exact_when_piped() {
+        let diff = "+title \u{1b}]52;c;cHduZWQ=\u{7}\n+\u{1b}]0;owned\u{7}\r\n\tctx\n";
+        let shown = forge_stdout_text(diff, true);
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
+        assert!(!shown.contains('\u{7}'), "{shown:?}");
+        assert!(shown.contains("^[]52;c;"), "{shown:?}");
+        assert!(
+            shown.contains("\r\n\tctx\n"),
+            "line structure is kept: {shown:?}"
+        );
+        assert_eq!(forge_stdout_text(diff, false), diff);
     }
 }

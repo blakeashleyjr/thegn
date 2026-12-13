@@ -211,7 +211,8 @@ For a resident plugin, set `background = true` and declare the
 account, network or plugin process. Add `--headless` for a one-line JSON screen snapshot (`--size COLSxROWS` sets the
 geometry), or pass `--fixture <file>` with your own `{"view": ..., "inputs": [...]}` document. `--record <file>` writes a
 new owner-only trace (an existing file is never overwritten); only synthetic fixtures recorded with `--include-content`
-can be replayed with `--replay <file>`. If a fixture file in the current directory is named `gallery`, pass it as
+can be replayed with `--replay <file>`. Input that replay would refuse (a paste over 32 KiB, a function key above F35,
+a control-character key) is left out of the trace with a warning. If a fixture file in the current directory is named `gallery`, pass it as
 `--fixture ./gallery` to distinguish it from the bundled fixture. Use `--plugin-dir <DIR> --headless [--wait-ms N]` to
 preview the first valid view from the resident plugin in DIR; its manifest must declare mode `resident` and an `AppTab`
 contribution. The preview grants `surface:app` only, answers plugin requests with `denied`, and reads no secrets, manifest

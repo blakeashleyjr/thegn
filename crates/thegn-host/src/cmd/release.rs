@@ -233,20 +233,71 @@ fn prepare(o: PrepareOpts) -> Result<()> {
         bump_changelog(&befores[3], &old, &new, &date)?,
     ];
 
-    if !o.dry_run && target != current {
-        git_success(&root, &["switch", "-c", &target, &o.from])
-            .with_context(|| format!("creating release branch {target}"))?;
-    }
     let mut changed = Vec::new();
+    let mut writes = Vec::new();
     for ((name, before), text) in FILES.iter().zip(&befores).zip(&outputs) {
         if before != text {
             changed.push(*name);
-            if !o.dry_run {
-                std::fs::write(root.join(name), text).with_context(|| format!("writing {name}"))?;
-            }
+            writes.push((*name, text.as_str()));
         }
     }
+    if !o.dry_run {
+        let created = target != current;
+        if created {
+            git_success(&root, &["switch", "-c", &target, &o.from])
+                .with_context(|| format!("creating release branch {target}"))?;
+        }
+        write_all_or_none(&root, &writes).with_context(|| {
+            if created {
+                format!("release branch {target} was created and is checked out")
+            } else {
+                format!("on branch {target}")
+            }
+        })?;
+    }
     report(&old, &new, &target, &changed, o.dry_run, o.json);
+    Ok(())
+}
+
+/// Write every `(name, text)` under `root` so that either all of them land or
+/// none do: each output goes to a sibling temp file first (keeping the
+/// original's permissions), and only once every temp write succeeded are they
+/// renamed into place. A failure before the renames leaves every file
+/// untouched; a rename failure names the files already replaced.
+fn write_all_or_none(root: &Path, files: &[(&str, &str)]) -> Result<()> {
+    use std::io::Write as _;
+    let mut staged = Vec::with_capacity(files.len());
+    for (name, text) in files {
+        let dest = root.join(name);
+        let dir = dest.parent().unwrap_or(root);
+        let mut tmp = tempfile::Builder::new()
+            .prefix(&format!(".{name}."))
+            .suffix(".tg-release")
+            .tempfile_in(dir)
+            .with_context(|| format!("staging {name}: nothing was written"))?;
+        tmp.write_all(text.as_bytes())
+            .and_then(|()| tmp.as_file().sync_all())
+            .with_context(|| format!("staging {name}: nothing was written"))?;
+        if let Ok(meta) = std::fs::metadata(&dest) {
+            std::fs::set_permissions(tmp.path(), meta.permissions())
+                .with_context(|| format!("staging {name}: nothing was written"))?;
+        }
+        staged.push((*name, dest, tmp));
+    }
+    let mut replaced: Vec<&str> = Vec::new();
+    for (name, dest, tmp) in staged {
+        if let Err(error) = tmp.persist(&dest) {
+            let done = if replaced.is_empty() {
+                "no file was replaced".to_string()
+            } else {
+                format!("already replaced: {}", replaced.join(", "))
+            };
+            return Err(
+                anyhow::Error::new(error.error).context(format!("replacing {name} ({done})"))
+            );
+        }
+        replaced.push(name);
+    }
     Ok(())
 }
 
@@ -292,6 +343,63 @@ mod tests {
         assert_eq!(BumpKind::from(Bump::Beta), BumpKind::Beta);
         assert_eq!(BumpKind::from(Bump::Rc), BumpKind::Rc);
         assert_eq!(BumpKind::from(Bump::Patch), BumpKind::Patch);
+    }
+
+    #[test]
+    fn write_all_or_none_leaves_every_file_untouched_when_one_write_fails() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("Cargo.toml"), "old toml").unwrap();
+        std::fs::write(t.path().join("Cargo.lock"), "old lock").unwrap();
+        // The third output's directory does not exist, so staging it fails
+        // after the first two outputs were prepared.
+        let err = write_all_or_none(
+            t.path(),
+            &[
+                ("Cargo.toml", "new toml"),
+                ("Cargo.lock", "new lock"),
+                ("missing/README.md", "new readme"),
+            ],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("missing/README.md"), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("Cargo.toml")).unwrap(),
+            "old toml"
+        );
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("Cargo.lock")).unwrap(),
+            "old lock"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(t.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().ends_with(".tg-release"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn write_all_or_none_replaces_every_file_and_keeps_permissions() {
+        let t = tempfile::tempdir().unwrap();
+        let readme = t.path().join("README.md");
+        std::fs::write(&readme, "old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&readme, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        write_all_or_none(t.path(), &[("README.md", "new"), ("CHANGELOG.md", "log")]).unwrap();
+        assert_eq!(std::fs::read_to_string(&readme).unwrap(), "new");
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("CHANGELOG.md")).unwrap(),
+            "log"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&readme).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
+        }
     }
 
     #[test]

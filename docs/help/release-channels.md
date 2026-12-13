@@ -141,5 +141,9 @@ commit, tag or push; review the diff and commit it yourself.
   prints the result as one JSON object.
 - Every rewrite is computed before anything changes, so a refusal (already
   bumped, a missing marker) leaves your branch and files untouched.
+- The rewritten files are staged beside the originals and swapped in only
+  after all of them were written, so a write error leaves every file as it
+  was; if that happens after the release branch was created, the error names
+  the branch so you can switch back.
 
 Running it twice refuses: the changelog already has the new version's heading.
