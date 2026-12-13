@@ -346,7 +346,29 @@ fn remote_for(loc: &GitLoc) -> Result<Option<String>, thegn_core::git_run::GitTe
 /// low-speed abort — so an unreachable or credential-hungry remote fails in
 /// seconds instead of parking a background-lane thread indefinitely. Returns
 /// `Ok(())` or the first stderr line.
-fn run_fetch(loc: &GitLoc, remote: &str) -> Result<(), String> {
+/// The `-c core.sshCommand=…` value for the background fetch: the repo's own
+/// configured ssh command (a per-identity `ssh -i ~/.ssh/work`, say) with the
+/// non-interactive options appended, or plain `ssh` with them when none is
+/// configured. Replacing a configured command outright would fetch with the
+/// wrong identity and fail every round.
+fn batch_ssh_config(configured: Option<&str>) -> String {
+    let base = configured
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+        .unwrap_or("ssh");
+    format!("core.sshCommand={base} -o BatchMode=yes -o ConnectTimeout=10")
+}
+
+/// `batch_ssh_config` over the repo's effective `core.sshCommand`.
+fn fetch_ssh_config(loc: &GitLoc) -> String {
+    batch_ssh_config(
+        loc.git_text(&["config", "--get", "core.sshCommand"])
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn run_fetch(loc: &GitLoc, remote: &str, ssh_config: &str) -> Result<(), String> {
     let mut cmd = loc.git_command_env(
         &[
             // Never stop for a username/password prompt on a background fetch.
@@ -355,14 +377,7 @@ fn run_fetch(loc: &GitLoc, remote: &str) -> Result<(), String> {
             ("GIT_HTTP_LOW_SPEED_LIMIT", "1000"),
             ("GIT_HTTP_LOW_SPEED_TIME", "20"),
         ],
-        &[
-            "-c",
-            "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=10",
-            "fetch",
-            "--quiet",
-            "--prune",
-            remote,
-        ],
+        &["-c", ssh_config, "fetch", "--quiet", "--prune", remote],
     );
     // off-loop: every caller is inside `sched::spawn_bg` (a spawn_blocking task).
     thegn_core::util::note_core_git_spawn_at_site();
@@ -666,7 +681,7 @@ fn poll_one(
     let result = match remote_for(&loc) {
         Ok(Some(remote)) => {
             let before = remote_ref_fingerprint(&loc, &common_dir);
-            let result = run_fetch(&loc, &remote);
+            let result = run_fetch(&loc, &remote, &fetch_ssh_config(&loc));
             let ok = result.is_ok();
             let after = remote_ref_fingerprint(&loc, &common_dir);
             (result, fetch_outcome(ok, before, after))
@@ -1218,7 +1233,7 @@ mod tests {
 
         // One background fetch and the count behind the badge is honest.
         let git_spawns_before_fetch = thegn_core::util::core_git_spawn_count();
-        run_fetch(&loc, "origin").unwrap();
+        run_fetch(&loc, "origin", &batch_ssh_config(None)).unwrap();
         assert_eq!(
             thegn_core::util::core_git_spawn_count() - git_spawns_before_fetch,
             1,
@@ -1286,6 +1301,46 @@ mod tests {
         std::fs::create_dir_all(&bare).unwrap();
         git(&bare, &["init", "-q", "-b", "main"]);
         assert_eq!(remote_for(&GitLoc::Local(bare.clone())).unwrap(), None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn background_fetch_keeps_the_repo_ssh_command_and_adds_batch_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(
+            &repo,
+            &["remote", "add", "origin", "ssh://build-host-1/srv/repo.git"],
+        );
+        let log = fixture.path().join("ssh-args");
+        let fake_ssh = fixture.path().join("identity-ssh");
+        std::fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 1\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let configured = format!("{} -i work-key", fake_ssh.display());
+        git(&repo, &["config", "core.sshCommand", &configured]);
+        let loc = GitLoc::Local(repo.clone());
+
+        assert!(run_fetch(&loc, "origin", &fetch_ssh_config(&loc)).is_err());
+
+        let args = std::fs::read_to_string(&log).expect("the configured ssh command ran");
+        let args: Vec<&str> = args.lines().collect();
+        assert_eq!(&args[..2], &["-i", "work-key"], "{args:?}");
+        assert!(args.contains(&"BatchMode=yes"), "{args:?}");
+        assert!(args.contains(&"ConnectTimeout=10"), "{args:?}");
+        assert_eq!(
+            batch_ssh_config(None),
+            "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=10"
+        );
     }
 
     #[test]

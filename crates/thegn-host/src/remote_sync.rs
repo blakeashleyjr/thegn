@@ -219,14 +219,40 @@ fn untracked_size(worktree: &str) -> Result<UntrackedSize, String> {
     let root = std::path::Path::new(worktree);
     let mut size = UntrackedSize::default();
     for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-        size.files += 1;
-        if let Ok(name) = std::str::from_utf8(entry)
-            && let Ok(meta) = std::fs::symlink_metadata(root.join(name))
-        {
-            size.bytes = size.bytes.saturating_add(meta.len());
+        match std::str::from_utf8(entry) {
+            // A nested repository is listed as one `dir/` entry, yet the tar
+            // stream archives everything under it: count that whole tree.
+            Ok(name) => add_tree_size(&root.join(name), &mut size),
+            Err(_) => size.files = size.files.saturating_add(1),
         }
     }
     Ok(size)
+}
+
+/// Add `path` to `size` without following symlinks: a file or link counts
+/// once, a directory counts every entry beneath it. Once the file budget is
+/// exceeded the walk stops descending and counts each remaining entry as one
+/// file; a vanished entry counts as a file of size zero.
+fn add_tree_size(path: &std::path::Path, size: &mut UntrackedSize) {
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        if size.files > MAX_SYNC_FILES {
+            size.files = size.files.saturating_add(1 + pending.len() as u64);
+            return;
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => {
+                if let Ok(children) = std::fs::read_dir(&path) {
+                    pending.extend(children.flatten().map(|child| child.path()));
+                }
+            }
+            Ok(meta) => {
+                size.files = size.files.saturating_add(1);
+                size.bytes = size.bytes.saturating_add(meta.len());
+            }
+            Err(_) => size.files = size.files.saturating_add(1),
+        }
+    }
 }
 
 /// Describe a failed working-state stream; a budget overflow names the cap
@@ -315,6 +341,30 @@ fn promote_command(staging: &str, dir: &str) -> String {
         s = q(staging),
         d = q(dir),
     )
+}
+
+/// The local `git diff` producing the tracked-change patch that
+/// `apply_diff_command` applies. Pinned against user/repo diff config that
+/// would make the output unappliable: `diff.noprefix` (wrong `-p1` paths),
+/// `color.diff=always` (escape codes), `diff.external` and textconv drivers
+/// (non-patch output).
+fn tracked_diff_argv(worktree: &str) -> Vec<String> {
+    [
+        "git",
+        "-C",
+        worktree,
+        "diff",
+        "--binary",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
 }
 
 fn apply_diff_command(dir: &str) -> String {
@@ -663,14 +713,7 @@ fn sync_worktree_uncached(
     if should_apply_tracked_diff(worktree)? {
         runner
             .pipe_local_to_host_bounded(
-                &[
-                    "git".into(),
-                    "-C".into(),
-                    worktree.into(),
-                    "diff".into(),
-                    "--binary".into(),
-                    "HEAD".into(),
-                ],
+                &tracked_diff_argv(worktree),
                 &apply_diff_command(materialized_dir),
                 secs(180),
                 MAX_SYNC_BYTES,
@@ -1005,6 +1048,67 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "run the local diff fixture")]
+    fn tracked_diff_applies_despite_noprefix_and_forced_color_config() {
+        let home = temp_home("diff-config");
+        let source = home.join("source");
+        let checkout = home.join("checkout");
+        std::fs::create_dir_all(source.join("dir")).unwrap();
+        run_git(&source, &["init", "-q"]);
+        run_git(&source, &["config", "user.email", "thegn@example.invalid"]);
+        run_git(&source, &["config", "user.name", "thegn test"]);
+        std::fs::write(source.join("dir/tracked.txt"), "committed\n").unwrap();
+        run_git(&source, &["add", "dir/tracked.txt"]);
+        run_git(
+            &source,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "initial"],
+        );
+        run_git(
+            &source,
+            &[
+                "clone",
+                "-q",
+                source.to_str().unwrap(),
+                checkout.to_str().unwrap(),
+            ],
+        );
+        // Ordinary user diff preferences that make porcelain output unappliable.
+        run_git(&source, &["config", "diff.noprefix", "true"]);
+        run_git(&source, &["config", "color.diff", "always"]);
+        std::fs::write(source.join("dir/tracked.txt"), "dirty local state\n").unwrap();
+
+        let argv = super::tracked_diff_argv(source.to_str().unwrap());
+        let patch = Command::new(&argv[0])
+            .args(&argv[1..])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(patch.status.success());
+        let patch_path = home.join("tracked.patch");
+        std::fs::write(&patch_path, patch.stdout).unwrap();
+
+        let result = run_sh(
+            &home,
+            &format!(
+                "({}) < {}",
+                apply_diff_command(checkout.to_str().unwrap()),
+                patch_path.display()
+            ),
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("dir/tracked.txt")).unwrap(),
+            "dirty local state\n"
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn restore_failures_stop_before_bundle_cleanup() {
         let home = temp_home("restore");
         let checkout_dir = home.join("checkout");
@@ -1274,6 +1378,24 @@ mod tests {
         assert!(size.bytes < 8192, "the symlink target must not be counted");
         std::fs::remove_dir_all(home).unwrap();
         std::fs::remove_dir_all(big).unwrap();
+    }
+
+    #[test]
+    fn untracked_size_counts_the_contents_of_a_nested_repository() {
+        let home = temp_home("untracked-nested");
+        run_git(&home, &["init", "-q"]);
+        let inner = home.join("inner");
+        std::fs::create_dir_all(inner.join("deep")).unwrap();
+        run_git(&inner, &["init", "-q"]);
+        std::fs::write(inner.join("deep/big.bin"), vec![0u8; 100_000]).unwrap();
+
+        // `git ls-files --others` names the nested repo as one `inner/` entry,
+        // but the untracked tar stream archives all of it.
+        let size = untracked_size(home.to_str().unwrap()).unwrap();
+
+        assert!(size.bytes >= 100_000, "{size:?}");
+        assert!(size.files > 1, "{size:?}");
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
