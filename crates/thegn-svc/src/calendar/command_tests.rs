@@ -358,6 +358,24 @@ fn capped_stderr_redacts_a_secret_suffix_at_the_cut() {
 }
 
 #[test]
+fn capped_stderr_redacts_overlapping_secret_suffixes_from_original_text() {
+    let scrub = SecretScrub::for_account(
+        &[],
+        &BTreeMap::from([
+            ("LONG".to_string(), "prefix-visibleXYZ".to_string()),
+            ("SHORT".to_string(), "XYZ".to_string()),
+        ]),
+    );
+    let stderr = format!("visibleXYZ{}", "x".repeat(proc::MAX_STDERR - "visibleXYZ".len()));
+    assert_eq!(stderr.len(), proc::MAX_STDERR);
+
+    let scrubbed = scrub.scrub_capped_stderr(&stderr);
+    assert!(scrubbed.starts_with("<redacted>"), "{scrubbed:?}");
+    assert!(!scrubbed.contains("visibleXYZ"), "{scrubbed:?}");
+    assert!(!scrubbed.contains("visible"), "{scrubbed:?}");
+}
+
+#[test]
 fn scrub_does_not_rewrite_inserted_redaction_markers() {
     let scrub = SecretScrub::for_account(
         &[],

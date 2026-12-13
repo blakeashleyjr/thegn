@@ -115,30 +115,36 @@ impl SecretScrub {
     }
 
     fn scrub_capped_stderr(&self, text: &str) -> String {
-        let scrubbed = self.scrub(text);
         if text.len() < proc::MAX_STDERR - 4 {
-            return scrubbed;
+            return self.scrub(text);
         }
 
         // `proc` keeps the last `MAX_STDERR` bytes, so a capped tail can begin
-        // part-way through a secret: redact a leading suffix of one too.
-        let checked = scrubbed.strip_prefix('\u{fffd}').unwrap_or(&scrubbed);
+        // part-way through a secret: compare the original bytes before any
+        // overlapping secret can be replaced, then redact the longest suffix.
+        let checked = text.strip_prefix('\u{fffd}').unwrap_or(text);
+        let checked_bytes = checked.as_bytes();
+        let mut longest_suffix = 0;
         for value in &self.values {
             let value_bytes = value.as_bytes();
-            let checked_bytes = checked.as_bytes();
             let max_suffix = value_bytes.len().min(checked_bytes.len());
             for suffix_len in (1..=max_suffix).rev() {
                 let start = value_bytes.len() - suffix_len;
                 if suffix_len < value_bytes.len()
                     && value.is_char_boundary(start)
                     && checked_bytes.starts_with(&value_bytes[start..])
-                    && let Some(rest) = checked.get(suffix_len..)
+                    && suffix_len > longest_suffix
                 {
-                    return format!("<redacted>{rest}");
+                    longest_suffix = suffix_len;
+                    break;
                 }
             }
         }
-        scrubbed
+        if longest_suffix == 0 {
+            return self.scrub(text);
+        }
+        let rest = &checked[longest_suffix..];
+        format!("<redacted>{}", self.scrub(rest))
     }
 
     fn scrub_error(&self, error: CalendarError) -> CalendarError {

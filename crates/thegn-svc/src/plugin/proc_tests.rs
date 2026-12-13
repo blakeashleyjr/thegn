@@ -412,6 +412,20 @@ fn an_unobservable_exit_is_not_reported_as_a_timeout() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn runner_reports_an_exit_observation_error_as_protocol() {
+    inject_test_run_fault(TestRunFault::ObserveExit);
+    let err = run("exit 0").unwrap_err();
+    match err {
+        PluginError::Protocol(why) => {
+            assert!(why.contains("could not observe plugin exit"), "{why}");
+            assert!(why.contains("injected exit observation failure"), "{why}");
+        }
+        other => panic!("expected Protocol, got {other:?}"),
+    }
+}
+
 /// THE-3341: a pipe reader that misses its receive margin is a timeout only
 /// when the run's own deadline expired.
 #[test]
@@ -435,6 +449,17 @@ fn a_late_pipe_reader_is_a_timeout_only_after_a_real_deadline() {
             unfinished_reader_error(error, true, timed_out, 7, outcome, "pipe"),
             PluginError::Cancelled
         );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_reports_a_missed_pipe_receive_margin_as_protocol() {
+    inject_test_run_fault(TestRunFault::PipeReceive);
+    let err = run("exit 0").unwrap_err();
+    match err {
+        PluginError::Protocol(why) => assert!(why.contains("pipe reader"), "{why}"),
+        other => panic!("expected Protocol, got {other:?}"),
     }
 }
 

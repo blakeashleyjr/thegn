@@ -28,6 +28,36 @@ pub const MAX_LINES: usize = 20_000;
 pub const MAX_RUN_BYTES: usize = 8 << 20;
 /// Bytes of stderr kept for the error message.
 pub const MAX_STDERR: usize = 8 << 10;
+
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestRunFault {
+    ObserveExit,
+    PipeReceive,
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static TEST_RUN_FAULT: std::cell::Cell<Option<TestRunFault>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+fn inject_test_run_fault(fault: TestRunFault) {
+    TEST_RUN_FAULT.with(|pending| pending.set(Some(fault)));
+}
+
+#[cfg(all(test, unix))]
+fn consume_test_run_fault(expected: TestRunFault) -> bool {
+    TEST_RUN_FAULT.with(|pending| {
+        if pending.get() == Some(expected) {
+            pending.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
 /// Maximum UTF-8 bytes in a plugin RPC method name.
 const MAX_METHOD_BYTES: usize = 128;
 /// Maximum nesting depth of an entire plugin RPC frame, including its envelope.
@@ -745,7 +775,7 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
         let mut tracked: Vec<(libc::pid_t, u64)> = Vec::new();
         let mut last_refresh: Option<Instant> = None;
         'run: loop {
-            match leader_exited_nowait(pid) {
+            match observe_leader_exit(pid) {
                 Ok(true) => {
                     // A successful one-shot run also kills helpers left in its process group,
                     // matching gh_run; backgrounded helpers do not outlive the plugin run.
@@ -848,7 +878,7 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
     };
 
     #[cfg(unix)]
-    let (stdout_result, stderr, drained, abandoned) = match recv_by_deadline(
+    let (stdout_result, stderr, drained, abandoned) = match recv_pipe_by_deadline(
         &pipe_rx,
         started
             + Duration::from_millis(reader_deadline_ms.load(Ordering::Acquire))
@@ -976,6 +1006,27 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
             outcome,
         }),
     }
+}
+
+#[cfg(unix)]
+fn observe_leader_exit(pid: u32) -> std::io::Result<bool> {
+    #[cfg(test)]
+    if consume_test_run_fault(TestRunFault::ObserveExit) {
+        return Err(std::io::Error::other("injected exit observation failure"));
+    }
+    leader_exited_nowait(pid)
+}
+
+#[cfg(unix)]
+fn recv_pipe_by_deadline<T>(
+    receiver: &mpsc::Receiver<T>,
+    deadline: Instant,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    #[cfg(test)]
+    if consume_test_run_fault(TestRunFault::PipeReceive) {
+        return Err(mpsc::RecvTimeoutError::Timeout);
+    }
+    recv_by_deadline(receiver, deadline)
 }
 
 /// The run ended without a timeout or cancel, but its exit status could not be

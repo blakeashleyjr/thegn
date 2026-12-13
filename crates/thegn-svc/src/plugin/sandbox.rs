@@ -680,6 +680,14 @@ pub fn resolve_launch_in(
              entry to run it unsandboxed with your full user authority)"
         ),
     };
+    if let Some(dir) = &cwd
+        && !dir.is_dir()
+    {
+        return Err(refuse(format!(
+            "working directory {} does not exist",
+            dir.display()
+        )));
+    }
     let launcher = match backend {
         Backend::Bwrap(path) | Backend::SandboxExec(path) => path,
         Backend::Missing(why) => {
