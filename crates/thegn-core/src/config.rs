@@ -5192,7 +5192,12 @@ impl Default for StripConfig {
 
 impl StripConfig {
     /// The configured ratio clamped to a sane band so the center always survives.
+    /// A non-finite ratio (TOML accepts `nan`/`inf`) falls back to the default,
+    /// because `f32::clamp` passes NaN through unchanged.
     pub fn clamped_ratio(&self) -> f32 {
+        if !self.ratio.is_finite() {
+            return Self::default().ratio;
+        }
         self.ratio.clamp(0.05, 0.9)
     }
 }
@@ -6884,9 +6889,11 @@ impl Config {
 
         // Apply dot-notation overrides
         for ov in cli_overrides {
-            if let Some((key, val)) = ov.split_once('=')
-                && let Err(e) = Self::apply_override_str(&mut cfg, key, val)
-            {
+            let Some((key, val)) = ov.split_once('=') else {
+                config_warn(&format!("--set {ov}: expected key=value"));
+                continue;
+            };
+            if let Err(e) = Self::apply_override_str(&mut cfg, key, val) {
                 config_warn(&format!("--set {key}={val} failed: {e}"));
             }
         }
@@ -6916,9 +6923,11 @@ impl Config {
                 let mut cfg = Config::default();
                 let update_check_env = apply_env_duration_checked(&mut cfg, env);
                 for ov in cli_overrides {
-                    if let Some((key, val)) = ov.split_once('=') {
-                        let _ = Self::apply_override_str(&mut cfg, key, val); // best-effort: the parse-error path was already surfaced via config_warn; overrides still apply so env/THEGN_* win
-                    }
+                    let Some((key, val)) = ov.split_once('=') else {
+                        config_warn(&format!("--set {ov}: expected key=value"));
+                        continue;
+                    };
+                    let _ = Self::apply_override_str(&mut cfg, key, val); // best-effort: the parse-error path was already surfaced via config_warn; overrides still apply so env/THEGN_* win
                 }
                 if update_check_env == Some(false) {
                     cfg.update.check = Some(false);
@@ -7297,9 +7306,11 @@ impl Config {
                     })
                 });
             if let Some(problem) = problem {
-                config_warn(&format!(
-                    "calendar.clocks[{i}].format: {problem} — using inherited calendar.time_format"
-                ));
+                if emit_runtime_effects {
+                    config_warn(&format!(
+                        "calendar.clocks[{i}].format: {problem} — using inherited calendar.time_format"
+                    ));
+                }
                 clock.format.clear();
             }
         }
@@ -7355,7 +7366,11 @@ impl Config {
             .iter()
             .filter(|p| match p.scope {
                 PinScope::Global => true,
-                PinScope::Workspace => p.workspace.as_deref() == workspace.or(Some("*")),
+                // No workspace (the home tab) shows only global pins; a
+                // workspace pin never matches by a sentinel name such as "*".
+                PinScope::Workspace => {
+                    workspace.is_some_and(|ws| p.workspace.as_deref() == Some(ws))
+                }
             })
             .collect()
     }
