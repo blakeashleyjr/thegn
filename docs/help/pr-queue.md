@@ -76,6 +76,8 @@ server-side merge queue stay authoritative, so thegn's view of "ready"
 can never race a rule it cannot see. `merge_mode = "thegn"` merges
 directly when thegn's own gates pass; `"ready"` never merges and just
 tells you.
+A `merge_mode` value thegn does not recognise is treated as `"ready"`
+(with a config warning), so a typo never turns on merging.
 
 A draft is never merged, and neither is a PR without its approval when
 `require_approval` is set. Before merging, rerunning checks, or waking an agent,

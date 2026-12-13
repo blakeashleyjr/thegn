@@ -1583,6 +1583,50 @@ fn sandbox_profile_env_halt_marks_a_sealed_provider_refusal_as_sealed_home() {
 }
 
 #[test]
+fn env_halt_reason_halts_a_failed_provider_env_under_failover_auto() {
+    // THE-3352: `failover = "auto"` is documented to halt like `halt` (THE-418),
+    // but `FailoverMode::blocks()` reported it non-blocking, so a RESOLVED
+    // provider env whose bring-up is known to fail (token unset) got no halt.
+    with_temp_state("halt-auto-provider", || {
+        let cfg: Config = toml::from_str(
+            "[sandbox]\nprofile = \"standard\"\nnetwork = \"nat\"\n[env.m0a]\nplacement = \"provider\"\nfailover = \"auto\"\n[env.m0a.provider]\nprovider = \"machine0\"\napi_key_env = \"TG_TEST_M0A_TOKEN\"\n",
+        )
+        .unwrap();
+        let wt = std::env::temp_dir()
+            .join(format!("tg-halt-m0a-{}", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let db = thegn_core::db::Db::open().unwrap();
+        db.put_worktree("app/m0a", "/x/app", &wt, "tg/m0a", None, None)
+            .unwrap();
+        db.set_worktree_env(&wt, "m0a").unwrap();
+        // SAFETY: guarded by ENV_LOCK inside with_temp_state.
+        unsafe { std::env::remove_var("TG_TEST_M0A_TOKEN") };
+        native_exec_report("machine0", true);
+        let halt =
+            env_halt_reason(&cfg, &wt).expect("a failed provider env halts under failover = auto");
+        assert_eq!(halt.env_name, "m0a");
+        assert!(!halt.ask, "auto offers no run-on-host choice: {halt:?}");
+        assert!(
+            halt.reason.contains("TG_TEST_M0A_TOKEN"),
+            "reason names the missing token: {}",
+            halt.reason
+        );
+        // A connect failure with the token present halts too.
+        // SAFETY: guarded by ENV_LOCK inside with_temp_state.
+        unsafe { std::env::set_var("TG_TEST_M0A_TOKEN", "present") };
+        native_exec_report("machine0", false);
+        assert!(
+            env_halt_reason(&cfg, &wt).is_some(),
+            "an unhealthy provider halts under failover = auto"
+        );
+        native_exec_report("machine0", true);
+        // SAFETY: guarded by ENV_LOCK inside with_temp_state.
+        unsafe { std::env::remove_var("TG_TEST_M0A_TOKEN") };
+    });
+}
+
+#[test]
 fn env_halt_reason_resolves_a_file_secret_ref() {
     // A `file:` (or keyring:) SecretRef must resolve like the provider does — NOT
     // be treated as a literal env-var name. Regression: a machine0 env whose token

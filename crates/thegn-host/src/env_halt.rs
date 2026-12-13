@@ -17,12 +17,12 @@ use crate::agent::{SandboxHalt, force_host_requested, native_exec_healthy};
 /// Cheap, **loop-safe** (no network/subprocess) check made right before a
 /// worktree pane spawns: should this worktree HALT with a warning instead of
 /// opening a (host-degraded) pane? Returns `Some` for unreadable worktree
-/// isolation, or for a NON-LOCAL env whose
-/// failover mode blocks (`halt`/`ask`) and whose bring-up is already known to be
+/// isolation, or for a NON-LOCAL env (every failover mode blocks — `auto`
+/// halts like `halt`, THE-418) whose bring-up is already known to be
 /// impossible — its API token is unset, or its native exec is in the
 /// post-failure cooldown (the live signal a recent connect/auth attempt failed,
-/// e.g. the sprites 401). `None` (proceed normally) for local envs, when the mode
-/// is `auto` (or the worktree was pinned to the host), or when there's no cheap
+/// e.g. the sprites 401). `None` (proceed normally) for local envs, when the
+/// worktree was pinned to the host, or when there's no cheap
 /// evidence of failure yet — in which case a later bring-up failure is caught in
 /// `prepare_sandbox_env` / the native relay, which flip the health flag so the
 /// next spawn halts here. An unreadable selection always halts rather than
@@ -142,9 +142,9 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
             sealed_home: environment.sandbox.profile.hides_home(),
         });
     }
-    // Local envs never halt; `auto` degrades silently (no block); a worktree the
-    // user pinned to the host ("run on host") must not re-block. Only `halt`/`ask`
-    // surface a modal.
+    // Local envs never halt; a worktree the user pinned to the host ("run on
+    // host") must not re-block. Every failover mode surfaces a modal — `auto`
+    // halts like `halt` (THE-418); only `ask` adds the run-on-host choice.
     let mode = cfg.env_failover_mode(&repo_root, &environment.name);
     if environment.placement.is_local() || !mode.blocks() || force_host_requested(worktree) {
         return None;

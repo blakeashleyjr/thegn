@@ -55,8 +55,8 @@ Remote offload (`remote`, `providers`, `placement`) graduated and is
 **stable**: Sprites and Vercel environments, SSH/mosh remotes, Kubernetes and
 other `[env.*]` placements, `[host.*]`, and `[placement]` all load on the
 stable channel. If a worktree's `[sandbox] default_env` names an env that is
-missing, its pane halts by default with a hint; `failover = "ask"` prompts
-instead. With `failover = "auto"`, the pane falls back to the host.
+missing, its pane halts with a hint; `failover = "ask"` prompts
+instead. `failover = "auto"` halts too: it never falls back to the host.
 
 Issue trackers including Linear, Jira, Kaneo, and GitHub are available in both
 channels. GitHub PR viewing is also stable. See [[review-a-pr]].

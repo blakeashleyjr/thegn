@@ -346,6 +346,19 @@ still flows through the zone floor and mode clamp.
 - **THEN** the effective strategy is spread, with the preset supplying the
   remaining preferences (packed mode, queue on exhaustion)
 
+### Requirement: An unreadable mode floor fails closed
+
+thegn SHALL treat a placement-mode constraint floor (`[placement]
+strictest_allowed_mode`, `[zone.<name>] placement_floor`) whose value it does
+not recognise as `dedicated`, the strictest class, and warn. It MUST NOT fall
+back to `auto`, which means "no floor".
+
+#### Scenario: A typo in the floor keeps envs off shared hosts
+
+- **WHEN** config sets `strictest_allowed_mode = "dedicate"`
+- **THEN** a warning names the unknown value and every placement request is
+  clamped to `dedicated`, so no env is packed onto a shared host
+
 ### Requirement: An ssh host with systemd lingering off is flagged once
 
 thegn SHALL, on the first successful connect to an ssh placement in a

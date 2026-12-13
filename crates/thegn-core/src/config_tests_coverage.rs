@@ -1801,10 +1801,10 @@ fn failover_parses_legacy_bool_and_modern_string() {
     // Per-env legacy bool override too.
     let c: Config = toml::from_str("[env.m0]\nfailover = false\n").unwrap();
     assert_eq!(c.env["m0"].failover, Some(FailoverMode::Halt));
-    // `halt`/`ask` block (modal); `auto` degrades silently.
+    // Every mode blocks (modal): `auto` halts like `halt` since THE-418.
     assert!(FailoverMode::Halt.blocks());
     assert!(FailoverMode::Ask.blocks());
-    assert!(!FailoverMode::Auto.blocks());
+    assert!(FailoverMode::Auto.blocks());
     // An unknown string warns and falls back to the default (halt), never panics.
     let c: Config = toml::from_str("[sandbox]\nfailover = \"nonsense\"\n").unwrap();
     assert_eq!(c.sandbox.failover, FailoverMode::Halt);
