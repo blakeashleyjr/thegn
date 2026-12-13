@@ -252,8 +252,11 @@ pub struct OnboardingWizard {
     // Effective-config snapshot the diff-on-leave compares against.
     init_worktrees_dir: String,
     init_repo_roots: String,
-    init_theme: String,
-    init_keymap: String,
+    // Baselines as cycle indices: a configured value outside the cycle list
+    // (a user theme, a keymap alias such as `intellij`) lands on index 0, so
+    // comparing names would mistake "untouched" for "changed to index 0".
+    init_theme_sel: usize,
+    init_keymap_sel: usize,
     init_backend: String,
     init_profile: String,
     // Paths
@@ -340,6 +343,8 @@ impl OnboardingWizard {
             );
         }
         let pos = |list: &[&str], v: &str| list.iter().position(|x| *x == v).unwrap_or(0);
+        let theme_sel = pos(thegn_core::theme::PRESETS, &theme);
+        let keymap_sel = pos(KEYMAP_PRESETS, &keymap);
         // Explicit issue accounts already in config → the display list.
         let issue_accounts: Vec<(String, String)> = cfg
             .issues
@@ -379,8 +384,8 @@ impl OnboardingWizard {
             focus: Field::ForgeAction, // unused until a fielded step; reset on entry
             init_worktrees_dir: cfg.worktrees_dir.clone(),
             init_repo_roots,
-            init_theme: theme.clone(),
-            init_keymap: keymap.clone(),
+            init_theme_sel: theme_sel,
+            init_keymap_sel: keymap_sel,
             init_backend: backend.clone(),
             init_profile: profile.clone(),
             worktrees_dir: cfg.worktrees_dir.clone(),
@@ -412,11 +417,8 @@ impl OnboardingWizard {
             sandbox_rows,
             sandbox_avail: Probe::Idle,
             profile_sel: pos(SANDBOX_PROFILES, &profile),
-            theme_sel: thegn_core::theme::PRESETS
-                .iter()
-                .position(|p| *p == theme)
-                .unwrap_or(0),
-            keymap_sel: pos(KEYMAP_PRESETS, &keymap),
+            theme_sel,
+            keymap_sel,
             keyring: crate::secret::keyring_available(),
             hint_new_worktree: crate::keymap::chord_hint_for(cfg, "new-worktree")
                 .unwrap_or_else(|| "alt-w".to_string()),
@@ -506,18 +508,22 @@ impl OnboardingWizard {
                 self.forge = Probe::Pending;
                 Some(ProbeRequest::Forge)
             }
-            Step::Sandbox if self.sandbox_avail == Probe::Idle => {
-                self.sandbox_avail = Probe::Pending;
-                let chain: Vec<String> = self
-                    .sandbox_rows
-                    .iter()
-                    .filter(|b| *b != "auto")
-                    .cloned()
-                    .collect();
-                Some(ProbeRequest::Sandbox(chain))
-            }
+            Step::Sandbox if self.sandbox_avail == Probe::Idle => Some(self.probe_sandbox()),
             _ => None,
         }
+    }
+
+    /// Mark the sandbox probe in flight and build its request (the chain
+    /// without the synthetic `auto` row).
+    fn probe_sandbox(&mut self) -> ProbeRequest {
+        self.sandbox_avail = Probe::Pending;
+        let chain: Vec<String> = self
+            .sandbox_rows
+            .iter()
+            .filter(|b| *b != "auto")
+            .cloned()
+            .collect();
+        ProbeRequest::Sandbox(chain)
     }
 
     /// Leave the current step forward: collect its config writes.
@@ -576,16 +582,16 @@ impl OnboardingWizard {
                 }
             }
             Step::Appearance => {
-                let theme = thegn_core::theme::PRESETS[self.theme_sel];
-                if changed(theme, &self.init_theme) {
+                if self.theme_sel != self.init_theme_sel {
                     w.push(WriteOp::Set {
                         key: "theme.preset".into(),
-                        value: theme.to_string(),
+                        value: thegn_core::theme::PRESETS[self.theme_sel].to_string(),
                     });
                 }
-                let keymap = KEYMAP_PRESETS[self.keymap_sel];
-                if changed(keymap, &self.init_keymap) {
-                    w.push(WriteOp::KeymapPreset(keymap.to_string()));
+                if self.keymap_sel != self.init_keymap_sel {
+                    w.push(WriteOp::KeymapPreset(
+                        KEYMAP_PRESETS[self.keymap_sel].to_string(),
+                    ));
                 }
             }
             _ => {}
@@ -710,12 +716,21 @@ impl OnboardingWizard {
         }
         let provider = self.issues_provider().to_string();
         let name = if self.issue_name.trim().is_empty() {
-            let n = self
+            // Start past the provider's count but skip taken names: an upsert
+            // onto an existing `linear-2` would silently replace that account.
+            let mut n = self
                 .issue_accounts
                 .iter()
                 .filter(|(_, p)| *p == provider)
                 .count()
                 + 1;
+            while self
+                .issue_accounts
+                .iter()
+                .any(|(taken, _)| *taken == format!("{provider}-{n}"))
+            {
+                n += 1;
+            }
             format!("{provider}-{n}")
         } else {
             self.issue_name.trim().to_string()
@@ -914,8 +929,12 @@ impl OnboardingWizard {
             && !matches!(self.sandbox_avail, Probe::Pending)
         {
             thegn_core::sandbox_backend::clear_probe_cache();
-            self.sandbox_avail = Probe::Idle;
-            return Outcome::Pending;
+            // The step is already showing, so `enter` will not re-probe: send
+            // the request now or the row sits on "probing…" forever.
+            return Outcome::Do(Effects {
+                probe: Some(self.probe_sandbox()),
+                ..Effects::default()
+            });
         }
         let fields = self.fields();
         let on_last = fields.last() == Some(&self.focus) || fields.is_empty();
@@ -1830,12 +1849,16 @@ mod tests {
         assert!(matches!(w.sandbox_avail, Probe::Done(_)));
         // The remedy told the user to go start something; `r` is how they see
         // whether it worked, without restarting the wizard.
-        w.handle_key(&KeyCode::Char('r'), NONE);
-        assert_eq!(
-            w.sandbox_avail,
-            Probe::Idle,
-            "r must re-arm the probe so the step re-runs it"
-        );
+        match w.handle_key(&KeyCode::Char('r'), NONE) {
+            Outcome::Do(e) => assert!(
+                matches!(e.probe, Some(ProbeRequest::Sandbox(_))),
+                "r must dispatch a fresh probe: {e:?}"
+            ),
+            o => panic!("r must dispatch a fresh probe, got {o:?}"),
+        }
+        assert_eq!(w.sandbox_avail, Probe::Pending);
+        // A second `r` while that probe is in flight is ignored.
+        assert_eq!(w.handle_key(&KeyCode::Char('r'), NONE), Outcome::Pending);
         // Only on this step — `r` is an ordinary key elsewhere.
         let mut other = wiz();
         goto(&mut other, Step::Appearance);
@@ -1928,6 +1951,60 @@ mod tests {
             Outcome::Close { effects, .. } => assert!(effects.writes.is_empty()),
             o => panic!("expected close, got {o:?}"),
         }
+    }
+
+    #[test]
+    fn rerun_keeps_theme_and_keymap_outside_the_cycle_lists() {
+        // A user theme and a keymap alias are valid config values the cycle
+        // rows cannot show; skipping through must not replace them.
+        let mut cfg = Config::default();
+        cfg.theme.preset = "my-user-theme".into();
+        cfg.keymap_preset = "intellij".into();
+        cfg.repo_roots = vec!["~/code".into()];
+        let mut w = OnboardingWizard::new(&cfg);
+        goto(&mut w, Step::Tour);
+        match enter(&mut w) {
+            Outcome::Close { effects, .. } => assert!(
+                effects.writes.is_empty(),
+                "untouched appearance must not write: {:?}",
+                effects.writes
+            ),
+            o => panic!("expected close, got {o:?}"),
+        }
+        // An explicit pick still writes.
+        let mut w = OnboardingWizard::new(&cfg);
+        goto(&mut w, Step::Appearance);
+        w.handle_key(&KeyCode::RightArrow, NONE);
+        match enter(&mut w) {
+            Outcome::Do(e) => assert!(e.writes.iter().any(|op| matches!(
+                op,
+                WriteOp::Set { key, .. } if key == "theme.preset"
+            ))),
+            o => panic!("expected Do, got {o:?}"),
+        }
+    }
+
+    #[test]
+    fn auto_issue_name_skips_an_existing_account_name() {
+        let mut w = wiz();
+        // A config that kept `linear-2` after `linear-1` was removed.
+        w.issue_accounts = vec![("linear-2".into(), "linear".into())];
+        goto(&mut w, Step::Issues);
+        for _ in 0..2 {
+            w.handle_key(&KeyCode::RightArrow, NONE); // → linear
+        }
+        enter(&mut w); // → name (left blank → auto)
+        enter(&mut w); // → token
+        typ(&mut w, "tok");
+        let writes = w.commit_issue_draft();
+        assert!(
+            writes.iter().any(|op| matches!(
+                op,
+                WriteOp::UpsertIssueAccount { name, .. } if name == "linear-3"
+            )),
+            "auto name must not overwrite linear-2: {writes:?}"
+        );
+        assert_eq!(w.issue_accounts.len(), 2);
     }
 
     #[test]
