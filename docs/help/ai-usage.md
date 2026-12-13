@@ -411,6 +411,12 @@ fallback. `--profile` is also refused outright inside a pipeline stage
 token, so it cannot get the profile's secrets through thegn. The daemon logs
 the profile name only, never a value.
 
+The daemon checks each request against the config as it is now, not as it was
+when the daemon started. After you change `[lead] mcp_profile`,
+`[mcp_proxy.profiles]` or `[mcp_servers]`, the next request uses the new
+values; no daemon restart is needed. If the config no longer loads, the daemon
+refuses the request instead of answering from the old values.
+
 The Lead's token expires. `[lead] token_ttl_secs` (default 43200, 12 hours;
 300 to 604800) sets its lifetime from the moment the tab starts. While the
 Lead keeps using it, the expiry slides: when less than half the TTL is left,

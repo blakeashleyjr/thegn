@@ -59,6 +59,18 @@ pub fn overrides() -> Vec<String> {
 /// source (unit tests), where the caller keeps its snapshot.
 /// Blocking I/O: never call on the event loop or a runtime worker.
 pub fn fresh(boot: &Config) -> Result<Option<Config>, String> {
+    Ok(admitted_now()?.map(|cfg| thegn_core::pipeline_run::with_fresh_registry(boot, &cfg)))
+}
+
+/// The whole current, launchable config generation, re-admitted now (the
+/// same reload and health rules as [`fresh`], without the registry-only
+/// overlay). Callers copy over their boot snapshot only the sections they
+/// are meant to follow live.
+///
+/// `Ok(None)` only for a process with neither an admitted store nor a legacy
+/// source (unit tests), or when the legacy tolerant load fails.
+/// Blocking I/O: never call on the event loop or a runtime worker.
+pub fn admitted_now() -> Result<Option<Config>, String> {
     if crate::config_startup::store().is_some() {
         use crate::config_startup::ReloadOutcome;
         let admitted = match crate::config_startup::reload() {
@@ -82,9 +94,7 @@ pub fn fresh(boot: &Config) -> Result<Option<Config>, String> {
         // best-effort: the clamped-feature report is for `main`'s startup
         // status note; a daemon re-load deliberately discards it.
         let _ = crate::channel_state::clamp_and_record(&mut cfg, crate::channel_state::current());
-        return Ok(Some(thegn_core::pipeline_run::with_fresh_registry(
-            boot, &cfg,
-        )));
+        return Ok(Some(cfg));
     }
     let Some(src) = SOURCE.get() else {
         return Ok(None);
@@ -101,9 +111,7 @@ pub fn fresh(boot: &Config) -> Result<Option<Config>, String> {
     thegn_core::host_config::merge_db_hosts(&mut cfg);
     // best-effort: see above.
     let _ = crate::channel_state::clamp_and_record(&mut cfg, crate::channel_state::current());
-    Ok(Some(thegn_core::pipeline_run::with_fresh_registry(
-        boot, &cfg,
-    )))
+    Ok(Some(cfg))
 }
 
 #[cfg(test)]
