@@ -76,7 +76,8 @@ pub struct Policy {
     pub idle_days: u32,
     /// `[disk] reclaim_on_low_disk`.
     pub on_low_disk: bool,
-    /// `[stats] disk_free_warn` — eviction stops once free % reaches this.
+    /// `[stats] disk_free_warn` — eviction stops once free % reaches this
+    /// plus [`LOW_DISK_OVERSHOOT_PCT`].
     pub free_warn_pct: u8,
     /// `[stats] disk_free_critical` — eviction starts at or below this.
     pub free_critical_pct: u8,
