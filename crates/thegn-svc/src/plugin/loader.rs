@@ -61,10 +61,17 @@ pub struct LoadedPlugin {
 impl LoadedPlugin {
     /// The working directory the plugin's process should run in: an explicit
     /// `cwd` wins, then the plugin's own directory, then the host cwd.
+    ///
+    /// A directory plugin's relative `cwd` is resolved against its plugin
+    /// directory, never against thegn's own working directory.
     pub fn effective_cwd(&self) -> Option<PathBuf> {
         let cwd = self.spec.cwd.trim();
         if !cwd.is_empty() {
-            return Some(PathBuf::from(cwd));
+            let cwd = PathBuf::from(cwd);
+            return Some(match &self.dir {
+                Some(dir) if cwd.is_relative() => dir.join(cwd),
+                _ => cwd,
+            });
         }
         self.dir.clone()
     }
@@ -963,6 +970,40 @@ mod tests {
         // Directory plugins default their cwd to their own directory.
         assert_eq!(loaded[1].effective_cwd().as_deref(), Some(dir.as_path()));
         assert_eq!(loaded[0].effective_cwd(), None);
+    }
+
+    /// THE-3329: a directory plugin's relative `cwd` used to stay relative, so
+    /// the process ran (and `plugin check` resolved its program) against
+    /// whatever directory thegn was started in.
+    #[test]
+    fn directory_plugin_relative_cwd_resolves_against_the_plugin_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins/hello");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/tool"), "").unwrap();
+        let mut s = spec("dir-hello", vec!["./tool".into()]);
+        s.cwd = "bin".into();
+        std::fs::write(dir.join("plugin.toml"), toml::to_string(&s).unwrap()).unwrap();
+
+        let (loaded, problems) = discover(&Config::default(), tmp.path());
+        assert!(problems.is_empty());
+        let plugin = &loaded[0];
+        assert_eq!(plugin.effective_cwd(), Some(dir.join("bin")));
+        let problems = check_spec_fields(plugin);
+        assert!(
+            !problems
+                .iter()
+                .any(|p| p.problem.contains("command not found")),
+            "{problems:?}"
+        );
+
+        let mut absolute = plugin.clone();
+        absolute.spec.cwd = tmp.path().display().to_string();
+        assert_eq!(absolute.effective_cwd().as_deref(), Some(tmp.path()));
+
+        let mut config_entry = plugin.clone();
+        config_entry.dir = None;
+        assert_eq!(config_entry.effective_cwd(), Some(PathBuf::from("bin")));
     }
 
     #[test]

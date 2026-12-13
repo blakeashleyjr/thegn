@@ -16,6 +16,9 @@ use crate::ci::{
 
 use super::provider::{BridgeError, ProviderBridge};
 
+/// Most workflow rows kept from one plugin `workflows` reply.
+const MAX_PLUGIN_WORKFLOWS: usize = 256;
+
 /// A synchronous CI seam adapter for a resident plugin.
 pub struct PluginCiProvider {
     bridge: Arc<ProviderBridge>,
@@ -82,8 +85,19 @@ impl PluginCiProvider {
             })
     }
 
-    fn loc_args(loc: &GitLoc) -> serde_json::Value {
-        serde_json::json!({ "worktree": loc.path(), "remote": loc.is_remote() })
+    /// The worktree arguments every CI op sends. A local worktree whose path is
+    /// not UTF-8 is refused: a lossy path would name a different directory.
+    fn loc_args(loc: &GitLoc) -> Result<serde_json::Value, CiError> {
+        let worktree = match loc {
+            GitLoc::Local(path) => path.to_str().map(str::to_owned).ok_or_else(|| {
+                CiError::Unsupported(
+                    "plugin CI provider cannot address a worktree whose path is not valid UTF-8"
+                        .into(),
+                )
+            })?,
+            _ => loc.path(),
+        };
+        Ok(serde_json::json!({ "worktree": worktree, "remote": loc.is_remote() }))
     }
 
     fn require_cap(enabled: bool, op: &'static str) -> Result<(), CiError> {
@@ -174,6 +188,30 @@ fn parse_runs(value: serde_json::Value, limit: usize) -> Result<CiRunList, CiErr
         runs,
         discarded_rows,
     })
+}
+
+/// Keep at most [`MAX_PLUGIN_WORKFLOWS`] workflow rows that deserialize, fit
+/// the field cap and carry an id `trigger` would accept; return them with the
+/// number of rows dropped.
+fn parse_workflows(value: serde_json::Value) -> Result<(Vec<CiWorkflow>, usize), CiError> {
+    let rows = value
+        .as_array()
+        .ok_or_else(|| CiError::Other("plugin workflows reply is not an array".into()))?;
+    let mut workflows = Vec::with_capacity(rows.len().min(MAX_PLUGIN_WORKFLOWS));
+    let mut discarded_rows = 0;
+    for row in rows {
+        if workflows.len() >= MAX_PLUGIN_WORKFLOWS || !fields_fit(row) {
+            discarded_rows += 1;
+            continue;
+        }
+        match serde_json::from_value::<CiWorkflow>(row.clone()) {
+            Ok(workflow) if validate_workflow_selector(&workflow.id).is_ok() => {
+                workflows.push(workflow);
+            }
+            _ => discarded_rows += 1,
+        }
+    }
+    Ok((workflows, discarded_rows))
 }
 
 fn parse_detail(value: serde_json::Value, requested_id: &str) -> Result<CiRunDetail, CiError> {
@@ -301,7 +339,7 @@ impl CiProvider for PluginCiProvider {
         if let Some(branch) = branch {
             validate_branch_ref(branch)?;
         }
-        let mut args = Self::loc_args(loc);
+        let mut args = Self::loc_args(loc)?;
         args["branch"] = branch.map_or(serde_json::Value::Null, |value| serde_json::json!(value));
         args["limit"] = serde_json::json!(limit);
         parse_runs(self.call("runs", args)?, limit)
@@ -309,7 +347,7 @@ impl CiProvider for PluginCiProvider {
 
     fn run_detail(&self, loc: &GitLoc, run_id: &str) -> Result<CiRunDetail, CiError> {
         validate_ci_id(run_id)?;
-        let mut args = Self::loc_args(loc);
+        let mut args = Self::loc_args(loc)?;
         args["run_id"] = serde_json::json!(run_id);
         parse_detail(self.call("run_detail", args)?, run_id)
     }
@@ -318,30 +356,24 @@ impl CiProvider for PluginCiProvider {
         Self::require_cap(self.caps.logs, "logs")?;
         validate_ci_id(run_id)?;
         validate_ci_id(job_id)?;
-        let mut args = Self::loc_args(loc);
+        let mut args = Self::loc_args(loc)?;
         args["run_id"] = serde_json::json!(run_id);
         args["job_id"] = serde_json::json!(job_id);
         bounded_log(self.call("logs", args)?)
     }
 
     fn workflows(&self, loc: &GitLoc) -> Result<Vec<CiWorkflow>, CiError> {
-        let value = self.call("workflows", Self::loc_args(loc))?;
-        let rows = value
-            .as_array()
-            .ok_or_else(|| CiError::Other("plugin workflows reply is not an array".into()))?;
-        Ok(rows
-            .iter()
-            .filter_map(|row| {
-                if !fields_fit(row) {
-                    return None;
-                }
-                let workflow = match serde_json::from_value::<CiWorkflow>(row.clone()) {
-                    Ok(workflow) => workflow,
-                    Err(_) => return None,
-                };
-                Some(workflow)
-            })
-            .collect())
+        let (workflows, discarded_rows) =
+            parse_workflows(self.call("workflows", Self::loc_args(loc)?)?)?;
+        if discarded_rows > 0 {
+            tracing::warn!(
+                target: "thegn::ci",
+                provider = %self.provider_id,
+                discarded_rows,
+                "discarded malformed, untriggerable or excess plugin workflow rows"
+            );
+        }
+        Ok(workflows)
     }
 
     fn trigger(
@@ -353,7 +385,7 @@ impl CiProvider for PluginCiProvider {
         Self::require_cap(self.caps.trigger, "trigger")?;
         validate_workflow_selector(workflow)?;
         validate_trigger_inputs(inputs)?;
-        let mut args = Self::loc_args(loc);
+        let mut args = Self::loc_args(loc)?;
         args["workflow"] = serde_json::json!(workflow);
         args["inputs"] = serde_json::json!(
             inputs
@@ -372,7 +404,7 @@ impl CiProvider for PluginCiProvider {
             RerunScope::Failed => "failed",
             RerunScope::FailedOrCanceled => "failed_or_canceled",
         };
-        let mut args = Self::loc_args(loc);
+        let mut args = Self::loc_args(loc)?;
         args["run_id"] = serde_json::json!(run_id);
         args["scope"] = serde_json::json!(scope);
         mutation_result("rerun", self.call("rerun", args)?)
@@ -381,7 +413,7 @@ impl CiProvider for PluginCiProvider {
     fn cancel(&self, loc: &GitLoc, run_id: &str) -> Result<(), CiError> {
         Self::require_cap(self.caps.cancel, "cancel")?;
         validate_ci_id(run_id)?;
-        let mut args = Self::loc_args(loc);
+        let mut args = Self::loc_args(loc)?;
         args["run_id"] = serde_json::json!(run_id);
         mutation_result("cancel", self.call("cancel", args)?)
     }
@@ -856,5 +888,65 @@ done
 
         assert!(provider.trigger(&loc(), "ci.yml", &inputs).is_ok());
         assert_eq!(std::fs::read_to_string(marker).unwrap(), "called\n");
+    }
+
+    /// THE-3329: a non-UTF-8 local worktree used to be sent through
+    /// `to_string_lossy`, naming a path that does not exist.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_local_worktree_is_refused_without_a_round_trip() {
+        use std::os::unix::ffi::OsStringExt;
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("ops");
+        let script = format!(
+            "while read -r line; do printf 'called\\n' >> '{}'; id=${{line#*'\"id\":'}}; id=${{id%%,*}}; printf '{{\"id\":%s,\"result\":[]}}\\n' \"$id\"; done",
+            marker.display()
+        );
+        let rt = runtime();
+        let (_fixture, _session, bridge) = live_ci_bridge(&script, Duration::from_secs(3));
+        let provider = adapter(bridge, &rt, all_caps());
+        let bad = GitLoc::Local(std::path::PathBuf::from(std::ffi::OsString::from_vec(
+            b"/tmp/\xff/repo".to_vec(),
+        )));
+        let refused = |result: Result<(), CiError>| matches!(result, Err(CiError::Unsupported(message)) if message.contains("UTF-8"));
+
+        assert!(refused(provider.runs(&bad, None, 5).map(drop)));
+        assert!(refused(provider.run_detail(&bad, "1").map(drop)));
+        assert!(refused(provider.logs(&bad, "1", "2").map(drop)));
+        assert!(refused(provider.workflows(&bad).map(drop)));
+        assert!(refused(provider.trigger(&bad, "ci.yml", &[])));
+        assert!(refused(provider.rerun(&bad, "1", RerunScope::All)));
+        assert!(refused(provider.cancel(&bad, "1")));
+        assert!(!marker.exists());
+        assert!(provider.runs(&loc(), None, 5).is_ok());
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "called\n");
+    }
+
+    /// THE-3329: workflow rows were kept whenever they deserialized, so a
+    /// plugin could list an id `trigger` then refuses, and any number of rows.
+    #[test]
+    fn workflows_reply_drops_untriggerable_ids_and_caps_rows() {
+        let row = |id: &str| serde_json::json!({ "id": id, "name": "CI" });
+        let reply = serde_json::Value::Array(vec![
+            row("ci.yml"),
+            row(""),
+            row("-x"),
+            row("../a"),
+            row(".github/workflows/release.yml"),
+            serde_json::json!({ "name": "no id" }),
+        ]);
+        let (kept, discarded) = parse_workflows(reply).unwrap();
+        let ids = kept.iter().map(|w| w.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, ["ci.yml", ".github/workflows/release.yml"]);
+        assert_eq!(discarded, 4);
+
+        let many = serde_json::Value::Array(
+            (0..MAX_PLUGIN_WORKFLOWS + 10)
+                .map(|index| row(&format!("wf-{index}.yml")))
+                .collect(),
+        );
+        let (kept, discarded) = parse_workflows(many).unwrap();
+        assert_eq!(kept.len(), MAX_PLUGIN_WORKFLOWS);
+        assert_eq!(discarded, 10);
     }
 }

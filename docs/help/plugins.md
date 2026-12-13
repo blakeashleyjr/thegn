@@ -19,15 +19,17 @@ Two equivalent homes:
 - A `[[plugins]]` entry in your config (the full spec: id, name, version,
   `api = "0.6.0"`, `command = ["…"]`, contributions).
 - A directory: `<config dir>/plugins/<name>/plugin.toml` with the same
-  fields. Its `cwd` defaults to that directory.
+  fields. Its `cwd` defaults to that directory, and a relative `cwd` is
+  resolved against that directory.
 
 Plugins start with a clean environment: only PATH, HOME, the user, locale,
 time-zone, terminal, and temp-directory variables (plus the Windows system
 variables a process needs) are passed through, along with the plugin's own
 `env` map. Tokens, agent sockets, and thegn's own variables are not passed
 through unless the user's `[[plugins]]` entry sets `trusted_native = true`,
-which keeps the full environment. In particular, untrusted plugins do not
-receive `XDG_*` config, state, data, or runtime paths; `DISPLAY`,
+which keeps the full environment, including variables whose name or value
+is not UTF-8. In particular, untrusted plugins do not receive `XDG_*`
+config, state, data, or runtime paths; `DISPLAY`,
 `WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`, `SHELL`, `SSL_CERT_FILE`,
 `NIX_SSL_CERT_FILE`, `RUST_LOG`, or proxy variables. Notification and GUI
 plugins, plugins that need HTTPS certificate configuration on non-NixOS
