@@ -183,14 +183,15 @@ impl ScriptInput {
 /// Convert a live event into the script form a recording stores, but only when
 /// `--replay` would accept it again: an input that fails `ScriptInput::event`
 /// (an oversized paste, an out-of-range function key, a control-character key)
-/// is dropped from the trace with a warning instead of producing a recording
-/// that replay refuses.
-fn replayable_input(event: &InputEvent) -> Option<ScriptInput> {
+/// is dropped from the trace, with a warning only during active recording.
+fn replayable_input(event: &InputEvent, recording: bool) -> Option<ScriptInput> {
     let input = ScriptInput::from_event(event)?;
     match input.event() {
         Ok(_) => Some(input),
         Err(error) => {
-            tracing::warn!(target: "thegn::plugin::preview", %error, "input not recorded: replay would refuse it");
+            if recording {
+                tracing::warn!(target: "thegn::plugin::preview", %error, "input not recorded: replay would refuse it");
+            }
             None
         }
     }
@@ -265,7 +266,8 @@ impl AppTile for FixtureTile {
         if matches!(&event, InputEvent::Key { key: Key::Char('q'), modifiers } if modifiers.ctrl) {
             return InputResult::Exit;
         }
-        if let Some(input) = replayable_input(&event) {
+        let recording = self.trace.lock().unwrap_or_else(|e| e.into_inner()).enabled();
+        if let Some(input) = replayable_input(&event, recording) {
             record(
                 &self.trace,
                 "outgoing",
@@ -289,7 +291,8 @@ impl AppTile for FixtureTile {
         self.ui.status_line()
     }
     fn on_resize(&mut self, w: u16, h: u16) {
-        if let Some(input) = replayable_input(&InputEvent::Resize(w, h)) {
+        let recording = self.trace.lock().unwrap_or_else(|e| e.into_inner()).enabled();
+        if let Some(input) = replayable_input(&InputEvent::Resize(w, h), recording) {
             record(
                 &self.trace,
                 "outgoing",

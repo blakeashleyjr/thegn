@@ -6,6 +6,27 @@ TBD - created by archiving change add-release-channels. Update Purpose after arc
 
 ## Requirements
 
+### Requirement: Release preparation stages before changing branch state
+
+`thegn release prepare` SHALL compute and write every changed sibling temp
+file before switching to a newly requested release branch. A computation or
+staging refusal SHALL leave the checked-out branch and working files
+unchanged. After the switch, files SHALL be replaced in order. A replacement
+failure SHALL report the release branch, the file that failed, and all files
+already replaced so the user can inspect a partial bump.
+
+#### Scenario: Staging fails for a new release branch
+
+- **WHEN** preparing a release for a new branch and any sibling temp file
+  cannot be written
+- **THEN** the current branch and all working files remain unchanged
+
+#### Scenario: A late replacement fails
+
+- **WHEN** a file replacement fails after the release branch was created
+- **THEN** the user-facing diagnostic names the branch and failed file
+- **AND** it lists any files already replaced
+
 ### Requirement: The binary runs in a resolved release channel
 
 thegn SHALL operate in exactly one release channel — `stable` or `dev` —

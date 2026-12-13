@@ -139,11 +139,13 @@ commit, tag or push; review the diff and commit it yourself.
 - `--dry-run` shows the files that would change and writes nothing (it also
   works with `--from <ref>`: the files are read from that ref). `--json`
   prints the result as one JSON object.
-- Every rewrite is computed before anything changes, so a refusal (already
-  bumped, a missing marker) leaves your branch and files untouched.
-- The rewritten files are staged beside the originals and swapped in only
-  after all of them were written, so a write error leaves every file as it
-  was; if that happens after the release branch was created, the error names
-  the branch so you can switch back.
+- Every rewrite is computed and staged beside the originals before anything
+  changes. A refusal or staging error leaves your branch and files untouched,
+  including when `--from` points at another commit.
+- After staging succeeds, the release branch is created and the files are
+  replaced in order. If a replacement fails, the error names the branch, the
+  file that could not be replaced, and any files already replaced; inspect the
+  worktree before continuing because a late replacement failure can leave a
+  partial bump.
 
 Running it twice refuses: the changelog already has the new version's heading.
