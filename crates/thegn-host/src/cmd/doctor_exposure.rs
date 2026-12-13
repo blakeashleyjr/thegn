@@ -11,12 +11,12 @@ pub(crate) struct ExposureInput<'a> {
 
 fn mount_host(spec: &str, home: &Path) -> PathBuf {
     let host = spec.split(':').next().unwrap_or(spec);
-    match host.strip_prefix('~') {
-        Some(rest) if !home.as_os_str().is_empty() => {
-            home.join(rest.strip_prefix('/').unwrap_or(rest))
-        }
-        _ => PathBuf::from(host),
+    if home.as_os_str().is_empty() {
+        return PathBuf::from(host);
     }
+    // Same expansion as the sandbox mount parser: only `~` and `~/...`;
+    // `~user/...` stays literal.
+    PathBuf::from(thegn_core::util::expand_tilde_in(host, home))
 }
 
 fn covers_login_runtime_dir(path: &Path) -> bool {
@@ -184,5 +184,18 @@ mod tests {
         let warnings = warnings(&input(Some("/tmp/runtime"), "/run/user/1000", &mounts));
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("mount env.dev:~/run:/run"));
+    }
+
+    #[test]
+    fn exposure_leaves_tilde_user_mounts_literal_like_the_sandbox_parser() {
+        let home = Path::new("/run");
+        assert_eq!(
+            mount_host("~user/1000:/x", home),
+            PathBuf::from("~user/1000")
+        );
+        assert_eq!(mount_host("~:/x", home), PathBuf::from("/run"));
+        assert_eq!(mount_host("~/user:/x", home), PathBuf::from("/run/user"));
+        let mounts = vec![("sandbox".into(), "~user/1000:/x".into())];
+        assert!(warnings(&input(Some("/tmp/rt"), "/run", &mounts)).is_empty());
     }
 }
