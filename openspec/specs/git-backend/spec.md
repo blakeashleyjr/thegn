@@ -64,6 +64,47 @@ Mutating git operations SHALL be performed via the git CLI to match git's exact 
 - **WHEN** a write operation (e.g. commit, branch creation) is invoked
 - **THEN** it is executed through the git CLI
 
+### Requirement: Rebase operations validate revisions and staged state
+
+Rebase operands SHALL be validated as revision operands before invoking Git.
+Reword SHALL resolve its target to a commit and compare the full resolved
+object id with HEAD to decide whether to amend in place. Staged-state probes
+SHALL treat Git exit status 0 as clean, 1 as staged, and every other status as
+an error.
+
+#### Scenario: Rebase operand begins with an option marker
+
+- **WHEN** a rebase target, marked base, or branch begins with `-`
+- **THEN** the service rejects the operand before invoking Git
+
+#### Scenario: Reword uses a symbolic name for HEAD
+
+- **WHEN** the reword target resolves to the current HEAD commit, including
+  through a symbolic or abbreviated revision
+- **THEN** the service amends that commit in place
+
+#### Scenario: Git cannot inspect the staged state
+
+- **WHEN** the staged-state probe exits with a status other than 0 or 1
+- **THEN** amend and reword return an error instead of treating the index as clean
+
+### Requirement: Unstaged stash reports whether its push saved changes
+
+The unstaged-only stash operation SHALL determine whether its own `git stash
+push` saved changes from that command's result, not from the shared
+`refs/stash` value. It SHALL restore the original index even when the push
+saves nothing or fails.
+
+#### Scenario: No unstaged changes remain when the push runs
+
+- **WHEN** `git stash push -u` reports that there are no local changes to save
+- **THEN** the operation reports that nothing was saved and still restores the index
+
+#### Scenario: A successful push does not change the stash object id
+
+- **WHEN** Git successfully saves changes but reuses the existing stash object id
+- **THEN** the operation reports success based on the push result
+
 ### Requirement: Tracked-file hydration parses NUL-framed paths strictly
 
 Tracked-file hydration SHALL request `git ls-files -z --deduplicate` and accept

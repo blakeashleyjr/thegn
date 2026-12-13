@@ -148,15 +148,23 @@ fn stash_unstaged_within(loc: &GitLoc, message: &str, wait: std::time::Duration)
             "[thegn] temp index",
         ],
     )?;
-    // `git stash push` exits 0 with "No local changes to save" when there is
-    // nothing to stash, so success is judged by whether `refs/stash` moved.
-    let stashed = stash_tip(loc).and_then(|before| {
-        run_w(loc, &[], &["stash", "push", "-u", "-m", message])?;
-        if stash_tip(loc)? == before {
-            bail!("no unstaged changes to stash; nothing was saved");
-        }
-        Ok(())
-    });
+    // `refs/stash` is shared across linked worktrees and an identical stash
+    // can reuse its object id. Use this invocation's result instead. Git emits
+    // this stable English message when there was nothing to save.
+    let stashed = (|| {
+        #[cfg(test)]
+        UNSTAGED_STASH_STEP_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook("before-push");
+            }
+        });
+        let output = run_w(
+            loc,
+            &[("LC_ALL", "C")],
+            &["stash", "push", "-u", "-m", message],
+        )?;
+        ensure_stash_push_saved(&output)
+    })();
     // Always restore the index, even when the stash failed (e.g. nothing
     // unstaged to stash).
     #[cfg(test)]
@@ -178,14 +186,11 @@ fn stash_unstaged_within(loc: &GitLoc, message: &str, wait: std::time::Duration)
     }
 }
 
-/// The object id `refs/stash` points at, or `None` when there is no stash.
-fn stash_tip(loc: &GitLoc) -> Result<Option<String>> {
-    let (exit, out) = super::run_status(loc, &["rev-parse", "-q", "--verify", "refs/stash"])?;
-    match exit {
-        0 => Ok(Some(out.trim().to_owned())),
-        1 => Ok(None),
-        other => bail!("read refs/stash: git rev-parse exited {other}"),
+fn ensure_stash_push_saved(output: &str) -> Result<()> {
+    if output.lines().any(|line| line.trim() == "No local changes to save") {
+        bail!("no unstaged changes to stash; nothing was saved");
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -367,6 +372,51 @@ mod tests {
         assert!(CliGit.stash_list(&loc).unwrap().is_empty());
         assert_eq!(repo.head(), head, "temp commit was soft-reset away");
         assert_eq!(repo.out(&["diff", "--cached"]), staged_before);
+    }
+
+    /// Regression (THE-3434): another writer can move the shared stash ref
+    /// after this operation starts. An empty push must still be reported as
+    /// empty, regardless of that ref movement, and the staged index is restored.
+    #[test]
+    fn stash_unstaged_does_not_claim_a_concurrent_stash_as_its_own() {
+        let repo = TestRepo::new("st-unstaged-concurrent-stash");
+        ident(&repo.dir);
+        repo.commit_file("a.txt", "a1\n", "c0");
+        let head = repo.head();
+        let loc = repo.loc();
+        std::fs::write(repo.dir.join("a.txt"), "a2\n").unwrap();
+        git_in(&repo.dir, &["add", "a.txt"]);
+        let staged_before = repo.out(&["diff", "--cached"]);
+        let hook_dir = repo.dir.clone();
+        UNSTAGED_STASH_STEP_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |step| {
+                if step == "before-push" {
+                    std::fs::write(hook_dir.join("concurrent.txt"), "external\n").unwrap();
+                    git_in(&hook_dir, &["stash", "push", "-u", "-m", "concurrent"]);
+                }
+            }));
+        });
+
+        let result = stash_unstaged_within(
+            &loc,
+            "unstaged only",
+            std::time::Duration::from_secs(5),
+        );
+        UNSTAGED_STASH_STEP_HOOK.with(|hook| *hook.borrow_mut() = None);
+
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains("nothing was saved"), "{error:#}");
+        assert_eq!(CliGit.stash_list(&loc).unwrap().len(), 1);
+        assert_eq!(repo.head(), head, "temp commit was soft-reset away");
+        assert_eq!(repo.out(&["diff", "--cached"]), staged_before);
+    }
+
+    /// Regression (THE-3434): a successful push is recognized from its own
+    /// output even when Git can reuse the existing stash object id.
+    #[test]
+    fn stash_push_success_result_does_not_depend_on_stash_oid_change() {
+        let output = "Saved working directory and index state WIP on main: abc1234 base\n";
+        assert!(ensure_stash_push_saved(output).is_ok());
     }
 
     #[test]

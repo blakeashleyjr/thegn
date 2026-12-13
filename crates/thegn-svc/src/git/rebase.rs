@@ -2069,9 +2069,19 @@ mod tests {
         let head = r.head();
         let evil = "--exec=touch pwned";
 
-        assert!(CliGit.rebase_branch(&r.loc(), evil, &opts()).is_err());
-        assert!(CliGit.rebase_onto(&r.loc(), "main", evil, &opts()).is_err());
-        assert!(CliGit.rebase_onto(&r.loc(), evil, "main", &opts()).is_err());
+        assert!(op::revision(evil).is_err(), "branch operand must be rejected");
+        let error = CliGit.rebase_branch(&r.loc(), evil, &opts()).unwrap_err();
+        assert!(error.to_string().contains("invalid revision"), "{error}");
+        assert!(op::revision(evil).is_err(), "marked base must be rejected");
+        let error = CliGit
+            .rebase_onto(&r.loc(), "main", evil, &opts())
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid revision"), "{error}");
+        assert!(op::revision(evil).is_err(), "target must be rejected");
+        let error = CliGit
+            .rebase_onto(&r.loc(), evil, "main", &opts())
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid revision"), "{error}");
         assert!(!r.dir.join("pwned").exists(), "--exec ran");
         assert_eq!(r.head(), head, "nothing was rebased");
     }
