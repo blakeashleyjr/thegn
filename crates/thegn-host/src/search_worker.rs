@@ -337,7 +337,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
-    #[cfg(unix)]
     fn streamed(root: &Path, max: usize) -> (usize, bool) {
         let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -366,9 +365,11 @@ mod tests {
         })
     }
 
-    #[cfg(unix)]
     #[test]
     fn streamed_exactly_max_matches_is_not_truncated() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
         let root = tmpdir();
         std::fs::write(root.join("a.txt"), "x x\n").unwrap();
         assert_eq!(streamed(&root, 2), (2, false));
@@ -377,10 +378,11 @@ mod tests {
         std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
-    #[cfg(unix)]
     #[test]
     fn collect_reports_unix_paths_verbatim_and_skips_non_utf8_names() {
-        use std::os::unix::ffi::OsStrExt;
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
         let root = tmpdir();
         // A backslash is an ordinary filename byte on Unix; rewriting it to
         // `/` would name `a/b.txt`, a different file.
@@ -390,13 +392,33 @@ mod tests {
         // A non-UTF-8 name cannot round-trip through the `String` path; a
         // lossy `\u{FFFD}` path would name a file that does not exist.
         std::fs::write(
-            root.join(std::ffi::OsStr::from_bytes(b"bad\xff.txt")),
+            root.join(crate::platform::path_from_git_bytes(b"bad\xff.txt").unwrap()),
             "foo\n",
         )
         .unwrap();
         let (matches, _) = search_collect(&root, &spec("foo"), &WalkFilter::default(), 0).unwrap();
         let paths: Vec<_> = matches.iter().map(|m| m.path.as_str()).collect();
         assert_eq!(paths, ["a\\b.txt"]);
+        std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn collect_bounds_line_lookahead_after_quota_is_full() {
+        let root = tmpdir();
+        let many = "x".repeat(MAX_FILE_BYTES as usize);
+        let matcher = Matcher::build(&spec("x")).unwrap();
+        assert_eq!(
+            scan_content("many.txt", &many, &matcher, scan_limit(1, 1)).len(),
+            1,
+            "zero remaining room scans only the one-match truncation lookahead"
+        );
+        std::fs::write(root.join("many.txt"), many).unwrap();
+        std::fs::write(root.join("one.txt"), "x\n").unwrap();
+
+        let (matches, truncated) =
+            search_collect(&root, &spec("x"), &WalkFilter::default(), 1).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert!(truncated);
         std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 

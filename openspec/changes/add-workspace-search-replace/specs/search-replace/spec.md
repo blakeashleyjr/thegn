@@ -36,7 +36,10 @@ grouped by file with per-match and per-file toggles, each visible match MUST
 show a before/after preview rendered without touching the filesystem, an
 invalid regex MUST surface as an inline error without starting a search, and
 a match row MUST offer an editor-seam handoff opening the file at that line.
-Surface state persists for the session only — no database write.
+Surface state persists for the session only — no database write. Workspace
+search MUST skip paths that cannot be represented as UTF-8. Reaching the
+configured result cap alone MUST NOT mark results truncated; the marker is set
+only when an additional match exists beyond the cap.
 
 #### Scenario: A toggled-off match is not applied
 

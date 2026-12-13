@@ -11,21 +11,18 @@ const SEARCH_JUMP_MISSING: &str = "search: that line is no longer in this pane's
 
 /// Sanitize one user- or pane-provided label component without doing any I/O.
 fn clean_part(value: &str) -> String {
-    let mut chars = value.chars().filter(|c| !c.is_control());
-    let mut out = String::new();
-    for _ in 0..SEARCH_LABEL_MAX_CHARS.saturating_sub(1) {
-        let Some(c) = chars.next() else {
-            return out;
-        };
-        out.push(c);
+    let chars: Vec<_> = value
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(SEARCH_LABEL_MAX_CHARS + 1)
+        .collect();
+    if chars.len() <= SEARCH_LABEL_MAX_CHARS {
+        return chars.into_iter().collect();
     }
-    // A value of exactly the cap fits whole; only a longer one gives its last
-    // visible char to the ellipsis.
-    match (chars.next(), chars.next()) {
-        (Some(last), None) => out.push(last),
-        (Some(_), Some(_)) => out.push_str(crate::caps::active_glyphs().ellipsis),
-        (None, _) => {}
-    }
+    let ellipsis = crate::caps::active_glyphs().ellipsis;
+    let prefix_len = SEARCH_LABEL_MAX_CHARS.saturating_sub(ellipsis.chars().count());
+    let mut out: String = chars.into_iter().take(prefix_len).collect();
+    out.push_str(ellipsis);
     out
 }
 
@@ -480,20 +477,19 @@ mod tests {
 
     #[test]
     fn pane_display_name_keeps_a_title_that_fits_in_32_chars() {
-        // The cut is "32 chars with the ellipsis glyph": a title that already
-        // fits is shown whole, not shortened to 31 plus an ellipsis.
-        let exact = "y".repeat(SEARCH_LABEL_MAX_CHARS);
-        assert_eq!(pane_display_name(Some(exact.clone()), "bash"), exact);
-        let over = "y".repeat(SEARCH_LABEL_MAX_CHARS + 1);
-        let name = pane_display_name(Some(over), "bash");
-        assert_eq!(
-            name,
-            format!(
-                "{}{}",
-                "y".repeat(SEARCH_LABEL_MAX_CHARS - 1),
-                crate::caps::active_glyphs().ellipsis
-            )
-        );
+        for level in [
+            thegn_core::termcaps::UnicodeLevel::Full,
+            thegn_core::termcaps::UnicodeLevel::Ascii,
+        ] {
+            crate::caps::test_override::with_unicode(level, || {
+                let exact = "y".repeat(SEARCH_LABEL_MAX_CHARS);
+                assert_eq!(pane_display_name(Some(exact.clone()), "bash"), exact);
+                let over = "y".repeat(SEARCH_LABEL_MAX_CHARS + 1);
+                let name = pane_display_name(Some(over), "bash");
+                assert!(name.chars().count() <= SEARCH_LABEL_MAX_CHARS);
+                assert!(name.ends_with(crate::caps::active_glyphs().ellipsis));
+            });
+        }
     }
 
     #[test]

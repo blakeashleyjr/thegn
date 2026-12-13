@@ -155,20 +155,27 @@ impl Matcher {
 
     /// All non-overlapping matches on one line, left to right.
     pub fn scan_line(&self, line: &str) -> Vec<LineMatch> {
+        self.scan_line_limit(line, 0)
+    }
+
+    /// Scan one line, stopping after `limit` matches (`0` = unbounded).
+    fn scan_line_limit(&self, line: &str, limit: usize) -> Vec<LineMatch> {
         match self {
             Matcher::Literal {
                 needle,
                 case_sensitive,
                 whole_word,
-            } => literal_scan(line, needle, *case_sensitive, *whole_word),
-            Matcher::Regex(re) => re
-                .captures_iter(line)
-                .filter_map(|caps| {
-                    let whole = caps.get(0)?;
+            } => literal_scan(line, needle, *case_sensitive, *whole_word, limit),
+            Matcher::Regex(re) => {
+                let mut out = Vec::new();
+                for caps in re.captures_iter(line) {
+                    let Some(whole) = caps.get(0) else {
+                        continue;
+                    };
                     // A zero-width match can't be replaced meaningfully and would
                     // loop forever on apply — skip it.
                     if whole.start() == whole.end() {
-                        return None;
+                        continue;
                     }
                     let groups = (0..caps.len())
                         .map(|i| {
@@ -177,13 +184,17 @@ impl Matcher {
                                 .unwrap_or_default()
                         })
                         .collect();
-                    Some(LineMatch {
+                    out.push(LineMatch {
                         start: whole.start(),
                         end: whole.end(),
                         captures: groups,
-                    })
-                })
-                .collect(),
+                    });
+                    if limit != 0 && out.len() >= limit {
+                        break;
+                    }
+                }
+                out
+            }
         }
     }
 }
@@ -194,6 +205,7 @@ fn literal_scan(
     needle: &str,
     case_sensitive: bool,
     whole_word: bool,
+    limit: usize,
 ) -> Vec<LineMatch> {
     let mut out = Vec::new();
     if needle.is_empty() {
@@ -228,6 +240,9 @@ fn literal_scan(
                     end,
                     captures: vec![line[start..end].to_string()],
                 });
+                if limit != 0 && out.len() >= limit {
+                    return out;
+                }
                 i = end; // non-overlapping
                 continue;
             }
@@ -272,7 +287,7 @@ pub fn scan_content(path: &str, content: &str, matcher: &Matcher, limit: usize) 
     let mut out = Vec::new();
     for (idx, seg) in split_lines(content).enumerate() {
         let hash = fnv1a_64(seg.as_bytes());
-        for lm in matcher.scan_line(seg) {
+        for lm in matcher.scan_line_limit(seg, limit.saturating_sub(out.len())) {
             out.push(Match {
                 path: path.to_string(),
                 line: idx + 1,

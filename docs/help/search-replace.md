@@ -39,8 +39,9 @@ Toggle with `Alt` chords while the surface is open:
 | `Alt-i` | ignore `.gitignore` (**no-ignore**)                                          |
 
 `.git/` is always excluded, symlinks out of the worktree are never followed, and
-results are bounded by `[search] max_results` (a `truncated` marker shows when
-the cap is hit).
+paths that cannot be represented as UTF-8 are skipped. Results are bounded by
+`[search] max_results`; a `truncated` marker appears only when an additional
+match exists beyond the cap, so an exact-cap result is not marked truncated.
 
 ## Applying safely
 
