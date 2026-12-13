@@ -658,9 +658,28 @@ pub(crate) struct DrawerRuntime {
     pub pool: DrawerPool,
     last: HashMap<String, String>,
     prewarming: HashSet<DrawerPoolKey>,
+    /// Control-channel decoder for the drawer pane whose output is being
+    /// scanned, keyed by pane id so a partial `OSC 5379` carried from one
+    /// drawer pane is never prepended to another's output.
+    control: Option<(u32, thegn_core::file_manager::DrawerControlStream)>,
 }
 
 impl DrawerRuntime {
+    /// Decode drawer pane `id`'s output chunk for a control command, carrying
+    /// an unterminated `OSC` tail across PTY reads.
+    pub(crate) fn decode_control(
+        &mut self,
+        id: u32,
+        cfg: &thegn_core::config::Config,
+        bytes: &[u8],
+    ) -> Option<thegn_core::file_manager::DrawerCmd> {
+        if self.control.as_ref().map(|(pane, _)| *pane) != Some(id) {
+            self.control = Some((id, Default::default()));
+        }
+        let (_, stream) = self.control.as_mut()?;
+        stream.feed(cfg, bytes)
+    }
+
     fn selection_scope(
         policy: &DrawerPolicy,
         requested: DrawerScope,

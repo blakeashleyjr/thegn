@@ -1030,9 +1030,10 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
     // Private drawer→host control channel (OSC 5379): a file manager whose caps
     // declare a control channel signals close/open-in-editor here so it keeps
     // ownership of every key (no host key-stealing). Decoded through the
-    // file_manager seam — a capless manager (custom) is never scanned.
+    // file_manager seam — a capless manager (custom) is never scanned. The
+    // runtime carries an unterminated sequence across PTY reads.
     if *ctx.drawer == Some(id)
-        && let Some(cmd) = thegn_core::file_manager::decode_control(ctx.current_config, b)
+        && let Some(cmd) = ctx.drawer_runtime.decode_control(id, ctx.current_config, b)
     {
         crate::actions::dispatch_drawer_command(
             cmd,
