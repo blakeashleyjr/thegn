@@ -2185,8 +2185,11 @@ async fn route_to_host_token_cannot_enqueue_another_remote_or_local_worktree() {
 async fn grpc_generic_merge_add_token_without_a_worktree_binding_fails_closed() {
     use super::grpc::{GrpcControl, proto};
     use proto::control_server::Control;
+    use thegn_core::control::Verb;
     use thegn_core::store::ControlStore;
 
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
     let r = rig(false);
     let token = token(&r, "merge_add");
     let grpc = GrpcControl {
@@ -2207,6 +2210,11 @@ async fn grpc_generic_merge_add_token_without_a_worktree_binding_fails_closed() 
     assert_eq!(error.code(), tonic::Code::PermissionDenied);
     assert!(error.message().contains("not authorized for this worktree"));
     assert!(r.api.calls().is_empty(), "rejection must not reach the API");
+    assert_eq!(
+        audit_resource(&captured.records(), Verb::MergeAdd, "no_scope").as_deref(),
+        Some(""),
+        "the scope check uses the supplied worktree without logging it"
+    );
 }
 
 #[tokio::test]
@@ -3299,6 +3307,33 @@ mod audit_capture {
         }
     }
 
+    /// Install an [`AuditSubscriber`] as this thread's default and return its
+    /// guard.
+    ///
+    /// Keep at least two dispatchers registered before capture dispatchers are
+    /// installed. With one dispatcher tracing-core 0.1.36 uses `JustOne`,
+    /// which does not hold the registry lock while updating callsite interest;
+    /// two persistent placeholders force registration and rebuilds to share
+    /// the registry lock. The rebuild also repairs callsites registered before
+    /// a capture subscriber existed.
+    pub fn prepare_registry() {
+        static PLACEHOLDERS: std::sync::OnceLock<[tracing::Dispatch; 2]> =
+            std::sync::OnceLock::new();
+        PLACEHOLDERS.get_or_init(|| {
+            [
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+            ]
+        });
+    }
+
+    pub fn install(captured: &Captured) -> tracing::subscriber::DefaultGuard {
+        prepare_registry();
+        let guard = tracing::subscriber::set_default(AuditSubscriber(captured.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        guard
+    }
+
     pub struct AuditSubscriber(pub Captured);
     impl Subscriber for AuditSubscriber {
         fn enabled(&self, meta: &Metadata<'_>) -> bool {
@@ -3322,6 +3357,24 @@ mod audit_capture {
     }
 }
 
+/// Regression (THE-3416): install the shared dispatch registry before a
+/// different thread registers an audit callsite, then ensure the capture sees
+/// a later event after rebuilding the interest cache.
+#[test]
+fn audit_capture_survives_callsite_registered_on_another_thread() {
+    fn emit() {
+        tracing::info!(target: "thegn::control::audit", probe = "the-3416");
+    }
+    audit_capture::prepare_registry();
+    std::thread::spawn(emit).join().unwrap();
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    emit();
+    let recs = captured.records();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0].get("probe").map(String::as_str), Some("the-3416"));
+}
+
 /// Every mutating control call, the network-reaching read-scoped preview fetch,
 /// and every scope rejection emits one structured audit record on
 /// `thegn::control::audit`, naming the caller, capability, resource and outcome
@@ -3329,7 +3382,7 @@ mod audit_capture {
 #[tokio::test]
 async fn mutating_calls_and_rejections_emit_audit_records() {
     let captured = audit_capture::Captured::default();
-    let _guard = tracing::subscriber::set_default(audit_capture::AuditSubscriber(captured.clone()));
+    let _guard = audit_capture::install(&captured);
 
     let r = rig(false);
     let git = token(&r, "git");
@@ -4229,7 +4282,7 @@ fn agent_open_body() -> serde_json::Value {
 #[tokio::test]
 async fn lead_confined_raw_open_is_refused_audited_and_never_dispatched() {
     let captured = audit_capture::Captured::default();
-    let _guard = tracing::subscriber::set_default(audit_capture::AuditSubscriber(captured.clone()));
+    let _guard = audit_capture::install(&captured);
     let r = rig(false);
     let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
 
@@ -4433,7 +4486,7 @@ async fn lead_input_goes_through_the_confined_path() {
 async fn lead_input_with_control_bytes_is_refused_audited_and_never_dispatched() {
     use base64::Engine as _;
     let captured = audit_capture::Captured::default();
-    let _guard = tracing::subscriber::set_default(audit_capture::AuditSubscriber(captured.clone()));
+    let _guard = audit_capture::install(&captured);
     let r = rig(false);
     let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
     let bodies = [
@@ -4877,4 +4930,313 @@ async fn the_default_confined_open_fails_closed() {
         err.to_string()
             .contains(thegn_core::lead_confine::REFUSAL_PREFIX)
     );
+}
+
+/// The capability id an audit record carries for `verb`.
+fn audit_capability(verb: thegn_core::control::Verb) -> &'static str {
+    thegn_core::capability::for_verb(verb)
+        .map(|c| c.id.as_str())
+        .expect("audited verb has a capability")
+}
+
+/// The `resource` of the first `outcome` record for `verb`, if any.
+fn audit_resource(
+    recs: &[std::collections::BTreeMap<String, String>],
+    verb: thegn_core::control::Verb,
+    outcome: &str,
+) -> Option<String> {
+    let capability = audit_capability(verb);
+    recs.iter()
+        .find(|m| {
+            m.get("capability").map(String::as_str) == Some(capability)
+                && m.get("outcome").map(String::as_str) == Some(outcome)
+        })
+        .and_then(|m| m.get("resource").cloned())
+}
+
+fn audit_resources(
+    recs: &[std::collections::BTreeMap<String, String>],
+    verb: thegn_core::control::Verb,
+    outcome: &str,
+) -> Vec<String> {
+    let capability = audit_capability(verb);
+    recs.iter()
+        .filter(|m| {
+            m.get("capability").map(String::as_str) == Some(capability)
+                && m.get("outcome").map(String::as_str) == Some(outcome)
+        })
+        .filter_map(|m| m.get("resource").cloned())
+        .collect()
+}
+
+#[test]
+fn agent_hook_source_extracts_worktree_for_audit_attribution() {
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@/work/tree"),
+        Some("/work/tree")
+    );
+    assert_eq!(super::agent_hook_worktree("agent-hook:claude"), None);
+    assert_eq!(super::agent_hook_worktree("api"), None);
+}
+
+/// Regression (THE-3416): RFC 9110 auth schemes are case-insensitive, so the
+/// HTTP adapter accepts `bearer`/`BEARER` like `Bearer`.
+#[tokio::test]
+async fn http_bearer_scheme_is_case_insensitive() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    for scheme in ["Bearer", "bearer", "BEARER"] {
+        let request = Request::builder()
+            .method("GET")
+            .uri("/v1/sessions")
+            .header("authorization", format!("{scheme} {read}"))
+            .body(Body::empty())
+            .unwrap();
+        let status = router(r.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, StatusCode::OK, "{scheme}");
+    }
+}
+
+/// Regression (THE-3416): a gRPC client sending `authorization: bearer <t>`
+/// authenticates like `Bearer <t>`.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_bearer_scheme_is_case_insensitive() {
+    use super::grpc::{GrpcControl, proto};
+    use proto::control_server::Control;
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let grpc = GrpcControl {
+        api: r.api.clone(),
+        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        local_admin: false,
+        daemon_euid: None,
+        server_label: "test thegn".into(),
+    };
+    let read = token(&r, "read");
+    for scheme in ["Bearer", "bearer", "BEARER"] {
+        let mut request = tonic::Request::new(proto::ListSessionsRequest::default());
+        request
+            .metadata_mut()
+            .insert("authorization", format!("{scheme} {read}").parse().unwrap());
+        grpc.list_sessions(request)
+            .await
+            .unwrap_or_else(|e| panic!("{scheme}: {e:?}"));
+    }
+}
+
+/// Regression (THE-3416): gRPC `sessions.record` and `dispatches.set_status`
+/// audit records name the acted-on session / dispatch, on success and on a
+/// scope rejection.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_record_and_dispatch_status_audits_name_their_target() {
+    use super::grpc::{GrpcControl, proto};
+    use proto::control_server::Control;
+    use thegn_core::control::Verb;
+    use thegn_core::store::ControlStore;
+
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+
+    let r = rig(false);
+    let grpc = GrpcControl {
+        api: r.api.clone(),
+        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        local_admin: false,
+        daemon_euid: None,
+        server_label: "test thegn".into(),
+    };
+    fn request<T>(token: &str, body: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(body);
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        request
+    }
+    let read = token(&r, "read");
+    let write = token(&r, "write");
+    let record = proto::SessionsRecordRequest {
+        session: "s1".into(),
+        op: "start".into(),
+    };
+    grpc.sessions_record(request(&read, record.clone()))
+        .await
+        .unwrap_err();
+    grpc.sessions_record(request(&write, record)).await.unwrap();
+    let set_status = proto::DispatchesSetStatusRequest {
+        id: 42,
+        status: "running".into(),
+        lead: None,
+    };
+    grpc.dispatches_set_status(request(&read, set_status.clone()))
+        .await
+        .unwrap_err();
+    grpc.dispatches_set_status(request(&write, set_status))
+        .await
+        .unwrap();
+
+    let recs = captured.records();
+    for outcome in ["ok", "no_scope"] {
+        assert_eq!(
+            audit_resource(&recs, Verb::RecordSession, outcome).as_deref(),
+            Some("s1"),
+            "{outcome}: {recs:?}"
+        );
+        assert_eq!(
+            audit_resource(&recs, Verb::DispatchesSetStatus, outcome).as_deref(),
+            Some("42"),
+            "{outcome}: {recs:?}"
+        );
+    }
+}
+
+/// Regression (THE-3416): HTTP mutating handlers whose target is in the body
+/// or path audit that resource instead of an empty one.
+#[tokio::test]
+async fn http_mutating_handlers_audit_their_target_resource() {
+    use thegn_core::control::Verb;
+
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+
+    let r = rig(false);
+    let admin = token(&r, "admin");
+    let cases = [
+        (
+            Verb::WorktreeCreate,
+            "/v1/worktrees",
+            r#"{"repo":"/repo-a","branch":"feature-a"}"#,
+            "/repo-a",
+        ),
+        (
+            Verb::FolderAssign,
+            "/v1/worktrees/folder",
+            r#"{"worktree":"/w-folder","folder":"Agents"}"#,
+            "/w-folder",
+        ),
+        (
+            Verb::ZoneAssign,
+            "/v1/zones/assign",
+            r#"{"repo":"/repo-z","zone":"z"}"#,
+            "/repo-z",
+        ),
+        (
+            Verb::ToolsRun,
+            "/v1/tools/run",
+            r#"{"name":"t","worktree":"/w-tool"}"#,
+            "/w-tool",
+        ),
+        (
+            Verb::NotifyPush,
+            "/v1/notify",
+            r#"{"title":"hook","body":"","source":"agent-hook:claude@/w-hook"}"#,
+            "/w-hook",
+        ),
+        (
+            Verb::NotifyPush,
+            "/v1/notify",
+            r#"{"title":"ordinary","body":""}"#,
+            "",
+        ),
+        (
+            Verb::RecordSession,
+            "/v1/sessions/s9/record",
+            r#"{"op":"start"}"#,
+            "s9",
+        ),
+        (
+            Verb::DispatchesSetStatus,
+            "/v1/dispatches/7/status",
+            r#"{"status":"running"}"#,
+            "7",
+        ),
+    ];
+    for (_, path, body, _) in cases {
+        let request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("authorization", format!("Bearer {admin}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        // The outcome of the API call is irrelevant; the audit record is
+        // emitted at authorization time.
+        router(r.state.clone()).oneshot(request).await.unwrap();
+    }
+    let recs = captured.records();
+    for (verb, path, _, resource) in cases {
+        assert_eq!(
+            audit_resource(&recs, verb, "ok").as_deref(),
+            Some(resource),
+            "{path}: {recs:?}"
+        );
+    }
+    assert_eq!(
+        audit_resources(&recs, Verb::NotifyPush, "ok"),
+        vec!["/w-hook".to_string(), "".to_string()],
+        "agent-hook and ordinary notifications: {recs:?}"
+    );
+}
+
+/// Branch-only worktree creation deliberately leaves the audit resource empty
+/// when `repo` is omitted; the daemon still resolves its current repository.
+#[tokio::test]
+async fn http_branch_only_worktree_create_keeps_empty_audit_resource() {
+    use thegn_core::control::Verb;
+
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let admin = token(&r, "admin");
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/worktrees")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"branch":"feature-default-repo"}"#))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        r.api.calls(),
+        ["worktree_create:None:None:Some(\"feature-default-repo\")"]
+    );
+    assert_eq!(
+        audit_resource(&captured.records(), Verb::WorktreeCreate, "ok").as_deref(),
+        Some("")
+    );
+}
+
+/// Rejected requests preserve a bounded audit resource even when the parsed
+/// request target is much larger than normal.
+#[tokio::test]
+async fn http_unauthorized_oversized_target_is_bounded_in_audit() {
+    use thegn_core::control::Verb;
+
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let huge_target = "x".repeat(300_000);
+    let body = serde_json::json!({ "worktree": huge_target, "folder": "Agents" }).to_string();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/worktrees/folder")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let resource = audit_resource(
+        &captured.records(),
+        Verb::FolderAssign,
+        "unauthorized",
+    )
+    .expect("unauthorized audit resource");
+    assert_eq!(resource.len(), super::http::MAX_AUDIT_RESOURCE_BYTES);
 }

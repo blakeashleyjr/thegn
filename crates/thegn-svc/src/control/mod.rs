@@ -765,6 +765,17 @@ pub struct PushedNote {
     pub automation_origin: Option<AutomationOrigin>,
 }
 
+/// Extract the worktree encoded in an agent-hook notification source.
+///
+/// The source format is `agent-hook:<agent>@<worktree>` because the wire note
+/// has no separate worktree field.
+pub fn agent_hook_worktree(source: &str) -> Option<&str> {
+    source
+        .strip_prefix("agent-hook:")
+        .and_then(|rest| rest.split_once('@'))
+        .map(|(_, worktree)| worktree)
+}
+
 /// Wire-safe automation ancestry shared by generated sessions and notes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AutomationOrigin {
