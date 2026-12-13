@@ -204,6 +204,22 @@ pub fn assemble(inputs: OverviewInputs, req: &OverviewRequest, now: i64) -> Over
     let order = attention::stable_order(&[], &fresh);
     let kept: BTreeSet<String> = order.iter().cloned().collect();
 
+    // With a workspace filter, notification totals count only the unread notes
+    // of that workspace's worktrees; without one the host's global totals pass.
+    let notifications = if ws.is_some() {
+        let mut counts = NotificationCounts::default();
+        for note in scored.iter().flat_map(|(w, _)| &w.attention.unread) {
+            counts.unread += 1;
+            *counts
+                .by_kind
+                .entry(note.kind.as_str().to_owned())
+                .or_default() += 1;
+        }
+        counts
+    } else {
+        inputs.notifications
+    };
+
     let worktrees: Vec<WorktreeView> = scored
         .into_iter()
         .take(limit)
@@ -222,6 +238,12 @@ pub fn assemble(inputs: OverviewInputs, req: &OverviewRequest, now: i64) -> Over
     // With a workspace filter, dependent sections keep only that workspace's
     // worktrees; without one everything passes.
     let in_scope = |wt: &str| ws.is_none() || kept.contains(wt);
+    // A queue row bound to no worktree cannot be attributed to the filtered
+    // workspace, so it is shown only in the unfiltered overview.
+    let queue_in_scope = |wt: Option<&str>| match wt {
+        Some(wt) => in_scope(wt),
+        None => ws.is_none(),
+    };
 
     let mut roster: BTreeMap<String, Vec<RosterView>> = BTreeMap::new();
     for r in inputs
@@ -239,7 +261,7 @@ pub fn assemble(inputs: OverviewInputs, req: &OverviewRequest, now: i64) -> Over
 
     let queue = |rows: Vec<QueueView>| -> Vec<QueueView> {
         rows.into_iter()
-            .filter(|q| q.worktree.as_deref().is_none_or(in_scope))
+            .filter(|q| queue_in_scope(q.worktree.as_deref()))
             .take(limit)
             .map(clip_queue)
             .collect()
@@ -294,7 +316,7 @@ pub fn assemble(inputs: OverviewInputs, req: &OverviewRequest, now: i64) -> Over
         pr_queue,
         ci_failing,
         approvals_pending,
-        notifications: inputs.notifications,
+        notifications,
         calendar_today,
         partial,
     }
@@ -366,6 +388,55 @@ mod tests {
         assert_eq!(reply.worktrees[0].worktree, "/b");
         assert_eq!(reply.roster["code"].len(), 1);
         assert_eq!(reply.roster["code"][0].worktree, "/b");
+    }
+
+    /// THE-3406: a workspace filter used to copy global notification totals
+    /// through and let worktree-less PR-queue rows from other repos leak in.
+    #[test]
+    fn workspace_filter_scopes_notifications_and_unbound_queue_rows() {
+        let pr = |id: &str, worktree: Option<&str>| QueueView {
+            id: id.into(),
+            worktree: worktree.map(Into::into),
+            branch: "b".into(),
+            status: "open".into(),
+            detail: None,
+            updated_at: 0,
+        };
+        let mut global = NotificationCounts {
+            unread: 7,
+            ..Default::default()
+        };
+        global.by_kind.insert("agent_attention".into(), 7);
+        let inputs = || OverviewInputs {
+            worktrees: vec![blocked("/a", "/r1"), blocked("/b", "/r2"), wt("/c", "/r2")],
+            pr_queue: vec![
+                pr("a#1", Some("/a")),
+                pr("b#2", Some("/b")),
+                pr("x#3", None),
+            ],
+            notifications: global.clone(),
+            ..Default::default()
+        };
+        let req = OverviewRequest {
+            workspace: Some("/r2".into()),
+            limit: None,
+        };
+        let reply = assemble(inputs(), &req, 0);
+        assert_eq!(reply.notifications.unread, 1);
+        assert_eq!(
+            reply
+                .notifications
+                .by_kind
+                .get(NotificationKind::AgentAttention.as_str()),
+            Some(&1)
+        );
+        let ids: Vec<&str> = reply.pr_queue.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(ids, ["b#2"]);
+
+        // Unfiltered, the host's global totals and every queue row pass.
+        let reply = assemble(inputs(), &OverviewRequest::default(), 0);
+        assert_eq!(reply.notifications, global);
+        assert_eq!(reply.pr_queue.len(), 3);
     }
 
     #[test]

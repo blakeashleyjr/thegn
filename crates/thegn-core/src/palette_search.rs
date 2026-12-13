@@ -114,8 +114,9 @@ impl Hit {
     }
 
     #[must_use]
+    /// A NaN frecency carries no usage signal, so it is stored as 0.0.
     pub fn with_frecency(mut self, value: f64) -> Self {
-        self.frecency = value;
+        self.frecency = if value.is_nan() { 0.0 } else { value };
         self
     }
 }
@@ -253,7 +254,7 @@ pub fn rank_action_indices(q: &Query, hits: &[Hit]) -> Vec<usize> {
         right
             .1
             .cmp(&left.1)
-            .then_with(|| right.2.partial_cmp(&left.2).unwrap_or(Ordering::Equal))
+            .then_with(|| right.2.total_cmp(&left.2))
     });
     ranked.into_iter().map(|(index, _, _)| index).collect()
 }
@@ -278,12 +279,7 @@ pub fn rank_main_palette_indices(q: &Query, hits: &[Hit]) -> Vec<usize> {
         right_strong_action
             .cmp(&left_strong_action)
             .then_with(|| right_score.cmp(left_score))
-            .then_with(|| {
-                right
-                    .frecency
-                    .partial_cmp(&left.frecency)
-                    .unwrap_or(Ordering::Equal)
-            })
+            .then_with(|| right.frecency.total_cmp(&left.frecency))
     });
     ranked.into_iter().map(|(index, _, _)| index).collect()
 }
@@ -306,12 +302,10 @@ fn sort_hits(hits: &mut [Hit]) {
 }
 
 fn compare_hits(left: &Hit, right: &Hit) -> Ordering {
-    right.score.cmp(&left.score).then_with(|| {
-        right
-            .frecency
-            .partial_cmp(&left.frecency)
-            .unwrap_or(Ordering::Equal)
-    })
+    right
+        .score
+        .cmp(&left.score)
+        .then_with(|| right.frecency.total_cmp(&left.frecency))
 }
 
 fn match_hit(query: &str, hit: &Hit) -> Option<ScoreClass> {
@@ -346,12 +340,15 @@ fn score_label(query: &str, label: &str) -> Option<ScoreClass> {
     if starts_with_smart_case(label, query) {
         return Some(ScoreClass::LabelPrefix);
     }
+    // Smart case is decided by the whole query, so "New pane" stays
+    // case-sensitive for every token, matching the other passes.
+    let sensitive = smart_case_sensitive(query);
     let tokens = query.split_whitespace().collect::<Vec<_>>();
     if !tokens.is_empty()
         && tokens.iter().all(|token| {
             label
                 .split(|c: char| !c.is_alphanumeric())
-                .any(|word| starts_with_smart_case(word, token))
+                .any(|word| starts_with_case(word, token, sensitive))
         })
     {
         return Some(ScoreClass::WordPrefix);
@@ -372,7 +369,11 @@ fn query_eq(query: &str, value: &str) -> bool {
 }
 
 fn starts_with_smart_case(value: &str, query: &str) -> bool {
-    if smart_case_sensitive(query) {
+    starts_with_case(value, query, smart_case_sensitive(query))
+}
+
+fn starts_with_case(value: &str, query: &str, sensitive: bool) -> bool {
+    if sensitive {
         value.starts_with(query)
     } else {
         value.to_lowercase().starts_with(&query.to_lowercase())
@@ -533,6 +534,58 @@ mod tests {
         ];
         let ranked = rank_action_indices(&Query::new("spl"), &hits);
         assert_eq!(hits[ranked[0]].key, "prefix");
+    }
+
+    /// THE-3406: an uppercase letter anywhere makes the whole query
+    /// case-sensitive, including the per-word pass.
+    #[test]
+    fn word_prefix_pass_uses_whole_query_smart_case() {
+        assert_eq!(score_label("New pane", "New Pane"), None);
+        assert_eq!(score_label("pane New", "New Pane"), None);
+        assert_eq!(
+            score_label("Pane New", "New Pane"),
+            Some(ScoreClass::WordPrefix)
+        );
+        assert_eq!(
+            score_label("pane new", "New Pane"),
+            Some(ScoreClass::WordPrefix)
+        );
+    }
+
+    /// THE-3406: NaN frecency must not make the hit order intransitive
+    /// (`sort_by` may panic on a non-total order).
+    #[test]
+    fn nan_frecency_keeps_a_total_order() {
+        assert_eq!(
+            Hit::new(Source::Actions, "k", "K")
+                .with_frecency(f64::NAN)
+                .frecency,
+            0.0
+        );
+        let mut hits = [1.0, f64::NAN, 0.0]
+            .into_iter()
+            .map(|frecency| {
+                let mut hit = Hit::new(Source::Actions, "k", "K");
+                hit.frecency = frecency;
+                hit.score = ScoreClass::Fuzzy;
+                hit
+            })
+            .collect::<Vec<_>>();
+        for a in &hits {
+            for b in &hits {
+                for c in &hits {
+                    let ab = compare_hits(a, b);
+                    let bc = compare_hits(b, c);
+                    if ab == bc && ab != Ordering::Equal {
+                        assert_eq!(compare_hits(a, c), ab);
+                    }
+                    if ab == Ordering::Equal && bc == Ordering::Equal {
+                        assert_eq!(compare_hits(a, c), Ordering::Equal);
+                    }
+                }
+            }
+        }
+        sort_hits(&mut hits);
     }
 
     #[test]

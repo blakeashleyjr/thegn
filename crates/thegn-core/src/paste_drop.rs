@@ -81,7 +81,9 @@ pub fn remote_dir_expr(dir: &str) -> String {
 
 /// The one-shot remote shell script fed to `GitLoc::sh_command` with the PNG
 /// bytes on stdin. It:
-/// 1. creates the confined drop dir (`mkdir -p` + `chmod 700`),
+/// 1. creates the confined drop dir (`mkdir -p` + `chmod 700`) and resolves it
+///    to an absolute path (`cd` + `pwd -P`), so a relative `remote_dir` is not
+///    left relative to the ssh login directory,
 /// 2. sweeps stale `img-*.png` files older than `keep_hours` (delete confined to
 ///    the dir, `maxdepth 1`, regular files only),
 /// 3. writes stdin to the generated-name file under `umask 077` (⇒ 0600), and
@@ -97,6 +99,7 @@ pub fn remote_drop_script(dir: &str, name: &str, keep_hours: u64) -> String {
     // `d=<expr>` resolves once; every later use is the quoted `"$d"`.
     format!(
         "d={dir_expr}; mkdir -p \"$d\" && chmod 700 \"$d\" && \
+         d=$(cd -- \"$d\" && pwd -P) && \
          find \"$d\" -maxdepth 1 -type f -name {glob_q} -mmin +{mins} -delete 2>/dev/null; \
          umask 077 && cat > \"$d\"/{name_q} && printf '%s\\n' \"$d\"/{name_q}"
     )
@@ -181,6 +184,38 @@ mod tests {
         // No literal `~` survives into the remote command (it would not expand
         // inside the quoted `$d`).
         assert!(!s.contains('~'));
+    }
+
+    /// THE-3406: a relative `remote_dir` used to print `paste/img-….png`,
+    /// relative to the ssh session's cwd; the pasted path must be absolute.
+    #[test]
+    fn remote_script_prints_an_absolute_path_for_a_relative_dir() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let home = tempfile::tempdir().unwrap();
+        let script = remote_drop_script("paste", "img-1-ab.png", 24);
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"png").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let printed = String::from_utf8(out.stdout).unwrap();
+        let printed = std::path::Path::new(printed.trim_end());
+        assert!(printed.is_absolute(), "{printed:?}");
+        let expected = home
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("paste")
+            .join("img-1-ab.png");
+        assert_eq!(printed, expected);
+        assert_eq!(std::fs::read(printed).unwrap(), b"png");
     }
 
     #[test]

@@ -35,7 +35,10 @@ Actions, Worktrees, Files, Terminal output, PRs and CI, Issues, Settings, Help,
 with all-mode caps of 6, 4, 4, 3, 3, 3, 3, and 2 rows respectively. Help SHALL
 be suppressed when an action or worktree has a word-prefix or better match.
 Terminal output and issue body matches SHALL require a literal smart-case
-substring.
+substring. Smart case SHALL be decided once for the whole query: an uppercase
+letter anywhere in it makes every match pass, including each word of the
+word-prefix pass, case-sensitive. Frecency SHALL be ordered totally, with a NaN
+frecency treated as 0.
 
 In mixed All results, Actions with exact, label-prefix, or word-prefix scores
 SHALL rank before non-action rows, with frecency breaking ties within a score
