@@ -6308,8 +6308,7 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         match raw.trim().parse::<u64>() {
             Ok(n) => Some(n),
             Err(_) => {
-                crate::config_diagnostics::supplied_error(key, "number");
-                config_warn(&format!("{key}: not a number ({raw:?}); ignoring"));
+                crate::config_diagnostics::warn_supplied(key, "number");
                 None
             }
         }
@@ -6318,8 +6317,7 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         match raw.trim().parse::<f64>() {
             Ok(n) if n.is_finite() => Some(n),
             _ => {
-                crate::config_diagnostics::supplied_error(key, "finite-number");
-                config_warn(&format!("{key}: not a finite number ({raw:?}); ignoring"));
+                crate::config_diagnostics::warn_supplied(key, "finite-number");
                 None
             }
         }
@@ -6329,9 +6327,8 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
     fn parse_enum_env<T>(raw: &str, key: &str, parse: fn(&str) -> Result<T, String>) -> Option<T> {
         match parse(raw) {
             Ok(v) => Some(v),
-            Err(e) => {
-                crate::config_diagnostics::supplied_error(key, "enum");
-                config_warn(&format!("{key}: {e}; ignoring"));
+            Err(_) => {
+                crate::config_diagnostics::warn_supplied(key, "enum");
                 None
             }
         }
@@ -6624,9 +6621,8 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
     if let Some(v) = env.get("THEGN_PREVIEW_PORTS") {
         match crate::config_preview::parse_ports_env(&v) {
             Ok(ports) => o.preview.ports = Some(ports),
-            Err(error) => {
-                crate::config_diagnostics::supplied_error("THEGN_PREVIEW_PORTS", "ports");
-                config_warn(&format!("THEGN_PREVIEW_PORTS: {error}; ignoring"));
+            Err(_) => {
+                crate::config_diagnostics::warn_supplied("THEGN_PREVIEW_PORTS", "ports");
             }
         }
     }
@@ -6775,9 +6771,8 @@ fn parse_bool(raw: &str, key: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
-        other => {
-            crate::config_diagnostics::supplied_error(key, "boolean");
-            config_warn(&format!("{key}: not a boolean ({other:?}); ignoring"));
+        _ => {
+            crate::config_diagnostics::warn_supplied(key, "boolean");
             None
         }
     }
@@ -6913,8 +6908,8 @@ impl Config {
                 }
                 continue;
             };
-            if let Err(e) = Self::apply_override_str(&mut cfg, key, val) {
-                config_warn(&format!("--set {key}={val} failed: {e}"));
+            if Self::apply_override_str(&mut cfg, key, val).is_err() {
+                crate::config_diagnostics::warn_supplied(key, "override");
             }
         }
         if update_check_env == Some(false) {

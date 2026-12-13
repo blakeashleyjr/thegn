@@ -77,7 +77,7 @@ pub(crate) fn retain_valid_env_durations(
                 && u128::from(value) > u128::from($max)
             {
                 errors.push(format!(
-                    "environment.{}: duration exceeds supported range (got {value}); override ignored",
+                    "environment.{}: duration exceeds supported range; override ignored",
                     $name
                 ));
                 $field = None;
@@ -90,7 +90,7 @@ pub(crate) fn retain_valid_env_durations(
                 && (!value.is_finite() || value < 0.0 || value > $max as f64)
             {
                 errors.push(format!(
-                    "environment.{}: duration exceeds supported range (got {value}); override ignored",
+                    "environment.{}: duration exceeds supported range; override ignored",
                     $name
                 ));
                 $field = None;
