@@ -127,18 +127,15 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn cast_file_is_owner_only() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("temporary recordings directory");
         let recorder = Recorder::create_in(dir.path(), 80, 24).expect("start recorder");
         let path = recorder.finish().expect("finalize recorder");
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(
-            mode & 0o077,
-            0,
-            "cast file mode {mode:o} is group/world accessible"
+        assert!(
+            crate::platform::is_owner_only(&path),
+            "cast file {} is group/world accessible",
+            path.display()
         );
     }
 
