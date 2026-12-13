@@ -145,6 +145,11 @@ pub(crate) async fn spawn_session(
             draft: Default::default(),
         },
     );
+    // Still under both registration locks, so idle-exit's fenced recheck
+    // (which takes the same locks) sees either this bump or the live entry.
+    service
+        .session_opens
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     drop(sessions);
     actor_tasks.retain(|task| !task.is_finished());
     let task = tokio::spawn(actor.run(pane_rx, msg_rx));

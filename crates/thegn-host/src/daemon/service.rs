@@ -284,6 +284,10 @@ pub(crate) struct DaemonService {
     pub shutdown_serial: tokio::sync::Mutex<()>,
     /// Once false, no new session may be admitted.
     pub accepting: std::sync::atomic::AtomicBool,
+    /// Bumped each time a session is admitted to `sessions` (under the
+    /// registration locks). Idle-exit compares it between samples, so a
+    /// session that opens and closes between two samples still counts as use.
+    pub session_opens: std::sync::atomic::AtomicU64,
     /// Recently-exited sessions, kept briefly so a supervisor that polls a
     /// moment late still gets the exit code and the final screen instead of a
     /// 404. Deliberately a *separate* map from `sessions`: the idle-exit check
@@ -6249,6 +6253,172 @@ mod tests {
         assert_eq!(tokio::time::Instant::now(), started);
         assert!(svc.sessions.lock().await.is_empty());
     }
+    /// THE-3423: a session that opens and closes between two idle-exit samples
+    /// is real use. Sampling only `sessions.len()` let the daemon exit at
+    /// t=40s here, right after that use; the open counter resets the window.
+    #[tokio::test(start_paused = true)]
+    async fn idle_exit_counts_a_session_that_opened_and_closed_between_samples() {
+        let (svc, _rx) = service(0);
+        let svc = Arc::new(svc);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let window = std::time::Duration::from_secs(30);
+        let janitor = tokio::spawn(super::super::idle_exit_loop(
+            Arc::clone(&svc),
+            shutdown.clone(),
+            window,
+        ));
+        // Samples at 10s and 20s: idle since 10s.
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        // A session admitted and gone again before the 30s sample.
+        svc.session_opens
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert!(
+            !shutdown.is_cancelled(),
+            "a short-lived session must reset the idle window"
+        );
+        assert!(svc.accepting.load(std::sync::atomic::Ordering::Acquire));
+        // Idle again from the 40s sample: the window ends at 70s.
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        assert!(shutdown.is_cancelled(), "idle-exit still fires afterwards");
+        assert!(!svc.accepting.load(std::sync::atomic::Ordering::Acquire));
+        janitor.await.expect("idle-exit loop ends after cancelling");
+    }
+
+    /// THE-3423: idle-exit rechecks under the admission locks before it
+    /// cancels. An open that registered after the sample keeps the daemon up;
+    /// once the gate closes, later opens are refused instead of being admitted
+    /// and then killed by `shutdown_sessions`.
+    #[tokio::test]
+    async fn idle_exit_fence_yields_to_a_racing_open_and_closes_admission() {
+        let (svc, _rx) = service(0);
+        let order = std::sync::atomic::Ordering::Acquire;
+
+        let sampled = svc.session_opens.load(order);
+        svc.session_opens
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        assert!(!super::super::close_admission_if_idle(&svc, sampled).await);
+        assert!(
+            svc.accepting.load(order),
+            "a racing open keeps admission open"
+        );
+
+        let (msg_tx, _msg_rx) = mpsc::channel(1);
+        svc.sessions
+            .lock()
+            .await
+            .insert("live".into(), shutdown_test_entry(msg_tx));
+        let sampled = svc.session_opens.load(order);
+        assert!(!super::super::close_admission_if_idle(&svc, sampled).await);
+        assert!(
+            svc.accepting.load(order),
+            "a live session keeps admission open"
+        );
+
+        svc.sessions.lock().await.remove("live");
+        assert!(super::super::close_admission_if_idle(&svc, sampled).await);
+        assert!(
+            !svc.accepting.load(order),
+            "idle-exit closes the gate before it cancels"
+        );
+    }
+
+    /// THE-3423: the lease pass waits for the DB mutex on the blocking pool.
+    /// On a single-worker runtime, a pass that locked it inline parked the
+    /// only worker until the holder let go, so nothing else could run.
+    #[test]
+    fn lease_pass_waits_for_the_db_off_the_async_worker() {
+        let (svc, _rx) = service(0);
+        let svc = Arc::new(svc);
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = {
+            let db = Arc::clone(&svc.db);
+            let released = Arc::clone(&released);
+            std::thread::spawn(move || {
+                let guard = db.lock().expect("db lock");
+                held_tx.send(()).expect("signal held");
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                released.store(true, std::sync::atomic::Ordering::Release);
+                drop(guard);
+            })
+        };
+        held_rx.recv().expect("holder took the db lock");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let worker_stayed_free = runtime.block_on(async {
+            let (_idle_tx, idle_rx) = mpsc::unbounded_channel();
+            let lease = tokio::spawn(super::super::lease_loop(Arc::clone(&svc), idle_rx));
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            let free = !released.load(std::sync::atomic::Ordering::Acquire);
+            lease.abort();
+            free
+        });
+        holder.join().expect("holder thread");
+        runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+        assert!(
+            worker_stayed_free,
+            "the lease pass blocked the async worker on the DB mutex"
+        );
+    }
+
+    /// THE-3423: a startup error after the registry row is written (e.g.
+    /// `thegn serve --bind` on a port in use) still retires the row, its
+    /// leases and the socket file instead of leaving a dead endpoint
+    /// discoverable until the heartbeat TTL.
+    #[tokio::test]
+    async fn daemon_teardown_runs_when_post_bind_startup_fails() {
+        use thegn_core::store::ControlStore as _;
+        let (svc, _rx) = service(0);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("control.sock");
+        std::fs::write(&sock, b"").expect("socket stand-in");
+        {
+            let db = svc.db.lock().expect("db lock");
+            db.put_daemon(&thegn_core::store::DaemonRow {
+                daemon_id: svc.daemon_id.clone(),
+                pid: i64::from(std::process::id()),
+                scope: "v1-scope-a".into(),
+                endpoint: sock.display().to_string(),
+                tcp_addr: None,
+                control_origin: None,
+                hostname: "build-host-1".into(),
+                version: "test".into(),
+                started_at: now_ms(),
+                heartbeat_at: now_ms(),
+            })
+            .expect("daemon row");
+            db.put_lease("s1", &svc.daemon_id, None, "relay", None, now_ms())
+                .expect("lease row");
+        }
+
+        let result = super::super::with_daemon_teardown(
+            async { Err(anyhow::anyhow!("bind 127.0.0.1:7777: address in use")) },
+            &svc,
+            &sock,
+        )
+        .await;
+
+        let error = result.expect_err("the startup error is returned");
+        assert!(format!("{error:#}").contains("address in use"));
+        let db = svc.db.lock().expect("db lock");
+        assert!(
+            db.daemons()
+                .expect("daemons")
+                .iter()
+                .all(|row| row.daemon_id != svc.daemon_id),
+            "registry row retired"
+        );
+        assert!(db.leases(&svc.daemon_id).expect("leases").is_empty());
+        assert!(!sock.exists(), "socket file removed");
+        assert!(!svc.accepting.load(std::sync::atomic::Ordering::Acquire));
+    }
+
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_clears_a_live_entry_left_by_an_exited_actor() {
@@ -8228,6 +8398,7 @@ mod tests {
             layout_owners: Arc::new(Mutex::new(HashMap::new())),
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             shutdown_serial: tokio::sync::Mutex::new(()),
+            session_opens: std::sync::atomic::AtomicU64::new(0),
             accepting: std::sync::atomic::AtomicBool::new(true),
             tombs: Arc::new(tokio::sync::Mutex::new(Graveyard::new(
                 super::super::tombstone::MAX_TOMBSTONES,
