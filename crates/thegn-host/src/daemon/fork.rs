@@ -36,7 +36,75 @@ pub(crate) struct SpawnRequest {
     pub program: String,
     pub recipe: Option<DaemonRecipe>,
     pub forked_from: Option<String>,
-    pub handoff: Option<PathBuf>,
+    pub handoff: Option<HandoffOwner>,
+}
+
+struct HandoffCleanupState {
+    cancelled: bool,
+    transferred: bool,
+    path: Option<PathBuf>,
+}
+
+/// Owns a handoff until the session actor has been started. Cleanup runs on
+/// Tokio's blocking pool, including when the request future is cancelled.
+pub(crate) struct HandoffOwner {
+    state: Arc<Mutex<HandoffCleanupState>>,
+}
+
+impl HandoffOwner {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(HandoffCleanupState {
+                cancelled: false,
+                transferred: false,
+                path: None,
+            })),
+        }
+    }
+
+    fn publish(state: &Arc<Mutex<HandoffCleanupState>>, path: PathBuf) -> bool {
+        let mut state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.path = Some(path.clone());
+        if state.cancelled {
+            let _ = std::fs::remove_file(path);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn path(&self) -> Option<PathBuf> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .path
+            .clone()
+    }
+
+    fn transfer(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .transferred = true;
+    }
+}
+
+impl Drop for HandoffOwner {
+    fn drop(&mut self) {
+        let path = {
+            let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.transferred {
+                return;
+            }
+            state.cancelled = true;
+            state.path.clone()
+        };
+        if let Some(path) = path {
+            let _cleanup = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_file(path);
+            });
+        }
+    }
 }
 
 pub(crate) async fn spawn_session(
@@ -44,11 +112,9 @@ pub(crate) async fn spawn_session(
     request: SpawnRequest,
 ) -> ControlResult<SessionInfo> {
     if !service.accepting.load(std::sync::atomic::Ordering::Acquire) {
-        cleanup_handoff(request.handoff.as_deref());
         return Err(ControlError::Conflict("daemon is shutting down".into()));
     }
     if request.argv.is_empty() {
-        cleanup_handoff(request.handoff.as_deref());
         return Err(ControlError::Conflict("empty argv".into()));
     }
     let (pane_tx, pane_rx) = mpsc::channel(256);
@@ -64,10 +130,7 @@ pub(crate) async fn spawn_session(
         None,
         None,
     )
-    .map_err(|error| {
-        cleanup_handoff(request.handoff.as_deref());
-        ControlError::Internal(error)
-    })?;
+    .map_err(ControlError::Internal)?;
     let meta = SessionMeta {
         id: request.id.clone(),
         worktree: request.worktree.clone(),
@@ -101,7 +164,7 @@ pub(crate) async fn spawn_session(
         service.tombs.clone(),
         service.db.clone(),
         service.config.clone(),
-        request.handoff,
+        request.handoff.as_ref().and_then(HandoffOwner::path),
         service.daemon_id.clone(),
     );
     let info = {
@@ -150,6 +213,9 @@ pub(crate) async fn spawn_session(
     let task = tokio::spawn(actor.run(pane_rx, msg_rx));
     actor_tasks.push(task);
     drop(actor_tasks);
+    if let Some(handoff) = &request.handoff {
+        handoff.transfer();
+    }
     service.emit(EventFrame::Sessions);
     Ok(info)
 }
@@ -160,6 +226,14 @@ pub(crate) async fn spawn_session(
 pub(crate) fn run<'a>(
     service: &'a DaemonService,
     spec: ForkSpec,
+) -> BoxFuture<'a, ControlResult<SessionInfo>> {
+    run_with_writer(service, spec, selected_handoff_writer())
+}
+
+fn run_with_writer<'a>(
+    service: &'a DaemonService,
+    spec: ForkSpec,
+    write_handoff: fn(&str, &str) -> Result<PathBuf>,
 ) -> BoxFuture<'a, ControlResult<SessionInfo>> {
     Box::pin(async move {
         if let Some(agent) = spec.agent.as_deref() {
@@ -338,13 +412,17 @@ pub(crate) fn run<'a>(
         // Resolve the complete launch before creating a handoff file. If a
         // fresh-config/provider lookup rejects a native fork, no orphaned
         // context file should remain in the state directory.
-        let handoff = match history.as_deref().filter(|text| !text.is_empty()) {
-            Some(text) => Some(write_handoff(&child_id, text).map_err(ControlError::Internal)?),
+        let handoff = match history.filter(|text| !text.is_empty()) {
+            Some(text) => Some(
+                persist_handoff(child_id.clone(), text, write_handoff)
+                    .await
+                    .map_err(ControlError::Internal)?,
+            ),
             None => None,
         };
         let handoff_s = handoff
             .as_ref()
-            .map(|path| path.to_string_lossy().into_owned());
+            .map(|(path, _owner)| path.to_string_lossy().into_owned());
         let env = thegn_core::session_fork::compose_identity_env(
             &env,
             &child_id,
@@ -365,7 +443,7 @@ pub(crate) fn run<'a>(
                 program,
                 recipe: Some(recipe),
                 forked_from: Some(plan.lineage().to_string()),
-                handoff,
+                handoff: handoff.map(|(_path, owner)| owner),
             },
         )
         .await?;
@@ -391,14 +469,38 @@ pub(crate) fn run<'a>(
             &plan,
             super::now_ms() / 1000,
         );
-        let _ = service
+        let persisted = service
             .with_db(move |db| {
                 use thegn_core::store::SessionForkStore;
                 db.put_session_fork(&record)
             })
             .await;
+        report_fork_record(&child_id, persisted);
         Ok(info)
     })
+}
+
+#[cfg(test)]
+static TEST_HANDOFF_WRITER: Mutex<Option<fn(&str, &str) -> Result<PathBuf>>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_handoff_writer(writer: Option<fn(&str, &str) -> Result<PathBuf>>) {
+    *TEST_HANDOFF_WRITER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = writer;
+}
+
+#[cfg(test)]
+fn selected_handoff_writer() -> fn(&str, &str) -> Result<PathBuf> {
+    TEST_HANDOFF_WRITER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or(write_handoff)
+}
+
+#[cfg(not(test))]
+fn selected_handoff_writer() -> fn(&str, &str) -> Result<PathBuf> {
+    write_handoff
 }
 
 /// Convert a live entry into the pure core source. The entry may be a test or
@@ -464,6 +566,46 @@ pub(crate) fn write_handoff(child_id: &str, text: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Run a handoff writer on the blocking pool. `write_handoff` creates the
+/// state directory, chmods it and writes up to the history bound — on a slow
+/// or networked state dir that would stall a daemon runtime worker if run
+/// inline in the async `sessions.fork` handler.
+async fn persist_handoff(
+    child_id: String,
+    text: String,
+    write: fn(&str, &str) -> Result<PathBuf>,
+) -> Result<(PathBuf, HandoffOwner)> {
+    let owner = HandoffOwner::new();
+    let writer_state = owner.state.clone();
+    let path = tokio::task::spawn_blocking(move || {
+        let path = write(&child_id, &text)?;
+        if HandoffOwner::publish(&writer_state, path.clone()) {
+            anyhow::bail!("fork handoff request was cancelled after writing");
+        }
+        Ok(path)
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("fork handoff task join: {error}"))??;
+    Ok((path, owner))
+}
+
+/// Log a failed lineage write: the fork itself already succeeded, so the
+/// error must not fail the request, but losing the record silently would
+/// leave `forked_from` history with no trace of why.
+fn report_fork_record(child_id: &str, result: ControlResult<()>) {
+    if let Err(error) = result {
+        let cause = match &error {
+            ControlError::Internal(internal) => internal
+                .chain()
+                .last()
+                .map(std::string::ToString::to_string)
+                .unwrap_or_else(|| internal.to_string()),
+            other => other.to_string(),
+        };
+        tracing::warn!(target: "thegn::daemon", "fork lineage for {child_id} failed: {cause}");
+    }
+}
+
 /// Best-effort lifecycle cleanup when the child exits.
 pub(crate) fn cleanup_handoff(path: Option<&std::path::Path>) {
     if let Some(path) = path {
@@ -490,7 +632,9 @@ pub(crate) fn agent_recipe(
 
 #[cfg(test)]
 mod tests {
-    use super::{cleanup_handoff, handoff_path, source_geometry, write_handoff};
+    use super::{
+        cleanup_handoff, handoff_path, persist_handoff, source_geometry, write_handoff,
+    };
     use crate::daemon::session::LiveMeta;
 
     #[test]
@@ -543,5 +687,37 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(source_geometry(&live), (41, 137));
+    }
+    /// THE-3410: the handoff write runs off the async runtime. On a
+    /// current-thread runtime an inline blocking write would starve the only
+    /// worker, so a task it waits on could never run; on the blocking pool the
+    /// task runs and the writer finishes.
+    #[test]
+    fn handoff_write_runs_off_the_async_runtime() {
+        use std::sync::Mutex;
+        static READY: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
+        fn writer(_child: &str, _text: &str) -> anyhow::Result<std::path::PathBuf> {
+            let ready = READY.lock().unwrap().take().expect("receiver");
+            ready
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|_| anyhow::anyhow!("handoff write blocked the runtime worker"))?;
+            Ok(std::path::PathBuf::from("handoff.txt"))
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        *READY.lock().unwrap() = Some(rx);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let (path, _owner) = runtime.block_on(async move {
+            tokio::spawn(async move {
+                let _ = tx.send(());
+            });
+            persist_handoff("child".into(), "context".into(), writer).await
+        });
+        assert_eq!(
+            path.expect("handoff written").0,
+            std::path::PathBuf::from("handoff.txt")
+        );
     }
 }

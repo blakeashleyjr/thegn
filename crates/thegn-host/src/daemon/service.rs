@@ -5604,6 +5604,73 @@ fn redact_session_search_line(line: &str) -> String {
 mod tests {
     use super::*;
 
+    const FORK_WRITER_MARKER: &str = "the-3410-controlled-handoff";
+
+    struct ForkWriterGate {
+        started: tokio::sync::oneshot::Sender<std::path::PathBuf>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    static FORK_WRITER_GATE: std::sync::Mutex<Option<ForkWriterGate>> =
+        std::sync::Mutex::new(None);
+    static FORK_WRITER_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
+    fn controlled_fork_handoff(child: &str, text: &str) -> anyhow::Result<std::path::PathBuf> {
+        let path = super::super::fork::write_handoff(child, text)?;
+        if !text.contains(FORK_WRITER_MARKER) {
+            return Ok(path);
+        }
+        let gate = FORK_WRITER_GATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing controlled fork writer gate"))?;
+        gate.started
+            .send(path.clone())
+            .map_err(|_| anyhow::anyhow!("fork writer test stopped waiting"))?;
+        gate.release
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|error| anyhow::anyhow!("fork writer was not released: {error}"))?;
+        Ok(path)
+    }
+
+    struct ResetForkWriter;
+
+    impl Drop for ResetForkWriter {
+        fn drop(&mut self) {
+            super::super::fork::set_test_handoff_writer(None);
+        }
+    }
+
+    async fn open_fork_history_source(service: &DaemonService) -> SessionInfo {
+        let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
+        let source = service
+            .open(OpenSpec {
+                argv: vec![
+                    sh,
+                    "-c".into(),
+                    format!("printf '{FORK_WRITER_MARKER}\\n'; while :; do sleep 1; done"),
+                ],
+                ..Default::default()
+            })
+            .await
+            .expect("open fork history source");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let EventFrame::PaneSnapshot { bytes, .. } = service
+                .snapshot(&source.id)
+                .await
+                .expect("source snapshot")
+                && String::from_utf8_lossy(&bytes).contains(FORK_WRITER_MARKER)
+            {
+                return source;
+            }
+            assert!(std::time::Instant::now() < deadline, "source history arrived");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     #[test]
     fn stale_initial_layout_update_is_rejected_before_snapshot_creation() {
         let stale_epoch = LayoutUpdate {
@@ -12408,6 +12475,184 @@ mod tests {
         assert!(dead.to_string().contains("sessions.open"));
         // `EnvVarGuard` restores the caller's state root after all daemon work
         // has stopped, so this test never touches the normal profile.
+    }
+
+    /// A rejected lineage insert must leave the fork successful while the
+    /// daemon warning includes the real SQLite cause and child id.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn fork_lineage_database_failure_is_logged_without_failing_fork() {
+        use std::io::{self, Write};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let _state = crate::testenv::IsolatedState::new();
+        let (service, _events) = service(0);
+        let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
+        let source = service
+            .open(OpenSpec {
+                argv: vec![sh, "-c".into(), "while :; do sleep 1; done".into()],
+                ..Default::default()
+            })
+            .await
+            .expect("open source");
+        service
+            .db
+            .lock()
+            .unwrap()
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER reject_session_fork BEFORE INSERT ON session_forks \
+                 BEGIN SELECT RAISE(ABORT, 'injected lineage database cause'); END;",
+            )
+            .expect("install lineage failure trigger");
+
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let child = ControlApi::fork(
+            &service,
+            ForkSpec {
+                session: source.id.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("lineage failure does not fail an otherwise successful fork");
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).expect("UTF-8 log");
+        assert!(log.contains("WARN"), "log: {log}");
+        assert!(log.contains(&child.id), "log: {log}");
+        assert!(log.contains("injected lineage database cause"), "log: {log}");
+        assert!(!log.contains("the daemon could not complete the request"));
+        service.kill(&child.id).await.expect("kill child");
+        service.kill(&source.id).await.expect("kill source");
+    }
+
+    /// A blocked handoff writer must not prevent a sibling task from running
+    /// on the same current-thread runtime while the fork request is pending.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn fork_request_schedules_handoff_off_current_thread_runtime() {
+        let _test_lock = FORK_WRITER_TEST_LOCK.lock().await;
+        let _state = crate::testenv::IsolatedState::new();
+        let (service, _events) = service(0);
+        let service = Arc::new(service);
+        let source = open_fork_history_source(&service).await;
+        let source_id = source.id.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *FORK_WRITER_GATE.lock().unwrap() = Some(ForkWriterGate {
+            started: started_tx,
+            release: release_rx,
+        });
+        super::super::fork::set_test_handoff_writer(Some(controlled_fork_handoff));
+        let _reset_writer = ResetForkWriter;
+
+        let fork_service = Arc::clone(&service);
+        let fork = tokio::spawn(async move {
+            ControlApi::fork(
+                fork_service.as_ref(),
+                ForkSpec {
+                    session: source_id,
+                    scrollback: true,
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+        let path = tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+            .await
+            .expect("handoff writer started")
+            .expect("writer returned its path");
+        let (progress_tx, progress_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _sent = progress_tx.send(());
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), progress_rx)
+            .await
+            .expect("sibling task ran while writer was blocked")
+            .expect("progress signal");
+        release_tx.send(()).expect("release blocked handoff writer");
+        let child = fork.await.expect("fork task joined").expect("fork succeeded");
+        assert!(path.exists(), "child actor owns the handoff after fork succeeds");
+        service.kill(&child.id).await.expect("kill child");
+        let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while path.exists() {
+            assert!(
+                std::time::Instant::now() < cleanup_deadline,
+                "child actor cleaned its handoff"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        service.kill(&source.id).await.expect("kill source");
+    }
+
+    /// Cancelling a fork after its blocking writer starts leaves cleanup with
+    /// the writer until it finishes, then removes the unowned handoff file.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_fork_cleans_handoff_after_writer_finishes() {
+        let _test_lock = FORK_WRITER_TEST_LOCK.lock().await;
+        let _state = crate::testenv::IsolatedState::new();
+        let (service, _events) = service(0);
+        let service = Arc::new(service);
+        let source = open_fork_history_source(&service).await;
+        let source_id = source.id.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *FORK_WRITER_GATE.lock().unwrap() = Some(ForkWriterGate {
+            started: started_tx,
+            release: release_rx,
+        });
+        super::super::fork::set_test_handoff_writer(Some(controlled_fork_handoff));
+        let _reset_writer = ResetForkWriter;
+
+        let fork_service = Arc::clone(&service);
+        let fork = tokio::spawn(async move {
+            ControlApi::fork(
+                fork_service.as_ref(),
+                ForkSpec {
+                    session: source_id,
+                    scrollback: true,
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+        let path = tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+            .await
+            .expect("handoff writer started")
+            .expect("writer returned its path");
+        fork.abort();
+        assert!(fork.await.expect_err("fork task is cancelled").is_cancelled());
+        release_tx.send(()).expect("release blocked handoff writer");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while path.exists() {
+            assert!(std::time::Instant::now() < deadline, "orphan handoff was removed");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        service.kill(&source.id).await.expect("kill source");
     }
 
     /// A daemon keeps its boot config as a fallback, but an agent open uses the

@@ -787,6 +787,22 @@ pub(crate) struct DaemonSource {
     pub attached_once: HistoryOnce,
     /// Shared with the pane's lazy source so gap streaks survive relay reconnects.
     pub gap_tracker: GapTracker,
+    /// The pane's attach client id (see [`pane_client_id`]).
+    pub client_id: String,
+}
+
+/// A fresh attach client id for one pane: `compositor-<pid>-<n>`.
+///
+/// The daemon keys a session's subscribers by client id — an attach replaces
+/// any subscriber with the same id and a detach drops all of them — so two
+/// panes in one compositor attached to the same session (a pane re-materialised
+/// while its predecessor is still closing, or a restored layout) must not share
+/// one, or each evicts the other's stream. The id is stable for the pane's
+/// lifetime, so that pane's own reconnects still replace its stale subscriber.
+pub(crate) fn pane_client_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("compositor-{}-{n}", std::process::id())
 }
 
 /// Whether THIS PANE has already been fed a session's screen.
@@ -939,10 +955,9 @@ impl DaemonSource {
         rows: u16,
         include_history: bool,
     ) -> Result<ExecSession> {
-        let client_id = format!("compositor-{}", std::process::id());
         let stream = self
             .client
-            .attach_opts(session, &client_id, rows, cols, false, include_history)
+            .attach_opts(session, &self.client_id, rows, cols, false, include_history)
             .await?;
         Ok(adapt(session.to_string(), stream, self.gap_tracker.clone()))
     }
@@ -1227,6 +1242,9 @@ pub(crate) struct LazyDaemonSource {
     /// absence check must not discover/start a different daemon with an empty
     /// roster and mistake that for proof that the original shell disappeared.
     pub last_client: std::sync::Mutex<Option<ControlClient>>,
+    /// This pane's attach client id, from [`pane_client_id`]. One source is
+    /// built per pane, so every pane gets its own subscriber slot.
+    pub client_id: String,
 }
 
 impl LazyDaemonSource {
@@ -1265,6 +1283,7 @@ impl LazyDaemonSource {
                 Duration::from_secs(self.cfg.stream_gap_window_secs),
                 std::sync::Arc::clone(&self.gap_streak),
             ),
+            client_id: self.client_id.clone(),
         })
     }
 
@@ -1283,6 +1302,7 @@ impl LazyDaemonSource {
                 Duration::from_secs(self.cfg.stream_gap_window_secs),
                 std::sync::Arc::clone(&self.gap_streak),
             ),
+            client_id: self.client_id.clone(),
         })
     }
 }
@@ -2413,6 +2433,7 @@ mod tests {
                         token: "fixture".into(),
                     },
                 ))),
+                client_id: pane_client_id(),
             };
             // No health endpoint exists. This must use the recorded client,
             // never discovery/ensure_daemon (or the user's configured socket).
@@ -2426,6 +2447,7 @@ mod tests {
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
+            client_id: pane_client_id(),
         };
         assert!(source.session_absent("live").await.is_err());
     }
@@ -2479,6 +2501,7 @@ mod tests {
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
+            client_id: pane_client_id(),
         };
 
         // An absence check only consults the endpoint pinned by the pane's first
@@ -2491,5 +2514,61 @@ mod tests {
             "the selected remote route did not create a local socket"
         );
         server.abort();
+    }
+    /// THE-3410: two panes in one compositor attached to the same daemon
+    /// session must present distinct client ids (the daemon replaces a
+    /// subscriber with the same id and a detach drops all of them), while one
+    /// pane's reconnects keep its own id so they replace its stale subscriber.
+    #[tokio::test]
+    async fn panes_attach_with_distinct_stable_client_ids() {
+        use axum::{Router, extract::RawQuery, http::StatusCode, routing::get};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = seen.clone();
+        let app = Router::new().route(
+            "/v1/sessions/{session}/attach",
+            get(move |RawQuery(query): RawQuery| {
+                let record = record.clone();
+                async move {
+                    let id = query
+                        .unwrap_or_default()
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("client_id=").map(str::to_owned))
+                        .unwrap_or_default();
+                    record.lock().unwrap().push(id);
+                    StatusCode::NOT_FOUND
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let pane = || LazyDaemonSource {
+            cfg: DaemonConfig::default(),
+            control_addr: None,
+            worktree: None,
+            attached_once: Default::default(),
+            gap_streak: Default::default(),
+            last_client: std::sync::Mutex::new(Some(ControlClient::new(ControlAddr::HttpOrigin {
+                origin: format!("http://{address}"),
+                token: "fixture".into(),
+            }))),
+            client_id: pane_client_id(),
+        };
+        let (first, second) = (pane(), pane());
+        // The fixture refuses the upgrade; only the requested id matters.
+        let _ = first.attach("shared", 80, 24).await;
+        let _ = second.attach("shared", 80, 24).await;
+        let _ = first.attach("shared", 80, 24).await;
+        server.abort();
+
+        let ids = seen.lock().unwrap().clone();
+        assert_eq!(ids.len(), 3, "every attach reached the daemon: {ids:?}");
+        assert!(
+            ids.iter().all(|id| id.starts_with("compositor-")),
+            "{ids:?}"
+        );
+        assert_ne!(ids[0], ids[1], "two panes shared one attach client id");
+        assert_eq!(ids[0], ids[2], "a pane's reconnect changed its client id");
     }
 }
