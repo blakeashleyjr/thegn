@@ -146,6 +146,10 @@ const RECORD_LIMIT: u64 = 256 * 1024;
 
 const BINDING_FILE: &str = "binding.json";
 const RESERVE_LOCK: &str = ".reserve.lock";
+/// How long a plain ledger write waits for the ledger lock.
+const LEDGER_LOCK_WAIT: Duration = Duration::from_secs(5);
+/// How often a waiting ledger write retries the lock.
+const LEDGER_LOCK_POLL: Duration = Duration::from_millis(5);
 /// Directory beside the per-project ledgers holding one claim per sprite.
 const SPRITE_REGISTRY: &str = ".sprite-bindings";
 
@@ -1116,11 +1120,22 @@ impl AttemptStore {
             .saturating_add(1))
     }
 
-    /// Publish a record atomically (tmp + fsync + rename).
+    /// Publish a record atomically (tmp + fsync + rename), under the ledger
+    /// lock. The lock is waited for, briefly and boundedly
+    /// (`LEDGER_LOCK_WAIT`), rather than tried once: the owning run's writes
+    /// must serialize with a recovery's compare-and-swap
+    /// ([`mark_if_unchanged`](Self::mark_if_unchanged)), and a moment of
+    /// contention must not turn into a lost write.
     pub fn mark(&self, record: &AttemptRecord) -> Result<()> {
         let root = self
             .open(true)?
             .context("sprites job ledger: the ledger root vanished")?;
+        let _lock = lock_ledger_waiting(&root, LEDGER_LOCK_WAIT)?;
+        self.write_record(&root, record)
+    }
+
+    /// The atomic publish itself. The caller holds the ledger lock.
+    fn write_record(&self, root: &PrivateDir, record: &AttemptRecord) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(record).context("sprites job ledger: encode")?;
         root.write_owner_only_atomic(&attempt_file(record.attempt), &bytes)
             .with_context(|| {
@@ -1158,7 +1173,7 @@ impl AttemptStore {
         }
         let refreshed = lease.refreshed(now_ms);
         current.lease = Some(refreshed.clone());
-        self.mark(&current)?;
+        self.write_record(&root, &current)?;
         record.lease = Some(refreshed);
         Ok(true)
     }
@@ -1180,16 +1195,20 @@ impl AttemptStore {
         if current.as_ref() != Some(expected) {
             return Ok(false);
         }
-        self.mark(record)?;
+        self.write_record(&root, record)?;
         Ok(true)
     }
 
     /// Confirm the owned command tree of a cancelled or indeterminate attempt is
-    /// gone. Idempotent; a record that is not pending is left alone.
+    /// gone. Idempotent; a record that is not pending is left alone. The read
+    /// and the write happen under the ledger lock, so a concurrent writer's
+    /// fields (a settle's `checkout_removed`) are never overwritten with a stale
+    /// copy.
     pub fn mark_cleaned(&self, attempt: u64) -> Result<bool> {
         let Some(root) = self.open(false)? else {
             return Ok(false);
         };
+        let _lock = lock_ledger_waiting(&root, LEDGER_LOCK_WAIT)?;
         let Some(mut record) = self.read_record::<AttemptRecord>(&root, &attempt_file(attempt))?
         else {
             return Ok(false);
@@ -1198,7 +1217,7 @@ impl AttemptStore {
             return Ok(false);
         }
         record.cleanup = Cleanup::Done;
-        self.mark(&record)?;
+        self.write_record(&root, &record)?;
         Ok(true)
     }
 
@@ -1355,7 +1374,7 @@ impl AttemptStore {
             error: None,
             lease: None,
         };
-        store_error(self.mark(&record))?;
+        store_error(self.write_record(&root, &record))?;
         Ok(record)
     }
 
@@ -1448,6 +1467,34 @@ fn lock_ledger(root: &PrivateDir) -> Result<std::fs::File> {
         }
         Err(std::fs::TryLockError::Error(error)) => {
             Err(error).context("sprites job ledger: cannot take the ledger lock")
+        }
+    }
+}
+
+/// Take the ledger lock, waiting up to `wait` for a holder to finish. Every
+/// holder does a few small file reads and one atomic write, so a short wait
+/// covers honest contention; a holder that never lets go is still an error,
+/// never an unbounded block. Runs only on blocking threads.
+fn lock_ledger_waiting(root: &PrivateDir, wait: Duration) -> Result<std::fs::File> {
+    let file = root
+        .open_or_create_regular_nofollow(RESERVE_LOCK)
+        .context("sprites job ledger: cannot open the ledger lock")?;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    bail!(
+                        "sprites job ledger: the ledger lock stayed busy for {}ms",
+                        wait.as_millis()
+                    );
+                }
+                std::thread::sleep(LEDGER_LOCK_POLL);
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).context("sprites job ledger: cannot take the ledger lock");
+            }
         }
     }
 }
@@ -1550,7 +1597,12 @@ pub struct AttemptReceipt {
     pub cleanup: Cleanup,
     pub checkout_removed: bool,
     pub outputs: BTreeMap<String, String>,
+    /// Declared outputs the provider answered 404 for: the build did not
+    /// produce them.
     pub outputs_missing: Vec<String>,
+    /// Declared outputs that could not be read for any other reason (a 5xx, a
+    /// timeout), keyed by path with the read error. Their presence is unknown.
+    pub outputs_unreadable: BTreeMap<String, String>,
     pub outputs_fenced: bool,
     pub files_transferred: usize,
     pub bytes_transferred: u64,
@@ -1563,6 +1615,20 @@ pub struct AttemptReceipt {
     pub elapsed_ms: u64,
     pub cost_micros: Option<u64>,
     pub cost_basis: String,
+}
+
+/// The declared outputs after a proven exit, split by what the reads showed.
+#[derive(Debug, Default)]
+struct HashedOutputs {
+    outputs: BTreeMap<String, String>,
+    missing: Vec<String>,
+    unreadable: BTreeMap<String, String>,
+}
+
+/// True when a provider read failed because the file (or sprite) is absent:
+/// the HTTP 404 the fs API answers, as the provider error renders it.
+fn is_not_found(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("(404 Not Found)")
 }
 
 /// A bounded byte tail: the last `cap` bytes of a stream plus the total seen.
@@ -2026,7 +2092,8 @@ impl SpritesSelectedRunner {
     }
 
     /// Publish a record on a blocking thread (the ledger does synchronous file
-    /// I/O with fsync and rename).
+    /// I/O with fsync and rename). [`AttemptStore::mark`] takes the ledger lock,
+    /// so the owner's writes serialize with a recovery's compare-and-swap.
     async fn persist(&self, record: &AttemptRecord) -> Result<()> {
         let store = self.store.clone();
         let record = record.clone();
@@ -2683,9 +2750,11 @@ impl SpritesSelectedRunner {
 
     /// Read and hash the declared outputs. Only ever called for an attempt that
     /// proved a terminal exit: a late writer must not be mistaken for a build.
-    async fn hash_outputs(&self, checkout: &str) -> (BTreeMap<String, String>, Vec<String>) {
-        let mut outputs = BTreeMap::new();
-        let mut missing = Vec::new();
+    /// Only a provider 404 counts as missing; any other read failure is retried
+    /// once and then reported as unreadable, with its error, so a transient
+    /// provider fault is never mistaken for a build that produced nothing.
+    async fn hash_outputs(&self, checkout: &str) -> HashedOutputs {
+        let mut hashed = HashedOutputs::default();
         let cache = self.binding.cache(&self.options.checkout_root);
         for path in &self.options.outputs {
             // `CARGO_TARGET_DIR` is the project cache's `target`, so a declared
@@ -2695,14 +2764,29 @@ impl SpritesSelectedRunner {
             } else {
                 join_remote(checkout, path)
             };
-            match self.provider.read(self.binding.sprite(), &remote).await {
+            let mut read = self.provider.read(self.binding.sprite(), &remote).await;
+            if matches!(&read, Err(error) if !is_not_found(error)) {
+                read = self.provider.read(self.binding.sprite(), &remote).await;
+            }
+            match read {
                 Ok(bytes) => {
-                    outputs.insert(path.clone(), hex(Sha256::digest(&bytes)));
+                    hashed
+                        .outputs
+                        .insert(path.clone(), hex(Sha256::digest(&bytes)));
                 }
-                Err(_) => missing.push(path.clone()),
+                Err(error) if is_not_found(&error) => hashed.missing.push(path.clone()),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "thegn::sprites::job",
+                        error = %format!("{error:#}"),
+                        output = %path,
+                        "cannot read a declared output"
+                    );
+                    hashed.unreadable.insert(path.clone(), format!("{error:#}"));
+                }
             }
         }
-        (outputs, missing)
+        hashed
     }
 
     /// Kill the attempt's owned process group and release its keep-awake hold,
@@ -2827,8 +2911,12 @@ impl SpritesSelectedRunner {
         record.lease = None;
         record.spent_micros = cost_micros;
         record.outputs_fenced = !matches!(completion, SelectedCompletion::Exited(_));
-        let (outputs, outputs_missing) = if record.outputs_fenced {
-            (BTreeMap::new(), Vec::new())
+        let HashedOutputs {
+            outputs,
+            missing: outputs_missing,
+            unreadable: outputs_unreadable,
+        } = if record.outputs_fenced {
+            HashedOutputs::default()
         } else {
             self.hash_outputs(&record.checkout).await
         };
@@ -2880,6 +2968,7 @@ impl SpritesSelectedRunner {
             checkout_removed: record.checkout_removed,
             outputs,
             outputs_missing,
+            outputs_unreadable,
             outputs_fenced: record.outputs_fenced,
             files_transferred: transfer.transferred,
             bytes_transferred: transfer.bytes,
@@ -3740,6 +3829,128 @@ mod tests {
             ..AttemptOptions::default()
         };
         assert_eq!(pinned.effective_hold_ceiling_secs(deadline), 900);
+    }
+
+    fn ledger_row(attempt: u64) -> AttemptRecord {
+        AttemptRecord {
+            provider: PROVIDER.to_owned(),
+            project: "p".to_owned(),
+            account: "a".to_owned(),
+            sprite: "s".to_owned(),
+            attempt,
+            epoch: 1,
+            key: "1-1-aaaa".to_owned(),
+            recipe: Recipe::CargoBuild,
+            source: Digest::of(b"x"),
+            checkout: "/c".to_owned(),
+            state: AttemptState::Running,
+            session: None,
+            hold: None,
+            reserved_micros: 0,
+            spent_micros: None,
+            created_ms: 0,
+            deadline_ms: 0,
+            finished_ms: None,
+            exit: None,
+            signal: None,
+            cleanup: Cleanup::NotNeeded,
+            materialized: None,
+            outputs: BTreeMap::new(),
+            outputs_fenced: false,
+            checkout_removed: false,
+            error: None,
+            lease: None,
+        }
+    }
+
+    fn ledger_root(store: &AttemptStore) -> PrivateDir {
+        store.open(true).unwrap().unwrap()
+    }
+
+    #[test]
+    fn an_owner_write_waits_for_a_recovery_holding_the_ledger_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AttemptStore::at(dir.path().join("ledger"));
+        let read = ledger_row(1);
+        store.mark(&read).unwrap();
+        // A recovery is inside its compare-and-swap: it holds the lock and has
+        // read the row it expects.
+        let root = ledger_root(&store);
+        let lock = lock_ledger(&root).unwrap();
+        let mut owner = read.clone();
+        owner.state = AttemptState::Finished;
+        owner.exit = Some(0);
+        let writer = {
+            let store = store.clone();
+            let owner = owner.clone();
+            std::thread::spawn(move || store.mark(&owner))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            store.read(1).unwrap().as_ref(),
+            Some(&read),
+            "the owner's write must not land inside a recovery's compare-and-swap"
+        );
+        let mut recovered = read.clone();
+        recovered.state = AttemptState::Indeterminate;
+        store.write_record(&root, &recovered).unwrap();
+        drop(lock);
+        writer.join().unwrap().unwrap();
+        // Serialized: the owner's write lands after the recovery's, never
+        // between its check and its write.
+        assert_eq!(store.read(1).unwrap(), Some(owner));
+    }
+
+    #[test]
+    fn a_ledger_lock_that_stays_busy_is_a_bounded_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AttemptStore::at(dir.path().join("ledger"));
+        let root = ledger_root(&store);
+        let _held = lock_ledger(&root).unwrap();
+        let begun = std::time::Instant::now();
+        let error = lock_ledger_waiting(&root, Duration::from_millis(50)).unwrap_err();
+        assert!(format!("{error:#}").contains("stayed busy"), "{error:#}");
+        assert!(begun.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn mark_cleaned_keeps_a_concurrent_settles_checkout_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AttemptStore::at(dir.path().join("ledger"));
+        let mut pending = ledger_row(1);
+        pending.state = AttemptState::Indeterminate;
+        pending.cleanup = Cleanup::Pending;
+        store.mark(&pending).unwrap();
+        // A settle holds the lock while it records the removed checkout.
+        let root = ledger_root(&store);
+        let lock = lock_ledger(&root).unwrap();
+        let cleaner = {
+            let store = store.clone();
+            std::thread::spawn(move || store.mark_cleaned(1))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let mut settled = pending.clone();
+        settled.checkout_removed = true;
+        store.write_record(&root, &settled).unwrap();
+        drop(lock);
+        assert!(cleaner.join().unwrap().unwrap());
+        let stored = store.read(1).unwrap().unwrap();
+        assert_eq!(stored.cleanup, Cleanup::Done);
+        assert!(
+            stored.checkout_removed,
+            "mark_cleaned must not write back a stale copy of the row"
+        );
+    }
+
+    #[test]
+    fn only_a_provider_404_reads_as_not_found() {
+        assert!(is_not_found(&anyhow!(
+            "sprites read /co/target/debug/app failed (404 Not Found)"
+        )));
+        assert!(!is_not_found(&anyhow!(
+            "sprites read /co/404/app failed (503 Service Unavailable)"
+        )));
+        assert!(!is_not_found(&anyhow!("sprites: GET /fs/read: timed out")));
     }
 
     #[test]

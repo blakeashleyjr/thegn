@@ -81,6 +81,7 @@ struct Mock {
     write_delay_ms: Arc<Mutex<u64>>,
     missing_parent: Arc<Mutex<Option<String>>>,
     absent: Arc<Mutex<bool>>,
+    fail_reads: Arc<Mutex<Option<(String, u16)>>>,
 }
 
 #[derive(Clone)]
@@ -94,6 +95,7 @@ struct State {
     write_delay_ms: Arc<Mutex<u64>>,
     missing_parent: Arc<Mutex<Option<String>>>,
     absent: Arc<Mutex<bool>>,
+    fail_reads: Arc<Mutex<Option<(String, u16)>>>,
     scripts: Arc<Mutex<VecDeque<Script>>>,
 }
 
@@ -109,6 +111,7 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
     let write_delay_ms = Arc::new(Mutex::new(0));
     let missing_parent = Arc::new(Mutex::new(None));
     let absent = Arc::new(Mutex::new(false));
+    let fail_reads = Arc::new(Mutex::new(None));
     let state = State {
         fs: Arc::clone(&fs),
         execs: Arc::clone(&execs),
@@ -119,6 +122,7 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
         write_delay_ms: Arc::clone(&write_delay_ms),
         missing_parent: Arc::clone(&missing_parent),
         absent: Arc::clone(&absent),
+        fail_reads: Arc::clone(&fail_reads),
         scripts: Arc::new(Mutex::new(VecDeque::from(scripts))),
     };
     thread::spawn(move || {
@@ -138,6 +142,7 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
         write_delay_ms,
         missing_parent,
         absent,
+        fail_reads,
     }
 }
 
@@ -161,6 +166,12 @@ fn deny_writes(mock: &Mock, status: u16) {
 /// fs write API behaves when the parent directory does not exist.
 fn require_parent(mock: &Mock, dir: &str) {
     *mock.missing_parent.lock().unwrap() = Some(dir.to_owned());
+}
+
+/// Answer `status` to every `fs/read` of a path ending in `suffix`, the way a
+/// provider fault (a 5xx) looks to the reader.
+fn fail_reads(mock: &Mock, suffix: &str, status: u16) {
+    *mock.fail_reads.lock().unwrap() = Some((suffix.to_owned(), status));
 }
 
 /// Make the sprite itself not exist: every fs call and the sprite lookup answer `404`.
@@ -318,6 +329,13 @@ fn serve(mut stream: TcpStream, state: State) {
         return;
     }
     if head.method == "GET" && head.target.contains("/fs/read?") {
+        let failing = state.fail_reads.lock().unwrap().clone();
+        if let Some((suffix, status)) = failing
+            && path.ends_with(&suffix)
+        {
+            respond(&mut stream, status, b"");
+            return;
+        }
         let bytes = state.fs.lock().unwrap().get(&path).cloned();
         match bytes {
             Some(bytes) => respond(&mut stream, 200, &bytes),
@@ -665,6 +683,50 @@ fn fs_has_under(mock: &Mock, dir: &str) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_read_fault_is_unreadable_not_missing() {
+    let mut build = script(vec![session_info(), Out::Exit(0)]);
+    build.produces = vec![(OUTPUT, b"\x7fELF the built binary")];
+    let mock = start_mock(vec![build]);
+    fail_reads(&mock, OUTPUT, 503);
+    let (_dir, store) = store();
+    let runner = runner(&mock, store, outputs_options(DEADLINE));
+
+    let receipt = runner
+        .run(Recipe::CargoBuild, &pinned(), &content(), DEADLINE)
+        .await
+        .unwrap();
+
+    assert_eq!(receipt.completion, SelectedCompletion::Exited(0));
+    assert!(!receipt.outputs_fenced);
+    assert!(receipt.outputs.is_empty());
+    assert_eq!(
+        receipt.outputs_missing,
+        Vec::<String>::new(),
+        "a provider fault is not proof the build produced nothing"
+    );
+    let error = receipt
+        .outputs_unreadable
+        .get(OUTPUT)
+        .expect("the unreadable output is reported");
+    assert!(error.contains("503"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_the_build_never_wrote_is_missing() {
+    let mock = start_mock(vec![script(vec![session_info(), Out::Exit(0)])]);
+    let (_dir, store) = store();
+    let runner = runner(&mock, store, outputs_options(DEADLINE));
+
+    let receipt = runner
+        .run(Recipe::CargoBuild, &pinned(), &content(), DEADLINE)
+        .await
+        .unwrap();
+
+    assert_eq!(receipt.outputs_missing, vec![OUTPUT.to_owned()]);
+    assert!(receipt.outputs_unreadable.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_attempt_materializes_the_pinned_tree_and_reports_the_exit() {
     let mut build = script(vec![
         session_info(),
@@ -714,6 +776,7 @@ async fn cold_attempt_materializes_the_pinned_tree_and_reports_the_exit() {
     assert_eq!(receipt.files_transferred, 2);
     assert_eq!(receipt.bytes_transferred, content.total_bytes());
     assert_eq!(receipt.outputs_missing, Vec::<String>::new());
+    assert!(receipt.outputs_unreadable.is_empty());
     let hashed = receipt.outputs.get(OUTPUT).expect("output was hashed");
     assert_eq!(hashed.len(), 64);
     assert!(receipt.stdout_tail.contains("Compiling demo"));
