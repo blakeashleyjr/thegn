@@ -791,7 +791,9 @@ fn validate_normalized(body: &str) -> Vec<String> {
     let val = serde_json::to_value(val).expect("TOML values are JSON-compatible");
     let root = config_schema();
     let before_schema = errs.len();
-    walk_object(&root.schema, root, &val, "", &mut errs, true);
+    let mut schema_diagnostics = Vec::new();
+    walk_object(&root.schema, root, &val, "", &mut schema_diagnostics, true);
+    errs.extend(render_schema_diagnostics(schema_diagnostics));
     if load_error {
         let schema_errors = &errs[before_schema..];
         let unknown_key_errors: Vec<String> = schema_errors
@@ -1343,14 +1345,51 @@ pub(crate) mod semantic_observation {
     }
 }
 
+/// One schema-walk diagnostic: the dotted key path it concerns (empty for
+/// the document root) and the message about that key. Kept structured so
+/// consumers never have to re-split a rendered `"{path}: {message}"` string,
+/// which is ambiguous when a quoted key or the message contains `": "`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SchemaDiagnostic {
+    pub(crate) path: String,
+    pub(crate) message: String,
+}
+
+impl SchemaDiagnostic {
+    fn new(path: &str, message: impl Into<String>) -> Self {
+        SchemaDiagnostic {
+            path: path.to_string(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for SchemaDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path, self.message)
+    }
+}
+
 /// Validate a format-neutral document against a config schema.  Repo-local
 /// overlays use this same walker as the trusted `Config` document, but supply
-/// their narrower `RepoConfigFile` schema.
+/// their narrower `RepoConfigFile` schema. Production callers use
+/// `validate_schema_value_structured` or `validate_schema_value_with_root`.
+#[cfg(test)]
 pub(crate) fn validate_schema_value<T: schemars::JsonSchema>(
     value: &serde_json::Value,
 ) -> Vec<String> {
+    render_schema_diagnostics(validate_schema_value_structured::<T>(value))
+}
+
+/// `validate_schema_value` with each diagnostic's path and message kept
+/// apart.
+pub(crate) fn validate_schema_value_structured<T: schemars::JsonSchema>(
+    value: &serde_json::Value,
+) -> Vec<SchemaDiagnostic> {
     let root = RootSchema::for_type::<T>();
-    validate_schema_value_with_root(value, &root)
+    let mut errs = Vec::new();
+    walk_object(&root.schema, &root, value, "", &mut errs, true);
+    errs
 }
 
 /// Reuse a generated schema for bounded batches without changing validation.
@@ -1360,7 +1399,11 @@ pub(crate) fn validate_schema_value_with_root(
 ) -> Vec<String> {
     let mut errs = Vec::new();
     walk_object(&root.schema, root, value, "", &mut errs, true);
-    errs
+    render_schema_diagnostics(errs)
+}
+
+fn render_schema_diagnostics(diagnostics: Vec<SchemaDiagnostic>) -> Vec<String> {
+    diagnostics.iter().map(ToString::to_string).collect()
 }
 
 /// Check every agent prompt/command template against the variables its surface
@@ -1554,7 +1597,7 @@ fn walk_schema(
     root: &RootSchema,
     value: &serde_json::Value,
     path: &str,
-    errs: &mut Vec<String>,
+    errs: &mut Vec<SchemaDiagnostic>,
     check_types: bool,
 ) {
     // `Schema::Bool` (e.g. `additionalProperties: false`) constrains shape,
@@ -1571,7 +1614,7 @@ fn walk_object(
     root: &RootSchema,
     value: &serde_json::Value,
     path: &str,
-    errs: &mut Vec<String>,
+    errs: &mut Vec<SchemaDiagnostic>,
     check_types: bool,
 ) {
     // Resolve `$ref` through the root's definitions.
@@ -1606,13 +1649,15 @@ fn walk_object(
         && let Some(expected) = expected_type(obj, value)
         && !value_matches_type(value, &expected)
     {
-        errs.push(format!(
-            "{path}: expected {expected}, got {}",
-            value_type(value)
+        errs.push(SchemaDiagnostic::new(
+            path,
+            format!("expected {expected}, got {}", value_type(value)),
         ));
         return;
     }
-    crate::config_duration::check_number(obj, value, path, errs);
+    if let Some(message) = crate::config_duration::number_error(obj, value) {
+        errs.push(SchemaDiagnostic::new(path, message));
+    }
     // The strict enum check: only nodes carrying the `config_enum!` marker,
     // and only string TOML values — `failover` keys legally accept a bool
     // (`de_failover`), and genuinely wrong types are already reported by the
@@ -1621,7 +1666,7 @@ fn walk_object(
         && let Some(marker) = obj.extensions.get(ENUM_MARKER)
         && let Err(e) = check_enum(obj, marker, s)
     {
-        errs.push(format!("{path}: {e}"));
+        errs.push(SchemaDiagnostic::new(path, e));
     }
     match value {
         serde_json::Value::Object(table) => {
@@ -1635,7 +1680,7 @@ fn walk_object(
                         // time, but schemars exposes an open object here. Keep
                         // the security-relevant account root strict in the
                         // admitted-layer schema walk as well.
-                        errs.push(format!("{child_path}: unknown key"));
+                        errs.push(SchemaDiagnostic::new(&child_path, "unknown key"));
                     } else if let Some(additional) = &ov.additional_properties {
                         // Map tables: `[env.<name>]`, `[host.<name>]`, …
                         walk_schema(additional, root, child, &child_path, errs, check_types);
@@ -1645,10 +1690,11 @@ fn walk_object(
                         // does nothing" bug), so strict validation names it,
                         // with a nearest-key hint when one is close.
                         let hint = nearest_key(key, ov.properties.keys().map(String::as_str));
-                        errs.push(match hint {
-                            Some(h) => format!("{child_path}: unknown key (did you mean `{h}`?)"),
-                            None => format!("{child_path}: unknown key"),
-                        });
+                        let message = match hint {
+                            Some(h) => format!("unknown key (did you mean `{h}`?)"),
+                            None => "unknown key".to_string(),
+                        };
+                        errs.push(SchemaDiagnostic::new(&child_path, message));
                     }
                 }
             }
@@ -1682,7 +1728,7 @@ fn walk_union(
     root: &RootSchema,
     value: &serde_json::Value,
     path: &str,
-    errs: &mut Vec<String>,
+    errs: &mut Vec<SchemaDiagnostic>,
     check_types: bool,
 ) {
     let matched = branches.iter().any(|branch| match branch {
@@ -1708,9 +1754,9 @@ fn walk_union(
     } else {
         shapes.join(" or ")
     };
-    errs.push(format!(
-        "{path}: expected one of: {accepted}, got {}",
-        value_type(value)
+    errs.push(SchemaDiagnostic::new(
+        path,
+        format!("expected one of: {accepted}, got {}", value_type(value)),
     ));
 }
 
@@ -2492,7 +2538,7 @@ mod tests {
             true,
         );
         assert_eq!(
-            errs,
+            render_schema_diagnostics(errs),
             ["value: expected one of: string or table/object, got boolean"]
         );
     }

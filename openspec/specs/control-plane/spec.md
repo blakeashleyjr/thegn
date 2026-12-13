@@ -882,6 +882,13 @@ topic MUST be truncated to a fixed size cap.
 - **THEN** startup surfaces a configuration error naming the missing key, and
   the inbox does not start
 
+#### Scenario: A secret ref that names nothing is a configuration error
+
+- **WHEN** the inbox is enabled with `inbox_secret = "env:"` or `"file:"` (a
+  ref prefix with an empty or whitespace-only operand)
+- **THEN** `thegn config validate` reports an `inbox_secret` shape error, the
+  same as for a raw token, rather than passing and failing later to resolve
+
 ### Requirement: A live session forks into a new sibling session
 
 The daemon SHALL fork a live session — capability `sessions.fork`

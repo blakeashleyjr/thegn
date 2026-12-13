@@ -86,7 +86,17 @@ A `[[worktree_templates]]` entry MAY set `preset = "<name>"`, exclusive with
 its `layout` and `commands` (validation MUST reject combinations and warn on
 an unknown preset name). Creating a worktree from such a template SHALL apply
 the referenced preset as the initial layout; the template's own `agent` field,
-when set, still governs the remembered agent.
+when set, still governs the remembered agent. With no template `agent`, the
+preset's first agent-resolving command claims the remembered agent only when
+the preset sets no `layout`: a layout preset runs its saved layout, and its
+`commands` are only the fallback for a missing layout, so it claims none.
+
+#### Scenario: A layout preset claims no remembered agent
+
+- **WHEN** a template with no `agent` sets `preset = "ide"`, and that preset
+  sets `layout = "ide"` and `commands = ["claude"]`
+- **THEN** creating a worktree from it does not record `claude` as the
+  worktree's remembered agent
 
 #### Scenario: One definition serves creation and runtime
 
