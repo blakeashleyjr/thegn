@@ -10,7 +10,7 @@ pub struct GitDocs {
     /// Weekly commit totals over the same window, oldest first.
     pub weekly: Vec<u32>,
     pub log: Vec<thegn_svc::git::LogRow>,
-    /// Commits in the window (the VELOCITY headline).
+    /// Commits in the fetched window (the VELOCITY headline labels its span).
     pub total: u32,
     /// A git history fetch failure, safe for one-line terminal display.
     pub error: Option<String>,
@@ -45,9 +45,9 @@ pub fn git_docs_from(
             .collect()
     });
 
-    // The headline counts the same window the bars do. `git log --since N.weeks`
-    // reaches back further than the calendar's Monday-aligned first week and
-    // also returns clock-skewed future commits, neither of which is bucketed.
+    // `git log --since N.weeks` reaches back further than the calendar's
+    // Monday-aligned first week. It can also return clock-skewed commits from
+    // next Monday onward; those commits are outside the current calendar.
     let weekly = thegn_core::gitviz::weekly_counts(&epochs, now, weeks);
     GitDocs {
         total: weekly.iter().sum(),

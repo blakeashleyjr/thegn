@@ -186,7 +186,7 @@ pub fn resolve_drop(
         .fold((f32::MAX, Side::Left), |(md, ms), (d, s)| {
             if d < md { (d, s) } else { (md, ms) }
         });
-    if min_d < EDGE_BAND {
+    if min_d <= EDGE_BAND {
         DropTarget::Anchor(tid, side)
     } else {
         DropTarget::Swap(tid)
@@ -398,6 +398,44 @@ mod tests {
         assert_eq!(
             resolve_drop(&frames, 1, 20, 13),
             DropTarget::Anchor(2, Side::Bottom)
+        );
+    }
+
+    #[test]
+    fn two_row_target_keeps_both_horizontal_edges_targetable() {
+        let r = |y, rows| Rect {
+            x: 0,
+            y,
+            cols: 40,
+            rows,
+        };
+        let frames = vec![(1, r(0, 10), r(1, 8)), (2, r(10, 2), r(11, 0))];
+        assert_eq!(
+            resolve_drop(&frames, 1, 20, 10),
+            DropTarget::Anchor(2, Side::Top)
+        );
+        assert_eq!(
+            resolve_drop(&frames, 1, 20, 11),
+            DropTarget::Anchor(2, Side::Bottom)
+        );
+    }
+
+    #[test]
+    fn two_column_target_keeps_both_vertical_edges_targetable() {
+        let r = |x, cols| Rect {
+            x,
+            y: 0,
+            cols,
+            rows: 40,
+        };
+        let frames = vec![(1, r(0, 50), r(1, 48)), (2, r(50, 2), r(51, 0))];
+        assert_eq!(
+            resolve_drop(&frames, 1, 50, 20),
+            DropTarget::Anchor(2, Side::Left)
+        );
+        assert_eq!(
+            resolve_drop(&frames, 1, 51, 20),
+            DropTarget::Anchor(2, Side::Right)
         );
     }
 

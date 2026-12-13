@@ -6,14 +6,14 @@
 //! flow control, a stopped/busy process) and the kernel's ~64KB buffer fills —
 //! a large paste into a non-reading pane would park the entire compositor.
 //! Queuing to a bounded channel keeps the loop non-blocking; overflow drops
-//! the chunk (typed as [`StdinSendError::Full`]) rather than reordering or
+//! the chunk (typed as `StdinSendError::Full`) rather than reordering or
 //! blocking.
 //!
 //! Ordering is structurally preserved: a single producer (the loop / the
 //! actor), a single FIFO channel, and a single consumer thread that owns the
 //! writer and completes each `write_all` before the next `recv` — bytes hit
 //! the kernel in exactly enqueue order. Drops remove whole chunks and never
-//! reorder; [`build_paste_bytes`] makes a paste ONE chunk so a drop can never
+//! reorder; `build_paste_bytes` makes a paste ONE chunk so a drop can never
 //! leave the app inside an open bracketed-paste marker. Note: because the
 //! consumer keeps draining, a chunk dropped mid-stream under *sustained*
 //! congestion (the 256-slot queue stays full across several sends) is a gap at
@@ -24,8 +24,8 @@
 //! individual keystrokes typed into such a pane can gap.
 //!
 //! Both PTY owners share this: the compositor's local panes
-//! ([`crate::pane::PtyPane`]) and the pane daemon's session actor
-//! ([`crate::daemon::session`]) — one implementation, one test suite, two
+//! (`crate::pane::PtyPane`) and the pane daemon's session actor
+//! (`crate::daemon::session`) — one implementation, one test suite, two
 //! transports.
 
 use std::io::Write;
@@ -135,7 +135,7 @@ impl StdinTx {
 /// Spawn the dedicated writer thread for one PTY: loops `recv` →
 /// `write_all` + `flush`; exits when the sender drops (pane/actor teardown) or
 /// the write errors (child's side of the PTY died after exit/kill), after
-/// which sends return [`StdinSendError::Closed`]. The keystroke-path writer
+/// which sends return `StdinSendError::Closed`. The keystroke-path writer
 /// declares `Interactive` explicitly, its existing scheduling class.
 pub(crate) fn spawn_stdin_writer(mut writer: Box<dyn Write + Send>, log: WriterLog) -> StdinTx {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(STDIN_CHANNEL_CAP);
@@ -165,18 +165,20 @@ pub(crate) fn spawn_stdin_writer(mut writer: Box<dyn Write + Send>, log: WriterL
 /// stray start marker is dropped too so the payload can't re-open a nested
 /// bracket.
 ///
-/// Stripping repeats until no marker remains: a single pass is not idempotent,
-/// because removing one marker can splice its neighbours into a new one
-/// (`ESC[201` + `ESC[200~` + `~` collapses to `ESC[201~`).
+/// Markers are stripped as input arrives: removing one can splice its
+/// neighbours into a new marker (`ESC[201` + `ESC[200~` + `~` collapses to
+/// `ESC[201~`), which is caught at the output buffer's end.
 pub(crate) fn neutralize_paste_markers(text: &str) -> std::borrow::Cow<'_, str> {
-    let has_marker = |s: &str| s.contains("\x1b[201~") || s.contains("\x1b[200~");
-    if !has_marker(text) {
+    if !text.contains("\x1b[201~") && !text.contains("\x1b[200~") {
         return std::borrow::Cow::Borrowed(text);
     }
-    let mut out = text.to_owned();
-    // Each pass removes at least one marker (6 bytes), so this terminates.
-    while has_marker(&out) {
-        out = out.replace("\x1b[201~", "").replace("\x1b[200~", "");
+    const MARKER_LEN: usize = 6;
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        out.push(ch);
+        if out.ends_with("\x1b[201~") || out.ends_with("\x1b[200~") {
+            out.truncate(out.len() - MARKER_LEN);
+        }
     }
     std::borrow::Cow::Owned(out)
 }
@@ -188,7 +190,7 @@ pub(crate) fn neutralize_paste_markers(text: &str) -> std::borrow::Cow<'_, str> 
 /// between the markers.
 ///
 /// The bracketed path ALWAYS neutralizes embedded markers
-/// ([`neutralize_paste_markers`]) — including for the terminal
+/// (`neutralize_paste_markers`) — including for the terminal
 /// `InputEvent::Paste` path, which historically wrote the payload raw (a
 /// deliberate hardening change: an embedded `ESC[201~` must not close the
 /// bracket early). The non-bracketed path stays raw: without brackets there is
@@ -419,6 +421,28 @@ mod tests {
                 "bracket closed early: {out:?}"
             );
         }
+    }
+
+    #[test]
+    fn neutralize_paste_markers_handles_deeply_nested_payload_linearly() {
+        // Each layer hides one marker until the inner marker is removed.
+        // Alternating prefixes expose one new marker per replacement pass in
+        // the former implementation, forcing it to rescan the whole suffix.
+        let depth = 20_000;
+        let mut hostile = String::with_capacity(depth * 6 + 14);
+        hostile.push_str("left");
+        for i in (0..depth).rev() {
+            hostile.push_str(if i % 2 == 0 { "\x1b[201" } else { "\x1b[200" });
+        }
+        hostile.push_str("\x1b[200~");
+        for _ in 0..depth {
+            hostile.push('~');
+        }
+        hostile.push_str("right");
+        let safe = neutralize_paste_markers(&hostile);
+        assert_eq!(safe, "leftright");
+        assert!(!safe.contains("\x1b[201~"));
+        assert!(!safe.contains("\x1b[200~"));
     }
 
     #[test]

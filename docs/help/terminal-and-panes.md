@@ -230,8 +230,9 @@ entry can carry `preset = "<name>"` to open with that shape at creation, and
 - **Mouse on a pane's frame** — clicking a pane's title bar or outer edge
   focuses that pane (without typing into it), the same click a drag starts
   from: press on the frame and move to **rearrange** — drop onto a pane to
-  swap with it, onto an edge to anchor beside it. `Esc` abandons the drag and
-  a release without motion never moves anything.
+  swap with it, onto an edge to anchor beside it. On a pane only two cells
+  wide or tall, each outer cell still targets its corresponding edge. `Esc`
+  abandons the drag and a release without motion never moves anything.
 - **Drag a file onto a pane** — press on a file in the panel's Files list and
   drag it onto a terminal pane to type its repo-relative path at the prompt,
   shell-quoted when needed (`a b'c.txt` becomes `'a b'\''c.txt'`). Nothing is
