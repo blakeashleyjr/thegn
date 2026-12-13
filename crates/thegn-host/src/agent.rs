@@ -2104,7 +2104,7 @@ pub(crate) use crate::provider_factory::{provider_for, provider_for_named, provi
 /// [`native_exec_healthy`].
 mod native_health {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
     use std::time::{Duration, Instant};
 
     const COOLDOWN: Duration = Duration::from_secs(30);
@@ -2114,8 +2114,33 @@ mod native_health {
         R.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
+    /// Lock the registry, recovering from poison: the map holds plain
+    /// last-outcome entries that are valid after any panic, so one panic while
+    /// holding the lock must not turn every later spawn decision into a panic.
+    fn lock() -> MutexGuard<'static, HashMap<String, (Instant, bool)>> {
+        reg().lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Poison the registry mutex (a panic while holding it), for tests.
+    #[cfg(test)]
+    pub(super) fn poison_for_test() {
+        let join = std::thread::spawn(|| {
+            let _guard = reg().lock();
+            panic!("poison native_health registry");
+        })
+        .join();
+        assert!(join.is_err(), "worker should panic while holding the registry");
+        assert!(reg().is_poisoned());
+    }
+
+    /// Leave the shared registry clean for other tests in this process.
+    #[cfg(test)]
+    pub(super) fn clear_poison_for_test() {
+        reg().clear_poison();
+    }
+
     pub(super) fn report(provider: &str, ok: bool, reported_at: Instant) {
-        let mut g = reg().lock().unwrap();
+        let mut g = lock();
         if g.get(provider)
             .is_none_or(|(existing_at, _)| reported_at >= *existing_at)
         {
@@ -2124,11 +2149,26 @@ mod native_health {
     }
 
     pub(super) fn healthy(provider: &str) -> bool {
-        reg()
-            .lock()
-            .unwrap()
+        lock()
             .get(provider)
             .is_none_or(|(reported_at, ok)| *ok || reported_at.elapsed() >= COOLDOWN)
+    }
+}
+
+#[cfg(test)]
+mod native_health_tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_registry_still_answers_spawn_decisions() {
+        native_health::poison_for_test();
+        let provider = "native-health-poison-test";
+        assert!(native_exec_healthy(provider));
+        native_exec_report(provider, false);
+        assert!(!native_exec_healthy(provider));
+        native_exec_report(provider, true);
+        assert!(native_exec_healthy(provider));
+        native_health::clear_poison_for_test();
     }
 }
 
@@ -5109,6 +5149,57 @@ mod shell_path_probe_tests {
         assert!(second.exists());
         drop(second_dir);
     }
+
+    #[test]
+    fn nix_sshopts_refuses_paths_nix_would_split() {
+        // nix splits NIX_SSHOPTS itself (whitespace-only on older releases), so
+        // a quoted `-i '/a b/key'` reaches ssh as `'/a` + `b/key'`.
+        let proxy = Path::new("/keys/nix-copy-proxy-x/proxy.sh");
+        let opts = thegn_core::hostkey::host_key_opts_str(
+            thegn_core::hostkey::HostKeyClass::LoopbackTunneled,
+            &thegn_core::hostkey::HostKeyContext::default(),
+        );
+        for bad in [
+            "/home/a b/.thegn/id_ed25519",
+            "/keys/it's/id",
+            "/keys/$HOME/id",
+        ] {
+            let err = nix_copy_p2p_sshopts(proxy, opts, Path::new(bad))
+                .expect_err("unsplittable key path must be refused");
+            assert!(err.to_string().contains("ssh key"), "{err}");
+        }
+        let err = nix_copy_p2p_sshopts(proxy, &opts, Path::new("/keys/state%p/id"))
+        .expect_err("OpenSSH token in key path must be refused");
+        assert!(err.to_string().contains("ssh key"), "{err}");
+
+        let err = nix_copy_p2p_sshopts(
+            Path::new("/keys/state%p/proxy.sh"),
+            &opts,
+            Path::new("/k/id"),
+        )
+        .expect_err("OpenSSH token in wrapper path must be refused");
+        assert!(err.to_string().contains("ProxyCommand"), "{err}");
+
+        let err = nix_copy_p2p_sshopts(Path::new("/a b/proxy.sh"), &opts, Path::new("/k/id"))
+            .expect_err("unsplittable wrapper path must be refused");
+        assert!(err.to_string().contains("ProxyCommand"), "{err}");
+    }
+
+    #[test]
+    fn nix_sshopts_plain_paths_are_single_unquoted_tokens() {
+        let key = Path::new("/home/u/.local/state/thegn/ssh/id_ed25519");
+        let proxy = Path::new("/home/u/.local/state/thegn/ssh/nix-copy-proxy-ab/proxy.sh");
+        let hostkey_opts = thegn_core::hostkey::host_key_opts_str(
+            thegn_core::hostkey::HostKeyClass::LoopbackTunneled,
+            &thegn_core::hostkey::HostKeyContext::default(),
+        );
+        let opts = nix_copy_p2p_sshopts(proxy, &hostkey_opts, key).unwrap();
+        let tokens: Vec<&str> = opts.split_whitespace().collect();
+        assert!(!opts.contains('\''), "{opts}");
+        assert!(tokens.contains(&format!("ProxyCommand={}", proxy.display()).as_str()));
+        let i = tokens.iter().position(|t| *t == "-i").unwrap();
+        assert_eq!(tokens[i + 1], key.to_str().unwrap());
+    }
 }
 
 /// Write a tiny no-arg wrapper script for ssh's `ProxyCommand` in a private
@@ -5140,6 +5231,43 @@ fn write_proxy_wrapper(
     Ok((wrapper_dir, script))
 }
 
+/// Build `NIX_SSHOPTS` for the p2p `nix copy`. `nix` splits this variable into
+/// ssh arguments itself — by whitespace alone on older releases (quotes stay
+/// literal), with shell-style quoting on newer ones — so no quoting survives
+/// both. Every path is therefore refused unless it is a single token that needs
+/// no quoting (`sh_quote` returns it unchanged), which both splitters read the
+/// same way. A managed key directory with spaces or shell specials gets a clear
+/// error instead of a broken `-i`/ProxyCommand path.
+fn nix_copy_p2p_sshopts(
+    proxy_script: &Path,
+    hostkey_opts: &str,
+    ssh_key: &Path,
+) -> anyhow::Result<String> {
+    let token = |what: &str, path: &Path| -> anyhow::Result<String> {
+        let s = path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("{what} path is not UTF-8: {}", path.display()))?;
+        anyhow::ensure!(
+            !s.contains('%'),
+            "{what} path {s:?} contains an OpenSSH token marker (%), which expands \
+             inside NIX_SSHOPTS; move the managed ssh key directory to a plain path"
+        );
+        anyhow::ensure!(
+            thegn_core::util::sh_quote(s) == s,
+            "{what} path {s:?} contains spaces or shell-special characters, which \
+             NIX_SSHOPTS cannot carry; move the managed ssh key directory to a plain path"
+        );
+        Ok(s.to_string())
+    };
+    let proxy = token("ProxyCommand wrapper", proxy_script)?;
+    let key = token("ssh key", ssh_key)?;
+    Ok(format!(
+        "-o ProxyCommand={proxy} {hostkey_opts} \
+         -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=10 \
+         -o ServerAliveCountMax=3 -i {key} -p {SPRITE_SSHD_PORT}",
+    ))
+}
+
 /// Host-side host-parity **p2p** push: copy the closure of `roots` straight into
 /// the sandbox's store over the WSS ssh tunnel (the `sprite-proxy` ProxyCommand),
 /// using the host's `nix`, signing with the per-installation key. No hosted cache;
@@ -5167,15 +5295,7 @@ fn push_home_closure_p2p(
         thegn_core::hostkey::HostKeyClass::LoopbackTunneled,
         &thegn_core::hostkey::HostKeyContext::default(),
     );
-    let ssh_opts = format!(
-        "-o ProxyCommand={} {} \
-         -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=10 \
-         -o ServerAliveCountMax=3 -i {} -p {}",
-        thegn_core::util::sh_quote(&proxy_script.to_string_lossy()),
-        hostkey_opts,
-        thegn_core::util::sh_quote(&ssh_key.to_string_lossy()),
-        SPRITE_SSHD_PORT,
-    );
+    let ssh_opts = nix_copy_p2p_sshopts(&proxy_script, &hostkey_opts, ssh_key)?;
     let argv = nix_copy_p2p_argv(user, roots);
     // HARD timeout: this is a blocking host-side call on the provisioning path. If
     // the sandbox sshd isn't reachable yet (fresh sprite) or the closure is huge,
