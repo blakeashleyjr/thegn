@@ -1161,6 +1161,25 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
     })
 }
 
+/// Keep a decoded notification row, or log why it could not be decoded and
+/// skip it. A legacy or hand-edited row with an unexpected NULL or type would
+/// otherwise vanish from the inbox, unread feed and badge counts without a
+/// trace, while mark-all-read and the scoped clears still touch it.
+fn log_undecodable_notification_row<T>(row: rusqlite::Result<T>, query: &str) -> Option<T> {
+    match row {
+        Ok(row) => Some(row),
+        Err(error) => {
+            tracing::warn!(
+                target: "thegn::db",
+                query,
+                %error,
+                "skipping notification row that failed to decode"
+            );
+            None
+        }
+    }
+}
+
 impl Db {
     /// Open an existing database for writes without bootstrapping, migrating,
     /// changing journal mode, or running startup pruning. Callers must hold the
@@ -3200,7 +3219,7 @@ impl Db {
             ))
         })?;
         let mut out = Vec::new();
-        for row in rows.filter_map(|r| r.ok()) {
+        for row in rows.filter_map(|r| log_undecodable_notification_row(r, "list")) {
             if out.len() >= limit {
                 break;
             }
@@ -3244,7 +3263,7 @@ impl Db {
         let rows = stmt.query_map(rusqlite::params_from_iter(kinds.iter()), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })?;
-        for row in rows.filter_map(|r| r.ok()) {
+        for row in rows.filter_map(|r| log_undecodable_notification_row(r, "unread_counts")) {
             counts.insert(row.0, row.1 as usize);
         }
         Ok(counts)

@@ -200,7 +200,10 @@ impl ModelProxyStore for Db {
         let updated = ModelProxyBudgetStateRow {
             scope: scope.to_string(),
             window_start_ms: window_start,
-            spent_tokens: base_tokens + tokens,
+            // Saturate rather than overflow: a cumulative window fed huge or bogus
+            // backend usage would otherwise panic (debug) or wrap negative
+            // (release), silently resetting the budget and failing open.
+            spent_tokens: base_tokens.saturating_add(tokens),
             spent_cost: base_cost + cost,
             killed,
         };
@@ -352,6 +355,25 @@ mod tests {
             .unwrap();
         assert_eq!(r.spent_tokens, 7, "window lapsed → reset");
         assert_eq!(r.window_start_ms, 1000);
+    }
+
+    #[test]
+    fn spend_accumulator_saturates_instead_of_overflowing() {
+        // THE-3458: a cumulative window fed huge/bogus usage must not overflow
+        // i64 (debug panic / release wrap-to-negative that resets the budget).
+        let db = Db::open_memory().unwrap();
+        db.add_model_proxy_spend("agent:big", i64::MAX - 10, 0.0, 0, 0)
+            .unwrap();
+        let r = db
+            .add_model_proxy_spend("agent:big", 100, 0.0, 1, 0)
+            .unwrap();
+        assert_eq!(r.spent_tokens, i64::MAX);
+        let r = db
+            .add_model_proxy_spend("agent:big", i64::MAX, 0.0, 2, 0)
+            .unwrap();
+        assert_eq!(r.spent_tokens, i64::MAX);
+        let stored = db.model_proxy_budget_state("agent:big").unwrap().unwrap();
+        assert_eq!(stored.spent_tokens, i64::MAX, "row stays readable as i64");
     }
 
     #[test]
