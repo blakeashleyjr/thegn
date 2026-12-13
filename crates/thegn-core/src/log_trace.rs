@@ -1460,13 +1460,16 @@ mod tests {
                     timestamp: true,
                     json: false,
                 });
-            tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
-                tracing::info!(
-                    target: "thegn::inject",
-                    detail = %format!("y\r\n{forged}"),
-                    "x\n{forged}"
-                );
-            });
+            {
+                let _worktree = enter_wt("original-wt");
+                tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+                    tracing::error!(
+                        target: "thegn::inject",
+                        detail = %format!("y\r\n{forged}"),
+                        "x\n{forged}"
+                    );
+                });
+            }
             let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
             assert_eq!(out.matches('\n').count(), 1, "{out:?}");
             assert!(!out.contains('\r'), "{out:?}");
@@ -1474,8 +1477,9 @@ mod tests {
             if !ansi {
                 for line in out.lines() {
                     let row = crate::log::parser::parse_log(line);
-                    assert_eq!(row.level, crate::log::parser::LogLevel::Info, "{line:?}");
-                    assert_eq!(row.worktree, None, "{line:?}");
+                    assert_eq!(row.level, crate::log::parser::LogLevel::Error, "{line:?}");
+                    assert_eq!(row.worktree.as_deref(), Some("original-wt"), "{line:?}");
+                    assert_eq!(row.target.as_deref(), Some("thegn::inject"), "{line:?}");
                 }
             }
         }

@@ -76,7 +76,8 @@ pub fn parse_log(line: &str) -> ParsedLog {
     // with parse-time `now`.
     let parts: Vec<&str> = line.split_whitespace().collect();
 
-    let is_brand = parts.len() >= 3 && normalize_text_timestamp(parts[0]).is_some();
+    let has_timestamp = parts.first().is_some_and(|part| is_text_timestamp(*part));
+    let is_brand = parts.len() >= 3 && has_timestamp && is_text_level(parts[1]);
     let target = is_brand.then(|| parts[2].to_string());
     let (timestamp, level, message) = if parts.len() >= 3 {
         // Use parts[0] as the timestamp when it parses as an ISO instant (the
@@ -85,7 +86,11 @@ pub fn parse_log(line: &str) -> ParsedLog {
         // line carries a level in parts[1]; anything else (a continuation line
         // of a multi-line event, stray output) is Info, so prose such as "the
         // error was retried" cannot inflate error counts.
-        let ts = normalize_text_timestamp(parts[0]).unwrap_or_else(|| Local::now().to_rfc3339());
+        let ts = if has_timestamp {
+            normalize_text_timestamp(parts[0]).unwrap_or_else(|| Local::now().to_rfc3339())
+        } else {
+            Local::now().to_rfc3339()
+        };
         let lvl = if is_brand {
             LogLevel::parse(parts[1])
         } else {
@@ -147,6 +152,26 @@ fn normalize_text_timestamp(tok: &str) -> Option<String> {
             .map(|dt| dt.to_rfc3339());
     }
     None
+}
+
+/// Whether a token has one of the timestamp syntaxes emitted by text loggers.
+/// This is deliberately independent of resolving a naive local timestamp:
+/// during a daylight-saving rollback, that wall time can map to two instants.
+fn is_text_timestamp(tok: &str) -> bool {
+    use chrono::NaiveDateTime;
+
+    DateTime::parse_from_rfc3339(tok).is_ok()
+        || NaiveDateTime::parse_from_str(tok, "%Y-%m-%dT%H:%M:%S").is_ok()
+}
+
+/// Text headers carry only these level tokens. Keep substring parsing for
+/// JSON's historical inputs, but do not treat prose like `error_count` as a
+/// text severity.
+fn is_text_level(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "trace" | "debug" | "info" | "warn" | "warning" | "error" | "fatal"
+    )
 }
 
 /// Pull the LEADING run of identity tokens (`wt=`, `proc=`, `run=`) off a
@@ -313,6 +338,33 @@ mod spec {
         // Brand-shaped lines still carry their real level.
         let p = parse_log("2026-07-03T10:00:00  ERROR thegn::host  boom");
         assert_eq!(p.level, LogLevel::Error);
+    }
+
+    #[test]
+    fn ambiguous_local_brand_timestamp_keeps_error_level_and_target() {
+        use chrono::{NaiveDateTime, TimeZone};
+
+        let naive = NaiveDateTime::parse_from_str(
+            "2026-10-25T02:30:00",
+            "%Y-%m-%dT%H:%M:%S",
+        )
+        .unwrap();
+        assert!(naive
+            .and_local_timezone(chrono_tz::Europe::Rome)
+            .single()
+            .is_none());
+        assert!(is_text_timestamp("2026-10-25T02:30:00"));
+
+        let parsed = parse_log("2026-10-25T02:30:00  ERROR  thegn::host  failed");
+        assert_eq!(parsed.level, LogLevel::Error);
+        assert_eq!(parsed.target.as_deref(), Some("thegn::host"));
+    }
+
+    #[test]
+    fn timestamped_prose_is_not_a_brand_level_header() {
+        let parsed = parse_log("2026-07-03T10:00:00 error_count stayed flat");
+        assert_eq!(parsed.level, LogLevel::Info);
+        assert_eq!(parsed.target, None);
     }
 
     #[test]

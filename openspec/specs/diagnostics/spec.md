@@ -94,10 +94,10 @@ timestamp); any other text line SHALL read as Info. The size-capped file sink
 SHALL NOT rotate while its active file is empty, so a single event larger than
 the cap never displaces a rotated generation.
 
-#### Scenario: Embedded newline in a log message
+#### Scenario: Embedded newline cannot replace a worktree-scoped error row
 
-- **WHEN** an event's message contains a newline followed by a Brand-shaped ERROR line tagged with another worktree
-- **THEN** the text sink SHALL write one line with the newline escaped, and reading it back SHALL yield no ERROR row and no worktree attribution
+- **WHEN** a worktree-scoped ERROR event's message contains a newline followed by a Brand-shaped ERROR line tagged with another worktree
+- **THEN** the text sink SHALL write one line with the newline escaped, and reading it back SHALL retain one ERROR row with its original worktree and no injected row attributed to the other worktree
 
 #### Scenario: Continuation line mentions an error
 

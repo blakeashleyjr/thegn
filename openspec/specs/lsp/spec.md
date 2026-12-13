@@ -59,9 +59,9 @@ config degrades instead of failing.
 - **THEN** `thegn config validate` reports the collision naming both keys,
   and at runtime files resolve to the first-declared entry
 
-#### Scenario: A superseded duplicate key does not collide
+#### Scenario: A superseded duplicate key with a nonempty normalized extension list does not collide
 
-- **WHEN** two entries share a key and a later one declares different `extensions`
+- **WHEN** two entries share a key and a later one declares a different nonempty `extensions` list after normalization
 - **THEN** validation SHALL use only the later list for that key, as the
   runtime registry does, and SHALL NOT report the earlier list's extensions
   as colliding with another entry

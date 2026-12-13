@@ -16,6 +16,14 @@
 
 use crate::config::LspServerConfig;
 
+// Keep these registry bounds in sync with `thegn_svc::lsp::limits` and its
+// runtime registry validation. Core owns validation and cannot depend on svc.
+const MAX_IDENTITY_BYTES: usize = 4 * 1024;
+const MAX_SCALAR_STRING_BYTES: usize = 64 * 1024;
+const MAX_CONTAINER_ITEMS: usize = 4096;
+const MAX_REGISTRY_ENTRIES: usize = 256;
+const MAX_REGISTRY_ARGS: usize = 256;
+
 /// A built-in language server: its registry key, the extensions it serves, the
 /// `didOpen` languageId, and the default command/args (used only when the
 /// binary is found on `PATH`). The extension sets mirror
@@ -140,11 +148,14 @@ pub fn validate_servers(servers: &[LspServerConfig]) -> Vec<String> {
                  `extensions` (add e.g. `extensions = [\"{key}\"]`)"
             ));
         }
+        if !runtime_eligible(s, key) {
+            continue;
+        }
         if let Some((_, exts)) = folded.iter_mut().find(|(k, _)| k == key) {
             if !declared.is_empty() {
                 *exts = declared;
             }
-        } else {
+        } else if folded.len() < MAX_REGISTRY_ENTRIES {
             folded.push((key.to_string(), declared));
         }
     }
@@ -172,6 +183,26 @@ pub fn validate_servers(servers: &[LspServerConfig]) -> Vec<String> {
     }
 
     errs
+}
+
+/// Whether runtime `Registry::build` accepts this entry before merging it.
+fn runtime_eligible(server: &LspServerConfig, key: &str) -> bool {
+    key.len() <= MAX_IDENTITY_BYTES
+        && server.command.len() <= MAX_IDENTITY_BYTES
+        && server.args.len() <= MAX_REGISTRY_ARGS
+        && server
+            .args
+            .iter()
+            .all(|arg| arg.len() <= MAX_SCALAR_STRING_BYTES)
+        && server.extensions.len() <= MAX_CONTAINER_ITEMS
+        && server
+            .extensions
+            .iter()
+            .all(|ext| ext.len() <= MAX_IDENTITY_BYTES)
+        && server
+            .language_id
+            .as_ref()
+            .is_none_or(|id| id.len() <= MAX_IDENTITY_BYTES)
 }
 
 /// The notice text for an ignored worktree-local LSP declaration.
@@ -327,6 +358,31 @@ mod tests {
             cfg("bar", "b", &["x"]),
         ]);
         assert!(errs.iter().any(|e| e.contains(".x")), "{errs:?}");
+    }
+
+    #[test]
+    fn runtime_rejected_duplicate_does_not_mask_extension_collision() {
+        let mut rejected = cfg("foo", "a", &["y"]);
+        rejected.command = "x".repeat(MAX_IDENTITY_BYTES + 1);
+        let errs = validate_servers(&[
+            cfg("foo", "a", &["x"]),
+            rejected,
+            cfg("bar", "b", &["x"]),
+        ]);
+        assert!(errs.iter().any(|e| e.contains(".x")), "{errs:?}");
+    }
+
+    #[test]
+    fn runtime_entry_cap_is_applied_to_extension_collision_claims() {
+        let mut servers = Vec::new();
+        for i in 0..(MAX_REGISTRY_ENTRIES - BUILTIN_SERVERS.len() - 1) {
+            servers.push(cfg(&format!("filler-{i}"), "server", &["filler"]));
+        }
+        servers.push(cfg("foo", "server", &["x"]));
+        servers.push(cfg("bar", "server", &["x"]));
+
+        let errs = validate_servers(&servers);
+        assert!(!errs.iter().any(|e| e.contains("extension `.x`")), "{errs:?}");
     }
 
     #[test]
