@@ -872,7 +872,18 @@
             "string",
             "null"
           ],
-          "description": "The agent state this session held at the moment it finished\n(`blocked` · `working` · `done` · `idle`). `None` for a live session —\nask `wait`, or read the `Activity` feed, for that."
+          "description": "The agent state this session held at the moment it finished\n(`blocked` · `working` · `done` · `idle`). `None` for a live session —\nread `state`, ask `wait`, or read the `Activity` feed."
+        },
+        "state": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Live agent state (`blocked` · `working` · `done` · `idle`) for a live\nagent session. `None` for a finished session (see `final_state`) and\nfor a pane that does not run an agent program."
+        },
+        "agent": {
+          "type": "boolean",
+          "description": "True when the live pane runs an agent program (same rule the sidebar\nuses). Omitted when false. Finished rows report `false`."
         },
         "recording": {
           "type": [

@@ -154,9 +154,18 @@ pub struct SessionInfo {
     pub exit_code: Option<i32>,
     /// The agent state this session held at the moment it finished
     /// (`blocked` · `working` · `done` · `idle`). `None` for a live session —
-    /// ask `wait`, or read the `Activity` feed, for that.
+    /// read `state`, ask `wait`, or read the `Activity` feed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_state: Option<String>,
+    /// Live agent state (`blocked` · `working` · `done` · `idle`) for a live
+    /// agent session. `None` for a finished session (see `final_state`) and
+    /// for a pane that does not run an agent program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// True when the live pane runs an agent program (same rule the sidebar
+    /// uses). Omitted when false. Finished rows report `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
     /// Set while (or just after) this session is being recorded as an
     /// asciicast: the on-disk path of the `.cast` file. The API returns the
     /// path so a client can audit and locate the recording — never its

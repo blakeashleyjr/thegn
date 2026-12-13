@@ -27,6 +27,27 @@ use super::{
     PreviewFetchRequest, SessionInfo,
 };
 
+#[test]
+fn session_info_without_state_deserializes() {
+    let json = serde_json::json!({
+        "id": "legacy",
+        "program": "sh",
+        "rows": 24,
+        "cols": 80,
+        "created_at_ms": 1,
+        "attached_clients": 0,
+        "final_state": "done"
+    });
+    let info: SessionInfo = serde_json::from_value(json).expect("legacy session row");
+    assert_eq!(info.state, None);
+    assert!(!info.agent);
+    assert_eq!(info.final_state.as_deref(), Some("done"));
+
+    let json = serde_json::to_value(SessionInfo::default()).expect("default session row");
+    assert!(json.get("state").is_none());
+    assert!(json.get("agent").is_none());
+}
+
 /// Records every trait call; returns minimal canned data.
 #[derive(Default)]
 struct FakeApi {

@@ -2062,6 +2062,13 @@
       "changes": [
         "provide-android-sdk-dev-shell"
       ]
+    },
+    {
+      "issue": "THE-3144",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-session-list-live-state"
+      ]
     }
   ]
 }
