@@ -797,6 +797,15 @@ fn audit_cleanup_outcome(worktree: &str, landed: Option<&str>, outcome: &Cleanup
     );
 }
 
+/// Record the post-removal branch hold only if the row still matches the
+/// selection whose checkout was physically removed.
+fn hold_removed_branch_if_unchanged(
+    db: &Db,
+    expected_queue: &thegn_core::db::MergeQueueRow,
+) -> anyhow::Result<bool> {
+    db.hold_merge_cleanup(expected_queue)
+}
+
 fn remove_landed_unaudited(
     db: &Db,
     repo_root: &Path,
@@ -890,8 +899,9 @@ pub(crate) fn remove_landed_with_config(
 
 /// The checkout is already gone: retire the proven landed queue row, keep the
 /// branch, and report it as a removal that deleted nothing but the row. The
-/// row is retired only while it still equals the caller's observation; a row
-/// that changed or was replaced since then is kept, as the normal path does.
+/// row is retired only while it still equals the caller's observation. This
+/// projection has no durable row-generation identity, so an identical row
+/// re-enqueued within the timestamp resolution can still compare equal.
 fn retire_row_of_gone_checkout(
     db: &Db,
     worktree: &str,
@@ -1265,22 +1275,13 @@ fn remove_landed_with_config_unaudited(
         }
     };
     if delete_branch && !queue_removed {
-        match db.list_merge_queue() {
-            Ok(rows) => {
-                if let Some(row) = rows.into_iter().find(|row| row.worktree == worktree)
-                    && thegn_core::merge_sweep::CleanupHold::from_detail(
-                        row.error_detail.as_deref(),
-                    )
-                    .is_none()
-                    && let Err(error) = db.hold_merge_cleanup(&row)
-                {
-                    bookkeeping_errors.push(format!(
-                        "{branch}: retained branch cleanup hold could not be persisted: {error}"
-                    ));
-                }
-            }
+        match hold_removed_branch_if_unchanged(db, expected_queue) {
+            Ok(true) => {}
+            Ok(false) => bookkeeping_errors.push(format!(
+                "{branch}: branch-retained hold comparison failed; cleanup bookkeeping is incomplete"
+            )),
             Err(error) => bookkeeping_errors.push(format!(
-                "{branch}: retained branch cleanup hold could not be checked: {error}"
+                "{branch}: retained branch cleanup hold could not be persisted: {error}"
             )),
         }
     }
@@ -1295,6 +1296,46 @@ fn remove_landed_with_config_unaudited(
         branch_held: delete_branch,
         bookkeeping_errors,
     }
+}
+
+/// Delete a vanished tab's cache only while its registry row still matches the
+/// sample that established it was gone. The comparison is deliberately
+/// conservative: any registry metadata change means another actor may have
+/// recreated the path, so leave its cache and queue entries alone.
+fn delete_sampled_worktree_row(
+    db: &Db,
+    expected: &thegn_core::models::WorktreeRow,
+) -> anyhow::Result<bool> {
+    db.transaction_immediate(|db| {
+        let Some(current) = db.worktree_record(&expected.worktree)? else {
+            return Ok(false);
+        };
+        if !same_worktree_registry_row(expected, &current) {
+            return Ok(false);
+        }
+        db.del_worktree(&expected.worktree)?;
+        Ok(true)
+    })
+}
+
+fn same_worktree_registry_row(
+    left: &thegn_core::models::WorktreeRow,
+    right: &thegn_core::models::WorktreeRow,
+) -> bool {
+    left.worktree == right.worktree
+        && left.branch == right.branch
+        && left.agent == right.agent
+        && left.created_at == right.created_at
+        && left.repo_root == right.repo_root
+        && left.tab_name == right.tab_name
+        && left.session_name == right.session_name
+        && left.location == right.location
+        && left.position == right.position
+        && left.sandbox_backend == right.sandbox_backend
+        && left.observed_backend == right.observed_backend
+        && left.folder_id == right.folder_id
+        && left.env_name == right.env_name
+        && left.sandbox_profile == right.sandbox_profile
 }
 
 /// Probe local session groups for out-of-band removals on a worker. SQLite and
@@ -1312,6 +1353,7 @@ pub(crate) fn spawn_reconcile_removed_tabs(
         // Install before any worker operation so every exit releases ownership.
         let _completion = ReconciliationCompletionGuard;
         let mut sampled_db = None;
+        let mut sampled_registry_rows = Vec::new();
         let settled = SETTLED_GROUPS.get_or_init(|| Mutex::new(HashMap::new()));
         let SampleInputs {
             groups,
@@ -1334,6 +1376,7 @@ pub(crate) fn spawn_reconcile_removed_tabs(
                 })?;
                 let db = Db::open()?;
                 let sample = registry_sample(&db, admitted.config())?;
+                sampled_registry_rows.clone_from(&sample.rows);
                 sampled_db = Some(db);
                 Ok(sample)
             },
@@ -1358,8 +1401,13 @@ pub(crate) fn spawn_reconcile_removed_tabs(
         };
         if let Some(db) = sampled_db {
             for path in &gone {
-                if let Err(error) = db.del_worktree(path) {
-                    tracing::warn!(%error, path, "could not clear vanished worktree cache row");
+                if let Some(expected) = sampled_registry_rows
+                    .iter()
+                    .find(|row| row.worktree == *path)
+                {
+                    if let Err(error) = delete_sampled_worktree_row(&db, expected) {
+                        tracing::warn!(%error, path, "could not clear vanished worktree cache row");
+                    }
                 }
             }
         }
@@ -1552,6 +1600,35 @@ mod tests {
         )
         .unwrap();
         assert!(gone.is_empty());
+    }
+
+    #[test]
+    fn vanished_sample_does_not_delete_a_recreated_worktree_row_or_queue_entry() {
+        let db = Db::open_memory().unwrap();
+        db.put_workspace("/repo", "repo", "git").unwrap();
+        db.put_worktree("repo/feature", "/repo", "/repo/feature", "old", None, None)
+            .unwrap();
+        let sampled = db.worktree_record("/repo/feature").unwrap().unwrap();
+
+        db.del_worktree("/repo/feature").unwrap();
+        db.put_worktree(
+            "repo/feature",
+            "/repo",
+            "/repo/feature",
+            "replacement",
+            None,
+            None,
+        )
+        .unwrap();
+        db.enqueue_merge("/repo/feature", "replacement", "main")
+            .unwrap();
+
+        assert!(!delete_sampled_worktree_row(&db, &sampled).unwrap());
+        assert_eq!(
+            db.worktree_record("/repo/feature").unwrap().unwrap().branch,
+            "replacement"
+        );
+        assert_eq!(db.list_merge_queue().unwrap().len(), 1);
     }
 
     #[test]
@@ -3248,6 +3325,45 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(db.list_merge_queue().unwrap(), rows_before, "row kept");
+        let _ = std::fs::remove_dir_all(&root); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn post_removal_hold_does_not_adopt_a_changed_queue_row() {
+        let _isolation = TestIsolation::new();
+        let db = Db::open_memory().unwrap();
+        let (root, feat) = repo_with_feat(&db, "hold-stale");
+        let feat_s = feat.to_string_lossy().to_string();
+        let commit = record_private_land(&db, &root, &feat_s, "feat");
+        let selected = db
+            .list_merge_queue()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.worktree == feat_s)
+            .expect("landed queue row");
+        assert!(db
+            .defer_merge_cleanup(
+                &selected,
+                thegn_core::merge_sweep::CleanupRetry {
+                    attempts: 1,
+                    next_at: 1,
+                    class_id: None,
+                },
+            )
+            .unwrap());
+
+        assert!(!hold_removed_branch_if_unchanged(&db, &selected).unwrap());
+        let current = db
+            .list_merge_queue()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.worktree == feat_s)
+            .unwrap();
+        assert!(current
+            .error_detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with("thegn-cleanup-retry:")));
+        assert_eq!(current.result_oid.as_deref(), Some(commit.as_str()));
         let _ = std::fs::remove_dir_all(&root); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
