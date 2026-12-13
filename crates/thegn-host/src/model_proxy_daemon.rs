@@ -378,12 +378,32 @@ fn write_config(cfg: &ModelProxyConfig) -> Result<PathBuf> {
     let dir = runtime_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let path = config_path();
-    let json = serde_json::to_string_pretty(cfg).context("serialize model-proxy config")?;
-    // The file carries SecretRef strings (env:/file:), never resolved values.
-    let mut f =
-        std::fs::File::create(&path).with_context(|| format!("write {}", path.display()))?;
-    f.write_all(json.as_bytes())?;
+    write_config_to(&path, cfg)?;
     Ok(path)
+}
+
+/// Publishes the serialized config owner-only and atomically. A valid config
+/// carries SecretRef strings (env:/file:), but the host writes it before
+/// `tgproxy` validates it, so a rejected raw-literal `api_key` would otherwise
+/// sit in a umask-readable file. Atomic replacement also keeps a starting
+/// daemon from parsing a half-written file.
+fn write_config_to(path: &std::path::Path, cfg: &ModelProxyConfig) -> Result<()> {
+    let json = serde_json::to_string_pretty(cfg).context("serialize model-proxy config")?;
+    thegn_core::fsperm::write_owner_only_atomic(path, json.as_bytes())
+        .with_context(|| format!("write {}", path.display()))
+}
+
+/// Kills a just-spawned child whose identity could not be published and reaps
+/// it, so a supervisor retry loop never accumulates zombie processes.
+// The child was just sent SIGKILL (TerminateProcess on Windows), so the wait
+// is bounded; `spawn` runs on the supervisor thread or a one-shot CLI verb,
+// never the event loop.
+#[expect(clippy::disallowed_methods)]
+fn discard_unpublished_child(child: &mut std::process::Child) {
+    let _ = child.kill();
+    if let Err(error) = child.wait() {
+        tracing::debug!(target: "thegn::proxy", %error, "could not reap discarded tgproxy child");
+    }
 }
 
 /// Launches `tgproxy` detached, wrapped into `thegn.slice` like the other
@@ -408,13 +428,16 @@ pub fn spawn(cfg: &ModelProxyConfig) -> Result<bool> {
     if crate::platform::proxy_identity_required() && start_time.is_none() {
         // The child is still ours here, so use its owned handle for bounded
         // cleanup rather than publishing an unverified pid state.
-        let _ = child.kill();
+        discard_unpublished_child(&mut child);
         return Err(anyhow::anyhow!("cannot establish tgproxy process identity"));
     }
     // Publish identity-bound state only after the child identity was captured.
-    if let Err(error) = std::fs::write(pid_path(), encode_pid_state(child.id(), start_time)) {
+    if let Err(error) = thegn_core::fsperm::write_owner_only_atomic(
+        &pid_path(),
+        encode_pid_state(child.id(), start_time).as_bytes(),
+    ) {
         // Do not leave an untracked daemon behind if state publication fails.
-        let _ = child.kill();
+        discard_unpublished_child(&mut child);
         return Err(error).with_context(|| format!("write {}", pid_path().display()));
     }
     *SPAWNED
@@ -1724,6 +1747,54 @@ mod tests {
         );
         let jittered = supervisor_wait(SupervisorStep::Restart, 1).expect("restart waits");
         assert!(jittered > Duration::ZERO && jittered <= Duration::from_secs(120));
+    }
+
+    #[test]
+    fn written_config_is_owner_only_even_with_a_rejected_raw_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        // A pre-existing world-readable file must not keep its loose mode.
+        std::fs::write(&path, b"{}").unwrap();
+        let cfg = ModelProxyConfig {
+            enabled: true,
+            providers: vec![thegn_core::config_model_proxy::ProviderEntry {
+                name: "anthropic".into(),
+                api_key: "sk-raw-literal-test-key".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        write_config_to(&path, &cfg).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let parsed: ModelProxyConfig = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed, cfg);
+        if let Some(mode) = thegn_core::fsperm::mode_bits(&path).unwrap() {
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "config mode {mode:o} is group/world accessible"
+            );
+        }
+    }
+
+    #[test]
+    fn discarded_unpublished_child_is_reaped_not_left_a_zombie() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn long-lived fixture child");
+        let pid = child.id();
+        discard_unpublished_child(&mut child);
+        drop(child);
+        // A zombie keeps its /proc entry (and so its start time) until reaped.
+        assert_eq!(
+            crate::platform::proxy_process_start_time(pid),
+            None,
+            "discarded child {pid} was left unreaped"
+        );
     }
 
     #[test]
