@@ -37,10 +37,10 @@ waits for and SHALL release per-connection resources a client gives up.
 capped, defaulting to the client's read timeout); past it the agent MUST NOT
 start further commands, MUST kill a running one, and SHALL answer with a
 deadline error. Dropping an `fs.watch` subscription SHALL free its agent
-watcher slot via `fs.unwatch` before the client's next `fs.watch`. A
-streaming process's `Exit` event MUST NOT be lost when its output backlog is
-full; a receiver that disconnects without `Exit` SHALL mean only that the
-backlog overflowed.
+watcher slot via `fs.unwatch` when the subscription is dropped, without waiting
+for another `fs.watch` call. A streaming process sends its `Exit` event when
+terminal capacity is available; if the receiver backlog is full, the channel
+disconnects after queued output as an explicit terminal overflow.
 
 #### Scenario: Client gives up on a slow batch
 
@@ -54,10 +54,21 @@ backlog overflowed.
   per-connection watcher cap
 - **THEN** every new watch succeeds and the agent holds only live watchers
 
-#### Scenario: Process exits behind a full backlog
+#### Scenario: Dropping a watch on an open connection
 
-- **WHEN** a streaming process exits while its subscriber's backlog is full
-- **THEN** the subscriber receives the queued output followed by `Exit`
+- **WHEN** a client drops an `fs.watch` subscription and keeps the bridge open
+- **THEN** the agent receives `fs.unwatch` without requiring a later watch call
+
+#### Scenario: Terminal event meets a full process backlog
+
+- **WHEN** a process exits while its receiver backlog is full and unread
+- **THEN** the receiver disconnects after queued output as terminal overflow,
+  without leaving a thread waiting for that receiver
+
+#### Scenario: Process exits with available terminal capacity
+
+- **WHEN** a streaming process exits while its subscriber can accept a terminal event
+- **THEN** the subscriber receives queued output followed by `Exit`
 
 ### Requirement: GitBackend trait with native-first reads
 

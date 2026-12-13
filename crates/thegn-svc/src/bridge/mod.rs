@@ -524,12 +524,12 @@ type Pending = Arc<Mutex<HashMap<u64, Sender<std::result::Result<serde_json::Val
 type Subs = Arc<Mutex<HashMap<u64, Sender<FsEvent>>>>;
 /// Active streaming-process channels: chan → the channel delivering its events.
 type Procs = Arc<Mutex<HashMap<u64, SyncSender<ProcEvent>>>>;
-type DroppedWatches = Arc<Mutex<Vec<u64>>>;
+type DroppedWatches = Arc<(Mutex<Vec<u64>>, std::sync::Condvar)>;
 
 /// A live `fs.watch` subscription ([`BridgeClient::watch`]). Derefs to the
 /// event [`Receiver`]. Dropping it unsubscribes locally at once and frees the
-/// agent's watcher slot (`fs.unwatch`) before the client's next `watch`, so
-/// re-watching never exhausts the per-connection cap.
+/// agent's watcher slot (`fs.unwatch`) through the connection's release worker,
+/// without doing transport I/O in `Drop`.
 pub struct FsWatch {
     rx: Receiver<FsEvent>,
     watch_id: u64,
@@ -560,9 +560,11 @@ impl Drop for FsWatch {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.watch_id);
         self.dropped
+            .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(self.watch_id);
+        self.dropped.1.notify_one();
     }
 }
 
@@ -571,7 +573,7 @@ impl Drop for FsWatch {
 /// RPCs correlated by id. Cloneable handles share one connection via `Arc`.
 pub struct BridgeClient {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
     pending: Pending,
     /// RPC deadline for the default/write path (fetch/push/pull run long).
     timeout: Duration,
@@ -589,10 +591,10 @@ pub struct BridgeClient {
     reader: Mutex<Option<std::thread::JoinHandle<()>>>,
     subs: Subs,
     next_watch: AtomicU64,
-    /// watch_ids whose [`FsWatch`] was dropped; released on the agent with
-    /// `fs.unwatch` before the next `fs.watch` (a Drop must never block on the
-    /// transport).
+    /// watch_ids whose [`FsWatch`] was dropped; the release worker sends their
+    /// `fs.unwatch` requests, while the watch gate orders them before new watches.
     dropped_watches: DroppedWatches,
+    watch_gate: Arc<Mutex<()>>,
     procs: Procs,
     next_chan: AtomicU64,
     /// The spawned agent process, owned so it's killed when the client drops
@@ -677,9 +679,30 @@ impl BridgeClient {
                 return Err(BridgeError::ReaderThread(e));
             }
         };
+        let writer = Arc::new(Mutex::new(Box::new(writer) as Box<dyn Write + Send>));
+        let next_id = Arc::new(AtomicU64::new(1));
+        let dropped_watches: DroppedWatches = Arc::default();
+        let watch_gate = Arc::new(Mutex::new(()));
+        let release_dropped = dropped_watches.clone();
+        let release_gate = watch_gate.clone();
+        let release_writer = writer.clone();
+        let release_closed = closed.clone();
+        let release_ids = next_id.clone();
+        if let Err(error) = thegn_core::thread_name::try_spawn_named("tg-br-unwatch", move || {
+            watch_release_loop(
+                release_dropped,
+                release_gate,
+                release_writer,
+                release_ids,
+                release_closed,
+            )
+        }) {
+            fail_all(&pending, &subs, &procs, &closed);
+            return Err(BridgeError::ReaderThread(error));
+        }
         Ok(BridgeClient {
-            writer: Arc::new(Mutex::new(Box::new(writer))),
-            next_id: AtomicU64::new(1),
+            writer,
+            next_id,
             pending,
             timeout: env_timeout("THEGN_BRIDGE_TIMEOUT_SECS", 120),
             read_timeout: env_timeout("THEGN_BRIDGE_READ_TIMEOUT_SECS", 20),
@@ -687,7 +710,8 @@ impl BridgeClient {
             reader: Mutex::new(Some(handle)),
             subs,
             next_watch: AtomicU64::new(1),
-            dropped_watches: Arc::default(),
+            dropped_watches,
+            watch_gate,
             procs,
             next_chan: AtomicU64::new(1),
             child: Mutex::new(child),
@@ -704,6 +728,7 @@ impl BridgeClient {
     pub fn close(&self, deadline: Duration) -> CloseReport {
         let end = Instant::now() + deadline;
         fail_all(&self.pending, &self.subs, &self.procs, &self.closed);
+        self.dropped_watches.1.notify_all();
         self.shut_writer();
         let taken = self.child.lock().ok().and_then(|mut g| g.take());
         let child_reaped = {
@@ -932,6 +957,7 @@ impl BridgeClient {
     /// `fs.event` notifications; they arrive on the returned watch until it is
     /// dropped or the client (and thus the connection) drops.
     pub fn watch(&self, path: &str) -> Result<FsWatch> {
+        let _gate = self.watch_gate.lock().unwrap_or_else(PoisonError::into_inner);
         self.release_dropped_watches();
         let (tx, rx) = channel();
         let watch_id = self.next_watch.fetch_add(1, Ordering::SeqCst);
@@ -940,6 +966,7 @@ impl BridgeClient {
         let params = serde_json::json!({ "path": path, "watch_id": watch_id });
         if let Err(e) = self.call("fs.watch", params) {
             self.subs.lock().unwrap().remove(&watch_id);
+            self.queue_unwatch(watch_id);
             return Err(e);
         }
         Ok(FsWatch {
@@ -955,15 +982,38 @@ impl BridgeClient {
     /// `fs.unwatch` keeps the watcher until the connection ends, as before.
     fn release_dropped_watches(&self) {
         let dropped = std::mem::take(
-            &mut *self
-                .dropped_watches
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
+            &mut *self.dropped_watches.0.lock().unwrap_or_else(PoisonError::into_inner),
         );
         for watch_id in dropped {
-            let params = serde_json::json!({ "watch_id": watch_id });
-            if let Err(error) = self.call_within("fs.unwatch", params, self.read_timeout) {
-                tracing::debug!(target: "thegn::bridge", watch_id, %error, "fs.unwatch failed");
+            self.write_unwatch(watch_id);
+        }
+    }
+
+    fn queue_unwatch(&self, watch_id: u64) {
+        self.dropped_watches
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(watch_id);
+        self.dropped_watches.1.notify_one();
+    }
+
+    fn write_unwatch(&self, watch_id: u64) {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let request = Request {
+            id,
+            method: "fs.unwatch".to_string(),
+            params: serde_json::json!({ "watch_id": watch_id }),
+        };
+        let Ok(payload) = serde_json::to_string(&request) else {
+            return;
+        };
+        if let Ok(mut writer) = self.writer.lock() {
+            if let Err(error) = writer
+                .write_all(&framing::encode(&payload))
+                .and_then(|()| writer.flush())
+            {
+                tracing::debug!(target: "thegn::bridge", watch_id, %error, "fs.unwatch write failed");
             }
         }
     }
@@ -992,8 +1042,8 @@ impl BridgeClient {
     /// its stdin with [`proc_stdin`](Self::proc_stdin), end it with
     /// [`proc_kill`](Self::proc_kill). Events flow until the process exits or the
     /// connection drops. The output backlog is bounded; `Disconnected` without
-    /// an `Exit` means the backlog overflowed, and the caller should stop the
-    /// remote process with [`proc_kill`](Self::proc_kill).
+    /// an `Exit` means output or terminal capacity overflowed, and the caller
+    /// should stop the remote process with [`proc_kill`](Self::proc_kill).
     pub fn spawn_proc(
         &self,
         argv: &[&str],
@@ -1050,6 +1100,7 @@ impl Drop for BridgeClient {
     /// the resulting EOF; use [`BridgeClient::close`] to wait for it.
     fn drop(&mut self) {
         fail_all(&self.pending, &self.subs, &self.procs, &self.closed);
+        self.dropped_watches.1.notify_all();
         self.shut_writer();
         if let Ok(mut guard) = self.child.lock()
             && let Some(c) = guard.take()
@@ -1113,6 +1164,60 @@ fn spawn_reader_thread(
     thegn_core::thread_name::try_spawn_named("thegn-br-read", f)
 }
 
+fn watch_release_loop(
+    dropped: DroppedWatches,
+    gate: Arc<Mutex<()>>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    next_id: Arc<AtomicU64>,
+    closed: Arc<AtomicBool>,
+) {
+    loop {
+        let (queue, changed) = (&dropped.0, &dropped.1);
+        {
+            let pending = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if pending.is_empty() && !closed.load(Ordering::Acquire) {
+                let (pending, _) = changed
+                    .wait_timeout(pending, Duration::from_millis(100))
+                    .unwrap_or_else(PoisonError::into_inner);
+                drop(pending);
+            }
+        }
+        if closed.load(Ordering::Acquire) {
+            return;
+        }
+        let _gate = gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let ids = std::mem::take(
+            &mut *queue.lock().unwrap_or_else(PoisonError::into_inner),
+        );
+        for watch_id in ids {
+            write_unwatch_frame(&writer, &next_id, watch_id);
+        }
+    }
+}
+
+fn write_unwatch_frame(
+    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    next_id: &AtomicU64,
+    watch_id: u64,
+) {
+    let request = Request {
+        id: next_id.fetch_add(1, Ordering::SeqCst),
+        method: "fs.unwatch".to_string(),
+        params: serde_json::json!({ "watch_id": watch_id }),
+    };
+    let Ok(payload) = serde_json::to_string(&request) else {
+        return;
+    };
+    if let Ok(mut writer) = writer.lock() {
+        if let Err(error) = writer
+            .write_all(&framing::encode(&payload))
+            .and_then(|()| writer.flush())
+        {
+            tracing::debug!(target: "thegn::bridge", watch_id, %error, "fs.unwatch write failed");
+        }
+    }
+}
+
 /// Kill `child` and reap it, waiting up to `deadline`. If it has not exited by
 /// then, a short-lived reaper thread finishes the `wait` so no zombie remains
 /// (the kill is already sent, so the wait is bounded by the kernel). Returns
@@ -1158,27 +1263,17 @@ fn fail_all(pending: &Pending, subs: &Subs, procs: &Procs, closed: &AtomicBool) 
     subs.lock().unwrap_or_else(PoisonError::into_inner).clear();
 }
 
-/// Deliver a channel's terminal `Exit` without blocking the caller (the client
-/// reader thread). `Disconnected` without `Exit` is the documented overflow
-/// signal, so an exit must not be lost just because the subscriber's backlog is
-/// full of output it has not read yet: in that case a short-lived thread owns
-/// the last Sender and enqueues the `Exit` once the subscriber drains a slot
-/// (or gives up when the Receiver is dropped).
+/// Deliver a channel's terminal `Exit` without blocking the client reader thread.
+/// A full backlog is terminal overflow: disconnect after queued output, so no
+/// per-process thread can remain parked waiting for an unread receiver.
 fn deliver_proc_exit(chan: u64, tx: SyncSender<ProcEvent>, code: i32) {
     match tx.try_send(ProcEvent::Exit { code }) {
         Ok(()) => {}
         Err(TrySendError::Disconnected(_)) => {
             tracing::debug!(target: "thegn::bridge", chan, "proc.exit subscriber disconnected");
         }
-        Err(TrySendError::Full(event)) => {
-            let spawned = thegn_core::thread_name::try_spawn_named("thegn-br-pexit", move || {
-                if tx.send(event).is_err() {
-                    tracing::debug!(target: "thegn::bridge", chan, "proc.exit subscriber dropped before draining");
-                }
-            });
-            if let Err(error) = spawned {
-                tracing::warn!(target: "thegn::bridge", chan, %error, "could not deliver proc.exit to a full backlog");
-            }
+        Err(TrySendError::Full(_)) => {
+            tracing::warn!(target: "thegn::bridge", chan, "proc.exit terminal event overflowed the full subscriber backlog");
         }
     }
 }
@@ -1687,13 +1782,20 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
                 "exec" | "exec.batch" | "proc.list" | "fs.read" => {
                     let (w, worker_cancel) = (writer.clone(), cancel.clone());
                     let req_id = req.id;
+                    // Start a batch's budget when its frame is received, before
+                    // it can wait in the shared admission queue.
+                    let batch_end = (req.method == "exec.batch").then(|| batch_deadline(&req));
                     let expiry_writer = w.clone();
                     let result = bridge_admission().submit_expiring(
                         worker_cancel.clone(),
                         move || {
                             let resp = match req.method.as_str() {
                                 "exec" => exec_response(&req, &worker_cancel),
-                                "exec.batch" => exec_batch_response(&req, &worker_cancel),
+                                "exec.batch" => exec_batch_response(
+                                    &req,
+                                    &worker_cancel,
+                                    batch_end.unwrap_or_else(Instant::now),
+                                ),
                                 "proc.list" => proc_response(&req),
                                 _ => read_response(&req),
                             };
@@ -2105,7 +2207,16 @@ fn exec_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
     }
 }
 
-fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
+fn batch_deadline(req: &Request) -> Instant {
+    let budget = serde_json::from_value::<BatchParams>(req.params.clone())
+        .ok()
+        .and_then(|p| p.deadline_ms)
+        .map_or(DEFAULT_BATCH_DEADLINE, Duration::from_millis)
+        .min(MAX_BATCH_DEADLINE);
+    Instant::now() + budget
+}
+
+fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>, batch_end: Instant) -> Response {
     let p: BatchParams = match serde_json::from_value(req.params.clone()) {
         Ok(p) => p,
         Err(e) => return resp_err(req.id, format!("bad exec.batch params: {e}")),
@@ -2123,11 +2234,10 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
     // The client stops waiting after its own deadline and never cancels us,
     // so the whole batch shares one budget: past it, remaining commands are
     // not started and a running one is killed.
-    let budget = p
-        .deadline_ms
-        .map_or(DEFAULT_BATCH_DEADLINE, Duration::from_millis)
-        .min(MAX_BATCH_DEADLINE);
-    let batch_end = Instant::now() + budget;
+    let budget = batch_end.saturating_duration_since(Instant::now());
+    if budget.is_zero() {
+        return resp_err(req.id, "exec.batch exceeded its total deadline".into());
+    }
     let per_command = exec_deadline();
     // Each command runs independently; a spawn failure becomes a synthetic
     // exit=-1 result rather than failing the whole batch, so one bad subcommand
@@ -2148,14 +2258,14 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
             );
         }
         results.push(
-            do_exec_within(
+            do_exec_until(
                 &ExecParams {
                     argv,
                     cwd: None,
                     env: p.env.clone(),
                 },
                 cancel,
-                per_command.min(remaining),
+                (Instant::now() + per_command.min(remaining)).min(batch_end),
             )
             .unwrap_or_else(|_error| ExecResult {
                 stdout: String::new(),
@@ -2463,7 +2573,14 @@ fn do_exec_within(
     cancel: &Arc<AtomicBool>,
     deadline: Duration,
 ) -> Result<ExecResult> {
+    do_exec_until(p, cancel, Instant::now() + deadline)
+}
+
+fn do_exec_until(p: &ExecParams, cancel: &Arc<AtomicBool>, deadline: Instant) -> Result<ExecResult> {
     check_command_shape(&p.argv, &p.env)?;
+    if Instant::now() >= deadline {
+        bail!("bridge exec deadline elapsed before launch");
+    }
     let Some((cmd, args)) = p.argv.split_first() else {
         bail!("empty argv");
     };
@@ -2481,7 +2598,7 @@ fn do_exec_within(
     for (k, v) in &p.env {
         c.env(k, v);
     }
-    let mut result = output_bounded(c, deadline, cancel).context("bridge exec failed")?;
+    let mut result = output_bounded_until(c, deadline, cancel).context("bridge exec failed")?;
     // Diagnostics cross the bridge into host logs and status lines: scrub
     // secret-shaped text (THE-312). stdout is data and is never rewritten.
     result.stderr = thegn_core::ci_log::redact(&result.stderr);
@@ -2521,10 +2638,21 @@ fn check_command_shape(argv: &[String], env: &[(String, String)]) -> Result<()> 
 /// deadlocks) and killing the child if it outlives `deadline`. Mirrors the host's
 /// `git::output_bounded`. A killed child yields `exit = -1`.
 fn output_bounded(
-    mut c: Command,
+    c: Command,
     deadline: Duration,
     cancel: &Arc<AtomicBool>,
 ) -> Result<ExecResult> {
+    output_bounded_until(c, Instant::now() + deadline, cancel)
+}
+
+fn output_bounded_until(
+    mut c: Command,
+    deadline: Instant,
+    cancel: &Arc<AtomicBool>,
+) -> Result<ExecResult> {
+    if Instant::now() >= deadline {
+        bail!("bridge exec deadline elapsed before launch");
+    }
     crate::plugin::proc::set_process_group(&mut c);
     c.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2579,11 +2707,10 @@ fn output_bounded(
             return Err(error).context("spawn stderr capture reader");
         }
     };
-    let start = Instant::now();
     let status = loop {
         match child.try_wait().context("wait")? {
             Some(s) => break Some(s),
-            None if cancel.load(Ordering::Acquire) || start.elapsed() >= deadline => {
+            None if cancel.load(Ordering::Acquire) || Instant::now() >= deadline => {
                 crate::plugin::proc::kill_group(child.id());
                 if let Err(error) = child.wait() {
                     tracing::debug!(%error, "could not reap bridge child after cancellation or deadline");
@@ -2596,7 +2723,13 @@ fn output_bounded(
     let mut readers_remaining = 2;
     let mut readers_timed_out = false;
     while readers_remaining > 0 {
-        match done_rx.recv_timeout(Duration::from_secs(2)) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            readers_timed_out = true;
+            crate::plugin::proc::kill_group(child.id());
+            break;
+        }
+        match done_rx.recv_timeout(remaining.min(Duration::from_secs(2))) {
             Ok(()) => readers_remaining -= 1,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 readers_timed_out = true;
@@ -2819,9 +2952,8 @@ mod tests {
     }
 
     #[test]
-    fn proc_exit_is_delivered_after_a_full_backlog_drains() {
-        // THE-3321: an Exit arriving while the subscriber's backlog is full
-        // must not be lost (Disconnected without Exit means "overflow").
+    fn proc_exit_on_a_full_backlog_is_reported_as_terminal_overflow() {
+        // THE-3321: a full receiver must not create a parked thread per exit.
         let (proc_tx, proc_rx) = sync_channel(2);
         for _ in 0..2 {
             proc_tx
@@ -2848,38 +2980,48 @@ mod tests {
             closed,
         );
         for _ in 0..2 {
-            assert!(matches!(
-                proc_rx.recv_timeout(Duration::from_secs(2)),
-                Ok(ProcEvent::Out { .. })
-            ));
+            assert!(matches!(proc_rx.try_recv(), Ok(ProcEvent::Out { .. })));
         }
-        assert_eq!(
-            proc_rx.recv_timeout(Duration::from_secs(2)),
-            Ok(ProcEvent::Exit { code: 7 })
-        );
+        assert!(matches!(
+            proc_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
     }
 
     #[test]
-    fn shutdown_exit_is_delivered_after_a_full_backlog_drains() {
+    fn shutdown_delivers_exit_when_the_receiver_has_capacity() {
         let (proc_tx, proc_rx) = sync_channel(1);
-        proc_tx
-            .try_send(ProcEvent::Out {
-                stream: "stdout".into(),
-                data: b"x".to_vec(),
-            })
-            .unwrap();
         let procs: Procs = Arc::new(Mutex::new(HashMap::from([(1, proc_tx)])));
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let subs: Subs = Arc::new(Mutex::new(HashMap::new()));
         fail_all(&pending, &subs, &procs, &AtomicBool::new(false));
-        assert!(matches!(
-            proc_rx.recv_timeout(Duration::from_secs(2)),
-            Ok(ProcEvent::Out { .. })
-        ));
         assert_eq!(
             proc_rx.recv_timeout(Duration::from_secs(2)),
             Ok(ProcEvent::Exit { code: -1 })
         );
+    }
+
+    #[test]
+    fn multiple_full_proc_receivers_do_not_park_exit_threads() {
+        let receivers: Vec<_> = (0..MAX_PROCS_PER_CONNECTION * 2)
+            .map(|chan| {
+                let (tx, rx) = sync_channel(1);
+                tx.try_send(ProcEvent::Out {
+                    stream: "stdout".into(),
+                    data: vec![chan as u8],
+                })
+                .unwrap();
+                deliver_proc_exit(chan as u64, tx, 0);
+                rx
+            })
+            .collect();
+        for rx in receivers {
+            assert!(matches!(rx.try_recv(), Ok(ProcEvent::Out { .. })));
+            assert!(matches!(
+                rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            ));
+        }
     }
 
     #[test]
@@ -3435,6 +3577,33 @@ mod tests {
     }
 
     #[test]
+    fn dropping_watch_sends_unwatch_without_a_later_watch_call() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (unwatch_tx, unwatch_rx) = channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let writer: SharedWriter = Arc::new(Mutex::new(Box::new(stream.try_clone().unwrap())));
+            let mut reader = FramedReader::new(stream);
+            while let Ok(Some(body)) = reader.read_message() {
+                let request: Request = serde_json::from_str(&body).unwrap();
+                if request.method == "fs.unwatch" {
+                    let _ = unwatch_tx.send(request.params);
+                }
+                write_frame(&writer, &resp_ok(request.id, serde_json::json!({})));
+            }
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let client = BridgeClient::new(stream.try_clone().unwrap(), stream).unwrap();
+        drop(client.watch("/tmp").unwrap());
+        let params = unwatch_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drop must release the watch on the still-open bridge");
+        assert_eq!(params, serde_json::json!({ "watch_id": 1 }));
+        client.close(Duration::from_secs(1));
+    }
+
+    #[test]
     fn fs_unwatch_is_idempotent_and_rejects_bad_params() {
         let mut watchers = HashMap::new();
         let req = Request {
@@ -3566,7 +3735,11 @@ mod tests {
             }),
         };
         let started = Instant::now();
-        let response = exec_batch_response(&req, &Arc::new(AtomicBool::new(false)));
+        let response = exec_batch_response(
+            &req,
+            &Arc::new(AtomicBool::new(false)),
+            batch_deadline(&req),
+        );
         assert!(
             started.elapsed() < Duration::from_secs(4),
             "batch ran {:?} past a 300 ms budget",
@@ -3582,6 +3755,42 @@ mod tests {
     }
 
     #[test]
+    fn queued_exec_batch_does_not_launch_after_its_deadline() {
+        let limiter = Arc::new(AdmissionLimiter::with_queue_wait(Duration::from_secs(2)));
+        let mut permits = Vec::new();
+        while let Some(permit) = limiter.try_acquire() {
+            permits.push(permit);
+        }
+        let marker = std::env::temp_dir().join(format!("tg-batch-deadline-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let req = Request {
+            id: 1,
+            method: "exec.batch".into(),
+            params: serde_json::json!({
+                "cmds": [["touch", marker.to_string_lossy()]],
+                "deadline_ms": 40,
+            }),
+        };
+        let deadline = batch_deadline(&req);
+        let (done_tx, done_rx) = channel();
+        limiter
+            .submit(Arc::new(AtomicBool::new(false)), move || {
+                let response = exec_batch_response(
+                    &req,
+                    &Arc::new(AtomicBool::new(false)),
+                    deadline,
+                );
+                let _ = done_tx.send(response);
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        drop(permits);
+        let response = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(response.err.as_deref().is_some_and(|e| e.contains("deadline")));
+        assert!(!marker.exists(), "queued command launched after its deadline");
+    }
+
+    #[test]
     fn exec_batch_within_its_deadline_returns_every_result() {
         let req = Request {
             id: 1,
@@ -3591,7 +3800,11 @@ mod tests {
                 "deadline_ms": 10_000,
             }),
         };
-        let response = exec_batch_response(&req, &Arc::new(AtomicBool::new(false)));
+        let response = exec_batch_response(
+            &req,
+            &Arc::new(AtomicBool::new(false)),
+            batch_deadline(&req),
+        );
         let results: Vec<ExecResult> = serde_json::from_value(response.ok.unwrap()).unwrap();
         assert_eq!(
             results.iter().map(|r| r.exit).collect::<Vec<_>>(),
@@ -3609,7 +3822,11 @@ mod tests {
                 "env": []
             }),
         };
-        let response = exec_batch_response(&req, &Arc::new(AtomicBool::new(false)));
+        let response = exec_batch_response(
+            &req,
+            &Arc::new(AtomicBool::new(false)),
+            batch_deadline(&req),
+        );
         assert_eq!(
             response.err.as_deref(),
             Some("bad exec.batch params: too many commands")
@@ -4109,6 +4326,21 @@ mod tests {
             limiter.try_acquire().is_some(),
             "the timed-out bridge work releases admission capacity"
         );
+    }
+
+    #[test]
+    fn output_bounded_kills_pipe_holding_descendant_at_short_deadline() {
+        let mut c = Command::new("sh");
+        c.args(["-c", "sleep 30 & echo hi"]);
+        let start = Instant::now();
+        let result = output_bounded(
+            c,
+            Duration::from_millis(300),
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(result.stdout, "hi\n");
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
