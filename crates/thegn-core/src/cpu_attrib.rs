@@ -37,7 +37,7 @@ use crate::sandbox_cpucap::scope_slug;
 
 /// Most rows a tree renders, the "+N more" row included. Workspaces, worktrees
 /// and the thegn/outside tail are always kept; processes are trimmed first,
-/// then panes.
+/// then gate/agent job rows, then panes.
 pub const MAX_ROWS: usize = 64;
 
 /// Default number of processes listed under each pane.
@@ -555,7 +555,12 @@ fn build_inner(
         .fold(Usage::default(), |acc, u| acc.plus(*u));
     let thegn = inputs.thegn.ui.plus(inputs.thegn.daemon);
     // Scopes overlap the process tree, so count whichever sum is larger.
-    let attributed = at_least(panes_sum.plus(thegn), scopes_sum.unwrap_or_default());
+    let mut attributed = at_least(panes_sum.plus(thegn), scopes_sum.unwrap_or_default());
+    // A pane with unknown CPU (an unprimed sample) leaves the attributed CPU
+    // unknown: subtracting a partial sum would pass pane CPU off as "outside".
+    if pane_usage.values().any(|u| u.cpu_pct.is_none()) {
+        attributed.cpu_pct = None;
+    }
     let mut clamped = false;
     let outside = if partial {
         inputs.thegn.other
@@ -620,7 +625,8 @@ fn proc_usage(p: &TopProc) -> Usage {
 }
 
 /// Trim `rows` to `budget` (the "+N more" row included): process rows go first,
-/// from the bottom up, then pane rows; workspaces and worktrees always stay.
+/// from the bottom up, then job rows, then pane rows; workspaces and worktrees
+/// always stay.
 fn cap_rows(rows: Vec<AttribRow>, budget: usize) -> Vec<AttribRow> {
     if rows.len() <= budget {
         return rows;
@@ -661,7 +667,7 @@ mod tests {
     use super::{
         AttribInputs, AttribRow, MAX_LOOSE_JOBS, MAX_ROWS, Owner, PaneOwner, PaneUsage, RowKind,
         ScopeKind, ScopeUsage, SelfUsage, SortKey, TOP_PER_PANE, TOP_WORKTREES, TopProc,
-        UNNAMED_JOBS, Usage, at_least, build, build_compact, pane_label,
+        UNNAMED_JOBS, Usage, at_least, build, build_compact, cap_rows, pane_label,
     };
 
     const EPS: f32 = 1e-4;
@@ -906,6 +912,29 @@ mod tests {
     }
 
     #[test]
+    fn unknown_pane_cpu_keeps_outside_from_absorbing_pane_cpu() {
+        // Every pane's CPU is unprimed but thegn's own CPU and the system total
+        // are known: outside must fall back to the measured `other` bucket
+        // instead of reporting total - thegn (which would include pane CPU).
+        let owners = vec![owner(1, "w", "w/a", "1", None)];
+        let panes = vec![PaneUsage {
+            pane_id: 1,
+            usage: Usage::new(None, Some(10)),
+        }];
+        let tree = build(
+            &inputs(&owners, Some(panes.as_slice()), &[]),
+            SortKey::Cpu,
+            3,
+        );
+        assert!(!tree.partial);
+        assert!(tree.total.cpu_pct.is_some());
+        let outside = find(&tree.rows, "outside thegn");
+        assert!(close(outside.cpu_pct, thegn().other.cpu_pct.unwrap()));
+        // Memory is still known on every side, so it subtracts as before.
+        assert_eq!(outside.rss, Some(tree.total.rss.unwrap() - 10 - 150));
+    }
+
+    #[test]
     fn outside_thegn_clamps_at_zero_and_flags_it() {
         let owners = vec![owner(1, "w", "w/a", "1", Some(""))];
         let panes = vec![pane(1, 500.0, 50_000)];
@@ -1015,6 +1044,30 @@ mod tests {
         let count = |k: RowKind| tree.rows.iter().filter(|r| r.kind == k).count();
         assert_eq!(count(RowKind::Worktree), 5);
         assert_eq!(count(RowKind::Pane), MAX_ROWS - 1 - 5 - 1 - 4);
+    }
+
+    #[test]
+    fn cap_trims_job_rows_after_procs_and_before_panes() {
+        // The documented tiers: processes, then gate/agent job rows, then panes.
+        let r = |kind: RowKind, label: &str| AttribRow {
+            depth: 2,
+            kind,
+            label: label.into(),
+            cpu_pct: None,
+            share_of_total: None,
+            rss: None,
+            target: None,
+        };
+        let rows = vec![
+            r(RowKind::Worktree, "wt"),
+            r(RowKind::Pane, "pane"),
+            r(RowKind::Proc, "proc"),
+            r(RowKind::Job, "job"),
+        ];
+        // Budget 3 keeps two rows plus "+N more": proc and job go, pane stays.
+        let out = cap_rows(rows, 3);
+        let labels: Vec<&str> = out.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["wt", "pane", "+2 more"]);
     }
 
     fn scope(kind: Option<ScopeKind>, slug: Option<&str>, cpu: f32, rss: u64) -> ScopeUsage {
