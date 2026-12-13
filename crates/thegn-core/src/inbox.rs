@@ -283,9 +283,8 @@ pub fn diff(
                 .filter(|id| !removed.contains(id.as_str()) && !on_page.contains(id.as_str()))
                 .cloned()
                 .collect();
-            let mut have: HashSet<String> = seen.iter().cloned().collect();
             for id in page_ids {
-                if !removed.contains(id.as_str()) && have.insert(id.clone()) {
+                if !removed.contains(id.as_str()) {
                     seen.push(id);
                 }
             }
