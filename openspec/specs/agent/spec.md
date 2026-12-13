@@ -766,6 +766,11 @@ harness's per-worktree allow-list when the harness has one.
 - WHEN an entry `command = "codex"` has `model = "o3"`
 - THEN the interactive launch is `codex -m o3` and the headless launch is `codex exec <prompt> -m o3`
 
+#### Scenario: Braces in a model remain literal in a headless launch
+
+- WHEN an entry's configured model contains braces, such as `model = "weird{x}model"`
+- THEN the headless harness receives the configured model as a literal model argument
+
 #### Scenario: A model on a flagless harness is a config error
 
 - WHEN an entry whose harness has no model flag sets `model`

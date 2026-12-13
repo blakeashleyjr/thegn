@@ -787,13 +787,21 @@ pub fn resolve_agent(cfg: &Config, agent: &str, agent_command: &str) -> Option<S
 /// a session was discovered whose id passes the shape check. Any miss returns
 /// `None` — a cold launch, exactly as before this capability existed.
 pub fn auto_resume_id(cfg: &Config, agent: &str, latest_session: Option<&str>) -> Option<String> {
-    // Trim like `resolve_agent`, so the name that launched is the name that resumes.
-    let agent = agent.trim();
     let entry = cfg
         .agents
         .iter()
         .chain(cfg.tools.iter())
-        .find(|a| a.name == agent)?;
+        .find(|a| a.name == agent)
+        .or_else(|| {
+            let trimmed = agent.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            cfg.agents
+                .iter()
+                .chain(cfg.tools.iter())
+                .find(|a| a.name == trimmed)
+        })?;
     if !entry.resume {
         return None;
     }
@@ -2438,6 +2446,20 @@ mod tests {
         let cfg = cfg_with_resume("claude", "claude", true);
         assert_eq!(
             auto_resume_id(&cfg, "  claude\n", Some("sess-abc")).as_deref(),
+            Some("sess-abc")
+        );
+    }
+
+    #[test]
+    fn auto_resume_prefers_an_exact_padded_agent_name() {
+        let mut cfg = cfg_with_resume("claude", "claude", false);
+        let mut padded = cfg.agents[0].clone();
+        padded.name = "claude ".to_string();
+        padded.resume = true;
+        cfg.agents.push(padded);
+
+        assert_eq!(
+            auto_resume_id(&cfg, "claude ", Some("sess-abc")).as_deref(),
             Some("sess-abc")
         );
     }
