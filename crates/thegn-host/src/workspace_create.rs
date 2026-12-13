@@ -426,6 +426,16 @@ fn parse_workspace_url(input: &str) -> Result<ParsedWorkspaceUrl> {
         .strip_suffix(".git")
         .unwrap_or(canonical_origin)
         .to_owned();
+    let destination_name = workspace_destination_name(repo, &canonical_origin);
+    Ok(ParsedWorkspaceUrl {
+        clone_url,
+        canonical_origin,
+        label: repo.to_string(),
+        destination_name,
+    })
+}
+
+fn workspace_destination_name(repo: &str, canonical_origin: &str) -> String {
     let slug: String = repo
         .chars()
         .map(|c| {
@@ -444,12 +454,7 @@ fn parse_workspace_url(input: &str) -> Result<ParsedWorkspaceUrl> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    Ok(ParsedWorkspaceUrl {
-        clone_url,
-        canonical_origin,
-        label: repo.to_string(),
-        destination_name: format!("{slug}-{suffix}"),
-    })
+    format!("{slug}-{suffix}")
 }
 
 pub(crate) fn configured_origin(
@@ -625,6 +630,52 @@ pub(crate) fn workspace_clone_dest(
     })
 }
 
+/// Destinations used by earlier versions of URL normalization, plus the
+/// original label-based location. Keep lookup shared by the picker and resolver.
+fn workspace_clone_dest_candidates(
+    cfg: &thegn_core::config::Config,
+    parsed: &ParsedWorkspaceUrl,
+) -> Vec<std::path::PathBuf> {
+    let workspaces_dir =
+        std::path::PathBuf::from(thegn_core::util::expand_tilde(&cfg.workspaces_dir));
+    let current = workspaces_dir.join(&parsed.destination_name);
+    let old_origin = parsed.canonical_origin.trim_end_matches(".git");
+    let old_hashed = workspaces_dir.join(workspace_destination_name(&parsed.label, old_origin));
+    let label = workspaces_dir.join(&parsed.label);
+    let mut candidates = vec![current];
+    for candidate in [old_hashed, label] {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    candidates
+}
+
+fn existing_workspace_clone(
+    cfg: &thegn_core::config::Config,
+    parsed: &ParsedWorkspaceUrl,
+) -> Result<Option<std::path::PathBuf>> {
+    for candidate in workspace_clone_dest_candidates(cfg, parsed) {
+        if !candidate.exists() {
+            continue;
+        }
+        if existing_origin_matches(&candidate, &parsed.canonical_origin) {
+            return Ok(Some(candidate));
+        }
+        if has_expected_origin_without_head(&candidate, &parsed.canonical_origin) {
+            anyhow::bail!(
+                "workspace destination is an incomplete clone (no HEAD): {}; remove it and retry",
+                candidate.display()
+            );
+        }
+        anyhow::bail!(
+            "workspace destination already exists with a different or unreadable origin: {}",
+            candidate.display()
+        );
+    }
+    Ok(None)
+}
+
 fn clone_workspace_repo_with_deadline(
     url: &str,
     dest: &std::path::Path,
@@ -780,8 +831,8 @@ fn clone_workspace_repo_with_deadline(
 /// The `git clone` for a workspace. `--progress` forces git to emit its
 /// transfer counters even though stderr is a pipe, not a TTY; we stream them to
 /// the picker's cloning panel. `--origin origin` pins the remote name: reuse
-/// (`existing_origin_matches`, `thegn repos`) and the spec read `origin`, so a
-/// user's `clone.defaultRemoteName` must not rename it.
+/// (`existing_origin_matches`, `thegn repo provenance`) and the spec read
+/// `origin`, so a user's `clone.defaultRemoteName` must not rename it.
 fn workspace_clone_command(cwd: &std::path::Path, url: &str, staging: &std::path::Path) -> Command {
     let mut command = thegn_core::util::git_cmd(cwd);
     command
@@ -1357,37 +1408,10 @@ pub(crate) fn plan_new_workspace_input(
             Err(error) => return SubmitPlan::Invalid(error.to_string()),
         };
         let dest = workspace_clone_dest(input, cfg).expect("validated URL has a clone destination");
-        if dest.exists() {
-            if existing_origin_matches(&dest, &parsed.canonical_origin) {
-                return SubmitPlan::Local(input.to_string());
-            }
-            if has_expected_origin_without_head(&dest, &parsed.canonical_origin) {
-                return SubmitPlan::Invalid(format!(
-                    "workspace destination is an incomplete clone (no HEAD): {}; remove it and retry",
-                    dest.display()
-                ));
-            }
-            return SubmitPlan::Invalid(format!(
-                "workspace destination already exists with a different or unreadable origin: {}",
-                dest.display()
-            ));
-        }
-        let legacy = std::path::PathBuf::from(thegn_core::util::expand_tilde(&cfg.workspaces_dir))
-            .join(&parsed.label);
-        if legacy.exists() {
-            if existing_origin_matches(&legacy, &parsed.canonical_origin) {
-                return SubmitPlan::Local(input.to_string());
-            }
-            if has_expected_origin_without_head(&legacy, &parsed.canonical_origin) {
-                return SubmitPlan::Invalid(format!(
-                    "workspace destination is an incomplete clone (no HEAD): {}; remove it and retry",
-                    legacy.display()
-                ));
-            }
-            return SubmitPlan::Invalid(format!(
-                "workspace destination already exists with a different or unreadable origin: {}",
-                legacy.display()
-            ));
+        match existing_workspace_clone(cfg, &parsed) {
+            Ok(Some(_)) => return SubmitPlan::Local(input.to_string()),
+            Ok(None) => {}
+            Err(error) => return SubmitPlan::Invalid(error.to_string()),
         }
         return SubmitPlan::Clone {
             url: parsed.clone_url,
@@ -1714,23 +1738,18 @@ pub(crate) fn resolve_workspace_input(
     anyhow::ensure!(!input.is_empty(), "no project path or URL given");
 
     let root = if let Ok(parsed) = parse_workspace_url(input) {
-        let workspaces_dir =
-            std::path::PathBuf::from(thegn_core::util::expand_tilde(&cfg.workspaces_dir));
-        let dest = workspace_clone_dest(input, cfg).expect("parsed URL has a clone destination");
-        let legacy = workspaces_dir.join(&parsed.label);
-        let dest = if !dest.exists() && existing_origin_matches(&legacy, &parsed.canonical_origin) {
-            legacy
-        } else {
-            dest
-        };
+        let dest = existing_workspace_clone(cfg, &parsed)?;
         // URL inputs are cloned OFF the loop before this runs (NewWorkspace
         // handler → spawn_blocking → workspace_clone_rx drain); by the time
         // this is called the clone must already be on disk.
-        anyhow::ensure!(
-            dest.exists(),
-            "clone of {input} not materialized at {} (the clone runs off-loop first)",
-            dest.display()
-        );
+        let Some(dest) = dest else {
+            let expected =
+                workspace_clone_dest(input, cfg).expect("parsed URL has a clone destination");
+            anyhow::bail!(
+                "clone of {input} not materialized at {} (the clone runs off-loop first)",
+                expected.display()
+            );
+        };
         anyhow::ensure!(
             verified_existing_origin_matches(&dest, &parsed.canonical_origin),
             "clone of {input} is incomplete or its canonical origin does not match at {}",
@@ -2982,6 +3001,45 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
             plan_new_workspace_input(url, &cfg),
             SubmitPlan::Local(ref path) if path == url
         ));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn repeated_git_url_reuses_its_pre_normalization_hashed_checkout() {
+        let mut cfg = thegn_core::config::Config::default();
+        let root = tmp("legacy-repeated-git-url");
+        std::fs::remove_dir_all(&root).unwrap_or(());
+        std::fs::create_dir_all(&root).unwrap();
+        cfg.workspaces_dir = root.to_string_lossy().into_owned();
+        let url = "https://github.com/acme/repo.git.git";
+        let source = committed_fixture_repo(&root);
+        let source_url = source.to_string_lossy().into_owned();
+        let old_dest = root.join("repo-git-956f17a0713660c5");
+        let old_dest_string = old_dest.to_string_lossy().into_owned();
+        assert!(fixture_git(&root, &["clone", &source_url, &old_dest_string]).status.success());
+        assert!(
+            fixture_git(&old_dest, &["remote", "set-url", "origin", url])
+                .status
+                .success()
+        );
+        std::fs::write(old_dest.join("local-work.txt"), b"keep me\n").unwrap();
+        assert_ne!(workspace_clone_dest(url, &cfg).unwrap(), old_dest);
+
+        assert!(matches!(
+            plan_new_workspace_input(url, &cfg),
+            SubmitPlan::Local(ref path) if path == url
+        ));
+        let resolved = resolve_workspace_input(url, &cfg).unwrap();
+        assert!(matches!(
+            resolved,
+            WorkspaceResolution::Repo { ref root, .. }
+                if root == &std::fs::canonicalize(&old_dest).unwrap()
+        ));
+        assert_eq!(
+            std::fs::read_to_string(old_dest.join("local-work.txt")).unwrap(),
+            "keep me\n"
+        );
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 

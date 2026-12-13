@@ -69,6 +69,12 @@ The native host SHALL let the user create a workspace by entering a local path o
 - **WHEN** the user enters a git URL
 - **THEN** the repository is cloned into the workspaces directory, registered, and switched to
 
+URL clones always name the configured Git remote `origin`, including when
+`clone.defaultRemoteName` is set in Git configuration. URL identity removes at
+most one trailing `.git` suffix, so `repo.git.git` remains distinct from
+`repo.git` and `repo`. Existing clones from earlier versions are still reused
+when their recorded `origin` matches the requested URL.
+
 #### Scenario: Reuse a URL destination only when it is a verified matching workspace
 
 - **WHEN** the canonical destination for a URL already exists
