@@ -184,13 +184,18 @@ pub(super) fn redirect_stderr_to(file: std::fs::File) -> Option<StderrGuard> {
 
 /// Is a process with this pid alive?
 pub fn pid_alive(pid: i64) -> bool {
-    if pid <= 0 {
+    // An out-of-range pid (e.g. a corrupt pidfile) names no process; never
+    // truncate it onto an unrelated live one.
+    let Ok(pid) = u32::try_from(pid) else {
+        return false;
+    };
+    if pid == 0 {
         return false;
     }
     // SAFETY: probing a foreign pid with the narrowest access right; the
     // handle is closed on every path.
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
             return false;
         }
@@ -1317,6 +1322,17 @@ mod tests {
     use std::sync::{Mutex, PoisonError};
 
     static SPAWN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// A pid past `u32::MAX` must not wrap onto a live process: our own pid
+    /// plus 2^32 used to truncate back to this process and report alive.
+    #[test]
+    fn out_of_range_pid_is_not_alive() {
+        let own = i64::from(std::process::id());
+        assert!(pid_alive(own));
+        assert!(!pid_alive(own + (1_i64 << 32)));
+        assert!(!pid_alive(i64::MAX));
+        assert!(!pid_alive(-1));
+    }
 
     /// The whole tree dies on `terminate()`: spawn `cmd /C ping -n 30 …`
     /// (cmd.exe parent + ping child), terminate the job, and verify the
