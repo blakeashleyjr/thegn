@@ -641,16 +641,11 @@ pub fn parse_test_output(output: &str) -> Vec<TestNode> {
                 first_location.clone(),
                 first_failure_message(output),
             ));
-        } else if trimmed.starts_with('✓') || trimmed.starts_with("PASS ") {
+        } else if let Some(name) = marker_result(trimmed, '✓', "PASS ") {
+            nodes.push(test_node(name, TestState::Pass, None, None));
+        } else if let Some(name) = marker_result(trimmed, '✗', "FAIL ") {
             nodes.push(test_node(
-                trimmed.trim_start_matches('✓').trim(),
-                TestState::Pass,
-                None,
-                None,
-            ));
-        } else if trimmed.starts_with('✗') || trimmed.starts_with("FAIL ") {
-            nodes.push(test_node(
-                trimmed.trim_start_matches('✗').trim(),
+                name,
                 TestState::Fail,
                 first_location.clone(),
                 first_failure_message(output),
@@ -658,6 +653,14 @@ pub fn parse_test_output(output: &str) -> Vec<TestNode> {
         }
     }
     dedup_nodes(nodes)
+}
+
+/// `✓ name` / `PASS name` (and the `✗`/`FAIL` pair): the id is the bare
+/// name, so a later pass replaces an earlier failure of the same test.
+fn marker_result<'a>(line: &'a str, glyph: char, word: &str) -> Option<&'a str> {
+    line.strip_prefix(glyph)
+        .or_else(|| line.strip_prefix(word))
+        .map(str::trim)
 }
 
 /// XCTest / swift-testing line: `Test Case '-[Module.Suite testX]' passed (…)`
@@ -809,6 +812,20 @@ mod tests {
         let failed = nodes.iter().find(|n| n.id == "activity::quiet").unwrap();
         assert_eq!(failed.state, TestState::Fail);
         assert_eq!(failed.location.as_ref().unwrap().line, 123);
+    }
+
+    #[test]
+    fn pass_and_fail_word_markers_share_one_test_id() {
+        let failed = parse_test_output("FAIL src/sum.test.js\n");
+        let passed = parse_test_output("PASS src/sum.test.js\n");
+        assert_eq!(failed[0].id, "src/sum.test.js");
+        assert_eq!(passed[0].id, "src/sum.test.js");
+        // A later green run must clear the earlier failure, not sit beside it.
+        let mut st = TestPanelState::default();
+        st.merge_results(&failed);
+        st.merge_results(&passed);
+        assert_eq!(st.summary.failed, 0);
+        assert_eq!(st.summary.passed, 1);
     }
 
     #[test]

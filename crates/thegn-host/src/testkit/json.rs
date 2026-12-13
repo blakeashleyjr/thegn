@@ -102,10 +102,10 @@ fn parse_dart(text: &str) -> Vec<TestNode> {
                     .and_then(Value::as_str)
                     .unwrap_or("<test>")
                     .to_string();
-                // Skip dart's synthetic "loading …" harness tests.
-                if name.starts_with("loading ") {
-                    continue;
-                }
+                // Dart's synthetic "loading …" harness tests are dropped by
+                // their `hidden` testDone flag, not by name: a real test may
+                // be called "loading …", and a suite that fails to load
+                // reports `hidden: false` so its failure must stay visible.
                 let loc = dart_location(t);
                 by_id.insert(
                     id,
@@ -325,6 +325,25 @@ mod tests {
         let fail = nodes.iter().find(|n| n.id == "is broken").unwrap();
         assert_eq!(fail.state, TestState::Fail);
         assert!(fail.message.as_deref().unwrap().contains("Expected"));
+    }
+
+    #[test]
+    fn dart_json_keeps_real_loading_tests_and_failed_suite_loads() {
+        let text = r#"
+{"type":"testStart","test":{"id":1,"name":"loading /x/test/bad_test.dart","url":null}}
+{"type":"error","testID":1,"error":"Failed to load: compile error","stackTrace":""}
+{"type":"testDone","testID":1,"result":"error","hidden":false}
+{"type":"testStart","test":{"id":2,"name":"loading spinner shows","url":"file:///x/test/ui_test.dart","line":3}}
+{"type":"testDone","testID":2,"result":"success","skipped":false,"hidden":false}
+"#;
+        let nodes = parse("dart", text);
+        let spinner = nodes.iter().find(|n| n.id == "loading spinner shows");
+        assert_eq!(spinner.unwrap().state, TestState::Pass);
+        let load = nodes
+            .iter()
+            .find(|n| n.id == "loading /x/test/bad_test.dart")
+            .expect("a failed suite load must surface");
+        assert_eq!(load.state, TestState::Fail);
     }
 
     #[test]
