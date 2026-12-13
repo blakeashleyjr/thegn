@@ -985,6 +985,13 @@ message instead of installing.
 - **THEN** a confirmation modal names the host and the runtime before any
   install runs, and declining fails provisioning with the decline recorded
 
+#### Scenario: A consent ask lapses with its provisioning attempt
+
+- **WHEN** the provisioning attempt that asked for install consent finishes
+  (the ask timed out or the attempt aborted) before the user answers
+- **THEN** a still-queued confirmation modal is never raised, an already-open
+  one closes with a "lapsed" status line, and no grant or decline is reported
+
 #### Scenario: Background paths defer instead of installing
 
 - **WHEN** eager pre-provisioning or warm-pool reconcile encounters a host

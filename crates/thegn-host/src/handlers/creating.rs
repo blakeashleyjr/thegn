@@ -73,8 +73,18 @@ pub(crate) fn open_tab(
         // NOT map the generation: leave the placeholder unopened and let the
         // worker's authoritative TabOpened open a fresh tab under its deduped,
         // non-colliding name.
-        if creating_tabs.contains(&(tab.clone(), 0)) {
-            gen_tab.insert(generation, (tab, 0));
+        //
+        // THE-3463: a placeholder another in-flight GENERATION already owns is
+        // not shared either. Aliasing it would let that creation's
+        // reconcile_name rename the group under this one, and its failure tear
+        // down the splash this one is using. Leave this generation unmapped
+        // until its own authoritative TabOpened.
+        let key = (tab, 0);
+        let owned_by_other = gen_tab
+            .iter()
+            .any(|(other, mapped)| *other != generation && *mapped == key);
+        if creating_tabs.contains(&key) && !owned_by_other {
+            gen_tab.insert(generation, key);
         }
         return;
     }
@@ -941,6 +951,111 @@ mod tests {
             session.worktrees[0].path, "/wt/live",
             "the live tab's path is untouched",
         );
+    }
+
+    /// THE-3463: two in-flight creations whose optimistic names collide must
+    /// not share one placeholder. The second stays unmapped, so the first's
+    /// rename (worker settled on `-1`) and failure never touch the second, and
+    /// the second's authoritative `TabOpened` opens its own tab.
+    #[test]
+    fn open_tab_does_not_alias_another_generations_placeholder() {
+        let mut session = Session::default();
+        let mut model = FrameModel::default();
+        let mut sb = SidebarState::default();
+        let mut loading = LoadingState::default();
+        let mut creating_tabs: HashSet<Key> = HashSet::new();
+        let mut gen_tab: GenTab = HashMap::new();
+        let open = |session: &mut Session,
+                    model: &mut FrameModel,
+                    sb: &mut SidebarState,
+                    loading: &mut LoadingState,
+                    creating_tabs: &mut HashSet<Key>,
+                    gen_tab: &mut GenTab,
+                    generation: u64| {
+            open_tab(
+                session,
+                model,
+                sb,
+                loading,
+                creating_tabs,
+                gen_tab,
+                None,
+                generation,
+                "repo/x".to_string(),
+                format!("/wt/opt-{generation}"),
+                true,
+            );
+        };
+        // A (gen 1) opens the placeholder; B (gen 2) collides optimistically.
+        open(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            1,
+        );
+        open(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            2,
+        );
+        assert_eq!(gen_tab.get(&1), Some(&("repo/x".to_string(), 0)));
+        assert!(
+            !gen_tab.contains_key(&2),
+            "B must not alias A's placeholder"
+        );
+        // Idempotent re-open by the OWNER still maps.
+        open(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            1,
+        );
+        assert_eq!(gen_tab.get(&1), Some(&("repo/x".to_string(), 0)));
+
+        // B's worker settles on repo/x-1: B gets its own fresh tab and A's
+        // placeholder keeps its name.
+        open_or_reconcile(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            None,
+            2,
+            "repo/x-1".to_string(),
+            "/wt/x-1".to_string(),
+            String::new(),
+            true,
+        );
+        assert!(session.worktrees.iter().any(|g| g.name == "repo/x"));
+        assert!(session.worktrees.iter().any(|g| g.name == "repo/x-1"));
+        assert_eq!(gen_tab.get(&1), Some(&("repo/x".to_string(), 0)));
+        assert_eq!(gen_tab.get(&2), Some(&("repo/x-1".to_string(), 0)));
+
+        // B fails: only B's tab goes; A's splash group survives.
+        abort_gen(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            2,
+        );
+        assert!(session.worktrees.iter().any(|g| g.name == "repo/x"));
+        assert!(!session.worktrees.iter().any(|g| g.name == "repo/x-1"));
+        assert!(creating_tabs.contains(&("repo/x".to_string(), 0)));
     }
 
     /// After the collision above, a `Failed`/abort for that generation must NOT

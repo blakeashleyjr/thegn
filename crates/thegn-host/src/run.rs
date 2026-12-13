@@ -13221,6 +13221,14 @@ async fn event_loop<T: Terminal>(
             // Env healed → allow a fresh halt modal on the next failure.
             halt_dismissed.clear();
         }
+        if let Some(status) = crate::handlers::host::close_lapsed_consent(
+            &hout.finished,
+            &mut pending_host_consent,
+            &mut active_menu,
+        ) {
+            model.status = status;
+            dirty = true;
+        }
         if let Some((menu_ov, host)) = hout.consent {
             active_menu = Some(menu_ov);
             pending_host_consent = Some(host);

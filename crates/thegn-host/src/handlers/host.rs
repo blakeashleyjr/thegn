@@ -36,6 +36,11 @@ pub(crate) struct HostDrainOutcome {
     /// The per-drain cap left events queued: the loop re-arms its one shared
     /// wake so the rest are applied next turn (lossless, never dropped).
     pub more: bool,
+    /// Hosts whose driver reported `Done` this drain. Any consent ask they
+    /// queued is void (the parked flight is gone, so an answer would be a
+    /// no-op); the loop closes a consent modal already up for one of them via
+    /// [`close_lapsed_consent`].
+    pub finished: Vec<String>,
 }
 
 pub(crate) struct HostRuntime {
@@ -85,6 +90,12 @@ impl HostRuntime {
                     }
                 }
                 HostUiEvent::Done { host, result } => {
+                    // The driver gave up on (or got past) its consent ask: a
+                    // still-queued modal would be answered into the void.
+                    self.pending_consent.retain(|(h, _)| h != &host);
+                    if !out.finished.contains(&host) {
+                        out.finished.push(host.clone());
+                    }
                     let v = self.state.entry(host).or_default();
                     v.provisioning = false;
                     match result {
@@ -120,6 +131,7 @@ impl HostRuntime {
             let out = self.drain(true, &mut budget, &mut rotation);
             merged.dirty |= out.dirty;
             merged.any_ready |= out.any_ready;
+            merged.finished.extend(out.finished);
             if !out.more {
                 break;
             }
@@ -129,6 +141,7 @@ impl HostRuntime {
         let last = self.drain(overlay_open, &mut budget, &mut rotation);
         merged.dirty |= last.dirty;
         merged.any_ready |= last.any_ready;
+        merged.finished.extend(last.finished);
         merged.consent = last.consent;
         merged
     }
@@ -158,6 +171,33 @@ impl HostRuntime {
         }
         None
     }
+}
+
+/// Close the install-consent modal when its host's driver already finished
+/// (consent timeout, abort, or another path resolved it): answering it would be
+/// a no-op that the status line misreports as granted/declined. Only the modal
+/// that actually carries this host's `host-install` confirm is closed. Returns
+/// the status line when one was closed.
+pub(crate) fn close_lapsed_consent(
+    finished: &[String],
+    pending: &mut Option<String>,
+    active_menu: &mut Option<MenuOverlay>,
+) -> Option<String> {
+    let host = pending.as_ref().filter(|h| finished.contains(h))?.clone();
+    *pending = None;
+    let is_consent_modal = active_menu.as_ref().is_some_and(|m| {
+        m.items().iter().any(|i| {
+            matches!(&i.choice, MenuChoice::Confirm { tag: "host-install", arg } if arg == &host)
+        })
+    });
+    if !is_consent_modal {
+        return None;
+    }
+    *active_menu = None;
+    let name = host.strip_prefix("host:").unwrap_or(&host);
+    Some(format!(
+        "host {name}: install ask lapsed — grant from System ▸ Hosts"
+    ))
 }
 
 /// The per-host install-consent confirm modal. `[y]` resolves the parked
@@ -561,6 +601,60 @@ mod tests {
         assert!(menu.title.contains("podman"));
         // Drained queue: no duplicate modal next turn.
         assert!(rt.drain_all(false).consent.is_none());
+    }
+
+    /// THE-3463: a consent ask queued behind another overlay must not be raised
+    /// once its driver finished (timeout/abort) — answering it is a no-op.
+    #[test]
+    fn queued_consent_is_dropped_when_its_driver_finishes() {
+        let (mut rt, tx) = runtime_with(vec![HostUiEvent::NeedsConsent {
+            host: "host:a".into(),
+            runtime: "podman".into(),
+        }]);
+        assert!(
+            rt.drain_all(true).consent.is_none(),
+            "queued behind overlay"
+        );
+        tx.send(HostUiEvent::Done {
+            host: "host:a".into(),
+            result: Err(HostFailure {
+                step: HostStep::Consent,
+                error: "consent timed out".into(),
+                retryable: false,
+            }),
+        })
+        .unwrap();
+        let out = rt.drain_all(false);
+        assert!(out.consent.is_none(), "lapsed ask must not be raised");
+        assert_eq!(out.finished, vec!["host:a".to_string()]);
+    }
+
+    /// THE-3463: a consent modal already up when its driver finishes is closed
+    /// (and only that modal), so the user's answer is not silently dropped.
+    #[test]
+    fn open_consent_modal_closes_when_its_driver_finishes() {
+        let finished = vec!["host:a".to_string()];
+        let mut pending = Some("host:a".to_string());
+        let mut menu = Some(consent_menu("host:a", "podman"));
+        let status = close_lapsed_consent(&finished, &mut pending, &mut menu).expect("closed");
+        assert!(status.contains("lapsed"), "{status}");
+        assert!(menu.is_none());
+        assert!(pending.is_none());
+
+        // Another host's driver finishing leaves the modal alone.
+        let mut pending = Some("host:a".to_string());
+        let mut menu = Some(consent_menu("host:a", "podman"));
+        let other = vec!["host:b".to_string()];
+        assert!(close_lapsed_consent(&other, &mut pending, &mut menu).is_none());
+        assert!(menu.is_some());
+        assert_eq!(pending.as_deref(), Some("host:a"));
+
+        // A stale pending mark never closes an unrelated menu.
+        let mut pending = Some("host:a".to_string());
+        let mut menu = Some(consent_menu("host:z", "podman"));
+        assert!(close_lapsed_consent(&finished, &mut pending, &mut menu).is_none());
+        assert!(menu.is_some());
+        assert!(pending.is_none());
     }
 
     #[test]
