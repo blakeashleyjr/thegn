@@ -50,11 +50,14 @@ request changes its canonical form and requires approval again.
 
 Literal `containerEnv` and `remoteEnv` values do not prompt, but host-variable
 substitution is clamped: `${localEnv:NAME}` is available only when `NAME` is in
-the effective `[sandbox] env_passthrough` list. A blocked name becomes empty
-and is reported without exposing its value. `${localEnv:NAME:default}` and
+the effective `[sandbox] env_passthrough` list. A blocked name uses its default
+(or becomes empty when no default is present) and is reported without exposing
+its value. `${localEnv:NAME:default}` and
 `${containerEnv:NAME:default}` use the text after the first `:` following the
 name when `NAME` is unset or blocked (a set but empty value stays empty); the
-allowlist always checks the bare `NAME`.
+allowlist always checks the bare `NAME`. On the native path, explicitly
+declared `containerEnv` values are available for substitution. Values supplied
+only by the image are unavailable.
 
 Under a named profile (`--profile <name>`), ambient credentials are denied
 by default for sandboxes, devcontainer `${localEnv:}` substitutions and

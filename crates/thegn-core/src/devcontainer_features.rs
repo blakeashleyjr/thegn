@@ -100,10 +100,9 @@ pub fn parse_ref(id: &str) -> FeatureRef {
 
 /// Collect installable [`Feature`]s from a devcontainer. A feature whose value
 /// is `false` is disabled and skipped; an object value supplies options; a
-/// string value is the `version` option (the reference CLI's
-/// `getFeatureValueObject` maps a non-object value onto the feature's
-/// `version` option; a feature without one ignores the extra `VERSION`); any
-/// other value means "enable, no options".
+/// string value is the `version` option; any other value means
+/// "enable, no options". The native runner exports `VERSION` unconditionally,
+/// leaving each feature's install script to decide whether to read it.
 pub fn features_of(dc: &DevContainer) -> Vec<Feature> {
     dc.features
         .iter()
@@ -225,16 +224,17 @@ rm -rf "$_tg_d"
 /// Empty when there are no features. `remote_user` seeds the feature env.
 ///
 /// Step ids are `devcontainer.feature.<short-name>`. When two features share a
-/// short name (`ghcr.io/a/node` and `ghcr.io/b/node`), every colliding step id
-/// gains its 1-based install position (`devcontainer.feature.node.1`) so
-/// progress, logs and timings keyed by step id stay distinct; the label keeps
-/// the short name.
+/// short name, colliding ids gain a positional suffix. The allocator reserves
+/// every plain id first, so a feature named `node.1` cannot collide with the
+/// suffixed id for `node`; labels always keep the short name.
 pub fn feature_steps(dc: &DevContainer, remote_user: &str) -> Vec<ProvisionStep> {
     let ordered = install_order(&features_of(dc), &dc.override_feature_install_order);
     let names: Vec<String> = ordered
         .iter()
         .map(|f| parse_ref(&f.id).short_name().to_string())
         .collect();
+    let mut allocated = std::collections::BTreeSet::new();
+    let reserved: std::collections::BTreeSet<String> = names.iter().cloned().collect();
     ordered
         .iter()
         .zip(&names)
@@ -242,10 +242,17 @@ pub fn feature_steps(dc: &DevContainer, remote_user: &str) -> Vec<ProvisionStep>
         .map(|(index, (f, name))| {
             let shared = names.iter().filter(|other| *other == name).count() > 1;
             let id = if shared {
-                format!("devcontainer.feature.{name}.{}", index + 1)
+                let mut id = format!("devcontainer.feature.{name}.{}", index + 1);
+                while reserved.contains(id.strip_prefix("devcontainer.feature.").unwrap_or(&id))
+                    || allocated.contains(&id)
+                {
+                    id.push_str(".1");
+                }
+                id
             } else {
                 format!("devcontainer.feature.{name}")
             };
+            allocated.insert(id.clone());
             ProvisionStep {
                 id,
                 label: format!("devcontainer feature: {name}"),
@@ -424,6 +431,24 @@ mod tests {
             .filter(|s| s.label == "devcontainer feature: node")
             .count();
         assert_eq!(node_labels, 2);
+    }
+
+    #[test]
+    fn feature_step_ids_reserve_plain_names_before_suffixes() {
+        let dc = parse(
+            r#"{ "image": "x", "features": {
+                "ghcr.io/a/node:1": {},
+                "ghcr.io/b/node:1": {},
+                "ghcr.io/c/node.1:1": {}
+            } }"#,
+        )
+        .unwrap();
+        let steps = feature_steps(&dc, "root");
+        let ids: Vec<&str> = steps.iter().map(|step| step.id.as_str()).collect();
+        let unique: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "duplicate step ids: {ids:?}");
+        assert!(ids.contains(&"devcontainer.feature.node.1.1"), "{ids:?}");
+        assert!(ids.contains(&"devcontainer.feature.node.1"), "{ids:?}");
     }
 
     #[test]
