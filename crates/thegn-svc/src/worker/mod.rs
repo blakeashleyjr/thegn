@@ -34,7 +34,7 @@ use std::time::Duration;
 use thegn_core::worker::{BillingClass, ResultArtifact, WorkerCaps, WorkerSpec, WorkerState};
 
 pub use events::EventKind;
-use ledger::WorkerLedger;
+pub use ledger::WorkerLedger;
 
 /// Boxed provider future (keeps the trait object-safe without extra deps).
 pub type PFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ProviderError>> + Send + 'a>>;

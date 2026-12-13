@@ -59,32 +59,32 @@ impl WorkerRuntime {
         {
             anyhow::bail!("worker runtime scope does not match ledger row");
         }
-        if row.cancel_pending {
-            if let Some(reference) = row.provider_ref.as_deref() {
-                match self
-                    .provider
-                    .cancel(&ProviderRef(reference.to_string()))
-                    .await
-                {
-                    Ok(()) | Err(ProviderError::NotFound) => {
-                        self.ledger.set_cancel_pending(id, false).await?;
-                        self.ledger
-                            .apply_state(id, WorkerState::Cancelled, false, None, None)
-                            .await?;
-                        return Ok(Tick::Done);
-                    }
-                    Err(ProviderError::RateLimited { retry_after }) => {
-                        return Ok(Tick::Backoff(Some(retry_after)));
-                    }
-                    Err(error) => {
-                        tracing::debug!(
-                            worker = id,
-                            code = error.stable_code(),
-                            "worker cancellation retry failed: {}",
-                            error.safe_summary()
-                        );
-                        return Ok(Tick::Backoff(None));
-                    }
+        if row.cancel_pending
+            && let Some(reference) = row.provider_ref.as_deref()
+        {
+            match self
+                .provider
+                .cancel(&ProviderRef(reference.to_string()))
+                .await
+            {
+                Ok(()) | Err(ProviderError::NotFound) => {
+                    self.ledger.set_cancel_pending(id, false).await?;
+                    self.ledger
+                        .apply_state(id, WorkerState::Cancelled, false, None, None)
+                        .await?;
+                    return Ok(Tick::Done);
+                }
+                Err(ProviderError::RateLimited { retry_after }) => {
+                    return Ok(Tick::Backoff(Some(retry_after)));
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        worker = id,
+                        code = error.stable_code(),
+                        "worker cancellation retry failed: {}",
+                        error.safe_summary()
+                    );
+                    return Ok(Tick::Backoff(None));
                 }
             }
         }

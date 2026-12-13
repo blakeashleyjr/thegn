@@ -42,6 +42,7 @@ impl WorkerLedger {
     }
 
     /// Record the intent (ledger row + roster row) before the provider create.
+    #[allow(clippy::too_many_arguments)] // one column per ledger field, mirrored by the roster row
     pub async fn begin(
         &self,
         id: &str,

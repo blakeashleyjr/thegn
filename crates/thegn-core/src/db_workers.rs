@@ -567,7 +567,7 @@ mod tests {
             approval_id: Some("opaque\nrequest".into()),
             approval_summary: Some("review".into()),
         };
-        db.cloud_worker_append_events("w1", &[request.clone()], Some("approval-open"))
+        db.cloud_worker_append_events("w1", std::slice::from_ref(&request), Some("approval-open"))
             .unwrap();
         let padding: Vec<_> = (0..EVENT_RETENTION + 2)
             .map(|n| NewWorkerEvent {
@@ -602,7 +602,7 @@ mod tests {
             approval_summary: None,
         };
         reopened
-            .cloud_worker_append_events("w1", &[resolved.clone()], Some("approval-close"))
+            .cloud_worker_append_events("w1", std::slice::from_ref(&resolved), Some("approval-close"))
             .unwrap();
         let more: Vec<_> = (0..EVENT_RETENTION + 2)
             .map(|n| NewWorkerEvent {
