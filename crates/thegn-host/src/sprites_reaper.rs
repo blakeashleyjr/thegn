@@ -428,13 +428,19 @@ pub(crate) fn pass(envs: &[ReapEnv<'_>], bound: &BoundSet, now_ms: i64) -> Summa
         scope: OwnerScope,
     }
     let mut accounts: BTreeMap<String, Account<'_>> = BTreeMap::new();
+    // Envs whose account cannot be told (no provider or no scope). Such an env
+    // may share an account with an opted-in one, and its policy (no opt-in, or
+    // a larger ceiling) must count, so none of them means no lifetime destroys.
+    let mut unresolved: Vec<&str> = Vec::new();
     for env in envs {
         let Some(api) = env.api.as_deref() else {
             tracing::debug!(target: "thegn::provider", env = %env.name, "sprites reaper: provider unavailable; skipped");
+            unresolved.push(&env.name);
             continue;
         };
         let Some(scope) = api.scope() else {
             tracing::debug!(target: "thegn::provider", env = %env.name, "sprites reaper: no ownership scope; skipped");
+            unresolved.push(&env.name);
             continue;
         };
         let account = accounts
@@ -453,10 +459,21 @@ pub(crate) fn pass(envs: &[ReapEnv<'_>], bound: &BoundSet, now_ms: i64) -> Summa
 
     let mut summary = Summary::default();
     for account in accounts.values() {
-        let lifetime = account_lifetime(&account.policy);
         if !account.policy.iter().any(|&(reap, _)| reap) {
             continue; // no env of this account opts in
         }
+        let lifetime = if unresolved.is_empty() {
+            account_lifetime(&account.policy)
+        } else {
+            // Fail closed: stale records are still cleared, nothing is destroyed.
+            tracing::debug!(
+                target: "thegn::provider",
+                envs = ?account.envs,
+                unresolved = ?unresolved,
+                "sprites reaper: a sprites env's account is unknown and may be this one; no lifetime destroys"
+            );
+            0
+        };
         // List first, so a create racing this pass has already written its
         // intent when the ledger is read below.
         let rows = match account.api.listing() {
@@ -1065,6 +1082,52 @@ mod tests {
         assert_eq!(fake.lists.load(Ordering::Relaxed), 1);
         assert!(fake.destroys.lock().unwrap().is_empty());
         assert!(summary.destroyed.is_empty());
+    }
+
+    #[test]
+    fn pass_destroys_nothing_while_a_sibling_env_cannot_be_resolved() {
+        // THE-3476: env "b" does not opt in, but its provider cannot be built
+        // (or has no scope), so whether it shares "a"'s account is unknown.
+        // Its sprites must not get "a"'s lifetime: fail closed.
+        let unscoped = || {
+            Arc::new(Fake {
+                scope: None,
+                listing: Mutex::new(None),
+                destroys: Mutex::new(Vec::new()),
+                lists: std::sync::atomic::AtomicUsize::new(0),
+            })
+        };
+        for sibling in [
+            None,
+            Some(Box::new(unscoped()) as Box<dyn ReapApi>),
+        ] {
+            let _state = crate::testenv::IsolatedState::new();
+            let fake = seed();
+            let summary = pass(
+                &[
+                    reap_env("a", &fake, true, 3600),
+                    ReapEnv {
+                        name: "b".into(),
+                        api: sibling,
+                        lifetime_reap: false,
+                        max_lifetime_secs: 0,
+                    },
+                ],
+                &BoundSet::default(),
+                NOW_MS,
+            );
+            assert!(fake.destroys.lock().unwrap().is_empty());
+            assert!(summary.destroyed.is_empty());
+            assert!(summary.running.is_empty());
+            assert!(registry::read_checked("sx-old").unwrap().is_some());
+            // Records whose sprite is confirmed gone are still cleared.
+            let mut forgotten = summary.forgotten.clone();
+            forgotten.sort();
+            assert_eq!(
+                forgotten,
+                vec!["sx-gone".to_string(), "sx-stale".to_string()]
+            );
+        }
     }
 
     #[test]
