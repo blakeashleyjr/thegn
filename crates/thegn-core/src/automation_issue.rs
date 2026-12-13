@@ -234,10 +234,10 @@ mod tests {
     fn overflow_count_agrees_with_candidates_on_duplicate_old_ids() {
         // Duplicate ids in `old`: the last occurrence wins for both functions.
         let old = vec![iss("linear:A-1", &["x"]), iss("linear:A-1", &["y"])];
-        let mut new: Vec<Issue> = (0..MAX_ISSUE_EVENTS_PER_REFRESH)
-            .map(|n| iss(&format!("linear:B-{n}"), &[]))
-            .collect();
-        new.push(iss("linear:A-1", &["y"]));
+        let mut new = vec![iss("linear:A-1", &["y"])];
+        new.extend(
+            (0..MAX_ISSUE_EVENTS_PER_REFRESH).map(|n| iss(&format!("linear:B-{n}"), &[])),
+        );
         let candidates = matched_candidates(&old, &new, true);
         assert_eq!(candidates.len(), MAX_ISSUE_EVENTS_PER_REFRESH);
         assert!(candidates.iter().all(|i| i.id != "linear:A-1"));

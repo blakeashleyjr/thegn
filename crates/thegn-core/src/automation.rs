@@ -728,9 +728,8 @@ fn evaluate_one(
         .or_default()
         .push(now_secs);
     if rule.once_per_key {
-        if !next.once_keys.contains(&event.key) {
-            next.once_keys.push(event.key.clone());
-        }
+        // The earlier once-per-key check guarantees this key is absent.
+        next.once_keys.push(event.key.clone());
         let excess = next.once_keys.len().saturating_sub(MAX_ONCE_KEYS);
         next.once_keys.drain(..excess);
     }

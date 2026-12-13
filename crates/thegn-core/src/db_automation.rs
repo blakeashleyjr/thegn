@@ -884,7 +884,7 @@ mod tests {
             last_fired_at: Some(99),
             recent_fires: vec![1, 99],
             action_fires: BTreeMap::from([("notify.push".into(), vec![99])]),
-            once_keys: vec![EventKey("k1".into())],
+            once_keys: vec![EventKey("k2".into()), EventKey("k1".into())],
             updated_at: 100,
         };
         db.put_automation_state(&state).unwrap();
