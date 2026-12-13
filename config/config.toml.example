@@ -1467,8 +1467,9 @@ command = "aider --model sonnet"
 # [mcp_servers.git]
 # command = ["npx", "-y", "@modelcontextprotocol/server-git"]  # launch argv
 # args    = ["--repo", "."]                                     # extra args
-# source  = { type = "npm", package = "@modelcontextprotocol/server-git", version = "0.5.0" }
+# source  = { type = "npm", package = "@modelcontextprotocol/server-git", version = "0.5.0", bin = "mcp-server-git" }
 #                                 # optional: acquire the binary (type = npm | cargo)
+#                                 # bin selects the installed executable; defaults to "git"
 # Capability grants gate acquisition (Zed-style, least-privilege): an install is
 # refused unless a matching grant covers it. Kinds: process:exec, download_file,
 # npm:install, cargo:install. `scope` is a glob (`*` within a path segment, `**`
@@ -3514,16 +3515,17 @@ on_floor_miss = "fail"
 # heal_backoff_secs = [15, 30, 60, 300]  # failed-host re-probe cadence (last repeats)
 
 # ── Offline detection ─────────────────────────────────────────────────────────
-# thegn auto-detects when the network is unreachable and pauses remote features
-# (GitHub PR/CI/issue refreshes, network-acquired MCP servers) rather than
-# hammering unreachable endpoints. Local git/DB caches are served stale. It
-# restores automatically the moment a network call succeeds.
+# thegn auto-detects when the network is unreachable and pauses remote feature
+# refreshes (GitHub PR/CI/issue refreshes) rather than hammering unreachable
+# endpoints. MCP processes may still need network access. Local git/DB caches
+# are served stale. It restores automatically when a network call succeeds.
 [network]
 # mode:
 #   auto    — passive detection (default): flip offline after repeated failures,
 #             restore on the next success.
 #   online  — never auto-disable (opt out of detection).
-#   offline — force airplane mode: skip all remote refreshes + network MCPs.
+#   offline — force offline detection: skip remote refreshes; MCPs may still
+#             attempt network access.
 # mode = "auto"
 # offline_after_failures = 3   # consecutive failures before concluding offline
 # recovery_probe_secs = 30     # while offline, re-probe at most this often
