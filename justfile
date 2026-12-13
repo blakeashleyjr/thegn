@@ -1391,7 +1391,7 @@ demo-postprocess *args:
 
 # Opt-in: capture the hero clip in a clean room (muse, git, network for the OSS clone; see test/demo/README.md).
 demo-hero *args:
-    bash test/demo/hero-capture.sh {{args}}
+    env -i PATH="$PATH" HOME="$HOME" THEGN_BIN="${THEGN_BIN:-}" bash -p test/demo/hero-capture.sh {{args}}
 
 # Render a hero capture to captioned MP4 + WebM + GIF (ffmpeg/ffprobe; agg for .cast input).
 demo-hero-render *args:

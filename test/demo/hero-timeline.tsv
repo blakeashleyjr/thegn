@@ -12,9 +12,11 @@ caption	5.4	8.2	split-panes	Split into live panes
 caption	8.2	11.6	sandboxed-agent	Launch an agent in a sandbox
 caption	11.6	14.6	review-diff	Review the agent's diff
 caption	14.6	18.0	merge	Merge through the local queue
+key	2.5	2.8	Alt+S
 key	2.8	4.0	Alt+W
 key	5.6	6.6	Alt+P
 key	6.8	7.8	Alt+N
+key	8.0	8.4	Alt+S
 key	8.4	9.4	Alt+W
 key	11.8	12.8	Alt+/
 key	14.8	15.8	Ctrl+Space

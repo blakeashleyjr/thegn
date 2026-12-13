@@ -79,6 +79,40 @@ done
 
 [[ -r $STEPS ]] || fail "cannot read steps file: $STEPS"
 
+validate_steps() {
+  local kind arg note extra line=0 key_pattern
+  key_pattern='^((ctrl|alt|shift|super)\+)*([a-z0-9]|[/.,;\[\]`-]|enter|escape|space|tab|up|down|left|right|f[0-9]{1,2})$'
+  while IFS=$'\t' read -r kind arg note extra || [[ -n "${kind:-}${arg:-}${note:-}${extra:-}" ]]; do
+    ((line += 1))
+    [[ -z ${kind:-} || $kind == \#* ]] && continue
+    [[ -z ${extra:-} ]] || fail "$STEPS:$line: expected at most three tab-separated fields"
+    case "$kind" in
+    wait)
+      [[ ${#arg} -ge 4 ]] || fail "$STEPS:$line: wait text is too short"
+      [[ -z ${note:-} || $note =~ ^[0-9]{1,6}$ ]] || fail "$STEPS:$line: invalid wait timeout"
+      ;;
+    key)
+      [[ $arg =~ $key_pattern ]] || fail "$STEPS:$line: invalid key chord"
+      ;;
+    text) [[ -n $arg ]] || fail "$STEPS:$line: text is empty" ;;
+    pause)
+      [[ $arg =~ ^[0-9]{1,5}$ ]] && ((10#$arg <= 60000)) || fail "$STEPS:$line: pause must be 0-60000 milliseconds"
+      ;;
+    snap)
+      [[ $arg =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$ && $arg != . && $arg != .. ]] || fail "$STEPS:$line: snapshot name must be a safe basename"
+      ;;
+    manual) [[ -n $arg ]] || fail "$STEPS:$line: manual instruction is empty" ;;
+    assert-agent | queue | assert-merge)
+      [[ $arg == - ]] || fail "$STEPS:$line: $kind takes '-'"
+      ;;
+    cleanup) ;;
+    *) fail "$STEPS:$line: unknown step kind: $kind" ;;
+    esac
+  done <"$STEPS"
+}
+
+validate_steps
+
 count_steps() {
   local total=0 kind arg note
   while IFS=$'\t' read -r kind arg note || [[ -n "${kind:-}${arg:-}${note:-}" ]]; do
@@ -103,8 +137,8 @@ fi
 
 mkdir -p "$OUT" || fail "cannot create output directory: $OUT"
 OUT="$(cd "$OUT" && pwd)"
-command -v muse >/dev/null 2>&1 || fail "muse is required on PATH"
-command -v git >/dev/null 2>&1 || fail "git is required on PATH"
+MUSE_BIN="$(command -v muse)" || fail "muse is required on PATH"
+GIT_BIN="$(command -v git)" || fail "git is required on PATH"
 [[ -x $BIN ]] || fail "built binary is not executable: $BIN (build it first: just release)"
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 
@@ -112,67 +146,71 @@ T="$(mktemp -d)" || fail "could not create the clean room"
 trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/home" "$T/cfg/thegn" "$T/state" "$T/run" "$T/bin" || fail "could not create clean-room directories"
 chmod 700 "$T/run" || fail "could not protect the runtime directory"
-
-# Neutral prompt: no user, host or path in the shell prompt.
-printf '#!/bin/sh\nexport PS1="$ "\nexec /bin/sh --norc --noprofile -i\n' >"$T/bin/herosh" || fail "could not write shell wrapper"
-chmod +x "$T/bin/herosh" || fail "could not make shell wrapper executable"
-
-# A scripted stand-in agent: deterministic, offline, and free of account data.
-# It makes one small documentation edit and commits it so the review and merge
-# beats have a real diff.
-cat >"$T/bin/demo-agent" <<'AGENT' || fail "could not write demo agent"
-#!/bin/sh
-set -e
-say() { printf '%s\n' "$1"; sleep 0.4; }
-say "demo-agent: reading README.md"
-say "demo-agent: tightening the install section"
-printf '\nSee CHANGELOG.md for release notes.\n' >>README.md
-git add README.md
-git -c commit.gpgsign=false commit -q -m "docs: point to the changelog"
-say "demo-agent: committed 1 change, ready for review"
-exec /bin/sh --norc --noprofile -i
-AGENT
-chmod +x "$T/bin/demo-agent" || fail "could not make demo agent executable"
+printf '[user]\nname = demo\nemail = demo@example.invalid\n' >"$T/gitconfig" || fail "could not write private Git config"
+PRIVATE_GIT_CONFIG="$T/gitconfig"
 
 {
   if [[ -n $SANDBOX_BACKEND ]]; then
     printf '[sandbox]\nbackend = "%s"\n' "$SANDBOX_BACKEND"
   fi
   printf '[media]\nenabled = false\n'
-  printf '[merge_queue]\ngate_command = "true"\n'
-  printf '[[agents]]\nname = "demo-agent"\ncommand = "%s"\n' "$T/bin/demo-agent"
+  printf '[merge_queue]\ngate_command = "true"\ngate_sandbox = "off"\n'
+  printf '[[agents]]\nname = "demo-agent"\ncommand = "./.hero-fixtures/demo-agent"\n'
 } >"$T/cfg/thegn/config.toml" || fail "could not write clean-room config"
-printf '[user]\nname = demo\nemail = demo@example.invalid\n' >"$T/gitconfig" || fail "could not write clean-room git config"
 
-export HOME="$T/home"
-export XDG_CONFIG_HOME="$T/cfg"
-export XDG_STATE_HOME="$T/state"
-export XDG_RUNTIME_DIR="$T/run"
-export GIT_CONFIG_GLOBAL="$T/gitconfig"
-export GIT_CONFIG_SYSTEM=/dev/null
-export DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null/e2e-no-dbus
-export THEGN_SKIP_ONBOARDING=1
-export MUSE_READY=1
-export TERM=xterm-256color
-export SHELL="$T/bin/herosh"
-export MUSE_SOCKET="$T/muse.sock"
-unset THEGN_E2E THEGN_NO_DAEMON GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
-unset SSH_AUTH_SOCK GH_TOKEN GITHUB_TOKEN ANTHROPIC_API_KEY OPENAI_API_KEY
+PRIVATE_PATH="$(dirname "$MUSE_BIN"):$(dirname "$GIT_BIN"):/usr/local/bin:/usr/bin:/bin"
+private_run() {
+  env -i \
+    PATH="$PRIVATE_PATH" HOME="$T/home" XDG_CONFIG_HOME="$T/cfg" \
+    XDG_STATE_HOME="$T/state" XDG_RUNTIME_DIR="$T/run" \
+    GIT_CONFIG_GLOBAL="$PRIVATE_GIT_CONFIG" GIT_CONFIG_SYSTEM=/dev/null \
+    DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null/e2e-no-dbus \
+    THEGN_SKIP_ONBOARDING=1 MUSE_READY=1 TERM=xterm-256color \
+    SHELL=./.hero-fixtures/herosh MUSE_SOCKET="$T/muse.sock" \
+    "$@"
+}
 
 clone_args=(clone -q --depth 1)
 [[ -n $REV ]] && clone_args+=(--branch "$REV")
-git "${clone_args[@]}" "$REPO" "$T/repo" || fail "could not clone $REPO"
+private_run "$GIT_BIN" "${clone_args[@]}" "$REPO" "$T/repo" || fail "could not clone $REPO"
 # A shallow tag clone is detached; give the session a stable main branch.
-git -C "$T/repo" checkout -q -B main || fail "could not create main in the clone"
+private_run "$GIT_BIN" -C "$T/repo" checkout -q -B main || fail "could not create main in the clone"
+
+# Keep fixtures inside the cloned worktree: worktree-scoped bwrap mounts expose
+# them, while sibling temp paths and /tmp are intentionally absent.
+mkdir -p "$T/repo/.hero-fixtures" || fail "could not create worktree fixtures"
+# Bash accepts the -c and -lc flags shellinv uses and keeps the neutral prompt.
+cp "$SCRIPT_DIR/fixtures/herosh" "$T/repo/.hero-fixtures/herosh" || fail "could not install shell wrapper"
+chmod +x "$T/repo/.hero-fixtures/herosh" || fail "could not make shell wrapper executable"
+
+# A scripted stand-in agent: deterministic, offline, and free of account data.
+# The tracked fixture follows the agent worktree's allowed file mount.
+cp "$SCRIPT_DIR/fixtures/demo-agent" "$T/repo/.hero-fixtures/demo-agent" || fail "could not install demo agent"
+chmod +x "$T/repo/.hero-fixtures/demo-agent" || fail "could not make demo agent executable"
+printf '[user]\nname = demo\nemail = demo@example.invalid\n' >"$T/repo/.hero-fixtures/gitconfig" || fail "could not write clean-room git config"
+PRIVATE_GIT_CONFIG="$T/repo/.hero-fixtures/gitconfig"
+private_run "$GIT_BIN" -C "$T/repo" add .hero-fixtures || fail "could not stage clean-room fixtures"
+private_run "$GIT_BIN" -C "$T/repo" -c commit.gpgsign=false commit -q -m "chore: seed hero capture fixtures" || fail "could not commit clean-room fixtures"
+private_run "$GIT_BIN" -C "$T/repo" checkout -q -B main || fail "could not reset the clone to main"
 
 SESSION_OPEN=0
+MUSE_DAEMON=0
+THEGN_DAEMON_CLEAN=0
+stop_muse_daemon() {
+  ((MUSE_DAEMON)) || return 0
+  private_run "$MUSE_BIN" serve --stop || return 1
+  MUSE_DAEMON=0
+}
 cleanup_daemon() {
-  local attempt=0 output sockets
+  local attempt=0 sockets
+  ((THEGN_DAEMON_CLEAN)) && return 0
   while ((attempt < 20)); do
-    output=$("$BIN" daemon stop 2>&1) || return 1
+    private_run "$BIN" daemon stop >/dev/null 2>&1 || return 1
     sockets=$(find "$T/run" -type s -print -quit 2>/dev/null) || return 1
-    [[ -z $sockets ]] && return 0
-    [[ $output == *"no thegn pane daemon is running"* && -z $sockets ]] && return 0
+    if [[ -z $sockets ]]; then
+      THEGN_DAEMON_CLEAN=1
+      return 0
+    fi
     ((attempt += 1))
     sleep 0.5
   done
@@ -183,10 +221,15 @@ on_exit() {
   local status=$?
   trap - EXIT HUP INT TERM
   if ((SESSION_OPEN)); then
-    muse session trace "$SESSION" --out "$OUT/trace-partial" >/dev/null 2>&1 || true
+    private_run "$MUSE_BIN" session trace "$SESSION" --out "$OUT/trace-partial" >/dev/null || true
+    if ! private_run "$MUSE_BIN" session close "$SESSION" >/dev/null; then
+      printf 'hero: could not close private muse session\n' >&2
+      status=1
+    fi
+    SESSION_OPEN=0
   fi
-  if ! muse session close --all >/dev/null 2>&1; then
-    printf 'hero: could not close private muse sessions\n' >&2
+  if ! stop_muse_daemon; then
+    printf 'hero: could not stop private muse daemon\n' >&2
     status=1
   fi
   if ! cleanup_daemon; then
@@ -201,13 +244,14 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-muse session open --name "$SESSION" --size "$SIZE" --cwd "$T/repo" \
+MUSE_DAEMON=1
+private_run "$MUSE_BIN" session open --name "$SESSION" --size "$SIZE" --cwd "$T/repo" \
   --env "HOME=$T/home" \
   --env "XDG_CONFIG_HOME=$T/cfg" \
   --env "XDG_STATE_HOME=$T/state" \
   --env "XDG_RUNTIME_DIR=$T/run" \
-  --env "SHELL=$T/bin/herosh" \
-  --env "GIT_CONFIG_GLOBAL=$T/gitconfig" \
+  --env SHELL=./.hero-fixtures/herosh \
+  --env GIT_CONFIG_GLOBAL=./.hero-fixtures/gitconfig \
   --env GIT_CONFIG_SYSTEM=/dev/null \
   --env DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null/e2e-no-dbus \
   --env THEGN_SKIP_ONBOARDING=1 \
@@ -218,25 +262,61 @@ SESSION_OPEN=1
 
 total=$(count_steps)
 index=0
+find_demo_agent_worktree() {
+  local branch path current
+  branch="$(private_run "$GIT_BIN" -C "$T/repo" for-each-ref --format='%(refname:short)' refs/heads | while IFS= read -r current; do
+    [[ $current == main ]] && continue
+    if ! private_run "$GIT_BIN" -C "$T/repo" diff --quiet main "$current" -- README.md; then
+      printf '%s\n' "$current"
+      break
+    fi
+  done)"
+  [[ -n $branch ]] || fail "agent worktree has no README change to enqueue"
+  path="$(private_run "$GIT_BIN" -C "$T/repo" worktree list --porcelain | awk -v wanted="refs/heads/$branch" '
+    /^worktree / { path = substr($0, 10) }
+    $0 == "branch " wanted { print path; exit }
+  ')"
+  [[ -n $path ]] || fail "could not locate the agent worktree"
+  printf '%s\n' "$path"
+}
+
+assert_demo_agent_commit() {
+  local path
+  path="$(find_demo_agent_worktree)"
+  private_run "$GIT_BIN" -C "$path" show HEAD:README.md | \
+    grep -Fq 'See CHANGELOG.md for release notes.' || fail "agent did not commit before review"
+}
+
+queue_demo_agent() {
+  local path
+  path="$(find_demo_agent_worktree)"
+  private_run "$BIN" merge add "$path" || fail "could not enqueue the agent worktree"
+}
+
+assert_agent_merged() {
+  private_run "$GIT_BIN" -C "$T/repo" show refs/heads/main:README.md | \
+    grep -Fq 'See CHANGELOG.md for release notes.' || fail "main does not contain the agent commit"
+}
+
 while IFS=$'\t' read -r kind arg note || [[ -n "${kind:-}${arg:-}${note:-}" ]]; do
   [[ -z ${kind:-} || $kind == \#* ]] && continue
   ((index += 1))
   printf 'hero: step %d/%d %s %s\n' "$index" "$total" "$kind" "${arg:--}"
   case "$kind" in
   wait)
-    muse session wait "$SESSION" --visible "$arg" --timeout-ms "${note:-15000}" || fail "wait timed out on: $arg"
+    private_run "$MUSE_BIN" session wait "$SESSION" --visible "$arg" --timeout-ms "${note:-15000}" || fail "wait timed out on: $arg"
     ;;
   key)
-    muse session send "$SESSION" --key "$arg" || fail "could not send key: $arg"
+    private_run "$MUSE_BIN" session send "$SESSION" --key "$arg" || fail "could not send key: $arg"
     ;;
   text)
-    muse session send "$SESSION" --text "$arg" --key enter || fail "could not send text"
+    private_run "$MUSE_BIN" session send "$SESSION" --text "$arg" --key enter || fail "could not send text"
     ;;
   pause)
-    sleep "$(awk "BEGIN { printf \"%.3f\", $arg / 1000 }")" || fail "pause failed"
+    sleep "$((10#$arg / 1000)).$(printf '%03d' "$((10#$arg % 1000))")" || fail "pause failed"
     ;;
   snap)
-    muse session snap "$SESSION" >"$OUT/$arg.txt" || fail "could not save snapshot: $arg"
+    private_run "$MUSE_BIN" session snap "$SESSION" >"$OUT/$arg.txt" || fail "could not save snapshot: $arg"
     ;;
   manual)
     if ((NO_PROMPT)); then
@@ -249,10 +329,20 @@ while IFS=$'\t' read -r kind arg note || [[ -n "${kind:-}${arg:-}${note:-}" ]]; 
   cleanup)
     # Save the cast while the session is still open, then close it, so the
     # trace always holds the whole take.
-    muse session trace "$SESSION" --out "$OUT/trace" || fail "could not save the hero trace"
-    muse session close --all || fail "could not close the hero session"
+    private_run "$MUSE_BIN" session trace "$SESSION" --out "$OUT/trace" || fail "could not save the hero trace"
+    private_run "$MUSE_BIN" session close "$SESSION" || fail "could not close the hero session"
     SESSION_OPEN=0
+    stop_muse_daemon || fail "could not stop private muse daemon"
     cleanup_daemon || fail "daemon cleanup did not confirm the endpoint was removed"
+    ;;
+  queue)
+    queue_demo_agent
+    ;;
+  assert-agent)
+    assert_demo_agent_commit
+    ;;
+  assert-merge)
+    assert_agent_merged
     ;;
   *)
     fail "unknown step kind: $kind"

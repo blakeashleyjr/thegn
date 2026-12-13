@@ -14,11 +14,13 @@ import json
 import math
 import os
 import re
+import signal
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
@@ -37,7 +39,18 @@ MAX_SECONDS = 20.0
 BEATS = ["open-repo", "worktree-tabs", "split-panes", "sandboxed-agent", "review-diff", "merge"]
 # Key steps the shot list must contain in this order (one per interactive beat).
 ORDERED_KEYS = ["alt+w", "alt+p", "alt+w", "alt+/", "ctrl+space"]
-STEP_KINDS = {"wait", "key", "text", "pause", "snap", "manual", "cleanup"}
+STEP_KINDS = {
+    "wait",
+    "key",
+    "text",
+    "pause",
+    "snap",
+    "manual",
+    "assert-agent",
+    "queue",
+    "assert-merge",
+    "cleanup",
+}
 CHORD = re.compile(
     r"^(?:(?:ctrl|alt|shift|super)\+)*"
     r"(?:[a-z0-9]|[/.,;\[\]`-]|enter|escape|space|tab|up|down|left|right|f[0-9]{1,2})$"
@@ -233,14 +246,23 @@ def parse_steps(text: str, name: str = "hero-steps.tsv") -> list[Step]:
         note = fields[2].strip() if len(fields) == 3 else ""
         if kind not in STEP_KINDS:
             raise HeroError(f"{name}:{number}: unknown kind {kind!r}")
-        if kind == "pause" and not arg.isdigit():
-            raise HeroError(f"{name}:{number}: pause must be an integer")
+        if kind == "pause" and (
+            re.fullmatch(r"[0-9]{1,5}", arg) is None or int(arg) > 60000
+        ):
+            raise HeroError(f"{name}:{number}: pause must be an integer from 0 to 60000")
         if kind == "wait" and len(arg) < 4:
             raise HeroError(f"{name}:{number}: wait text must be at least 4 characters")
         if kind == "key" and CHORD.fullmatch(arg) is None:
             raise HeroError(f"{name}:{number}: invalid key chord {arg!r}")
         if kind == "manual" and not arg:
             raise HeroError(f"{name}:{number}: manual instruction is empty")
+        if kind == "snap" and (
+            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", arg) is None
+            or arg in {".", ".."}
+        ):
+            raise HeroError(f"{name}:{number}: snapshot name must be a safe basename")
+        if kind in {"assert-agent", "queue", "assert-merge"} and arg != "-":
+            raise HeroError(f"{name}:{number}: {kind} takes '-' as its argument")
         steps.append(Step(kind, arg, note, number))
     return steps
 
@@ -256,6 +278,24 @@ def check_steps(steps: list[Step], text: str = "") -> list[str]:
         problems.append("last step must be cleanup")
     if sum(step.kind == "cleanup" for step in steps) != 1:
         problems.append("exactly one cleanup step is required")
+    kinds = [step.kind for step in steps]
+    if (
+        kinds.count("assert-agent") != 1
+        or kinds.count("queue") != 1
+        or kinds.count("assert-merge") != 1
+    ):
+        problems.append("exactly one agent assertion, queue, and merge assertion are required")
+    elif kinds.count("cleanup") == 1 and not (
+        kinds.index("assert-agent") < kinds.index("queue")
+        < kinds.index("assert-merge") < kinds.index("cleanup")
+    ):
+        problems.append("agent and merge assertions must surround queue before cleanup")
+    review_index = next(
+        (i for i, step in enumerate(steps) if step.kind == "key" and step.arg == "alt+/"),
+        len(steps),
+    )
+    if "assert-agent" in kinds and kinds.index("assert-agent") > review_index:
+        problems.append("agent commit must be asserted before diff review")
     if text and PRIVATE.search(text):
         problems.append("steps name a personal path or address")
     return problems
@@ -464,8 +504,17 @@ def render(args: argparse.Namespace) -> int:
 # --- selftest -------------------------------------------------------------
 
 STUB_MUSE = """#!/bin/sh
-printf '%s\\n' "$*" >>"$HERO_STUB_LOG"
+printf 'STUB-MUSE:%s\\n' "$*" >&2
+if [ -n "${THEGN_CONFIG_DIR:-}${THEGN_DIR:-}${BASH_ENV:-}${GIT_DIR:-}" ] || \\
+  [ -n "${GIT_CONFIG_COUNT:-}${SSH_AUTH_SOCK:-}${GH_TOKEN:-}${OPENAI_API_KEY:-}${ENV:-}" ]; then
+  printf 'STUB-ENV-LEAK\\n' >&2
+  exit 91
+fi
 case "$1 $2" in
+"session open") : >"$MUSE_SOCKET.started" ;;
+"session wait")
+  case "$*" in *WAIT_FOR_SIGNAL*) /bin/sleep 30 ;; esac
+  ;;
 "session snap") printf 'stub frame\\n' ;;
 "session trace")
   out=""
@@ -497,9 +546,8 @@ def expected_muse_calls(steps: list[Step], out: Path) -> list[str]:
             calls.append("session snap hero")
         elif step.kind == "cleanup":
             calls.append(f"session trace hero --out {out}/trace")
-            calls.append("session close --all")
-    # on_exit closes every private session once more, after the trace.
-    calls.append("session close --all")
+            calls.append("session close hero")
+            calls.append("serve --stop")
     return calls
 
 
@@ -517,6 +565,11 @@ def stubbed_capture(failures: list[str]) -> None:
         for name, body in (("muse", STUB_MUSE), ("thegn", STUB_THEGN), ("sleep", "#!/bin/sh\nexit 0\n")):
             (stubs / name).write_text(body, encoding="utf-8")
             (stubs / name).chmod(0o755)
+        caller_startup = base / "caller-bash-env"
+        caller_startup_marker = base / "caller-bash-env-sourced"
+        caller_startup.write_text(
+            f"touch {shlex.quote(str(caller_startup_marker))}\n", encoding="utf-8"
+        )
         git_env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home),
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
@@ -527,26 +580,64 @@ def stubbed_capture(failures: list[str]) -> None:
         for command in (["init", "-q", "-b", "main"], ["add", "README.md"],
                         ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], ["tag", "v1"]):
             subprocess.run([git, "-C", str(origin), *command], env=git_env, check=True, capture_output=True)
-        log = base / "muse.log"
         env = {
             "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
-            "HOME": str(home), "TMPDIR": str(base), "HERO_STUB_LOG": str(log),
-            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
+            "HOME": str(home), "TMPDIR": str(base),
+            "THEGN_CONFIG_DIR": "/caller/private-config",
+            "THEGN_DIR": "/caller/private-root", "BASH_ENV": str(caller_startup),
+            "GIT_DIR": "/caller/private-git",
+            "GIT_CONFIG_GLOBAL": "/caller/gitconfig", "GIT_CONFIG_COUNT": "1",
+            "SSH_AUTH_SOCK": "/caller/ssh-agent", "GH_TOKEN": "caller-token",
+            "OPENAI_API_KEY": "caller-api-key", "ENV": "/caller/shell-env",
+            "GIT_CONFIG_SYSTEM": os.devnull,
         }
+        stub_steps = base / "normal-steps.tsv"
+        stub_steps.write_text("wait\tNORMAL\t20000\ncleanup\t-\t-\n", encoding="utf-8")
+        for label, contents in (
+            ("pause", "pause\t100000000\t-\n"),
+            ("snap", "snap\t../outside\t-\n"),
+        ):
+            custom_steps = base / f"invalid-{label}.tsv"
+            custom_steps.write_text(contents, encoding="utf-8")
+            rejected = subprocess.run(
+                [
+                    bash,
+                    "-p",
+                    str(CAPTURE),
+                    "--steps",
+                    str(custom_steps),
+                    "--bin",
+                    str(stubs / "thegn"),
+                ],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+                cwd=ROOT,
+            )
+            if rejected.returncode == 0 or "STUB-MUSE:" in rejected.stderr:
+                failures.append(f"capture-rejects-custom-{label}")
         result = subprocess.run(
-            [bash, str(CAPTURE), "--no-prompt", "--out", str(out), "--bin", str(stubs / "thegn"),
+            [bash, "-p", str(CAPTURE), "--no-prompt", "--out", str(out), "--steps", str(stub_steps), "--bin", str(stubs / "thegn"),
              "--repo", f"file://{origin}", "--rev", "v1"],
             env=env, text=True, capture_output=True, check=False, cwd=ROOT,
         )
         if result.returncode != 0:
+            if "STUB-ENV-LEAK" in result.stderr:
+                failures.append("stubbed-capture-clean-environment")
+                return
             failures.append(f"stubbed-muse-capture-order (driver exited {result.returncode}: {result.stderr.strip()})")
             return
-        calls = log.read_text(encoding="utf-8").splitlines() if log.is_file() else []
+        calls = [
+            line.removeprefix("STUB-MUSE:")
+            for line in (result.stdout + result.stderr).splitlines()
+            if line.startswith("STUB-MUSE:")
+        ]
         if not calls or not calls[0].startswith("session open --name hero "):
             failures.append("stubbed-muse-capture-order (session open must come first)")
             return
         opened = calls[0]
-        steps = parse_steps(STEPS.read_text(encoding="utf-8"))
+        steps = parse_steps(stub_steps.read_text(encoding="utf-8"))
         if calls[1:] != expected_muse_calls(steps, out.resolve()):
             failures.append("stubbed-muse-capture-order")
         if f"HOME={home}" in opened or "HOME=" not in opened:
@@ -556,6 +647,152 @@ def stubbed_capture(failures: list[str]) -> None:
             failures.append("stubbed-capture-clean-room-removed")
         if not (out / "trace" / "output.cast").is_file():
             failures.append("stubbed-capture-writes-cast")
+        if caller_startup_marker.exists():
+            failures.append("capture-shell-startup-isolation")
+
+        signal_steps = base / "signal-steps.tsv"
+        signal_steps.write_text("wait\tWAIT_FOR_SIGNAL\t20000\n", encoding="utf-8")
+        signal_out = base / "signal-out"
+        signal_result = subprocess.Popen(
+            [
+                bash,
+                "-p",
+                str(CAPTURE),
+                "--no-prompt",
+                "--out",
+                str(signal_out),
+                "--steps",
+                str(signal_steps),
+                "--bin",
+                str(stubs / "thegn"),
+                "--repo",
+                f"file://{origin}",
+                "--rev",
+                "v1",
+            ],
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=ROOT,
+            start_new_session=True,
+        )
+        marker = None
+        for _ in range(200):
+            marker = next(base.glob("*/muse.sock.started"), None)
+            if marker is not None or signal_result.poll() is not None:
+                break
+            time.sleep(0.025)
+        if marker is None:
+            signal_result.kill()
+            signal_result.communicate()
+            failures.append("stubbed-capture-signal-cleanup (session did not open)")
+        else:
+            os.killpg(signal_result.pid, signal.SIGTERM)
+            try:
+                signal_stdout, signal_stderr = signal_result.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                signal_result.kill()
+                signal_result.communicate()
+                failures.append("stubbed-capture-signal-cleanup (driver did not exit)")
+            else:
+                signal_calls = [
+                    line.removeprefix("STUB-MUSE:")
+                    for line in (signal_stdout + signal_stderr).splitlines()
+                    if line.startswith("STUB-MUSE:")
+                ]
+                expected = [
+                    call for call in signal_calls if call.startswith("session open")
+                ] + [
+                    "session wait hero --visible WAIT_FOR_SIGNAL --timeout-ms 20000",
+                    f"session trace hero --out {signal_out.resolve()}/trace-partial",
+                    "session close hero",
+                    "serve --stop",
+                ]
+                if signal_calls != expected:
+                    failures.append("stubbed-capture-signal-cleanup-order")
+                if not (signal_out / "trace-partial" / "output.cast").is_file():
+                    failures.append("stubbed-capture-signal-traces-before-close")
+                if marker.parent.exists():
+                    failures.append("stubbed-capture-signal-removes-runtime")
+
+
+def fixture_execution(failures: list[str]) -> None:
+    """Check the fixture shell flags and that its agent can make a real commit."""
+    bash, git = shutil.which("bash"), shutil.which("git")
+    if bash is None or git is None:
+        failures.append("fixture-shell-and-agent-commit (bash and git are required)")
+        return
+    with tempfile.TemporaryDirectory(prefix="thegn-hero-fixture-selftest-") as directory:
+        repo = Path(directory)
+        fixtures = repo / ".hero-fixtures"
+        fixtures.mkdir()
+        shell = fixtures / "herosh"
+        agent = fixtures / "demo-agent"
+        shutil.copy2(HERE / "fixtures" / "herosh", shell)
+        shutil.copy2(HERE / "fixtures" / "demo-agent", agent)
+        shell.chmod(0o755)
+        agent.chmod(0o755)
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(repo / "home"),
+            "GIT_CONFIG_GLOBAL": str(fixtures / "gitconfig"),
+            "GIT_CONFIG_SYSTEM": os.devnull,
+        }
+        (repo / "home").mkdir()
+        (fixtures / "gitconfig").write_text(
+            "[user]\nname = demo\nemail = demo@example.invalid\n", encoding="utf-8"
+        )
+        for flag in ("-c", "-lc"):
+            try:
+                result = subprocess.run(
+                    [str(shell), flag, "printf shell-invocation-ok"],
+                    cwd=repo,
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                if result.stdout != "shell-invocation-ok":
+                    failures.append(f"fixture-shell-{flag}")
+            except (OSError, subprocess.CalledProcessError):
+                failures.append(f"fixture-shell-{flag}")
+        (repo / "README.md").write_text("fixture\n", encoding="utf-8")
+        for args in (
+            ["init", "-q", "-b", "main"],
+            ["add", "README.md", ".hero-fixtures"],
+            ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture"],
+        ):
+            subprocess.run([git, "-C", str(repo), *args], env=env, check=True, capture_output=True)
+        try:
+            result = subprocess.run(
+                [str(agent)],
+                cwd=repo,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            commit = subprocess.run(
+                [git, "-C", str(repo), "log", "-1", "--format=%s"],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            content = subprocess.run(
+                [git, "-C", str(repo), "show", "HEAD:README.md"],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            if "ready for review" not in result.stdout or commit != "docs: point to the changelog":
+                failures.append("fixture-agent-commit-before-review")
+            if "See CHANGELOG.md for release notes." not in content:
+                failures.append("fixture-agent-commit-content")
+        except (OSError, subprocess.CalledProcessError):
+            failures.append("fixture-agent-commit-before-review")
 
 
 def selftest() -> list[str]:
@@ -596,6 +833,15 @@ def selftest() -> list[str]:
         failures.append("steps-bad-chord")
     except HeroError:
         pass
+    for label, custom in (
+        ("steps-invalid-pause", "pause\t100000000\t-\ncleanup\t-\t-\n"),
+        ("steps-snapshot-traversal", "snap\t../outside\t-\ncleanup\t-\t-\n"),
+    ):
+        try:
+            parse_steps(custom)
+            failures.append(label)
+        except HeroError:
+            pass
 
     if eased([(0.0, 1.0)], "T") != "1":
         failures.append("eased-single-keyframe")
@@ -616,6 +862,7 @@ def selftest() -> list[str]:
         failures.append("exports-mp4-webm-gif")
     if "-t" not in planned[0] or planned[0][planned[0].index("-t") + 1] != f"{timeline.length:g}":
         failures.append("mp4-trimmed-to-length")
+    fixture_execution(failures)
     stubbed_capture(failures)
     return failures
 
