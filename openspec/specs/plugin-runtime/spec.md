@@ -278,6 +278,26 @@ only the generation it owns.
 - **THEN** the bounded output drain routes the reply to its originating bridge
 - **AND** late responses cannot satisfy a replacement session's correlation id
 
+#### Scenario: Exit-readiness syscall is filtered
+
+- **WHEN** Linux `pidfd_open` fails with ENOSYS, EINVAL or EPERM (an old kernel,
+  or a seccomp/LSM filter such as a container default profile)
+- **THEN** the session keeps SIGCHLD exit readiness and starts normally
+- **AND** any other pidfd failure still fails the start through owned cleanup
+
+#### Scenario: Process group cannot be signalled but the leader can
+
+- **WHEN** termination signals the leader but signalling its process group fails
+  (EPERM because the group holds another user's process)
+- **THEN** the receipt records the group failure and still reports termination requested
+- **AND** cleanup waits for and reaps the signalled leader within the shared deadline
+
+#### Scenario: Windows cancellation keeps failing
+
+- **WHEN** `CancelSynchronousIo` fails for a pipe worker with an error other than ERROR_NOT_FOUND
+- **THEN** shutdown records that worker's cancellation error once
+- **AND** keeps retrying silently until settlement or the deadline
+
 #### Scenario: Windows cancellation precedes synchronous I/O
 
 - **WHEN** a cancellation request arrives after the pipe worker checks its close latch but before its I/O syscall

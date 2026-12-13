@@ -15,8 +15,19 @@ use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, WAIT_OBJECT_0, WAIT_TIMEOU
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
+use super::Terminated;
+
 pub(crate) fn platform_is_executable_file(_metadata: &std::fs::Metadata) -> bool {
     true
+}
+
+pub(crate) fn platform_snapshot_file_is_executable(
+    _metadata: &std::fs::Metadata,
+    contents: &[u8],
+) -> bool {
+    // Spawn lookup treats every regular file as runnable; a snapshot bound for
+    // a Linux sprite must not mark every file +x (THE-3330).
+    super::content_looks_executable(contents)
 }
 
 pub(crate) fn platform_executable_trust(_metadata: &std::fs::Metadata) -> Result<(), String> {
@@ -75,6 +86,12 @@ struct Worker {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     attached: bool,
+    /// The settle loop already recorded this worker's cancellation failure;
+    /// later 5 ms retries stay silent instead of repeating it (THE-3330).
+    cancel_error_reported: bool,
+    /// Test seam: report this OS error from `CancelSynchronousIo`.
+    #[cfg(test)]
+    cancel_error_override: Option<i32>,
 }
 
 fn thread_finished(thread: &JoinHandle<()>) -> io::Result<bool> {
@@ -148,18 +165,25 @@ impl Worker {
             stop,
             thread: Some(thread),
             attached: false,
+            cancel_error_reported: false,
+            #[cfg(test)]
+            cancel_error_override: None,
         })
     }
 
     fn send(&mut self, operation: Operation) -> io::Result<()> {
-        if matches!(&operation, Operation::Attach(_)) {
-            self.attached = true;
-        }
+        let attach = matches!(&operation, Operation::Attach(_));
         self.tx
             .as_ref()
             .ok_or_else(|| io::Error::other("pipe closing"))?
             .send(operation)
-            .map_err(|_| io::Error::other("pipe worker closed"))
+            .map_err(|_| io::Error::other("pipe worker closed"))?;
+        // Only a delivered pipe makes this worker an owner of blocking I/O; a
+        // failed send leaves it idle so final drop still joins it (THE-3330).
+        if attach {
+            self.attached = true;
+        }
+        Ok(())
     }
 
     fn request_close(&mut self) {
@@ -179,6 +203,10 @@ impl Worker {
                 .join()
                 .map(|()| true)
                 .map_err(|_| io::Error::other("pipe worker panicked"));
+        }
+        #[cfg(test)]
+        if let Some(code) = self.cancel_error_override {
+            return Err(io::Error::from_raw_os_error(code));
         }
         // SAFETY: JoinHandle owns this exact thread until confirmed completion.
         // It is never returned to a pool or reused for another pipe/session.
@@ -337,7 +365,12 @@ impl Process {
                 match worker.cancel_and_join_finished() {
                     Ok(done) => all_done &= done,
                     Err(error) => {
-                        self.errors.push(format!("pipe cancellation: {error}"));
+                        // Record once per worker; the loop keeps retrying
+                        // silently until the shared deadline.
+                        if !worker.cancel_error_reported {
+                            worker.cancel_error_reported = true;
+                            self.errors.push(format!("pipe cancellation: {error}"));
+                        }
                         all_done = false;
                     }
                 }
@@ -440,13 +473,12 @@ impl Leader {
         }
         Ok(())
     }
-    pub fn terminate(&mut self) -> io::Result<()> {
+    pub fn terminate(&mut self) -> io::Result<Terminated> {
         // Windows process handles retain identity after exit; no PID lookup.
-        if self.status.is_some() {
-            Ok(())
-        } else {
-            self.child.start_kill()
+        if self.status.is_none() {
+            self.child.start_kill()?;
         }
+        Ok(Terminated::default())
     }
     pub fn reap(&mut self) -> io::Result<ExitStatus> {
         self.status
@@ -458,6 +490,68 @@ impl Leader {
 mod tests {
     use super::*;
     use std::process::Stdio;
+
+    #[test]
+    fn resident_windows_failed_attach_send_leaves_worker_idle() {
+        let mut worker = Worker::new("thegn-plg-test").unwrap();
+        worker.request_close();
+        let pipe = File::open("NUL").unwrap();
+        assert!(worker.send(Operation::Attach(pipe)).is_err());
+        assert!(
+            !worker.attached,
+            "a pipe that never reached the worker marked it attached"
+        );
+    }
+
+    #[test]
+    fn resident_windows_settle_records_a_repeated_cancellation_error_once() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered_runtime = runtime.enter();
+        let mut command = Command::new("cmd");
+        command
+            .args(["/C", "set /p fixture="])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered_runtime);
+        // Park the stdout worker in a blocking read so it cannot finish, then
+        // make every cancellation attempt fail with ERROR_ACCESS_DENIED.
+        let (reply, _result) = oneshot::channel();
+        let worker = &mut process.stdout.as_mut().unwrap().worker;
+        worker.send(Operation::Read(reply)).unwrap();
+        worker.cancel_error_override = Some(5);
+        let settled =
+            runtime.block_on(process.settle_pipes(Instant::now() + Duration::from_millis(200)));
+        assert!(!settled);
+        let repeats = process
+            .errors
+            .iter()
+            .filter(|error| error.starts_with("pipe cancellation:"))
+            .count();
+        assert_eq!(repeats, 1, "errors: {:?}", process.errors);
+        process
+            .stdout
+            .as_mut()
+            .unwrap()
+            .worker
+            .cancel_error_override = None;
+        process.leader.terminate().unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                process
+                    .settle_pipes(Instant::now() + Duration::from_secs(2))
+                    .await
+            );
+        });
+    }
 
     #[test]
     fn resident_windows_cancellation_before_syscall_must_be_repeated() {

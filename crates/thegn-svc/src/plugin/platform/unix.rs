@@ -13,6 +13,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::Instant;
 
+use super::Terminated;
+
 const MAX_TRACKED_DESCENDANTS: usize = 4096;
 #[cfg(target_os = "linux")]
 const MAX_DESCENDANT_DEPTH: usize = 64;
@@ -397,6 +399,13 @@ pub(crate) fn platform_is_executable_file(metadata: &std::fs::Metadata) -> bool 
     metadata.permissions().mode() & 0o111 != 0
 }
 
+pub(crate) fn platform_snapshot_file_is_executable(
+    metadata: &std::fs::Metadata,
+    _contents: &[u8],
+) -> bool {
+    platform_is_executable_file(metadata)
+}
+
 pub(crate) fn platform_executable_trust(metadata: &std::fs::Metadata) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
 
@@ -484,6 +493,39 @@ impl ExitNotice {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// Test-only errno that `pidfd_open` reports instead of making the call,
+    /// so a run can model a seccomp/LSM filter or an old kernel.
+    static PIDFD_OPEN_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd_open(pid: u32) -> libc::c_long {
+    #[cfg(test)]
+    if let Some(errno) = PIDFD_OPEN_ERRNO.with(std::cell::Cell::get) {
+        // SAFETY: errno is thread-local; setting it models a failed syscall.
+        unsafe { *libc::__errno_location() = errno };
+        return -1;
+    }
+    // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor
+    // or -1 with errno; no memory is passed.
+    unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) }
+}
+
+/// Whether a failed `pidfd_open` only means the syscall is unavailable, so
+/// SIGCHLD readiness should stand in. ENOSYS/EINVAL come from kernels before
+/// 5.3; EPERM only comes from a seccomp or LSM filter (older container
+/// default profiles, systemd `SystemCallFilter=`), never from the child
+/// itself, so the healthy child keeps running under SIGCHLD readiness.
+#[cfg(target_os = "linux")]
+fn pidfd_unavailable(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EPERM)
+    )
+}
+
 pub(crate) struct Prepared(Signal);
 
 impl Prepared {
@@ -517,7 +559,7 @@ impl Prepared {
         {
             // Linux >=5.3: flags0 returns a CLOEXEC descriptor. Readiness is
             // event-driven and avoids SIGCHLD self-socket wake restrictions.
-            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) };
+            let fd = pidfd_open(child.id());
             if fd >= 0 {
                 let owned = unsafe { OwnedFd::from_raw_fd(fd as std::os::fd::RawFd) };
                 // SAFETY: `owned` is the pidfd just opened above; it moves into the
@@ -529,8 +571,8 @@ impl Prepared {
                 }
             } else {
                 let error = io::Error::last_os_error();
-                if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
-                    tracing::debug!(target: "thegn::plugin", %error, "pidfd unavailable on this kernel; retaining SIGCHLD readiness");
+                if pidfd_unavailable(&error) {
+                    tracing::debug!(target: "thegn::plugin", %error, "pidfd unavailable (old kernel or syscall filter); retaining SIGCHLD readiness");
                 } else {
                     identity_lost = error.raw_os_error() == Some(libc::ESRCH);
                     errors.push(format!("pidfd creation: {error}"));
@@ -607,7 +649,10 @@ impl Drop for Process {
         // Last-resort process-exit path only: never block on child wait and
         // never recover identity from a bare PID after a failed/reaped wait.
         match self.leader.terminate() {
-            Ok(()) => {
+            Ok(terminated) => {
+                if let Some(error) = terminated.group_error {
+                    tracing::warn!(target: "thegn::plugin", %error, "final owner drop could not signal the leader's process group");
+                }
                 tracing::warn!(target: "thegn::plugin", "final owner drop requested termination; reaping remains unconfirmed")
             }
             Err(error) => {
@@ -718,7 +763,10 @@ impl Leader {
         .await
     }
 
-    pub fn terminate(&mut self) -> io::Result<()> {
+    /// Kill the leader's group and the leader itself. `Ok` means the leader
+    /// was signalled (or had already exited), so it can be waited for and
+    /// reaped; a group-only failure rides in [`Terminated::group_error`].
+    pub fn terminate(&mut self) -> io::Result<Terminated> {
         if self.identity_lost {
             return Err(io::Error::other(
                 "leader identity was lost; signaling forbidden",
@@ -795,13 +843,29 @@ impl Leader {
             other => other,
         };
         match (group_result, leader_result) {
-            (Ok(()), leader) => leader,
-            (Err(group), leader) if group.raw_os_error() == Some(libc::ESRCH) => leader,
-            (Err(group), Ok(())) => Err(group),
+            (Ok(()), leader) => leader.map(|()| Terminated::default()),
+            (Err(group), leader) if group.raw_os_error() == Some(libc::ESRCH) => {
+                leader.map(|()| Terminated::default())
+            }
+            // Linux answers EPERM when the group holds another uid's process
+            // (a setuid helper). The leader still got SIGKILL, so the caller
+            // must still wait for and reap it; report the group failure apart.
+            (Err(group), Ok(())) => Ok(Terminated {
+                group_error: Some(group),
+            }),
             (Err(group), Err(leader)) => Err(io::Error::other(format!(
                 "group termination: {group}; leader termination: {leader}"
             ))),
         }
+    }
+
+    /// Test seam: answer group signals with `signal` instead of `kill(2)`.
+    #[cfg(test)]
+    pub(crate) fn override_group_signal_for_test(
+        &mut self,
+        signal: impl FnMut(libc::pid_t) -> io::Result<()> + Send + 'static,
+    ) {
+        self.signal_override = Some(Box::new(signal));
     }
 
     fn signal_group(&mut self, group: libc::pid_t) -> io::Result<()> {
@@ -1187,6 +1251,68 @@ mod tests {
         assert!(process.leader.terminate().is_err());
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(runtime.block_on(process.settle_pipes(Instant::now())));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_linux_pidfd_eperm_from_a_syscall_filter_falls_back_to_sigchld() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "read -r fixture; exit 7"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // A seccomp filter answers pidfd_open with EPERM; the child is healthy.
+        PIDFD_OPEN_ERRNO.with(|errno| errno.set(Some(libc::EPERM)));
+        let spawned = Prepared::new().unwrap().spawn(command);
+        PIDFD_OPEN_ERRNO.with(|errno| errno.set(None));
+        let mut process = spawned.unwrap();
+        drop(entered);
+        assert!(
+            process.errors.is_empty(),
+            "filtered pidfd_open failed a healthy start: {:?}",
+            process.errors
+        );
+        assert!(!process.leader.identity_lost);
+        assert!(matches!(process.leader.notice, ExitNotice::Signal(_)));
+        runtime.block_on(async {
+            process
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write(b"release\n")
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), process.leader.wait_ready())
+                .await
+                .expect("SIGCHLD readiness never observed the exit")
+                .unwrap();
+        });
+        assert_eq!(process.leader.reap().unwrap().code(), Some(7));
+        assert!(runtime.block_on(process.settle_pipes(Instant::now())));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_linux_pidfd_errors_other_than_unavailable_still_fail_start() {
+        for (errno, unavailable) in [
+            (libc::ENOSYS, true),
+            (libc::EINVAL, true),
+            (libc::EPERM, true),
+            (libc::EMFILE, false),
+            (libc::ESRCH, false),
+        ] {
+            assert_eq!(
+                pidfd_unavailable(&io::Error::from_raw_os_error(errno)),
+                unavailable,
+                "errno {errno}"
+            );
+        }
     }
 
     #[test]

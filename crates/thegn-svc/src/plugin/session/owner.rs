@@ -369,7 +369,14 @@ async fn cleanup(
         true
     } else {
         match process.leader.terminate() {
-            Ok(()) => true,
+            Ok(terminated) => {
+                // The leader was signalled even if its group was not; it must
+                // still be waited for and reaped below.
+                if let Some(error) = terminated.group_error {
+                    process.errors.push(format!("group termination: {error}"));
+                }
+                true
+            }
             Err(error) => {
                 process.errors.push(format!("termination: {error}"));
                 false
@@ -651,5 +658,59 @@ mod stderr_tests {
         assert_eq!(capture.lines, 2);
         assert_eq!(capture.truncated_lines, 1);
         assert_eq!(capture.partial, b"");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cleanup_tests {
+    use super::{CloseReason, Lines, StderrCapture, cleanup};
+    use crate::plugin::platform::Prepared;
+    use crate::plugin::session::admission::Shared;
+    use std::io;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn group_eperm_still_waits_for_and_reaps_the_signalled_leader() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sleep");
+        command
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered);
+        // Linux answers kill(-pgid) with EPERM when the group holds another
+        // uid's process (a setuid helper); the leader's own kill still lands.
+        process
+            .leader
+            .override_group_signal_for_test(|_| Err(io::Error::from_raw_os_error(libc::EPERM)));
+        let shared = Shared::new();
+        let outcome = runtime.block_on(cleanup(
+            &mut process,
+            &shared,
+            &mut Lines::new(),
+            &mut StderrCapture::new(),
+            &|_| {},
+            CloseReason::Shutdown,
+        ));
+        assert!(outcome.termination_requested, "{outcome:?}");
+        assert!(
+            outcome.leader_reaped,
+            "signalled leader left unreaped: {outcome:?}"
+        );
+        assert!(process.leader.reaped_status().is_some());
+        assert!(
+            outcome
+                .errors
+                .iter()
+                .any(|error| error.starts_with("group termination:")),
+            "group failure not recorded: {:?}",
+            outcome.errors
+        );
     }
 }
