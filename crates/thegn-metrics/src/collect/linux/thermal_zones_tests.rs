@@ -184,6 +184,12 @@ fn changed_zone_count_triggers_rediscovery() {
         .dirs
         .retain(|path| path.file_name().is_none_or(|name| name != "thermal_zone0"));
     let mut frame = MonitorFrame::default();
+    sample_minute(&mut collector, &mut frame);
+    assert_eq!(frame.parts.thermal_zone.zones.len(), 1);
+    assert_eq!(frame.parts.thermal_zone.zones[0].zone_type, "x86_pkg_temp");
+}
+
+fn sample_minute(collector: &mut ThermalZoneCollector<FakeFs>, frame: &mut MonitorFrame) {
     for tick in (5..=60).step_by(5) {
         collector
             .sample(
@@ -191,12 +197,60 @@ fn changed_zone_count_triggers_rediscovery() {
                     tick,
                     now_ms: tick * 1_000,
                 },
-                &mut frame,
+                frame,
             )
             .unwrap();
     }
-    assert_eq!(frame.parts.thermal_zone.zones.len(), 1);
-    assert_eq!(frame.parts.thermal_zone.zones[0].zone_type, "x86_pkg_temp");
+}
+
+#[test]
+fn hot_added_cooling_device_triggers_rediscovery() {
+    let (fs, root) = fixture();
+    let mut collector = ThermalZoneCollector::with_fs(fs, &root);
+    collector.discover(&Env::default());
+    // Same zone count; one more fan appears.
+    let device = root.join("class/thermal/cooling_device3");
+    collector.fs.dirs.push(device.clone());
+    put(&mut collector.fs, device.join("type"), "Fan\n");
+    put(&mut collector.fs, device.join("max_state"), "4\n");
+    put(&mut collector.fs, device.join("cur_state"), "0\n");
+    let mut frame = MonitorFrame::default();
+    sample_minute(&mut collector, &mut frame);
+    assert_eq!(
+        frame.parts.thermal_zone.cooling[0],
+        CoolingAggregate {
+            kind: "Fan".to_owned(),
+            engaged: 1,
+            total: 2
+        }
+    );
+}
+
+#[test]
+fn replaced_zone_with_same_count_triggers_rediscovery() {
+    let (fs, root) = fixture();
+    let mut collector = ThermalZoneCollector::with_fs(fs, &root);
+    collector.discover(&Env::default());
+    let base = root.join("class/thermal");
+    collector
+        .fs
+        .dirs
+        .retain(|path| path.file_name().is_none_or(|name| name != "thermal_zone1"));
+    let zone = base.join("thermal_zone2");
+    collector.fs.dirs.push(zone.clone());
+    put(&mut collector.fs, zone.join("type"), "iwlwifi\n");
+    put(&mut collector.fs, zone.join("temp"), "41000\n");
+    let mut frame = MonitorFrame::default();
+    sample_minute(&mut collector, &mut frame);
+    let types: Vec<&str> = frame
+        .parts
+        .thermal_zone
+        .zones
+        .iter()
+        .map(|zone| zone.zone_type.as_str())
+        .collect();
+    assert_eq!(types, ["acpitz", "iwlwifi"]);
+    assert_eq!(frame.parts.thermal_zone.zones[1].temp_c, Some(41.0));
 }
 
 #[test]

@@ -74,7 +74,9 @@ pub struct ThermalZoneCollector<F: ThermalFs = RealFs> {
     cooling_kinds: Vec<String>,
     cooling_counts: Vec<(u16, u16)>,
     held: usize,
-    seen_zone_count: Option<usize>,
+    /// Fingerprint of the `thermal_zone*` and `cooling_device*` entry names
+    /// seen at the last discovery; `None` forces a discovery.
+    seen_entries: Option<u64>,
     samples_since_zone_count: u8,
 }
 
@@ -102,7 +104,7 @@ impl<F: ThermalFs> ThermalZoneCollector<F> {
             cooling_kinds: Vec::new(),
             cooling_counts: Vec::new(),
             held: 0,
-            seen_zone_count: None,
+            seen_entries: None,
             samples_since_zone_count: 0,
         }
     }
@@ -121,18 +123,10 @@ impl<F: ThermalFs> ThermalZoneCollector<F> {
         self.samples_since_zone_count = 0;
         let base = self.base();
         let Ok(entries) = self.fs.list(&base) else {
-            self.seen_zone_count = Some(0);
+            self.seen_entries = Some(entry_fingerprint(&[]));
             return Health::Absent(Absent::NoHardware);
         };
-        let zone_entry_count = entries
-            .iter()
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|part| part.to_str())
-                    .and_then(|name| indexed_name(name, "thermal_zone"))
-                    .is_some()
-            })
-            .count();
+        let fingerprint = entry_fingerprint(&entries);
         let canonical_root = self
             .fs
             .canonical(&self.root)
@@ -231,7 +225,7 @@ impl<F: ThermalFs> ThermalZoneCollector<F> {
                 slot.zone.key = format!("{}:{}", slot.zone.zone_type, slot.zone.device);
             }
         }
-        self.seen_zone_count = Some(zone_entry_count);
+        self.seen_entries = Some(fingerprint);
         self.zones = zones.into_iter().map(|(_, zone)| zone).collect();
         self.cooling_kinds = cooling.iter().map(|slot| slot.kind.clone()).collect();
         self.cooling_kinds.sort();
@@ -251,19 +245,9 @@ impl<F: ThermalFs> ThermalZoneCollector<F> {
         }
     }
 
-    fn current_zone_count(&mut self) -> Option<usize> {
+    fn current_fingerprint(&mut self) -> Option<u64> {
         let entries = self.fs.list(&self.base()).ok()?;
-        Some(
-            entries
-                .iter()
-                .filter(|path| {
-                    path.file_name()
-                        .and_then(|part| part.to_str())
-                        .and_then(|name| indexed_name(name, "thermal_zone"))
-                        .is_some()
-                })
-                .count(),
-        )
+        Some(entry_fingerprint(&entries))
     }
 }
 
@@ -278,18 +262,19 @@ impl<F: ThermalFs> Collector for ThermalZoneCollector<F> {
         self.discover_inner()
     }
     fn sample(&mut self, ctx: &TickCtx, frame: &mut MonitorFrame) -> Result<(), CollectError> {
-        // Recount once every 12 samples (~60 s at the collector's 5 s cadence).
+        // Re-list once every 12 samples (~60 s at the collector's 5 s cadence);
+        // any added, removed or renumbered zone or cooling device rediscovers.
         let recount_zones = self.samples_since_zone_count >= 11;
         self.samples_since_zone_count = if recount_zones {
             0
         } else {
             self.samples_since_zone_count + 1
         };
-        if self.seen_zone_count.is_none()
+        if self.seen_entries.is_none()
             || (recount_zones
                 && self
-                    .current_zone_count()
-                    .is_some_and(|count| Some(count) != self.seen_zone_count))
+                    .current_fingerprint()
+                    .is_some_and(|fingerprint| Some(fingerprint) != self.seen_entries))
         {
             self.discover_inner();
         }
@@ -395,10 +380,27 @@ impl<F: ThermalFs> Collector for ThermalZoneCollector<F> {
         self.zones.clear();
         self.cooling.clear();
         self.held = 0;
-        self.seen_zone_count = None;
+        self.seen_entries = None;
     }
 }
 
+/// Order-independent fingerprint of the zone and cooling-device entry names
+/// in a `class/thermal` listing.
+fn entry_fingerprint(entries: &[PathBuf]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut names: Vec<&str> = entries
+        .iter()
+        .filter_map(|path| path.file_name()?.to_str())
+        .filter(|name| {
+            indexed_name(name, "thermal_zone").is_some()
+                || indexed_name(name, "cooling_device").is_some()
+        })
+        .collect();
+    names.sort_unstable();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    names.hash(&mut hasher);
+    hasher.finish()
+}
 fn indexed_name(name: &str, prefix: &str) -> Option<u32> {
     name.strip_prefix(prefix)?.parse::<u32>().ok()
 }

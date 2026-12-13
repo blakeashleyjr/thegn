@@ -15,8 +15,12 @@ use super::cgroup::cgroup2_root;
 use super::cgroup_slice::discover_slice;
 use crate::procs::{MAX_SCOPES, ScopeTotals, UNNAMED_SCOPES};
 
-/// Bounds one pass's directory walk, whatever the slice holds.
+/// Most scopes read in one pass (cgroup control files do not count).
 const MAX_ENTRIES: usize = 512;
+
+/// Hard bound on directory entries walked in one pass, whatever the slice
+/// holds.
+const MAX_WALKED: usize = 4096;
 
 /// How long a failed slice lookup is trusted before it is retried (the slice
 /// appears with the first scope that joins it).
@@ -171,12 +175,14 @@ struct Reading {
 
 /// One `read_dir` of the slice: every `thegn-*.scope` and `run-*.scope`,
 /// sorted so named scopes come first (and in a stable order), then anonymous.
+/// The cap is applied after sorting, so a slice with more than
+/// `MAX_ENTRIES` scopes drops the same ones every pass.
 fn read_scopes(slice: &Path) -> Vec<Reading> {
     let Ok(dir) = std::fs::read_dir(slice) else {
         return Vec::new();
     };
-    let mut out: Vec<Reading> = Vec::new();
-    for entry in dir.flatten().take(MAX_ENTRIES) {
+    let mut scopes: Vec<(String, bool, PathBuf)> = Vec::new();
+    for entry in dir.flatten().take(MAX_WALKED) {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
@@ -188,9 +194,14 @@ fn read_scopes(slice: &Path) -> Vec<Reading> {
         if !named && !unit.starts_with("run-") {
             continue;
         }
-        let path = entry.path();
-        out.push(Reading {
-            unit: unit.to_string(),
+        scopes.push((unit.to_string(), named, entry.path()));
+    }
+    scopes.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scopes.truncate(MAX_ENTRIES);
+    scopes
+        .into_iter()
+        .map(|(unit, named, path)| Reading {
+            unit,
             named,
             usage_usec: std::fs::read_to_string(path.join("cpu.stat"))
                 .ok()
@@ -198,10 +209,8 @@ fn read_scopes(slice: &Path) -> Vec<Reading> {
             rss: std::fs::read_to_string(path.join("memory.current"))
                 .ok()
                 .and_then(|text| text.trim().parse().ok()),
-        });
-    }
-    out.sort_unstable_by(|a, b| b.named.cmp(&a.named).then_with(|| a.unit.cmp(&b.unit)));
-    out
+        })
+        .collect()
 }
 
 /// `usage_usec` from a cgroup v2 `cpu.stat`.
@@ -218,7 +227,7 @@ fn usage_usec(cpu_stat: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SCOPES, SliceScopes, UNNAMED_SCOPES, usage_usec};
+    use super::{MAX_ENTRIES, MAX_SCOPES, SliceScopes, UNNAMED_SCOPES, usage_usec};
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -314,6 +323,31 @@ mod tests {
         let last = out.last().expect("unnamed");
         assert_eq!(last.unit, UNNAMED_SCOPES);
         assert_eq!(last.rss, Some(6));
+    }
+
+    #[test]
+    fn scope_cap_ignores_control_files_and_drops_the_same_scopes_every_pass() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let slice = tmp.path().join("thegn.slice");
+        // Exactly MAX_ENTRIES scopes that fit, plus three that sort last.
+        for i in 0..MAX_ENTRIES {
+            scope(&slice, &format!("run-u{i:04}.scope"), 0, 1);
+        }
+        for i in MAX_ENTRIES..MAX_ENTRIES + 3 {
+            scope(&slice, &format!("run-u{i:04}.scope"), 0, 1_000);
+        }
+        // A real slice carries ~50 cgroup control files beside its scopes.
+        for i in 0..60 {
+            std::fs::write(slice.join(format!("control.file{i}")), "0\n").expect("file");
+        }
+        let mut reader = SliceScopes::at(slice);
+        let now = Instant::now();
+        for pass in 0..2 {
+            let out = reader.sample(now + Duration::from_secs(pass));
+            assert_eq!(out.len(), 1, "{out:?}");
+            assert_eq!(out[0].unit, UNNAMED_SCOPES);
+            assert_eq!(out[0].rss, Some(MAX_ENTRIES as u64));
+        }
     }
 
     #[test]
