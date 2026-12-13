@@ -73,13 +73,14 @@ impl AutopilotIssueKey {
         }
     }
 
-    /// Stable storage key, intentionally length-delimited so component values
-    /// containing `:` cannot be ambiguous.
+    /// Stable storage key. Each component is prefixed with its byte length
+    /// (`<len>:<value>`), so the encoding is injective whatever bytes the
+    /// components contain, separators included.
     pub fn storage_key(&self) -> String {
-        format!(
-            "{}\u{001f}{}\u{001f}{}",
-            self.provider, self.account, self.issue_id
-        )
+        [&self.provider, &self.account, &self.issue_id]
+            .iter()
+            .map(|part| format!("{}:{part}", part.len()))
+            .collect()
     }
 }
 

@@ -25,7 +25,7 @@ use crate::envplan::{self, EnvRequirements};
 use crate::sandbox_build::{self, SandboxBuild};
 
 /// Bumped whenever the derivation recipe changes, so every key changes with it.
-pub const RECIPE_VERSION: u32 = 1;
+pub const RECIPE_VERSION: u32 = 2;
 
 const COMPOSE_FILES: [&str; 4] = [
     "compose.yaml",
@@ -59,6 +59,10 @@ const SYNTHESIZED_INPUTS: [&str; 21] = [
     "project/build.properties",
     ".scala-version",
 ];
+
+// Files beside the entry file that pin a Nix flake or devenv environment.
+const NIX_FLAKE_INPUTS: [&str; 1] = ["flake.lock"];
+const DEVENV_INPUTS: [&str; 2] = ["devenv.lock", "devenv.yaml"];
 
 /// The kind of repo artefact a builder image can be derived from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,6 +292,25 @@ fn source_digest(
             for name in env.toolchain_files.all_files() {
                 hash_field(&mut hasher, name.as_bytes());
                 hash_field(&mut hasher, file_digest(&worktree.join(&name)).as_bytes());
+            }
+            crate::util::hex_lower(hasher.finalize())
+        }
+        SourceKind::NixFlake | SourceKind::Devenv => {
+            // `nix flake update` / `devenv update` rewrite only the lockfile,
+            // so the pinned inputs must move the key along with the entry file.
+            let mut hasher = Sha256::new();
+            if let Some(path) = &source.path {
+                hash_field(&mut hasher, file_digest(&worktree.join(path)).as_bytes());
+            }
+            let inputs: &[&str] = match source.kind {
+                SourceKind::NixFlake => &NIX_FLAKE_INPUTS,
+                _ => &DEVENV_INPUTS,
+            };
+            for name in inputs {
+                if worktree.join(name).exists() {
+                    hash_field(&mut hasher, name.as_bytes());
+                    hash_field(&mut hasher, file_digest(&worktree.join(name)).as_bytes());
+                }
             }
             crate::util::hex_lower(hasher.finalize())
         }
