@@ -969,7 +969,8 @@ configuration.
 - **WHEN** a drain marks a branch `needs_human`
 - **THEN** the statusbar chip turns red, the branch's sidebar row shows the ✋
   chip, and a `queue_needs_human` alert notification is recorded (toast/sound
-  per routing rules)
+  per routing rules) with a bounded, single-line diagnostic. A host-run gate
+  result in the notice retains the `untrusted: ran on host, not isolated` label.
 
 ### Requirement: Only target advancement authorizes a landed outcome
 

@@ -45,7 +45,7 @@ pub(crate) fn step_notification(
             NotificationKind::QueueNeedsHuman,
             format!(
                 "merge queue: {branch} needs a human — {}",
-                bounded_headline(detail)
+                bounded_needs_human_headline(detail)
             ),
         )),
         MqStatus::GateError | MqStatus::AgentBlocked => {
@@ -106,6 +106,21 @@ pub(crate) fn hold_signature(status: MqStatus, branch: &str) -> Option<String> {
 pub(crate) fn bounded_headline(detail: &str) -> String {
     let headline = detail.lines().next().unwrap_or_default();
     thegn_core::notification_render::truncate_chars(headline, 200, "…")
+}
+
+fn bounded_needs_human_headline(detail: &str) -> String {
+    let headline = detail.lines().next().unwrap_or_default();
+    let gate_suffix = format!(" — {}", crate::integrate::UNTRUSTED_GATE_LABEL);
+    if let Some(diagnostic) = headline.strip_suffix(&gate_suffix) {
+        let diagnostic_limit = 200usize.saturating_sub(gate_suffix.chars().count());
+        format!(
+            "{}{}",
+            thegn_core::notification_render::truncate_chars(diagnostic, diagnostic_limit, "…"),
+            gate_suffix
+        )
+    } else {
+        thegn_core::notification_render::truncate_chars(headline, 200, "…")
+    }
 }
 
 pub(crate) fn done_notifications(out: &DriveOutcome) -> Vec<(NotificationKind, String, String)> {
@@ -394,6 +409,21 @@ mod tests {
             step_notification(MqStatus::NeedsHuman, "feat", &"x".repeat(5_000)).unwrap();
         assert!(message.chars().count() <= 270, "{}", message.len());
         assert!(message.ends_with('…'));
+    }
+
+    #[test]
+    fn needs_human_notification_preserves_host_gate_label_after_truncation() {
+        let detail = format!(
+            "{} — {}",
+            "x".repeat(250),
+            crate::integrate::UNTRUSTED_GATE_LABEL
+        );
+        let (kind, message) = step_notification(MqStatus::NeedsHuman, "feat", &detail).unwrap();
+
+        assert_eq!(kind, NotificationKind::QueueNeedsHuman);
+        assert!(message.ends_with(crate::integrate::UNTRUSTED_GATE_LABEL));
+        assert!(message.chars().count() <= 270, "{}", message.chars().count());
+        assert!(!message.contains('\n'));
     }
 
     #[test]

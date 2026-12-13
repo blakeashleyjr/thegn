@@ -149,10 +149,11 @@ pub(crate) fn local_enqueue_identity(
         .canonicalize()
         .map_err(|error| format!("cannot resolve worktree path: {error}"))?;
     let dot_git = canonical.join(".git");
-    // Follow a symlinked `.git` like Git (and `util::git_common_dir`) do; the
-    // admin path is canonicalized below, so the identity is the resolved dir.
-    let metadata =
-        std::fs::metadata(&dot_git).map_err(|_| "worktree has no Git registration".to_string())?;
+    // Canonical-history admission does not follow symlinked Git entries, so
+    // reject a symlinked `.git` here instead of queueing a row the drain cannot
+    // prepare.
+    let metadata = std::fs::symlink_metadata(&dot_git)
+        .map_err(|_| "worktree has no Git registration".to_string())?;
     let admin_path = if metadata.file_type().is_dir() {
         dot_git
     } else if metadata.file_type().is_file() {
@@ -1632,7 +1633,7 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_identity_follows_a_symlinked_git_dir() {
+    fn enqueue_identity_rejects_a_symlinked_git_dir() {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
         init_repo(&repo);
@@ -1642,13 +1643,12 @@ mod tests {
             // No unprivileged symlink API on this platform.
             return;
         }
-        // Git itself accepts the symlinked repository.
+        // Git itself accepts the symlinked repository, but canonical-history
+        // admission does not, so enqueue identity capture must reject it.
         assert_eq!(branch_of(&repo).unwrap().as_deref(), Some("main"));
 
-        let identity = local_enqueue_identity(&repo).unwrap();
-        let store_s = store.canonicalize().unwrap().to_string_lossy().into_owned();
-        assert_eq!(identity.admin_dir, store_s);
-        assert_eq!(identity.common_dir, store_s);
+        let result = local_enqueue_identity(&repo);
+        assert!(matches!(result, Err(reason) if reason == "worktree has no Git registration"));
     }
 
     #[test]
