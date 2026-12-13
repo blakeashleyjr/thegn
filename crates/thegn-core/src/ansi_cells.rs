@@ -93,6 +93,11 @@ pub fn parse_ansi(input: &str) -> Vec<StyledLine> {
                         chars.next();
                         consume_osc(&mut chars);
                     }
+                    // A control char after a lone ESC (newline, another ESC, …)
+                    // is not part of the escape: leave it for the main loop so a
+                    // newline still splits lines and an ESC still starts a
+                    // sequence.
+                    Some(&c) if (c as u32) < 0x20 => {}
                     Some(_) => {
                         chars.next(); // drop the single following byte (e.g. ESC c)
                     }
@@ -150,17 +155,24 @@ fn consume_osc(chars: &mut std::iter::Peekable<std::str::Chars>) {
 /// Apply one SGR parameter string (the part before `m`) to `style`.
 fn apply_sgr(params: &str, style: &mut CellStyle) {
     // Empty params (`ESC [ m`) means reset, same as `0`.
-    let nums: Vec<i64> = if params.is_empty() {
-        vec![0]
-    } else {
-        params
-            .split(';')
-            .map(|p| p.trim().parse::<i64>().unwrap_or(0))
-            .collect()
-    };
+    if params.is_empty() {
+        *style = CellStyle::default();
+        return;
+    }
+    // Colon-separated sub-parameter groups (`38:2::r:g:b`, `4:3`) are one
+    // self-contained attribute each; they must never collapse to `0` (reset).
+    // Each `;` group is either a plain number or such a sub-param group.
+    let groups: Vec<&str> = params.split(';').collect();
+    let num = |g: &str| g.trim().parse::<i64>().unwrap_or(0);
     let mut i = 0;
-    while i < nums.len() {
-        match nums[i] {
+    while i < groups.len() {
+        if groups[i].contains(':') {
+            apply_subparams(groups[i], style);
+            i += 1;
+            continue;
+        }
+        let n = num(groups[i]);
+        match n {
             0 => *style = CellStyle::default(),
             1 => style.bold = true,
             2 => style.dim = true,
@@ -172,31 +184,72 @@ fn apply_sgr(params: &str, style: &mut CellStyle) {
             }
             23 => style.italic = false,
             24 => style.underline = false,
-            30..=37 => style.fg = Some(ansi16((nums[i] - 30) as u8)),
+            30..=37 => style.fg = Some(ansi16((n - 30) as u8)),
             39 => style.fg = None,
-            40..=47 => style.bg = Some(ansi16((nums[i] - 40) as u8)),
+            40..=47 => style.bg = Some(ansi16((n - 40) as u8)),
             49 => style.bg = None,
-            90..=97 => style.fg = Some(ansi16((nums[i] - 90 + 8) as u8)),
-            100..=107 => style.bg = Some(ansi16((nums[i] - 100 + 8) as u8)),
-            38 => {
-                if let Some((rgb, used)) = read_extended(&nums[i + 1..]) {
-                    style.fg = Some(rgb);
-                    i += used;
-                } else {
+            90..=97 => style.fg = Some(ansi16((n - 90 + 8) as u8)),
+            100..=107 => style.bg = Some(ansi16((n - 100 + 8) as u8)),
+            38 | 48 => {
+                // The `;`-separated tail: only the plain-number groups that
+                // directly follow belong to it.
+                let tail: Vec<i64> = groups[i + 1..]
+                    .iter()
+                    .take(4)
+                    .take_while(|g| !g.contains(':'))
+                    .map(|g| num(g))
+                    .collect();
+                let Some((rgb, used)) = read_extended(&tail) else {
                     break; // malformed extended colour → stop parsing this run
-                }
-            }
-            48 => {
-                if let Some((rgb, used)) = read_extended(&nums[i + 1..]) {
-                    style.bg = Some(rgb);
-                    i += used;
+                };
+                if n == 38 {
+                    style.fg = Some(rgb);
                 } else {
-                    break;
+                    style.bg = Some(rgb);
                 }
+                i += used;
             }
             _ => {} // unknown attribute: ignore
         }
         i += 1;
+    }
+}
+
+/// Apply one colon-separated sub-parameter group (ITU T.416 style): `38:…` /
+/// `48:…` colours (`2:[cs]:r:g:b` truecolor with an optional colour-space id,
+/// `5:n` 256-colour) and `4:n` underline styles. Any other group (e.g. `58:…`
+/// underline colour) is ignored — never treated as a reset.
+fn apply_subparams(group: &str, style: &mut CellStyle) {
+    let parts: Vec<i64> = group
+        .split(':')
+        .map(|p| p.trim().parse::<i64>().unwrap_or(0))
+        .collect();
+    match parts[0] {
+        4 => style.underline = parts.get(1).copied().unwrap_or(1) != 0,
+        38 | 48 => {
+            let rgb = match parts.get(1) {
+                Some(5) => parts.get(2).map(|&n| xterm256(clamp8(n))),
+                // `2:cs:r:g:b` (6 parts) or the common `2:r:g:b` (5 parts).
+                Some(2) => {
+                    let rgb = if parts.len() >= 6 {
+                        &parts[3..6]
+                    } else {
+                        parts.get(2..5).unwrap_or(&[])
+                    };
+                    (rgb.len() == 3)
+                        .then(|| Rgb::new(clamp8(rgb[0]), clamp8(rgb[1]), clamp8(rgb[2])))
+                }
+                _ => None,
+            };
+            if let Some(rgb) = rgb {
+                if parts[0] == 38 {
+                    style.fg = Some(rgb);
+                } else {
+                    style.bg = Some(rgb);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -370,6 +423,44 @@ mod tests {
         // Empty SGR resets.
         let line = one_line("\u{1b}[31mred\u{1b}[mplain");
         assert_eq!(line[1].style, CellStyle::default());
+    }
+
+    #[test]
+    fn colon_subparam_truecolor_sets_colour_instead_of_resetting() {
+        // ITU T.416 form with an (empty) colour-space id, and without one.
+        let line = one_line("\u{1b}[1m\u{1b}[38:2::10:20:30mX");
+        assert_eq!(line[0].style.fg, Some(Rgb::new(10, 20, 30)));
+        assert!(line[0].style.bold, "a colon param must not reset the style");
+        let line = one_line("\u{1b}[48:2:1:2:3mX");
+        assert_eq!(line[0].style.bg, Some(Rgb::new(1, 2, 3)));
+        let line = one_line("\u{1b}[38:5:196mX");
+        assert_eq!(line[0].style.fg, Some(Rgb::new(255, 0, 0)));
+    }
+
+    #[test]
+    fn colon_underline_style_does_not_reset() {
+        // `4:3` (curly underline) underlines and keeps the existing colour.
+        let line = one_line("\u{1b}[31;4:3mX");
+        assert!(line[0].style.underline);
+        assert_eq!(line[0].style.fg, Some(Rgb::new(128, 0, 0)));
+        // `4:0` turns underline off.
+        let line = one_line("\u{1b}[4m\u{1b}[4:0mX");
+        assert!(!line[0].style.underline);
+        // An unknown colon group (underline colour) is ignored, not a reset.
+        let line = one_line("\u{1b}[1;58:2::1:2:3mX");
+        assert!(line[0].style.bold);
+    }
+
+    #[test]
+    fn esc_before_newline_keeps_the_newline() {
+        let lines = parse_ansi("a\u{1b}\nb");
+        assert_eq!(lines.len(), 2, "lines must not merge: {lines:?}");
+        assert_eq!(lines[0][0].text, "a");
+        assert_eq!(lines[1][0].text, "b");
+        // ESC ESC [ 31 m: the second ESC still starts an SGR.
+        let line = one_line("\u{1b}\u{1b}[31mR");
+        assert_eq!(line[0].style.fg, Some(Rgb::new(128, 0, 0)));
+        assert_eq!(line[0].text, "R");
     }
 
     #[test]
