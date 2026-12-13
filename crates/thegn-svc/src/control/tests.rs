@@ -3223,6 +3223,25 @@ mod audit_capture {
         }
     }
 
+    /// Install a thread-local capture for this test's `thegn::control::audit`
+    /// records, robustly against the parallel test harness.
+    ///
+    /// tracing-core caches each callsite's interest the first time any thread
+    /// hits it. While only one dispatcher is live it takes a shortcut and asks
+    /// just the *hitting thread's* default — so a parallel test with no capture
+    /// that reaches the shared audit callsite first caches `never`, and every
+    /// capture installed later sees no records (THE-3418). A second dispatcher
+    /// kept alive for the whole process disables that shortcut: callsite
+    /// registration then consults every live dispatcher, this capture
+    /// included, and installing a capture rebuilds every cached interest.
+    pub fn install(captured: &Captured) -> tracing::subscriber::DefaultGuard {
+        static KEEP_ALIVE: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        KEEP_ALIVE.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
+        let guard = tracing::subscriber::set_default(AuditSubscriber(captured.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        guard
+    }
+
     pub struct AuditSubscriber(pub Captured);
     impl Subscriber for AuditSubscriber {
         fn enabled(&self, meta: &Metadata<'_>) -> bool {
@@ -3246,6 +3265,24 @@ mod audit_capture {
     }
 }
 
+/// THE-3418: an audit callsite first reached by a parallel test thread that has
+/// no capture must still deliver to this thread's capture. Without the
+/// keep-alive dispatcher in `audit_capture::install`, the other thread caches
+/// `never` for the callsite and the record below is silently dropped.
+#[test]
+fn audit_capture_survives_a_callsite_first_hit_on_another_thread() {
+    fn emit(tag: &str) {
+        tracing::info!(target: "thegn::control::audit", outcome = tag);
+    }
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    std::thread::spawn(|| emit("elsewhere")).join().unwrap();
+    emit("here");
+    let recs = captured.records();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0].get("outcome").map(String::as_str), Some("here"));
+}
+
 /// Every mutating control call, the network-reaching read-scoped preview fetch,
 /// and every scope rejection emits one structured audit record on
 /// `thegn::control::audit`, naming the caller, capability, resource and outcome
@@ -3253,7 +3290,7 @@ mod audit_capture {
 #[tokio::test]
 async fn mutating_calls_and_rejections_emit_audit_records() {
     let captured = audit_capture::Captured::default();
-    let _guard = tracing::subscriber::set_default(audit_capture::AuditSubscriber(captured.clone()));
+    let _guard = audit_capture::install(&captured);
 
     let r = rig(false);
     let git = token(&r, "git");
@@ -4153,7 +4190,7 @@ fn agent_open_body() -> serde_json::Value {
 #[tokio::test]
 async fn lead_confined_raw_open_is_refused_audited_and_never_dispatched() {
     let captured = audit_capture::Captured::default();
-    let _guard = tracing::subscriber::set_default(audit_capture::AuditSubscriber(captured.clone()));
+    let _guard = audit_capture::install(&captured);
     let r = rig(false);
     let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
 
@@ -4357,7 +4394,7 @@ async fn lead_input_goes_through_the_confined_path() {
 async fn lead_input_with_control_bytes_is_refused_audited_and_never_dispatched() {
     use base64::Engine as _;
     let captured = audit_capture::Captured::default();
-    let _guard = tracing::subscriber::set_default(audit_capture::AuditSubscriber(captured.clone()));
+    let _guard = audit_capture::install(&captured);
     let r = rig(false);
     let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
     let bodies = [
