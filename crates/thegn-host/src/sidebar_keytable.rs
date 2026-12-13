@@ -483,11 +483,12 @@ fn needs_modified_key_reporting(chord: &str) -> bool {
 }
 
 /// Turn a concrete slot-1 chord into the family it belongs to: `"Alt-1"` →
-/// `"Alt-1-9"`. A chord that doesn't end in `1` is left alone.
+/// `"Alt-1-9"`. A chord whose key is not the bare digit `1` (`Alt-w`, or
+/// `Ctrl-F11`, which merely ends in a `1`) is left alone.
 fn digit_range(chord: &str) -> String {
     match chord.strip_suffix('1') {
-        Some(prefix) => format!("{prefix}1-9"),
-        None => chord.to_string(),
+        Some(prefix) if prefix.is_empty() || prefix.ends_with('-') => format!("{prefix}1-9"),
+        _ => chord.to_string(),
     }
 }
 
@@ -635,6 +636,16 @@ mod tests {
         assert_eq!(digit_range("Ctrl-1"), "Ctrl-1-9");
         // Not a slot chord — left alone rather than mangled.
         assert_eq!(digit_range("Alt-w"), "Alt-w");
+        assert_eq!(digit_range("1"), "1-9");
+    }
+
+    /// A rebind whose key only *ends* in `1` is not a digit slot: `Ctrl-F11`
+    /// used to render as the nonsense range `Ctrl-F11-9`.
+    #[test]
+    fn digit_range_leaves_a_key_ending_in_one_alone() {
+        assert_eq!(digit_range("Ctrl-F11"), "Ctrl-F11");
+        assert_eq!(digit_range("Alt-F1"), "Alt-F1");
+        assert_eq!(digit_range("F1"), "F1");
     }
 
     /// The footer's jump rows track a rebind instead of showing a stale literal.
