@@ -1474,6 +1474,7 @@ pub(crate) fn parse_chord(s: &str) -> Result<Vec<Key>, String> {
                         "up" | "uparrow" => KeyCode::UpArrow,
                         "down" | "downarrow" => KeyCode::DownArrow,
                         "delete" | "del" => KeyCode::Delete,
+                        "insert" | "ins" => KeyCode::Insert,
                         "pageup" | "pgup" => KeyCode::PageUp,
                         "pagedown" | "pgdn" => KeyCode::PageDown,
                         "home" => KeyCode::Home,
@@ -2141,6 +2142,24 @@ mod tests {
                 KeyCode::Char('-'),
                 Modifiers::CTRL | Modifiers::ALT
             )]
+        );
+    }
+
+    #[test]
+    fn parse_chord_accepts_insert_like_the_core_registry() {
+        // THE-3388: the core registry's `Chord::parse_loose` accepts
+        // `Insert`/`Ins`, so the host parser must too — otherwise a
+        // `"Space Insert"` rebind showed in hints but the host kept the default.
+        let space = Key::modified(KeyCode::Char(' '), Modifiers::NONE);
+        let insert = Key::modified(KeyCode::Insert, Modifiers::NONE);
+        assert_eq!(
+            parse_chord("Space Insert").unwrap(),
+            vec![space, insert.clone()]
+        );
+        assert_eq!(parse_chord("ins").unwrap(), vec![insert]);
+        assert_eq!(
+            parse_chord("Ctrl Insert").unwrap(),
+            vec![Key::modified(KeyCode::Insert, Modifiers::CTRL)]
         );
     }
 
