@@ -25,8 +25,19 @@ NOT fall back to a host shell.
 - **AND** the masked state paths and files are denied
 - **AND** the notes dir, private harness home and readable MCP files are
   re-exposed with their declared access
+- **AND** only the host-generated per-Lead Seatbelt temp directory may be
+  re-exposed beneath masked state, after clean-path, home, repository and mask
+  overlap checks
 - **AND** masked paths, including paths beneath `/tmp`, report permission
   denied rather than appearing as empty directories
+
+#### Scenario: Seatbelt temp grant cannot reopen a protected path
+
+- **WHEN** the private Seatbelt temp grant is equal to or overlaps `$HOME`, a
+  guarded repository, a control mask, or a masked file
+- **OR** it re-exposes masked state outside the host-generated per-Lead runtime
+  directory
+- **THEN** rendering the Seatbelt policy is refused
 
 #### Scenario: Daemon socket probe
 
