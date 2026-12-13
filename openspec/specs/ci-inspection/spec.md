@@ -352,3 +352,10 @@ unverified where the provider cannot attest them.
 - **WHEN** GitLab CI runs through SSH or a managed provider transport
 - **THEN** the report marks remote authentication as unverified and the
   configured token is never forwarded through a command string
+
+#### Scenario: Doctor reports both credential placements for automatic provider selection
+
+- **WHEN** `ci.provider = "auto"` and Doctor reports credential placement
+- **THEN** both GitHub and GitLab value-free placement rows appear in text and
+  JSON output
+- **AND** each row's rendered evidence reflects that row's current probe state

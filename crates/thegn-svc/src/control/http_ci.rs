@@ -34,7 +34,7 @@ pub(super) async fn ci_runs(
     headers: RequestAuth,
     Query(query): Query<CiRunsQuery>,
 ) -> Response {
-    if let Err(response) = authed_target(&state, &headers, Verb::CiRuns, &query.worktree) {
+    if let Err(response) = authed_target(&state, &headers, Verb::CiRuns, &query.worktree).await {
         return response;
     }
     match state
@@ -52,7 +52,7 @@ pub(super) async fn ci_logs(
     headers: RequestAuth,
     Query(query): Query<CiLogsQuery>,
 ) -> Response {
-    if let Err(response) = authed_target(&state, &headers, Verb::CiLogs, &query.worktree) {
+    if let Err(response) = authed_target(&state, &headers, Verb::CiLogs, &query.worktree).await {
         return response;
     }
     if query.run.is_empty() || query.job.is_empty() {
