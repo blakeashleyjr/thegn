@@ -1991,6 +1991,12 @@ Before publishing a claimed warm-pool spare to a worktree, thegn SHALL require
 the requested branch checkout and local parity transfer to succeed. A failed or
 nonzero checkout, or a failed parity transfer, SHALL quarantine the spare and
 leave the worktree unbound so the caller can provision a fresh sandbox.
+Persisted spare names SHALL be validated as DNS-safe provider names up to 63
+bytes before claim publication or use as a provider target. Existing names that
+meet that rule SHALL remain usable even when they exceed the 50-byte limit used
+for newly derived provider IDs. Invalid persisted names SHALL be quarantined or
+refused, and unreadable bindings SHALL fail closed without falling back to a
+derived name. Newly minted spare names SHALL fit the same 63-byte rule.
 
 #### Scenario: Branch checkout fails during claim
 

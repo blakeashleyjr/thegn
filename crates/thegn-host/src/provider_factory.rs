@@ -119,11 +119,32 @@ pub(crate) fn managed_custody_record(
         }
     }
     anyhow::ensure!(
-        matches.len() <= 1,
+        matches
+            .windows(2)
+            .all(|pair| same_custody_identity(&pair[0], &pair[1])),
         "managed SSH custody for {}/{name} is ambiguous across configured scope namespaces",
         pc.provider.trim()
     );
     Ok(matches.pop())
+}
+
+fn same_custody_identity(
+    left: &thegn_core::managed_ssh::AuthorizedKeyRecord,
+    right: &thegn_core::managed_ssh::AuthorizedKeyRecord,
+) -> bool {
+    left.provider.eq_ignore_ascii_case(&right.provider)
+        && left.account == right.account
+        && left.instance == right.instance
+        && left.key_path == right.key_path
+        && left.key_fingerprint == right.key_fingerprint
+        && left.proxy_worktree == right.proxy_worktree
+        && left.rotation_recovery == right.rotation_recovery
+}
+
+pub(crate) fn validate_persisted_provider_sandbox(name: &str) -> anyhow::Result<()> {
+    thegn_svc::vps::registry::checked_name(name)
+        .map(|_| ())
+        .map_err(|_| anyhow::anyhow!("persisted provider sandbox binding is not canonical"))
 }
 
 fn managed_keypair(
@@ -778,9 +799,7 @@ pub(crate) fn provider_sandbox_name_checked(
             // Warm-pool bindings are persisted state, not trusted input. Keep
             // them on the same typed boundary as derived ids before they can
             // reach command templates, provider APIs, custody, or SSH paths.
-            thegn_core::envbuild::ProviderId::parse(&id).map_err(|_| {
-                anyhow::anyhow!("persisted provider sandbox binding is not canonical")
-            })?;
+            validate_persisted_provider_sandbox(&id)?;
             let Some(pc) = cfg.env.get(env_name).map(|config| &config.provider) else {
                 return Err(anyhow::anyhow!(
                     "provider env '{env_name}' has no provider config"
@@ -1004,12 +1023,10 @@ fn sandbox_id_from(
 ) -> anyhow::Result<String> {
     match binding {
         // Warm-pool bindings are persisted state, not trusted input: hold them
-        // to the same canonical-id boundary `provider_sandbox_name_checked`
+        // to the same persisted-name boundary `provider_sandbox_name_checked`
         // applies before they reach ssh proxies, workdirs or provider APIs.
         Ok(Some(bound)) => {
-            thegn_core::envbuild::ProviderId::parse(&bound).map_err(|_| {
-                anyhow::anyhow!("persisted provider sandbox binding is not canonical")
-            })?;
+            validate_persisted_provider_sandbox(&bound)?;
             Ok(bound)
         }
         Ok(None) => Ok(derived.to_string()),
@@ -1329,6 +1346,18 @@ mod tests {
     }
 
     #[test]
+    fn long_minted_spare_name_remains_a_valid_persisted_binding() {
+        let name =
+            crate::provision_gate::mint_spare_name(&format!("/repos/{}", "r".repeat(33)))
+                .unwrap();
+        assert!(name.len() <= 63, "{name}");
+        assert_eq!(
+            sandbox_id_from(Ok(Some(name.clone())), "derived").unwrap(),
+            name
+        );
+    }
+
+    #[test]
     fn custody_lookup_finds_records_written_under_the_canonical_kind() {
         let _state = crate::testenv::IsolatedState::new();
         // The config accepts any casing; the service layer records custody
@@ -1342,6 +1371,14 @@ mod tests {
         let account = managed_custody_account(&pc);
         thegn_core::managed_ssh::record_authorized(
             "fly",
+            &account,
+            "tg-fly-a",
+            std::path::Path::new("/tmp/thegn-test-key"),
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn",
+        )
+        .unwrap();
+        thegn_core::managed_ssh::record_authorized(
+            "Fly",
             &account,
             "tg-fly-a",
             std::path::Path::new("/tmp/thegn-test-key"),
@@ -1362,7 +1399,7 @@ mod tests {
 
     #[test]
     fn bound_provider_sandbox_reports_an_unopenable_database() {
-        let state = thegn_core::testenv::IsolatedState::new();
+        let state = crate::testenv::IsolatedState::new();
         std::fs::create_dir_all(state.state_home().join("thegn/thegn.db")).unwrap();
         assert!(bound_provider_sandbox("/w/x").is_err());
     }

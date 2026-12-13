@@ -122,9 +122,19 @@ mod machine {
     /// the module docs and `just profile` advertise. Not under `thegn_dir()`,
     /// whose `profiles/` holds thegn's named user profiles.
     pub fn output_dir() -> PathBuf {
-        thegn_core::util::xdg_state_home()
-            .join("thegn")
-            .join("profiles")
+        output_dir_for(
+            &thegn_core::util::xdg_state_home(),
+            &thegn_core::util::home(),
+        )
+    }
+
+    fn output_dir_for(state_home: &Path, home: &Path) -> PathBuf {
+        let state_home = if state_home.as_os_str().is_empty() || !state_home.is_absolute() {
+            home.join(".local").join("state")
+        } else {
+            state_home.to_path_buf()
+        };
+        state_home.join("thegn").join("profiles")
     }
 
     /// Create (or validate) the owner-only output directory.
@@ -223,6 +233,14 @@ mod machine {
                 !output_dir().starts_with(thegn_core::util::thegn_dir()),
                 "flamegraphs must not land among the named user profiles"
             );
+        }
+
+        #[test]
+        fn output_dir_falls_back_for_empty_and_relative_state_homes() {
+            let home = Path::new("/home/example-host");
+            let expected = home.join(".local/state/thegn/profiles");
+            assert_eq!(output_dir_for(Path::new(""), home), expected);
+            assert_eq!(output_dir_for(Path::new("relative-state"), home), expected);
         }
 
         #[test]
