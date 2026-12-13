@@ -1625,10 +1625,11 @@ struct HashedOutputs {
     unreadable: BTreeMap<String, String>,
 }
 
-/// True when a provider read failed because the file (or sprite) is absent:
-/// the HTTP 404 the fs API answers, as the provider error renders it.
+/// True when the provider retained an HTTP 404 for the failed read.
 fn is_not_found(error: &anyhow::Error) -> bool {
-    format!("{error:#}").contains("(404 Not Found)")
+    error
+        .downcast_ref::<crate::provider::ProviderHttpStatusError>()
+        .is_some_and(|status| status.status == reqwest::StatusCode::NOT_FOUND)
 }
 
 /// A bounded byte tail: the last `cap` bytes of a stream plus the total seen.
@@ -3883,9 +3884,20 @@ mod tests {
         let writer = {
             let store = store.clone();
             let owner = owner.clone();
-            std::thread::spawn(move || store.mark(&owner))
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let result = store.mark(&owner);
+                result_tx.send(result).unwrap();
+            });
+            started_rx.recv().unwrap();
+            assert!(
+                result_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+                "the owner writer must remain blocked while recovery holds the lock"
+            );
+            (writer, result_rx)
         };
-        std::thread::sleep(Duration::from_millis(200));
         assert_eq!(
             store.read(1).unwrap().as_ref(),
             Some(&read),
@@ -3895,7 +3907,9 @@ mod tests {
         recovered.state = AttemptState::Indeterminate;
         store.write_record(&root, &recovered).unwrap();
         drop(lock);
-        writer.join().unwrap().unwrap();
+        let (writer, result_rx) = writer;
+        writer.join().unwrap();
+        result_rx.recv().unwrap().unwrap();
         // Serialized: the owner's write lands after the recovery's, never
         // between its check and its write.
         assert_eq!(store.read(1).unwrap(), Some(owner));
@@ -3926,30 +3940,47 @@ mod tests {
         let lock = lock_ledger(&root).unwrap();
         let cleaner = {
             let store = store.clone();
-            std::thread::spawn(move || store.mark_cleaned(1))
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let cleaner = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let result = store.mark_cleaned(1);
+                result_tx.send(result).unwrap();
+            });
+            started_rx.recv().unwrap();
+            assert!(
+                result_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+                "the cleaner must wait while settle holds the lock"
+            );
+            (cleaner, result_rx)
         };
-        std::thread::sleep(Duration::from_millis(200));
         let mut settled = pending.clone();
+        settled.cleanup = Cleanup::Done;
         settled.checkout_removed = true;
         store.write_record(&root, &settled).unwrap();
         drop(lock);
-        assert!(cleaner.join().unwrap().unwrap());
+        let (cleaner, result_rx) = cleaner;
+        cleaner.join().unwrap();
+        assert!(!result_rx.recv().unwrap().unwrap());
         let stored = store.read(1).unwrap().unwrap();
         assert_eq!(stored.cleanup, Cleanup::Done);
-        assert!(
-            stored.checkout_removed,
-            "mark_cleaned must not write back a stale copy of the row"
-        );
+        assert!(stored.checkout_removed, "the settled row must be preserved");
     }
 
     #[test]
     fn only_a_provider_404_reads_as_not_found() {
-        assert!(is_not_found(&anyhow!(
-            "sprites read /co/target/debug/app failed (404 Not Found)"
-        )));
-        assert!(!is_not_found(&anyhow!(
-            "sprites read /co/404/app failed (503 Service Unavailable)"
-        )));
+        let missing: anyhow::Error = crate::provider::ProviderHttpStatusError::new(
+            "sprites read /co/target/debug/app failed".to_owned(),
+            reqwest::StatusCode::NOT_FOUND,
+        )
+        .into();
+        assert!(is_not_found(&missing));
+        let misleading: anyhow::Error = crate::provider::ProviderHttpStatusError::new(
+            "sprites read /co/target/debug/app (404 Not Found) failed".to_owned(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .into();
+        assert!(!is_not_found(&misleading));
         assert!(!is_not_found(&anyhow!("sprites: GET /fs/read: timed out")));
     }
 
