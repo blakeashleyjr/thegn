@@ -1216,7 +1216,9 @@ For resource limits, a `cpu`, `memory`, `cpu_total` or `memory_total` of `0`
 disables the cap, so a selected environment carrying `0` under a nonzero
 trusted cap weakens the base. Byte-size limits accept the `k/m/g/t` suffixes
 and their `kb/mb/gb/tb` spellings; a `%` size cannot be compared with an
-absolute ceiling and is denied with a reason saying so.
+absolute trusted ceiling and is denied with a reason saying so. For
+`memory_high`, `%` is relative to the pane's `memory` limit, but repo clamp
+comparison still requires an absolute size.
 Every denial MUST be surfaced (a log line, plus a deduped
 notification and status on the launch path) and MUST NOT halt the worktree —
 resolution continues with the clamped sandbox. The named-env `[env.<name>]
@@ -1257,9 +1259,11 @@ unless a matching approval has been recorded. An unapproved additive request
 is surfaced as pending, not applied, and the worktree still opens — an
 unapproved hook in particular MUST NOT run and MUST NOT block the lifecycle
 operation it is attached to. Each unapproved sandbox request (mounts, volumes,
-`init_script`, `image`, `ports`, `gpu`) also records a denial in the clamp
-trace, so `thegn config explain` shows it. Approval is matched by the request's canonical
-form, so a later edit that changes the requested set re-prompts.
+`image`, `ports`, `gpu`) also records a denial in the clamp trace, so
+`thegn config explain --repo <path>` shows it. Ports, image and GPU use the
+`Gated` classification; volumes use `AccumulateGated`. Approval is matched by
+the request's canonical form, so a later edit that changes the requested set
+re-prompts.
 
 #### Scenario: An unapproved mount is not applied
 

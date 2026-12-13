@@ -336,6 +336,13 @@ fn parse_bytes(s: &str) -> Option<u64> {
         c if c.is_ascii_digit() => (s, 1),
         _ => return None,
     };
+    if !num
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == '.')
+        || !num.chars().any(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
     num.trim()
         .parse::<f64>()
         .ok()
@@ -352,13 +359,11 @@ fn parse_cpu_millis(s: &str) -> Option<u64> {
 }
 
 /// Denial reason for a byte-size request `parse_bytes` cannot read. A `%`
-/// size is relative to host RAM (resolved downstream), so it cannot be
-/// compared against an absolute trusted ceiling here: say so instead of
-/// calling it unparseable.
+/// size cannot be compared against the absolute trusted ceiling here.
 fn unparseable_bytes_reason(requested: &str, fallback: &'static str) -> &'static str {
     if requested.trim().ends_with('%') {
-        "percentage sizes are relative to host RAM and cannot be checked against \
-         the trusted ceiling; use an absolute size such as 2g"
+        "percentage sizes cannot be compared with the trusted absolute ceiling; \
+         use an absolute size such as 2g"
     } else {
         fallback
     }
@@ -819,12 +824,11 @@ pub fn classify_repo_overlay(
     gated_scalar_string(
         &mut out.init_script,
         &mut pending,
-        &mut events,
-        layer,
         init_script,
         "sandbox.init_script",
         approvals,
         |s| format!("run init_script ({} chars)", s.len()),
+        None,
     );
     // `sandbox.prepare` is the legacy spelling for the head of the new
     // `post_create` hook event. It is deliberately not classified as a
@@ -833,22 +837,20 @@ pub fn classify_repo_overlay(
     gated_scalar_string(
         &mut out.image,
         &mut pending,
-        &mut events,
-        layer,
         image,
         "sandbox.image",
         approvals,
         |s| format!("use image {s}"),
+        Some(&mut events),
     );
     gated_scalar_string(
         &mut out.gpu,
         &mut pending,
-        &mut events,
-        layer,
         gpu,
         "sandbox.gpu",
         approvals,
         |s| format!("gpu passthrough {s}"),
+        Some(&mut events),
     );
     if let Some(list) = ports {
         let mut granted = Vec::new();
@@ -952,17 +954,15 @@ fn floor_enum<T: Copy>(
 }
 
 /// Gated string scalar: grant iff approved, else record a pending request
-/// plus a deny event so `summarize_events` / `config explain` surface it.
-#[allow(clippy::too_many_arguments)]
+/// and optionally a deny event for `summarize_events` / `config explain`.
 fn gated_scalar_string(
     slot: &mut Option<String>,
     pending: &mut Vec<GatedRequest>,
-    events: &mut Vec<ClampEvent>,
-    layer: TrustLevel,
     req: Option<String>,
     key: &str,
     approvals: &Approvals,
     summary: fn(&str) -> String,
+    mut events: Option<&mut Vec<ClampEvent>>,
 ) {
     if let Some(s) = req {
         if s.is_empty() {
@@ -976,13 +976,15 @@ fn gated_scalar_string(
         if approvals.is_approved(&gr) {
             *slot = Some(s);
         } else {
-            events.push(ClampEvent::deny(
-                layer,
-                key,
-                RepoFieldRule::Gated,
-                gr.value.clone(),
-                "request is pending explicit trust approval",
-            ));
+            if let Some(events) = events.as_deref_mut() {
+                events.push(ClampEvent::deny(
+                    TrustLevel::Repo,
+                    key,
+                    RepoFieldRule::Gated,
+                    gr.value.clone(),
+                    "request is pending explicit trust approval",
+                ));
+            }
             pending.push(gr);
         }
     }
@@ -4261,6 +4263,7 @@ mod tests {
         request.ports = Some(vec!["8443:443".into()]);
         request.image = Some("registry.example/dev:1".into());
         request.gpu = Some("all".into());
+        request.init_script = Some("echo init".into());
         let denied = classify_repo_overlay(request.clone(), &base(), &Approvals::deny_all());
         for (key, rule) in [
             ("sandbox.volumes", RepoFieldRule::AccumulateGated),
@@ -4283,6 +4286,14 @@ mod tests {
                 "{key} missing from summary"
             );
         }
+        assert!(denied
+            .pending
+            .iter()
+            .any(|request| request.key == "sandbox.init_script"));
+        assert!(!denied
+            .events
+            .iter()
+            .any(|event| event.key == "sandbox.init_script"));
         // Once approved, no deny event is emitted.
         let approvals =
             Approvals::from_canonical(denied.pending.iter().map(GatedRequest::canonical));
@@ -4300,6 +4311,7 @@ mod tests {
         assert_eq!(parse_bytes("32b"), Some(32));
         assert_eq!(parse_bytes("gb"), None);
         assert_eq!(parse_bytes("50%"), None);
+        assert_eq!(parse_bytes("1e0gb"), None);
 
         let trusted = SandboxLimits {
             memory: Some("4g".into()),
@@ -4318,6 +4330,20 @@ mod tests {
         assert_eq!(granted.memory.as_deref(), Some("2gb"));
         assert_eq!(granted.memory_total.as_deref(), Some("8GB"));
 
+        let exponent = SandboxLimits {
+            memory: Some("1e0gb".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let kept = clamp_limits(&exponent, &trusted, &mut events, TrustLevel::Repo);
+        assert_eq!(kept.memory.as_deref(), Some("4g"));
+        assert!(crate::sandbox_cpucap::systemd_cap_args(&kept)
+            .iter()
+            .any(|arg| arg == "MemoryMax=4G"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].key, "sandbox.limits.memory");
+        assert!(events[0].reason.contains("unparseable"));
+
         let percent = SandboxLimits {
             memory: Some("50%".into()),
             memory_total: Some("50%".into()),
@@ -4330,7 +4356,9 @@ mod tests {
         assert_eq!(events.len(), 3, "{events:?}");
         for event in &events {
             assert!(
-                event.reason.contains("percentage sizes"),
+                event.reason.contains("percentage sizes")
+                    && event.reason.contains("absolute ceiling")
+                    && !event.reason.contains("host RAM"),
                 "{}: {}",
                 event.key,
                 event.reason
