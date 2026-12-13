@@ -403,10 +403,10 @@
       '';
 
       # ── git hooks ────────────────────────────────────────────────────────────
-      # The tiered local gate. Generates the gitignored `.pre-commit-config.yaml`
-      # store symlink and installs the prek stubs into the effective hooks dir;
-      # `preCommit.shellHook` (wired into devShells.default below) does both on
-      # shell entry. Ported from devenv.nix — same upstream module, one nixpkgs.
+      # The tiered local gate. Generates the pre-commit config in the Nix store
+      # and provides the prek stubs. Hook installation is explicit:
+      # `install.enable = false` prevents shell entry from mutating `.git/hooks`.
+      # Ported from devenv.nix — same upstream module, one nixpkgs.
       #
       # NOT exposed in `checks`: git-hooks.nix's `run` derivation copies the whole
       # source tree, which is exactly the rebuild-on-any-file-change cost
@@ -415,9 +415,13 @@
       # `just ci` gates via `nix-build` (= `nix build .#thegn-nobridge`).
       preCommit = git-hooks.lib.${system}.run {
         src = ./.;
+        # Keep the generated config and hook tools, but never let shell entry
+        # rewrite the repository's shared .git/hooks directory. Install the
+        # generated hooks explicitly with `prek install` after reviewing them.
+        install.enable = false;
         # prek, not the Python `pre-commit` (which is the module's default and
         # what upstream now recommends migrating off). devenv selected prek, the
-        # installed stubs in .git/hooks are prek's, and PREK_ALLOW_NO_CONFIG in
+        # generated hook config uses prek, and PREK_ALLOW_NO_CONFIG in
         # `hookExtras` / crates/thegn-core/src/sandbox.rs only means anything to
         # prek — so this keeps the hooks byte-comparable across the migration.
         package = pkgs.prek;
@@ -475,6 +479,19 @@
             # (unfetched registry entry) right after a dependency is added.
             # `just lint` / CI run plain `cargo clippy`, so match them.
             settings.offline = false;
+          };
+          # Branches with unrelated history can publish many unrelated lanes.
+          # Tags and deletions are exempt; THEGN_ALLOW_UNRELATED_PUSH=1 is the
+          # deliberate override. prek exposes only one push ref to a hook.
+          no-unrelated-push = {
+            enable = true;
+            name = "refuse refs with no merge base with origin/main";
+            entry = "python3 nix/pre-push-merge-base-guard.py";
+            language = "system";
+            pass_filenames = false;
+            always_run = true;
+            stages = ["pre-push"];
+            before = ["clippy" "cargo-test" "smoke" "treefmt"];
           };
           shellcheck.enable = true;
           yamllint.enable = true;
@@ -563,6 +580,7 @@
           # Mirrors the PREK_ALLOW_NO_CONFIG injected into thegn sandboxes
           # (crates/thegn-core/src/sandbox.rs).
           export PREK_ALLOW_NO_CONFIG=1
+          export THEGN_PRE_COMMIT_CONFIG="${preCommit.configFile}"
 
           # Do not install or invoke a checkout hook. Report an old exact legacy
           # installation only through immutable trusted code; cleanup is an
@@ -1031,14 +1049,13 @@
           ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.bubblewrap]
           # Exact idle child-process counting for the Linux soak harness.
           ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.strace]
-          # prek + the hook binaries (see `preCommit` above). ONLY the default
-          # shell installs git hooks — sandbox/sprite panes run inside a
-          # read-only /nix with PREK_ALLOW_NO_CONFIG already injected, and must
-          # never reach out to install hooks in the host's shared hooks dir.
+          # prek + the hook binaries (see `preCommit` above). The shell provides
+          # hook setup tools; sandbox/sprite panes run inside a read-only /nix
+          # with PREK_ALLOW_NO_CONFIG already injected.
           ++ preCommit.enabledPackages;
         # hookExtras runs AFTER preCommit.shellHook so its read-only legacy
-        # diagnostic sees the final generated-hook configuration. It does not
-        # install a checkout hook or inspect custom/shared hooksPath targets.
+        # diagnostic sees the final generated-hook configuration. The upstream
+        # installer is disabled above; shell entry never writes `.git/hooks`.
         shellHook = devShellHook + mingwCrossEnv + preCommit.shellHook + hookExtras;
       };
 

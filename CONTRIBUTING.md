@@ -76,15 +76,21 @@ Every `just` recipe, which ones are heavy, and `just update stable|dev` are cata
 Develop thegn in the dev instance (`just live` for a release build, `just devel` for a debug build), not in the stable instance you use for other projects. It has its own config, state and `THEGN_DIR`; seeding `~/.config/thegn-dev` is automatic on the first launch. See `thegn help two-instances` (`docs/help/two-instances.md`).
 
 **Enter the dev shell once, right after cloning** (`nix develop`, or `direnv
-allow` to auto-enter per-cd). The pre-commit / pre-push git hooks are generated
-and installed by the dev shell — a bare clone that never enters it silently has
-no local gates, so formatting and the heavy gates won't run until you push into
-CI. The dev shell does not install a `post-checkout` hook: checkout and
+allow` to auto-enter per-cd). The dev shell exposes the generated prek config
+as `THEGN_PRE_COMMIT_CONFIG` but never writes into `.git/hooks`; install the
+generated hooks explicitly with
+`prek install -c "$THEGN_PRE_COMMIT_CONFIG" --hook-type pre-commit --hook-type pre-merge-commit --hook-type pre-push`.
+A bare clone without that step has no local gates, so checks run when you push
+into CI. The dev shell does not install a `post-checkout` hook: checkout and
 worktree creation never execute scripts from the selected branch. Linked
 worktrees may not have the generated, gitignored prek config; review the
 worktree first and seed/configure it explicitly if you want optional local
 prek hooks there. These developer hooks are convenience gates only; CI and
 explicit merge gates remain authoritative.
+
+The pre-push hook refuses branch refs with no merge base with `origin/main`.
+Set `THEGN_ALLOW_UNRELATED_PUSH=1` for a deliberate unrelated-history push;
+tags and branch deletions are exempt.
 
 If upgrading a checkout that already has the old Thegn `post-checkout` hook,
 retire it explicitly after reviewing the path and its digest. The shell reports

@@ -175,6 +175,7 @@ Anything that compiles runs on the Mac (see the guard note below).
 | `test-heredoc-guard`       |              | Tests for the PreToolUse heredoc guard.                                                                                     | light        | OK      |
 | `test-build-metadata`      |              | Git-only build invalidation fixtures.                                                                                       | light        | OK      |
 | `test-the429`              |              | Read-only checkout-hook regression.                                                                                         | light        | OK      |
+| `test-the3201`             |              | Pre-push merge-base guard fixtures using temporary Git repositories.                                                         | light        | OK      |
 | `test-action-pins`         |              | GitHub Actions must be pinned to commit SHAs; also the act guard self-test.                                                 | light        | OK      |
 | `test-apply-backend`       |              | Backend overlay preservation regression.                                                                                    | light        | OK      |
 | `test-nix-metadata`        |              | Nix package identity and licence drift.                                                                                     | light        | OK      |

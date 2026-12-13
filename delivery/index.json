@@ -785,6 +785,18 @@
       "summary": "Synced viewed-file state and commit-by-commit review remain unstarted."
     },
     {
+      "change": "add-pre-push-merge-base-guard",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3201",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Refuse pre-push branch refs with no merge base with origin/main while leaving tags and deletions unaffected."
+    },
+    {
       "change": "add-private-workspaces",
       "lifecycle": "proposed",
       "disposition": "strategic-unstarted",

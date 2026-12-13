@@ -29,9 +29,12 @@ the appropriate boundary.
 
 ## Checkout hooks and linked worktrees
 
-The dev shell installs only the generated pre-commit/pre-merge/pre-push gates.
-It does not install a `post-checkout` hook, seed `.pre-commit-config.yaml`, or
-run a healer after checkout/worktree creation. Git checkout and `git worktree
+The dev shell exposes the generated config as `THEGN_PRE_COMMIT_CONFIG` but
+never writes into `.git/hooks`; run `prek install -c "$THEGN_PRE_COMMIT_CONFIG"
+--hook-type pre-commit --hook-type pre-merge-commit --hook-type pre-push` to
+install those gates explicitly. It
+does not install a `post-checkout` hook or run a healer after checkout/worktree
+creation. Git checkout and `git worktree
 add` therefore do not execute files selected by the branch being entered.
 
 `PREK_ALLOW_NO_CONFIG=1` remains an optional local-development compatibility
