@@ -378,6 +378,23 @@ fn configured_get_still_loads_file_and_runs_legacy_profile_startup() {
 }
 
 #[test]
+fn logs_tail_run_prints_daemon_record_when_only_daemon_log_exists() {
+    let mut fixture = Fixture::new();
+    let log_dir = fixture.path("state/thegn/logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(
+        log_dir.join("thegn-daemon.log"),
+        b"2026-12-12T10:00:00  INFO  thegn::daemon  run=d-only  daemon up\n",
+    )
+    .unwrap();
+
+    let output = fixture.run(&["logs", "tail", "--run", "d-only"], None, false);
+    success(&output);
+    assert!(output.stdout.contains("daemon up"), "{}", output.stdout);
+    fixture.close();
+}
+
+#[test]
 #[expect(
     clippy::disallowed_methods,
     reason = "synchronous integration test initializes an isolated Git fixture"
