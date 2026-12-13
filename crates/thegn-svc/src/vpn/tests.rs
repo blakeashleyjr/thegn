@@ -1197,6 +1197,7 @@ fn bounded_runner_timeout_kills_descendant() {
 /// is reparented to PID 1; when PID 1 is not a reaping init (as in some
 /// containers) it lingers as a zombie that `kill(pid, 0)` still reports, so
 /// a zombie counts as dead where `/proc` exposes the process state.
+#[cfg(unix)]
 fn process_alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks whether the recorded process still exists.
     if unsafe { libc::kill(pid, 0) } != 0 {
@@ -1217,12 +1218,49 @@ fn stat_is_zombie(stat: &str) -> bool {
 }
 
 #[test]
-fn zombie_descendants_count_as_dead() {
+fn stat_is_zombie_handles_command_names_with_parentheses() {
     assert!(stat_is_zombie("4242 (sleep) Z 1 4242 4242 0 -1"));
     assert!(stat_is_zombie("4242 (odd) name) Z 1 4242"));
     assert!(!stat_is_zombie("4242 (sleep) S 1 4242 4242 0 -1"));
     assert!(!stat_is_zombie("garbage"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn process_alive_reports_current_process_alive() {
     assert!(process_alive(std::process::id() as i32));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn process_alive_treats_an_unreaped_zombie_as_dead() {
+    // SAFETY: the child immediately exits without touching shared Rust state;
+    // this process owns its PID and reaps it below.
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0, "fork failed");
+    if child == 0 {
+        unsafe { libc::_exit(0) };
+    }
+
+    let pid = child as i32;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut became_zombie = false;
+    while std::time::Instant::now() < deadline {
+        if std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| stat_is_zombie(&stat))
+        {
+            became_zombie = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let considered_alive = process_alive(pid);
+    // SAFETY: `child` is this test's unreaped child and has already exited.
+    let mut status = 0;
+    let waited = unsafe { libc::waitpid(child, &mut status, 0) };
+    assert_eq!(waited, child, "reap the fixture child");
+    assert!(became_zombie, "child did not enter the zombie state");
+    assert!(!considered_alive, "zombie child must count as dead");
 }
 
 // The tests below carry no `#[cfg]` (vpn/tests.rs is cfg-ratcheted): each

@@ -489,6 +489,12 @@ A worktree MAY attach to its own overlay network through a per-worktree sidecar 
 - **THEN** the sidecar holds NET_ADMIN/TUN, the worktree's only egress is the
   tunnel, and the host network is untouched
 
+#### Scenario: Sidecar planning refuses colon-delimited config paths
+
+- **WHEN** a WireGuard or OpenVPN sidecar config path contains `:`
+- **THEN** planning refuses the path before constructing a colon-delimited
+  bind mount argument
+
 #### Scenario: Sidecar torn down with the worktree
 
 - **WHEN** the worktree closes

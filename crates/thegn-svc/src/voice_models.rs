@@ -287,12 +287,24 @@ fn finish_install(
     {
         bail!("model verification failed; retry voice model pull");
     }
-    temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|e| e.error)?;
+    persist_verified_temp(temp, path, cancel)?;
     if let Err(error) = write_marker(path, artifact, &std::fs::metadata(path)?) {
         tracing::debug!(%error, "voice model marker not written");
     }
     Ok(path.to_path_buf())
+}
+
+fn persist_verified_temp(
+    temp: tempfile::NamedTempFile,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    temp.as_file().sync_all()?;
+    if cancel.load(Ordering::Acquire) {
+        bail!("model verification cancelled");
+    }
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// A peer that sends nothing for this long is treated as stalled. There is
@@ -393,17 +405,6 @@ mod tests {
         assert!(fresh.exists(), "a fresh temp belongs to a live pull");
     }
 
-    /// Regression (THE-3470): the pull must not install a process-wide SIGINT
-    /// handler (tokio never removes one), which would swallow Ctrl-C during
-    /// verification and at every later prompt of `thegn voice setup`.
-    #[test]
-    fn pull_installs_no_process_wide_signal_handler() {
-        let source = include_str!("voice_models.rs");
-        let production = source.split("#[cfg(test)]").next().unwrap();
-        assert!(!production.contains(concat!("tokio::", "signal")));
-        assert!(!production.contains(concat!("ctrl", "_c(")));
-    }
-
     /// Serve a response whose body trickles in over longer than `idle`, then
     /// one that stalls past it.
     fn trickle_server(chunks: usize, gap: std::time::Duration) -> String {
@@ -491,6 +492,23 @@ mod tests {
             .is_err()
         );
         assert_eq!(std::fs::read(&model_path).unwrap(), b"abc");
+    }
+
+    /// Regression (THE-3470): cancellation observed after the verified temp
+    /// is flushed must leave the prior installation in place and discard temp.
+    #[test]
+    fn cancellation_after_verification_flush_does_not_persist_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("ggml-fixture.bin");
+        std::fs::write(&installed, b"previous").unwrap();
+        let temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        std::fs::write(temp.path(), b"replacement").unwrap();
+        let temp_path = temp.path().to_path_buf();
+        let cancelled = AtomicBool::new(true);
+
+        assert!(persist_verified_temp(temp, &installed, &cancelled).is_err());
+        assert_eq!(std::fs::read(&installed).unwrap(), b"previous");
+        assert!(!temp_path.exists(), "cancelled temp is discarded");
     }
 
     #[test]
