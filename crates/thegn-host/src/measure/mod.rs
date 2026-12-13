@@ -293,29 +293,17 @@ fn targets(
 /// and reaping a size some earlier version cached for it is the orphan sweep's
 /// job only once the worktree itself is gone.
 ///
-/// `None` when either registry read fails: an unreadable registry is not an
-/// empty one, and treating it as empty would make the sweeps reap every
+/// `None` when the strict registry read fails: an unreadable registry is not
+/// an empty one, and treating it as empty would make the sweeps reap every
 /// cached size and LOC count on a transient DB error.
 fn live_paths(db: &Db) -> Option<Vec<String>> {
-    let mut out: Vec<String> = match db.worktrees() {
-        Ok(rows) => rows.into_iter().map(|r| r.worktree).collect(),
+    match db.measurement_live_paths() {
+        Ok(paths) => Some(paths.into_iter().filter(|path| !path.is_empty()).collect()),
         Err(error) => {
-            tracing::debug!(target: LOG, %error, "worktree registry unreadable; skipping orphan sweep");
-            return None;
-        }
-    };
-    match db.workspaces() {
-        Ok(rows) => out.extend(
-            rows.into_iter()
-                .map(|w| w.repo_path)
-                .filter(|p| !p.is_empty()),
-        ),
-        Err(error) => {
-            tracing::debug!(target: LOG, %error, "workspace registry unreadable; skipping orphan sweep");
-            return None;
+            tracing::debug!(target: LOG, %error, "measurement registry unreadable; skipping orphan sweep");
+            None
         }
     }
-    Some(out)
 }
 
 /// The active worktree path as a plain `String`, for the `active` flag.

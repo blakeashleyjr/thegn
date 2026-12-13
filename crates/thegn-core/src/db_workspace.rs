@@ -1771,6 +1771,22 @@ impl WorkspaceStore for Db {
     }
 }
 
+impl Db {
+    /// Paths that keep measurement cache rows live. Unlike the sidebar-facing
+    /// registry readers, this query is strict: a single malformed row makes the
+    /// read fail so an orphan sweep cannot mistake a partial result for the
+    /// complete registry.
+    pub fn measurement_live_paths(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT worktree FROM worktrees
+             UNION ALL
+             SELECT repo_path FROM workspaces",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
 /// Position-healing helpers for the manual-reorder swaps. Kept as inherent
 /// `Db` methods (not on the `WorkspaceStore` seam) — they're an implementation
 /// detail of `swap_*_positions`, not part of the store contract.

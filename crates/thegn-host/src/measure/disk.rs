@@ -234,17 +234,11 @@ pub(crate) fn spawn_scan(
     let fp = disk_fingerprint(&cfg, &policy);
     // Watcher signals measure the active worktree; startup/switch kicks cover
     // cold rows, and the ten-minute pump is the quiet backoff.
-    let trigger = if super::DISK_GATE.take_kick() {
-        RoundTrigger::Kick
-    } else if CHANGE_SIGNAL.swap(false, std::sync::atomic::Ordering::AcqRel) {
-        RoundTrigger::Watch
-    } else {
-        RoundTrigger::Pump
-    };
+    let trigger = take_trigger(super::DISK_GATE.take_kick(), &CHANGE_SIGNAL);
     if !super::DISK_GATE.admit(thegn_core::util::now(), fp, trigger) {
         return;
     }
-    let admission = super::DISK_LANE.submit(Box::new(move || {
+    let job = Box::new(move || {
         let Some(_round) = super::begin(&INFLIGHT, "disk") else {
             return;
         };
@@ -465,8 +459,8 @@ pub(crate) fn spawn_scan(
         {
             let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
-    }));
-    restore_unadmitted_trigger(trigger, admission);
+    });
+    let admission = submit_with_trigger(trigger, &CHANGE_SIGNAL, || super::DISK_LANE.submit(job));
     crate::sched::report_replaceable(admission);
 }
 
@@ -475,12 +469,38 @@ pub(crate) fn spawn_scan(
 /// otherwise a watcher signal arriving while a `du` is running and another
 /// round is queued is lost, and the active size stays stale until the
 /// ten-minute backstop; a lost kick likewise drops a new worktree's first walk.
-fn restore_unadmitted_trigger(trigger: RoundTrigger, admission: crate::sched::Admission) {
+fn take_trigger(kicked: bool, change_signal: &std::sync::atomic::AtomicBool) -> RoundTrigger {
+    if kicked {
+        RoundTrigger::Kick
+    } else if change_signal.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        RoundTrigger::Watch
+    } else {
+        RoundTrigger::Pump
+    }
+}
+
+fn submit_with_trigger(
+    trigger: RoundTrigger,
+    change_signal: &std::sync::atomic::AtomicBool,
+    submit: impl FnOnce() -> crate::sched::Admission,
+) -> crate::sched::Admission {
+    let admission = submit();
+    restore_unadmitted_trigger(trigger, admission, change_signal);
+    admission
+}
+
+fn restore_unadmitted_trigger(
+    trigger: RoundTrigger,
+    admission: crate::sched::Admission,
+    change_signal: &std::sync::atomic::AtomicBool,
+) {
     if admission == crate::sched::Admission::Admitted {
         return;
     }
     match trigger {
-        RoundTrigger::Watch => signal_change(),
+        RoundTrigger::Watch => {
+            change_signal.store(true, std::sync::atomic::Ordering::Release);
+        }
         RoundTrigger::Kick => super::DISK_GATE.kick(),
         RoundTrigger::Pump => {}
     }
@@ -1465,31 +1485,73 @@ mod sweep_tests {
         assert!(cached.contains_key("/wt/gone"), "{cached:?}");
     }
 
-    /// Regression: `spawn_scan` swaps the change latch before submitting, so
-    /// a `Saturated` lane used to drop the watcher signal for good.
     #[test]
-    fn a_refused_watch_round_keeps_its_change_signal() {
+    fn orphan_sweep_preserves_rows_when_registry_iteration_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("disk-row-error.db");
+        let db = Db::open_at(&db_path).unwrap();
+        db.put_workspace("/repo", "repo", "repo").unwrap();
+        db.put_worktree("repo/a", "/repo", "/wt/a", "a", None, None)
+            .unwrap();
+        db.put_worktree_disk("/wt/a", 10, 2).unwrap();
+        db.put_worktree_disk("/wt/gone", 10, 2).unwrap();
+        drop(db);
+
+        let sql = rusqlite::Connection::open(&db_path).unwrap();
+        sql.execute("UPDATE workspaces SET repo_path=NULL", [])
+            .unwrap();
+        drop(sql);
+
+        let db = Db::open_at(&db_path).unwrap();
+        assert_eq!(sweep_orphans(&db), 0);
+        let cached = db.all_worktree_disk().unwrap();
+        assert!(cached.contains_key("/wt/a"), "{cached:?}");
+        assert!(cached.contains_key("/wt/gone"), "{cached:?}");
+    }
+
+    /// Regression: the production submission path restores a refused watch to
+    /// its isolated latch, and the next dispatch consumes that Watch trigger.
+    #[test]
+    fn refused_submission_carries_watch_into_the_next_dispatch() {
         use crate::sched::Admission;
-        use std::sync::atomic::Ordering;
-        CHANGE_SIGNAL.store(false, Ordering::Release);
-        restore_unadmitted_trigger(RoundTrigger::Watch, Admission::Admitted);
-        assert!(!CHANGE_SIGNAL.load(Ordering::Acquire), "admitted: consumed");
-        restore_unadmitted_trigger(RoundTrigger::Pump, Admission::Saturated);
-        assert!(
-            !CHANGE_SIGNAL.load(Ordering::Acquire),
-            "a pump carries none"
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let latch = AtomicBool::new(true);
+        let refused = submit_with_trigger(RoundTrigger::Watch, &latch, || Admission::Saturated);
+        assert_eq!(refused, Admission::Saturated);
+        let next_trigger = take_trigger(false, &latch);
+        let mut submitted_trigger = None;
+        assert_eq!(
+            submit_with_trigger(next_trigger, &latch, || {
+                submitted_trigger = Some(next_trigger);
+                Admission::Admitted
+            }),
+            Admission::Admitted
         );
-        restore_unadmitted_trigger(RoundTrigger::Watch, Admission::Saturated);
-        assert!(
-            CHANGE_SIGNAL.swap(false, Ordering::AcqRel),
-            "the next round must still see the change"
+        assert_eq!(submitted_trigger, Some(RoundTrigger::Watch));
+        assert_eq!(take_trigger(false, &latch), RoundTrigger::Pump);
+
+        let pump_latch = AtomicBool::new(false);
+        assert_eq!(
+            submit_with_trigger(RoundTrigger::Pump, &pump_latch, || Admission::Saturated),
+            Admission::Saturated
         );
+        assert!(!pump_latch.load(Ordering::Acquire), "a pump carries none");
+
         let _ = super::super::DISK_GATE.take_kick();
-        restore_unadmitted_trigger(RoundTrigger::Kick, Admission::Unavailable);
-        assert!(
-            super::super::DISK_GATE.take_kick(),
-            "a refused kick is re-armed"
+        let kick_latch = AtomicBool::new(false);
+        submit_with_trigger(RoundTrigger::Kick, &kick_latch, || Admission::Unavailable);
+        let next_kick = super::super::DISK_GATE.take_kick();
+        assert!(next_kick, "a refused kick is re-armed");
+        let next_trigger = take_trigger(next_kick, &kick_latch);
+        let mut submitted_trigger = None;
+        assert_eq!(
+            submit_with_trigger(next_trigger, &kick_latch, || {
+                submitted_trigger = Some(next_trigger);
+                Admission::Admitted
+            }),
+            Admission::Admitted
         );
+        assert_eq!(submitted_trigger, Some(RoundTrigger::Kick));
     }
 
     #[test]
