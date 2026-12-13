@@ -23,12 +23,11 @@ pub struct FileMeta {
     pub raw: Value,
 }
 
-/// A Files list page (`after_id` cursor scheme, not `page`/`next_page`).
+/// A Files list page, using the API's `next_page`/`page` cursor scheme.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FilePage {
     pub data: Vec<FileMeta>,
-    pub has_more: bool,
-    pub last_id: Option<String>,
+    pub next_page: Option<String>,
 }
 
 pub fn parse_file(op: &str, raw: Value) -> Result<FileMeta, ManagedError> {
@@ -47,14 +46,16 @@ pub fn parse_file(op: &str, raw: Value) -> Result<FileMeta, ManagedError> {
 
 pub fn parse_file_page(op: &str, raw: Value) -> Result<FilePage, ManagedError> {
     require(op, &raw, &[("data", Field::Array)])?;
-    let has_more = raw
-        .get("has_more")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let last_id = raw
-        .get("last_id")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let next_page = match raw.get("next_page") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(page)) => Some(page.clone()),
+        _ => {
+            return Err(ManagedError::BetaShape {
+                operation: op.to_string(),
+                field: "next_page".to_string(),
+            });
+        }
+    };
     let data = raw["data"]
         .as_array()
         .into_iter()
@@ -62,19 +63,15 @@ pub fn parse_file_page(op: &str, raw: Value) -> Result<FilePage, ManagedError> {
         .cloned()
         .map(|v| parse_file(op, v))
         .collect::<Result<_, _>>()?;
-    Ok(FilePage {
-        data,
-        has_more,
-        last_id,
-    })
+    Ok(FilePage { data, next_page })
 }
 
 /// `GET /v1/files?scope_id=…` (with the Managed Agents beta header).
-pub fn files_list(scope_id: &str, after_id: Option<&str>) -> Result<ApiRequest, ManagedError> {
+pub fn files_list(scope_id: &str, page: Option<&str>) -> Result<ApiRequest, ManagedError> {
     let op = "list files";
     let mut query = vec![("scope_id".to_string(), checked_id(op, scope_id)?)];
-    if let Some(after) = after_id {
-        query.push(("after_id".to_string(), checked_id(op, after)?));
+    if let Some(page) = page {
+        query.push(("page".to_string(), page.to_string()));
     }
     Ok(ApiRequest {
         operation: op,
@@ -150,8 +147,8 @@ impl ManagedClient {
     }
 
     /// One page of the files scoped to `scope_id` (a session id).
-    pub async fn list_files(&self, scope_id: &str, after_id: Option<&str>) -> Result<FilePage> {
-        let req = files_list(scope_id, after_id)?;
+    pub async fn list_files(&self, scope_id: &str, page: Option<&str>) -> Result<FilePage> {
+        let req = files_list(scope_id, page)?;
         Ok(parse_file_page(req.operation, self.execute(&req).await?)?)
     }
 

@@ -32,6 +32,10 @@ const BACKOFF: Duration = Duration::from_millis(500);
 pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 /// Total deadline of one SSE connection; the follower reconnects after it.
 const STREAM_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+#[cfg(not(test))]
+const STREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const STREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
 /// No bytes (events or heartbeats) for this long means the stream is dead.
 const STREAM_IDLE: Duration = Duration::from_secs(90);
 /// Page cap when walking an event history.
@@ -139,11 +143,29 @@ fn to_body<T: Serialize>(value: &T) -> Value {
 
 /// The headers of a request, values included (the credential too: callers
 /// must not log this list).
-pub fn request_headers(credential: &Credential, beta: Beta) -> Vec<(&'static str, String)> {
-    let mut headers = vec![("anthropic-version", ANTHROPIC_VERSION.to_string())];
+pub(crate) fn request_headers(
+    credential: &Credential,
+    beta: Beta,
+) -> Result<reqwest::header::HeaderMap> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "anthropic-version",
+        reqwest::header::HeaderValue::from_static(ANTHROPIC_VERSION),
+    );
     match credential {
-        Credential::ApiKey(key) => headers.push(("x-api-key", key.to_string())),
-        Credential::OAuth(token) => headers.push(("authorization", format!("Bearer {}", **token))),
+        Credential::ApiKey(key) => {
+            let mut value = reqwest::header::HeaderValue::from_str(key)
+                .map_err(|_| anyhow!("{PROVIDER}: credential is not a valid header value"))?;
+            value.set_sensitive(true);
+            headers.insert("x-api-key", value);
+        }
+        Credential::OAuth(token) => {
+            let mut value =
+                reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token.as_str()))
+                    .map_err(|_| anyhow!("{PROVIDER}: credential is not a valid header value"))?;
+            value.set_sensitive(true);
+            headers.insert("authorization", value);
+        }
     }
     let mut betas = Vec::new();
     if beta == Beta::ManagedAgents {
@@ -153,9 +175,12 @@ pub fn request_headers(credential: &Credential, beta: Beta) -> Vec<(&'static str
         betas.push(OAUTH_BETA);
     }
     if !betas.is_empty() {
-        headers.push(("anthropic-beta", betas.join(",")));
+        headers.insert(
+            "anthropic-beta",
+            reqwest::header::HeaderValue::from_str(&betas.join(","))?,
+        );
     }
-    headers
+    Ok(headers)
 }
 
 // ---------------------------------------------------------------- bodies
@@ -609,7 +634,16 @@ pub fn parse_page<T>(
     item: impl Fn(&str, Value) -> Result<T, ManagedError>,
 ) -> Result<Page<T>, ManagedError> {
     require(op, &raw, &[("data", Field::Array)])?;
-    let next_page = opt_str(&raw, "next_page");
+    let next_page = match raw.get("next_page") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(page)) => Some(page.clone()),
+        _ => {
+            return Err(ManagedError::BetaShape {
+                operation: op.to_string(),
+                field: "next_page".to_string(),
+            });
+        }
+    };
     let data = match raw {
         Value::Object(mut m) => match m.remove("data") {
             Some(Value::Array(items)) => items,
@@ -654,7 +688,7 @@ impl ManagedClient {
     /// Construct with an explicit HTTP client (tests isolate loopback
     /// requests from ambient proxy configuration with it).
     #[doc(hidden)]
-    pub fn new_with_http_client(
+    pub(super) fn new_with_http_client(
         base: &str,
         credential: Credential,
         http: reqwest::Client,
@@ -687,16 +721,7 @@ impl ManagedClient {
     }
 
     pub(super) fn headers(&self, beta: Beta) -> Result<reqwest::header::HeaderMap> {
-        let mut map = reqwest::header::HeaderMap::new();
-        for (name, value) in request_headers(&self.credential, beta) {
-            let mut value = reqwest::header::HeaderValue::from_str(&value)
-                .map_err(|_| anyhow!("{PROVIDER}: credential is not a valid header value"))?;
-            if name == "x-api-key" || name == "authorization" {
-                value.set_sensitive(true);
-            }
-            map.insert(name, value);
-        }
-        Ok(map)
+        request_headers(&self.credential, beta)
     }
 
     fn builder(&self, req: &ApiRequest) -> Result<reqwest::RequestBuilder> {
@@ -906,8 +931,8 @@ impl ManagedClient {
         )?)
     }
 
-    /// Every event of the session, walking `next_page` (at most
-    /// `HISTORY_PAGE_CAP` pages; a repeated cursor stops the walk).
+    /// Every event of the session, walking `next_page` up to the configured
+    /// page cap. Incomplete history is an error rather than a partial result.
     pub async fn list_all_events(&self, session: &str) -> Result<Vec<SessionEvent>> {
         let mut out = Vec::new();
         let mut q = ListQuery {
@@ -920,10 +945,21 @@ impl ManagedClient {
             out.extend(page.data);
             match page.next_page {
                 Some(next) if cursors.insert(next.clone()) => q.page = Some(next),
-                _ => return Ok(out),
+                Some(_) => {
+                    return Err(ManagedError::BetaShape {
+                        operation: "list events".to_string(),
+                        field: "next_page (repeated cursor)".to_string(),
+                    }
+                    .into());
+                }
+                None => return Ok(out),
             }
         }
-        Ok(out)
+        Err(ManagedError::BetaShape {
+            operation: "list events".to_string(),
+            field: "next_page (history page cap reached)".to_string(),
+        }
+        .into())
     }
 
     /// Open the session's SSE stream. The control permit covers only the
@@ -932,16 +968,22 @@ impl ManagedClient {
         let req = events_stream(session)?;
         let op = req.operation;
         let permit = CONTROL_GATE.acquire(&self.authority).await?;
-        let resp = self
-            .builder(&req)?
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .timeout(STREAM_TIMEOUT)
-            .send()
-            .await
-            .map_err(|e| redacted_transport_error(PROVIDER, op, &e))?;
-        if !resp.status().is_success() {
-            return Err(self.status_error(op, resp).await.into());
-        }
+        let response = tokio::time::timeout(STREAM_HANDSHAKE_TIMEOUT, async {
+            let resp = self
+                .builder(&req)?
+                .header(reqwest::header::ACCEPT, "text/event-stream")
+                .timeout(STREAM_TIMEOUT)
+                .send()
+                .await
+                .map_err(|e| redacted_transport_error(PROVIDER, op, &e))?;
+            if !resp.status().is_success() {
+                return Err(self.status_error(op, resp).await.into());
+            }
+            Ok(resp)
+        })
+        .await
+        .map_err(|_| anyhow!("{PROVIDER}: {op}: stream handshake timed out"))?;
+        let resp = response?;
         drop(permit);
         Ok(EventStream {
             response: resp,
@@ -951,9 +993,8 @@ impl ManagedClient {
         })
     }
 
-    /// Follow a session from now on: the caller opens the follower, then sends
-    /// its event. Drops reconnect losslessly; the follow ends after the event
-    /// that ends the turn.
+    /// Follow a session from now on. Call [`EventFollower::connect`] and await
+    /// it before sending work when the first event must be observed.
     pub fn follow(&self, session: impl Into<String>) -> EventFollower<'_> {
         EventFollower::new(self, session.into(), false)
     }
@@ -1016,6 +1057,7 @@ pub struct EventFollower<'c> {
     failures: u32,
     max_failures: u32,
     backoff: Duration,
+    skip_backoff_once: bool,
     done: bool,
 }
 
@@ -1031,6 +1073,7 @@ impl<'c> EventFollower<'c> {
             failures: 0,
             max_failures: 5,
             backoff: Duration::from_millis(250),
+            skip_backoff_once: false,
             done: false,
         }
     }
@@ -1062,6 +1105,15 @@ impl<'c> EventFollower<'c> {
         )
     }
 
+    fn rate_limit(error: &anyhow::Error) -> Option<(ManagedError, Option<Duration>)> {
+        match error.downcast_ref::<ManagedError>()? {
+            limited @ ManagedError::RateLimited { retry_after, .. } => {
+                Some((limited.clone(), *retry_after))
+            }
+            _ => None,
+        }
+    }
+
     fn give_up(&mut self, error: anyhow::Error) -> Option<Result<SessionEvent>> {
         self.done = true;
         self.stream = None;
@@ -1088,10 +1140,26 @@ impl<'c> EventFollower<'c> {
                         "{PROVIDER}: event stream lost after {n} reconnects"
                     ));
                 }
-                if self.failures > 0 {
+                if self.failures > 0 && !self.skip_backoff_once {
                     tokio::time::sleep(self.backoff * self.failures).await;
                 }
+                self.skip_backoff_once = false;
                 if let Err(error) = self.connect().await {
+                    if let Some((typed, retry_after)) = Self::rate_limit(&error) {
+                        if retry_after.is_some_and(|delay| delay > MAX_RETRY_AFTER)
+                            || self.failures >= self.max_failures
+                        {
+                            return self.give_up(typed.into());
+                        }
+                        let delay = retry_after.unwrap_or(self.backoff * (self.failures + 1));
+                        if delay > MAX_RETRY_AFTER {
+                            return self.give_up(typed.into());
+                        }
+                        self.failures += 1;
+                        tokio::time::sleep(delay).await;
+                        self.skip_backoff_once = true;
+                        continue;
+                    }
                     if Self::permanent(&error) {
                         return self.give_up(error);
                     }
@@ -1112,12 +1180,8 @@ impl<'c> EventFollower<'c> {
                         }
                         return Some(Ok(event));
                     }
-                    if ends {
-                        // Already delivered (from history); the turn is over.
-                        self.done = true;
-                        self.stream = None;
-                        return None;
-                    }
+                    // A buffered overlap duplicate has no authority to end a
+                    // later turn; only the newest history status can do so.
                 }
                 Ok(None) => {
                     self.stream = None;
@@ -1138,7 +1202,12 @@ impl<'c> EventFollower<'c> {
     /// Open the stream, then (on a reconnect or resume) consolidate history.
     /// The stream is opened first so nothing emitted between the listing and
     /// the stream's start is lost.
-    async fn connect(&mut self) -> Result<()> {
+    /// Establish the current stream before sending work. Calling this is
+    /// idempotent while a stream remains open.
+    pub async fn connect(&mut self) -> Result<()> {
+        if self.stream.is_some() {
+            return Ok(());
+        }
         let stream = self.client.open_stream(&self.session).await?;
         if self.list_on_open {
             let history = self.client.list_all_events(&self.session).await?;

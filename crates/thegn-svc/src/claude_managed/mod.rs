@@ -19,8 +19,8 @@ pub mod client;
 pub mod events;
 pub mod files;
 
-#[cfg(test)]
-pub(crate) mod fake;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake;
 
 use std::fmt;
 use std::time::Duration;

@@ -1442,6 +1442,13 @@
       ]
     },
     {
+      "issue": "THE-2851",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-cloud-workers"
+      ]
+    },
+    {
       "issue": "THE-2874",
       "project": "Thegn hosted execution \u2014 pools and recovery",
       "changes": [

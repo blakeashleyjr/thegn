@@ -217,30 +217,37 @@ fn str_field(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
-fn stop_reason(v: &Value) -> StopReason {
+fn stop_reason(operation: &str, v: &Value) -> Result<StopReason, ManagedError> {
     let reason = v.get("stop_reason").unwrap_or(&Value::Null);
     match reason.get("type").and_then(Value::as_str).unwrap_or("") {
-        "end_turn" => StopReason::EndTurn,
-        "requires_action" => StopReason::RequiresAction {
-            event_ids: reason
-                .get("event_ids")
-                .and_then(Value::as_array)
-                .map(|ids| {
-                    ids.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default(),
-        },
-        "budget_reached" => StopReason::BudgetReached,
-        "retries_exhausted" => StopReason::RetriesExhausted,
-        other => StopReason::Other(other.to_string()),
+        "end_turn" => Ok(StopReason::EndTurn),
+        "requires_action" => {
+            let Some(Value::Array(ids)) = reason.get("event_ids") else {
+                return Err(ManagedError::BetaShape {
+                    operation: operation.to_string(),
+                    field: "stop_reason.event_ids".to_string(),
+                });
+            };
+            let mut event_ids = Vec::with_capacity(ids.len());
+            for id in ids {
+                let Some(id) = id.as_str() else {
+                    return Err(ManagedError::BetaShape {
+                        operation: operation.to_string(),
+                        field: "stop_reason.event_ids".to_string(),
+                    });
+                };
+                event_ids.push(id.to_string());
+            }
+            Ok(StopReason::RequiresAction { event_ids })
+        }
+        "budget_reached" => Ok(StopReason::BudgetReached),
+        "retries_exhausted" => Ok(StopReason::RetriesExhausted),
+        other => Ok(StopReason::Other(other.to_string())),
     }
 }
 
 fn cents(v: &Value) -> Option<u64> {
-    let amount = v.get("list_cost")?.get("amount")?;
+    let amount = v.get("usage")?.get("list_cost")?.get("amount")?;
     amount
         .as_u64()
         .or_else(|| amount.as_str().and_then(|s| s.parse().ok()))
@@ -278,7 +285,7 @@ pub fn parse_event_value(operation: &str, raw: Value) -> Result<SessionEvent, Ma
         },
         "session.status_running" => EventKind::StatusRunning,
         "session.status_idle" => EventKind::StatusIdle {
-            stop_reason: stop_reason(&raw),
+            stop_reason: stop_reason(operation, &raw)?,
         },
         "session.status_rescheduled" => EventKind::StatusRescheduled,
         "session.status_terminated" => EventKind::StatusTerminated,
@@ -454,7 +461,7 @@ mod tests {
                 EventKind::StatusTerminated,
             ),
             (
-                json!({"type":"session.usage","id":"e7","list_cost":{"amount":"250","currency":"USD"}}),
+                json!({"type":"session.usage","id":"e7","usage":{"list_cost":{"amount":"250","currency":"USD"}}}),
                 EventKind::Usage {
                     list_cost_cents: Some(250),
                 },
@@ -491,6 +498,20 @@ mod tests {
         // Previews carry no id of their own.
         let ev = parse_event("stream", r#"{"type":"event_delta","event_id":"e"}"#).unwrap();
         assert_eq!(ev.id, None);
+    }
+
+    #[test]
+    fn requires_action_event_ids_must_be_an_array_of_strings() {
+        for payload in [
+            json!({"type":"session.status_idle","id":"e1","stop_reason":{"type":"requires_action"}}),
+            json!({"type":"session.status_idle","id":"e1","stop_reason":{"type":"requires_action","event_ids":"e2"}}),
+            json!({"type":"session.status_idle","id":"e1","stop_reason":{"type":"requires_action","event_ids":["e2",3]}}),
+        ] {
+            let error = parse_event_value("stream", payload).unwrap_err();
+            assert!(
+                matches!(error, ManagedError::BetaShape { ref field, .. } if field == "stop_reason.event_ids")
+            );
+        }
     }
 
     fn ev(id: &str, raw: Value) -> SessionEvent {

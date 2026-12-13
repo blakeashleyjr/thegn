@@ -25,3 +25,9 @@
   and descriptions, enforce provider egress and doctor warnings, and authorize
   any registered operator approval route. These routes and adapters are absent
   from this checkout.
+- [ ] 10. THE-2851 records the Managed Agents HTTP contract: scoped Files pages
+  use `next_page`, session usage and requires-action payloads are parsed from
+  their documented shapes, and reconnects open the stream before bounded,
+  complete history consolidation with ID dedupe. Unit coverage is added for
+  pagination, reconnect overlap, malformed action IDs, rate limits, handshake
+  deadlines, and credential redaction; live API smoke remains outstanding.

@@ -22,12 +22,14 @@ use super::client::ManagedClient;
 
 /// One step of a scripted SSE connection.
 #[derive(Debug, Clone)]
-pub(crate) enum StreamStep {
+pub enum StreamStep {
     /// Send an event frame (`event:` from its `type`).
     Emit(Value),
     /// Send raw bytes (comments, split frames).
     Raw(String),
     Pause(Duration),
+    /// Wait until the test has observed the preceding live event.
+    WaitFor(Arc<tokio::sync::Notify>),
     /// Abort the connection mid-body.
     Abort,
     /// Keep the connection open without sending anything more.
@@ -36,7 +38,7 @@ pub(crate) enum StreamStep {
 
 /// A one-shot failure for the next matching request.
 #[derive(Debug, Clone)]
-pub(crate) enum Failure {
+pub enum Failure {
     RateLimited {
         retry_after: Option<String>,
     },
@@ -48,10 +50,14 @@ pub(crate) enum Failure {
         kind: &'static str,
         message: String,
     },
+    /// Hold the request handler before returning headers.
+    Stall(Duration),
+    /// Return a redirect to an alternate authority.
+    Redirect(String),
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct Recorded {
+#[derive(Clone)]
+pub struct Recorded {
     pub method: String,
     pub path: String,
     pub query: String,
@@ -69,6 +75,18 @@ impl Recorded {
     }
 }
 
+impl std::fmt::Debug for Recorded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recorded")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("query", &self.query)
+            .field("headers", &"<redacted>")
+            .field("body", &self.body)
+            .finish()
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     requests: Vec<Recorded>,
@@ -79,7 +97,9 @@ struct Inner {
     sessions: BTreeMap<String, Value>,
     files: BTreeMap<String, (Value, Vec<u8>)>,
     history: HashMap<String, Vec<Value>>,
+    event_pages: HashMap<String, VecDeque<Value>>,
     streams: HashMap<String, VecDeque<Vec<StreamStep>>>,
+    send_signals: HashMap<String, Arc<tokio::sync::Notify>>,
     next: u64,
 }
 
@@ -92,7 +112,7 @@ impl Inner {
 
 type Shared = Arc<Mutex<Inner>>;
 
-pub(crate) struct FakeApi {
+pub struct FakeApi {
     base: String,
     inner: Shared,
     task: tokio::task::JoinHandle<()>,
@@ -153,6 +173,23 @@ impl FakeApi {
     /// Replace a session's persisted event history.
     pub fn set_history(&self, session: &str, events: Vec<Value>) {
         self.lock().history.insert(session.to_string(), events);
+    }
+
+    /// Script exact paginated event-list responses for cursor edge cases.
+    pub fn script_event_pages(&self, session: &str, pages: Vec<Value>) {
+        self.lock()
+            .event_pages
+            .insert(session.to_string(), pages.into());
+    }
+
+    /// Return a signal that the next successful send to this session will
+    /// wake, for a stream script that should emit only after the send.
+    pub fn signal_next_send(&self, session: &str) -> Arc<tokio::sync::Notify> {
+        let signal = Arc::new(tokio::sync::Notify::new());
+        self.lock()
+            .send_signals
+            .insert(session.to_string(), Arc::clone(&signal));
+        signal
     }
 
     /// Queue the script of the next SSE connection to `session`. A connection
@@ -238,6 +275,12 @@ fn failure_response(failure: Failure) -> Response {
             kind,
             message,
         } => error(status, kind, &message),
+        Failure::Stall(_) => error(500, "api_error", "unreachable stall fallback"),
+        Failure::Redirect(location) => Response::builder()
+            .status(StatusCode::FOUND)
+            .header("location", location)
+            .body(Body::empty())
+            .unwrap_or_else(|_| error(500, "api_error", "fake redirect")),
     }
 }
 
@@ -301,7 +344,14 @@ async fn handle(
         .position(|(m, p, _)| *m == method.as_str() && path.starts_with(p.as_str()))
         && let Some((_, _, failure)) = guard.failures.remove(pos)
     {
-        return failure_response(failure);
+        return match failure {
+            Failure::Stall(delay) => {
+                drop(guard);
+                tokio::time::sleep(delay).await;
+                error(500, "api_error", "fake handshake stall elapsed")
+            }
+            other => failure_response(other),
+        };
     }
     let q = query_map(&query);
     let json_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -456,9 +506,15 @@ async fn handle(
                 .entry((*id).to_string())
                 .or_default()
                 .extend(echoed.iter().cloned());
+            if let Some(signal) = inner.send_signals.remove(*id) {
+                signal.notify_one();
+            }
             ok(json!({ "data": echoed }))
         }
         ("GET", ["v1", "sessions", id, "events"]) => {
+            if let Some(page) = inner.event_pages.get_mut(*id).and_then(VecDeque::pop_front) {
+                return ok(page);
+            }
             let items = inner.history.get(*id).cloned().unwrap_or_default();
             ok(paginate(items, &q))
         }
@@ -502,11 +558,16 @@ async fn handle(
                 })
                 .cloned()
                 .collect();
-            let first = data.first().map(|m| m["id"].clone());
-            let last = data.last().map(|m| m["id"].clone());
-            ok(json!({"data": data, "has_more": false, "first_id": first, "last_id": last}))
+            let mut file_query = q.clone();
+            file_query
+                .entry("limit".to_string())
+                .or_insert_with(|| "1".to_string());
+            ok(paginate(data, &file_query))
         }
         ("GET", ["v1", "files", id, "content"]) => match inner.files.get(*id) {
+            Some((meta, _)) if meta["downloadable"] == false => {
+                error(400, "invalid_request_error", "file is not downloadable")
+            }
             Some((_, bytes)) => Response::new(Body::from(bytes.clone())),
             None => not_found(),
         },
@@ -525,6 +586,7 @@ fn sse_response(steps: Vec<StreamStep>) -> Response {
                 }
                 StreamStep::Raw(s) => return Some((Ok(Bytes::from(s)), it)),
                 StreamStep::Pause(d) => tokio::time::sleep(d).await,
+                StreamStep::WaitFor(signal) => signal.notified().await,
                 StreamStep::Abort => {
                     return Some((Err(std::io::Error::other("fake stream drop")), it));
                 }

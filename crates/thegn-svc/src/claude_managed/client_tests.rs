@@ -192,7 +192,7 @@ fn golden_request_shapes() {
         ),
         (
             crate::claude_managed::files::files_list("sesn_1", Some("file_9")).unwrap(),
-            json!({"method":"Get","path":"/v1/files","query":[["scope_id","sesn_1"],["after_id","file_9"]],"body":null,"beta":"ManagedAgents"}),
+            json!({"method":"Get","path":"/v1/files","query":[["scope_id","sesn_1"],["page","file_9"]],"body":null,"beta":"ManagedAgents"}),
         ),
         (
             crate::claude_managed::files::file_download("file_1").unwrap(),
@@ -213,31 +213,26 @@ fn ids_cannot_escape_their_path_segment() {
 
 #[test]
 fn headers_per_credential_kind() {
-    let api = request_headers(&Credential::api_key(KEY), Beta::ManagedAgents);
+    let api = request_headers(&Credential::api_key(KEY), Beta::ManagedAgents).unwrap();
+    assert_eq!(api["anthropic-version"], "2026-10-21");
+    assert_eq!(api["x-api-key"], KEY);
+    assert!(api["x-api-key"].is_sensitive());
+    assert_eq!(api["anthropic-beta"], "managed-agents-2026-04-01");
+    assert!(!format!("{api:?}").contains(KEY));
+
+    let oauth = request_headers(&Credential::oauth_bearer("tok"), Beta::ManagedAgents).unwrap();
+    assert_eq!(oauth["authorization"], "Bearer tok");
+    assert!(oauth["authorization"].is_sensitive());
     assert_eq!(
-        api,
-        vec![
-            ("anthropic-version", "2026-10-21".to_string()),
-            ("x-api-key", KEY.to_string()),
-            ("anthropic-beta", "managed-agents-2026-04-01".to_string()),
-        ]
+        oauth["anthropic-beta"],
+        "managed-agents-2026-04-01,oauth-2025-04-20"
     );
-    let oauth = request_headers(&Credential::oauth_bearer("tok"), Beta::ManagedAgents);
-    assert_eq!(
-        oauth,
-        vec![
-            ("anthropic-version", "2026-10-21".to_string()),
-            ("authorization", "Bearer tok".to_string()),
-            (
-                "anthropic-beta",
-                "managed-agents-2026-04-01,oauth-2025-04-20".to_string()
-            ),
-        ]
-    );
-    let files = request_headers(&Credential::api_key(KEY), Beta::None);
-    assert!(files.iter().all(|(n, _)| *n != "anthropic-beta"));
-    let files_oauth = request_headers(&Credential::oauth_bearer("tok"), Beta::None);
-    assert!(files_oauth.contains(&("anthropic-beta", "oauth-2025-04-20".to_string())));
+    assert!(!format!("{oauth:?}").contains("tok"));
+
+    let files = request_headers(&Credential::api_key(KEY), Beta::None).unwrap();
+    assert!(!files.contains_key("anthropic-beta"));
+    let files_oauth = request_headers(&Credential::oauth_bearer("tok"), Beta::None).unwrap();
+    assert_eq!(files_oauth["anthropic-beta"], "oauth-2025-04-20");
 }
 
 #[test]
@@ -278,6 +273,13 @@ fn response_fixtures_parse_leniently_and_strictly() {
     assert_eq!(page.next_page.as_deref(), Some("2"));
     let err = parse_page("list", json!({"items": []}), parse_environment).unwrap_err();
     assert!(matches!(err, ManagedError::BetaShape { field, .. } if field == "data"));
+    let err = parse_page(
+        "list",
+        json!({"data": [], "next_page": 7}),
+        parse_environment,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ManagedError::BetaShape { field, .. } if field == "next_page"));
 }
 
 #[test]
@@ -689,77 +691,83 @@ fn ids(events: &[SessionEvent]) -> Vec<&str> {
     events.iter().filter_map(|e| e.id.as_deref()).collect()
 }
 
-/// The SSE stream has no replay: a `requires_action` idle emitted while the
-/// client was disconnected must still reach the consumer, exactly once, and
-/// events delivered before the drop must not be delivered again. The result
-/// is independent of how much of the first connection's body was flushed
-/// before the drop (history covers it), so this runs many times to prove the
-/// fake and the reconnect are race-free.
+/// The SSE stream has no replay: a `requires_action` idle present only in
+/// reconnect history must still reach the consumer once, while repeated live
+/// IDs are skipped. The drop is gated on the first event read, without a timer.
 #[tokio::test]
 async fn consolidating_reconnect_delivers_pending_requires_action_once() {
-    for round in 0..25 {
-        let fake = FakeApi::start().await;
-        let (client, env, agent) = seeded(&fake).await;
-        let session = client
-            .create_session(&SessionCreate::new(
-                AgentRef::Latest(agent.id.clone()),
-                env.id.clone(),
-            ))
-            .await
-            .unwrap();
-        let sid = session.id.clone();
-        let tool_use = json!({"type": "agent.custom_tool_use", "id": "e2", "name": "lookup",
-            "input": {}, "processed_at": "t"});
-        let pending = idle(
-            "e3",
-            json!({"type": "requires_action", "event_ids": ["e2"]}),
-        );
-        // History as the server has it when the client reconnects.
-        fake.set_history(&sid, vec![running("e1"), tool_use.clone(), pending.clone()]);
-        // Connection 1: two events, then the connection drops before e3.
-        fake.script_stream(
-            &sid,
-            vec![
-                StreamStep::Raw(": heartbeat\n\n".into()),
-                StreamStep::Emit(running("e1")),
-                StreamStep::Emit(tool_use),
-                StreamStep::Pause(Duration::from_millis(20)),
-                StreamStep::Abort,
-            ],
-        );
-        // Connection 2: the server may repeat e3; then the turn continues.
-        fake.script_stream(
-            &sid,
-            vec![
-                StreamStep::Emit(pending),
-                StreamStep::Emit(running("e4")),
-                StreamStep::Emit(json!({"type": "agent.message", "id": "e5",
-                    "content": [{"type": "text", "text": "done"}], "processed_at": "t"})),
-                StreamStep::Emit(idle("e6", json!({"type": "end_turn"}))),
-                StreamStep::Hold,
-            ],
-        );
-        let mut follower = client
-            .follow(sid.clone())
-            .with_backoff(Duration::from_millis(5));
-        let events = collect(&mut follower).await;
-        assert_eq!(
-            ids(&events),
-            vec!["e1", "e2", "e3", "e4", "e5", "e6"],
-            "round {round}"
-        );
-        assert_eq!(
-            events[2].kind,
-            EventKind::StatusIdle {
-                stop_reason: StopReason::RequiresAction {
-                    event_ids: vec!["e2".into()]
-                }
+    let fake = FakeApi::start().await;
+    let (client, env, agent) = seeded(&fake).await;
+    let session = client
+        .create_session(&SessionCreate::new(
+            AgentRef::Latest(agent.id.clone()),
+            env.id.clone(),
+        ))
+        .await
+        .unwrap();
+    let sid = session.id.clone();
+    let tool_use = json!({"type": "agent.custom_tool_use", "id": "e2", "name": "lookup",
+        "input": {}, "processed_at": "t"});
+    let pending = idle(
+        "e3",
+        json!({"type": "requires_action", "event_ids": ["e2"]}),
+    );
+    let signal = std::sync::Arc::new(tokio::sync::Notify::new());
+    fake.script_stream(
+        &sid,
+        vec![
+            StreamStep::Emit(running("e1")),
+            StreamStep::WaitFor(std::sync::Arc::clone(&signal)),
+            StreamStep::Abort,
+        ],
+    );
+    // The second stream repeats an already delivered ID. The pending action
+    // exists only in the reconnect history listing.
+    fake.script_stream(
+        &sid,
+        vec![
+            StreamStep::Emit(running("e1")),
+            StreamStep::Emit(tool_use.clone()),
+            StreamStep::Emit(running("e4")),
+            StreamStep::Emit(json!({"type": "agent.message", "id": "e5",
+                "content": [{"type": "text", "text": "done"}], "processed_at": "t"})),
+            StreamStep::Emit(idle("e6", json!({"type": "end_turn"}))),
+            StreamStep::Hold,
+        ],
+    );
+    let mut follower = client
+        .follow(sid.clone())
+        .with_backoff(Duration::from_millis(5));
+    let first = follower.next().await.unwrap().unwrap();
+    assert_eq!(first.id.as_deref(), Some("e1"));
+    fake.set_history(&sid, vec![running("e1"), tool_use, pending]);
+    signal.notify_one();
+    let mut events = vec![first];
+    events.extend(collect(&mut follower).await);
+    assert_eq!(ids(&events), vec!["e1", "e2", "e3", "e4", "e5", "e6"]);
+    assert_eq!(
+        events[2].kind,
+        EventKind::StatusIdle {
+            stop_reason: StopReason::RequiresAction {
+                event_ids: vec!["e2".into()]
             }
-        );
-        let stream_path = format!("/v1/sessions/{sid}/events/stream");
-        assert_eq!(fake.count("GET", &stream_path), 2, "round {round}");
-        assert!(fake.count("GET", &format!("/v1/sessions/{sid}/events")) >= 1);
-    }
+        }
+    );
+    let requests = fake.requests();
+    let stream_path = format!("/v1/sessions/{sid}/events/stream");
+    assert_eq!(fake.count("GET", &stream_path), 2);
+    let second_stream = requests
+        .iter()
+        .rposition(|r| r.method == "GET" && r.path == stream_path)
+        .unwrap();
+    let history_request = requests
+        .iter()
+        .position(|r| r.method == "GET" && r.path == format!("/v1/sessions/{sid}/events"))
+        .unwrap();
+    assert!(
+        second_stream < history_request,
+        "reconnect must open stream before listing history"
+    );
 }
 
 /// A clean end of stream (the server can close a quiet stream) reconnects;
@@ -780,7 +788,7 @@ async fn clean_close_reconnects_and_history_terminal_ends_follow() {
         &sid,
         vec![
             running("e1"),
-            json!({"type": "session.usage", "id": "e2", "list_cost": {"amount": "12", "currency": "USD"}}),
+            json!({"type": "session.usage", "id": "e2", "usage": {"list_cost": {"amount": "12", "currency": "USD"}}}),
             idle("e3", json!({"type": "budget_reached"})),
         ],
     );
@@ -804,6 +812,195 @@ async fn clean_close_reconnects_and_history_terminal_ends_follow() {
         EventKind::Usage {
             list_cost_cents: Some(12)
         }
+    );
+}
+
+#[tokio::test]
+async fn follow_can_establish_stream_before_sending_work() {
+    let fake = FakeApi::start().await;
+    let (client, env, agent) = seeded(&fake).await;
+    let sid = client
+        .create_session(&SessionCreate::new(
+            AgentRef::Latest(agent.id.clone()),
+            env.id.clone(),
+        ))
+        .await
+        .unwrap()
+        .id;
+    let signal = fake.signal_next_send(&sid);
+    fake.script_stream(
+        &sid,
+        vec![
+            StreamStep::WaitFor(signal),
+            StreamStep::Emit(json!({"type":"agent.message","id":"live-only",
+                "content":[{"type":"text","text":"quick turn"}]})),
+            StreamStep::Emit(idle("terminal", json!({"type":"end_turn"}))),
+            StreamStep::Hold,
+        ],
+    );
+    let mut follower = client.follow(sid.clone());
+    follower.connect().await.unwrap();
+    client
+        .send_events(&sid, &[json!({"type":"user.message","content":[]} )])
+        .await
+        .unwrap();
+    let first = follower.next().await.unwrap().unwrap();
+    assert_eq!(first.id.as_deref(), Some("live-only"));
+    let requests = fake.requests();
+    let stream = requests
+        .iter()
+        .position(|r| r.path.ends_with("/events/stream"))
+        .unwrap();
+    let send = requests
+        .iter()
+        .position(|r| r.method == "POST" && r.path.ends_with("/events"))
+        .unwrap();
+    assert!(
+        stream < send,
+        "the stream handshake must precede work submission"
+    );
+}
+
+#[tokio::test]
+async fn event_history_rejects_repeated_cursor_and_page_cap() {
+    let fake = FakeApi::start().await;
+    let (client, env, agent) = seeded(&fake).await;
+    let sid = client
+        .create_session(&SessionCreate::new(
+            AgentRef::Latest(agent.id.clone()),
+            env.id.clone(),
+        ))
+        .await
+        .unwrap()
+        .id;
+    fake.script_event_pages(
+        &sid,
+        vec![
+            json!({"data": [], "next_page": "again"}),
+            json!({"data": [], "next_page": "again"}),
+        ],
+    );
+    let repeated = client.list_all_events(&sid).await.unwrap_err();
+    assert!(repeated.to_string().contains("repeated cursor"));
+
+    let pages = (0..100)
+        .map(|page| json!({"data": [], "next_page": format!("cursor-{page}")}))
+        .collect();
+    fake.script_event_pages(&sid, pages);
+    let capped = client.list_all_events(&sid).await.unwrap_err();
+    assert!(capped.to_string().contains("page cap reached"));
+}
+
+#[tokio::test]
+async fn stream_rate_limit_preserves_typed_retry_after() {
+    let fake = FakeApi::start().await;
+    let (client, env, agent) = seeded(&fake).await;
+    let sid = client
+        .create_session(&SessionCreate::new(
+            AgentRef::Latest(agent.id.clone()),
+            env.id.clone(),
+        ))
+        .await
+        .unwrap()
+        .id;
+    fake.fail_next(
+        "GET",
+        &format!("/v1/sessions/{sid}/events/stream"),
+        Failure::RateLimited {
+            retry_after: Some("120".to_string()),
+        },
+    );
+    let mut follower = client.follow(sid);
+    let error = follower.next().await.unwrap().unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<ManagedError>(),
+        Some(ManagedError::RateLimited {
+            retry_after: Some(delay), ..
+        }) if *delay == Duration::from_secs(120)
+    ));
+}
+
+#[tokio::test]
+async fn stream_rate_limit_within_cap_retries_after_server_delay() {
+    let fake = FakeApi::start().await;
+    let (client, env, agent) = seeded(&fake).await;
+    let sid = client
+        .create_session(&SessionCreate::new(
+            AgentRef::Latest(agent.id.clone()),
+            env.id.clone(),
+        ))
+        .await
+        .unwrap()
+        .id;
+    fake.fail_next(
+        "GET",
+        &format!("/v1/sessions/{sid}/events/stream"),
+        Failure::RateLimited {
+            retry_after: Some("0".to_string()),
+        },
+    );
+    fake.script_stream(
+        &sid,
+        vec![
+            StreamStep::Emit(idle("terminal", json!({"type": "end_turn"}))),
+            StreamStep::Hold,
+        ],
+    );
+    let mut follower = client.follow(sid.clone());
+    let events = collect(&mut follower).await;
+    assert_eq!(ids(&events), vec!["terminal"]);
+    assert_eq!(
+        fake.count("GET", &format!("/v1/sessions/{sid}/events/stream")),
+        2
+    );
+}
+
+#[tokio::test]
+async fn stream_handshake_timeout_releases_control_permit() {
+    let fake = FakeApi::start().await;
+    let (client, env, agent) = seeded(&fake).await;
+    let sid = client
+        .create_session(&SessionCreate::new(
+            AgentRef::Latest(agent.id.clone()),
+            env.id.clone(),
+        ))
+        .await
+        .unwrap()
+        .id;
+    fake.fail_next(
+        "GET",
+        &format!("/v1/sessions/{sid}/events/stream"),
+        Failure::Stall(Duration::from_secs(2)),
+    );
+    assert!(client.open_stream(&sid).await.is_err());
+    let permit = crate::provider::CONTROL_GATE
+        .try_acquire(&client.authority)
+        .unwrap();
+    drop(permit);
+}
+
+#[tokio::test]
+async fn redirects_never_forward_credentials_to_another_authority() {
+    let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second_addr = second.local_addr().unwrap();
+    let fake = FakeApi::start().await;
+    let client = fake.client(Credential::api_key(KEY));
+    fake.fail_next(
+        "GET",
+        "/v1/environments",
+        Failure::Redirect(format!("http://{second_addr}/capture")),
+    );
+    assert!(
+        client
+            .list_environments(&ListQuery::default())
+            .await
+            .is_err()
+    );
+    assert!(!format!("{:?}", fake.requests()).contains(KEY));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), second.accept())
+            .await
+            .is_err()
     );
 }
 
@@ -832,16 +1029,23 @@ async fn resume_ignores_terminal_events_of_earlier_turns() {
     fake.script_stream(
         &sid,
         vec![
-            StreamStep::Emit(running("e3")),
-            StreamStep::Emit(json!({"type": "brand.new_event", "id": "e4"})),
-            StreamStep::Emit(json!({"type": "session.status_terminated", "id": "e5"})),
+            StreamStep::Emit(idle("e1", json!({"type": "end_turn"}))),
+            StreamStep::Emit(json!({"type": "agent.message", "id": "e4",
+                "content": [{"type": "text", "text": "new turn"}], "processed_at": "t"})),
+            StreamStep::Emit(json!({"type": "session.status_idle", "id": "e5",
+                "stop_reason": {"type": "end_turn"}})),
             StreamStep::Hold,
         ],
     );
     let mut follower = client.resume(sid.clone());
     let events = collect(&mut follower).await;
     assert_eq!(ids(&events), vec!["e1", "e2", "e3", "e4", "e5"]);
-    assert_eq!(events[3].kind, EventKind::Unknown);
+    assert_eq!(
+        events[3].kind,
+        EventKind::AgentMessage {
+            text: "new turn".into()
+        }
+    );
 }
 
 #[tokio::test]
@@ -870,17 +1074,22 @@ async fn files_upload_list_by_scope_and_download() {
         .unwrap();
     assert_eq!(meta.filename, "notes.txt");
     assert_eq!(meta.size_bytes, Some(11));
-    assert_eq!(
-        client.download_file(&meta.id, 1024).await.unwrap(),
-        b"hello files"
-    );
 
     let out = fake.add_scoped_file("sesn_7", "report.md", b"# report");
+    let out2 = fake.add_scoped_file("sesn_7", "second.md", b"second");
     fake.add_scoped_file("sesn_8", "other.md", b"x");
     let page = client.list_files("sesn_7", None).await.unwrap();
     assert_eq!(page.data.len(), 1);
     assert_eq!(page.data[0].id, out);
-    assert!(!page.has_more);
+    assert_eq!(client.download_file(&out, 1024).await.unwrap(), b"# report");
+    let next = page.next_page.as_deref().expect("second page cursor");
+    let next_page = client.list_files("sesn_7", Some(next)).await.unwrap();
+    assert_eq!(next_page.data.len(), 1);
+    assert_eq!(next_page.data[0].id, out2);
+    assert_eq!(next_page.next_page, None);
+
+    let upload_err = client.download_file(&meta.id, 1024).await.unwrap_err();
+    assert!(upload_err.to_string().contains("not downloadable"));
 
     let err = client.download_file(&out, 4).await.unwrap_err();
     assert!(err.to_string().contains("body limit"), "{err}");
@@ -892,7 +1101,7 @@ async fn files_upload_list_by_scope_and_download() {
         .iter()
         .find(|r| r.method == "GET" && r.path == "/v1/files")
         .unwrap();
-    assert_eq!(list.query, "scope_id=sesn_7");
+    assert!(list.query.starts_with("scope_id=sesn_7"));
     assert_eq!(
         list.header("anthropic-beta"),
         Some("managed-agents-2026-04-01")
