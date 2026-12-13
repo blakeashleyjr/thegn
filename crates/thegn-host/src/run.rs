@@ -6671,17 +6671,19 @@ pub(crate) fn terminal_launch_for(name: &str) -> (String, String) {
 
 /// Resolve the repo slug for a worktree path (for scoping account/bundle
 /// bindings): DB repo-root → slug, or `None` when the path isn't in a known repo.
-fn bundle_scope_slug(db: &thegn_core::db::Db, worktree: &str) -> Option<String> {
-    let root = db
-        .repo_root_for(worktree)
-        .ok()
-        .flatten()
-        .filter(|s| !s.is_empty())?;
+fn bundle_scope_slug(
+    db: &thegn_core::db::Db,
+    worktree: &str,
+) -> anyhow::Result<Option<String>> {
+    let Some(root) = db.repo_root_for(worktree)?.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
     let base = std::path::Path::new(&root)
-        .file_name()?
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("registered repo path has no final component"))?
         .to_string_lossy()
         .into_owned();
-    db.slug_for_repo_nowait(&root, &base).ok()
+    Ok(Some(db.slug_for_repo_nowait(&root, &base)?))
 }
 
 /// Spawn the worktree's interactive shell pane in `dir`, routing through the
@@ -28842,7 +28844,7 @@ async fn event_loop<T: Terminal>(
                                     &palette_db_tx,
                                     &waker,
                                     move |db| {
-                                        let slug = bundle_scope_slug(db, &wt_s);
+                                        let slug = bundle_scope_slug(db, &wt_s).ok().flatten();
                                         run_palette_db::PaletteRows::Items(
                                             crate::palette::build_bundle_palette(
                                                 &cfg,
@@ -28880,7 +28882,7 @@ async fn event_loop<T: Terminal>(
                                     &palette_db_tx,
                                     &waker,
                                     move |db| {
-                                        let slug = bundle_scope_slug(db, &wt_s);
+                                        let slug = bundle_scope_slug(db, &wt_s).ok().flatten();
                                         run_palette_db::PaletteRows::Items(
                                             crate::palette::build_identity_palette(
                                                 &cfg,

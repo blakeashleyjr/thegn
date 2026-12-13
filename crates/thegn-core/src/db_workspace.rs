@@ -327,6 +327,33 @@ enum OrphanEvents {
     Keep,
 }
 
+pub(crate) fn del_worktrees_for_repo_preserving_forget_history(
+    db: &Db,
+    repo_path: &str,
+) -> Result<()> {
+    del_worktrees_for_repo(db, repo_path, OrphanEvents::Keep)
+}
+
+fn del_worktrees_for_repo(db: &Db, repo_path: &str, orphan_events: OrphanEvents) -> Result<()> {
+    db.transaction_immediate(|db| {
+        let worktrees = {
+            let mut stmt = db
+                .conn()
+                .prepare("SELECT worktree FROM worktrees WHERE repo_path=?1")?;
+            let rows = stmt.query_map(params![repo_path], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for wt in &worktrees {
+            retire_worktree_rows(db, wt, orphan_events)?;
+        }
+        db.conn().execute(
+            "DELETE FROM worktrees WHERE repo_path=?1",
+            params![repo_path],
+        )?;
+        Ok(())
+    })
+}
+
 /// The recheck, uniqueness scan and insert behind a slug claim. The caller
 /// holds the write lock (an IMMEDIATE transaction).
 fn claim_repo_slug(db: &Db, repo_path: &str, base: &str) -> Result<String> {
@@ -707,21 +734,7 @@ impl WorkspaceStore for Db {
     /// effects). Pairs with [`Self::del_workspace`] so a removed workspace's
     /// cross-workspace rows neither re-render nor resurrect on the next launch.
     fn del_worktrees_for_repo(&self, repo_path: &str) -> Result<()> {
-        let worktrees = {
-            let mut stmt = self
-                .conn()
-                .prepare("SELECT worktree FROM worktrees WHERE repo_path=?1")?;
-            let rows = stmt.query_map(params![repo_path], |row| row.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for wt in &worktrees {
-            retire_worktree_rows(self, wt, OrphanEvents::Keep)?;
-        }
-        self.conn().execute(
-            "DELETE FROM worktrees WHERE repo_path=?1",
-            params![repo_path],
-        )?;
-        Ok(())
+        del_worktrees_for_repo(self, repo_path, OrphanEvents::Drop)
     }
 
     /// Re-key a worktree registry row after a rename (`git branch -m` +
@@ -765,21 +778,23 @@ impl WorkspaceStore for Db {
     /// delete operations cannot be undone by a stale row whose path was moved or
     /// normalized differently than the live session group.
     fn del_worktree_for_tab(&self, repo_root: &str, tab: &str) -> Result<()> {
-        let worktrees = {
-            let mut stmt = self
-                .conn()
-                .prepare("SELECT worktree FROM worktrees WHERE repo_path=?1 AND tab_name=?2")?;
-            let rows = stmt.query_map(params![repo_root, tab], |row| row.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for wt in &worktrees {
-            retire_worktree_rows(self, wt, OrphanEvents::Drop)?;
-        }
-        self.conn().execute(
-            "DELETE FROM worktrees WHERE repo_path=?1 AND tab_name=?2",
-            params![repo_root, tab],
-        )?;
-        Ok(())
+        self.transaction_immediate(|db| {
+            let worktrees = {
+                let mut stmt = db
+                    .conn()
+                    .prepare("SELECT worktree FROM worktrees WHERE repo_path=?1 AND tab_name=?2")?;
+                let rows = stmt.query_map(params![repo_root, tab], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for wt in &worktrees {
+                retire_worktree_rows(db, wt, OrphanEvents::Drop)?;
+            }
+            db.conn().execute(
+                "DELETE FROM worktrees WHERE repo_path=?1 AND tab_name=?2",
+                params![repo_root, tab],
+            )?;
+            Ok(())
+        })
     }
 
     fn set_worktree_sandbox(&self, wt: &str, backend: &str) -> Result<()> {
@@ -3047,6 +3062,73 @@ mod tests {
         let events: i64 = db
             .conn()
             .query_row("SELECT COUNT(*) FROM merge_queue_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(events, 0);
+    }
+
+    #[test]
+    fn repo_delete_rolls_back_side_rows_when_registry_delete_fails() {
+        use crate::store::{NotificationStore, WorktreeAuxStore};
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("app", "/repo", "/wt/a", "a", None, None)
+            .unwrap();
+        let notification = db
+            .put_notification("process_failed", "make", "failed", "/wt/a")
+            .unwrap();
+        db.enqueue_merge("/wt/a", "feat", "main").unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO merge_queue_events(worktree, operation, outcome, \
+                 old_status, row_updated_at, actor, at_ms) \
+                 VALUES('/wt/a', 'enqueue', 'applied', 'queued', 1, 'test', 1)",
+                [],
+            )
+            .unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER reject_worktree_delete BEFORE DELETE ON worktrees \
+                 BEGIN SELECT RAISE(FAIL, 'registry delete rejected'); END;",
+            )
+            .unwrap();
+
+        assert!(db.del_worktrees_for_repo("/repo").is_err());
+
+        assert!(db.worktree_record("/wt/a").unwrap().is_some());
+        assert!(
+            !db.get_all_notifications(10)
+                .unwrap()
+                .into_iter()
+                .find(|row| row.id == notification)
+                .unwrap()
+                .read
+        );
+        assert_eq!(db.list_merge_queue().unwrap().len(), 1);
+        let events: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM merge_queue_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(events, 1);
+    }
+
+    #[test]
+    fn repo_delete_drops_orphan_events_when_queue_row_is_already_absent() {
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("app", "/repo", "/wt/a", "a", None, None)
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO merge_queue_events(worktree, operation, outcome, \
+                 old_status, row_updated_at, actor, at_ms) \
+                 VALUES('/wt/a', 'enqueue', 'applied', 'queued', 1, 'test', 1)",
+                [],
+            )
+            .unwrap();
+
+        db.del_worktrees_for_repo("/repo").unwrap();
+
+        let events: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM merge_queue_events", [], |row| row.get(0))
             .unwrap();
         assert_eq!(events, 0);
     }

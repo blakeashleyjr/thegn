@@ -416,7 +416,7 @@ impl Db {
         }
 
         // The registry half, as the UI's keep-files removal does it.
-        self.del_worktrees_for_repo(repo)?;
+        crate::db_workspace::del_worktrees_for_repo_preserving_forget_history(self, repo)?;
         self.del_workspace(repo)?;
         self.del_repo_slug(repo)?;
         self.tombstone_workspace(repo)?;
