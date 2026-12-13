@@ -461,6 +461,27 @@ fn validation_requires_the_field_each_provider_actually_needs() {
 }
 
 #[test]
+fn validation_rejects_command_account_with_blank_program() {
+    // THE-3349: `command = [""]` used to pass validation and then fail every
+    // sync at spawn time with an opaque OS error.
+    for argv in [vec![""], vec!["  "], vec!["", "--flag"]] {
+        let cfg = CalendarConfig {
+            accounts: vec![CalendarAccount {
+                command: argv.iter().map(|s| (*s).to_string()).collect(),
+                ..account("d", CalendarProviderKind::Command)
+            }],
+            ..CalendarConfig::default()
+        };
+        let errs = validate_calendar(&cfg);
+        assert_eq!(errs.len(), 1, "{argv:?}: {errs:?}");
+        assert!(
+            errs[0].contains("command: required for provider \"command\""),
+            "{argv:?}: {errs:?}"
+        );
+    }
+}
+
+#[test]
 fn validation_rejects_duplicate_and_missing_account_names() {
     // Names are cache keys — two accounts sharing one would clobber each
     // other's rows on every sync.
