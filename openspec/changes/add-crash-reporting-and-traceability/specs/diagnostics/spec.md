@@ -84,10 +84,11 @@ reports.
 - **WHEN** the crash directory or report file cannot be restricted to the owner
 - **THEN** no report content is persisted
 
-#### Scenario: Two panics land in the same millisecond
+#### Scenario: Two panics land in the same millisecond within the retention limit
 
 - **WHEN** two threads of one process panic within the same millisecond
-- **THEN** both crash reports are persisted under distinct names
+- **THEN** both crash reports are persisted under distinct names when the
+  retention limit permits retaining both
 
 #### Scenario: Report body write fails
 

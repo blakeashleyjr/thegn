@@ -353,14 +353,23 @@ fn write_crash_report_at(
     }
     restrict_report_dir(dir).ok()?;
     let base = report.file_name(now);
-    let (path, mut report_file) = (0..REPORT_NAME_ATTEMPTS).find_map(|n| {
-        let path = dir.join(suffixed_report_name(&base, n));
+    let first_suffix = next_report_suffix(dir, &base);
+    let mut created = None;
+    for offset in 0..REPORT_NAME_ATTEMPTS {
+        let Some(suffix) = first_suffix.checked_add(offset) else {
+            return None;
+        };
+        let path = dir.join(suffixed_report_name(&base, suffix));
         match create_report_file(&path) {
-            Ok(file) => Some(Some((path, file))),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-            Err(_) => Some(None),
+            Ok(file) => {
+                created = Some((path, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
         }
-    })??;
+    }
+    let (path, mut report_file) = created?;
     if restrict_report_file(&path).is_err() {
         drop(report_file);
         let _ = std::fs::remove_file(&path); // best-effort: cleanup: never persist a report that is not owner-only
@@ -384,6 +393,58 @@ fn suffixed_report_name(base: &str, n: usize) -> String {
     format!("{stem}-{n}.txt")
 }
 
+/// Continue after the latest name already allocated for this timestamp.
+/// This preserves write order when retention has removed the base name.
+fn next_report_suffix(dir: &Path, base: &str) -> usize {
+    report_names(dir)
+        .iter()
+        .filter_map(|name| report_suffix_for_base(name, base))
+        .max()
+        .map_or(0, |suffix| suffix.saturating_add(1))
+}
+
+fn report_suffix_for_base(name: &str, base: &str) -> Option<usize> {
+    if name == base {
+        return Some(0);
+    }
+    let stem = base.strip_suffix(".txt")?;
+    let suffix = name.strip_prefix(stem)?.strip_prefix('-')?.strip_suffix(".txt")?;
+    suffix.parse().ok()
+}
+
+/// Sort reports chronologically, using numeric retry suffixes within a
+/// timestamp collision group.
+fn compare_report_names(left: &str, right: &str) -> std::cmp::Ordering {
+    fn order_key(name: &str) -> (&str, usize) {
+        let stem = name.strip_suffix(".txt").unwrap_or(name);
+        let Some((base, suffix)) = stem.rsplit_once('-') else {
+            return (stem, 0);
+        };
+        let timestamp = base.get(..18);
+        let valid_timestamp = timestamp.is_some_and(|stamp| {
+            let bytes = stamp.as_bytes();
+            bytes.len() == 18
+                && bytes[..8].iter().all(u8::is_ascii_digit)
+                && bytes[8] == b'T'
+                && bytes[9..].iter().all(u8::is_ascii_digit)
+                && base.as_bytes().get(18) == Some(&b'-')
+        });
+        if valid_timestamp {
+            if let Ok(suffix) = suffix.parse() {
+                return (base, suffix);
+            }
+        }
+        (stem, 0)
+    }
+
+    let (left_base, left_suffix) = order_key(left);
+    let (right_base, right_suffix) = order_key(right);
+    left_base
+        .cmp(right_base)
+        .then_with(|| left_suffix.cmp(&right_suffix))
+        .then_with(|| left.cmp(right))
+}
+
 fn write_report_body(file: &mut std::fs::File, body: &[u8]) -> std::io::Result<()> {
     #[cfg(test)]
     if REPORT_WRITE_FAILURE.get() {
@@ -400,7 +461,7 @@ fn create_report_file(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-/// List report file names (basenames) in `dir`, newest last (name-sorted).
+/// List report file names (basenames) in `dir`, newest last (chronological order).
 fn report_names(dir: &Path) -> Vec<String> {
     if !std::fs::symlink_metadata(dir)
         .map(|m| m.file_type().is_dir())
@@ -420,13 +481,13 @@ fn report_names(dir: &Path) -> Vec<String> {
                 .unwrap_or(false)
         })
         .collect();
-    names.sort();
+    names.sort_by(|left, right| compare_report_names(left, right));
     names
 }
 
 /// Which report basenames to prune to retain the newest `keep` (pure).
 pub fn reports_to_prune(mut names: Vec<String>, keep: usize) -> Vec<String> {
-    names.sort();
+    names.sort_by(|left, right| compare_report_names(left, right));
     if names.len() <= keep {
         return Vec::new();
     }
@@ -664,6 +725,22 @@ mod tests {
     }
 
     #[test]
+    fn collision_suffixes_sort_numerically_for_pruning() {
+        let names = vec![
+            "20260102T030405000-hx7f3a-10.txt".to_string(),
+            "20260102T030405000-hx7f3a.txt".to_string(),
+            "20260102T030405000-hx7f3a-2.txt".to_string(),
+        ];
+        assert_eq!(
+            reports_to_prune(names, 1),
+            vec![
+                "20260102T030405000-hx7f3a.txt".to_string(),
+                "20260102T030405000-hx7f3a-2.txt".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn prune_noop_when_under_limit() {
         let names = vec!["a.txt".to_string(), "b.txt".to_string()];
         assert!(reports_to_prune(names, 10).is_empty());
@@ -753,6 +830,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
     }
 
+    /// Retention must keep the latest collision report, and later writes must
+    /// continue after suffixes removed by pruning rather than reusing the base.
+    #[test]
+    fn same_millisecond_reports_keep_latest_at_retention_one() {
+        let dir = scratch_dir("same-ms-retain-one");
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let first = write_crash_report_at(&dir, &sample_report(), 1, now).expect("first report");
+        assert!(first.exists(), "first returned report must survive pruning");
+        assert_eq!(
+            first.file_name().unwrap().to_str().unwrap(),
+            "20260102T030405000-hx7f3a.txt"
+        );
+
+        let second = write_crash_report_at(&dir, &sample_report(), 1, now).expect("second report");
+        assert!(second.exists(), "second returned report must survive pruning");
+        assert_eq!(
+            second.file_name().unwrap().to_str().unwrap(),
+            "20260102T030405000-hx7f3a-1.txt"
+        );
+
+        let third = write_crash_report_at(&dir, &sample_report(), 1, now).expect("third report");
+        assert!(third.exists(), "third returned report must survive pruning");
+        assert_eq!(
+            third.file_name().unwrap().to_str().unwrap(),
+            "20260102T030405000-hx7f3a-2.txt"
+        );
+        assert_eq!(
+            report_names(&dir),
+            vec!["20260102T030405000-hx7f3a-2.txt".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
     #[test]
     fn suffixed_report_names_stay_reports() {
         assert_eq!(suffixed_report_name("a-run.txt", 0), "a-run.txt");
@@ -788,16 +903,20 @@ mod tests {
         std::fs::write(&report, b"x").unwrap();
         let target = dir.join("target");
         std::fs::write(&target, b"must remain unchanged").unwrap();
-        let linked = std::process::Command::new("ln")
-            .args(["-s"])
-            .arg(&target)
-            .arg(dir.join("report.txt.ack"))
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !linked {
-            let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
-            return;
+        let linked_path = dir.join("report.txt.ack");
+        match crate::fsperm::create_symlink(&target, &linked_path, false) {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                eprintln!("skipping symlink acknowledgement regression: {error}");
+                let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+                return;
+            }
+            Err(error) => panic!("could not create acknowledgement symlink fixture: {error}"),
         }
 
         acknowledge(&report);
