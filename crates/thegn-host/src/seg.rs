@@ -411,7 +411,9 @@ pub(crate) fn cut(segs: &[Seg], max: usize) -> Vec<Seg> {
 /// rather than the leading gutter. Breaks on ASCII spaces where a word fits; a
 /// single token wider than the line body is hard-split on a display-width
 /// boundary (never mid-wide-glyph) via [`take_cols`]. Each seg's fg/bg/style is
-/// preserved across splits. Always returns at least one line.
+/// preserved across splits. A grapheme wider than the entire line body is
+/// skipped so wrapping can continue without exceeding the requested width.
+/// Always returns at least one line.
 pub(crate) fn wrap(segs: &[Seg], width: usize, cont_indent: usize) -> Vec<Vec<Seg>> {
     if width == 0 {
         return vec![Vec::new()];
@@ -480,9 +482,9 @@ pub(crate) fn wrap(segs: &[Seg], width: usize, cont_indent: usize) -> Vec<Vec<Se
                 if chunk.is_empty() {
                     if cur_w <= line_indent {
                         // Even a fresh line's body cannot seat this grapheme
-                        // (a 2-wide glyph into a 1-cell body): breaking again
-                        // would loop forever, growing `lines` without bound.
-                        // Drop the grapheme; nothing narrower can show it.
+                        // (a 2-wide glyph into a 1-cell body). Skip it and
+                        // continue with the next grapheme; breaking again would
+                        // loop forever, growing `lines` without bound.
                         let skip = Graphemes::new(rest).next().map_or(rest.len(), str::len);
                         rest = &rest[skip..];
                         if rest.is_empty() {
@@ -604,17 +606,9 @@ fn emit(surface: &mut Surface, x: usize, y: usize, segs: &[Seg], p: &Palette, pa
 /// Render one line spec into exactly `w` cells at `(x, y)`. Padding and
 /// bg-less segs are painted in `pad_bg`.
 ///
-/// **The pad computations saturate.** [`cut`] fits by summing
-/// `UnicodeWidthChar::width`, where a control character is `None` ⇒ 0, while
-/// [`seg_width`] measures the result with `UnicodeWidthStr::width`, which
-/// counts that same character as 1 (termwiz agrees: it nerfs it to a space and
-/// gives it a cell). So a run carrying control characters measures *wider*
-/// after truncation than the budget `cut` fitted it to, and a plain `w - used`
-/// underflows — a panic in the render path in debug, a `" ".repeat(usize::MAX)`
-/// in release. Text from a network source can reach here, so this must clip
-/// rather than abort; the width models should still be reconciled (the
-/// `\r`-in-a-weather-`place` case that found it is filtered at its decode seam,
-/// but ICS event titles carry the same shape).
+/// **The pad computations saturate.** [`cut`] and [`seg_width`] use the same
+/// grapheme-aware display-width model. Saturating subtraction keeps malformed
+/// or directly constructed `Seg` values from underflowing the render path.
 pub fn draw_line(surface: &mut Surface, x: usize, y: usize, w: usize, line: &Line, pad_bg: Tok) {
     if w == 0 {
         return;
@@ -935,26 +929,57 @@ mod tests {
 
     /// A body narrower than one wide glyph used to break lines forever
     /// (`take_cols` returned empty on every fresh line), hanging the render
-    /// thread and growing memory without bound.
+    /// thread and growing memory without bound. The subprocess bounds that
+    /// failure mode and is killed and reaped if wrapping stops making progress.
     #[test]
     fn wrap_terminates_when_a_wide_glyph_cannot_fit_the_body() {
+        const CHILD: &str = "THEGN_WRAP_TERMINATION_CHILD";
         let t = Tok::Slot(S::Text);
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        if std::env::var_os(CHILD).is_some() {
             let narrow = wrap(&[seg(t, "a\u{4f60}b")], 1, 0);
-            let indented = wrap(&[seg(t, "abc \u{4f60}\u{597d}")], 3, 2);
-            tx.send((narrow, indented))
-                .expect("test thread still waiting");
-        });
-        let (narrow, indented) = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("wrap must terminate");
-        for l in narrow.iter().chain(indented.iter()) {
-            assert!(seg_width(l) <= 3, "{:?}", line_text(l));
+            let indented = wrap(&[seg(t, "abc \u{4f60}x")], 3, 2);
+            for line in &narrow {
+                assert!(seg_width(line) <= 1, "{:?}", line_text(line));
+            }
+            for line in &indented {
+                assert!(seg_width(line) <= 3, "{:?}", line_text(line));
+            }
+            let joined: String = narrow.iter().map(|line| line_text(line)).collect();
+            assert_eq!(joined, "ab");
+            let resumed: String = indented.iter().map(|line| line_text(line)).collect();
+            assert_eq!(resumed, "abc  x");
+            return;
         }
-        let joined: String = narrow.iter().map(|l| line_text(l)).collect();
-        assert_eq!(joined, "ab");
-        assert!(line_text(&indented[0]).starts_with("abc"));
+
+        let exe = std::env::current_exe().expect("test executable path");
+        let mut child = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("seg::tests::wrap_terminates_when_a_wide_glyph_cannot_fit_the_body")
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn bounded wrap regression subprocess");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().expect("poll wrap subprocess") {
+                assert!(status.success(), "wrap regression subprocess failed");
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                if let Err(error) = child.kill() {
+                    assert_eq!(
+                        error.kind(),
+                        std::io::ErrorKind::InvalidInput,
+                        "kill stuck wrap subprocess: {error}"
+                    );
+                }
+                child.wait().expect("reap stuck wrap subprocess");
+                panic!("wrap must terminate within five seconds");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// `clip_end` measures what it keeps the same way it measured the

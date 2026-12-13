@@ -209,7 +209,7 @@ impl Cell {
     /// Display width the cell occupies in its column.
     fn width(&self) -> usize {
         match self {
-            Cell::Text(s, _) => crate::seg::cells(s),
+            Cell::Text(s, _) => rendered_cells(s),
             Cell::Bar(_, w, _) => *w,
         }
     }
@@ -583,7 +583,7 @@ fn table_col_widths(t: &TableSection) -> Vec<usize> {
         .unwrap_or(0);
     let mut colw = vec![0usize; ncol];
     for (i, h) in t.header.iter().enumerate() {
-        colw[i] = colw[i].max(crate::seg::cells(h));
+        colw[i] = colw[i].max(rendered_cells(h));
     }
     for row in &t.rows {
         for (i, c) in row.iter().enumerate() {
@@ -593,12 +593,17 @@ fn table_col_widths(t: &TableSection) -> Vec<usize> {
     colw
 }
 
+/// Width of text after the render-boundary sanitizer replaces invisible or
+/// unsafe characters with visible replacement cells.
+fn rendered_cells(text: &str) -> usize {
+    crate::seg::cells(&crate::chrome_text::chrome_safe_text(text))
+}
+
 /// `text` padded to `width` display cells plus the one-space column separator.
-/// `{:<n$}` pads by `char` count, which under-pads a wide glyph (CJK, emoji)
-/// and over-pads a zero-width one, shifting every later column off the widths
-/// [`table_cols`] measured.
+/// Width and padding use the sanitized text that `seg()` will render, so a
+/// replaced invisible character cannot shift every later column.
 fn pad_cells(text: &str, width: usize) -> String {
-    let pad = width.saturating_sub(crate::seg::cells(text));
+    let pad = width.saturating_sub(rendered_cells(text));
     format!("{text}{} ", " ".repeat(pad))
 }
 
@@ -761,5 +766,29 @@ mod tests {
         assert_eq!(col_of(&row_cells(&mut surface, 0), "t"), 11);
         assert_eq!(col_of(&row_cells(&mut surface, 1), "X"), 11);
         assert_eq!(col_of(&row_cells(&mut surface, 2), "Y"), 11);
+    }
+
+    #[test]
+    fn table_columns_align_after_text_sanitization() {
+        let t = TableSection {
+            header: vec!["name".into(), "tail".into()],
+            rows: vec![vec![
+                Cell::Text("a\u{200b}b".into(), Tok::Slot(S::Text)),
+                Cell::Text("X".into(), Tok::Slot(S::Text)),
+            ]],
+            sel: None,
+        };
+        let w = 16;
+        let mut surface = Surface::new(w, 2);
+        let clip = Rect {
+            x: 0,
+            y: 0,
+            cols: w,
+            rows: 2,
+        };
+        draw_section(&mut surface, clip, 0, 0, w, &Section::Table(t));
+
+        assert_eq!(col_of(&row_cells(&mut surface, 0), "t"), 5);
+        assert_eq!(col_of(&row_cells(&mut surface, 1), "X"), 5);
     }
 }
