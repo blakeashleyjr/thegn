@@ -1387,9 +1387,27 @@ fn mark_worker_failed(db: &Db, run_id: i64, dispatch_id: i64, reason: &str) {
 /// row transition.  The caller is already on a blocking worker.
 pub(crate) fn on_pr_merged(cfg: &Config, repo_root: &Path, number: u64) {
     let Ok(db) = Db::open() else { return };
+    close_merged_run(cfg, &db, repo_root, number);
+}
+
+/// `on_pr_merged` against an open database. A run already in a terminal
+/// state (Stopped, NeedsHuman, Done) is left alone: its issue is not moved to
+/// Done and no needs-human transition is attempted, because the run is not
+/// being closed by this merge.
+fn close_merged_run(cfg: &Config, db: &Db, repo_root: &Path, number: u64) {
     let Ok(Some(run)) = db.find_autopilot_by_pr(&repo_root.to_string_lossy(), number) else {
         return;
     };
+    if run.state.is_terminal() {
+        tracing::debug!(
+            target: "thegn::autopilot",
+            run_id = run.id,
+            number,
+            state = run.state.as_str(),
+            "merged PR belongs to a finished autopilot run; leaving its tracker issue alone"
+        );
+        return;
+    }
     let policy = cfg.repo_autopilot(repo_root);
     if policy.done_on_merge {
         let tracker_cfg = tracker_config_for_account(cfg, repo_root, &run.key.account);
@@ -1401,7 +1419,7 @@ pub(crate) fn on_pr_merged(cfg: &Config, repo_root: &Path, number: u64) {
         );
         if !router.is_configured() {
             mark_needs_human(
-                &db,
+                db,
                 run.id,
                 run.state,
                 run.dispatch_id,
@@ -1417,7 +1435,7 @@ pub(crate) fn on_pr_merged(cfg: &Config, repo_root: &Path, number: u64) {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
                 mark_needs_human(
-                    &db,
+                    db,
                     run.id,
                     run.state,
                     run.dispatch_id,
@@ -1427,7 +1445,7 @@ pub(crate) fn on_pr_merged(cfg: &Config, repo_root: &Path, number: u64) {
             }
             Err(error) => {
                 mark_needs_human(
-                    &db,
+                    db,
                     run.id,
                     run.state,
                     run.dispatch_id,
@@ -1956,6 +1974,56 @@ mod tests {
             };
             assert_eq!(db.get_dispatch(id).unwrap().unwrap().status, expected);
         }
+    }
+
+    #[test]
+    fn merged_pr_of_a_stopped_run_leaves_tracker_and_dispatch_alone() {
+        use thegn_core::autopilot::AutopilotState;
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().expect("in-memory database");
+        let dispatch_id = dispatch(&db);
+        set_status(&db, dispatch_id, Status::Done);
+        let key = AutopilotIssueKey::new("linear", "work", "THE-956");
+        let run_id = match db
+            .claim_autopilot(&key, "/repo/956", 1, 1, 1)
+            .expect("claim autopilot run")
+        {
+            thegn_core::store::ClaimOutcome::Claimed(run) => run.id,
+            outcome => panic!("expected autopilot run claim, got {outcome:?}"),
+        };
+        assert!(
+            db.attach_autopilot_dispatch(run_id, dispatch_id, 2)
+                .unwrap()
+        );
+        assert!(
+            db.set_autopilot_pr(run_id, 956, "abc", "https://forge.invalid/pr/956", 3)
+                .unwrap()
+        );
+        assert!(
+            db.transition_autopilot(
+                run_id,
+                AutopilotState::Claimed,
+                AutopilotState::Stopped,
+                Some("stopped by user"),
+                None,
+                4,
+            )
+            .unwrap()
+        );
+        // done_on_merge with no tracker route: before the fix this reached
+        // mark_needs_human from Stopped, flipping the finished dispatch.
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.autopilot.done_on_merge = true;
+
+        super::close_merged_run(&cfg, &db, Path::new("/repo/956"), 956);
+
+        let run = db.get_autopilot_run(run_id).unwrap().unwrap();
+        assert_eq!(run.state, AutopilotState::Stopped);
+        assert_eq!(
+            db.get_dispatch(dispatch_id).unwrap().unwrap().status,
+            Status::Done,
+            "a stopped run's dispatch must not be moved to WaitingHuman by a merge"
+        );
     }
 
     #[test]

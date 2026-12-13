@@ -1208,8 +1208,11 @@ pub fn destroy_spare(
             }
             // Free any placement-engine slot the spare held (no-op otherwise).
             use thegn_core::store::PlacementStore;
-            if let Err(error) = db.tenancy_release(name, unix_now_secs()) {
-                tracing::warn!(target: "thegn::db", %error, spare = name, "failed to release destroyed spare tenancy");
+            match db.tenancy_release(name, unix_now_secs()) {
+                Ok(()) => crate::autoscale::note_capacity_freed(),
+                Err(error) => {
+                    tracing::warn!(target: "thegn::db", %error, spare = name, "failed to release destroyed spare tenancy");
+                }
             }
         }
         Err(error) => {

@@ -84,6 +84,15 @@ automatically eligible again when its cooldown expires. Budget/count ceilings
 - **THEN** the lane is cooled down, the next request provisions from the
   second lane, and after the cooldown expires the first lane is tried again
 
+#### Scenario: Failed registration leaves no host definition behind
+
+- **WHEN** a lane's create succeeds but recording the new host's capacity
+  fails
+- **THEN** the lane is cooled down, the host definition persisted for it is
+  removed again, and when the orphan reaper later destroys the unregistered
+  instance it also removes any host definition of that name, so no engine
+  host pointing at a destroyed instance stays in the host catalog
+
 ### Requirement: Only Managed hosts are ever destroyed
 
 thegn MUST NOT destroy or scale down a host it did not create: scale-down

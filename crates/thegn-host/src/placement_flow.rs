@@ -1027,7 +1027,9 @@ pub(crate) fn mark_active(worktree: &str) {
 pub(crate) fn release(worktree: &str) {
     if let Ok(db) = Db::open() {
         // best-effort: the sweep is the backstop
-        let _ = db.tenancy_release(worktree, unix_now());
+        if db.tenancy_release(worktree, unix_now()).is_ok() {
+            crate::autoscale::note_capacity_freed();
+        }
     }
 }
 
@@ -1038,6 +1040,7 @@ pub(crate) fn sweep_stale() {
         && n > 0
     {
         tracing::info!(target: "thegn::placement", swept = n, "released stale reservations");
+        crate::autoscale::note_capacity_freed();
     }
 }
 
