@@ -1750,7 +1750,7 @@ pub(crate) fn upload_agent_accounts(
                     continue;
                 }
                 let identity = upload.dest_root.rsplit('/').next().unwrap_or("unknown");
-                let Some(cleanup_timeout) = account_cleanup_timeout(deadline, written > 0) else {
+                let Some(cleanup_timeout) = account_cleanup_timeout(deadline, written_by_upload[upload_index] > 0) else {
                     let reason = error.to_string();
                     tracing::warn!(target: "thegn::startup", provider = %upload.provider_id, account = %identity, reason = %reason, "account home publish failed or outcome unknown");
                     failures.push(account_failure_line(&upload.provider_id, identity, &reason));
