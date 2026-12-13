@@ -1557,6 +1557,17 @@ pub(crate) fn serve_blocking(cfg: &Config, opts: ServeOpts) -> Result<()> {
     rt.block_on(run(cfg, None, Some(opts)))
 }
 
+fn validate_startup_socket_path(
+    socket_override: Option<&std::path::Path>,
+    daemon: &thegn_core::config::DaemonConfig,
+) -> Result<PathBuf> {
+    let socket = socket_override
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| socket_path(daemon));
+    thegn_svc::ipc::validate_control_socket_path(&socket)?;
+    Ok(socket)
+}
+
 fn daemon_runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(DAEMON_RUNTIME_WORKERS)
@@ -1571,6 +1582,9 @@ async fn run(
     socket_override: Option<PathBuf>,
     serve: Option<ServeOpts>,
 ) -> Result<()> {
+    // Reject an unservable endpoint before opening the daemon DB or touching
+    // the registry. In particular, `--socket` is a lossless PathBuf input.
+    validate_startup_socket_path(socket_override.as_deref(), &cfg.daemon)?;
     let shutdown_signal = crate::platform::register_shutdown_signal();
     // The daemon is its own process: it writes its OWN file (`thegn-daemon.log`,
     // via `Role::Daemon`) so it never shares one rotation state machine with the
@@ -2409,6 +2423,32 @@ fn daemon_busy(sessions: usize, schedule_or_producer_armed: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn startup_rejects_non_utf8_socket_override_before_registration() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/tmp/thegn-\xff.sock"));
+        let error = super::validate_startup_socket_path(
+            Some(path),
+            &thegn_core::config::DaemonConfig::default(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_rejects_relative_config_socket_before_pipe_name_derivation() {
+        let daemon = thegn_core::config::DaemonConfig {
+            socket: "relative-daemon.sock".into(),
+            ..thegn_core::config::DaemonConfig::default()
+        };
+        let error = super::validate_startup_socket_path(None, &daemon).unwrap_err();
+        assert!(error.to_string().contains("relative-daemon.sock"), "{error}");
+        assert!(error.to_string().contains("is relative"), "{error}");
+    }
+
     #[tokio::test]
     async fn assembled_router_normalizes_fallback_and_serves_browser_assets() {
         use axum::body::Body;

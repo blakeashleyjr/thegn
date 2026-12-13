@@ -134,11 +134,20 @@ change).
 #### Scenario: Relative or non-UTF-8 control socket paths are refused
 
 - **WHEN** the resolved control socket path (from `[daemon] socket`,
-  `--socket`, or `XDG_RUNTIME_DIR`) is relative or not valid UTF-8 and is not
-  an explicit `\\.\pipe\…` name
+  `--socket`, or `XDG_RUNTIME_DIR`) is relative or not valid UTF-8 and, on
+  Windows, is not an explicit `\\.\pipe\…` name
 - **THEN** daemon startup fails with an error naming the value, instead of
   hashing a cwd-dependent path to a shared pipe name or registering a lossy
   endpoint string that discovery cannot reach
+
+#### Scenario: Client verifies the connected pipe object's owner
+
+- **WHEN** a Windows control client opens a named pipe
+- **THEN** it checks the owner SID on that connected pipe handle and compares
+  it with its own SID before returning the stream; an unverifiable or
+  different owner fails with `PermissionDenied`
+- **AND** daemon pipe instances set the daemon SID as owner and use a
+  protected DACL limited to that owner and SYSTEM
 
 #### Scenario: Pipe names isolate state dirs
 
