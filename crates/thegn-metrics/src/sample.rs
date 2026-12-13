@@ -76,6 +76,13 @@ fn optional_system_info<T, E: std::fmt::Display>(
 /// each sysinfo collector plus the GPU probe and timing/caches for rates.
 pub struct StatsSampler {
     sys: System,
+    /// Process map for the targeted per-process refresh, kept apart from `sys`
+    /// so it can be rebuilt without losing CPU/memory state. sysinfo only
+    /// evicts dead PIDs that are in the refresh list, so a PID that leaves the
+    /// set (an untracked LSP, a replaced daemon) would otherwise stay forever.
+    proc_sys: System,
+    /// The PID set handed to the previous targeted refresh (sorted, deduplicated).
+    last_refreshed_pids: Vec<Pid>,
     #[cfg(not(target_os = "linux"))]
     nets: Networks,
     #[cfg(not(target_os = "linux"))]
@@ -107,6 +114,9 @@ pub struct StatsSampler {
     process_metrics_enabled: bool,
     /// Whether base widget/alert consumers need slow disk, thermal and GPU work.
     slow_metrics_enabled: bool,
+    /// Set on a false->true transition of `slow_metrics_enabled` so the next
+    /// sample refreshes the slow tier instead of serving pre-disable caches.
+    force_slow: bool,
     /// The pane-daemon's PID once the host resolves it (`None` = unknown).
     daemon_pid: Option<Pid>,
     /// Reused targeted-refresh PID set, sorted and deduplicated in place.
@@ -226,6 +236,9 @@ impl StatsSampler {
         let now = Instant::now();
         StatsSampler {
             sys,
+            proc_sys: System::new_with_specifics(RefreshKind::nothing())
+                .expect("initialize sysinfo process sampler"),
+            last_refreshed_pids: Vec::new(),
             #[cfg(not(target_os = "linux"))]
             nets: Networks::new_with_refreshed_list().expect("initialize sysinfo network sampler"),
             #[cfg(not(target_os = "linux"))]
@@ -255,6 +268,7 @@ impl StatsSampler {
             self_pid: Pid::from_u32(std::process::id()),
             process_metrics_enabled: true,
             slow_metrics_enabled: true,
+            force_slow: false,
             daemon_pid: None,
             pid_scratch: Vec::new(),
             proc_primed: false,
@@ -301,8 +315,44 @@ impl StatsSampler {
     }
 
     /// Enable slow base collectors only while a base-metrics consumer is armed.
+    /// Re-enabling forces the next sample to refresh the slow tier, so the
+    /// temperatures and disks cached before the disable are not served again.
     pub fn set_slow_metrics_enabled(&mut self, enabled: bool) {
+        if enabled && !self.slow_metrics_enabled {
+            self.force_slow = true;
+        }
         self.slow_metrics_enabled = enabled;
+    }
+
+    /// Whether this sample refreshes the slow tier. Consumes a pending forced
+    /// refresh; `tick` itself advances at the end of [`StatsSampler::sample`].
+    fn take_slow_tier(&mut self) -> bool {
+        let forced = std::mem::take(&mut self.force_slow);
+        self.slow_metrics_enabled && (forced || self.tick.is_multiple_of(SLOW_EVERY))
+    }
+
+    /// Drop process entries that left the refresh set. sysinfo 0.40 only
+    /// evicts dead processes that are part of the refresh list, so the map is
+    /// rebuilt whenever a previously refreshed PID is no longer requested. The
+    /// PID set only changes through the setters, which already re-prime CPU
+    /// deltas; re-priming here keeps that invariant explicit.
+    fn evict_unrequested_pids(&mut self) {
+        let shrank = self
+            .last_refreshed_pids
+            .iter()
+            .any(|pid| self.pid_scratch.binary_search(pid).is_err());
+        if shrank {
+            match System::new_with_specifics(RefreshKind::nothing()) {
+                Ok(fresh) => {
+                    self.proc_sys = fresh;
+                    self.proc_primed = false;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "could not rebuild sysinfo process sampler");
+                }
+            }
+        }
+        self.last_refreshed_pids.clone_from(&self.pid_scratch);
     }
 
     /// Point the sampler at the child processes registered as thegn's own
@@ -349,7 +399,7 @@ impl StatsSampler {
             ..StatsSnapshot::default()
         };
         let now = Instant::now();
-        let slow = self.slow_metrics_enabled && self.tick.is_multiple_of(SLOW_EVERY);
+        let slow = self.take_slow_tier();
 
         // --- CPU (every tick; needs a delta, so the first sample primes it) ---
         if slow {
@@ -598,7 +648,8 @@ impl StatsSampler {
                 self.daemon_pid,
                 &self.tracked,
             );
-            self.sys.refresh_processes_specifics(
+            self.evict_unrequested_pids();
+            self.proc_sys.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&self.pid_scratch),
                 true, // remove requested PIDs that exited since the last sample
                 // nothing() keeps tasks on; we never read them.
@@ -607,14 +658,14 @@ impl StatsSampler {
                     .with_memory()
                     .without_tasks(),
             );
-            if let Some(p) = self.sys.process(self.self_pid) {
+            if let Some(p) = self.proc_sys.process(self.self_pid) {
                 snap.self_rss_bytes = Some(p.memory());
                 if self.proc_primed {
                     snap.self_cpu_pct = Some(p.cpu_usage());
                 }
             }
             if let Some(d) = self.daemon_pid
-                && let Some(p) = self.sys.process(d)
+                && let Some(p) = self.proc_sys.process(d)
             {
                 snap.daemon_rss_bytes = Some(p.memory());
                 if self.proc_primed {
@@ -625,7 +676,7 @@ impl StatsSampler {
             // longer find is simply gone — a registration is a hint, and a
             // handle can outlive a crashed process, so trusting the list over
             // the OS would invent memory that is not there.
-            snap.children = roll_up_children(&self.sys, &self.tracked, self.proc_primed);
+            snap.children = roll_up_children(&self.proc_sys, &self.tracked, self.proc_primed);
             self.proc_primed = true;
         }
 
@@ -718,12 +769,14 @@ fn roll_up_children(sys: &System, tracked: &[TrackedSpec], primed: bool) -> Vec<
             continue;
         };
         let rss = p.memory();
-        let cpu = if primed { p.cpu_usage() } else { 0.0 };
+        // Unprimed CPU is absent, not zero: the first sample after a set change
+        // has no delta, and a made-up 0 would read as an idle group.
+        let cpu = primed.then(|| p.cpu_usage());
         match out.iter_mut().find(|g| g.group == t.group) {
             Some(g) => {
                 g.count += 1;
                 g.rss_bytes = g.rss_bytes.saturating_add(rss);
-                g.cpu_pct += cpu;
+                g.cpu_pct = g.cpu_pct.zip(cpu).map(|(sum, c)| sum + c);
             }
             None => out.push(ChildGroup {
                 group: t.group.clone(),
@@ -974,7 +1027,7 @@ mod tests {
                 .filter(|target| target == std::path::Path::new(&stat_path))
                 .count()
         };
-        let process_was_cached = sampler.sys.process(Pid::from_u32(pid)).is_some();
+        let process_was_cached = sampler.proc_sys.process(Pid::from_u32(pid)).is_some();
         let cached_fd_count = cached_fds();
 
         child.0.kill().expect("kill tracked process");
@@ -1008,7 +1061,7 @@ mod tests {
             "the sampler must preserve the host's tracked-process mirror"
         );
         assert!(
-            sampler.sys.process(Pid::from_u32(pid)).is_none(),
+            sampler.proc_sys.process(Pid::from_u32(pid)).is_none(),
             "sysinfo must drop the exited process entry"
         );
         assert_eq!(cached_fds(), 0, "the cached /proc stat fd must be closed");
@@ -1066,11 +1119,133 @@ mod tests {
         helper.join().unwrap();
 
         assert!(
-            sampler.sys.processes().len() <= pids.len(),
+            sampler.proc_sys.processes().len() <= pids.len(),
             "tracked refresh retained tasks or unrelated processes: {} entries for {} PIDs",
-            sampler.sys.processes().len(),
+            sampler.proc_sys.processes().len(),
             pids.len()
         );
+    }
+
+    #[test]
+    fn reenabling_slow_metrics_forces_a_slow_refresh_off_cadence() {
+        let mut sampler = StatsSampler::new(std::env::temp_dir());
+        sampler.tick = 6;
+        sampler.set_slow_metrics_enabled(false);
+        assert!(!sampler.take_slow_tier(), "disabled never refreshes");
+        sampler.tick = 7;
+        sampler.set_slow_metrics_enabled(true);
+
+        assert!(
+            sampler.take_slow_tier(),
+            "the first sample after re-enable must refresh, not serve pre-disable caches"
+        );
+        sampler.tick = 8;
+        assert!(
+            !sampler.take_slow_tier(),
+            "the forced refresh is one-shot; cadence resumes"
+        );
+        sampler.tick = 10;
+        assert!(sampler.take_slow_tier());
+    }
+
+    #[test]
+    fn redundant_slow_enable_does_not_force_a_refresh() {
+        let mut sampler = StatsSampler::new(std::env::temp_dir());
+        sampler.tick = 7;
+        sampler.set_slow_metrics_enabled(true);
+        assert!(!sampler.take_slow_tier());
+    }
+
+    #[test]
+    fn pid_dropped_from_tracked_set_is_evicted_from_the_process_map() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let child = ChildGuard(
+            std::process::Command::new("sh")
+                .args(["-c", "exec sleep 30"])
+                .spawn()
+                .expect("spawn tracked process"),
+        );
+        let pid = Pid::from_u32(child.0.id());
+        let mut sampler = StatsSampler::new(std::env::temp_dir());
+        sampler.set_tracked(vec![spec(pid.as_u32(), "lsp")]);
+        sampler.sample();
+        assert!(sampler.proc_sys.process(pid).is_some());
+
+        // Still alive, but no longer tracked: sysinfo will not evict it on its own.
+        sampler.set_tracked(Vec::new());
+        sampler.sample();
+
+        assert!(
+            sampler.proc_sys.process(pid).is_none(),
+            "an untracked live PID must not stay in the process map"
+        );
+        assert!(sampler.proc_sys.process(sampler.self_pid).is_some());
+        drop(child);
+    }
+
+    #[test]
+    fn replaced_daemon_pid_is_evicted_from_the_process_map() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let old = ChildGuard(
+            std::process::Command::new("sh")
+                .args(["-c", "exec sleep 30"])
+                .spawn()
+                .expect("spawn old daemon stand-in"),
+        );
+        let old_pid = Pid::from_u32(old.0.id());
+        let mut sampler = StatsSampler::new(std::env::temp_dir());
+        sampler.set_daemon_pid(Some(old_pid.as_u32()));
+        sampler.sample();
+        assert!(sampler.proc_sys.process(old_pid).is_some());
+
+        sampler.set_daemon_pid(None);
+        sampler.sample();
+
+        assert!(sampler.proc_sys.process(old_pid).is_none());
+        drop(old);
+    }
+
+    #[test]
+    fn unprimed_child_group_cpu_is_absent_not_zero() {
+        let me = Pid::from_u32(std::process::id());
+        let mut sys = System::new_with_specifics(RefreshKind::nothing()).unwrap();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[me]),
+            true,
+            ProcessRefreshKind::nothing().with_cpu().with_memory(),
+        );
+        let tracked = [spec(me.as_u32(), "lsp"), spec(me.as_u32(), "lsp")];
+
+        let unprimed = roll_up_children(&sys, &tracked, false);
+        assert_eq!(unprimed.len(), 1);
+        assert_eq!(
+            unprimed[0].cpu_pct, None,
+            "no delta yet must read as absent"
+        );
+
+        let primed = roll_up_children(&sys, &tracked, true);
+        assert!(primed[0].cpu_pct.is_some());
+    }
+
+    #[test]
+    fn children_cpu_total_is_absent_until_every_group_is_primed() {
+        let group = |cpu| ChildGroup {
+            group: "lsp".into(),
+            count: 1,
+            rss_bytes: 1,
+            cpu_pct: cpu,
+        };
+        let mut snap = StatsSnapshot {
+            children: vec![group(Some(1.5)), group(Some(2.0))],
+            ..StatsSnapshot::default()
+        };
+        assert_eq!(snap.children_cpu_pct(), Some(3.5));
+        snap.children = vec![group(Some(1.5)), group(None)];
+        assert_eq!(snap.children_cpu_pct(), None);
     }
 
     #[test]

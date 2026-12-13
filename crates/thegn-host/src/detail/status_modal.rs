@@ -416,7 +416,7 @@ fn child_rows(
             g.group.clone(),
             g.count.to_string(),
             g.rss_bytes,
-            Some(g.cpu_pct),
+            g.cpu_pct,
             Tok::Slot(S::Text),
         ));
     }
@@ -910,7 +910,7 @@ fn build_sections(model: &FrameModel, ctx: &super::StatusCtx) -> Vec<Section> {
 
 #[cfg(test)]
 mod tests {
-    use super::{loop_cells, plugin_rows_table, plugin_sections, tail_cell, tail_only};
+    use super::{child_rows, loop_cells, plugin_rows_table, plugin_sections, tail_cell, tail_only};
     use crate::chrome::S;
     use crate::perf::PerfSnapshot;
     use crate::plugin_stats::{PluginCounters, Totals};
@@ -918,6 +918,34 @@ mod tests {
     use crate::seg::Tok;
     use std::collections::BTreeMap;
     use thegn_core::theme::Hue;
+
+    #[test]
+    fn unprimed_child_group_cpu_renders_a_dash_not_zero() {
+        let group = |name: &str, cpu| thegn_metrics::ChildGroup {
+            group: name.into(),
+            count: 2,
+            rss_bytes: 1024,
+            cpu_pct: cpu,
+        };
+        let table = child_rows(
+            4096,
+            None,
+            &[group("lsp", None), group("plugin", Some(3.0))],
+        );
+        let cpu_of = |label: &str| {
+            let row = table
+                .rows
+                .iter()
+                .find(|row| matches!(&row[0], Cell::Text(text, _) if text == label))
+                .unwrap();
+            match &row[3] {
+                Cell::Text(text, _) => text.clone(),
+                _ => panic!("cpu cell is not text"),
+            }
+        };
+        assert_eq!(cpu_of("lsp"), "—");
+        assert_eq!(cpu_of("plugin"), "3%");
+    }
 
     #[test]
     fn tail_cell_uses_the_count_not_a_zero_percentile() {
