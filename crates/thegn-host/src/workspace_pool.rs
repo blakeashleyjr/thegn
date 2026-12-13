@@ -141,9 +141,21 @@ impl WorkspacePool {
 
     /// Drop persisted worktree groups for a removed workspace from every
     /// parked session so a later warm switch cannot save them again.
-    pub(crate) fn retain_groups_for_removed_workspace(&mut self, slug: &str) -> Vec<String> {
+    ///
+    /// The pruned groups' live panes are dropped from the global table too
+    /// (the active session does the same in `remove_workspace_in_memory`):
+    /// once their group is gone they are absent from `parked_pane_ids`, so an
+    /// in-process PTY left behind would keep its fd, reader thread and child
+    /// alive until quit. Daemon sessions are detached here and killed by the
+    /// caller through the returned session ids.
+    pub(crate) fn retain_groups_for_removed_workspace(
+        &mut self,
+        slug: &str,
+        panes: &mut Panes,
+    ) -> Vec<String> {
         let prefix = format!("{slug}/");
         let mut orphaned_sids = Vec::new();
+        let mut orphaned_panes = Vec::new();
         for (_, rw) in &mut self.parked {
             let active_name = rw.worktrees.get(rw.active).map(|group| group.name.clone());
             rw.worktrees.retain(|group| {
@@ -156,12 +168,19 @@ impl WorkspacePool {
                             .filter(|provider| provider.provider == "daemon")
                             .map(|provider| provider.session.clone())
                     }));
+                    orphaned_panes.extend(group.tabs.iter().flat_map(|tab| tab.center.pane_ids()));
                 }
                 keep
             });
             rw.active = active_name
                 .and_then(|name| rw.worktrees.iter().position(|group| group.name == name))
                 .unwrap_or_else(|| rw.active.min(rw.worktrees.len().saturating_sub(1)));
+            // The fallback index can land on a terminal; a parked workspace
+            // must resume on one of its worktrees (see `stash`).
+            rw.active = rw.landing_index();
+        }
+        for id in orphaned_panes {
+            panes.detach_pane(id);
         }
         self.parked.retain(|(_, rw)| !rw.worktrees.is_empty());
         orphaned_sids
@@ -263,6 +282,11 @@ impl WorkspacePool {
         } else if tab_closed {
             let group = &mut rw.worktrees[gi];
             group.tabs.remove(ti);
+            // `active_tab` is an index into the vec just shortened: a tab
+            // removed before it shifts the focused tab down one.
+            if ti < group.active_tab {
+                group.active_tab -= 1;
+            }
             group.active_tab = group.active_tab.min(group.tabs.len().saturating_sub(1));
         } else {
             let tab = &mut rw.worktrees[gi].tabs[ti];
@@ -312,6 +336,14 @@ impl WorkspacePool {
         if self.limit == Some(0) {
             for id in rw.pane_ids() {
                 panes.detach_pane(id);
+            }
+            // A live reload can lower the cap to 0 while entries are parked:
+            // "the next park trims down to the new cap" applies here too, or
+            // those workspaces' panes would stay resident forever.
+            while let Some((_, evicted)) = self.parked.pop_front() {
+                for id in evicted.pane_ids() {
+                    panes.detach_pane(id);
+                }
             }
             return;
         }
@@ -447,7 +479,7 @@ mod tests {
             &mut p,
         );
 
-        let orphaned_sids = pool.retain_groups_for_removed_workspace("lib");
+        let orphaned_sids = pool.retain_groups_for_removed_workspace("lib", &mut p);
 
         let names: Vec<_> = pool
             .resident_groups()
@@ -455,6 +487,120 @@ mod tests {
             .collect();
         assert_eq!(names, ["app/home", "terminals/ops"]);
         assert!(orphaned_sids.is_empty());
+    }
+
+    #[test]
+    fn removed_workspace_groups_drop_their_parked_panes() {
+        let mut pool = WorkspacePool::default();
+        let mut p = panes();
+        p.insert_test_pane(40);
+        p.insert_test_pane(41);
+        pool.stash(
+            "repo".into(),
+            ResidentWorkspace {
+                worktrees: vec![
+                    group("lib/home", GroupKind::Home, 40),
+                    group("app/home", GroupKind::Home, 41),
+                ],
+                active: 0,
+            },
+            &mut p,
+        );
+
+        pool.retain_groups_for_removed_workspace("lib", &mut p);
+
+        assert!(
+            !p.table.contains_key(&40),
+            "a pruned group's pane must not stay live and unreachable"
+        );
+        assert!(p.table.contains_key(&41));
+        assert_eq!(pool.parked_pane_ids(), [41]);
+    }
+
+    #[test]
+    fn removed_active_workspace_group_never_lands_on_a_terminal() {
+        let mut pool = WorkspacePool::default();
+        let mut p = panes();
+        pool.stash(
+            "repo".into(),
+            ResidentWorkspace {
+                worktrees: vec![
+                    group("app/home", GroupKind::Home, 40),
+                    group("lib/home", GroupKind::Home, 41),
+                    group("ops", GroupKind::Terminal, 42),
+                ],
+                active: 1,
+            },
+            &mut p,
+        );
+
+        pool.retain_groups_for_removed_workspace("lib", &mut p);
+
+        let rw = pool.take("repo").expect("still parked");
+        assert_eq!(rw.worktrees[rw.active].name, "app/home");
+    }
+
+    #[test]
+    fn exited_parked_terminal_tab_before_the_active_tab_keeps_focus() {
+        let mut pool = WorkspacePool::default();
+        let mut p = panes();
+        let mut term = group("prod", GroupKind::Terminal, 41);
+        for id in [42, 43, 44] {
+            let mut tab = term.tabs[0].clone();
+            tab.center = CenterTree::Leaf(id);
+            tab.focused_pane = id;
+            term.tabs.push(tab);
+        }
+        term.active_tab = 2;
+        pool.stash(
+            "repo".into(),
+            ResidentWorkspace {
+                worktrees: vec![group("home", GroupKind::Home, 40), term],
+                active: 0,
+            },
+            &mut p,
+        );
+
+        let exit = pool.detach_exited_terminal_pane(41).expect("parked owner");
+        assert!(exit.tab_closed && !exit.group_closed);
+
+        let rw = pool.take("repo").expect("still parked");
+        let term = &rw.worktrees[1];
+        assert_eq!(
+            term.tabs[term.active_tab].center.pane_ids(),
+            [43],
+            "focus must stay on the tab the user left, not its neighbour"
+        );
+    }
+
+    #[test]
+    fn lowering_the_limit_to_zero_reaps_already_parked_workspaces() {
+        let mut pool = WorkspacePool::default();
+        let mut p = panes();
+        p.insert_test_pane(40);
+        p.insert_test_pane(41);
+        pool.set_limit(3);
+        pool.stash(
+            "a".into(),
+            ResidentWorkspace {
+                worktrees: vec![group("a/home", GroupKind::Home, 40)],
+                active: 0,
+            },
+            &mut p,
+        );
+        pool.set_limit(0);
+        pool.stash(
+            "b".into(),
+            ResidentWorkspace {
+                worktrees: vec![group("b/home", GroupKind::Home, 41)],
+                active: 0,
+            },
+            &mut p,
+        );
+
+        assert!(!pool.contains("a"), "the next park trims to the new cap");
+        assert!(!p.table.contains_key(&40));
+        assert!(!p.table.contains_key(&41));
     }
 
     #[test]

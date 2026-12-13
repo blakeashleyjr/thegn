@@ -9482,7 +9482,7 @@ async fn event_loop<T: Terminal>(
                             Some(waker.clone()),
                         );
                         let orphaned_sids =
-                            workspace_pool.retain_groups_for_removed_workspace(&slug);
+                            workspace_pool.retain_groups_for_removed_workspace(&slug, &mut panes);
                         crate::handlers::daemon_lifecycle::kill_orphaned_daemon_sessions(
                             current_config.daemon.clone(),
                             orphaned_sids,
@@ -23377,8 +23377,8 @@ async fn event_loop<T: Terminal>(
                                     Some(waker.clone()),
                                 );
                                 if !model.status.contains("failed to start") {
-                                    let orphaned_sids =
-                                        workspace_pool.retain_groups_for_removed_workspace(&slug);
+                                    let orphaned_sids = workspace_pool
+                                        .retain_groups_for_removed_workspace(&slug, &mut panes);
                                     crate::handlers::daemon_lifecycle::kill_orphaned_daemon_sessions(
                                         current_config.daemon.clone(),
                                         orphaned_sids,
@@ -31040,7 +31040,7 @@ async fn event_loop<T: Terminal>(
                                         );
                                     if !model.status.contains("failed to start") {
                                         let orphaned_sids = workspace_pool
-                                            .retain_groups_for_removed_workspace(&slug);
+                                            .retain_groups_for_removed_workspace(&slug, &mut panes);
                                         crate::handlers::daemon_lifecycle::kill_orphaned_daemon_sessions(
                                             current_config.daemon.clone(),
                                             orphaned_sids,

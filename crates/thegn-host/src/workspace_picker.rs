@@ -709,6 +709,14 @@ impl WorkspacePicker {
         cfg: thegn_core::config::Config,
         waker: TerminalWaker,
     ) {
+        // The create offer resolves bare names under `projects_dir`; a live
+        // reload of `workspaces_dir` must retarget it, or the offer keeps
+        // creating repos in the old directory until the picker is reopened.
+        if cfg.workspaces_dir != self.projects_dir {
+            self.projects_dir.clone_from(&cfg.workspaces_dir);
+            self.request_offer_lookup();
+            self.clamp_selection_and_scroll();
+        }
         if self.discovery_config_changed(&cfg) {
             self.spawn_discovery(cfg, waker);
         }
@@ -2775,6 +2783,39 @@ mod tests {
             p.live_workers.load(Ordering::SeqCst),
             MAX_LIVE_DISCOVERY_WORKERS - 1
         );
+    }
+
+    #[test]
+    fn config_reload_retargets_the_create_offer_at_the_new_projects_dir() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let old_dir = tempfile::tempdir().expect("old projects dir");
+        let new_dir = tempfile::tempdir().expect("new projects dir");
+        let mut p = picker(&["/r/a"]);
+        p.set_projects_dir(old_dir.path().to_string_lossy().into_owned());
+        type_str(&mut p, "fresh-project");
+        cache_offer(&mut p);
+        let (_, stale) = p.create_offer().expect("offer under the old dir");
+        assert!(stale.starts_with(&*old_dir.path().to_string_lossy()));
+
+        let cfg = thegn_core::config::Config {
+            repo_roots: p.scan_roots.clone(),
+            repo_scan_depth: p.scan_depth,
+            workspaces_dir: new_dir.path().to_string_lossy().into_owned(),
+            ..thegn_core::config::Config::default()
+        };
+        p.config_reloaded(cfg, waker);
+
+        assert_eq!(p.projects_dir, new_dir.path().to_string_lossy());
+        assert!(
+            p.create_offer().is_none(),
+            "the old-dir offer must not survive a projects_dir reload"
+        );
+        cache_offer(&mut p);
+        let (_, fresh) = p.create_offer().expect("offer under the new dir");
+        assert!(fresh.starts_with(&*new_dir.path().to_string_lossy()));
     }
 
     #[test]
