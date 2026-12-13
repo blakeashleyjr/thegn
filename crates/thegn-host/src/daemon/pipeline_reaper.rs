@@ -87,11 +87,23 @@ async fn reap_loop(svc: Arc<DaemonService>) {
             let fresh_live = move || -> Option<Vec<String>> {
                 Some(fresh.sessions.blocking_lock().keys().cloned().collect())
             };
-            let in_flight = spawning_relaunches.lock().ok().map(|ids| ids.clone());
-            reap_pass_with_in_flight(&db, &live_ids, &in_flight.unwrap_or_default(), &fresh_live)
+            let in_flight = in_flight_relaunches(&spawning_relaunches);
+            reap_pass_with_in_flight(&db, &live_ids, &in_flight, &fresh_live)
         })
         .await;
     }
+}
+
+/// Snapshot the in-process relaunch guard set. A poisoned mutex still holds
+/// the ids of relaunches in progress (a panicking holder does not clear them),
+/// so recover the data like the other daemon locks: reading it as empty would
+/// leave a slow relaunch protected only by the status-age check.
+fn in_flight_relaunches(
+    ids: &std::sync::Mutex<std::collections::HashSet<i64>>,
+) -> std::collections::HashSet<i64> {
+    ids.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 fn reap_pass_with_in_flight(
@@ -326,6 +338,21 @@ mod tests {
     use thegn_core::issue::NewDispatch;
     use thegn_core::pipeline_gate_attest::{GateAttestation, GateOutcome, GateRunner};
     use thegn_core::store::NotificationStore;
+
+    #[test]
+    fn in_flight_relaunches_survive_a_poisoned_guard_mutex() {
+        let ids = std::sync::Arc::new(Mutex::new(std::collections::HashSet::from([7_i64])));
+        let poisoner = ids.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.lock().unwrap();
+            panic!("poison the relaunch guard set");
+        })
+        .join();
+        assert!(ids.is_poisoned());
+        // The relaunch of row 7 is still in progress: the stale-spawning pass
+        // must keep skipping it rather than read the set as empty.
+        assert!(in_flight_relaunches(&ids).contains(&7));
+    }
 
     #[expect(
         clippy::disallowed_methods,

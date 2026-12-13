@@ -270,9 +270,17 @@ fn spawn_status_writer(state_dir: PathBuf) -> (Sender<Arc<Vec<PluginCounters>>>,
     let (tx, rx) = mpsc::channel::<Arc<Vec<PluginCounters>>>();
     let handle = thegn_core::thread_name::spawn_named("thegn-plugstat", move || {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
-        while let Ok(mut rows) = rx.recv() {
-            while let Ok(newer) = rx.try_recv() {
-                rows = newer;
+        let mut rows = Arc::new(Vec::new());
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok(newer) => {
+                    rows = newer;
+                    while let Ok(newer) = rx.try_recv() {
+                        rows = newer;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
             if let Err(error) = write_status_file(
                 &state_dir,
@@ -296,6 +304,8 @@ fn write_status_file(
     let snapshot = thegn_core::plugin_status::PluginStatusSnapshot {
         schema: thegn_core::plugin_status::STATUS_SCHEMA,
         pid,
+        pid_start: crate::platform::proxy_process_start_time(pid),
+        pid_boot_id: crate::platform::process_boot_id(),
         published_at_ms: now_ms,
         rows: rows.iter().map(Into::into).collect(),
     };
@@ -562,6 +572,19 @@ mod tests {
         assert_eq!(decoded.pid, 8);
         assert_eq!(decoded.published_at_ms, 20);
         assert_eq!(decoded.rows, vec![PluginStatusRow::from(&second)]);
+
+        // The writer records its own start identity so the daemon can tell a
+        // recycled pid from the publishing UI.
+        let own = std::process::id();
+        write_status_file(dir.path(), &[], own, 30).expect("write own snapshot");
+        let bytes =
+            std::fs::read(dir.path().join("run").join(STATUS_FILE)).expect("status snapshot file");
+        let decoded = decode(&bytes).expect("decode status snapshot");
+        assert_eq!(
+            decoded.pid_start,
+            crate::platform::proxy_process_start_time(own)
+        );
+        assert_eq!(decoded.pid_boot_id, crate::platform::process_boot_id());
     }
 
     #[test]
