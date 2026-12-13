@@ -1070,6 +1070,15 @@ mod tests {
         assert_eq!(labels, ["wt", "pane", "+2 more"]);
     }
 
+    #[test]
+    fn help_documents_the_complete_row_trim_order() {
+        let help = include_str!("../../../docs/help/system-monitor.md");
+        let processes = help.find("processes are trimmed first").unwrap();
+        let jobs = help.find("gate/agent job rows").unwrap();
+        let panes = help[jobs..].find("then panes").unwrap() + jobs;
+        assert!(processes < jobs && jobs < panes);
+    }
+
     fn scope(kind: Option<ScopeKind>, slug: Option<&str>, cpu: f32, rss: u64) -> ScopeUsage {
         ScopeUsage {
             kind,
