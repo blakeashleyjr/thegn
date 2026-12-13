@@ -657,6 +657,40 @@ fn openvpn_plan_mounts_config_and_creds() {
     assert!(plan.mounts.iter().any(|(h, _)| h == "/home/me/dev.ovpn"));
 }
 
+/// Regression (THE-3470): `-v host:dest:ro` is colon-delimited, so a config
+/// path containing ':' must be refused at plan time rather than handed to the
+/// runtime as a mis-split mount spec.
+#[test]
+fn bind_mount_sources_with_colons_are_refused_at_plan_time() {
+    let mut c = VpnConfig {
+        provider: VpnProviderKind::Openvpn,
+        ..VpnConfig::default()
+    };
+    c.openvpn.config_path = "/home/u/vpn:dev.conf".into();
+    let error = for_provider(&spec(c))
+        .sidecar_plan("c-tgvpn")
+        .expect_err("a ':' in the openvpn source must be refused");
+    assert!(format!("{error:#}").contains("contains ':'"), "{error:#}");
+
+    let mut c = VpnConfig {
+        provider: VpnProviderKind::Wireguard,
+        ..VpnConfig::default()
+    };
+    c.wireguard.config_path = "/etc/wire:guard/dev.conf".into();
+    assert!(for_provider(&spec(c)).sidecar_plan("c-tgvpn").is_err());
+    assert!(validate_bind_source("/etc/wireguard/dev.conf", "x").is_ok());
+}
+
+/// Regression (THE-3470): `a/` and `a/.` normalise to the single component
+/// `a` but are used verbatim in record names and argv, so they are refused.
+#[test]
+fn container_names_must_be_a_single_literal_component() {
+    for bad in ["a/", "a/.", "a//", "./a", "a\0b", "", ".", ".."] {
+        assert!(validate_container_name(bad).is_err(), "{bad:?} accepted");
+    }
+    assert!(validate_container_name("c-tgvpn").is_ok());
+}
+
 #[test]
 fn netbird_plan_passes_setup_key_and_mgmt_url() {
     let mut c = VpnConfig {
@@ -1147,8 +1181,7 @@ fn bounded_runner_timeout_kills_descendant() {
         .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     loop {
-        // SAFETY: signal 0 only checks whether the recorded process still exists.
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        let alive = process_alive(pid);
         if !alive || std::time::Instant::now() >= deadline {
             assert!(
                 !alive,
@@ -1158,6 +1191,38 @@ fn bounded_runner_timeout_kills_descendant() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Whether `pid` is a live (not yet exited) process. A SIGKILLed descendant
+/// is reparented to PID 1; when PID 1 is not a reaping init (as in some
+/// containers) it lingers as a zombie that `kill(pid, 0)` still reports, so
+/// a zombie counts as dead where `/proc` exposes the process state.
+fn process_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks whether the recorded process still exists.
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => !stat_is_zombie(&stat),
+        Err(_) => true,
+    }
+}
+
+/// Parse the state field of a `/proc/<pid>/stat` line: the first field after
+/// the parenthesised command name (which may itself contain ')' or spaces).
+fn stat_is_zombie(stat: &str) -> bool {
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .is_some_and(|state| state == "Z")
+}
+
+#[test]
+fn zombie_descendants_count_as_dead() {
+    assert!(stat_is_zombie("4242 (sleep) Z 1 4242 4242 0 -1"));
+    assert!(stat_is_zombie("4242 (odd) name) Z 1 4242"));
+    assert!(!stat_is_zombie("4242 (sleep) S 1 4242 4242 0 -1"));
+    assert!(!stat_is_zombie("garbage"));
+    assert!(process_alive(std::process::id() as i32));
 }
 
 // The tests below carry no `#[cfg]` (vpn/tests.rs is cfg-ratcheted): each

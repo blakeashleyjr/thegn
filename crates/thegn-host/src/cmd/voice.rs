@@ -397,14 +397,22 @@ fn pull(name: &str, yes: bool) -> Result<PathBuf> {
     if !yes && !prompt("Download? Type yes to continue", "no")?.eq_ignore_ascii_case("yes") {
         bail!("model download cancelled");
     }
-    let cancel = AtomicBool::new(false);
+    // Ctrl-C stops the download and the SHA-256 pass only while this guard
+    // lives; dropping it restores the previous SIGINT disposition, so later
+    // prompts (e.g. in `voice setup`) are interruptible again.
+    let interrupt = crate::platform::InterruptGuard::install();
     let mut last = std::time::Instant::now();
-    let path = models::pull(&models::store_dir(), artifact, &cancel, |done, total| {
-        if last.elapsed() >= std::time::Duration::from_millis(250) || done == total {
-            eprint!("\rDownloading: {done}/{total} bytes");
-            last = std::time::Instant::now();
-        }
-    })
+    let path = models::pull(
+        &models::store_dir(),
+        artifact,
+        interrupt.flag(),
+        |done, total| {
+            if last.elapsed() >= std::time::Duration::from_millis(250) || done == total {
+                eprint!("\rDownloading: {done}/{total} bytes");
+                last = std::time::Instant::now();
+            }
+        },
+    )
     .context("model download failed; run voice model pull again to retry")?;
     eprintln!("\nInstalled {}", path.display());
     Ok(path)
