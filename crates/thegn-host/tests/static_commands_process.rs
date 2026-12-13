@@ -670,10 +670,7 @@ fn doctor_json_schema() {
         assert!(report[key].is_object(), "{key} must be an object");
     }
     // One row per SSH host, SSH env and remote sandbox placement.
-    assert!(
-        report["ssh_persistence"].is_array(),
-        "ssh_persistence must be an array"
-    );
+    assert!(report["ssh_persistence"].is_array(), "ssh_persistence must be an array");
     assert!(report["update"].is_null() || report["update"].is_object());
     assert!(report["probe"].is_null() || report["probe"].is_object());
     assert!(report["replay"]["enabled"].is_boolean());
@@ -688,10 +685,7 @@ fn doctor_json_schema() {
         for key in ["color", "glyphs"] {
             assert!(caps[key].is_string(), "{key} must be a string");
         }
-        assert!(
-            caps["undercurl"].is_boolean(),
-            "undercurl must be a boolean"
-        );
+        assert!(caps["undercurl"].is_boolean(), "undercurl must be a boolean");
     }
     assert!(report["agents"].as_array().unwrap().iter().all(|row| {
         row["name"].is_string()
