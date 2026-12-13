@@ -337,25 +337,33 @@ where the runner cannot terminate the whole process tree.
 - **THEN** the command is refused before spawn and reports that bounded process-tree
   termination is unavailable
 
-### Requirement: Sync projection re-pulls never discard unpushed local edits
+### Requirement: Sync projection refuses unsafe re-pulls
 
-A `sync` projection that pulls into an existing working copy in place (with
-`--delete` mirroring) SHALL first push the local working copy to the remote
-without deleting remote files and without overwriting remote files that are
-newer. If that push fails, the mount SHALL fail before the in-place pull runs,
-leaving the local working copy untouched.
+A `sync` projection SHALL stage its initial pull before replacing the empty
+local working copy. It SHALL refuse to pull into a working copy that already
+exists, including a claimed working copy, because it has no durable baseline to
+distinguish unchanged cached files from local edits and cannot exclude writes
+from an already-open pane during a transfer. The refusal SHALL list the local
+paths found and SHALL leave the local and remote trees untouched.
 
-#### Scenario: Mount runs again before local edits were pushed
+#### Scenario: A cached file was deleted remotely
 
-- **WHEN** a sync projection is mounted again after local edits that no refresh
-  or close pushed (for example after a crash or restart)
-- **THEN** those edits are pushed before the pull, and the working copy still
-  holds them afterwards
+- **WHEN** a file remains in the local cache after it was deleted remotely and
+  the projection is mounted again
+- **THEN** the mount reports the cached path and neither pushes the cache nor
+  pulls into the working copy
 
-#### Scenario: The pre-pull push fails
+#### Scenario: A local edit might be skipped by rsync
 
-- **WHEN** the push that precedes an in-place re-pull fails
-- **THEN** the mount reports the failure and no pull modifies the working copy
+- **WHEN** a local edit is present in an existing working copy, including one
+  that `rsync --update` could skip because the remote mtime is newer
+- **THEN** the mount reports the edited path without pushing or pulling
+
+#### Scenario: A pane writes while a re-pull would run
+
+- **WHEN** a pane can still write to an existing working copy
+- **THEN** the mount refuses before starting a transfer, so the write cannot be
+  overwritten by a re-pull
 
 ### Requirement: Sandboxing is per-worktree
 
