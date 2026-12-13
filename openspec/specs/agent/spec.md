@@ -828,6 +828,9 @@ tracker reports the matching account's reset time; later automatic selections
 SHALL skip that backend while the cooldown is active. A tracked run SHALL record the backend
 that ultimately ran in its dispatch history, and the pipeline board SHALL show
 that recorded backend for the dispatch row.
+`thegn agent backends` SHALL report an active cooldown's reset time in
+preference to usage-window resets; otherwise it SHALL report the earliest
+future reset among matching provider usage windows and omit expired resets.
 
 #### Scenario: Existing single-backend entry remains valid
 
@@ -867,6 +870,13 @@ that recorded backend for the dispatch row.
   reports a future reset for that backend's account
 - THEN later automatic runs skip that backend until the reset time, while a
   named `--backend` pin can still select it
+
+#### Scenario: Backend status ignores expired usage resets
+
+- WHEN matching provider usage windows include both expired and future resets
+- THEN `thegn agent backends` reports the earliest future usage reset
+- AND when an active cooldown exists, its reset time takes precedence
+- AND expired usage resets alone produce no reset time
 
 #### Scenario: A tracked run records its selected backend
 
