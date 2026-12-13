@@ -12,6 +12,17 @@ const UNREADABLE_BINDING_CONTEXT: &str = concat!(
     "refusing to fall back to the derived sandbox id",
 );
 
+/// Build an agent-only worker provider only after the resolved process channel
+/// admits the feature. Stable channel refusals use the shared channel policy.
+pub(crate) fn worker_provider_for(
+    name: &str,
+) -> Option<std::sync::Arc<dyn thegn_svc::worker::WorkerProvider>> {
+    if !crate::channel_state::allows(thegn_core::channel::Feature::CloudWorkers) {
+        return None;
+    }
+    thegn_svc::worker::provider_for(name, true)
+}
+
 static MANAGED_KEY_SCOPE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
 /// Publish the configured managed-key scope for provider factories. Factories

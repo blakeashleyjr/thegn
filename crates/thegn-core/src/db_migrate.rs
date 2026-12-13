@@ -3044,6 +3044,148 @@ pub(crate) fn verify_v124_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v125: cloud worker ledger and its append-only provider event log (THE-2877).
+/// Purely additive new tables.
+pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS cloud_workers (
+           id TEXT PRIMARY KEY,
+           env TEXT NOT NULL,
+           provider TEXT NOT NULL,
+           provider_account TEXT NOT NULL DEFAULT 'default',
+           provider_ref TEXT,
+           worktree TEXT NOT NULL DEFAULT '',
+           base_sha TEXT NOT NULL DEFAULT '',
+           state TEXT NOT NULL CHECK(state IN
+             ('queued','starting','running','completed','failed','cancelled')),
+           waiting_approval INTEGER NOT NULL DEFAULT 0,
+           roster_id INTEGER,
+           cost_usd REAL NOT NULL DEFAULT 0,
+           events_cursor TEXT,
+           collected INTEGER NOT NULL DEFAULT 0,
+           archived INTEGER NOT NULL DEFAULT 0,
+           cancel_pending INTEGER NOT NULL DEFAULT 0,
+           note TEXT,
+           created_ms INTEGER NOT NULL,
+           updated_ms INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS cloud_worker_events (
+           seq INTEGER PRIMARY KEY AUTOINCREMENT,
+           worker_id TEXT NOT NULL REFERENCES cloud_workers(id) ON DELETE CASCADE,
+           provider_event_id TEXT NOT NULL,
+           at_ms INTEGER NOT NULL,
+           kind TEXT NOT NULL,
+           detail TEXT NOT NULL DEFAULT '',
+           approval_id TEXT,
+           approval_summary TEXT,
+           UNIQUE(worker_id, provider_event_id)
+         );
+         CREATE TABLE IF NOT EXISTS cloud_worker_event_ids (
+           worker_id TEXT NOT NULL REFERENCES cloud_workers(id) ON DELETE CASCADE,
+           provider_event_id TEXT NOT NULL,
+           PRIMARY KEY(worker_id, provider_event_id)
+         );
+         CREATE TABLE IF NOT EXISTS cloud_worker_approvals (
+           worker_id TEXT NOT NULL REFERENCES cloud_workers(id) ON DELETE CASCADE,
+           request_id TEXT NOT NULL,
+           summary TEXT NOT NULL DEFAULT '',
+           resolved INTEGER NOT NULL DEFAULT 0,
+           PRIMARY KEY(worker_id, request_id)
+         );",
+    )?;
+    for (table, column, definition) in [
+        (
+            "cloud_workers",
+            "provider_account",
+            "TEXT NOT NULL DEFAULT 'default'",
+        ),
+        (
+            "cloud_workers",
+            "cancel_pending",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        ("cloud_worker_events", "approval_id", "TEXT"),
+        ("cloud_worker_events", "approval_summary", "TEXT"),
+    ] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            rusqlite::params![table, column],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+            ))?;
+        }
+    }
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_cloud_workers_provider_scope_ref
+           ON cloud_workers(env, provider, provider_account, provider_ref) WHERE provider_ref IS NOT NULL;",
+    )?;
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO cloud_worker_event_ids(worker_id, provider_event_id)
+           SELECT worker_id, provider_event_id FROM cloud_worker_events;
+         INSERT OR IGNORE INTO cloud_worker_approvals(worker_id, request_id, summary, resolved)
+           SELECT worker_id,
+                  COALESCE(approval_id, substr(detail, 1, instr(detail, char(10)) - 1)),
+                  COALESCE(approval_summary, substr(detail, instr(detail, char(10)) + 1)), 0
+             FROM cloud_worker_events WHERE kind='approval_requested';
+         UPDATE cloud_worker_approvals SET resolved=1 WHERE EXISTS (
+           SELECT 1 FROM cloud_worker_events e WHERE e.worker_id=cloud_worker_approvals.worker_id
+             AND e.kind='approval_resolved' AND COALESCE(e.approval_id,e.detail)=cloud_worker_approvals.request_id);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT id, env, provider, provider_account, provider_ref, worktree, base_sha, state,
+                waiting_approval, roster_id, cost_usd, events_cursor, collected,
+                archived, cancel_pending, note, created_ms, updated_ms FROM cloud_workers LIMIT 0",
+    )
+    .map_err(|e| anyhow::anyhow!("schema v125 cloud_workers table is unusable ({e})"))?;
+    conn.prepare(
+        "SELECT seq, worker_id, provider_event_id, at_ms, kind, detail
+         FROM cloud_worker_events LIMIT 0",
+    )
+    .map_err(|e| anyhow::anyhow!("schema v125 cloud_worker_events table is unusable ({e})"))?;
+    conn.prepare("SELECT worker_id, provider_event_id, approval_id, approval_summary FROM cloud_worker_events LIMIT 0")
+        .map_err(|e| anyhow::anyhow!("schema v125 cloud_worker_events projection is unusable ({e})"))?;
+    conn.prepare("SELECT worker_id, provider_event_id FROM cloud_worker_event_ids LIMIT 0")
+        .map_err(|e| {
+            anyhow::anyhow!("schema v125 cloud_worker_event_ids table is unusable ({e})")
+        })?;
+    conn.prepare(
+        "SELECT worker_id, request_id, summary, resolved FROM cloud_worker_approvals LIMIT 0",
+    )
+    .map_err(|e| anyhow::anyhow!("schema v125 cloud_worker_approvals table is unusable ({e})"))?;
+    let unique_indexes = {
+        let mut statement = conn.prepare(
+            "SELECT name FROM pragma_index_list('cloud_worker_events') WHERE \"unique\"=1",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut has_event_key = false;
+    for name in unique_indexes {
+        let mut statement =
+            conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
+        let rows = statement.query_map([name], |row| row.get::<_, String>(0))?;
+        if rows.collect::<rusqlite::Result<Vec<_>>>()? == ["worker_id", "provider_event_id"] {
+            has_event_key = true;
+            break;
+        }
+    }
+    if !has_event_key {
+        anyhow::bail!(
+            "schema v125 cloud_worker_events is missing UNIQUE(worker_id, provider_event_id)"
+        );
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -7676,6 +7818,29 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).unwrap();
         assert_eq!(claim, (None, 0, "unclaimed".into()));
+    }
+
+    #[test]
+    fn v125_creates_cloud_worker_tables_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        super::migrate_v125(&conn).unwrap();
+        super::migrate_v125(&conn).unwrap();
+        super::verify_v125_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO cloud_workers (id, env, provider, state, created_ms, updated_ms)
+             VALUES ('w1', 'build-host-1', 'fake-worker', 'queued', 1, 1)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO cloud_workers (id, env, provider, state, created_ms, updated_ms)
+                 VALUES ('w2', 'e', 'p', 'bogus', 1, 1)",
+                [],
+            )
+            .is_err(),
+            "state is a closed set"
+        );
     }
 
     #[test]

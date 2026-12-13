@@ -62,3 +62,4 @@ mod voice_runtime;
 pub mod vpn;
 pub mod vps;
 pub mod weather;
+pub mod worker;

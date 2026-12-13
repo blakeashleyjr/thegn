@@ -1,6 +1,6 @@
 # Add cloud workers
 
-Linear: THE-2874 (THE-2873)
+Linear: THE-2874 (THE-2873, THE-2877)
 
 ## Why
 
@@ -21,15 +21,16 @@ run them on the host.
 - Gate cloud workers behind `Feature::CloudWorkers`, experimental until a
   provider graduates. Stable builds hide agent-only kinds using the standard
   channel message.
-- Specify provider routing, worker lifecycle, diagnostics, and capability
-  behavior. Provider integrations and provider kind additions remain separate
-  issues.
+- Specify provider routing, worker lifecycle, durable recovery, roster
+  projection, diagnostics, and capability behavior. Provider integrations and
+  provider kind additions remain separate issues.
 
 ## Impact
 
 The AI-free workspace shell remains usable without a provider or model. Core
 owns only pure policy and data types; provider I/O stays outside the event loop
-and outside `thegn-core`. No render path, wake path, or SQLite schema changes.
+and outside `thegn-core`. The runtime adds additive SQLite ledger and event
+tables; blocking database work stays on the blocking pool.
 
 ## OpenSpec
 
