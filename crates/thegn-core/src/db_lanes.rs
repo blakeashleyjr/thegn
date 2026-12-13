@@ -72,6 +72,9 @@ impl Db {
     }
 
     fn add_lane_inner(&self, input: &NewLane<'_>, issue: &str) -> Result<(LaneRow, bool)> {
+        if let Some(existing) = self.first_attempt(input.queue, issue)? {
+            return Ok((existing, false));
+        }
         let now = crate::util::now_ms();
         let inserted = self.conn().execute(
             "INSERT INTO lanes (queue, issue, model, reviewer, base, state, attempt,
@@ -90,33 +93,38 @@ impl Db {
             ],
         )? == 1;
         if inserted {
-            let lane_id: i64 = self.conn().query_row(
-                "SELECT id FROM lanes WHERE queue=?1 AND issue=?2 AND attempt=0",
-                params![input.queue, issue],
-                |row| row.get(0),
-            )?;
+            let lane_id = self.conn().last_insert_rowid();
             self.conn().execute(
                 "INSERT INTO lane_events (lane_id, at_ms, kind) VALUES (?1, ?2, 'queued')",
                 params![lane_id, now],
             )?;
         }
-        let sql =
-            format!("SELECT {LANE_COLUMNS} FROM lanes WHERE queue=?1 AND issue=?2 AND attempt=0");
         let lane = self
-            .conn()
-            .query_row(&sql, params![input.queue, issue], read_row)?;
+            .first_attempt(input.queue, issue)?
+            .ok_or_else(|| anyhow::anyhow!("lane row for {issue:?} vanished after insert"))?;
         Ok((lane, inserted))
+    }
+
+    /// The first attempt for a canonical issue id. Issue keys compare
+    /// ASCII case-insensitively (as `pipeline_identity::same_issue` does), so
+    /// `THE-1` and `the-1` share one lane while the stored spelling stays the
+    /// canonical id every other roster table persists.
+    fn first_attempt(&self, queue: &str, issue: &str) -> Result<Option<LaneRow>> {
+        let sql = format!(
+            "SELECT {LANE_COLUMNS} FROM lanes
+             WHERE queue=?1 AND issue=?2 COLLATE NOCASE AND attempt=0
+             ORDER BY id LIMIT 1"
+        );
+        Ok(self
+            .conn()
+            .query_row(&sql, params![queue, issue], read_row)
+            .optional()?)
     }
 
     /// Look up the first attempt for one normalized issue in a queue.
     pub fn lane_for_issue(&self, queue: &str, issue: &str) -> Result<Option<LaneRow>> {
         let issue = normalized_issue(issue)?;
-        let sql =
-            format!("SELECT {LANE_COLUMNS} FROM lanes WHERE queue=?1 AND issue=?2 AND attempt=0");
-        Ok(self
-            .conn()
-            .query_row(&sql, params![queue, issue], read_row)
-            .optional()?)
+        self.first_attempt(queue, &issue)
     }
 
     /// List every lane attempt, optionally restricted to one queue.
@@ -142,14 +150,10 @@ impl Db {
     }
 }
 
+/// The stored spelling is exactly `canonical_issue_id`, matching every other
+/// roster table so exact-match joins against dispatch/pipeline rows hit.
 fn normalized_issue(issue: &str) -> Result<String> {
-    let canonical = crate::pipeline_identity::canonical_issue_id(issue)?;
-    let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
-    let key = key.to_uppercase();
-    Ok(match provider {
-        Some(provider) => format!("{provider}:{key}"),
-        None => key,
-    })
+    Ok(crate::pipeline_identity::canonical_issue_id(issue)?)
 }
 
 #[cfg(test)]
@@ -231,6 +235,57 @@ mod tests {
             .query_row("SELECT count(*) FROM lane_events", [], |row| row.get(0))
             .unwrap();
         assert_eq!(events, 1);
+    }
+
+    fn lane(issue: &str) -> NewLane<'_> {
+        NewLane {
+            queue: "default",
+            issue,
+            model: None,
+            reviewer: None,
+            base: None,
+            brief_path: None,
+            priority: 0,
+        }
+    }
+
+    #[test]
+    fn stored_issue_is_the_canonical_issue_id() {
+        let db = Db::open_memory().unwrap();
+        for raw in [
+            "plugin:acme:K-1",
+            "linear:THE-1|account=work",
+            " LINEAR:the-7 ",
+        ] {
+            let (row, inserted) = db.add_lane(lane(raw)).unwrap();
+            assert!(inserted, "{raw}");
+            assert_eq!(
+                row.issue,
+                crate::pipeline_identity::canonical_issue_id(raw).unwrap(),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            db.lane_for_issue("default", "plugin:ACME:k-1")
+                .unwrap()
+                .map(|row| row.issue),
+            Some("plugin:acme:K-1".to_string())
+        );
+    }
+
+    #[test]
+    fn issue_keys_dedup_case_insensitively_against_canonical_rows() {
+        let db = Db::open_memory().unwrap();
+        let (first, inserted) = db.add_lane(lane("linear:the-5|account=work")).unwrap();
+        assert!(inserted);
+        assert_eq!(first.issue, "linear:the-5|account=work");
+        let (again, inserted) = db.add_lane(lane("LINEAR:THE-5|ACCOUNT=WORK")).unwrap();
+        assert!(!inserted);
+        assert_eq!(again.id, first.id);
+        let (other_account, inserted) = db.add_lane(lane("linear:THE-5|account=home")).unwrap();
+        assert!(inserted);
+        assert_ne!(other_account.id, first.id);
+        assert_eq!(db.lanes(Some("default")).unwrap().len(), 2);
     }
 
     #[test]

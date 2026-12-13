@@ -142,18 +142,29 @@ impl Db {
     /// Resolve a presented token to the sandbox id it authorizes, or `None` if no
     /// live token matches (unminted / revoked / forged). The presented plaintext
     /// is hashed and matched against the stored sha-256 hex.
+    ///
+    /// `iroh_tokens.token` is not unique, so a token minted for two sandboxes
+    /// (a reused env value, a copied fixture) would otherwise resolve to
+    /// whichever row SQLite returned first — the wrong identity. An ambiguous
+    /// match is refused instead.
     pub fn verify_iroh_token(&self, token: &str) -> Result<Option<String>> {
         let hash = sha256_hex(token);
-        let res = self.conn().query_row(
-            "SELECT sandbox FROM iroh_tokens WHERE token = ?1",
-            params![hash],
-            |r| r.get::<_, String>(0),
-        );
-        // best-effort read: no rows is the None case (no live token); a real
-        // DB error is surfaced but still degrades to a rejection.
+        let res = self
+            .conn()
+            .prepare_cached("SELECT sandbox FROM iroh_tokens WHERE token = ?1 LIMIT 2")
+            .and_then(|mut stmt| {
+                stmt.query_map(params![hash], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            });
+        // best-effort read: a real DB error is surfaced but still degrades to a
+        // rejection.
         let sandbox = match res {
-            Ok(v) => Some(v),
-            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Ok(mut matches) if matches.len() == 1 => matches.pop(),
+            Ok(matches) if matches.is_empty() => None,
+            Ok(_) => {
+                tracing::warn!(target: "thegn::db", "iroh token matches more than one sandbox; refusing ambiguous token");
+                None
+            }
             Err(e) => {
                 tracing::warn!(target: "thegn::db", error = %e, "iroh token lookup failed; treating as unmatched");
                 None
@@ -212,6 +223,26 @@ mod tests {
         // The old token is gone; only the newest is valid.
         assert_eq!(db.verify_iroh_token("old").unwrap(), None);
         assert_eq!(db.verify_iroh_token("new").unwrap().as_deref(), Some("wt"));
+    }
+
+    #[test]
+    fn token_shared_by_two_sandboxes_is_refused() {
+        let db = Db::open_memory().unwrap();
+        db.mint_iroh_token("wt-a", "shared", 1).unwrap();
+        db.mint_iroh_token("wt-b", "shared", 2).unwrap();
+        // Either sandbox identity would be a guess; refuse rather than resolve
+        // to whichever row SQLite returns first.
+        assert_eq!(db.verify_iroh_token("shared").unwrap(), None);
+        // Once one holder rotates away, the token is unambiguous again.
+        db.mint_iroh_token("wt-a", "rotated", 3).unwrap();
+        assert_eq!(
+            db.verify_iroh_token("shared").unwrap().as_deref(),
+            Some("wt-b")
+        );
+        assert_eq!(
+            db.verify_iroh_token("rotated").unwrap().as_deref(),
+            Some("wt-a")
+        );
     }
 
     #[test]
