@@ -83,10 +83,15 @@ impl ModelCredentialsRequired {
     }
 }
 
+/// Refuse a headless launch of `agent` (a harness id) into a Sprites env whose
+/// `model_credentials` is omitted, unless the project remembered "forward"
+/// (`consent`, from [`thegn_core::model_credential_consent::load`]): that
+/// answer uploads the credentials exactly like an explicit `"upload"`.
 fn model_credentials_required(
     env: &str,
     agent: &str,
     provider: &thegn_core::config::EnvProviderConfig,
+    consent: Option<thegn_core::model_credential_consent::Consent>,
 ) -> Option<ModelCredentialsRequired> {
     let agent = match agent.trim() {
         "claude" | "claude-code" => "claude",
@@ -96,11 +101,89 @@ fn model_credentials_required(
     let kind = EnvProviderKind::of(&provider.provider);
     (kind == EnvProviderKind::Sprites
         && provider.model_credentials == thegn_core::config::ModelCredentials::None
-        && !provider.model_credentials_is_explicit())
+        && !provider.model_credentials_is_explicit()
+        && consent != Some(thegn_core::model_credential_consent::Consent::Forward))
     .then(|| ModelCredentialsRequired {
         agent: agent.to_string(),
         env: env.to_string(),
     })
+}
+
+/// The harness an `agent run` launch starts: the selected backend's harness
+/// for a role with backends, otherwise the agent name itself.
+fn run_harness(cfg: &Config, agent: &str, backend: Option<&str>) -> String {
+    backend
+        .and_then(|name| {
+            cfg.agents
+                .iter()
+                .find(|entry| entry.name == agent)?
+                .backends
+                .iter()
+                .find(|candidate| candidate.name == name)
+        })
+        .map(|candidate| candidate.harness.clone())
+        .unwrap_or_else(|| agent.to_string())
+}
+
+/// The per-project model-credential answer remembered for `wt`'s project and
+/// `provider`. A failed read is logged and treated as no answer, so the
+/// refusal stands (fail closed).
+fn remembered_consent(
+    db: &Db,
+    wt: &str,
+    provider: &str,
+) -> Option<thegn_core::model_credential_consent::Consent> {
+    let project = repo_root_of(db, wt).to_string_lossy().into_owned();
+    match thegn_core::model_credential_consent::load(db, &project, provider) {
+        Ok(consent) => consent,
+        Err(error) => {
+            tracing::warn!(%error, "model credential consent read failed; refusing");
+            None
+        }
+    }
+}
+
+/// The Sprites credential refusal for launching `harness` into `wt`, after
+/// consulting the project's remembered answer. Blocking (DB reads): call off
+/// the async runtime.
+fn credential_refusal_blocking(
+    cfg: &Config,
+    wt: &str,
+    harness: &str,
+) -> Result<Option<ModelCredentialsRequired>> {
+    let Some((env_name, _)) = crate::provision_gate::provider_target(cfg, wt)? else {
+        return Ok(None);
+    };
+    let Some(env_cfg) = cfg.env.get(&env_name) else {
+        return Ok(None);
+    };
+    if model_credentials_required(&env_name, harness, &env_cfg.provider, None).is_none() {
+        return Ok(None);
+    }
+    let consent = match Db::open() {
+        Ok(db) => remembered_consent(&db, wt, &env_cfg.provider.provider),
+        Err(error) => {
+            tracing::warn!(%error, "model credential consent read failed; refusing");
+            None
+        }
+    };
+    Ok(model_credentials_required(
+        &env_name,
+        harness,
+        &env_cfg.provider,
+        consent,
+    ))
+}
+
+async fn credential_refusal(
+    cfg: &Config,
+    wt: &str,
+    harness: String,
+) -> Result<Option<ModelCredentialsRequired>> {
+    let (cfg, wt) = (cfg.clone(), wt.to_string());
+    tokio::task::spawn_blocking(move || credential_refusal_blocking(&cfg, &wt, &harness))
+        .await
+        .map_err(|e| anyhow::anyhow!("agent run credential check task failed: {e}"))?
 }
 
 /// How a `--wait` ended.
@@ -681,10 +764,8 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             .await
             .map_err(|e| anyhow::anyhow!("agent run env pin task failed: {e}"))??
     };
-    let target = crate::provision_gate::provider_target(cfg, &wt)?;
-    if let Some((env_name, _)) = target
-        && let Some(env_cfg) = cfg.env.get(&env_name)
-        && let Some(error) = model_credentials_required(&env_name, &agent, &env_cfg.provider)
+    if let Some(error) =
+        credential_refusal(cfg, &wt, run_harness(cfg, &agent, backend.as_deref())).await?
     {
         if json {
             crate::cmd::emit_json(&error.json())?;
@@ -887,6 +968,24 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             })
             .await
             .map_err(|e| anyhow::anyhow!("agent failover selection task failed: {e}"))??;
+            // The retry may start a different harness (pi → claude): run the
+            // Sprites credential refusal for it, and skip the retry rather
+            // than start it logged out.
+            let next = match next {
+                Some(next_backend) => {
+                    let harness = run_harness(cfg, &agent, Some(&next_backend));
+                    match credential_refusal(cfg, &wt, harness).await? {
+                        Some(error) => {
+                            thegn_core::msg::warn(&format!(
+                                "agent run: quota limit on backend {current}; not retrying on {next_backend}: {error}"
+                            ));
+                            None
+                        }
+                        None => Some(next_backend),
+                    }
+                }
+                None => None,
+            };
             if let Some(next_backend) = next {
                 thegn_core::msg::info(&format!(
                     "agent run: quota limit on backend {current}; retrying once on {next_backend}"
@@ -1733,10 +1832,11 @@ mod tests {
     use super::{
         CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY, TAIL_BYTES,
         TAIL_LINES, TailRing, TrackedClose, WaitStatus, agent_program, cli_check_argv,
-        cli_check_outcome, cli_missing_warning, close_result, close_tracked_row, env_choice,
-        exit_hint, fallback_json, local_fallback_env, model_credentials_required,
-        other_live_sessions, output_tail, pin_env_for_run, process_exit_code, progress_line,
-        pull_result, should_stop_after_run, stop_result, strip_ansi, tail_lines,
+        cli_check_outcome, cli_missing_warning, close_result, close_tracked_row,
+        credential_refusal_blocking, env_choice, exit_hint, fallback_json, local_fallback_env,
+        model_credentials_required, other_live_sessions, output_tail, pin_env_for_run,
+        process_exit_code, progress_line, pull_result, remembered_consent, repo_root_of,
+        run_harness, should_stop_after_run, stop_result, strip_ansi, tail_lines,
         tracked_exit_status,
     };
     use std::time::Duration;
@@ -1754,7 +1854,7 @@ mod tests {
             provider: "sprites".into(),
             ..EnvProviderConfig::default()
         };
-        let error = model_credentials_required("remote", "claude", &provider)
+        let error = model_credentials_required("remote", "claude", &provider, None)
             .expect("unset Sprites credentials must refuse headless Claude runs");
         let json = error.json();
         assert_eq!(json["error"], "model_credentials_required");
@@ -1786,15 +1886,15 @@ mod tests {
         };
         provider.model_credentials = ModelCredentials::None;
         provider.mark_model_credentials_explicit();
-        assert!(model_credentials_required("remote", "claude", &provider).is_none());
+        assert!(model_credentials_required("remote", "claude", &provider, None).is_none());
         provider.model_credentials = ModelCredentials::Upload;
-        assert!(model_credentials_required("remote", "claude", &provider).is_none());
+        assert!(model_credentials_required("remote", "claude", &provider, None).is_none());
         provider.provider = "ssh".into();
         provider.model_credentials = ModelCredentials::None;
-        assert!(model_credentials_required("remote", "claude", &provider).is_none());
+        assert!(model_credentials_required("remote", "claude", &provider, None).is_none());
         provider.provider = "sprites".into();
         provider.model_credentials_explicit = false;
-        assert!(model_credentials_required("remote", "pi", &provider).is_none());
+        assert!(model_credentials_required("remote", "pi", &provider, None).is_none());
     }
 
     #[test]
@@ -1858,6 +1958,101 @@ mod tests {
                 "reason": "unreachable",
             })
         );
+    }
+
+    // THE-3396: a remembered per-project "forward" answer uploads the
+    // credentials, so it must lift the refusal; "never" (or no answer) keeps it.
+    #[test]
+    fn agent_run_remembered_forward_lifts_sprites_refusal() {
+        use thegn_core::model_credential_consent::Consent;
+        let provider = EnvProviderConfig {
+            provider: "sprites".into(),
+            ..EnvProviderConfig::default()
+        };
+        assert!(
+            model_credentials_required("remote", "claude", &provider, Some(Consent::Forward))
+                .is_none()
+        );
+        assert!(
+            model_credentials_required("remote", "claude", &provider, Some(Consent::Never))
+                .is_some()
+        );
+        assert!(model_credentials_required("remote", "claude", &provider, None).is_some());
+    }
+
+    fn sprites_cfg() -> Config {
+        toml::from_str(concat!(
+            "[env.spr]\nplacement = \"provider\"\n[env.spr.provider]\nprovider = \"sprites\"\n\n",
+            "[[agents]]\nname = \"coder\"\ncommand = \"pi\"\n\n",
+            "[[agents.backends]]\nname = \"pi-main\"\nharness = \"pi\"\n\n",
+            "[[agents.backends]]\nname = \"claude-main\"\nharness = \"claude\"\n",
+        ))
+        .expect("config parses")
+    }
+
+    // THE-3396: `agent run` read only config, so a project that answered
+    // "forward and remember" in the TUI was still refused. The stored answer
+    // for the worktree's project must lift the refusal end to end.
+    #[test]
+    fn agent_run_credential_refusal_consults_remembered_project_consent() {
+        use thegn_core::model_credential_consent::{self as consent, Consent};
+        let state = IsolatedState::new();
+        let (wt, _root) = worktree_fixture(&state);
+        let cfg = sprites_cfg();
+        let db = Db::open().expect("db");
+        db.set_worktree_env(&wt, "spr").expect("bind env");
+        let refusal = credential_refusal_blocking(&cfg, &wt, "claude").expect("check");
+        assert_eq!(
+            refusal.map(|e| e.env),
+            Some("spr".to_string()),
+            "unset Sprites credentials with no answer refuse"
+        );
+        let project = repo_root_of(&db, &wt).to_string_lossy().into_owned();
+        consent::remember(&db, &project, "sprites", Consent::Never).expect("remember");
+        assert!(
+            credential_refusal_blocking(&cfg, &wt, "claude")
+                .expect("check")
+                .is_some(),
+            "a remembered never keeps the refusal"
+        );
+        consent::remember(&db, &project, "sprites", Consent::Forward).expect("remember");
+        assert_eq!(
+            remembered_consent(&db, &wt, "sprites"),
+            Some(Consent::Forward)
+        );
+        assert!(
+            credential_refusal_blocking(&cfg, &wt, "claude")
+                .expect("check")
+                .is_none(),
+            "a remembered forward lifts the refusal"
+        );
+    }
+
+    // THE-3396: the quota retry opened its new backend without the Sprites
+    // refusal. The check keys on the backend's harness, so a retry from pi to
+    // claude is refused while the initial pi launch is not.
+    #[test]
+    fn agent_run_retry_refusal_checks_the_next_backends_harness() {
+        let state = IsolatedState::new();
+        let (wt, _root) = worktree_fixture(&state);
+        let cfg = sprites_cfg();
+        let db = Db::open().expect("db");
+        db.set_worktree_env(&wt, "spr").expect("bind env");
+        assert_eq!(run_harness(&cfg, "coder", Some("pi-main")), "pi");
+        assert_eq!(run_harness(&cfg, "coder", Some("claude-main")), "claude");
+        assert_eq!(run_harness(&cfg, "coder", None), "coder");
+        assert_eq!(run_harness(&cfg, "claude", Some("pi-main")), "claude");
+        let initial = run_harness(&cfg, "coder", Some("pi-main"));
+        assert!(
+            credential_refusal_blocking(&cfg, &wt, &initial)
+                .expect("check")
+                .is_none()
+        );
+        let retry = run_harness(&cfg, "coder", Some("claude-main"));
+        let refusal = credential_refusal_blocking(&cfg, &wt, &retry)
+            .expect("check")
+            .expect("a retry onto claude must be refused");
+        assert_eq!(refusal.agent, "claude");
     }
 
     fn cfg_with_envs() -> Config {
