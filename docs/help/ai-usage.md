@@ -345,6 +345,10 @@ reply carries:
 - `partial`: one `"section: reason"` string per source that failed or is
   approximate. A failing source never fails the call.
 
+With `workspace` set, every worktree-bound section keeps only that workspace's
+worktrees: `notifications` counts only their unread notifications, and queue
+rows bound to no worktree are left out. `calendar_today` is always global.
+
 The view is read from the database and caches only. Live state that exists
 only in the UI, such as which pane an agent has focused, is not visible, so
 activity is approximate and `partial` always says `activity: daemon-only view`.

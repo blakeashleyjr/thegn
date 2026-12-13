@@ -200,6 +200,17 @@ and `merge.drain`. Reads SHALL require Read scope, writes Write scope,
 `approvals.resolve` Admin scope and `merge.drain` MergeAdd scope. All HTTP routes
 SHALL be `POST` with a JSON body.
 
+With a `workspace` filter, `overview.get` SHALL scope every worktree-bound
+section to that workspace's worktrees: notification totals SHALL count only
+their unread notifications, and queue rows bound to no worktree SHALL be
+omitted. Without a filter, global totals and every queue row SHALL pass.
+
+#### Scenario: A workspace-filtered overview hides other workspaces' counts
+
+- **WHEN** `overview.get` is called with `workspace` set
+- **THEN** `notifications` counts only that workspace's worktrees' unread
+  notifications and `pr_queue` holds no row without a worktree
+
 #### Scenario: Resolving an approval needs Admin
 
 - **WHEN** a Write-scoped caller invokes `approvals.resolve`
