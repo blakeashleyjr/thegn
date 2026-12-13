@@ -1786,12 +1786,13 @@ pub(crate) fn seed_workspace_create(
     root: &std::path::Path,
     name: &str,
     cfg: &thegn_core::config::Config,
+    rt: Option<tokio::runtime::Handle>,
 ) -> Result<crate::workspace_switch_prep::CreateOutcome> {
     let seed_started = Instant::now();
     let root_s = root.to_string_lossy().into_owned();
     db.put_workspace(&root_s, name, "repo")?;
     db.touch_repo(&root_s, name)?;
-    let prepared = crate::session::Session::prepare_workspace_switch(&root_s, db, cfg)?;
+    let prepared = crate::session::Session::prepare_workspace_switch(&root_s, db, cfg, rt)?;
     // Read the name back after preparing: preparing can rewrite the stored row,
     // and the entry must be exactly what hydration will show a moment later.
     let stored = match db.workspaces() {
@@ -2227,9 +2228,14 @@ Receiving objects: 100% (10/10)\rdone.\n";
         let initialized = fixture_git(&repo, &["init"]);
         assert!(initialized.status.success());
 
-        let outcome =
-            seed_workspace_create(&db, &repo, "label", &thegn_core::config::Config::default())
-                .unwrap();
+        let outcome = seed_workspace_create(
+            &db,
+            &repo,
+            "label",
+            &thegn_core::config::Config::default(),
+            None,
+        )
+        .unwrap();
         let crate::workspace_switch_prep::CreateOutcome::Repo {
             root,
             prepared,

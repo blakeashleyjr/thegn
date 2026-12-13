@@ -627,6 +627,21 @@ impl Session {
         session: &str,
         cfg: &thegn_core::config::Config,
     ) -> Result<Session> {
+        Self::resurrect_with_cfg_on(db, session, cfg, tokio::runtime::Handle::try_current().ok())
+    }
+
+    /// [`resurrect_with_cfg`](Self::resurrect_with_cfg) with an explicit
+    /// runtime for the fire-and-forget kill of daemon sessions owned by pruned
+    /// foreign groups. Callers on the DB writer thread (which has no ambient
+    /// runtime) must pass the loop's handle, captured before they left it;
+    /// otherwise the kill is a no-op and the sessions leak once the next
+    /// layout persist drops their only record.
+    pub(crate) fn resurrect_with_cfg_on(
+        db: &Db,
+        session: &str,
+        cfg: &thegn_core::config::Config,
+        rt: Option<tokio::runtime::Handle>,
+    ) -> Result<Session> {
         let tab_rows = db.group_tabs_for_session(session)?;
         let mut worktrees: Vec<WorktreeGroup> = db
             .groups_for_session(session)?
@@ -749,7 +764,8 @@ impl Session {
                     }
                     keep
                 });
-                crate::handlers::daemon_lifecycle::kill_orphaned_daemon_sessions(
+                crate::handlers::daemon_lifecycle::kill_orphaned_daemon_sessions_on(
+                    rt,
                     cfg.daemon.clone(),
                     orphaned_sids,
                 );
@@ -829,7 +845,8 @@ impl Session {
             session: session.to_string(),
             groups,
             tabs,
-            active: self.worktrees.get(self.active).map(|g| g.name.clone()),
+            // The group the user sees: `active_group` clamps a stale index.
+            active: self.active_group().map(|g| g.name.clone()),
             now,
         }
     }
@@ -1243,24 +1260,32 @@ impl Session {
         if !crate::db_task::flush(std::time::Duration::from_millis(300)) {
             tracing::debug!(target: "thegn::workspace_switch", "workspace switch layout barrier timed out");
         }
-        let prepared = Self::prepare_workspace_switch(repo_path, db, cfg)?;
+        let prepared = Self::prepare_workspace_switch(
+            repo_path,
+            db,
+            cfg,
+            tokio::runtime::Handle::try_current().ok(),
+        )?;
         self.apply_workspace_switch(repo_path, prepared);
         Ok(())
     }
 
     /// Read and seed a cold workspace on the DB writer. FIFO ordering after the
-    /// outgoing layout persist replaces the old loop-side flush barrier.
+    /// outgoing layout persist replaces the old loop-side flush barrier. `rt`
+    /// is the loop's runtime handle, captured before the job left it (the
+    /// writer thread has none), for killing pruned groups' daemon sessions.
     pub(crate) fn prepare_workspace_switch(
         repo_path: &str,
         db: &thegn_core::db::Db,
         cfg: &thegn_core::config::Config,
+        rt: Option<tokio::runtime::Handle>,
     ) -> Result<PreparedWorkspaceSwitch> {
         // Switching to a workspace is explicit intent to keep it, so remove a
         // prior removal tombstone and let the workspace reappear in the tree.
         if let Err(error) = db.clear_workspace_tombstone(repo_path) {
             tracing::debug!(target: "thegn::workspace_switch", %error, "failed to clear workspace tombstone");
         }
-        let new_session = Session::resurrect_with_cfg(db, repo_path, cfg)?;
+        let new_session = Session::resurrect_with_cfg_on(db, repo_path, cfg, rt)?;
         let mut worktrees = new_session.worktrees;
         let active = new_session.active;
         if worktrees.is_empty() {
@@ -1485,7 +1510,11 @@ impl Session {
             return CloseResult::Nothing;
         };
         if g.tabs.len() > 1 {
-            let removed = g.tabs.remove(g.active_tab);
+            // Close the tab `active_tab()` resolves to (and renders): a stale
+            // out-of-range index clamps to the last tab instead of panicking.
+            let ai = g.active_tab.min(g.tabs.len() - 1);
+            let removed = g.tabs.remove(ai);
+            g.active_tab = ai;
             if g.active_tab >= g.tabs.len() {
                 g.active_tab = g.tabs.len() - 1;
             }
@@ -1500,6 +1529,9 @@ impl Session {
         if self.worktrees.is_empty() {
             return None;
         }
+        // Remove the group `active_group()` resolves to (and renders): a stale
+        // out-of-range index clamps to the last group instead of panicking.
+        self.active = self.active.min(self.worktrees.len() - 1);
         let removed = self.worktrees.remove(self.active);
         // If we deleted the last group, clamp down
         if self.active >= self.worktrees.len() {
@@ -1892,6 +1924,57 @@ mod tests {
         assert_eq!(s.worktrees.len(), 2);
         assert_eq!(s.active_group().unwrap().name, "a");
         assert_eq!(s.active_group().unwrap().tabs.len(), 1);
+    }
+
+    #[test]
+    fn close_active_tab_with_stale_index_closes_the_rendered_tab() {
+        // `active_tab()` documents that a stale out-of-range index resolves to
+        // the last tab. Closing must act on that same tab, not panic in
+        // `Vec::remove`.
+        let mut s = Session::default();
+        let mut g = group("a");
+        g.add_tab();
+        g.add_tab();
+        g.tabs[2].title = "last".into();
+        g.active_tab = 7;
+        s.add_group(g);
+
+        let CloseResult::Tab(removed) = s.close_active_tab() else {
+            panic!("a non-final tab closes");
+        };
+        assert_eq!(removed.title, "last", "the rendered (last) tab closed");
+        let g = s.active_group().unwrap();
+        assert_eq!(g.tabs.len(), 2);
+        assert_eq!(g.active_tab, 1, "index re-clamped into range");
+    }
+
+    #[test]
+    fn close_active_group_with_stale_index_closes_the_rendered_group() {
+        // `active_group()` resolves a stale index to the last group; closing
+        // must remove that same group, not panic in `Vec::remove`.
+        let mut s = Session::default();
+        s.add_group(group("g1"));
+        s.add_group(group("g2"));
+        s.active = 5;
+
+        let removed = s.close_active_group().expect("a group closes");
+        assert_eq!(removed.name, "g2", "the rendered (last) group closed");
+        assert_eq!(s.worktrees.len(), 1);
+        assert_eq!(s.active, 0);
+    }
+
+    #[test]
+    fn layout_snapshot_records_the_rendered_group_for_a_stale_index() {
+        let mut s = Session::default();
+        s.add_group(group("g1"));
+        s.add_group(group("g2"));
+        s.active = 9;
+        let snap = s.layout_snapshot("s", 1);
+        assert_eq!(
+            snap.active.as_deref(),
+            Some("g2"),
+            "the active pointer names the group active_group() renders"
+        );
     }
 
     #[test]
@@ -2468,6 +2551,64 @@ mod tests {
     }
 
     #[test]
+    fn workspace_switch_prune_kills_daemon_sessions_with_the_loop_handle() {
+        // `prepare_workspace_switch` runs on the DB writer thread, which has no
+        // ambient tokio runtime. The daemon sessions of a pruned foreign group
+        // lose their only record at the next persist, so the kill must be
+        // dispatched on the loop handle the caller passes, not dropped.
+        let db = temp_db();
+        let repo = "/r/prune-kill";
+        let sid = format!("pruned-foreign-{}", std::process::id());
+        let mut foreign = WorktreeGroup::new("lib/feat", GroupKind::Branch, "/wt/lib-feat");
+        foreign.tabs[0].pane_sessions.insert(
+            0,
+            ProviderSession {
+                provider: "daemon".into(),
+                id: String::new(),
+                session: sid.clone(),
+            },
+        );
+        let legacy = Session {
+            id: repo.into(),
+            worktrees: vec![
+                WorktreeGroup::new("prune-kill/home", GroupKind::Home, repo),
+                foreign,
+            ],
+            active: 0,
+        };
+        legacy.persist(&db, repo, 1).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let prepared = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    Session::prepare_workspace_switch(
+                        repo,
+                        &db,
+                        &thegn_core::config::Config::default(),
+                        Some(handle),
+                    )
+                })
+                .join()
+                .unwrap()
+        })
+        .unwrap();
+
+        assert!(
+            prepared.worktrees.iter().all(|g| g.name != "lib/feat"),
+            "the foreign group is pruned"
+        );
+        assert!(
+            crate::handlers::daemon_lifecycle::take_latched_orphan_kill(&sid),
+            "the pruned group's daemon session kill was dispatched"
+        );
+    }
+
+    #[test]
     fn resurrect_keeps_registered_old_prefix_and_slugified_legacy_branch() {
         let db = temp_db();
         let repo = "/r/SCHOOL";
@@ -2899,9 +3040,13 @@ mod tests {
         second.persist(&db, &repo, 11).unwrap();
 
         let mut split = first;
-        let prepared =
-            Session::prepare_workspace_switch(&repo, &db, &thegn_core::config::Config::default())
-                .unwrap();
+        let prepared = Session::prepare_workspace_switch(
+            &repo,
+            &db,
+            &thegn_core::config::Config::default(),
+            None,
+        )
+        .unwrap();
         split.apply_workspace_switch(&repo, prepared);
         let expected =
             Session::resurrect_with_cfg(&db, &repo, &thegn_core::config::Config::default())
@@ -2919,9 +3064,13 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         let repo = repo.to_string_lossy().into_owned();
         let slug = thegn_core::repo::repo_slug_with(&db, std::path::Path::new(&repo));
-        let prepared =
-            Session::prepare_workspace_switch(&repo, &db, &thegn_core::config::Config::default())
-                .unwrap();
+        let prepared = Session::prepare_workspace_switch(
+            &repo,
+            &db,
+            &thegn_core::config::Config::default(),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             prepared.worktrees[0].name,
             thegn_core::repo::home_tab(&slug)
@@ -3118,6 +3267,7 @@ mod tests {
                 "/home/me/code/same-name",
                 &ro,
                 &thegn_core::config::Config::default(),
+                None,
             )
             .is_err()
         );

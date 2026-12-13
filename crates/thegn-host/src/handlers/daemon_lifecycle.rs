@@ -230,6 +230,19 @@ fn unlatch_orphan_kills(sids: &[String]) {
     }
 }
 
+/// Test probe: whether `sid` is latched as a pending orphan kill; drops it
+/// from the latch so tests sharing the process-wide static stay independent.
+#[cfg(test)]
+pub(crate) fn take_latched_orphan_kill(sid: &str) -> bool {
+    let latched = PENDING_ORPHAN_KILLS.lock().ok().is_some_and(|latch| {
+        latch
+            .as_ref()
+            .is_some_and(|(_, sids)| sids.iter().any(|s| s == sid))
+    });
+    unlatch_orphan_kills(&[sid.to_string()]);
+    latched
+}
+
 /// Best-effort kill of `sids` on an already-connected daemon client; returns
 /// how many kills landed. The core of both the fire-and-forget orphan kill
 /// and the quit-time flush, factored so tests can drive it against a client
