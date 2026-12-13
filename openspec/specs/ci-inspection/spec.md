@@ -50,11 +50,14 @@ CI SHALL be modeled as a normalized `run → job → step → log` shape behind 
 
 GitLab run detail SHALL page the pipeline's jobs within page, row, byte and
 time budgets and SHALL mark the detail incomplete when any budget stops the
-listing. A time-budget cut MUST report the budget the pages actually had (the
-shorter of the detail deadline and the operation deadline). Because GitLab
-pages by offset, a job id already seen on an earlier page SHALL be skipped and
-the detail marked incomplete rather than failing; a duplicate id within one
-page is a malformed response.
+listing after usable job-page evidence has been collected. A first-page byte
+or deadline cut, before any job-page evidence is available, SHALL remain an
+error. A time-budget cut MUST report the effective page budget, preserving
+fractional seconds. The row budget counts every provider row, including a
+repeated id, while repeated ids are omitted from displayed jobs and the
+malformed-row count. Because GitLab pages by offset, a job id already seen on
+an earlier page SHALL be skipped and the detail marked incomplete rather than
+failing; a duplicate id within one page is a malformed response.
 
 #### Scenario: The job list shifts while it is paged
 
@@ -66,7 +69,8 @@ page is a malformed response.
 
 - **WHEN** an operation deadline shorter than the detail deadline stops the
   job pages after the first page
-- **THEN** the incomplete reason names the shorter budget in seconds
+- **THEN** the incomplete reason names the shorter budget with its available
+  fractional-second precision
 
 ### Requirement: CI rollup in the panel and statusbar
 

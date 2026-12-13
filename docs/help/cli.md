@@ -609,12 +609,16 @@ Different jobs do not wait on one another. The daemon also runs at most two
 provider log fetches at once; a cache-missing request waits up to 30 seconds
 for a slot and is then refused as busy (`unavailable`).
 
-When a GitLab job list reaches its page, row, byte or time budget (one minute
-for the whole run detail, or less when the operation has a shorter deadline),
-or the list changes while it is paged, `thegn ci view` and `ci logs` warn that
-the list is incomplete and show the jobs fetched. Incomplete
-details are not used to ingest job logs, so their logs are not cached and CI
-autofix does not start from them. `thegn ci trigger -i KEY=VALUE` inputs are
+When GitLab job pages have been collected and the list then reaches its page,
+row, byte or time budget (one minute for the whole run detail, or less when
+the operation has a shorter deadline), `thegn ci view` and `ci logs` warn that
+the list is incomplete and show the jobs fetched. A later page repeating an
+earlier job ID marks the detail incomplete and is the observable signal that
+the list shifted while it was paged.
+An incomplete job list does not block an on-demand `ci logs` fetch for a job
+that was found, and that log can be cached. Background ingestion does not
+ingest job logs from incomplete details, and CI autofix does not start from
+them. `thegn ci trigger -i KEY=VALUE` inputs are
 validated before any provider request; malformed or duplicate keys, control
 characters, and oversized keys or values are refused.
 GitLab pipeline creation is currently unavailable because the trigger contract

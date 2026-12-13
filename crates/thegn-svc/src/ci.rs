@@ -147,8 +147,8 @@ pub struct CiRunDetail {
     pub run: CiRun,
     pub discarded_jobs: usize,
     /// None when the provider returned every job; Some when a budget stopped
-    /// the listing early, so `run.jobs` is a prefix and must not be treated as
-    /// the whole run.
+    /// the listing early or GitLab pages shifted, so `run.jobs` may have gaps
+    /// and must not be treated as the whole run.
     pub incomplete: Option<CiDetailIncomplete>,
 }
 
@@ -164,7 +164,7 @@ pub enum CiDetailIncomplete {
         bytes: usize,
     },
     Deadline {
-        secs: u64,
+        budget: Duration,
     },
     /// A later page repeated jobs from an earlier one because the job list
     /// changed while it was paged (GitLab pages by offset).
@@ -183,8 +183,15 @@ impl CiDetailIncomplete {
             Self::ByteBudget { bytes } => {
                 format!("job list stopped after {bytes} bytes (byte budget)")
             }
-            Self::Deadline { secs } => {
-                format!("job list stopped after {secs} seconds (time budget)")
+            Self::Deadline { budget } => {
+                let fraction = format!("{:09}", budget.subsec_nanos());
+                let fraction = fraction.trim_end_matches('0');
+                let seconds = if fraction.is_empty() {
+                    budget.as_secs().to_string()
+                } else {
+                    format!("{}.{fraction}", budget.as_secs())
+                };
+                format!("job list stopped after {seconds} seconds (time budget)")
             }
             Self::ShiftedPages => "job list changed while it was paged (pages shifted)".to_owned(),
         }
@@ -2336,14 +2343,6 @@ fn fetch_gitlab_jobs_page(
     gitlab_page_result(result, clipped, &secrets)
 }
 
-/// Whole seconds for a deadline report, rounding a partial second up so a
-/// sub-second budget never reads as zero.
-fn deadline_report_secs(budget: Duration) -> u64 {
-    budget
-        .as_secs()
-        .saturating_add(u64::from(budget.subsec_nanos() > 0))
-}
-
 fn gitlab_page_result(
     result: Result<String, crate::issue::gh_run::RunError>,
     clipped: bool,
@@ -2372,6 +2371,7 @@ fn collect_gitlab_jobs(
     let mut jobs = Vec::new();
     let mut ids = std::collections::HashSet::new();
     let mut discarded_jobs = 0usize;
+    let mut provider_rows = 0usize;
     let mut bytes = 0usize;
     let mut complete = false;
     let mut incomplete = None;
@@ -2398,7 +2398,7 @@ fn collect_gitlab_jobs(
             }
             GitlabJobPage::OverDeadline => {
                 incomplete = Some(CiDetailIncomplete::Deadline {
-                    secs: deadline_report_secs(deadline_budget),
+                    budget: deadline_budget,
                 });
                 break;
             }
@@ -2406,6 +2406,7 @@ fn collect_gitlab_jobs(
         bytes = bytes.saturating_add(jobs_json.len());
         let page_rows = decode_provider_json::<Vec<serde_json::Value>>(&jobs_json, "GitLab jobs")?;
         let page_length = page_rows.len();
+        provider_rows = provider_rows.saturating_add(page_length);
         let (parsed, discarded) = parse_provider_row(&page_rows, gitlab_job_from_value);
         let mut page_ids = std::collections::HashSet::new();
         for job in parsed {
@@ -2422,7 +2423,7 @@ fn collect_gitlab_jobs(
             }
         }
         discarded_jobs = discarded_jobs.saturating_add(discarded);
-        if jobs.len().saturating_add(discarded_jobs) > GITLAB_JOBS_MAX_ROWS {
+        if provider_rows > GITLAB_JOBS_MAX_ROWS {
             jobs.truncate(GITLAB_JOBS_MAX_ROWS.saturating_sub(discarded_jobs));
             incomplete = Some(CiDetailIncomplete::RowBudget {
                 rows: GITLAB_JOBS_MAX_ROWS,
@@ -4019,10 +4020,12 @@ esac
                 .reason()
                 .contains("(byte budget)")
         );
-        assert!(
-            CiDetailIncomplete::Deadline { secs: 60 }
-                .reason()
-                .contains("60 seconds (time budget)")
+        assert_eq!(
+            CiDetailIncomplete::Deadline {
+                budget: Duration::from_secs(60)
+            }
+            .reason(),
+            "job list stopped after 60 seconds (time budget)"
         );
     }
 
@@ -4044,7 +4047,12 @@ esac
             .unwrap();
 
         assert_eq!(jobs.len(), 100);
-        assert_eq!(incomplete, Some(CiDetailIncomplete::Deadline { secs: 60 }));
+        assert_eq!(
+            incomplete,
+            Some(CiDetailIncomplete::Deadline {
+                budget: GITLAB_DETAIL_DEADLINE
+            })
+        );
         assert!(
             !CiRunDetail {
                 run: CiRun::default(),
@@ -4348,11 +4356,12 @@ esac
     // THE-3332: a shorter operation deadline clips the job pages; the reason
     // must name that budget, not the 60-second detail deadline.
     #[test]
-    fn gitlab_detail_deadline_reports_the_effective_budget() {
-        for (budget, secs) in [
-            (Duration::from_secs(7), 7),
-            (Duration::from_millis(2_500), 3),
-            (Duration::from_millis(1), 1),
+    fn gitlab_detail_deadline_reports_the_effective_budget_and_reason() {
+        for (budget, display) in [
+            (Duration::from_secs(7), "7 seconds"),
+            (Duration::from_millis(2_500), "2.5 seconds"),
+            (Duration::from_millis(1), "0.001 seconds"),
+            (Duration::from_millis(59_500), "59.5 seconds"),
         ] {
             let (_, _, incomplete) =
                 collect_gitlab_jobs(usize::MAX, budget, |page, _| match page {
@@ -4360,8 +4369,43 @@ esac
                     _ => Ok(GitlabJobPage::OverDeadline),
                 })
                 .unwrap();
-            assert_eq!(incomplete, Some(CiDetailIncomplete::Deadline { secs }));
+            assert_eq!(
+                incomplete,
+                Some(CiDetailIncomplete::Deadline { budget })
+            );
+            assert_eq!(
+                incomplete.unwrap().reason(),
+                format!("job list stopped after {display} (time budget)")
+            );
         }
+    }
+
+    // Repeated ids still consume rows sent by the provider; they are neither
+    // displayed twice nor counted as malformed rows, and must stop pagination.
+    #[test]
+    fn gitlab_detail_shifted_duplicate_rows_count_toward_row_budget() {
+        let mut requested_pages = Vec::new();
+        let (jobs, discarded, incomplete) =
+            collect_gitlab_jobs(usize::MAX, GITLAB_DETAIL_DEADLINE, |page, _| {
+                requested_pages.push(page);
+                let body = match page {
+                    1 => gitlab_jobs_json(1..=100),
+                    2 => gitlab_jobs_json(100..=5_000),
+                    _ => panic!("unexpected page {page}"),
+                };
+                Ok(GitlabJobPage::Body(body))
+            })
+            .unwrap();
+
+        assert_eq!(requested_pages, [1, 2]);
+        assert_eq!(jobs.len(), GITLAB_JOBS_MAX_ROWS);
+        assert_eq!(discarded, 0);
+        assert_eq!(
+            incomplete,
+            Some(CiDetailIncomplete::RowBudget {
+                rows: GITLAB_JOBS_MAX_ROWS
+            })
+        );
     }
 
     // THE-3332: job pages are CI subprocesses too; without process-tree
@@ -4372,7 +4416,8 @@ esac
         let marker = temp.path().join("spawned");
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
-            .arg(format!("touch '{}'; printf '[]'", marker.display()));
+            .arg("touch spawned; printf '[]'")
+            .current_dir(temp.path());
         let result = fetch_gitlab_jobs_page(
             false,
             cmd,
