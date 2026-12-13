@@ -152,10 +152,13 @@ pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
         } else {
             format!("{repo} ")
         };
-        let prefix_len = 2
-            + link_mark.len()
-            + repo_part.chars().count()
-            + number.chars().count()
+        // Display cells, not bytes or chars: `◈` is three UTF-8 bytes but one
+        // cell, and a CJK repo or key is two cells per char.
+        let prefix_len = UnicodeWidthStr::width(sigil.as_str())
+            + 1
+            + UnicodeWidthStr::width(link_mark)
+            + UnicodeWidthStr::width(repo_part.as_str())
+            + UnicodeWidthStr::width(number.as_str())
             + UnicodeWidthStr::width(account_tag.as_str())
             + 1;
         let title = display_clip(&row.title, cols.saturating_sub(prefix_len));
@@ -467,6 +470,67 @@ mod spec {
                 .unwrap();
             assert!(pr_line < issue_line, "{lines:?}");
         }
+    }
+
+    fn row_texts(model: &crate::chrome::FrameModel, cols: usize) -> Vec<(String, usize)> {
+        let ui = crate::panel::PanelUi {
+            open: Section::Mine,
+            width: crate::layout::PanelWidth::Normal,
+            ..Default::default()
+        };
+        content(&SectionCtx {
+            model,
+            ui: &ui,
+            cols,
+            rows: 24,
+        })
+        .into_iter()
+        .filter(|row| matches!(row.hit, Some(PanelHit::Row(Section::Mine, _))))
+        .filter_map(|row| match row.line {
+            Line::Segs(segs) => Some((
+                segs.iter().map(|s| s.text.as_str()).collect::<String>(),
+                crate::seg::seg_width(&segs),
+            )),
+            _ => None,
+        })
+        .collect()
+    }
+
+    #[test]
+    fn linked_row_title_budget_counts_cells_not_bytes() {
+        // `⊙ ◈ #1 abcdef` is exactly 13 cells; the `◈` marker is 3 bytes but
+        // one cell, so the title must not be clipped.
+        let mut work = row(WorkGroup::Assigned, "#1", 1);
+        work.title = "abcdef".into();
+        work.worktree_path = Some("/wt".into());
+        let model = crate::chrome::FrameModel {
+            panel: PanelData {
+                my_work: vec![work],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rows = row_texts(&model, 13);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].0.ends_with("abcdef"), "{:?}", rows[0]);
+        assert_eq!(rows[0].1, 13);
+    }
+
+    #[test]
+    fn wide_repo_and_key_never_push_the_row_past_cols() {
+        let mut work = row(WorkGroup::Assigned, "#課題", 1);
+        work.repo = "acme/倉庫倉庫".into();
+        work.title = "a long title that must be clipped to fit".into();
+        let model = crate::chrome::FrameModel {
+            panel: PanelData {
+                my_work: vec![work],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rows = row_texts(&model, 30);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].1 <= 30, "{:?}", rows[0]);
     }
 
     #[test]

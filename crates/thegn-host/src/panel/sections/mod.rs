@@ -324,7 +324,9 @@ pub(super) fn list_len(section: Section, ctx: &SectionCtx) -> Option<usize> {
 pub(super) fn wrap_text(s: &str, w: usize) -> Vec<String> {
     let w = w.max(4);
     let mut out = Vec::new();
-    let mut rest = s;
+    // Leading whitespace would otherwise be the first chunk's only break
+    // point and emit an empty first line.
+    let mut rest = s.trim_start();
     while !rest.is_empty() {
         let chunk = seg::take_cols(rest, w);
         if chunk.len() == rest.len() {
@@ -702,9 +704,17 @@ pub fn summary(section: Section, model: &crate::chrome::FrameModel) -> Vec<Seg> 
             if specs.is_empty() {
                 vec![seg(g2(), "none")]
             } else {
-                let running = runs.values().filter(|r| r.running).count();
-                let failed = runs
-                    .values()
+                // Only the configured tasks: the loop-owned run records
+                // outlive a worktree switch or a removed `[[tasks]]` entry,
+                // and the body lists specs, so a stale record must not light
+                // the chip (or count past the `/N` denominator).
+                let current: Vec<_> = specs
+                    .iter()
+                    .filter_map(|spec| runs.get(&spec.name))
+                    .collect();
+                let running = current.iter().filter(|r| r.running).count();
+                let failed = current
+                    .iter()
                     .filter(|r| !r.running && r.exit_code != 0)
                     .count();
                 if running > 0 {
@@ -909,8 +919,11 @@ pub fn summary(section: Section, model: &crate::chrome::FrameModel) -> Vec<Seg> 
                         seg(g(), String::new())
                     },
                 ]
-            } else {
+            } else if warnings > 0 {
                 vec![seg(hue(Hue::Amber), format!("⚠ {warnings}"))]
+            } else {
+                // Info/hint only: nothing to warn about, but not clean either.
+                vec![seg(g(), n.to_string())]
             }
         }
         Section::Symbols => {
@@ -1012,7 +1025,8 @@ fn truncate_summary(s: &str, max: usize) -> String {
 }
 
 fn compact_count(n: u64) -> String {
-    if n >= 1_000_000 {
+    // Promote at the rounding edge: 999_950 rounds to "1000.0k" otherwise.
+    if n >= 999_950 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
     } else if n >= 1_000 {
         format!("{:.1}k", n as f64 / 1_000.0)
@@ -1827,6 +1841,78 @@ mod spec {
         m.panel.stash_count = 3;
         assert!(m.panel.stashes.is_empty());
         assert_eq!(seg_text(&summary(Section::Stash, &m)), "3");
+    }
+
+    #[test]
+    fn problems_summary_with_only_info_and_hints_is_not_a_zero_warning() {
+        let seg_text = |segs: &[Seg]| segs.iter().map(|s| s.text.clone()).collect::<String>();
+        let mut m = FrameModel::default();
+        let diag = |severity| crate::panel::DiagnosticItem {
+            file: "src/lib.rs".into(),
+            line: 1,
+            col: None,
+            severity,
+            message: "note".into(),
+            source: "cargo clippy".into(),
+            code: None,
+        };
+        m.panel.diagnostics = vec![
+            diag(crate::panel::Severity::Info),
+            diag(crate::panel::Severity::Hint),
+        ];
+        let s = seg_text(&summary(Section::Problems, &m));
+        assert!(!s.contains('⚠'), "{s:?}");
+        assert_eq!(s, "2");
+
+        m.panel
+            .diagnostics
+            .push(diag(crate::panel::Severity::Warning));
+        assert_eq!(seg_text(&summary(Section::Problems, &m)), "⚠ 1");
+    }
+
+    #[test]
+    fn jobs_summary_ignores_run_records_for_unconfigured_tasks() {
+        let seg_text = |segs: &[Seg]| segs.iter().map(|s| s.text.clone()).collect::<String>();
+        let mut m = model(); // one `build` spec with a passing run
+        let stale = |name: &str, running: bool, exit_code: i32| crate::panel::TaskRunRecord {
+            name: name.into(),
+            exit_code,
+            duration_ms: 1,
+            finished_at: 1,
+            output_tail: String::new(),
+            running,
+            end: Default::default(),
+        };
+        // Records left behind by another worktree's (or a removed) task.
+        m.panel
+            .task_last_runs
+            .insert("lint".into(), stale("lint", true, 0));
+        m.panel
+            .task_last_runs
+            .insert("deploy".into(), stale("deploy", false, 1));
+        assert_eq!(seg_text(&summary(Section::Jobs, &m)), "1");
+
+        m.panel
+            .task_last_runs
+            .insert("build".into(), stale("build", false, 2));
+        assert_eq!(seg_text(&summary(Section::Jobs, &m)), "✗ 1/1");
+    }
+
+    #[test]
+    fn compact_count_promotes_at_the_rounding_edge() {
+        assert_eq!(compact_count(999), "999");
+        assert_eq!(compact_count(1_000), "1.0k");
+        assert_eq!(compact_count(999_949), "999.9k");
+        assert_eq!(compact_count(999_950), "1.0M");
+        assert_eq!(compact_count(999_999), "1.0M");
+        assert_eq!(compact_count(1_240_000), "1.2M");
+    }
+
+    #[test]
+    fn wrap_text_leading_whitespace_does_not_emit_an_empty_first_line() {
+        let out = wrap_text("  alpha beta gamma", 8);
+        assert!(out.iter().all(|line| !line.is_empty()), "{out:?}");
+        assert_eq!(out.first().map(String::as_str), Some("alpha"));
     }
 
     #[test]
