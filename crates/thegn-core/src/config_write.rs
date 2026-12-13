@@ -459,10 +459,30 @@ fn typed_value(val: &str) -> Item {
     value(val)
 }
 
+/// Whether a candidate value for `dotted` deserializes as part of a minimal
+/// Config document, independently of unrelated errors in the user's file.
+fn key_value_parses_as_config(dotted: &str, candidate: Item) -> bool {
+    let parts: Vec<&str> = dotted.split('.').filter(|s| !s.is_empty()).collect();
+    let Some((&leaf, parents)) = parts.split_last() else {
+        return false;
+    };
+    let mut doc = DocumentMut::new();
+    let mut table = doc.as_table_mut();
+    for segment in parents {
+        table = subtable(table, segment);
+    }
+    table.insert(leaf, candidate);
+    let text = doc.to_string();
+    crate::config_compat::normalize(&text)
+        .is_ok_and(|n| toml::from_str::<crate::config::Config>(&n.body).is_ok())
+}
+
 /// Set one dotted key (`a.b.c = value`), creating intermediate tables. The
 /// value's type is inferred (see `typed_value`): `true`/`false` and bare
 /// integers/floats are written with their native TOML type, everything else as a
-/// string. The general `config set` counterpart to `config get`.
+/// string. An inferred scalar that the config schema rejects where the literal
+/// string fits (a string-typed key) is written as the string. The general
+/// `config set` counterpart to `config get`.
 pub fn set_key(config_path: &Path, dotted: &str, val: &str) -> Result<()> {
     set_key_checked(config_path, dotted, val, |_, _| Ok(()))
 }
@@ -545,7 +565,23 @@ pub fn set_key_checked(
     for seg in &parts[..parts.len() - 1] {
         tbl = subtable(tbl, seg);
     }
-    tbl.insert(parts[parts.len() - 1], new_value);
+    let leaf = parts[parts.len() - 1];
+    // Infer the scalar normally, then check it against this field in isolation.
+    // This keeps numeric fields such as `window_margin` numeric when given `04`,
+    // preserves digit strings such as ZIP codes, and is not affected by an
+    // unrelated invalid value elsewhere in the user's config.
+    let scalar_non_string = new_value
+        .as_value()
+        .is_some_and(|v| v.is_integer() || v.is_float() || v.is_bool());
+    let chosen_value = if scalar_non_string
+        && !key_value_parses_as_config(&dotted, new_value.clone())
+        && key_value_parses_as_config(&dotted, value(val))
+    {
+        value(val)
+    } else {
+        new_value
+    };
+    tbl.insert(leaf, chosen_value);
     write_document_fenced_checked(config_path, &doc, expected.as_deref(), check)
 }
 
@@ -1540,6 +1576,49 @@ mod tests {
         // caused (typed field := quoted string ⇒ load_layered discards everything).
         toml::from_str::<crate::config::Config>(&text)
             .expect("config with a bool/int set must still parse");
+    }
+
+    #[test]
+    fn set_key_keeps_digit_strings_for_string_typed_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("set_digits.toml");
+        // Leading zeroes are preserved for string keys such as ZIP codes.
+        set_key(&p, "weather.location", "02134").unwrap();
+        // No leading zero: still string-typed, so must not become an integer.
+        set_key(&p, "base_branch", "12345").unwrap();
+        // Numeric keys still receive native integers when the CLI value has a
+        // leading zero; integer inference is resolved against the target field.
+        set_key(&p, "window_margin", "04").unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        let doc = text.parse::<DocumentMut>().unwrap();
+        assert_eq!(doc["weather"]["location"].as_str(), Some("02134"));
+        assert_eq!(doc["base_branch"].as_str(), Some("12345"));
+        assert_eq!(doc["window_margin"].as_integer(), Some(4));
+        let cfg: crate::config::Config =
+            toml::from_str(&text).expect("string-typed digits must keep the file parseable");
+        assert_eq!(cfg.weather.location, "02134");
+        // Integer-typed keys are still written as integers.
+        set_key(&p, "pr.ttl_secs", "120").unwrap();
+        let doc = std::fs::read_to_string(&p)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert_eq!(doc["pr"]["ttl_secs"].as_integer(), Some(120));
+    }
+
+    #[test]
+    fn set_key_resolves_target_type_despite_unrelated_config_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("set_with_unrelated_error.toml");
+        std::fs::write(&p, "[stats]\nbattery_warn = 256\n").unwrap();
+
+        // The existing u8 error must not make the writer infer a numeric value
+        // for this String field and add a second deserialization error.
+        set_key(&p, "weather.location", "94110").unwrap();
+
+        let text = std::fs::read_to_string(&p).unwrap();
+        let doc = text.parse::<DocumentMut>().unwrap();
+        assert_eq!(doc["weather"]["location"].as_str(), Some("94110"));
     }
 
     fn agent_names(text: &str) -> Vec<String> {
