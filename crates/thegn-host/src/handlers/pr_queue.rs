@@ -1290,6 +1290,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn drive_reports_a_local_queue_read_failure() {
+        let (_state, repo) = refused_acme();
+        let db = Db::open().unwrap();
+        rusqlite::Connection::open(thegn_core::db::state_db_path())
+            .unwrap()
+            .execute_batch("DROP TABLE pr_queue")
+            .unwrap();
+        drop(db);
+        let mut cfg = Config::default();
+        cfg.pr_queue.enabled = true;
+        let sent = std::cell::RefCell::new(Vec::new());
+
+        drive_blocking(&cfg, &repo, DriveMode::Ui, |message| {
+            sent.borrow_mut().push(message);
+        });
+
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            matches!(&sent[0], PrqMsg::Failed(message) if message.contains("pr_queue")),
+            "an unreadable local queue must be a failed pass, not an empty one"
+        );
+    }
+
     fn agent_queue(sandbox: bool) -> thegn_core::config::PrQueueConfig {
         thegn_core::config::PrQueueConfig {
             enabled: true,

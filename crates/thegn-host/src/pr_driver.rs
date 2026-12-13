@@ -328,7 +328,10 @@ pub(crate) fn drive_queue(
                 // about the PR — leave the row's status and last known head
                 // alone so `foreign_push` still has something to compare, and
                 // let the poller's backoff handle the retry.
-                let wait = record_failure(&item.key, now, cfg.poll_secs());
+                // The request itself may have taken longer than the retry
+                // interval. Start the window when the failure is observed so
+                // the warning's promised wait begins now.
+                let wait = record_failure(&item.key, thegn_core::util::now(), cfg.poll_secs());
                 let msg = format!(
                     "PR #{}: {} — retrying in {wait}s",
                     item.number,
@@ -905,8 +908,10 @@ pub(crate) fn drive_queue(
                     false,
                 ) {
                     out.warnings.push(format!("PR #{}: {reason}", item.number));
-                    out.needs_human.push(item.number);
-                    step(PrqStatus::NeedsHuman.as_str(), reason, &mut progress);
+                    // Revalidation is a diagnostic for this pass, not a
+                    // durable settled transition. Preserve the existing row
+                    // status so the panel and inbox agree with the DB.
+                    step(&current_status(db, &item.key), reason, &mut progress);
                     continue;
                 }
                 let actual_branch = read_checkout(
@@ -2315,19 +2320,20 @@ mod tests {
             pr_url: Some("https://github.com/me/repo/pull/8".into()),
             ..item()
         };
-        // Arm `later`'s window so it closes one second from now.
+        // The first row's forge call outlasts that window.
+        let forge = FakeForge::new(None).with_status_delay(std::time::Duration::from_millis(2100));
+        let (_dir, db) = temp_db("prq-clock-per-row");
+        // Arm `later`'s window after setup. Two seconds leaves room for a
+        // boundary immediately after sampling while remaining shorter than
+        // the first row's 2.1-second forge call.
         let start = thegn_core::util::now();
         let wait = record_failure(&later.key, start, 60);
         record_success(&later.key);
         assert_eq!(
-            record_failure(&later.key, start + 1 - wait as i64, 60),
+            record_failure(&later.key, start + 2 - wait as i64, 60),
             wait
         );
         assert!(backoff_active(&later.key, start));
-
-        // The first row's forge call outlasts that window.
-        let forge = FakeForge::new(None).with_status_delay(std::time::Duration::from_millis(2100));
-        let (_dir, db) = temp_db("prq-clock-per-row");
         let _ = drive_queue(
             &cfg(),
             &Config::default(),
@@ -2344,6 +2350,50 @@ mod tests {
             calls.iter().any(|c| c == "pr_status Number(8)"),
             "an expired window must not skip the row: {calls:?}"
         );
+    }
+
+    #[test]
+    fn slow_fetch_failure_starts_backoff_when_the_failure_is_observed() {
+        let key = "/repo#slow-fetch-failure";
+        record_success(key);
+        let (dir, db) = temp_db("prq-slow-fetch-failure");
+        let failed = saved_bound_item(
+            &dir,
+            &db,
+            PrItem {
+                key: key.into(),
+                ..item()
+            },
+        );
+        let forge = FakeForge::new(None)
+            .with_status_delay(std::time::Duration::from_millis(15_100));
+        let mut config = cfg();
+        config.poll_interval_secs = 15;
+
+        let first = drive_queue(
+            &config,
+            &Config::default(),
+            &forge,
+            Path::new("/repo"),
+            &db,
+            vec![failed.clone()],
+            |_| {},
+        );
+        assert_eq!(forge.calls().len(), 1);
+        assert_eq!(first.warnings.len(), 1);
+
+        let second = drive_queue(
+            &config,
+            &Config::default(),
+            &forge,
+            Path::new("/repo"),
+            &db,
+            vec![failed],
+            |_| {},
+        );
+        assert!(second.warnings.is_empty());
+        assert_eq!(forge.calls().len(), 1, "the immediate pass must skip the row");
+        record_success(key);
     }
 
     #[test]
@@ -2838,6 +2888,10 @@ mod tests {
         use crate::pr_authorship::tests::Fixture;
         use std::sync::atomic::Ordering;
 
+        if crate::agent_run::headless_unsupported().is_some() {
+            return;
+        }
+        let _state = crate::testenv::IsolatedState::new();
         let fixture = Fixture::new();
         let path = fixture.dir.path().to_str().unwrap();
         let db = &fixture.db;
@@ -2890,13 +2944,15 @@ mod tests {
 
         assert!(!sentinel.exists());
         assert_eq!(forge.proof_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(out.needs_human, vec![7]);
-        assert_eq!(db.list_pr_queue().unwrap()[0].agent_attempts, 1);
+        assert!(out.needs_human.is_empty());
+        let durable = db.list_pr_queue().unwrap().remove(0);
+        assert_eq!(durable.status, PrqStatus::BlockedCi.as_str());
+        assert_eq!(durable.agent_attempts, 1);
         assert!(
             steps.iter().any(|(number, status, detail)| *number == 7
-                && status == PrqStatus::NeedsHuman.as_str()
+                && status == PrqStatus::BlockedCi.as_str()
                 && detail.contains("own-PR automation held")),
-            "the hold must reach the progress callback like every other hold: {steps:?}"
+            "the diagnostic must reach progress without claiming settlement: {steps:?}"
         );
     }
 

@@ -356,6 +356,12 @@ feature is disabled.
 - **THEN** each pull request's outcome is reported and `--json` emits a
   machine-readable summary
 
+#### Scenario: An unreadable local queue is reported as a failure
+
+- **WHEN** a CLI queue operation or host refresh cannot read the local PR queue
+- **THEN** the CLI returns an error or the host reports a failed pass, rather
+  than treating the queue as empty
+
 #### Scenario: Disabled leaves no surfaces behind
 
 - **WHEN** `[pr_queue] enabled` is false
