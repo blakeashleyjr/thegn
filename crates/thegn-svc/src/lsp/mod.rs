@@ -945,7 +945,7 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
     let mut key: Option<(usize, usize, usize)> = None;
     let mut in_params = false;
     let key_is = |key: Option<(usize, usize, usize)>, d: usize, name: &[u8]| {
-        key.is_some_and(|(kd, a, b)| kd == d && &input[a..b] == name)
+        key.is_some_and(|(kd, a, b)| kd == d && json_str_eq(&input[a..b], name))
     };
     while i < input.len() {
         match input[i] {
@@ -1027,28 +1027,80 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
                     i += 1;
                 }
                 if key_is(key, 1, b"id") {
-                    env.id = std::str::from_utf8(&input[start..i])
-                        .ok()
-                        .and_then(|n| n.parse().ok());
+                    env.id = parse_json_integer(input, start, i);
                     env.string_id = None;
                 }
                 key = None;
             }
-            _ => i += 1,
+            byte => {
+                if !byte.is_ascii_whitespace() {
+                    key = None;
+                }
+                i += 1;
+            }
         }
     }
     env
 }
 
-/// Compare a raw JSON string body with a literal, treating `\/` as `/`
-/// (the only escape either comparand may carry).
+/// Parse an integer id only when its complete JSON number token is an integer.
+fn parse_json_integer(input: &[u8], start: usize, end: usize) -> Option<i64> {
+    let token = &input[start..end];
+    let digits = if token.first() == Some(&b'-') {
+        &token[1..]
+    } else {
+        token
+    };
+    let valid_digits = !digits.is_empty()
+        && digits.iter().all(u8::is_ascii_digit)
+        && (digits.len() == 1 || digits[0] != b'0');
+    let ends_at_boundary = input
+        .get(end)
+        .is_none_or(|byte| matches!(byte, b' ' | b'\n' | b'\r' | b'\t' | b',' | b'}' | b']'));
+    if valid_digits && ends_at_boundary {
+        std::str::from_utf8(token).ok()?.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// Compare a raw JSON string body with an ASCII literal, decoding JSON escapes.
 fn json_str_eq(raw: &[u8], plain: &[u8]) -> bool {
     let mut i = 0usize;
     let mut j = 0usize;
     while i < raw.len() && j < plain.len() {
-        let byte = if raw[i] == b'\\' && raw.get(i + 1) == Some(&b'/') {
-            i += 2;
-            b'/'
+        let byte = if raw[i] == b'\\' {
+            i += 1;
+            let Some(&escaped) = raw.get(i) else {
+                return false;
+            };
+            i += 1;
+            match escaped {
+                b'"' | b'\\' | b'/' => escaped,
+                b'b' => 0x08,
+                b'f' => 0x0c,
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'u' => {
+                    let Some(digits) = raw.get(i..i + 4) else {
+                        return false;
+                    };
+                    let mut value = 0u16;
+                    for digit in digits {
+                        let Some(hex) = (*digit as char).to_digit(16) else {
+                            return false;
+                        };
+                        value = (value << 4) | hex as u16;
+                    }
+                    i += 4;
+                    if value > u8::MAX as u16 {
+                        return false;
+                    }
+                    value as u8
+                }
+                _ => return false,
+            }
         } else {
             i += 1;
             raw[i - 1]
@@ -3104,7 +3156,7 @@ fn envelope_request_id(env: &Envelope, body: &[u8]) -> Option<Value> {
     }
     let (start, end) = env.string_id?;
     let raw = body.get(start..end)?;
-    if raw.len() > limits::MAX_IDENTITY_BYTES {
+    if raw.len() > limits::MAX_BODY_BYTES {
         return None;
     }
     serde_json::from_slice::<String>(raw)
@@ -5474,6 +5526,8 @@ mod tests {
             br"textDocument/publishDiagnosticsX",
             b"textDocument/publishDiagnostics"
         ));
+        assert!(json_str_eq(br"m\u0065thod", b"method"));
+        assert!(json_str_eq(br"\u0069d", b"id"));
         // Any other escape is not decoded here (the loss falls back to the stream).
         assert_eq!(unescape_solidus(br"file:\u002Fx"), None);
     }
@@ -5494,6 +5548,9 @@ mod tests {
             );
         }
         assert_eq!(scan_envelope(br#"{"id":-7,"result":null}"#).id, Some(-7));
+        for body in [br#"{"id":1x,"result":null}"#[..], br#"{"id":+1,"result":null}"#] {
+            assert_eq!(scan_envelope(body).id, None);
+        }
         let env = scan_envelope(br#"{"id":12,"result":null}"#);
         assert_eq!((env.id, env.has_method), (Some(12), false));
     }
@@ -5571,6 +5628,60 @@ mod tests {
     }
 
     #[test]
+    fn over_budget_request_echoes_a_long_string_id() {
+        let id = "i".repeat(4_096);
+        let big = "x".repeat(limits::MAX_JSON_STRING_BYTES + 1);
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":"{id}","method":"workspace/configuration","params":{{"section":"{big}"}}}}"#
+        );
+        assert!(request.len() < limits::MAX_BODY_BYTES);
+        assert!(preflight_json(request.as_bytes()).is_err());
+        let out = reader_replies(Arc::new(Mutex::new(HashMap::new())), framing::encode(&request));
+        let reply: Value = out
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| serde_json::from_str(body).unwrap())
+            .expect("reply frame");
+        assert_eq!(reply["id"], json!(id));
+        assert_eq!(reply["error"]["code"], json!(JSONRPC_INVALID_REQUEST));
+    }
+
+    #[test]
+    fn escaped_envelope_keys_reply_and_preserve_colliding_waiter() {
+        let big = "x".repeat(limits::MAX_JSON_STRING_BYTES + 1);
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","m\u0065thod":"workspace/configuration","\u0069d":5,"params":{{"section":"{big}"}}}}"#
+        );
+        let mut wire = framing::encode(&request);
+        wire.extend(framing::encode(r#"{"jsonrpc":"2.0","id":5,"result":["kept"]}"#));
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(5, waiter_tx)])));
+        let out = reader_replies(pending, wire);
+        let reply: Value = out
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| serde_json::from_str(body).unwrap())
+            .expect("error reply frame");
+        assert_eq!(reply["id"], json!(5));
+        assert_eq!(reply["error"]["code"], json!(JSONRPC_INVALID_REQUEST));
+        assert!(matches!(
+            waiter_rx.try_recv(),
+            Ok(Ok(Value::Array(items))) if items == vec![json!("kept")]
+        ));
+    }
+
+    #[test]
+    fn malformed_integer_prefix_does_not_fail_pending_request() {
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(1, waiter_tx)])));
+        let mut wire = framing::encode(r#"{"jsonrpc":"2.0","id":1x,"result":null}"#);
+        wire.extend(framing::encode(r#"{"jsonrpc":"2.0","id":1,"result":"kept"}"#));
+        reader_replies(pending, wire);
+        assert!(matches!(
+            waiter_rx.try_recv(),
+            Ok(Ok(Value::String(value))) if value == "kept"
+        ));
+    }
+
+    #[test]
     fn over_limit_publication_marks_non_utf8_document_lost() {
         let Some(path) = crate::plugin::platform::non_utf8_path_for_test(Path::new("/fixture"))
         else {
@@ -5578,6 +5689,16 @@ mod tests {
         };
         let (diag_tx, diag_rx) = diagnostics_channel();
         let generation = diag_tx.register(Path::new("/fixture"), "fixture").unwrap();
+        diag_tx.publish(PublishedDiagnostics {
+            root: PathBuf::from("/fixture"),
+            path: path.clone(),
+            scope: LocationScope::InWorktree,
+            diagnostics: vec![],
+            server_identity: "fixture".into(),
+            generation,
+            sequence: 1,
+            complete: true,
+        });
         let body = format!(
             r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"file:///fixture/src-%FF.rs","diagnostics":[{{"message":"{}"}}]}}}}"#,
             "x".repeat(limits::MAX_JSON_STRING_BYTES + 1)
@@ -5589,6 +5710,7 @@ mod tests {
         );
         ctx.generation = generation;
         reader_loop(Box::new(std::io::Cursor::new(framing::encode(&body))), ctx);
+        assert!(!diag_rx.has_pending(), "the older publication is superseded");
         let marks = diag_rx.take_loss_marks();
         assert_eq!(marks.documents.len(), 1, "loss is recorded per document");
         assert_eq!(

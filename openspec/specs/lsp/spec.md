@@ -281,8 +281,9 @@ LSP and bridge readers SHALL use bounded header, body, buffer and dispatch work 
 
 #### Scenario: Over-budget or unparseable message
 
-- **WHEN** a framed body fails the JSON bounds or does not parse
-- **THEN** the client SHALL recover only its top-level envelope with a linear scan: a server-to-client request (top-level `method` plus an integer or string `id`) SHALL be answered with a JSON-RPC error reply (`-32600` when over budget, `-32700` when not valid JSON) so the server never waits for it; a response SHALL fail only the pending request whose `id` is exactly that integer (a fractional or exponent `id` matches none)
+- **WHEN** a framed body is within the framing cap but exceeds the JSON bounds
+- **THEN** the client SHALL recover only its top-level envelope with a linear scan: a server-to-client request (top-level `method` plus a complete integer or recoverable string `id`) SHALL be offered a JSON-RPC `-32600` error reply; a response SHALL fail only the pending request whose `id` is exactly that integer (a fractional, exponent, or malformed `id` matches none)
+- **AND** the reply SHALL be serialized within the 64 MiB outbound body cap and admitted only when the bounded writer queue (64 messages, 64 MiB total queued body bytes) has capacity; when admission fails, the reply may be dropped and the stream remains open
 
 #### Scenario: Poisoned request table
 
