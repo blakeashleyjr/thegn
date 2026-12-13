@@ -57,8 +57,6 @@ pub enum RunError {
     Timeout,
     /// Stdout exceeded its cap; the process group was killed.
     Truncated,
-    /// Output pipes stayed open past the deadline (a descendant escaped the
-    /// process group); the readers were detached.
     /// The awaiting future was dropped before the run finished.
     Cancelled,
     /// Non-zero exit. `stderr` is raw (callers redact it).

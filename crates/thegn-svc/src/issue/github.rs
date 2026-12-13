@@ -157,9 +157,27 @@ impl GitHubIssuesBackend {
         Ok(selected)
     }
 
+    #[cfg(test)]
     fn effective_host(&self, filter_repo: Option<&str>) -> Result<Option<String>, IssueError> {
         let repo = self.effective_repo(filter_repo)?;
         self.host_for_repo(repo.as_deref())
+    }
+
+    /// The host response URLs must carry for an invocation scoped to `repo`.
+    /// A host-qualified repo or `GH_HOST` decides it; an unqualified repo means
+    /// github.com. With no repo at all, `gh` resolves the repository from the
+    /// anchored worktree's git remotes, so the expected host comes from those
+    /// same remotes (a GitHub Enterprise worktree without `GH_HOST`) instead
+    /// of assuming github.com and rejecting every row.
+    async fn expected_host(&self, repo: Option<&str>) -> Result<Option<String>, IssueError> {
+        let host = self.host_for_repo(repo)?;
+        if host.is_some() || repo.is_some() {
+            return Ok(host);
+        }
+        match &self.dir {
+            Some(dir) => Ok(worktree_remote_host(dir).await),
+            None => Ok(None),
+        }
     }
 
     fn host_for_repo(&self, repo: Option<&str>) -> Result<Option<String>, IssueError> {
@@ -175,6 +193,124 @@ impl GitHubIssuesBackend {
         }
         Ok(host)
     }
+}
+
+/// Short bound for the local `git config` / `ssh -G` lookups behind
+/// `GitHubIssuesBackend::expected_host`; neither touches the network.
+const LOCAL_LOOKUP_LIMITS: Limits = Limits {
+    timeout: std::time::Duration::from_secs(5),
+    max_stdout: 64 * 1024,
+    max_stderr: 4 * 1024,
+};
+
+/// The non-github.com host `gh` would resolve the repository in `dir` to, or
+/// `None` (github.com, or nothing usable) to keep the default. Mirrors `gh`:
+/// pick the remote it would (see `pick_gh_remote`) and translate an SSH
+/// host alias through `ssh -G`, as `gh` does, so an alias for github.com
+/// (`git@github-work:o/r`) still means github.com.
+async fn worktree_remote_host(dir: &std::path::Path) -> Option<String> {
+    // `git_cmd` scrubs inherited GIT_DIR & co so the lookup reads `dir`'s repo.
+    let mut git = thegn_core::util::git_cmd(dir);
+    git.args(["config", "--get-regexp", r"^remote\..*\.(url|gh-resolved)$"]);
+    let config = gh_run::run(git, LOCAL_LOOKUP_LIMITS).await.ok()?;
+    let url = pick_gh_remote(&config)?;
+    let (mut host, ssh) = remote_url_host(&url)?;
+    if ssh {
+        let mut cmd = Command::new("ssh");
+        cmd.args(["-G", "--", &host]).current_dir(dir);
+        if let Ok(out) = gh_run::run(cmd, LOCAL_LOOKUP_LIMITS).await
+            && let Some(resolved) = out
+                .lines()
+                .find_map(|line| line.strip_prefix("hostname "))
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+        {
+            host = resolved.to_owned();
+        }
+    }
+    normalize_remote_host(&host)
+}
+
+/// From `git config --get-regexp '^remote\..*\.(url|gh-resolved)$'` output,
+/// the URL of the remote `gh` treats as the base repository: one marked
+/// `gh-resolved` (by `gh repo set-default`) wins, then `gh`'s remote-name
+/// order `upstream`, `github`, `origin`, then the rest in config order.
+fn pick_gh_remote(config: &str) -> Option<String> {
+    let mut urls: Vec<(&str, &str)> = Vec::new();
+    let mut resolved: Vec<&str> = Vec::new();
+    for line in config.lines() {
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some((name, field)) = key
+            .strip_prefix("remote.")
+            .and_then(|rest| rest.rsplit_once('.'))
+        else {
+            continue;
+        };
+        match field {
+            "url" if !urls.iter().any(|(n, _)| *n == name) => urls.push((name, value.trim())),
+            "gh-resolved" => resolved.push(name),
+            _ => {}
+        }
+    }
+    let rank = |name: &str| {
+        let by_name = match name {
+            "upstream" => 1,
+            "github" => 2,
+            "origin" => 3,
+            _ => 4,
+        };
+        if resolved.contains(&name) { 0 } else { by_name }
+    };
+    // Stable sort: equal ranks keep config order.
+    urls.sort_by_key(|(name, _)| rank(name));
+    urls.first().map(|(_, url)| (*url).to_owned())
+}
+
+/// The host of a git remote URL and whether it is reached over SSH (so the
+/// name may be an `ssh_config` alias). Handles `scheme://[user@]host[:port]/…`
+/// and scp-like `[user@]host:path`; local paths yield `None`.
+fn remote_url_host(url: &str) -> Option<(String, bool)> {
+    if url.contains("://") {
+        let parsed = reqwest::Url::parse(url).ok()?;
+        let ssh = match parsed.scheme() {
+            "https" | "http" | "git" => false,
+            "ssh" | "git+ssh" | "ssh+git" => true,
+            _ => return None,
+        };
+        let host = parsed.host_str().filter(|h| !h.is_empty())?;
+        return Some((host.to_owned(), ssh));
+    }
+    // scp-like syntax requires the ':' before any '/' (else it's a path).
+    let (authority, _) = url.split_once(':')?;
+    if authority.contains('/') {
+        return None;
+    }
+    let host = authority.rsplit('@').next().filter(|h| !h.is_empty())?;
+    Some((host.to_owned(), true))
+}
+
+/// Lower-case and validate a remote host; github.com (and its SSH-over-443
+/// alias) maps to `None` so the default path is unchanged.
+fn normalize_remote_host(host: &str) -> Option<String> {
+    let host = host.trim().to_ascii_lowercase();
+    if matches!(host.as_str(), "github.com" | "ssh.github.com") {
+        return None;
+    }
+    super::identity::github_host_for_url(&host).ok()?;
+    Some(host)
+}
+
+/// Shared local title check for create and update: `gh --title` takes one
+/// line, and an empty title is rejected remotely anyway.
+fn validate_title(title: &str) -> Result<(), IssueError> {
+    if title.trim().is_empty() || title.chars().any(char::is_control) {
+        return Err(IssueError::Policy(
+            "issue title must be non-empty single-line text",
+        ));
+    }
+    Ok(())
 }
 
 /// Record `repo` as the selected scope, rejecting a different earlier one.
@@ -497,7 +633,8 @@ impl IssueBackend for GitHubIssuesBackend {
         filter: &'a IssueFilter,
     ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>> {
         Box::pin(async move {
-            let expected_host = self.effective_host(filter.repo.as_deref())?;
+            let scope = self.effective_repo(filter.repo.as_deref())?;
+            let expected_host = self.expected_host(scope.as_deref()).await?;
             let limit_str = effective_issue_limit(filter.limit).to_string();
             let mut args: Vec<&str> = vec![
                 "issue",
@@ -548,7 +685,7 @@ impl IssueBackend for GitHubIssuesBackend {
             let (id_repo, number) = split_id(id)?;
             let scoped = self.resolve_scope(id_repo, true)?;
             let repo = scoped.as_deref();
-            let expected_host = self.host_for_repo(repo)?;
+            let expected_host = self.expected_host(repo).await?;
             let mut args: Vec<&str> = vec![
                 "issue",
                 "view",
@@ -581,7 +718,8 @@ impl IssueBackend for GitHubIssuesBackend {
     ) -> BoxFuture<'a, Result<Issue, IssueError>> {
         Box::pin(async move {
             let scope = self.resolve_scope(draft.project_id.as_deref(), true)?;
-            let expected_host = self.host_for_repo(scope.as_deref())?;
+            validate_title(&draft.title)?;
+            let expected_host = self.expected_host(scope.as_deref()).await?;
             let mut args = vec!["issue", "create", "--title", &draft.title];
             let body_val;
             if let Some(body) = &draft.body {
@@ -633,14 +771,10 @@ impl IssueBackend for GitHubIssuesBackend {
             let (id_repo, number) = split_id(id)?;
             let scoped = self.resolve_scope(id_repo, true)?;
             let repo = scoped.as_deref();
-            let expected_host = self.host_for_repo(repo)?;
-            if let Some(title) = patch.title.as_deref()
-                && (title.trim().is_empty() || title.chars().any(char::is_control))
-            {
-                return Err(IssueError::Policy(
-                    "issue title must be non-empty single-line text",
-                ));
+            if let Some(title) = patch.title.as_deref() {
+                validate_title(title)?;
             }
+            let expected_host = self.expected_host(repo).await?;
             // Scope every mutation to the issue's own repo — without `--repo`, `gh`
             // resolves against the process cwd and can close/edit the wrong repo's
             // issue #N.
@@ -756,7 +890,8 @@ impl IssueBackend for GitHubIssuesBackend {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>> {
         Box::pin(async move {
-            let expected_host = self.effective_host(None)?;
+            let scope = self.effective_repo(None)?;
+            let expected_host = self.expected_host(scope.as_deref()).await?;
             let limit_str = effective_issue_limit(limit).to_string();
             let mut args: Vec<&str> = vec![
                 "issue",
@@ -1123,6 +1258,88 @@ mod tests {
         assert!(issue.assignees.is_empty());
         assert!(issue.labels.is_empty());
         assert_eq!(issue.updated_at_ms, 0, "missing updatedAt ⇒ 0");
+    }
+
+    #[test]
+    fn remote_url_host_handles_git_url_forms() {
+        assert_eq!(
+            remote_url_host("https://ghe.example/o/r.git"),
+            Some(("ghe.example".into(), false))
+        );
+        assert_eq!(
+            remote_url_host("ssh://git@ghe.example:2222/o/r.git"),
+            Some(("ghe.example".into(), true))
+        );
+        assert_eq!(
+            remote_url_host("git@ghe.example:o/r.git"),
+            Some(("ghe.example".into(), true))
+        );
+        assert_eq!(
+            remote_url_host("github-work:o/r"),
+            Some(("github-work".into(), true))
+        );
+        assert_eq!(remote_url_host("/srv/git/r.git"), None);
+        assert_eq!(remote_url_host("./rel/path:odd"), None);
+        assert_eq!(remote_url_host("file:///srv/git/r.git"), None);
+    }
+
+    #[test]
+    fn pick_gh_remote_follows_gh_remote_priority() {
+        let config = "remote.fork.url https://ghe.example/me/r.git\n\
+                      remote.origin.url https://ghe.example/o/r.git\n\
+                      remote.upstream.url https://up.example/o/r.git\n";
+        assert_eq!(
+            pick_gh_remote(config).as_deref(),
+            Some("https://up.example/o/r.git")
+        );
+        let resolved = format!("{config}remote.fork.gh-resolved base\n");
+        assert_eq!(
+            pick_gh_remote(&resolved).as_deref(),
+            Some("https://ghe.example/me/r.git")
+        );
+        assert_eq!(
+            pick_gh_remote("remote.a.b.url git@ghe.example:o/r.git\n").as_deref(),
+            Some("git@ghe.example:o/r.git"),
+            "remote names may contain dots"
+        );
+        assert_eq!(pick_gh_remote(""), None);
+    }
+
+    #[test]
+    fn normalize_remote_host_keeps_github_com_on_the_default_path() {
+        assert_eq!(normalize_remote_host("github.com"), None);
+        assert_eq!(normalize_remote_host("SSH.GitHub.com"), None);
+        assert_eq!(
+            normalize_remote_host("GHE.Example"),
+            Some("ghe.example".into())
+        );
+        assert_eq!(normalize_remote_host("bad_host"), None);
+    }
+
+    /// Regression (THE-3438): `create_issue` applies the same local title
+    /// check as `update_issue` instead of handing a blank or multi-line title
+    /// to `gh issue create --title`.
+    #[tokio::test]
+    async fn invalid_create_title_is_rejected_before_spawning_gh() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut backend = GitHubIssuesBackend::new(vec!["--repo".into(), "o/r".into()]);
+        backend.program = Some(dir.path().join("missing-gh").into_os_string());
+        for title in ["", " \t ", "two\nlines"] {
+            let error = backend
+                .create_issue(&IssueDraft {
+                    title: title.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    IssueError::Policy("issue title must be non-empty single-line text")
+                ),
+                "{title:?}: {error:?}"
+            );
+        }
     }
 
     #[tokio::test]
