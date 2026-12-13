@@ -87,14 +87,35 @@ pub(crate) fn managed_custody_accounts(pc: &thegn_core::config::EnvProviderConfi
     accounts
 }
 
+/// Provider names under which custody for `pc` may be recorded. The service
+/// layer writes custody under the canonical kind name (`"fly"`, `"hetzner"`),
+/// while the config accepts any casing (`provider = "Fly"`), so the canonical
+/// name comes first; the configured spelling is kept as a fallback for records
+/// a host path wrote verbatim.
+fn custody_providers(pc: &thegn_core::config::EnvProviderConfig) -> Vec<&str> {
+    use thegn_core::config::EnvProviderKind as K;
+    let raw = pc.provider.trim();
+    let kind = K::of(raw);
+    let mut providers = Vec::with_capacity(2);
+    if kind != K::Custom {
+        providers.push(kind.as_str());
+    }
+    if !providers.contains(&raw) {
+        providers.push(raw);
+    }
+    providers
+}
+
 pub(crate) fn managed_custody_record(
     pc: &thegn_core::config::EnvProviderConfig,
     name: &str,
 ) -> anyhow::Result<Option<thegn_core::managed_ssh::AuthorizedKeyRecord>> {
     let mut matches = Vec::new();
-    for account in managed_custody_accounts(pc) {
-        if let Some(record) = thegn_core::managed_ssh::read(pc.provider.trim(), &account, name)? {
-            matches.push(record);
+    for provider in custody_providers(pc) {
+        for account in managed_custody_accounts(pc) {
+            if let Some(record) = thegn_core::managed_ssh::read(provider, &account, name)? {
+                matches.push(record);
+            }
         }
     }
     anyhow::ensure!(
@@ -982,7 +1003,15 @@ fn sandbox_id_from(
     derived: &str,
 ) -> anyhow::Result<String> {
     match binding {
-        Ok(Some(bound)) => Ok(bound),
+        // Warm-pool bindings are persisted state, not trusted input: hold them
+        // to the same canonical-id boundary `provider_sandbox_name_checked`
+        // applies before they reach ssh proxies, workdirs or provider APIs.
+        Ok(Some(bound)) => {
+            thegn_core::envbuild::ProviderId::parse(&bound).map_err(|_| {
+                anyhow::anyhow!("persisted provider sandbox binding is not canonical")
+            })?;
+            Ok(bound)
+        }
         Ok(None) => Ok(derived.to_string()),
         Err(error) => Err(error.context(UNREADABLE_BINDING_CONTEXT)),
     }
@@ -1279,6 +1308,56 @@ mod tests {
         assert_eq!(sandbox_id_from(Ok(None), "derived").unwrap(), "derived");
         let error = sandbox_id_from(Err(anyhow::anyhow!("disk I/O error")), "derived").unwrap_err();
         assert!(format!("{error:#}").contains("refusing to fall back"));
+    }
+
+    #[test]
+    fn sandbox_id_refuses_a_non_canonical_persisted_binding() {
+        for bad in [
+            "",
+            "../../etc/passwd",
+            "spare;rm -rf ~",
+            "spare 1",
+            "-spare",
+        ] {
+            let error = sandbox_id_from(Ok(Some(bad.into())), "derived").unwrap_err();
+            assert!(format!("{error:#}").contains("not canonical"), "{bad:?}");
+        }
+        assert_eq!(
+            sandbox_id_from(Ok(Some("tg-spare-1".into())), "derived").unwrap(),
+            "tg-spare-1"
+        );
+    }
+
+    #[test]
+    fn custody_lookup_finds_records_written_under_the_canonical_kind() {
+        let _state = crate::testenv::IsolatedState::new();
+        // The config accepts any casing; the service layer records custody
+        // under the canonical kind name.
+        let pc = thegn_core::config::EnvProviderConfig {
+            provider: " Fly ".into(),
+            api_key_env: "FLY_WORK_TOKEN".into(),
+            ..Default::default()
+        };
+        assert_eq!(custody_providers(&pc), vec!["fly", "Fly"]);
+        let account = managed_custody_account(&pc);
+        thegn_core::managed_ssh::record_authorized(
+            "fly",
+            &account,
+            "tg-fly-a",
+            std::path::Path::new("/tmp/thegn-test-key"),
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn",
+        )
+        .unwrap();
+        let record = managed_custody_record(&pc, "tg-fly-a")
+            .unwrap()
+            .expect("custody recorded under the canonical kind is found");
+        assert_eq!(record.provider, "fly");
+        assert_eq!(record.account, account);
+        let custom = thegn_core::config::EnvProviderConfig {
+            provider: "my-cloud".into(),
+            ..Default::default()
+        };
+        assert_eq!(custody_providers(&custom), vec!["my-cloud"]);
     }
 
     #[test]

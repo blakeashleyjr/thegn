@@ -118,6 +118,15 @@ mod machine {
         }
     }
 
+    /// Where flamegraphs are written: `$XDG_STATE_HOME/thegn/profiles/`, as
+    /// the module docs and `just profile` advertise. Not under `thegn_dir()`,
+    /// whose `profiles/` holds thegn's named user profiles.
+    pub fn output_dir() -> PathBuf {
+        thegn_core::util::xdg_state_home()
+            .join("thegn")
+            .join("profiles")
+    }
+
     /// Create (or validate) the owner-only output directory.
     fn prepare_dir(dir: &Path) -> Result<(), String> {
         std::fs::DirBuilder::new()
@@ -203,6 +212,17 @@ mod machine {
                 },
                 dir.to_path_buf(),
             )
+        }
+
+        #[test]
+        fn output_dir_is_the_documented_state_path() {
+            let _state = crate::testenv::IsolatedState::new();
+            let state_home = std::path::PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());
+            assert_eq!(output_dir(), state_home.join("thegn").join("profiles"));
+            assert!(
+                !output_dir().starts_with(thegn_core::util::thegn_dir()),
+                "flamegraphs must not land among the named user profiles"
+            );
         }
 
         #[test]
@@ -419,8 +439,7 @@ mod imp {
             .name("thegn-profiler".into())
             .spawn(move || {
                 crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
-                let dir = thegn_core::util::thegn_dir().join("profiles");
-                let mut m = Machine::new(Pprof, dir);
+                let mut m = Machine::new(Pprof, super::machine::output_dir());
                 // Exits when the sender is dropped; otherwise it is a daemon
                 // thread that dies with the process (a half-written dump is a
                 // temp file, never a partial final report).
