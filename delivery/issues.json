@@ -2099,6 +2099,13 @@
       ]
     },
     {
+      "issue": "THE-3344",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "harden-sprites-transport-and-sync"
+      ]
+    },
+    {
       "issue": "THE-3346",
       "project": "Sandbox & Remote 01: Truth and fixes",
       "changes": [

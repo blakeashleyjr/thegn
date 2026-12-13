@@ -14,14 +14,109 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use anyhow::{Result, anyhow};
+use futures_util::future::BoxFuture;
 use thegn_svc::provider::{
-    Provider, ProviderCheckpoints, ProviderEgress, ProviderFiles, RemoteProvider, SpritesProvider,
+    FileEntry, Provider, ProviderCheckpoints, ProviderEgress, ProviderFiles, RemoteProvider,
+    SpritesProvider,
 };
 use thegn_svc::sprites::ledger::OwnerScope;
 
 #[path = "common/sprites_mock_support.rs"]
 mod support;
 use support::*;
+
+#[derive(Default)]
+struct UploadProbe {
+    writes: Arc<Mutex<Vec<String>>>,
+}
+
+impl ProviderFiles for UploadProbe {
+    fn read<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async { Err(anyhow!("unused")) })
+    }
+
+    fn write<'a>(
+        &'a self,
+        _: &'a str,
+        path: &'a str,
+        _: &'a [u8],
+    ) -> BoxFuture<'a, Result<()>> {
+        let writes = Arc::clone(&self.writes);
+        let path = path.to_string();
+        Box::pin(async move {
+            writes.lock().unwrap().push(path);
+            Ok(())
+        })
+    }
+
+    fn list_dir<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<Vec<FileEntry>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn delete<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn upload_dir_refuses_a_non_utf8_name_before_writing() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("ok.txt"), b"x").unwrap();
+    let bad = std::ffi::OsStr::from_bytes(b"caf\xe9");
+    if std::fs::write(temp.path().join(bad), b"y").is_err() {
+        return; // this filesystem itself refuses non-UTF-8 names
+    }
+    let probe = UploadProbe::default();
+    let error = rt()
+        .block_on(probe.upload_dir("id", temp.path(), "/w"))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("not valid UTF-8"), "{error:#}");
+    assert!(probe.writes.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn upload_dir_surfaces_an_unreadable_directory_before_writing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let locked = temp.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("inner.txt"), b"x").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return; // running as root: permissions do not stop the walk
+    }
+    let probe = UploadProbe::default();
+    let result = rt().block_on(probe.upload_dir("id", temp.path(), "/w"));
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let error = result.unwrap_err();
+    assert!(format!("{error:#}").contains("locked"), "{error:#}");
+    assert!(probe.writes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn upload_dir_fails_on_a_nested_gitignore_parse_error_before_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let affected = temp.path().join("affected");
+    std::fs::create_dir(&affected).unwrap();
+    std::fs::write(affected.join(".gitignore"), "{\n").unwrap();
+    std::fs::write(affected.join("secret.txt"), b"secret").unwrap();
+    let probe = UploadProbe::default();
+
+    let error = rt()
+        .block_on(probe.upload_dir("id", temp.path(), "/w"))
+        .unwrap_err();
+
+    let rendered = format!("{error:#}");
+    assert!(rendered.contains("affected"), "{rendered}");
+    assert!(probe.writes.lock().unwrap().is_empty());
+}
 
 /// A minimal mock that answers `DELETE` with `500` for the first `fail_first`
 /// calls, then `204` — purpose-built for the transient-teardown retry (the
@@ -41,58 +136,156 @@ fn start_delete_mock_get(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let deletes = Arc::new(Mutex::new(0usize));
-    let accepted = Arc::new(Mutex::new(false));
     let d = deletes.clone();
-    let a = accepted.clone();
+    thread::spawn(move || serve_delete_mock(listener, fail_first, get_status, d));
+    (format!("http://127.0.0.1:{port}/v1"), deletes)
+}
+
+/// A port nothing listens on (bound, then released): a connection to it is
+/// refused, which reqwest reports as a transient connect error.
+fn dead_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Reset the first DELETE after the request reaches the server, then answer
+/// the retry with 204 and the confirmation GET with 404.
+fn start_reset_delete_mock() -> (String, Arc<Mutex<usize>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let deletes = Arc::new(Mutex::new(0usize));
+    let d = deletes.clone();
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let d = d.clone();
-            let a = a.clone();
-            thread::spawn(move || {
-                let mut writer = stream.try_clone().unwrap();
-                let mut reader = stream;
-                let mut line = String::new();
-                if read_line(&mut reader, &mut line).is_none() {
-                    return;
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = stream;
+            let mut line = String::new();
+            if read_line(&mut reader, &mut line).is_none() {
+                continue;
+            }
+            let method = line.split_whitespace().next().unwrap_or("");
+            loop {
+                let mut header = String::new();
+                if read_line(&mut reader, &mut header).is_none() || header.trim_end().is_empty() {
+                    break;
                 }
-                let method = line.split_whitespace().next().unwrap_or("").to_string();
-                // Drain the headers so the client's request completes cleanly.
-                loop {
-                    let mut h = String::new();
-                    if read_line(&mut reader, &mut h).is_none() {
-                        break;
-                    }
-                    if h.trim_end().is_empty() {
-                        break;
-                    }
+            }
+            let status = if method == "DELETE" {
+                let mut count = d.lock().unwrap();
+                *count += 1;
+                if *count == 1 {
+                    continue; // drop the accepted connection without an HTTP response
                 }
-                let (status, body): (&str, &[u8]) = if method == "DELETE" {
-                    let mut n = d.lock().unwrap();
-                    *n += 1;
-                    if *n <= fail_first {
-                        ("500 Internal Server Error", b"boom")
-                    } else {
-                        *a.lock().unwrap() = true;
-                        ("204 No Content", b"")
-                    }
-                } else if *a.lock().unwrap() {
-                    ("404 Not Found", b"no route")
-                } else if get_status.starts_with("200") {
-                    (get_status, b"{}")
-                } else {
-                    (get_status, b"no route")
-                };
-                let head = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = writer.write_all(head.as_bytes()); // best-effort: client may have disconnected
-                let _ = writer.write_all(body); // best-effort: client may have disconnected
-                let _ = writer.flush(); // best-effort: client may have disconnected
-            });
+                "204 No Content"
+            } else {
+                "404 Not Found"
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = writer.write_all(head.as_bytes());
+            let _ = writer.flush();
         }
     });
     (format!("http://127.0.0.1:{port}/v1"), deletes)
+}
+
+/// Return one paginated sprites response, then reset the continuation request.
+/// The captured request target proves the sentinel token reached the controlled
+/// transport failure.
+fn start_reset_continuation_mock() -> (String, Arc<Mutex<Option<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let continuation = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&continuation);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = stream;
+            let mut line = String::new();
+            if read_line(&mut reader, &mut line).is_none() {
+                continue;
+            }
+            let target = line.split_whitespace().nth(1).unwrap_or("").to_string();
+            loop {
+                let mut header = String::new();
+                if read_line(&mut reader, &mut header).is_none() || header.trim_end().is_empty() {
+                    break;
+                }
+            }
+            if target.contains("continuation_token=") {
+                *seen.lock().unwrap() = Some(target);
+                continue; // reset after connect; no HTTP response
+            }
+            let body = br#"{"sprites":[],"has_more":true,"next_continuation_token":"sentinel-secret-token"}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = writer.write_all(head.as_bytes());
+            let _ = writer.write_all(body);
+            let _ = writer.flush();
+        }
+    });
+    (format!("http://127.0.0.1:{port}/v1"), continuation)
+}
+
+fn serve_delete_mock(
+    listener: TcpListener,
+    fail_first: usize,
+    get_status: &'static str,
+    d: Arc<Mutex<usize>>,
+) {
+    let a = Arc::new(Mutex::new(false));
+    for stream in listener.incoming().flatten() {
+        let d = d.clone();
+        let a = a.clone();
+        thread::spawn(move || {
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = stream;
+            let mut line = String::new();
+            if read_line(&mut reader, &mut line).is_none() {
+                return;
+            }
+            let method = line.split_whitespace().next().unwrap_or("").to_string();
+            // Drain the headers so the client's request completes cleanly.
+            loop {
+                let mut h = String::new();
+                if read_line(&mut reader, &mut h).is_none() {
+                    break;
+                }
+                if h.trim_end().is_empty() {
+                    break;
+                }
+            }
+            let (status, body): (&str, &[u8]) = if method == "DELETE" {
+                let mut n = d.lock().unwrap();
+                *n += 1;
+                if *n <= fail_first {
+                    ("500 Internal Server Error", b"boom")
+                } else {
+                    *a.lock().unwrap() = true;
+                    ("204 No Content", b"")
+                }
+            } else if *a.lock().unwrap() {
+                ("404 Not Found", b"no route")
+            } else if get_status.starts_with("200") {
+                (get_status, b"{}")
+            } else {
+                (get_status, b"no route")
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = writer.write_all(head.as_bytes()); // best-effort: client may have disconnected
+            let _ = writer.write_all(body); // best-effort: client may have disconnected
+            let _ = writer.flush(); // best-effort: client may have disconnected
+        });
+    }
 }
 
 /// A mock for destroy-without-proof: `GET /v1/sprites/<name>` answers
@@ -448,6 +641,89 @@ fn destroy_gives_up_bounded_on_persistent_500() {
         3,
         "exactly the bounded number of attempts, then give up"
     );
+}
+
+#[test]
+fn destroy_retries_a_transient_transport_error_on_delete() {
+    // THE-3344: the first accepted DELETE is reset after connect. The retry
+    // reaches the server, succeeds, confirms deletion and retires the ledger.
+    let (base, deletes) = start_reset_delete_mock();
+    let (p, ledger) = recorded(&base, "tgtest1");
+    rt().block_on(p.destroy("tgtest1"))
+        .expect("a reset first DELETE is retried");
+    assert_eq!(
+        *deletes.lock().unwrap(),
+        2,
+        "the reset first request and successful retry both reached the server"
+    );
+    assert!(thegn_svc::sprites::ledger::prove_owned_at(
+        ledger.path(),
+        &scope(),
+        "tgtest1",
+        &[],
+    )
+    .is_err());
+}
+
+#[test]
+fn continuation_transport_failure_is_redacted_with_a_positive_control() {
+    let (base, continuation) = start_reset_continuation_mock();
+    let p = SpritesProvider::new(&base, "tok", "unused");
+    let error = rt().block_on(p.list()).unwrap_err();
+    let rendered = format!("{error:#}");
+    assert!(
+        continuation
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|target| target.contains("sentinel-secret-token")),
+        "the mock observed the sentinel continuation request"
+    );
+    assert!(rendered.contains("GET /sprites"), "{rendered}");
+    assert!(rendered.contains("request failed"), "{rendered}");
+    assert!(!rendered.contains("sentinel-secret-token"), "{rendered}");
+}
+
+#[test]
+fn transport_errors_never_echo_the_endpoint_url() {
+    // THE-3344: reqwest's Display names the full request URL (query included:
+    // continuation tokens, fs `path=` values). Provider errors keep only a
+    // value-free category, whichever operation failed and however rendered.
+    let base = format!("http://127.0.0.1:{}/v1", dead_port());
+    let rt = rt();
+    let (p, _ledger) = recorded(&base, "tgtest1");
+    let errors = [
+        (
+            "read",
+            rt.block_on(p.read("tgtest1", "/workspace/secret-name.txt"))
+                .unwrap_err(),
+        ),
+        (
+            "list_dir",
+            rt.block_on(p.list_dir("tgtest1", "/workspace/secret-dir"))
+                .unwrap_err(),
+        ),
+        (
+            "delete",
+            rt.block_on(ProviderFiles::delete(
+                &p,
+                "tgtest1",
+                "/workspace/secret-name.txt",
+            ))
+            .unwrap_err(),
+        ),
+        ("destroy", rt.block_on(p.destroy("tgtest1")).unwrap_err()),
+    ];
+    let (fresh, _fresh_ledger) = scoped(&base, "newone");
+    let create = rt.block_on(fresh.create()).unwrap_err();
+    for (operation, error) in errors.iter().chain([("create", create)].iter()) {
+        for rendered in [format!("{error:#}"), format!("{error:?}")] {
+            assert!(
+                !rendered.contains("127.0.0.1") && !rendered.contains("path="),
+                "{operation} leaked the endpoint: {rendered}"
+            );
+        }
+    }
 }
 
 #[test]

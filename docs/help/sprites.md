@@ -68,7 +68,10 @@ api_key_env = "env:SPRITES_TOKEN"
 ```
 
 Bind the worktree to `sprite-sync`. Sync pushes the local worktree when a
-session starts and pulls changes back when the worktree closes. This pull-back
+session starts and pulls changes back when the worktree closes. The push stops
+with an error, naming the path, if part of the worktree cannot be read or a
+file name is not valid UTF-8. Thegn does not skip those files without telling
+you, and it does not upload them under a changed name. This pull-back
 is separate from `env down`, which pulls Git commits before attempting to
 destroy the sprite. If a sync pull-back fails, thegn keeps a journal entry and
 the sprite; it does not discard the failed result.

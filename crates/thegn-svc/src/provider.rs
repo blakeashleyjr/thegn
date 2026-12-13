@@ -1117,7 +1117,10 @@ impl SpritesProvider {
                     }
                 }
                 Err(error) => {
-                    last = Some(error.to_string());
+                    last = Some(format!(
+                        "{:#}",
+                        redacted_transport_error("sprites", operation, &error)
+                    ));
                     if !transient_err(&error) {
                         break;
                     }
@@ -1194,7 +1197,9 @@ impl SpritesProvider {
             )
             .await
             {
-                Ok(response) => response.context("sprites: GET /sprites/{name} after DELETE")?,
+                Ok(response) => response.map_err(|error| {
+                    redacted_transport_error("sprites", "GET /sprites/{name} after DELETE", &error)
+                })?,
                 Err(_) => return Ok(false),
             };
             if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -1352,18 +1357,40 @@ impl SpritesProvider {
         // teardown (the observed "sprites destroy failed (500)") is retried a few
         // times with a short backoff rather than immediately leaking a paid
         // sandbox. 404 (already gone) and 2xx are terminal-OK; other 4xx are the
-        // caller's fault and won't change on retry, so we stop early.
+        // caller's fault and won't change on retry, so we stop early. A
+        // transient transport error (timeout, refused connection) is retried
+        // the same way: a flaky network must not leak the sandbox either.
         const ATTEMPTS: u32 = 3;
-        let mut last_status = None;
+        let mut last_error = None;
         for attempt in 0..ATTEMPTS {
-            let resp = self
+            let resp = match self
                 .client
                 .delete(self.sprite_name_url(id)?)
                 .bearer_auth(&self.token)
                 .timeout(CONTROL_TIMEOUT)
                 .send()
                 .await
-                .context("sprites: DELETE /sprites/{name}")?;
+            {
+                Ok(resp) => resp,
+                Err(error) => {
+                    // A reset after connect is a request-send error in reqwest,
+                    // not a connect error. For this idempotent teardown only,
+                    // retry that category within the same bounded budget.
+                    let transient = transient_err(&error) || error.is_request();
+                    last_error = Some(redacted_transport_error(
+                        "sprites",
+                        "DELETE /sprites/{name}",
+                        &error,
+                    ));
+                    if !transient {
+                        break;
+                    }
+                    if attempt + 1 < ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    continue;
+                }
+            };
             let status = resp.status();
             // 404 = already gone — idempotent teardown.
             if status == reqwest::StatusCode::NOT_FOUND {
@@ -1400,7 +1427,11 @@ impl SpritesProvider {
                     budget.as_secs()
                 ));
             }
-            last_status = Some(status);
+            last_error = Some(lifecycle_status_error(
+                "sprites",
+                "DELETE /sprites/{name}",
+                status,
+            ));
             if !transient_status(status) {
                 break;
             }
@@ -1408,10 +1439,7 @@ impl SpritesProvider {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
-        Err(match last_status {
-            Some(status) => lifecycle_status_error("sprites", "DELETE /sprites/{name}", status),
-            None => anyhow!("sprites destroy failed (no response)"),
-        })
+        Err(last_error.unwrap_or_else(|| anyhow!("sprites destroy failed (no response)")))
     }
 }
 
@@ -1571,7 +1599,10 @@ impl RemoteProvider for SpritesProvider {
                     }
                     Err(e) => {
                         ambiguous = true;
-                        last = Some(e.to_string());
+                        last = Some(format!(
+                            "{:#}",
+                            redacted_transport_error("sprites", "POST /sprites", &e)
+                        ));
                         if !transient_err(&e) {
                             break;
                         }
@@ -2052,7 +2083,9 @@ impl ProviderEgress for SpritesProvider {
                 .json(&body)
                 .send()
                 .await
-                .context("sprites: POST /policy/network")?;
+                .map_err(|error| {
+                    redacted_transport_error("sprites", "POST /policy/network", &error)
+                })?;
             if resp.status().is_success() {
                 Ok(())
             } else {
@@ -2072,7 +2105,9 @@ impl ProviderEgress for SpritesProvider {
                 .timeout(CONTROL_TIMEOUT)
                 .send()
                 .await
-                .context("sprites: GET /policy/network")?;
+                .map_err(|error| {
+                    redacted_transport_error("sprites", "GET /policy/network", &error)
+                })?;
             let status = resp.status();
             if !status.is_success() {
                 return Err(anyhow!("sprites GET /policy/network failed ({status})"));
@@ -2177,8 +2212,10 @@ impl SpritesProvider {
                 continue;
             };
             let data = v.get("data").and_then(|d| d.as_str()).unwrap_or("");
-            if let Some(rest) = data.trim().strip_prefix("ID:") {
-                return Some(rest.trim().to_string());
+            if let Some(rest) = data.trim().strip_prefix("ID:")
+                && let Some(id) = Some(rest.trim()).filter(|id| !id.is_empty())
+            {
+                return Some(id.to_string());
             }
             if v.get("type").and_then(|t| t.as_str()) == Some("complete")
                 && let Some(rest) = data.strip_prefix("Checkpoint ")
@@ -2241,7 +2278,7 @@ impl ProviderCheckpoints for SpritesProvider {
                 .json(&serde_json::Value::Object(body))
                 .send()
                 .await
-                .context("sprites: POST /checkpoint")?;
+                .map_err(|error| redacted_transport_error("sprites", "POST /checkpoint", &error))?;
             let status = resp.status();
             if !status.is_success() {
                 return Err(anyhow!("sprites checkpoint failed ({status})"));
@@ -2329,7 +2366,9 @@ impl ProviderCheckpoints for SpritesProvider {
                 .timeout(CONTROL_TIMEOUT)
                 .send()
                 .await
-                .context("sprites: GET /checkpoints/{id}")?;
+                .map_err(|error| {
+                    redacted_transport_error("sprites", "GET /checkpoints/{id}", &error)
+                })?;
             let checkpoint_status = checkpoint_resp.status();
             if checkpoint_status == reqwest::StatusCode::NOT_FOUND {
                 return Err(anyhow!(
@@ -2367,7 +2406,9 @@ impl ProviderCheckpoints for SpritesProvider {
                 .timeout(CONTROL_TIMEOUT)
                 .send()
                 .await
-                .context("sprites: POST /checkpoints/{id}/restore")?;
+                .map_err(|error| {
+                    redacted_transport_error("sprites", "POST /checkpoints/{id}/restore", &error)
+                })?;
             if resp.status().is_success() {
                 let text = response_text(resp, "sprites", "POST /checkpoints/{id}/restore").await?;
                 match Self::stream_outcome(&text) {
@@ -2520,7 +2561,8 @@ pub(crate) fn join_remote(base: &str, rel: &str) -> String {
 
 /// Collect files under `root` as `(absolute, relative)` pairs for upload. Pure +
 /// iterative (no recursion); skips `.git` (never sync the repo metadata into a
-/// sandbox). Returns an error only if `root` can't be read.
+/// sandbox). Errors if `root` is missing, a walk step fails, or a path is not
+/// valid UTF-8. Blocking: async callers run it on the blocking pool.
 fn collect_files(root: &Path) -> Result<Vec<(std::path::PathBuf, String)>> {
     use ignore::WalkBuilder;
     // A missing source is an error (don't silently sync nothing).
@@ -2536,7 +2578,6 @@ fn collect_files(root: &Path) -> Result<Vec<(std::path::PathBuf, String)>> {
     // clone). Dotfiles are KEPT (`hidden(false)`) since `.envrc`/`.config` are real
     // state; `require_git(false)` applies `.gitignore` even though a worktree's
     // `.git` is a file pointing into the canonical repo.
-    let mut out = Vec::new();
     let walk = WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(true)
@@ -2545,14 +2586,36 @@ fn collect_files(root: &Path) -> Result<Vec<(std::path::PathBuf, String)>> {
         .require_git(false)
         .filter_entry(|e| e.file_name() != ".git")
         .build();
-    for entry in walk.flatten() {
+    collect_walked(root, walk)
+}
+
+/// The file list from a walk of `root`. A walk error (an unreadable or
+/// vanished directory) fails the sync rather than silently dropping files from
+/// the upload and the baseline, and a path that is not valid UTF-8 is refused:
+/// a lossy name could make two local files upload to one remote path.
+fn collect_walked(
+    root: &Path,
+    walk: impl IntoIterator<Item = std::result::Result<ignore::DirEntry, ignore::Error>>,
+) -> Result<Vec<(std::path::PathBuf, String)>> {
+    let mut out = Vec::new();
+    for entry in walk {
+        let entry = entry
+            .map_err(|error| anyhow!("{error}"))
+            .with_context(|| format!("walk {}", root.display()))?;
+        if let Some(error) = entry.error() {
+            return Err(anyhow!("{error}"))
+                .with_context(|| format!("walk {}", entry.path().display()));
+        }
         if entry.file_type().is_some_and(|t| t.is_file())
             && let Ok(rel) = entry.path().strip_prefix(root)
         {
-            out.push((
-                entry.path().to_path_buf(),
-                rel.to_string_lossy().replace('\\', "/"),
-            ));
+            let rel = rel.to_str().with_context(|| {
+                format!(
+                    "refusing to sync {}: the path is not valid UTF-8",
+                    entry.path().display()
+                )
+            })?;
+            out.push((entry.path().to_path_buf(), rel.replace('\\', "/")));
         }
     }
     Ok(out)
@@ -2730,11 +2793,46 @@ pub(crate) async fn upload_tree<F: ProviderFiles + ?Sized>(
     local: &Path,
     remote: &str,
 ) -> Result<SyncBaseline> {
+    upload_tree_with_io(
+        files,
+        id,
+        local.to_path_buf(),
+        remote,
+        collect_files,
+        std::fs::read,
+    )
+    .await
+}
+
+async fn upload_tree_with_io<F, Walk, ReadFile>(
+    files: &F,
+    id: &str,
+    root: std::path::PathBuf,
+    remote: &str,
+    walk: Walk,
+    read_file: ReadFile,
+) -> Result<SyncBaseline>
+where
+    F: ProviderFiles + ?Sized,
+    Walk: FnOnce(std::path::PathBuf) -> Result<Vec<(std::path::PathBuf, String)>> + Send + 'static,
+    ReadFile: Fn(std::path::PathBuf) -> std::io::Result<Vec<u8>> + Send + Sync + 'static,
+{
     use sha2::{Digest, Sha256};
 
     let mut baseline = SyncBaseline::new();
-    for (abs, rel) in collect_files(local)? {
-        let data = std::fs::read(&abs).with_context(|| format!("read {}", abs.display()))?;
+    // The gitignore walk and the reads are blocking file I/O: keep them on the
+    // blocking pool, never on the async runtime.
+    let selected = tokio::task::spawn_blocking(move || walk(root))
+        .await
+        .context("sync: file walk worker failed")??;
+    let read_file = Arc::new(read_file);
+    for (abs, rel) in selected {
+        let path = abs.clone();
+        let read_file = Arc::clone(&read_file);
+        let data = tokio::task::spawn_blocking(move || read_file(path))
+            .await
+            .context("sync: file read worker failed")?
+            .with_context(|| format!("read {}", abs.display()))?;
         files.write(id, &join_remote(remote, &rel), &data).await?;
         baseline.insert(rel, Sha256::digest(&data).into());
     }
@@ -3140,7 +3238,7 @@ impl SpritesProvider {
             .body(data.to_vec())
             .send()
             .await
-            .context("sprites: PUT /fs/write")?;
+            .map_err(|error| redacted_transport_error("sprites", "PUT /fs/write", &error))?;
         if resp.status().is_success() {
             Ok(())
         } else {
@@ -3174,7 +3272,7 @@ impl ProviderFiles for SpritesProvider {
                 .query(&[("path", path), ("workingDir", "/")])
                 .send()
                 .await
-                .context("sprites: GET /fs/read")?;
+                .map_err(|error| redacted_transport_error("sprites", "GET /fs/read", &error))?;
             if !resp.status().is_success() {
                 return Err(anyhow!("sprites read {path} failed ({})", resp.status()));
             }
@@ -3220,7 +3318,7 @@ impl ProviderFiles for SpritesProvider {
                 .query(&[("path", path), ("workingDir", "/")])
                 .send()
                 .await
-                .context("sprites: GET /fs/list")?;
+                .map_err(|error| redacted_transport_error("sprites", "GET /fs/list", &error))?;
             if !resp.status().is_success() {
                 return Err(anyhow!("sprites list {path} failed ({})", resp.status()));
             }
@@ -3254,7 +3352,9 @@ impl ProviderFiles for SpritesProvider {
                 }))
                 .send()
                 .await
-                .context("sprites: DELETE /fs/delete")?;
+                .map_err(|error| {
+                    redacted_transport_error("sprites", "DELETE /fs/delete", &error)
+                })?;
             if resp.status().is_success() || resp.status() == reqwest::StatusCode::NOT_FOUND {
                 Ok(())
             } else {
@@ -9686,6 +9786,23 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_stream_skips_an_empty_id_line() {
+        // THE-3344: an `ID:` line with nothing after it is not an id; the
+        // `complete` message still names the checkpoint.
+        let body = "\
+{\"type\":\"info\",\"data\":\"  ID:   \"}\n\
+{\"type\":\"complete\",\"data\":\"Checkpoint v9 created successfully\"}\n";
+        assert_eq!(
+            SpritesProvider::parse_checkpoint_stream(body).as_deref(),
+            Some("v9")
+        );
+        assert!(
+            SpritesProvider::parse_checkpoint_stream("{\"type\":\"info\",\"data\":\"ID:\"}")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn stream_outcome_reads_error_complete_and_absent() {
         let body = "{\"type\":\"info\",\"data\":\"Creating checkpoint...\"}\n{\"type\":\"info\",\"data\":\"  ID: v1\"}\n{\"type\":\"complete\",\"data\":\"Checkpoint v1 created successfully\"}\n";
         assert_eq!(SpritesProvider::stream_outcome(body), Ok(true));
@@ -9767,6 +9884,93 @@ mod tests {
             vec!["README.md".to_string(), "src/main.rs".to_string()]
         );
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test tmp cleanup
+    }
+
+    #[test]
+    fn collect_walked_fails_on_a_walk_error() {
+        // THE-3344: the deterministic form of the test above (which root
+        // skips): any walk error fails the collection, naming the root.
+        let root = Path::new("/build-host-1/worktree");
+        let walk = [Err(ignore::Error::from(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "directory vanished",
+        )))];
+        let error = collect_walked(root, walk).unwrap_err();
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("walk /build-host-1/worktree") && rendered.contains("vanished"),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_tree_runs_walk_and_read_off_the_runtime_thread() {
+        // THE-3344: record the executing thread separately for each blocking
+        // operation, so a fast worker completing before its JoinHandle is
+        // polled cannot make the test infer where it ran.
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.txt"), b"one").unwrap();
+        let runtime_thread = Arc::new(std::thread::current().id());
+        let runtime_thread_walk = Arc::clone(&runtime_thread);
+        let runtime_thread_read = Arc::clone(&runtime_thread);
+        let walk_off_runtime = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let read_off_runtime = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let walk_flag = Arc::clone(&walk_off_runtime);
+        let read_flag = Arc::clone(&read_off_runtime);
+        struct Probe {
+            writes: std::sync::Mutex<usize>,
+        }
+        impl ProviderFiles for Probe {
+            fn read<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+                Box::pin(async { Err(anyhow!("unused")) })
+            }
+            fn write<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [u8],
+            ) -> BoxFuture<'a, Result<()>> {
+                *self.writes.lock().unwrap() += 1;
+                Box::pin(async { Ok(()) })
+            }
+            fn list_dir<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<FileEntry>>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn delete<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let probe = Probe {
+            writes: std::sync::Mutex::new(0),
+        };
+        let walk = move |root: std::path::PathBuf| {
+            walk_flag.store(
+                !std::thread::current()
+                    .id()
+                    .eq(runtime_thread_walk.as_ref()),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            collect_files(&root)
+        };
+        let read = move |path: std::path::PathBuf| {
+            read_flag.store(
+                !std::thread::current()
+                    .id()
+                    .eq(runtime_thread_read.as_ref()),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            std::fs::read(path)
+        };
+        upload_tree_with_io(&probe, "id", temp.path().to_path_buf(), "/w", walk, read)
+            .await
+            .unwrap();
+        assert!(walk_off_runtime.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(read_off_runtime.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(*probe.writes.lock().unwrap(), 1);
     }
 
     #[test]
