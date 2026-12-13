@@ -78,7 +78,9 @@ impl Default for ResourceReq {
 /// `"0.5"` ⇒ 500, `"500m"` ⇒ 500. `None` for junk or zero.
 pub fn parse_cpu_milli(s: &str) -> Option<u32> {
     let t = s.trim();
-    if t.is_empty() {
+    // The grammar is unsigned: `u32::from_str` would accept a leading '+'
+    // ("+2", "+500m"), so require a digit or '.' up front.
+    if !t.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
         return None;
     }
     let milli = if let Some(m) = t.strip_suffix(['m', 'M']) {
@@ -291,7 +293,7 @@ mod tests {
             assert_eq!(parse_cpu_milli(s), want, "{s:?}");
         }
         for junk in [
-            "", "0", "0m", "0.0", "-1", "two", "1.2345", "1.0x", "m", ".",
+            "", "0", "0m", "0.0", "-1", "two", "1.2345", "1.0x", "m", ".", "+2", "+500m", "+0.5",
         ] {
             assert_eq!(parse_cpu_milli(junk), None, "{junk:?}");
         }

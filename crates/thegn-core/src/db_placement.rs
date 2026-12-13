@@ -82,6 +82,13 @@ pub(crate) fn migrate_v34(conn: &Connection) -> Result<()> {
 /// Live-tenant filter reused by every sum/list ("live" = holds capacity).
 const LIVE: &str = "state != 'released'";
 
+/// Bind a `u64` quantity as SQLite's signed `INTEGER`, saturating at
+/// `i64::MAX` instead of wrapping negative (a saturated ceiling or a huge
+/// spec must read as "effectively unlimited", never as a refusal).
+fn sql_u64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
 fn capacity_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, HostCapacityRow)> {
     let id_raw: String = r.get(0)?;
     let ownership: String = r.get(1)?;
@@ -201,7 +208,7 @@ impl PlacementStore for Db {
                 row.host.as_str(),
                 row.ownership.as_str(),
                 row.spec.map(|s| s.cpu_milli as i64),
-                row.spec.map(|s| s.mem_mb as i64),
+                row.spec.map(|s| sql_u64(s.mem_mb)),
                 row.overcommit_cpu_pct as i64,
                 row.overcommit_mem_pct as i64,
                 row.provider,
@@ -275,12 +282,12 @@ impl PlacementStore for Db {
                 t.zone,
                 t.mode.as_str(),
                 t.req.cpu_floor_milli as i64,
-                t.req.mem_floor_mb as i64,
+                sql_u64(t.req.mem_floor_mb),
                 t.req.cpu_ceiling_milli.map(|v| v as i64),
-                t.req.mem_ceiling_mb.map(|v| v as i64),
+                t.req.mem_ceiling_mb.map(sql_u64),
                 now,
-                ceilings.0 as i64,
-                ceilings.1 as i64,
+                sql_u64(ceilings.0),
+                sql_u64(ceilings.1),
             ],
         )?;
         if inserted == 1 {
@@ -319,9 +326,9 @@ impl PlacementStore for Db {
                 t.zone,
                 t.mode.as_str(),
                 t.req.cpu_floor_milli as i64,
-                t.req.mem_floor_mb as i64,
+                sql_u64(t.req.mem_floor_mb),
                 t.req.cpu_ceiling_milli.map(|v| v as i64),
-                t.req.mem_ceiling_mb.map(|v| v as i64),
+                t.req.mem_ceiling_mb.map(sql_u64),
                 now,
             ],
         )?;
@@ -635,6 +642,27 @@ mod tests {
         assert_eq!(db.capacity_all().unwrap().len(), 2);
         db.capacity_delete(&anon).unwrap();
         assert_eq!(db.capacity_all().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn huge_u64_quantities_saturate_instead_of_wrapping_negative() {
+        let db = db();
+        let host = HostId::named("box");
+        // A spec beyond i64::MAX MiB used to bind as a negative INTEGER and
+        // read back as "no spec"; it now saturates at i64::MAX.
+        db.capacity_put(&cap_row(&host, 4000, u64::MAX)).unwrap();
+        let got = db.capacity_get(&host).unwrap().unwrap();
+        assert_eq!(got.spec.unwrap().mem_mb, i64::MAX as u64);
+        // A saturated ceiling used to bind negative, refusing every reserve.
+        assert_eq!(
+            db.tenancy_reserve(
+                &ten("a", &host, "", TenancyMode::Packed, 1000, 2048),
+                (u64::MAX, u64::MAX),
+                1
+            )
+            .unwrap(),
+            ReserveOutcome::Reserved
+        );
     }
 
     #[test]
