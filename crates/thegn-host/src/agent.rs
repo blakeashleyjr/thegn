@@ -5168,7 +5168,7 @@ mod shell_path_probe_tests {
             "/keys/it's/id",
             "/keys/$HOME/id",
         ] {
-            let err = nix_copy_p2p_sshopts(proxy, opts, Path::new(bad))
+            let err = nix_copy_p2p_sshopts(proxy, &opts, Path::new(bad))
                 .expect_err("unsplittable key path must be refused");
             assert!(err.to_string().contains("ssh key"), "{err}");
         }
