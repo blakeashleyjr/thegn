@@ -6,12 +6,19 @@
 //! in `undo_marks` so one `z` undoes the whole composite.
 
 use super::rebase::{RebaseOps, RebaseOpts, RebaseOutcome};
-use super::{GitBackend, gpg_args, run_stdin, run_w};
+use super::{GitBackend, gpg_args, run_status, run_stdin, run_w};
 use anyhow::{Context, Result, bail};
+use std::sync::atomic::{AtomicU64, Ordering};
 use thegn_core::rebase_todo::TodoAction;
 use thegn_core::remote::GitLoc;
 
-fn with_mutation_txn<T>(loc: &GitLoc, args: &[&str], f: impl FnOnce() -> Result<T>) -> Result<T> {
+static RECOVERY_PATCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn with_mutation_txn<T>(
+    loc: &GitLoc,
+    args: &[&str],
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     let _txn = if !loc.is_remote() && crate::bridge::for_loc(loc).is_none() {
         super::begin_mutation_txn(loc, args, super::MUTATION_LOCK_WAIT)?
     } else {
@@ -20,13 +27,19 @@ fn with_mutation_txn<T>(loc: &GitLoc, args: &[&str], f: impl FnOnce() -> Result<
     f()
 }
 
-/// Stop a rebase at `sha` with `edit`, run `at_stop`, then continue.
+enum EditStopAction {
+    Continue,
+    Completed(RebaseOutcome),
+}
+
+/// Stop a rebase at `sha` with `edit`, run `at_stop`, then continue unless the
+/// stop action already advanced the sequencer.
 fn with_edit_stop(
     loc: &GitLoc,
     backend: &(impl GitBackend + ?Sized),
     sha: &str,
     opts: &RebaseOpts,
-    at_stop: impl FnOnce(&GitLoc) -> Result<()>,
+    at_stop: impl FnOnce(&GitLoc) -> Result<EditStopAction>,
 ) -> Result<RebaseOutcome> {
     with_mutation_txn(loc, &["rebase", "-i"], || {
         match backend.rebase_retag(loc, sha, &[sha], TodoAction::Edit, opts)? {
@@ -34,15 +47,21 @@ fn with_edit_stop(
             RebaseOutcome::Conflict => bail!("rebase hit a conflict before reaching the commit"),
             RebaseOutcome::Done => bail!("rebase did not stop at the commit"),
         }
-        if let Err(e) = at_stop(loc) {
-            // Leave nothing half-applied: a failed stop action aborts the rebase.
-            return match backend.rebase_abort(loc) {
-                Ok(()) => Err(e),
-                Err(abort) => Err(e.context(format!(
-                    "rebase --abort also failed ({abort}); the repository is still mid-rebase at the edit stop: run `git rebase --abort` in {}",
-                    loc.path()
-                ))),
-            };
+        let action = match at_stop(loc) {
+            Ok(action) => action,
+            Err(e) => {
+                // Leave nothing half-applied: a failed stop action aborts the rebase.
+                return match backend.rebase_abort(loc) {
+                    Ok(()) => Err(e),
+                    Err(abort) => Err(e.context(format!(
+                        "rebase --abort also failed ({abort}); the repository is still mid-rebase at the edit stop: run `git rebase --abort` in {}",
+                        loc.path()
+                    ))),
+                };
+            }
+        };
+        if let EditStopAction::Completed(outcome) = action {
+            return Ok(outcome);
         }
         backend.rebase_continue(loc)
     })
@@ -56,12 +75,24 @@ fn with_edit_stop(
 /// read it first and re-apply it once the rebase completes.
 pub(super) const PENDING_PATCH: &str = "rebase-merge/thegn-pending-patch";
 
-/// Where a pending patch is kept when it could not be re-applied after the
-/// rebase finished (git has removed `rebase-merge/` by then).
-const UNAPPLIED_PATCH: &str = "thegn-unapplied-patch";
-
 /// The patch a stopped `move_patch_to_index` left for the end of the rebase.
 pub(super) fn read_pending_patch(loc: &GitLoc) -> Result<Option<Vec<u8>>> {
+    if let GitLoc::Local(worktree) = loc {
+        let resolved = loc
+            .git_text(&["rev-parse", "--git-path", PENDING_PATCH])
+            .map_err(|error| anyhow::anyhow!("cannot resolve pending moved patch path: {error}"))?;
+        if resolved.is_empty() {
+            bail!("cannot resolve pending moved patch path: git returned an empty path");
+        }
+        let path = std::path::PathBuf::from(&resolved);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            worktree.join(path)
+        };
+        return super::rebase::read_local_pending_todo_for_path(&path)
+            .context("read the pending moved patch without following links");
+    }
     loc.read_git_path_checked(PENDING_PATCH)
         .with_context(|| format!("read the pending moved patch ({PENDING_PATCH})"))
 }
@@ -80,9 +111,10 @@ pub(super) fn finish_pending_patch(
         return Ok(outcome);
     }
     if let Err(error) = apply_to_index(loc, &patch) {
-        return Err(match loc.write_git_path(UNAPPLIED_PATCH, &patch) {
+        let recovery_path = recovery_patch_path();
+        return Err(match loc.write_git_path(&recovery_path, &patch) {
             Ok(()) => error.context(format!(
-                "the rebase finished, but the patch moved to the index could not be re-applied; it is saved in the git directory as {UNAPPLIED_PATCH} (apply it with `git apply --index --3way`), or undo with `z`"
+                "the rebase finished, but the patch moved to the index could not be re-applied; it is saved in the git directory as {recovery_path} (apply it with `git apply --index --3way`), or undo with `z`"
             )),
             Err(save) => error.context(format!(
                 "the rebase finished, but the patch moved to the index could not be re-applied or saved ({save}); undo with `z` (reflog) to restore the commit"
@@ -102,32 +134,56 @@ fn apply_to_index(loc: &GitLoc, patch: &[u8]) -> Result<()> {
     .map(|_| ())
 }
 
-/// At an edit stop, after reverse-applying a patch: true when the index now
-/// matches the stopped commit's parent, i.e. the patch was the commit's whole
-/// diff and an amend would leave it empty. A root commit has no parent to
-/// compare with and reports false.
-fn index_matches_parent(loc: &GitLoc) -> Result<bool> {
-    let has_parent = loc
-        .git_command(&["rev-parse", "--verify", "--quiet", "HEAD^"])
-        .output()
-        .context("git rev-parse HEAD^")?
-        .status
-        .success();
-    if !has_parent {
-        return Ok(false);
+/// Resolve the parent tree of the stopped commit, if it has one.
+fn parent_tree(loc: &GitLoc) -> Result<Option<String>> {
+    let (status, parent) = run_status(loc, &["rev-parse", "--verify", "--quiet", "HEAD^"])?;
+    if status != 0 {
+        return Ok(None);
     }
-    let out = loc
-        .git_command(&["diff", "--cached", "--quiet", "HEAD^", "--"])
-        .output()
-        .context("git diff --cached --quiet HEAD^")?;
-    match out.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => bail!(
-            "git diff --cached --quiet HEAD^ failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
+    let (status, tree) = run_status(
+        loc,
+        &["rev-parse", "--verify", "--quiet", &format!("{}^{{tree}}", parent.trim())],
+    )?;
+    if status != 0 {
+        bail!("git could not resolve the stopped commit's parent tree");
     }
+    Ok(Some(tree.trim().to_owned()))
+}
+
+fn index_matches_tree(loc: &GitLoc, parent: Option<&str>) -> Result<bool> {
+    let base = match parent {
+        Some(parent) => parent.to_owned(),
+        None => run_stdin(loc, &[], &["hash-object", "-t", "tree", "-w", "--stdin"], b"")?
+            .trim()
+            .to_owned(),
+    };
+    let (status, output) = run_status(
+        loc,
+        &[
+            "diff",
+            "--cached",
+            "--quiet",
+            "--ignore-submodules=none",
+            &base,
+            "--",
+        ],
+    )?;
+    match status {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => bail!("git diff --cached --quiet against the parent tree failed: {output}"),
+    }
+}
+
+fn recovery_patch_path() -> String {
+    let sequence = RECOVERY_PATCH_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    format!(
+        "thegn-unapplied-patch-{}-{nanos}-{sequence}",
+        std::process::id()
+    )
 }
 
 pub trait PatchOps: GitBackend {
@@ -166,12 +222,19 @@ pub trait PatchOps: GitBackend {
                 &["apply", "--index", "--reverse", "--whitespace=nowarn", "-"],
                 patch.as_bytes(),
             )?;
-            if index_matches_parent(loc)? {
-                return run_w(loc, &[], &["reset", "--soft", "HEAD^"]).map(|_| ());
+            let parent = parent_tree(loc)?;
+            if index_matches_tree(loc, parent.as_deref())? {
+                if parent.is_none() {
+                    return self
+                        .rebase_skip(loc)
+                        .map(EditStopAction::Completed);
+                }
+                return run_w(loc, &[], &["reset", "--soft", "HEAD^"])
+                    .map(|_| EditStopAction::Continue);
             }
             let mut args = gpg_args(opts.override_gpg).to_vec();
             args.extend(["commit", "--amend", "--no-edit", "--no-verify"]);
-            run_w(loc, &[], &args).map(|_| ())
+            run_w(loc, &[], &args).map(|_| EditStopAction::Continue)
         })
     }
 
@@ -195,7 +258,8 @@ pub trait PatchOps: GitBackend {
                 &["apply", "--index", "--reverse", "--whitespace=nowarn", "-"],
                 patch.as_bytes(),
             )?;
-            let whole_commit = index_matches_parent(loc)?;
+            let parent = parent_tree(loc)?;
+            let whole_commit = index_matches_tree(loc, parent.as_deref())?;
             if !whole_commit {
                 let mut amend = gpg_args(opts.override_gpg).to_vec();
                 amend.extend(["commit", "--amend", "--no-edit", "--no-verify"]);
@@ -208,11 +272,11 @@ pub trait PatchOps: GitBackend {
                 patch.as_bytes(),
             )?;
             if whole_commit {
-                return Ok(());
+                return Ok(EditStopAction::Continue);
             }
             let mut commit = gpg_args(opts.override_gpg).to_vec();
             commit.extend(["commit", "--no-verify", "-m", message]);
-            run_w(loc, &[], &commit).map(|_| ())
+            run_w(loc, &[], &commit).map(|_| EditStopAction::Continue)
         })
     }
 
@@ -239,7 +303,7 @@ pub trait PatchOps: GitBackend {
                     .context(
                         "the rebase stopped after the patch was removed from the commit, and the patch could not be saved for re-applying: it was NOT moved to the index; abort the rebase, or undo with `z` (reflog) to restore the commit",
                     )?;
-                return Ok(outcome);
+                bail!("the rebase stopped before the patch was moved to the index; continue or skip in thegn to re-apply it automatically, or if you continue Git outside thegn, recover the patch with `z` (reflog)");
             }
             apply_to_index(loc, patch.as_bytes())
             .context(
@@ -344,6 +408,19 @@ mod tests {
             "one\ntwo\n# redundant v2\nreal\nthree\nfour\nfive\n",
             "c3",
         );
+        r
+    }
+
+    fn root_fixture(tag: &str) -> TestRepo {
+        let r = TestRepo::new(tag);
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@e"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git_in(&r.dir, &["config", key, value]);
+        }
+        r.commit_file("root.txt", "root\n", "root");
         r
     }
 
@@ -458,6 +535,148 @@ mod tests {
         ));
     }
 
+    /// A whole root commit is dropped by skipping its edit stop, including
+    /// when it is the repository's only commit.
+    #[test]
+    fn remove_whole_root_commit_leaves_an_unborn_repository() {
+        let r = root_fixture("rm-root-only");
+        let root = r.head();
+        let patch = whole_commit_patch(&r, &root);
+        let out = CliGit
+            .remove_patch_from_commit(&r.loc(), &root, &patch, &opts())
+            .unwrap();
+        assert_eq!(out, RebaseOutcome::Done);
+        assert!(r.subjects().is_empty());
+        assert_eq!(r.out(&["status", "--porcelain"]), "");
+    }
+
+    /// A whole root split keeps the original root commit rather than trying
+    /// to amend it to an empty tree.
+    #[test]
+    fn split_whole_root_commit_keeps_the_commit() {
+        let r = root_fixture("split-root-only");
+        let root = r.head();
+        let patch = whole_commit_patch(&r, &root);
+        let out = CliGit
+            .split_patch_into_commit(&r.loc(), &root, &patch, "split out", &opts())
+            .unwrap();
+        assert_eq!(out, RebaseOutcome::Done);
+        assert_eq!(r.head(), root);
+        assert_eq!(r.out(&["status", "--porcelain"]), "");
+    }
+
+    /// `diff.ignoreSubmodules=all` must not make a text-only patch look like
+    /// the whole commit when a gitlink update remains staged.
+    #[test]
+    fn removing_text_from_a_mixed_gitlink_commit_preserves_the_gitlink() {
+        let r = fixture("patch-mixed-gitlink");
+        let c2 = r.sha_of("c2");
+        let nested = TestRepo::new("patch-gitlink-target");
+        nested.commit_file("nested.txt", "nested\n", "nested");
+        let gitlink = nested.head();
+        std::fs::write(
+            r.dir.join("a.txt"),
+            "one\ntwo\n# redundant\nreal\nthree\nfour\nfive\nextra\n",
+        )
+        .unwrap();
+        git_in(&r.dir, &["add", "a.txt"]);
+        git_in(
+            &r.dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{gitlink},nested"),
+            ],
+        );
+        git_in(&r.dir, &["-c", "diff.ignoreSubmodules=all", "commit", "-q", "-m", "mixed"]);
+        git_in(&r.dir, &["config", "diff.ignoreSubmodules", "all"]);
+        let mixed = r.sha_of("mixed");
+        let patch = line_patch(&r, &mixed, "extra");
+
+        assert_eq!(
+            CliGit
+                .remove_patch_from_commit(&r.loc(), &mixed, &patch, &opts())
+                .unwrap(),
+            RebaseOutcome::Done
+        );
+        assert!(r.out(&["ls-tree", "HEAD", "nested"]).contains(&gitlink));
+        assert_eq!(r.out(&["status", "--porcelain"]), "");
+        let text = CliGit.commit_diff(&r.loc(), &r.sha_of("mixed"), None).unwrap();
+        assert!(!text.contains("extra"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn continue_refuses_a_symlinked_pending_patch_before_running_git() {
+        let r = fixture("pending-patch-symlink");
+        let rebase_dir = r.dir.join(".git/rebase-merge");
+        std::fs::create_dir_all(&rebase_dir).unwrap();
+        let target = r.dir.join("patch-target");
+        std::fs::write(&target, b"not a patch").unwrap();
+        std::os::unix::fs::symlink(target, rebase_dir.join("thegn-pending-patch")).unwrap();
+        let head = r.head();
+
+        let error = CliGit.rebase_continue(&r.loc()).unwrap_err();
+        assert!(error.to_string().contains("without following links"));
+        assert_eq!(r.head(), head);
+        assert!(rebase_dir.join("thegn-pending-patch").symlink_metadata().is_ok());
+    }
+
+    #[test]
+    fn continue_refuses_an_oversized_pending_patch_before_running_git() {
+        let r = fixture("pending-patch-oversized");
+        let rebase_dir = r.dir.join(".git/rebase-merge");
+        std::fs::create_dir_all(&rebase_dir).unwrap();
+        let pending = rebase_dir.join("thegn-pending-patch");
+        std::fs::File::create(&pending)
+            .unwrap()
+            .set_len(16 * 1024 * 1024 + 1)
+            .unwrap();
+        let head = r.head();
+
+        let error = CliGit.rebase_continue(&r.loc()).unwrap_err();
+        assert!(error.to_string().contains("read limit"));
+        assert_eq!(r.head(), head);
+        assert_eq!(std::fs::metadata(pending).unwrap().len(), 16 * 1024 * 1024 + 1);
+    }
+
+    #[test]
+    fn patch_mutation_transaction_serializes_two_writers() {
+        let r = fixture("patch-two-writers");
+        let loc = r.loc();
+        let (first_ready_tx, first_ready_rx) = std::sync::mpsc::channel();
+        let (release_first_tx, release_first_rx) = std::sync::mpsc::channel();
+        let first_loc = loc.clone();
+        let first = std::thread::spawn(move || {
+            with_mutation_txn(&first_loc, &["rebase", "--continue"], || {
+                first_ready_tx.send(()).unwrap();
+                release_first_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        });
+        first_ready_rx.recv().unwrap();
+
+        let (second_entered_tx, second_entered_rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            with_mutation_txn(&loc, &["checkout", "other"], || {
+                second_entered_tx.send(()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        });
+        assert!(second_entered_rx
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err());
+        release_first_tx.send(()).unwrap();
+        second_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+    }
+
     /// THE-3432: when the rewrite stops on a conflict, the patch survives it
     /// and lands in the index once the rebase is continued to completion.
     #[test]
@@ -465,10 +684,14 @@ mod tests {
         let r = conflict_fixture("toindex-conflict");
         let c2 = r.sha_of("c2");
         let patch = line_patch(&r, &c2, "# redundant");
-        let out = CliGit
+        let error = CliGit
             .move_patch_to_index(&r.loc(), &c2, &patch, &opts())
-            .unwrap();
-        assert_eq!(out, RebaseOutcome::Conflict);
+            .unwrap_err();
+        assert!(error.to_string().contains("recover the patch with `z`"));
+        assert!(matches!(
+            CliGit.rebase_status(&r.loc()).unwrap(),
+            super::rebase::RebaseState::Running(_)
+        ));
 
         // Resolve c3's replay by keeping the line removed, then continue.
         std::fs::write(r.dir.join("a.txt"), "one\ntwo\nreal\nthree\nfour\nfive\n").unwrap();
@@ -495,10 +718,10 @@ mod tests {
         let old_head = r.head();
         let c2 = r.sha_of("c2");
         let patch = line_patch(&r, &c2, "# redundant");
-        let out = CliGit
+        let error = CliGit
             .move_patch_to_index(&r.loc(), &c2, &patch, &opts())
-            .unwrap();
-        assert_eq!(out, RebaseOutcome::Conflict);
+            .unwrap_err();
+        assert!(error.to_string().contains("recover the patch with `z`"));
         CliGit.rebase_abort(&r.loc()).unwrap();
         assert_eq!(r.head(), old_head);
         assert!(!r.dir.join(".git/rebase-merge").exists());

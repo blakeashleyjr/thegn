@@ -15,8 +15,11 @@
 
 use anyhow::{Context, Result};
 use gix::bstr::ByteSlice;
+use thegn_core::remote::GitLoc;
 
 use super::{ReapingCache, filter_route};
+
+const STATUS_CLEAN_WHOLE_BUFFER_LIMIT: u64 = 16 * 1024 * 1024;
 
 pub(in crate::git) struct StatusRoute {
     repo: gix::Repository,
@@ -89,7 +92,8 @@ impl StatusRoute {
                 .options
                 .large_file_threshold_bytes,
         ) {
-            return Ok(true);
+            return clean_hash_streaming(&self.workdir, path)
+                .map(|hash| hash != entry.id.to_string());
         }
         let cleaned = match drivers.route_status_side(
             &self.repo,
@@ -118,6 +122,25 @@ impl StatusRoute {
     }
 }
 
+/// Ask Git to hash this path through its clean-filter pipeline. Git reads the
+/// file and streams it through process filters, so large status candidates do
+/// not become a worktree-sized Rust allocation. `run_status` supplies the
+/// shared read deadline and child cleanup.
+fn clean_hash_streaming(workdir: &std::path::Path, path: &str) -> Result<String> {
+    let loc = GitLoc::Local(workdir.to_owned());
+    let filter_path = format!("--path={path}");
+    let absolute_path = workdir.join(path);
+    let absolute_path = absolute_path
+        .to_str()
+        .context("large status filter path is not valid UTF-8")?;
+    let (status, output) =
+        super::super::run_status(&loc, &["hash-object", &filter_path, absolute_path])?;
+    if status != 0 {
+        anyhow::bail!("git hash-object failed while verifying a large status candidate");
+    }
+    Ok(output.trim().to_owned())
+}
+
 /// gix's `FastEq` size shortcut, but with git's rule for the index's 32-bit
 /// size field: the index stores `st_size` truncated to u32, so the worktree
 /// length is truncated the same way (`(unsigned int) st_size`) before the
@@ -127,10 +150,9 @@ pub(super) fn size_differs(entry_size: u32, empty_blob: bool, len: u64) -> bool 
     entry_size != len as u32 && (empty_blob || entry_size != 0)
 }
 
-/// Whether a worktree file of `len` bytes may be read whole for the
-/// clean-filter check. A length past the index's 32-bit size field passes
-/// only within an explicit large-file threshold (0 means unlimited, as in
-/// the routed clean); otherwise it stays reported dirty unread.
+/// Whether a worktree file may be buffered for a clean check. The configured
+/// threshold can lower the limit; it cannot raise the bounded in-memory cap.
 pub(super) fn may_clean_whole(len: u64, large_file_threshold: u64) -> bool {
-    len <= u64::from(u32::MAX) || large_file_threshold == 0 || len <= large_file_threshold
+    len <= STATUS_CLEAN_WHOLE_BUFFER_LIMIT
+        && (large_file_threshold == 0 || len <= large_file_threshold)
 }
