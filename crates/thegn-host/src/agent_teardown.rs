@@ -35,11 +35,27 @@ pub fn checkpoint_on_close(worktree: &str) {
             return;
         }
     };
-    let repo_root = db.repo_root_for(worktree).ok().flatten();
-    let env = db
-        .effective_env_checked(worktree, repo_root.as_deref().unwrap_or_default())
-        .map_err(|error| format!("{error:#}"));
+    let (repo_root, env) = close_env_read(db.repo_root_for(worktree), |repo_root| {
+        db.effective_env_checked(worktree, repo_root)
+    });
     checkpoint_on_close_with(worktree, repo_root.as_deref(), env);
+}
+
+/// Read the close-time env selection. An unreadable repo root is an unreadable
+/// selection (`Err`), not "no workspace": looking the workspace env up under ""
+/// would silently miss a workspace-level provider selection.
+fn close_env_read(
+    repo_root: anyhow::Result<Option<String>>,
+    read_env: impl FnOnce(&str) -> anyhow::Result<Option<String>>,
+) -> (Option<String>, Result<Option<String>, String>) {
+    match repo_root {
+        Ok(repo_root) => {
+            let env = read_env(repo_root.as_deref().unwrap_or_default())
+                .map_err(|error| format!("{error:#}"));
+            (repo_root, env)
+        }
+        Err(error) => (None, Err(format!("{error:#}"))),
+    }
 }
 
 pub fn checkpoint_on_close_with(
@@ -537,6 +553,45 @@ mod tests {
             Ok(Some("box".into()))
         );
         assert_eq!(checkpoint_selection(Ok(None)), Ok(None));
+    }
+
+    #[test]
+    fn close_env_read_surfaces_an_unreadable_repo_root() {
+        let mut read = false;
+        let (repo_root, env) = close_env_read(
+            Err(anyhow::anyhow!("database is locked").context("repo root read failed")),
+            |_| {
+                read = true;
+                Ok(Some("ws-env".into()))
+            },
+        );
+        assert_eq!(repo_root, None);
+        let Err(error) = env else {
+            panic!("an unreadable repo root must be an unreadable selection");
+        };
+        assert!(error.contains("database is locked"), "{error}");
+        assert!(!read, "the workspace env must not be looked up under \"\"");
+        let Err(message) = checkpoint_selection(Err(error)) else {
+            panic!("the close checkpoint must skip with a warning");
+        };
+        assert!(message.starts_with("auto-checkpoint on close skipped"));
+    }
+
+    #[test]
+    fn close_env_read_looks_up_the_env_under_the_repo_root() {
+        let (repo_root, env) = close_env_read(Ok(Some("/repo".into())), |root| {
+            assert_eq!(root, "/repo");
+            Ok(Some("ws-env".into()))
+        });
+        assert_eq!(repo_root.as_deref(), Some("/repo"));
+        assert_eq!(env, Ok(Some("ws-env".into())));
+
+        let (repo_root, env) = close_env_read(Ok(None), |root| {
+            assert_eq!(root, "");
+            Ok(None)
+        });
+        assert_eq!(repo_root, None);
+        assert_eq!(env, Ok(None));
     }
 
     #[test]
