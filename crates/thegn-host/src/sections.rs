@@ -583,11 +583,19 @@ fn table_col_widths(t: &TableSection) -> Vec<usize> {
         .unwrap_or(0);
     let mut colw = vec![0usize; ncol];
     for (i, h) in t.header.iter().enumerate() {
-        colw[i] = colw[i].max(crate::seg::cells(h));
+        let h = crate::chrome_text::chrome_safe_text(h);
+        colw[i] = colw[i].max(crate::seg::cells(&h));
     }
     for row in &t.rows {
         for (i, c) in row.iter().enumerate() {
-            colw[i] = colw[i].max(c.width());
+            let width = match c {
+                Cell::Text(text, _) => {
+                    let text = crate::chrome_text::chrome_safe_text(text);
+                    crate::seg::cells(&text)
+                }
+                Cell::Bar(..) => c.width(),
+            };
+            colw[i] = colw[i].max(width);
         }
     }
     colw
@@ -624,7 +632,8 @@ fn draw_table(surface: &mut Surface, clip: Rect, x: usize, y0: i64, w: usize, t:
             segs.push(seg(Tok::Slot(S::Ghost), " "));
         }
         for (i, h) in t.header.iter().enumerate() {
-            segs.push(seg(Tok::Slot(S::Ghost), pad_cells(h, colw[i])));
+            let h = crate::chrome_text::chrome_safe_text(h);
+            segs.push(seg(Tok::Slot(S::Ghost), pad_cells(&h, colw[i])));
         }
         put_line(surface, clip, x, y, w, &Line::segs(segs), panel());
         y += 1;
@@ -646,7 +655,8 @@ fn draw_table(surface: &mut Surface, clip: Rect, x: usize, y0: i64, w: usize, t:
             let cw = colw[i];
             match cell {
                 Cell::Text(s, tone) => {
-                    segs.push(seg(*tone, pad_cells(s, cw)));
+                    let s = crate::chrome_text::chrome_safe_text(s);
+                    segs.push(seg(*tone, pad_cells(&s, cw)));
                 }
                 Cell::Bar(frac, bw, tone) => {
                     // Through the caps chokepoint, so the ASCII fallback
@@ -736,5 +746,25 @@ mod tests {
         assert_eq!(text_at(&surface, 14, 0, 5), "state");
         assert_eq!(text_at(&surface, 14, 1, 3), "END");
         assert_eq!(text_at(&surface, 14, 2, 3), "END");
+    }
+
+    /// Fleet paths can reach this renderer with format controls still present.
+    /// Widths and padding must use the replacement text that `seg` paints.
+    #[test]
+    fn table_positions_columns_by_sanitized_text_width() {
+        let text = |s: &str| Cell::Text(s.into(), Tok::Slot(S::Text));
+        let table = Section::Table(TableSection {
+            header: vec!["path".into(), "state".into()],
+            rows: vec![
+                vec![text("a\u{200b}"), text("FIRST")],
+                vec![text("ab"), text("SECOND")],
+            ],
+            sel: None,
+        });
+        let mut surface = Surface::new(24, 3);
+        draw_section(&mut surface, Rect::full(24, 3), 0, 0, 24, &table);
+
+        assert_eq!(text_at(&surface, 3, 1, 5), "FIRST");
+        assert_eq!(text_at(&surface, 3, 2, 6), "SECOND");
     }
 }
