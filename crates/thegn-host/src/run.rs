@@ -29604,8 +29604,10 @@ async fn event_loop<T: Terminal>(
                                 ) {
                                     Some((target, facts, title)) => {
                                         let screen = crate::compositor::Rect::full(cols, rows);
-                                        bar_detail =
-                                            Some(crate::detail::info::loading(&title, screen));
+                                        let ticket = crate::detail::info::next_ticket();
+                                        bar_detail = Some(crate::detail::info::loading(
+                                            &title, ticket, screen,
+                                        ));
                                         crate::detail::info::spawn(
                                             refresh_tx.clone(),
                                             waker.clone(),
@@ -29613,6 +29615,7 @@ async fn event_loop<T: Terminal>(
                                             target,
                                             facts,
                                             title,
+                                            ticket,
                                         );
                                     }
                                     None => {

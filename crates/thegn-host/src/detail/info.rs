@@ -1,10 +1,12 @@
 //! The project/worktree Info popup.
 //!
 //! The first frame is a cheap loading shell.  Gathering the report is blocking
-//! work and happens on a worker; the result is only applied while the same
-//! titled popup is still open.
+//! work and happens on a worker; the result is only applied while the popup
+//! it was spawned for is still open — matched by a per-open ticket, because
+//! titles are not unique (two workspaces can share a display label).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use termwiz::terminal::TerminalWaker;
@@ -22,6 +24,8 @@ use thegn_core::theme::Hue;
 #[derive(Debug, Clone)]
 pub(crate) struct InfoPayload {
     pub title: String,
+    /// The ticket of the open this report belongs to; see `next_ticket`.
+    pub ticket: u64,
     pub report: Result<InfoReport, String>,
 }
 
@@ -127,8 +131,15 @@ pub(crate) fn target_for(
     Some((target, facts, format!("Info: {label}")))
 }
 
-pub(crate) fn loading(title: &str, screen: crate::compositor::Rect) -> DetailOverlay {
-    super::sections(
+/// A fresh ticket for one Info open. The loading shell and its worker carry it,
+/// and `apply` only lands a report whose ticket matches the open popup's.
+pub(crate) fn next_ticket() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn loading(title: &str, ticket: u64, screen: crate::compositor::Rect) -> DetailOverlay {
+    let mut overlay = super::sections(
         title,
         100,
         vec![Section::Heading {
@@ -137,7 +148,9 @@ pub(crate) fn loading(title: &str, screen: crate::compositor::Rect) -> DetailOve
         }],
         Placement::Center,
         screen,
-    )
+    );
+    overlay.info_ticket = Some(ticket);
+    overlay
 }
 
 pub(crate) fn spawn(
@@ -147,11 +160,16 @@ pub(crate) fn spawn(
     target: InfoTarget,
     facts: LiveFacts,
     title: String,
+    ticket: u64,
 ) {
     tokio::task::spawn_blocking(move || {
         let report = build_report(&cfg, target, facts).map_err(|error| format!("{error:#}"));
 
-        if let Err(error) = tx.send(RefreshKind::Info(Box::new(InfoPayload { title, report }))) {
+        if let Err(error) = tx.send(RefreshKind::Info(Box::new(InfoPayload {
+            title,
+            ticket,
+            report,
+        }))) {
             tracing::debug!(target: "thegn::info", %error, "info result receiver is gone");
         }
         if let Err(error) = waker.wake() {
@@ -194,7 +212,7 @@ pub(crate) fn apply(
     let Some(open) = slot.as_ref() else {
         return false;
     };
-    if open.title != payload.title {
+    if open.title != payload.title || open.info_ticket != Some(payload.ticket) {
         return false;
     }
 
@@ -240,13 +258,9 @@ pub(crate) fn apply(
             }),
         ],
     };
-    *slot = Some(super::sections(
-        &payload.title,
-        100,
-        sections,
-        Placement::Center,
-        screen,
-    ));
+    let mut overlay = super::sections(&payload.title, 100, sections, Placement::Center, screen);
+    overlay.info_ticket = Some(payload.ticket);
+    *slot = Some(overlay);
     true
 }
 
@@ -289,11 +303,12 @@ mod tests {
     #[test]
     fn apply_ignores_other_title_and_replaces_matching_overlay() {
         let screen = crate::compositor::Rect::full(120, 40);
-        let mut slot = Some(loading("Info: app", screen));
+        let mut slot = Some(loading("Info: app", 7, screen));
         assert!(!apply(
             &mut slot,
             InfoPayload {
                 title: "Info: other".into(),
+                ticket: 7,
                 report: Ok(report()),
             },
             screen,
@@ -306,6 +321,7 @@ mod tests {
             &mut slot,
             InfoPayload {
                 title: "Info: app".into(),
+                ticket: 7,
                 report: Ok(report()),
             },
             screen,
@@ -319,14 +335,57 @@ mod tests {
         assert!(matches!(sections[1], Section::Table(_)));
     }
 
+    /// THE-3442: titles are not unique, so a slow worker from an earlier open
+    /// (A, then Esc) must not replace the report of a later open (B) that shares
+    /// its title, whichever worker finishes first.
     #[test]
-    fn apply_renders_error_message() {
+    fn apply_drops_stale_report_from_earlier_open_with_same_title() {
         let screen = crate::compositor::Rect::full(120, 40);
-        let mut slot = Some(loading("Info: app", screen));
+        let a = next_ticket();
+        let b = next_ticket();
+        assert_ne!(a, b);
+        // A was opened and closed; B is open now, with the same title.
+        let mut slot = Some(loading("Info: app", b, screen));
+        // B's worker finishes first and lands.
         assert!(apply(
             &mut slot,
             InfoPayload {
                 title: "Info: app".into(),
+                ticket: b,
+                report: Ok(report()),
+            },
+            screen,
+        ));
+        // A's late report must not replace B's.
+        assert!(!apply(
+            &mut slot,
+            InfoPayload {
+                title: "Info: app".into(),
+                ticket: a,
+                report: Err("stale A".into()),
+            },
+            screen,
+        ));
+        let overlay = slot.unwrap();
+        let DetailContent::Sections(SectionsDetail { sections, .. }) = &overlay.content else {
+            panic!("expected sections");
+        };
+        assert!(
+            matches!(&sections[0], Section::Heading { label, .. } if label != "could not build the Info screen"),
+            "B's report must stay on screen"
+        );
+        assert_eq!(overlay.info_ticket, Some(b));
+    }
+
+    #[test]
+    fn apply_renders_error_message() {
+        let screen = crate::compositor::Rect::full(120, 40);
+        let mut slot = Some(loading("Info: app", 7, screen));
+        assert!(apply(
+            &mut slot,
+            InfoPayload {
+                title: "Info: app".into(),
+                ticket: 7,
                 report: Err("bad config".into()),
             },
             screen,

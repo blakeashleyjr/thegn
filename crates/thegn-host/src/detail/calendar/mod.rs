@@ -226,6 +226,7 @@ pub(super) fn open(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        info_ticket: None,
     })
 }
 
@@ -493,6 +494,7 @@ mod request_tests {
             live_ci: None,
             ci_autofix: None,
             notif: None,
+            info_ticket: None,
         }
     }
 
