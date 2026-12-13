@@ -193,6 +193,7 @@ static CRASH_RETENTION: AtomicUsize = AtomicUsize::new(DEFAULT_CRASH_RETENTION);
 #[cfg(test)]
 thread_local! {
     static REPORT_PERMISSION_FAILURE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static REPORT_WRITE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn restrict_report_dir(dir: &Path) -> std::io::Result<()> {
@@ -329,6 +330,20 @@ pub fn write_crash_report(report: &CrashReport, retain: usize) -> Option<PathBuf
 
 /// Dir-explicit core used by tests without changing process environment.
 fn write_crash_report_to_dir(dir: &Path, report: &CrashReport, retain: usize) -> Option<PathBuf> {
+    write_crash_report_at(dir, report, retain, chrono::Utc::now())
+}
+
+/// How many `-<n>` suffixed names to try when the timestamped report name is
+/// already taken (concurrent panics within one millisecond).
+const REPORT_NAME_ATTEMPTS: usize = 16;
+
+/// Write core with an explicit timestamp, so tests can force name collisions.
+fn write_crash_report_at(
+    dir: &Path,
+    report: &CrashReport,
+    retain: usize,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<PathBuf> {
     std::fs::create_dir_all(dir).ok()?;
     if !std::fs::symlink_metadata(dir)
         .map(|m| m.file_type().is_dir())
@@ -337,16 +352,105 @@ fn write_crash_report_to_dir(dir: &Path, report: &CrashReport, retain: usize) ->
         return None;
     }
     restrict_report_dir(dir).ok()?;
-    let path = dir.join(report.file_name(chrono::Utc::now()));
-    let mut report_file = create_report_file(&path).ok()?;
+    let base = report.file_name(now);
+    let first_suffix = next_report_suffix(dir, &base);
+    let mut created = None;
+    for offset in 0..REPORT_NAME_ATTEMPTS {
+        let Some(suffix) = first_suffix.checked_add(offset) else {
+            return None;
+        };
+        let path = dir.join(suffixed_report_name(&base, suffix));
+        match create_report_file(&path) {
+            Ok(file) => {
+                created = Some((path, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+    }
+    let (path, mut report_file) = created?;
     if restrict_report_file(&path).is_err() {
         drop(report_file);
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&path); // best-effort: cleanup: never persist a report that is not owner-only
         return None;
     }
-    report_file.write_all(report.render().as_bytes()).ok()?;
+    if write_report_body(&mut report_file, report.render().as_bytes()).is_err() {
+        drop(report_file);
+        let _ = std::fs::remove_file(&path); // best-effort: cleanup: a truncated report must not count as a real one
+        return None;
+    }
     prune_reports(dir, retain.max(1));
     Some(path)
+}
+
+/// `base` for the first attempt, then `<stem>-<n>.txt` for collision retries.
+fn suffixed_report_name(base: &str, n: usize) -> String {
+    if n == 0 {
+        return base.to_string();
+    }
+    let stem = base.strip_suffix(".txt").unwrap_or(base);
+    format!("{stem}-{n}.txt")
+}
+
+/// Continue after the latest name already allocated for this timestamp.
+/// This preserves write order when retention has removed the base name.
+fn next_report_suffix(dir: &Path, base: &str) -> usize {
+    report_names(dir)
+        .iter()
+        .filter_map(|name| report_suffix_for_base(name, base))
+        .max()
+        .map_or(0, |suffix| suffix.saturating_add(1))
+}
+
+fn report_suffix_for_base(name: &str, base: &str) -> Option<usize> {
+    if name == base {
+        return Some(0);
+    }
+    let stem = base.strip_suffix(".txt")?;
+    let suffix = name.strip_prefix(stem)?.strip_prefix('-')?.strip_suffix(".txt")?;
+    suffix.parse().ok()
+}
+
+/// Sort reports chronologically, using numeric retry suffixes within a
+/// timestamp collision group.
+fn compare_report_names(left: &str, right: &str) -> std::cmp::Ordering {
+    fn order_key(name: &str) -> (&str, usize) {
+        let stem = name.strip_suffix(".txt").unwrap_or(name);
+        let Some((base, suffix)) = stem.rsplit_once('-') else {
+            return (stem, 0);
+        };
+        let timestamp = base.get(..18);
+        let valid_timestamp = timestamp.is_some_and(|stamp| {
+            let bytes = stamp.as_bytes();
+            bytes.len() == 18
+                && bytes[..8].iter().all(u8::is_ascii_digit)
+                && bytes[8] == b'T'
+                && bytes[9..].iter().all(u8::is_ascii_digit)
+                && base.as_bytes().get(18) == Some(&b'-')
+        });
+        if valid_timestamp {
+            if let Ok(suffix) = suffix.parse() {
+                return (base, suffix);
+            }
+        }
+        (stem, 0)
+    }
+
+    let (left_base, left_suffix) = order_key(left);
+    let (right_base, right_suffix) = order_key(right);
+    left_base
+        .cmp(right_base)
+        .then_with(|| left_suffix.cmp(&right_suffix))
+        .then_with(|| left.cmp(right))
+}
+
+fn write_report_body(file: &mut std::fs::File, body: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    if REPORT_WRITE_FAILURE.get() {
+        return Err(std::io::Error::other("injected report write failure"));
+    }
+    file.write_all(body)
 }
 
 /// Create an empty report without following or overwriting an existing path.
@@ -357,7 +461,7 @@ fn create_report_file(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-/// List report file names (basenames) in `dir`, newest last (name-sorted).
+/// List report file names (basenames) in `dir`, newest last (chronological order).
 fn report_names(dir: &Path) -> Vec<String> {
     if !std::fs::symlink_metadata(dir)
         .map(|m| m.file_type().is_dir())
@@ -377,13 +481,13 @@ fn report_names(dir: &Path) -> Vec<String> {
                 .unwrap_or(false)
         })
         .collect();
-    names.sort();
+    names.sort_by(|left, right| compare_report_names(left, right));
     names
 }
 
 /// Which report basenames to prune to retain the newest `keep` (pure).
 pub fn reports_to_prune(mut names: Vec<String>, keep: usize) -> Vec<String> {
-    names.sort();
+    names.sort_by(|left, right| compare_report_names(left, right));
     if names.len() <= keep {
         return Vec::new();
     }
@@ -443,11 +547,21 @@ pub fn unacknowledged_reports() -> Vec<PathBuf> {
 }
 
 /// Mark a crash report acknowledged so it is not surfaced again (writes an empty
-/// `<report>.ack` sibling). Best-effort.
+/// `<report>.ack` sibling). Best-effort. The marker is created exclusively, so
+/// an existing path (including a symlink) is never followed or truncated; an
+/// already-present marker counts as acknowledged.
 pub fn acknowledge(report: &Path) {
     let mut ack = report.as_os_str().to_os_string();
     ack.push(".ack");
-    let _ = std::fs::write(PathBuf::from(ack), b""); // best-effort: best-effort ack marker: absence just re-notifies
+    let _ = create_ack_marker(Path::new(&ack)); // best-effort: best-effort ack marker: absence just re-notifies
+}
+
+fn create_ack_marker(path: &Path) -> std::io::Result<()> {
+    match create_report_file(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// All retained crash reports, newest last (for `doctor` / bundle).
@@ -611,6 +725,22 @@ mod tests {
     }
 
     #[test]
+    fn collision_suffixes_sort_numerically_for_pruning() {
+        let names = vec![
+            "20260102T030405000-hx7f3a-10.txt".to_string(),
+            "20260102T030405000-hx7f3a.txt".to_string(),
+            "20260102T030405000-hx7f3a-2.txt".to_string(),
+        ];
+        assert_eq!(
+            reports_to_prune(names, 1),
+            vec![
+                "20260102T030405000-hx7f3a.txt".to_string(),
+                "20260102T030405000-hx7f3a-2.txt".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn prune_noop_when_under_limit() {
         let names = vec!["a.txt".to_string(), "b.txt".to_string()];
         assert!(reports_to_prune(names, 10).is_empty());
@@ -670,6 +800,130 @@ mod tests {
             assert!(files.is_empty(), "report content survived privacy failure");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "tg-crash-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    /// Two panics in the same millisecond share a timestamped name; the second
+    /// report must land under a suffixed name instead of being dropped.
+    #[test]
+    fn same_millisecond_reports_are_both_kept() {
+        let dir = scratch_dir("same-ms");
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+        let now = chrono::Utc::now();
+        let first = write_crash_report_at(&dir, &sample_report(), 5, now).expect("first report");
+        let second =
+            write_crash_report_at(&dir, &sample_report(), 5, now).expect("second report kept");
+        assert_ne!(first, second);
+        assert_eq!(report_names(&dir).len(), 2);
+        let body = std::fs::read_to_string(&second).unwrap();
+        assert!(body.contains("thegn crash report"));
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    /// Retention must keep the latest collision report, and later writes must
+    /// continue after suffixes removed by pruning rather than reusing the base.
+    #[test]
+    fn same_millisecond_reports_keep_latest_at_retention_one() {
+        let dir = scratch_dir("same-ms-retain-one");
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let first = write_crash_report_at(&dir, &sample_report(), 1, now).expect("first report");
+        assert!(first.exists(), "first returned report must survive pruning");
+        assert_eq!(
+            first.file_name().unwrap().to_str().unwrap(),
+            "20260102T030405000-hx7f3a.txt"
+        );
+
+        let second = write_crash_report_at(&dir, &sample_report(), 1, now).expect("second report");
+        assert!(second.exists(), "second returned report must survive pruning");
+        assert_eq!(
+            second.file_name().unwrap().to_str().unwrap(),
+            "20260102T030405000-hx7f3a-1.txt"
+        );
+
+        let third = write_crash_report_at(&dir, &sample_report(), 1, now).expect("third report");
+        assert!(third.exists(), "third returned report must survive pruning");
+        assert_eq!(
+            third.file_name().unwrap().to_str().unwrap(),
+            "20260102T030405000-hx7f3a-2.txt"
+        );
+        assert_eq!(
+            report_names(&dir),
+            vec!["20260102T030405000-hx7f3a-2.txt".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[test]
+    fn suffixed_report_names_stay_reports() {
+        assert_eq!(suffixed_report_name("a-run.txt", 0), "a-run.txt");
+        assert_eq!(suffixed_report_name("a-run.txt", 3), "a-run-3.txt");
+    }
+
+    /// A body write that fails after the file was created must not leave an
+    /// empty report for `list_reports`/retention to count.
+    #[test]
+    fn failed_report_write_leaves_no_partial_file() {
+        let dir = scratch_dir("write-fail");
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+        REPORT_WRITE_FAILURE.set(true);
+        let written = write_crash_report_to_dir(&dir, &sample_report(), 5);
+        REPORT_WRITE_FAILURE.set(false);
+        assert!(written.is_none());
+        let files = std::fs::read_dir(&dir)
+            .expect("crash directory exists")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("directory entries readable");
+        assert!(files.is_empty(), "partial report survived write failure");
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    /// `acknowledge` must not follow a pre-existing `.ack` symlink and truncate
+    /// its target; the existing marker still counts as acknowledged.
+    #[test]
+    fn acknowledge_does_not_follow_existing_symlink() {
+        let dir = scratch_dir("ack-link");
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+        std::fs::create_dir_all(&dir).unwrap();
+        let report = dir.join("report.txt");
+        std::fs::write(&report, b"x").unwrap();
+        let target = dir.join("target");
+        std::fs::write(&target, b"must remain unchanged").unwrap();
+        let linked_path = dir.join("report.txt.ack");
+        match crate::fsperm::create_symlink(&target, &linked_path, false) {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                eprintln!("skipping symlink acknowledgement regression: {error}");
+                let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+                return;
+            }
+            Err(error) => panic!("could not create acknowledgement symlink fixture: {error}"),
+        }
+
+        acknowledge(&report);
+        assert_eq!(std::fs::read(&target).unwrap(), b"must remain unchanged");
+        assert!(create_ack_marker(&dir.join("report.txt.ack")).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
     }
 
     #[test]
