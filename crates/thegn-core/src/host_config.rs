@@ -552,7 +552,12 @@ impl Config {
                     provider: hc.cloud.provider.trim().to_string(),
                     api_base: hc.cloud.api_base.trim().to_string(),
                     api_key_env: hc.cloud.api_key_env.trim().to_string(),
-                    template: hc.cloud.template.trim().to_string(),
+                    // Same default as a `placement = "provider"` env, so one
+                    // provider account maps to one host record.
+                    template: match hc.cloud.template.trim() {
+                        "" => "default".to_string(),
+                        t => t.to_string(),
+                    },
                 })
             }
         };
@@ -746,6 +751,14 @@ mod tests {
         assert_eq!(b.id, HostId::cloud("sprites", "thegn-base"));
         let Reach::Cloud(c) = &b.reach else { panic!() };
         assert_eq!(c.api_key_env, "SPRITES_TOKEN");
+
+        let no_template =
+            cfg_from("[host.c]\nreach = \"cloud\"\n[host.c.cloud]\nprovider = \"sprites\"\n");
+        let b = no_template.host_binding("c").unwrap();
+        assert_eq!(b.id, HostId::cloud("sprites", "default"));
+        assert_eq!(HostId::parse(b.id.as_str()), Some(b.id.clone()));
+        let Reach::Cloud(c) = &b.reach else { panic!() };
+        assert_eq!(c.template, "default");
 
         let no_provider = cfg_from("[host.c]\nreach = \"cloud\"\n");
         assert!(no_provider.host_binding("c").is_none());
