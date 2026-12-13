@@ -173,18 +173,28 @@ pub(crate) fn run_with_timeout(
         .into());
     }
     let timeout = timeout.min(MAX_BACKGROUND_COMMIT_TIMEOUT);
+    // One deadline covers the mutation-lock wait and the process together, so
+    // a lock held for most of `timeout` cannot double the caller's wait.
+    // `checked_add` avoids overflowing even if called with `Duration::MAX`.
+    let now = Instant::now();
+    let deadline = now
+        .checked_add(timeout)
+        .or_else(|| now.checked_add(MAX_BACKGROUND_COMMIT_TIMEOUT))
+        .unwrap_or(now);
     let _lock = if loc.is_remote() {
         None
     } else {
         let worktree = std::path::Path::new(&loc.path()).to_path_buf();
         let lock_path = thegn_core::util::git_common_dir(&worktree).join("thegn-git.lock");
         Some(
-            thegn_core::util::try_lock_git_mutations_within(&worktree, timeout).map_err(
-                |error| BackgroundCommitFailure::LockUnavailable {
-                    lock_path: lock_path.display().to_string(),
-                    error: error.to_string(),
-                },
-            )?,
+            thegn_core::util::try_lock_git_mutations_within(
+                &worktree,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .map_err(|error| BackgroundCommitFailure::LockUnavailable {
+                lock_path: lock_path.display().to_string(),
+                error: error.to_string(),
+            })?,
         )
     };
     let mut env: Vec<(&str, &str)> = vec![
@@ -196,13 +206,6 @@ pub(crate) fn run_with_timeout(
         ("WAYLAND_DISPLAY", ""),
     ];
     env.extend_from_slice(envs);
-    // Compute before spawning anything. `checked_add` avoids overflowing even
-    // if this function is called with `Duration::MAX`.
-    let now = Instant::now();
-    let deadline = now
-        .checked_add(timeout)
-        .or_else(|| now.checked_add(MAX_BACKGROUND_COMMIT_TIMEOUT))
-        .unwrap_or(now);
     let mut cmd = loc.git_command_env(&env, args);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -238,7 +241,10 @@ pub(crate) fn run_with_timeout(
             Err(_) => {
                 kill_process_tree(pid);
                 kill_and_reap(&mut child);
-                join_worker(input_h, "stdin writer");
+                // Detach the writer like the capture readers: a descendant that
+                // escaped the process group (setsid) may still hold the pipe's
+                // read end without reading, so `write_all` may never return.
+                drop(input_h);
                 collect_captures_best_effort(stdout_rx, stderr_rx);
                 return Err(timeout_error(args, timeout));
             }
@@ -411,12 +417,6 @@ fn collect_capture(
             }
             .into())
         }
-    }
-}
-
-fn join_worker<T>(handle: std::thread::JoinHandle<T>, name: &str) {
-    if handle.join().is_err() {
-        tracing::debug!(target: "thegn::git", worker = name, "background git worker panicked during cleanup");
     }
 }
 
@@ -750,6 +750,101 @@ mod unix_tests {
             dead
         });
         assert!(gone, "timed-out signer descendant {signer_pid} survived");
+    }
+
+    #[test]
+    fn lock_wait_and_hanging_signer_share_one_deadline() {
+        let repo = TestRepo::new("plumb-lock-then-sign-timeout");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "one\n", "c0");
+        let loc = repo.loc();
+        let head = repo.head();
+        let tree = repo.out(&["rev-parse", "HEAD^{tree}"]);
+        let signer = repo.dir.join("hung-signer.sh");
+        std::fs::write(&signer, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git_in(
+            &repo.dir,
+            &["config", "gpg.program", signer.to_str().unwrap()],
+        );
+        let timeout = std::time::Duration::from_millis(1500);
+        // Hold the mutation lock for most of the timeout, then release it so
+        // the commit starts and its signer hangs.
+        let held = thegn_core::util::try_lock_git_mutations(&repo.dir).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            drop(held);
+        });
+
+        let started = std::time::Instant::now();
+        let error = run_with_timeout(
+            &loc,
+            &[],
+            &["commit-tree", &tree, "-p", &head, "-S"],
+            b"signed fold\n",
+            timeout,
+        )
+        .expect_err("the hanging signer must hit the background deadline");
+        let elapsed = started.elapsed();
+        releaser.join().unwrap();
+        assert!(
+            error.downcast_ref::<BackgroundCommitTimeout>().is_some(),
+            "the signer, not the lock, must time out: {error:#}"
+        );
+        // One shared deadline ends near 1.5s; a fresh process deadline after
+        // the lock would end near 2.6s.
+        assert!(
+            elapsed < std::time::Duration::from_millis(2200),
+            "lock wait plus process wait took {elapsed:?} for a {timeout:?} timeout"
+        );
+        assert_eq!(repo.head(), head);
+    }
+
+    #[test]
+    fn stdin_deadline_returns_while_escaped_descendant_holds_the_pipe() {
+        let repo = TestRepo::new("plumb-stdin-escaped-holder");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "one\n", "c0");
+        let loc = repo.loc();
+        let pid_file = repo.dir.join("escaped-holder.pid");
+        // A shell alias inherits git's stdin. Its background child starts a new
+        // session (escaping the process-group kill) while keeping the message
+        // pipe open and never reading it; the foreground `sleep` keeps git busy.
+        let alias = format!(
+            "alias.hold=!exec 3<&0; setsid sleep 30 <&3 3<&- >/dev/null 2>&1 & printf '%s' \"$!\" > '{}'; exec sleep 30 <&-",
+            pid_file.display()
+        );
+        let message = vec![b'm'; 512 * 1024];
+        assert!(message.len() <= MAX_BACKGROUND_COMMIT_MESSAGE_BYTES);
+        let worker_loc = loc.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = run_with_timeout(
+                &worker_loc,
+                &[],
+                &["-c", &alias, "hold"],
+                &message,
+                std::time::Duration::from_millis(500),
+            );
+            if sender.send(result).is_err() {}
+        });
+
+        let received = receiver.recv_timeout(std::time::Duration::from_secs(10));
+        let holder_pid: Option<i32> = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|pid| pid.trim().parse().ok());
+        if let Some(pid) = holder_pid {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let error = received
+            .expect("the stdin deadline must return despite the escaped pipe holder")
+            .expect_err("the write cannot finish before the deadline");
+        worker.join().unwrap();
+        assert!(
+            error.downcast_ref::<BackgroundCommitTimeout>().is_some(),
+            "stdin deadline is a typed timeout: {error:#}"
+        );
+        assert!(holder_pid.is_some(), "alias recorded the escaped holder");
     }
 
     #[test]
