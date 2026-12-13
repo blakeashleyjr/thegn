@@ -412,10 +412,7 @@ impl MpdConn {
                 let parsed = if self.line_too_long {
                     None
                 } else {
-                    Some(
-                        String::from_utf8(std::mem::take(&mut self.line_buffer))
-                            .map_err(|_| "line is not valid UTF-8".to_string())?,
-                    )
+                    Some(decode_response_line(&self.line_buffer)?)
                 };
                 let line_bytes = self.line_wire_bytes + 1;
                 self.line_buffer.clear();
@@ -461,6 +458,28 @@ impl MpdConn {
                     "mpd ACK{}",
                     sanitize_diag(err)
                 )));
+            }
+        }
+    }
+}
+
+/// Decode MPD display tags lossily while keeping protocol and identity fields strict.
+fn decode_response_line(bytes: &[u8]) -> Result<String, String> {
+    match std::str::from_utf8(bytes) {
+        Ok(line) => Ok(line.to_string()),
+        Err(_) => {
+            let key_end = bytes.iter().position(|byte| *byte == b':');
+            let is_display_tag = key_end.is_some_and(|end| {
+                let key = &bytes[..end];
+                key == b"Title"
+                    || key == b"Artist"
+                    || key == b"Album"
+                    || key == b"AlbumArtist"
+            });
+            if is_display_tag {
+                Ok(String::from_utf8_lossy(bytes).into_owned())
+            } else {
+                Err("line is not valid UTF-8".to_string())
             }
         }
     }
@@ -1145,6 +1164,30 @@ mod tests {
         let rows = c.command("currentsong").await.unwrap();
         assert_eq!(mpd_parse::field(&rows, "Title"), Some("visible"));
         assert_eq!(rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn non_utf8_reply_line_is_decoded_lossily_and_command_succeeds() {
+        let reply = b"Title: caf\xff\nArtist: visible\nOK\n".to_vec();
+        let ep = fake_server(b"OK MPD 0.23.0\n".to_vec(), reply).await;
+        let mut c = MpdConn::dial(&ep).await.unwrap();
+        let rows = c.command("currentsong").await.unwrap();
+        assert_eq!(mpd_parse::field(&rows, "Title"), Some("caf\u{fffd}"));
+        assert_eq!(mpd_parse::field(&rows, "Artist"), Some("visible"));
+    }
+
+    #[tokio::test]
+    async fn non_utf8_identity_line_is_rejected() {
+        let reply = b"songid: 1\xff\nOK\n".to_vec();
+        let ep = fake_server(b"OK MPD 0.23.0\n".to_vec(), reply).await;
+        let mut c = MpdConn::dial(&ep).await.unwrap();
+        assert!(c.command("status").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn non_utf8_greeting_is_still_rejected() {
+        let ep = fake_server(b"OK MPD 0.23\xff\n".to_vec(), Vec::new()).await;
+        assert!(MpdConn::dial(&ep).await.is_err());
     }
 
     #[tokio::test]
