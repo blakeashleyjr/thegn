@@ -950,6 +950,19 @@
       "summary": "Typed selected-runner submission, refusal/lost-after-submit split and JobResult readback are delivered as a contract slice; the terminal adapter, config lookup, recursion guard and argv/cwd forwarding remain open."
     },
     {
+      "change": "add-serve-iroh-relay-config",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3130",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Add the global [serve.iroh] relay mode and indexed URL validation; M-REL-3 owns listener mapping.",
+      "delivered_at": "2026-12-13"
+    },
+    {
       "change": "add-session-list-live-state",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

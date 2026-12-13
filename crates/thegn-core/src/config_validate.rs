@@ -794,6 +794,11 @@ fn validate_normalized(body: &str) -> Vec<String> {
             false
         }
     };
+    let relay_url_load_errors = if load_error {
+        relay_url_load_diagnostics(&val)
+    } else {
+        Vec::new()
+    };
     let val = serde_json::to_value(val).expect("TOML values are JSON-compatible");
     let root = config_schema();
     let before_schema = errs.len();
@@ -807,21 +812,73 @@ fn validate_normalized(body: &str) -> Vec<String> {
             .collect();
         let type_errors: Vec<String> = schema_errors
             .iter()
-            .filter(|message| message.contains(": expected "))
+            .filter(|message| {
+                message.contains(": expected ")
+                    && !message.starts_with("serve.iroh.relay_urls[")
+            })
             .cloned()
             .collect();
         errs.truncate(before_schema);
         errs.extend(unknown_key_errors);
         if type_errors.is_empty() {
-            errs.push("config would be rejected on load: invalid value type".to_string());
+            if relay_url_load_errors.is_empty() {
+                errs.push("config would be rejected on load: invalid value type".to_string());
+            }
         } else {
             errs.push(format!(
                 "config would be rejected on load: invalid value type; {}",
                 type_errors[0]
             ));
         }
+        errs.extend(relay_url_load_errors);
     }
     errs
+}
+
+/// Retain diagnostics for every relay URL when a non-string array element
+/// makes `Config` deserialization fail before the typed relay validator runs.
+fn relay_url_load_diagnostics(value: &toml::Value) -> Vec<String> {
+    let Some(iroh) = value.get("serve").and_then(|serve| serve.get("iroh"))
+    else {
+        return Vec::new();
+    };
+    if !iroh
+        .get("relay")
+        .and_then(toml::Value::as_str)
+        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("custom"))
+    {
+        return Vec::new();
+    }
+    let Some(urls) = iroh.get("relay_urls").and_then(toml::Value::as_array) else {
+        return Vec::new();
+    };
+    urls.iter()
+        .enumerate()
+        .filter_map(|(index, value)| {
+            let path = format!("serve.iroh.relay_urls[{index}]");
+            match value.as_str() {
+                Some(raw) => crate::config_daemon::validate_relay_url(raw)
+                    .err()
+                    .map(|reason| format!("{path}: {reason}")),
+                None => Some(format!(
+                    "{path}: expected string, got {}",
+                    toml_value_type(value)
+                )),
+            }
+        })
+        .collect()
+}
+
+fn toml_value_type(value: &toml::Value) -> &'static str {
+    match value {
+        toml::Value::String(_) => "string",
+        toml::Value::Integer(_) => "integer",
+        toml::Value::Float(_) => "number",
+        toml::Value::Boolean(_) => "boolean",
+        toml::Value::Datetime(_) => "datetime",
+        toml::Value::Array(_) => "array",
+        toml::Value::Table(_) => "table/object",
+    }
 }
 
 /// Existing typed checks in their original diagnostic order. Checked host
@@ -3590,6 +3647,76 @@ sidebar_workspace_sort = "attention"
             "[serve.iroh]\nrelay = \"custom\"\nrelay_urls = [\"https://r.example:8443\"]\n",
         );
         assert!(ok.is_empty(), "{ok:#?}");
+    }
+
+    #[test]
+    fn serve_iroh_invalid_url_diagnostics_do_not_echo_secrets() {
+        let diagnostics = validate_str(
+            r#"[serve.iroh]
+relay = "custom"
+relay_urls = [
+    "https://user:credential-sentinel@relay.example",
+    "https://relay.example/?token=query-sentinel",
+]
+"#,
+        );
+        assert!(
+            diagnostics.iter().any(|error| {
+                error.contains("serve.iroh.relay_urls[0]")
+                    && error.contains("must not carry credentials")
+            }),
+            "{diagnostics:#?}"
+        );
+        assert!(
+            diagnostics.iter().any(|error| {
+                error.contains("serve.iroh.relay_urls[1]")
+                    && error.contains("must not have a query")
+            }),
+            "{diagnostics:#?}"
+        );
+        let rendered = diagnostics.join("\n");
+        assert!(!rendered.contains("credential-sentinel"), "{rendered}");
+        assert!(!rendered.contains("query-sentinel"), "{rendered}");
+    }
+
+    #[test]
+    fn serve_iroh_mixed_type_relay_list_reports_every_index() {
+        let diagnostics = validate_str(
+            r#"[serve.iroh]
+relay = "custom"
+relay_urls = [42, "http://relay.example", false]
+"#,
+        );
+        for expected in [
+            "serve.iroh.relay_urls[0]",
+            "serve.iroh.relay_urls[1]",
+            "serve.iroh.relay_urls[2]",
+        ] {
+            assert!(
+                diagnostics.iter().any(|error| error.contains(expected)),
+                "missing {expected} in {diagnostics:#?}"
+            );
+        }
+        assert!(
+            diagnostics.iter().any(|error| {
+                error.contains("serve.iroh.relay_urls[0]")
+                    && error.contains("expected string, got integer")
+            }),
+            "{diagnostics:#?}"
+        );
+        assert!(
+            diagnostics.iter().any(|error| {
+                error.contains("serve.iroh.relay_urls[1]") && error.contains("must use https")
+            }),
+            "{diagnostics:#?}"
+        );
+        assert!(
+            diagnostics.iter().any(|error| {
+                error.contains("serve.iroh.relay_urls[2]")
+                    && error.contains("expected string, got boolean")
+            }),
+            "{diagnostics:#?}"
+        );
     }
 
     #[test]

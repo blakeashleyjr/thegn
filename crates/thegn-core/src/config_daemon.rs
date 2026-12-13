@@ -374,7 +374,7 @@ impl ServeIrohConfig {
                 for (index, raw) in self.relay_urls.iter().enumerate() {
                     if let Err(reason) = validate_relay_url(raw) {
                         out.errors
-                            .push(format!("serve.iroh.relay_urls[{index}] {raw:?} {reason}"));
+                            .push(format!("serve.iroh.relay_urls[{index}] {reason}"));
                     }
                 }
             }
@@ -384,9 +384,34 @@ impl ServeIrohConfig {
 }
 
 /// Check one self-hosted relay URL: `https://host[:port]` with nothing else.
-fn validate_relay_url(raw: &str) -> Result<(), &'static str> {
+pub(crate) fn validate_relay_url(raw: &str) -> Result<(), &'static str> {
     if raw.is_empty() || raw.trim() != raw {
         return Err("must not be empty or padded");
+    }
+    if !raw.contains("://") {
+        return Err("must use the https://host[:port] form");
+    }
+    let authority = raw
+        .split_once("://")
+        .map(|(_, authority)| {
+            authority
+                .split(|character| matches!(character, '/' | '?' | '#'))
+                .next()
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    if authority.contains('@') {
+        return Err("must not carry credentials");
+    }
+    let suffix = raw
+        .split_once("://")
+        .map(|(_, suffix)| suffix)
+        .unwrap_or_default();
+    let after_authority = suffix.strip_prefix(authority).unwrap_or_default();
+    if !after_authority.is_empty() && after_authority != "/" {
+        if after_authority.starts_with('/') {
+            return Err("must not have a path");
+        }
     }
     let url = url::Url::parse(raw).map_err(|_| "is not a valid URL")?;
     if url.scheme() != "https" {
@@ -460,7 +485,8 @@ pub struct ServeConfig {
     /// by `thegn serve`. Empty disables public asset serving. Invalid paths
     /// refuse startup rather than silently leaving the browser client broken.
     pub browser_bundle_dir: String,
-    /// `[serve.iroh]` — Iroh relay policy (self-hosted by default, n0 opt-in).
+    /// `[serve.iroh]` — Iroh relay policy: `off` is the default, while `custom`
+    /// selects self-hosted relays and `n0` opts into n0's public relays.
     pub iroh: ServeIrohConfig,
 }
 
@@ -1074,13 +1100,29 @@ mod tests {
         );
         assert!(d.warnings.is_empty());
         let expected = [
-            "serve.iroh.relay_urls[1] \"https://r.example/relay\" must not have a path",
-            "serve.iroh.relay_urls[2] \"https://r.example/?x=1\" must not have a query",
-            "serve.iroh.relay_urls[3] \"https://u:p@r.example\" must not carry credentials",
-            "serve.iroh.relay_urls[4] \"https://u@r.example\" must not carry credentials",
-            "serve.iroh.relay_urls[5] \"https://r.example/#f\" must not have a fragment",
+            "serve.iroh.relay_urls[1] must not have a path",
+            "serve.iroh.relay_urls[2] must not have a query",
+            "serve.iroh.relay_urls[3] must not carry credentials",
+            "serve.iroh.relay_urls[4] must not carry credentials",
+            "serve.iroh.relay_urls[5] must not have a fragment",
         ];
         assert_eq!(d.errors, expected);
+    }
+
+    #[test]
+    fn serve_iroh_custom_rejects_noncanonical_url_shapes() {
+        for raw in [
+            "https:relay.example",
+            "https://relay.example/.",
+            "https://@relay.example",
+        ] {
+            let diagnostics = iroh(ServeRelayMode::Custom, &[raw]);
+            assert_eq!(diagnostics.errors.len(), 1, "{raw:?}: {diagnostics:?}");
+            assert!(
+                diagnostics.errors[0].starts_with("serve.iroh.relay_urls[0] "),
+                "{raw:?}: {diagnostics:?}"
+            );
+        }
     }
 
     #[test]
