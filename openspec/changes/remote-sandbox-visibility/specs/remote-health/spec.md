@@ -18,6 +18,13 @@ output that is not a probe's, the health MUST be `unknown` with the reason.
 - **THEN** the report adds health, uptime, boot id, CPU load, memory, disk and
   lifetime left, and `--json` carries the same as a `health` object
 
+#### Scenario: An adopted sprite's lifetime counts from adoption
+
+- **WHEN** the probed sprite was created long ago and adopted recently, and
+  this scope's ledger record carries the adoption time
+- **THEN** lifetime left is aged from the later of the API `created_at` and the
+  record's `created_at`, as `env reap` and the lifetime reaper age it
+
 #### Scenario: The probe cannot run
 
 - **WHEN** the probe exec fails, times out or exits non-zero
