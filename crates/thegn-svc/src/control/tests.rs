@@ -2559,6 +2559,113 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
     server.abort();
 }
 
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn relay_policy_disabled_matches_bind_direct() {
+    use super::iroh::{RelayPolicy, bind_control, bind_direct, control_address, direct_address};
+
+    let endpoint = bind_control([7; 32], &RelayPolicy::Disabled).await.unwrap();
+    let address = control_address(&endpoint, &RelayPolicy::Disabled)
+        .await
+        .unwrap();
+    assert_eq!(
+        address.relay_urls().count(),
+        0,
+        "Disabled must not carry a relay"
+    );
+    assert!(address.ip_addrs().count() > 0, "Disabled needs a direct IP");
+    assert_eq!(address, direct_address(&endpoint).unwrap());
+    assert!(
+        endpoint.address_lookup().unwrap().is_empty(),
+        "address lookup must stay cleared"
+    );
+
+    let direct = bind_direct([7; 32]).await.unwrap();
+    assert_eq!(direct.id(), endpoint.id());
+    assert!(direct.address_lookup().unwrap().is_empty());
+    direct.close().await;
+    endpoint.close().await;
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn relay_policy_custom_unreachable_relay_times_out_naming_url() {
+    use super::iroh::{RelayPolicy, bind_control, control_address};
+
+    // A loopback port with nothing listening: the endpoint can never reach a
+    // home relay, so the bounded online wait must fail and name the relay.
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let relay_url: iroh::RelayUrl = format!("https://127.0.0.1:{port}").parse().unwrap();
+    let policy = RelayPolicy::Custom(vec![relay_url.clone()]);
+    let endpoint = bind_control([6; 32], &policy).await.unwrap();
+    assert!(
+        endpoint.address_lookup().unwrap().is_empty(),
+        "relay mode must not enable address lookup"
+    );
+
+    let started = std::time::Instant::now();
+    let err = control_address(&endpoint, &policy).await.unwrap_err();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "online wait must be bounded"
+    );
+    let message = err.to_string();
+    assert!(message.contains("did not reach a home relay"), "{message}");
+    assert!(
+        message.contains(relay_url.as_str()),
+        "error must name the relay URL: {message}"
+    );
+    endpoint.close().await;
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn control_address_relay_mode_allows_no_direct_ip() {
+    use super::iroh::{RelayPolicy, assemble_control_address};
+    use iroh::{EndpointAddr, RelayUrl, SecretKey, TransportAddr};
+
+    let id = SecretKey::from_bytes(&[5; 32]).public();
+    let url: RelayUrl = "https://relay.invalid".parse().unwrap();
+    let relay_only = EndpointAddr::from_parts(id, [TransportAddr::Relay(url.clone())]);
+
+    let custom = RelayPolicy::Custom(vec![url.clone()]);
+    let addr = assemble_control_address(relay_only.clone(), &custom).unwrap();
+    assert_eq!(addr.ip_addrs().count(), 0);
+    assert_eq!(addr.relay_urls().collect::<Vec<_>>(), vec![&url]);
+    assert!(assemble_control_address(relay_only.clone(), &RelayPolicy::N0).is_ok());
+
+    let err = assemble_control_address(relay_only, &RelayPolicy::Disabled).unwrap_err();
+    assert!(
+        err.to_string().contains("concrete direct IP"),
+        "Disabled keeps the direct-only error: {err}"
+    );
+
+    let ip: std::net::SocketAddr = "192.0.2.10:4433".parse().unwrap();
+    let mixed = EndpointAddr::from_parts(id, [TransportAddr::Ip(ip), TransportAddr::Relay(url)]);
+    let direct = assemble_control_address(mixed.clone(), &RelayPolicy::Disabled).unwrap();
+    assert_eq!(direct.relay_urls().count(), 0, "Disabled strips relay URLs");
+    assert_eq!(direct.ip_addrs().collect::<Vec<_>>(), vec![&ip]);
+
+    let no_relay = EndpointAddr::from_parts(id, [TransportAddr::Ip(ip)]);
+    let err = assemble_control_address(no_relay, &custom).unwrap_err();
+    assert!(err.to_string().contains("no home relay URL"), "{err}");
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn relay_policy_custom_rejects_empty_url_list() {
+    use super::iroh::{RelayPolicy, bind_control};
+
+    let err = bind_control([4; 32], &RelayPolicy::Custom(Vec::new()))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("at least one relay URL"), "{err}");
+}
+
 /// The pairing lifecycle must be visible on the event feed: redeem announces
 /// `Requested` (the `require_approval` park that used to be silent), approve
 /// announces `Approved`, revoke announces `Revoked`.

@@ -1,4 +1,8 @@
-//! Direct-only Iroh transport for the existing scoped control HTTP API.
+//! Iroh transport for the existing scoped control HTTP API.
+//!
+//! Direct-only by default; an opt-in [`RelayPolicy`] may add a home relay.
+//! Address lookup (DNS / pkarr publishing) is never enabled: clients learn the
+//! relay URL from the invitation only.
 //!
 //! This is deliberately independent from `iroh_reach` (the sandbox ExecReq
 //! protocol). The accepted peer identity is transport-authenticated metadata,
@@ -9,6 +13,7 @@ use anyhow::{Context, Result};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -18,43 +23,146 @@ use crate::ipc::{IpcConnectInfo, PeerIdentity};
 
 pub const CONTROL_ALPN: &[u8] = b"thegn/control/v1";
 const MAX_DIRECT_CONNECTIONS: usize = 32;
-const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound on waiting for a home relay in the relay-capable modes.
+const RELAY_ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
+const NO_DIRECT_IP: &str =
+    "Iroh did not expose a concrete direct IP address; check the host network interfaces and retry";
 
-/// Build an endpoint which cannot use relays or address lookup.
+/// Whether the control endpoint may use a relay server.
+///
+/// Every policy keeps address lookup cleared; a relay policy only adds a home
+/// relay that the endpoint dials out to.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RelayPolicy {
+    /// No relays: the peer must reach a concrete direct IP address.
+    #[default]
+    Disabled,
+    /// Use only these relay servers (must be non-empty).
+    Custom(Vec<iroh::RelayUrl>),
+    /// Use the n0 default production relays.
+    N0,
+}
+
+impl RelayPolicy {
+    fn describe_relays(&self) -> String {
+        match self {
+            RelayPolicy::Disabled => "relays disabled".into(),
+            RelayPolicy::Custom(urls) => urls
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+            RelayPolicy::N0 => "n0 default relays".into(),
+        }
+    }
+}
+
+/// Build an endpoint which cannot use relays or address lookup. Equivalent to
+/// [`bind_control`] with [`RelayPolicy::Disabled`].
 pub async fn bind_direct(secret: [u8; 32]) -> Result<iroh::Endpoint> {
+    bind_control(secret, &RelayPolicy::Disabled).await
+}
+
+/// Build the control endpoint under `policy`. Address lookup is always cleared.
+pub async fn bind_control(secret: [u8; 32], policy: &RelayPolicy) -> Result<iroh::Endpoint> {
     use iroh::endpoint::RelayMode;
     use iroh::endpoint::presets::Minimal;
 
+    // Keep the `Minimal` preset: the n0 preset would also turn on n0 DNS
+    // address lookup, which the control listener must never publish to.
+    let mode = match policy {
+        RelayPolicy::Disabled => RelayMode::Disabled,
+        RelayPolicy::Custom(urls) => {
+            anyhow::ensure!(
+                !urls.is_empty(),
+                "custom relay policy needs at least one relay URL"
+            );
+            RelayMode::Custom(urls.iter().cloned().collect::<iroh::RelayMap>())
+        }
+        RelayPolicy::N0 => RelayMode::Default,
+    };
     iroh::Endpoint::builder(Minimal)
         .alpns(vec![CONTROL_ALPN.to_vec()])
         .secret_key(iroh::SecretKey::from_bytes(&secret))
-        .relay_mode(RelayMode::Disabled)
+        .relay_mode(mode)
         .clear_address_lookup()
         .bind()
         .await
-        .context("bind direct control Iroh endpoint")
+        .context("bind Iroh control endpoint")
 }
 
 /// Return only concrete IP socket addresses, with no relay or lookup path.
 pub fn direct_address(endpoint: &iroh::Endpoint) -> Result<iroh::EndpointAddr> {
+    assemble_control_address(endpoint.addr(), &RelayPolicy::Disabled)
+}
+
+/// The address a client needs under `policy`: endpoint id, concrete direct IPs
+/// and, in relay modes, the home relay URL. With [`RelayPolicy::Disabled`]
+/// this is [`direct_address`]. In relay modes it waits (bounded) for the
+/// endpoint to reach a home relay; the direct IP list may then be empty.
+pub async fn control_address(
+    endpoint: &iroh::Endpoint,
+    policy: &RelayPolicy,
+) -> Result<iroh::EndpointAddr> {
+    use iroh::Watcher;
+
+    if *policy == RelayPolicy::Disabled {
+        // Never call `online()` here: with relays disabled it would never return.
+        return direct_address(endpoint);
+    }
+    let wait = async {
+        endpoint.online().await;
+        // The home relay status can flip to connected a moment before the
+        // relay URL is reflected in `addr()`; follow the watcher until it is.
+        let mut watcher = endpoint.watch_addr();
+        loop {
+            let addr = watcher.get();
+            if addr.relay_urls().next().is_some() {
+                return addr;
+            }
+            if watcher.updated().await.is_err() {
+                return endpoint.addr();
+            }
+        }
+    };
+    let Ok(addr) = tokio::time::timeout(RELAY_ONLINE_TIMEOUT, wait).await else {
+        anyhow::bail!(
+            "Iroh control endpoint did not reach a home relay within {}s ({}); check the relay URL and network",
+            RELAY_ONLINE_TIMEOUT.as_secs(),
+            policy.describe_relays()
+        );
+    };
+    assemble_control_address(addr, policy)
+}
+
+/// Keep concrete IP addresses (and, in relay modes, relay URLs) from `addr`.
+pub(super) fn assemble_control_address(
+    addr: iroh::EndpointAddr,
+    policy: &RelayPolicy,
+) -> Result<iroh::EndpointAddr> {
     use iroh::TransportAddr;
 
-    let addr = endpoint.addr();
-    let direct: Vec<_> = addr
+    let relays_allowed = *policy != RelayPolicy::Disabled;
+    let kept: Vec<_> = addr
         .addrs
         .into_iter()
-        .filter_map(|addr| match addr {
-            TransportAddr::Ip(socket) if !socket.ip().is_unspecified() && socket.port() != 0 => {
-                Some(TransportAddr::Ip(socket))
-            }
-            _ => None,
+        .filter(|addr| match addr {
+            TransportAddr::Ip(socket) => !socket.ip().is_unspecified() && socket.port() != 0,
+            TransportAddr::Relay(_) => relays_allowed,
+            _ => false,
         })
         .collect();
-    anyhow::ensure!(
-        !direct.is_empty(),
-        "Iroh did not expose a concrete direct IP address; check the host network interfaces and retry"
-    );
-    Ok(iroh::EndpointAddr::from_parts(addr.id, direct))
+    if relays_allowed {
+        anyhow::ensure!(
+            kept.iter().any(|a| matches!(a, TransportAddr::Relay(_))),
+            "Iroh control endpoint has no home relay URL ({})",
+            policy.describe_relays()
+        );
+    } else {
+        anyhow::ensure!(!kept.is_empty(), NO_DIRECT_IP);
+    }
+    Ok(iroh::EndpointAddr::from_parts(addr.id, kept))
 }
 
 /// Start a control listener on an already-bound Iroh endpoint. State is
