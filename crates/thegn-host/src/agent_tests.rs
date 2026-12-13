@@ -2423,7 +2423,7 @@ fn shell_inner_oci_emits_runtime_probe_chain() {
         "the $sel selector must exec the probed shell (with a /bin/sh last resort)"
     );
     assert!(
-        oci.ends_with("exec sh -lc \"$sel\""),
+        oci.ends_with("exec sh -c \"$sel\""),
         "must end by running the selector in the base env"
     );
     // bash must always appear in the chain (present in every Debian image).
@@ -2435,11 +2435,11 @@ fn shell_inner_oci_emits_runtime_probe_chain() {
     // is selected FROM INSIDE that env (the reproduced zsh lives in the devShell,
     // not the bare base PATH), so the entry runs the `$sel` selector.
     assert!(
-        oci.contains("[ -e .envrc ]") && oci.contains("direnv exec . sh -lc \"$sel\""),
+        oci.contains("[ -e .envrc ]") && oci.contains("direnv exec . sh -c \"$sel\""),
         "OCI shell must enter the devShell env when an .envrc is present: {oci}"
     );
     let devshell_at = oci.find("direnv exec").unwrap();
-    let shell_at = oci.find("exec sh -lc \"$sel\"").unwrap();
+    let shell_at = oci.find("exec sh -c \"$sel\"").unwrap();
     assert!(
         devshell_at < shell_at,
         "devShell entry must come BEFORE the base-env selector"
@@ -2449,7 +2449,7 @@ fn shell_inner_oci_emits_runtime_probe_chain() {
     // falls through to the bare chain rather than killing the pane.
     assert!(
         oci.contains("[ -e devenv.nix ] && command -v devenv")
-            && oci.contains("devenv shell -- sh -lc \"$sel\"")
+            && oci.contains("devenv shell -- sh -c \"$sel\"")
             && oci.contains("&& exit"),
         "OCI shell must fall back to `devenv shell` for a pure-devenv repo: {oci}"
     );
