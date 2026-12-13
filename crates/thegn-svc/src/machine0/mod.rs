@@ -1374,7 +1374,16 @@ impl ProviderCheckpoints for Machine0Provider {
             // from whatever state it's in — not just RUNNING. A SUSPENDED spare (the
             // normal warm-pool parked state) or a mid-transition VM would otherwise
             // be imaged in an inconsistent state (or the image_create is rejected).
-            if !vm.id.is_empty() && !status_stopped(&vm.status) {
+            // Without an id the stop cannot be issued, and imaging a live disk gives
+            // an inconsistent image (THE-3328): refuse rather than skip the stop.
+            if !status_stopped(&vm.status) {
+                if vm.id.is_empty() {
+                    return Err(anyhow!(
+                        "machine0: vm {id} is {} but has no id — cannot stop it to image, \
+                         refusing the checkpoint",
+                        vm.status
+                    ));
+                }
                 *self.endpoint.lock().unwrap() = None;
                 self.stop_to_imageable(id, &vm).await?;
             }
@@ -1437,7 +1446,9 @@ impl Machine0Provider {
             running.id
         };
         if vm_id.is_empty() {
-            return Ok(());
+            return Err(anyhow!(
+                "machine0: vm {id} has no id after starting — cannot stop it to image"
+            ));
         }
         self.call(tool::VM_STOP, json!({ "id": vm_id })).await?;
         self.wait_status(id, status_stopped, "STOPPED").await
@@ -1734,7 +1745,8 @@ pub fn parse_image_list(v: &Value) -> Result<Vec<CheckpointInfo>> {
 }
 
 /// Parse a `size_list` response into sizes. A size is NVMe-backed when its name
-/// carries the `-nvme` suffix; GPU when the `gpu` field is non-null. Pure.
+/// carries the `-nvme` suffix; GPU when the `gpu` field is non-null. Rows with
+/// unsigned `vcpu`/`ramGb`/`diskGb` values above `u32::MAX` are skipped. Pure.
 pub fn parse_size_list(v: &Value) -> Vec<Machine0Size> {
     array_field(v, &["sizes", "items"])
         .iter()
@@ -1743,11 +1755,14 @@ pub fn parse_size_list(v: &Value) -> Vec<Machine0Size> {
                 .get("size")
                 .or_else(|| e.get("name"))
                 .and_then(Value::as_str)?;
+            // A dimension that does not fit u32 is bogus: drop the row rather than
+            // wrap it into a plausible value pick_size would rank (THE-3328).
+            let dim = |key: &str| u32::try_from(e.get(key).and_then(Value::as_u64).unwrap_or(0));
             Some(Machine0Size {
                 name: name.to_string(),
-                vcpu: e.get("vcpu").and_then(Value::as_u64).unwrap_or(0) as u32,
-                ram_gb: e.get("ramGb").and_then(Value::as_u64).unwrap_or(0) as u32,
-                disk_gb: e.get("diskGb").and_then(Value::as_u64).unwrap_or(0) as u32,
+                vcpu: dim("vcpu").ok()?,
+                ram_gb: dim("ramGb").ok()?,
+                disk_gb: dim("diskGb").ok()?,
                 gpu: e.get("gpu").map(|g| !g.is_null()).unwrap_or(false),
                 nvme: name.to_ascii_lowercase().contains("nvme"),
                 price_micro: e
@@ -2690,6 +2705,29 @@ mod tests {
         assert_eq!(nvme.ram_gb, 4);
         assert!(s.iter().find(|z| z.name == "gpu-h100").unwrap().gpu);
         assert!(!s.iter().find(|z| z.name == "large").unwrap().gpu);
+    }
+
+    #[test]
+    fn parse_size_list_skips_rows_whose_dims_overflow_u32() {
+        // THE-3328: `as u32` wrapped 2^32 + 1 to 1, so a bogus row could be
+        // ranked by pick_size on a wrapped dimension.
+        let over = u64::from(u32::MAX) + 2;
+        for field in ["vcpu", "ramGb", "diskGb"] {
+            let mut row =
+                json!({"size":"bogus","vcpu":4,"ramGb":8,"diskGb":80,"pricePerHourMicro":1});
+            row[field] = json!(over);
+            let sizes = parse_size_list(&json!({ "sizes": [
+                row,
+                {"size":"ok","vcpu":2,"ramGb":4,"diskGb":40,"pricePerHourMicro":10}
+            ]}));
+            let names: Vec<&str> = sizes.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, vec!["ok"], "{field} overflow must drop the row");
+        }
+        // u32::MAX itself still fits.
+        let max = parse_size_list(&json!({ "sizes": [
+            {"size":"max","vcpu":u32::MAX,"ramGb":1,"diskGb":1}
+        ]}));
+        assert_eq!(max[0].vcpu, u32::MAX);
     }
 
     #[test]
