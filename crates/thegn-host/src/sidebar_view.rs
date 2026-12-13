@@ -588,16 +588,39 @@ pub fn draw_sidebar(surface: &mut Surface, rect: Rect, model: &FrameModel) {
     if let Some(drag) = &model.sidebar_drag
         && let Some(y) = drag_rule_y(rect, &frame, &drag.spot)
     {
-        let rule = crate::caps::active_glyphs().box_h.repeat(rect.cols);
-        draw_text(
-            surface,
-            rect.x,
-            y,
-            &rule,
-            col(S::Focus),
-            col(S::Panel),
-            rect.cols,
-        );
+        if frame.metrics.is_some_and(|metrics| metrics.y == y) {
+            // The insertion boundary coincides with the metrics separator.
+            // Accent its exposed ends so the rule remains visible without
+            // painting over the section title.
+            let glyph = crate::caps::active_glyphs().box_h;
+            draw_text(surface, rect.x, y, glyph, col(S::Focus), col(S::Panel), 1);
+            let title_end = rect.x + " METRICS ".len() + 1;
+            let right_start = title_end + 1;
+            let right_cols = frame.content_cols.saturating_sub(" METRICS ".len() + 2);
+            if right_cols > 0 {
+                let rule = glyph.repeat(right_cols);
+                draw_text(
+                    surface,
+                    right_start,
+                    y,
+                    &rule,
+                    col(S::Focus),
+                    col(S::Panel),
+                    right_cols,
+                );
+            }
+        } else {
+            let rule = crate::caps::active_glyphs().box_h.repeat(frame.content_cols);
+            draw_text(
+                surface,
+                rect.x,
+                y,
+                &rule,
+                col(S::Focus),
+                col(S::Panel),
+                frame.content_cols,
+            );
+        }
     }
 
     // Row context menu overlay (item 27) — painted last so it stacks above the
@@ -608,10 +631,9 @@ pub fn draw_sidebar(surface: &mut Surface, rect: Rect, model: &FrameModel) {
 }
 
 /// The screen row of the drag insertion rule for `spot`, or `None` when the
-/// rule's boundary is not on screen. The rule must stay inside the list area:
-/// a boundary at the list bottom (an `InsertAfter` on the last laid-out row)
-/// sits on the metrics section's title row when one is shown, and painting
-/// there would overwrite the ` METRICS ` header with the accent rule.
+/// rule's boundary is not on screen. A list-bottom boundary is allowed at the
+/// metrics separator; the renderer accents the exposed separator while
+/// preserving its title.
 fn drag_rule_y(rect: Rect, frame: &SidebarFrame, spot: &DragSpotViz) -> Option<usize> {
     let placement = |i: usize| frame.rows.iter().find(|p| p.visible_index == i);
     let y = match *spot {
@@ -619,8 +641,10 @@ fn drag_rule_y(rect: Rect, frame: &SidebarFrame, spot: &DragSpotViz) -> Option<u
         DragSpotViz::InsertAfter(i) => placement(i).map(|p| p.y + p.height),
         _ => None,
     }?;
-    let limit = frame.metrics.map_or(rect.y + rect.rows, |m| m.y);
-    (y < limit).then_some(y)
+    let on_screen = frame
+        .metrics
+        .map_or(y < rect.y + rect.rows, |metrics| y <= metrics.y);
+    on_screen.then_some(y)
 }
 
 /// Where the row menu paints: anchored just under its target row's *rendered*
@@ -2072,25 +2096,14 @@ fn row_is_blocked(row: &crate::sidebar::SidebarRow) -> bool {
 /// is this worktree's agent in"), never a label to read in full, and the
 /// worktree name must keep the space.
 fn stage_tag(row: &crate::sidebar::SidebarRow) -> Option<String> {
-    use thegn_core::pipeline_report::display_cell;
+    use thegn_core::pipeline_report::display_clip;
     let s = row.pipeline_stage.as_deref()?.trim();
     if s.is_empty() {
         return None;
     }
-    // Clip by display cells, not chars: six wide (CJK/emoji) chars are twelve
-    // cells and would push the worktree name off the row. Zero-width chars
-    // (combining marks) ride along with the char before them.
-    let mut short = String::new();
-    let mut width = 0usize;
-    for c in display_cell(s).chars() {
-        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-        if width + w > STAGE_TAG_MAX {
-            break;
-        }
-        width += w;
-        short.push(c);
-    }
-    Some(format!("{short} "))
+    // Use the shared grapheme-aware renderer clipping, which handles emoji
+    // variation selectors as a cluster and bounds the emitted tag size.
+    Some(format!("{} ", display_clip(s, STAGE_TAG_MAX)))
 }
 
 /// Widest stage tag the sidebar will paint, in display cells.
@@ -5905,12 +5918,21 @@ mod tests {
         );
         row.pipeline_stage = Some("implement".into());
         assert_eq!(stage_tag(&row).as_deref(), Some("implem "));
+
+        row.pipeline_stage = Some("abcde#\u{fe0f}".into());
+        let variation = stage_tag(&row).expect("variation-selector tag");
+        assert!(variation.width() <= STAGE_TAG_MAX + 1, "{variation:?}");
+        assert!(!variation.contains('#'), "cluster was split: {variation:?}");
+
+        row.pipeline_stage = Some(format!("a{}", "\u{0301}".repeat(2_000)));
+        let combining = stage_tag(&row).expect("combining-mark tag");
+        assert!(combining.len() <= STAGE_TAG_MAX * 16 + 4, "{combining:?}");
     }
 
-    /// An `InsertAfter` on the row that ends at the list bottom must not paint
-    /// its rule on the metrics section's title row.
+    /// An `InsertAfter` at the list bottom marks the metrics separator while
+    /// leaving the section title readable.
     #[test]
-    fn drag_rule_stays_out_of_the_metrics_section() {
+    fn drag_at_metrics_boundary_keeps_title_and_renders_marker() {
         use crate::sidebar::SidebarRow;
         let rows: Vec<SidebarRow> = (0..20)
             .map(|i| SidebarRow::base(RowKind::Worktree, 1, format!("wt{i}"), "ws"))
@@ -5940,16 +5962,69 @@ mod tests {
         let metrics = frame.metrics.expect("metrics section");
         let last = frame.rows.last().expect("rows laid out");
         assert_eq!(last.y + last.height, metrics.y, "list fills to metrics");
-        assert_eq!(
-            drag_rule_y(rect, &frame, &DragSpotViz::InsertAfter(last.visible_index)),
-            None,
-            "rule would overpaint the METRICS header"
-        );
-        // A boundary inside the list still paints.
-        let first = &frame.rows[0];
-        assert_eq!(
-            drag_rule_y(rect, &frame, &DragSpotViz::InsertAfter(first.visible_index)),
-            Some(first.y + first.height)
-        );
+        let mut idle_surface = Surface::new(rect.cols, rect.rows);
+        draw_sidebar(&mut idle_surface, rect, &model);
+        let idle_marker_fg = idle_surface.screen_cells()[metrics.y][rect.x]
+            .attrs()
+            .foreground();
+
+        let mut dragging = model;
+        dragging.sidebar_drag = Some(SidebarDragViz {
+            source: Some(0),
+            spot: DragSpotViz::InsertAfter(last.visible_index),
+        });
+        let mut drag_surface = Surface::new(rect.cols, rect.rows);
+        draw_sidebar(&mut drag_surface, rect, &dragging);
+        let text = drag_surface.screen_chars_to_string();
+        let header = text.lines().nth(metrics.y).expect("metrics title row");
+        assert!(header.contains(" METRICS "), "{header:?}");
+        let drag_marker_fg = drag_surface.screen_cells()[metrics.y][rect.x]
+            .attrs()
+            .foreground();
+        assert_ne!(drag_marker_fg, idle_marker_fg, "separator marker is accented");
+    }
+
+    /// The insertion rule must stop before the scrollbar's rightmost cell.
+    #[test]
+    fn drag_insertion_rule_preserves_scrollbar_gutter() {
+        use crate::sidebar::SidebarRow;
+        let model = FrameModel {
+            sidebar_rows: (0..20)
+                .map(|i| SidebarRow::base(RowKind::Worktree, 1, format!("wt{i}"), "ws"))
+                .collect(),
+            ..FrameModel::default()
+        };
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 30,
+            rows: 16,
+        };
+        let frame = build_sidebar(&model, rect, 0);
+        let first = frame.rows.first().expect("first row");
+        assert!(frame.scrollbar.is_some(), "fixture must reserve a gutter");
+        let boundary_y = first.y + first.height;
+
+        let mut idle_surface = Surface::new(rect.cols, rect.rows);
+        draw_sidebar(&mut idle_surface, rect, &model);
+        let idle_gutter = idle_surface
+            .screen_chars_to_string()
+            .lines()
+            .nth(boundary_y)
+            .and_then(|line| line.chars().nth(rect.cols - 1));
+
+        let mut dragging = model;
+        dragging.sidebar_drag = Some(SidebarDragViz {
+            source: Some(0),
+            spot: DragSpotViz::InsertAfter(first.visible_index),
+        });
+        let mut drag_surface = Surface::new(rect.cols, rect.rows);
+        draw_sidebar(&mut drag_surface, rect, &dragging);
+        let drag_gutter = drag_surface
+            .screen_chars_to_string()
+            .lines()
+            .nth(boundary_y)
+            .and_then(|line| line.chars().nth(rect.cols - 1));
+        assert_eq!(drag_gutter, idle_gutter, "drag rule replaced the gutter cell");
     }
 }

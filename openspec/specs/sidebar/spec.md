@@ -808,6 +808,9 @@ MUST reuse the keyboard reorder/file machinery (persisted positions,
 computed-sort→Manual flip, home anchoring; cross-workspace drops are
 invalid). Mouse reporting MUST be enabled only when the outer terminal
 supports it, and every mouse gesture MUST have a keyboard equivalent.
+When an insertion boundary coincides with the metrics section separator, the
+renderer SHALL keep the insertion marker visible on the separator while
+preserving the metrics title.
 
 #### Scenario: Mouse selection repaints a quiet terminal
 
@@ -835,6 +838,13 @@ supports it, and every mouse gesture MUST have a keyboard equivalent.
   are filed into a folder
 - **THEN** the worktree is filed into that folder and placed at exactly the
   spot the insertion rule showed
+
+#### Scenario: Drag feedback remains visible above metrics
+
+- **WHEN** a dragged worktree is placed after the last fully visible sibling
+  immediately above the metrics section
+- **THEN** the insertion marker remains visible on the metrics separator and
+  the `METRICS` title remains readable
 
 #### Scenario: A drag can reorder folders
 
