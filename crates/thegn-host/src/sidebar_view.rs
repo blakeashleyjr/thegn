@@ -585,32 +585,19 @@ pub fn draw_sidebar(surface: &mut Surface, rect: Rect, model: &FrameModel) {
     // Live drag affordance: an accent insertion rule at the drop boundary
     // (the target-row highlight rides `row_bg`). Painted over the rows but
     // under the menu.
-    if let Some(drag) = &model.sidebar_drag {
-        let rule_y = match drag.spot {
-            DragSpotViz::InsertBefore(i) => frame
-                .rows
-                .iter()
-                .find(|p| p.visible_index == i)
-                .map(|p| p.y),
-            DragSpotViz::InsertAfter(i) => frame
-                .rows
-                .iter()
-                .find(|p| p.visible_index == i)
-                .map(|p| p.y + p.height),
-            _ => None,
-        };
-        if let Some(y) = rule_y.filter(|y| *y < rect.y + rect.rows) {
-            let rule = crate::caps::active_glyphs().box_h.repeat(rect.cols);
-            draw_text(
-                surface,
-                rect.x,
-                y,
-                &rule,
-                col(S::Focus),
-                col(S::Panel),
-                rect.cols,
-            );
-        }
+    if let Some(drag) = &model.sidebar_drag
+        && let Some(y) = drag_rule_y(rect, &frame, &drag.spot)
+    {
+        let rule = crate::caps::active_glyphs().box_h.repeat(rect.cols);
+        draw_text(
+            surface,
+            rect.x,
+            y,
+            &rule,
+            col(S::Focus),
+            col(S::Panel),
+            rect.cols,
+        );
     }
 
     // Row context menu overlay (item 27) — painted last so it stacks above the
@@ -618,6 +605,22 @@ pub fn draw_sidebar(surface: &mut Surface, rect: Rect, model: &FrameModel) {
     if let Some(menu) = &model.sidebar_menu {
         draw_row_menu(surface, rect, &frame, menu, accent);
     }
+}
+
+/// The screen row of the drag insertion rule for `spot`, or `None` when the
+/// rule's boundary is not on screen. The rule must stay inside the list area:
+/// a boundary at the list bottom (an `InsertAfter` on the last laid-out row)
+/// sits on the metrics section's title row when one is shown, and painting
+/// there would overwrite the ` METRICS ` header with the accent rule.
+fn drag_rule_y(rect: Rect, frame: &SidebarFrame, spot: &DragSpotViz) -> Option<usize> {
+    let placement = |i: usize| frame.rows.iter().find(|p| p.visible_index == i);
+    let y = match *spot {
+        DragSpotViz::InsertBefore(i) => placement(i).map(|p| p.y),
+        DragSpotViz::InsertAfter(i) => placement(i).map(|p| p.y + p.height),
+        _ => None,
+    }?;
+    let limit = frame.metrics.map_or(rect.y + rect.rows, |m| m.y);
+    (y < limit).then_some(y)
 }
 
 /// Where the row menu paints: anchored just under its target row's *rendered*
@@ -997,16 +1000,19 @@ fn quick_jump_slots(
     visible
         .iter()
         .map(|r| match r.kind {
+            // Saturating: past 255 rows a wrapping `u8` would restart at 0
+            // and advertise 1..=9 again on rows those chords never reach
+            // (and a debug build panics on the overflow).
             RowKind::Workspace if r.worktree_path.is_some() => {
                 let s = (workspace_digits && ws <= 9).then_some(ws);
-                ws += 1;
+                ws = ws.saturating_add(1);
                 s
             }
             RowKind::Worktree | RowKind::PipelineWorktree
                 if matches!(r.tab_target, Some(crate::sidebar::RowTarget::Tab(..))) =>
             {
                 let s = (wt <= 9 && (wt as usize) > claimed_by_app_tabs).then_some(wt);
-                wt += 1;
+                wt = wt.saturating_add(1);
                 s
             }
             _ => None,
@@ -2071,14 +2077,23 @@ fn stage_tag(row: &crate::sidebar::SidebarRow) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    let short = display_cell(s)
-        .chars()
-        .take(STAGE_TAG_MAX)
-        .collect::<String>();
+    // Clip by display cells, not chars: six wide (CJK/emoji) chars are twelve
+    // cells and would push the worktree name off the row. Zero-width chars
+    // (combining marks) ride along with the char before them.
+    let mut short = String::new();
+    let mut width = 0usize;
+    for c in display_cell(s).chars() {
+        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if width + w > STAGE_TAG_MAX {
+            break;
+        }
+        width += w;
+        short.push(c);
+    }
     Some(format!("{short} "))
 }
 
-/// Widest stage tag the sidebar will paint.
+/// Widest stage tag the sidebar will paint, in display cells.
 const STAGE_TAG_MAX: usize = 6;
 /// Preserve the workspace header's gutter, caret, and a short identity slice
 /// before offering the optional right cluster any width.
@@ -5847,5 +5862,94 @@ mod tests {
         let narrow = joined(&zone_segs(&row, 14));
         assert!(!narrow.contains("zone"), "chip dropped: {narrow:?}");
         assert!(narrow.contains("alpha"));
+    }
+
+    /// More than 255 jump targets must not wrap the slot counters: a wrapped
+    /// `u8` restarts at 0 and paints digits 1..=9 again on rows 257+ that
+    /// `Alt`/`Ctrl+N` never reach (and overflows in a debug build).
+    #[test]
+    fn quick_jump_slots_do_not_wrap_past_255_targets() {
+        use crate::sidebar::{RowTarget, SidebarRow};
+        let mut rows = Vec::new();
+        for i in 0..300 {
+            let mut ws = SidebarRow::base(RowKind::Workspace, 0, "ws", "ws");
+            ws.worktree_path = Some(format!("/tmp/ws{i}"));
+            rows.push(ws);
+            let mut wt = SidebarRow::base(RowKind::Worktree, 1, "wt", "ws");
+            wt.tab_target = Some(RowTarget::Tab(i, 0));
+            rows.push(wt);
+        }
+        let model = FrameModel {
+            sidebar_rows: rows,
+            sidebar_focused: true,
+            ..FrameModel::default()
+        };
+        let slots = slots_for(&model);
+        assert_eq!(&slots[..4], &[Some(1), Some(1), Some(2), Some(2)]);
+        let numbered = slots.iter().filter(|s| s.is_some()).count();
+        assert_eq!(numbered, 18, "only the first nine of each axis: {slots:?}");
+    }
+
+    /// The stage tag is capped in display cells: six wide chars are twelve
+    /// cells and used to shove the worktree name off a narrow row.
+    #[test]
+    fn stage_tag_is_capped_in_cells_not_chars() {
+        use unicode_width::UnicodeWidthStr;
+        let mut row = crate::sidebar::SidebarRow::base(RowKind::Worktree, 1, "app/feat", "app");
+        row.pipeline_stage = Some("\u{30b3}\u{30fc}\u{30c9}\u{5b9f}\u{88c5}\u{4e2d}".into());
+        let tag = stage_tag(&row).expect("tag");
+        assert!(
+            tag.width() <= STAGE_TAG_MAX + 1,
+            "{tag:?} is {} cells",
+            tag.width()
+        );
+        row.pipeline_stage = Some("implement".into());
+        assert_eq!(stage_tag(&row).as_deref(), Some("implem "));
+    }
+
+    /// An `InsertAfter` on the row that ends at the list bottom must not paint
+    /// its rule on the metrics section's title row.
+    #[test]
+    fn drag_rule_stays_out_of_the_metrics_section() {
+        use crate::sidebar::SidebarRow;
+        let rows: Vec<SidebarRow> = (0..20)
+            .map(|i| SidebarRow::base(RowKind::Worktree, 1, format!("wt{i}"), "ws"))
+            .collect();
+        let mut model = FrameModel {
+            sidebar_rows: rows,
+            ..FrameModel::default()
+        };
+        model
+            .metrics
+            .targets
+            .push(crate::metrics::MetricTargetState {
+                name: "build-host-1".into(),
+                url: "http://127.0.0.1:9100/metrics".into(),
+                samples: Vec::new(),
+                health: crate::metrics::MetricHealth::Up,
+                last_ok: None,
+                error: None,
+            });
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 30,
+            rows: 16,
+        };
+        let frame = build_sidebar(&model, rect, 0);
+        let metrics = frame.metrics.expect("metrics section");
+        let last = frame.rows.last().expect("rows laid out");
+        assert_eq!(last.y + last.height, metrics.y, "list fills to metrics");
+        assert_eq!(
+            drag_rule_y(rect, &frame, &DragSpotViz::InsertAfter(last.visible_index)),
+            None,
+            "rule would overpaint the METRICS header"
+        );
+        // A boundary inside the list still paints.
+        let first = &frame.rows[0];
+        assert_eq!(
+            drag_rule_y(rect, &frame, &DragSpotViz::InsertAfter(first.visible_index)),
+            Some(first.y + first.height)
+        );
     }
 }
