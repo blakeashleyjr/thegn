@@ -597,12 +597,7 @@ pub trait RebaseOps: GitBackend {
             &["commit", "--fixup"],
             super::MUTATION_LOCK_WAIT,
             || {
-                let staged = loc
-                    .git_command(&["diff", "--cached", "--quiet"])
-                    .output()
-                    .map(|o| !o.status.success())
-                    .unwrap_or(false);
-                if !staged {
+                if !index_has_staged_changes(loc)? {
                     bail!("nothing staged to amend into the commit");
                 }
                 let mut args = gpg_args(opts.override_gpg).to_vec();
@@ -631,6 +626,8 @@ pub trait RebaseOps: GitBackend {
         marked_base: &str,
         opts: &RebaseOpts,
     ) -> Result<RebaseOutcome> {
+        op::revision(target)?;
+        op::revision(marked_base)?;
         let mut args = gpg_args(opts.override_gpg).to_vec();
         args.extend(["rebase", "--onto", target, marked_base]);
         classify(loc, run_w(loc, &[("GIT_EDITOR", ":")], &args))
@@ -643,6 +640,7 @@ pub trait RebaseOps: GitBackend {
         branch: &str,
         opts: &RebaseOpts,
     ) -> Result<RebaseOutcome> {
+        op::revision(branch)?;
         let mut args = gpg_args(opts.override_gpg).to_vec();
         args.extend(["rebase", branch]);
         classify(loc, run_w(loc, &[("GIT_EDITOR", ":")], &args))
@@ -827,7 +825,15 @@ fn reword_within<T: RebaseOps + ?Sized>(
         let head = loc
             .git_text(&["rev-parse", "HEAD"])
             .map_err(|e| anyhow!("no HEAD: {e}"))?;
-        let is_head = head.starts_with(sha) || sha.starts_with(&head);
+        // Compare full object ids: a symbolic or abbreviated revision
+        // (`HEAD`, `main~0`, a short sha) must still be recognised as HEAD,
+        // and the rebase path below addresses the commit by its full id.
+        let commit_expr = format!("{sha}^{{commit}}");
+        let target = loc
+            .git_text(&["rev-parse", "--verify", "-q", &commit_expr])
+            .map_err(|e| anyhow!("resolve reword target {sha}: {e}"))?;
+        let sha = target.trim();
+        let is_head = sha == head.trim();
         let amend = |loc: &GitLoc| -> Result<()> {
             let mut args = gpg_args(opts.override_gpg).to_vec();
             args.extend([
@@ -844,11 +850,7 @@ fn reword_within<T: RebaseOps + ?Sized>(
         if is_head {
             return amend(loc);
         }
-        let staged = loc
-            .git_command(&["diff", "--cached", "--quiet"])
-            .output()
-            .map(|o| !o.status.success())
-            .unwrap_or(false);
+        let staged = index_has_staged_changes(loc)?;
         if staged {
             let args = ["stash", "push", "--staged", "--quiet", "-m", "thegn reword"];
             run_w(loc, &[], &args).context("park staged changes for the reword rebase")?;
@@ -882,6 +884,25 @@ fn reword_within<T: RebaseOps + ?Sized>(
         }
         res
     })
+}
+
+/// Whether the index differs from HEAD. `git diff --cached --quiet` exits 1
+/// for staged changes and 0 for none; anything else (a spawn failure, a
+/// corrupt index, a signal) is an error, never a guess either way.
+fn index_has_staged_changes(loc: &GitLoc) -> Result<bool> {
+    let (status, _) = run_status(loc, &["diff", "--cached", "--quiet"])
+        .context("check whether anything is staged")?;
+    staged_from_diff_status(status)
+}
+
+fn staged_from_diff_status(status: i32) -> Result<bool> {
+    match status {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => {
+            bail!("could not tell whether anything is staged (git diff --cached exited {other})")
+        }
+    }
 }
 
 fn rewrite_live_todo_within(
@@ -2031,6 +2052,83 @@ mod tests {
         assert_eq!(r.subjects(), ["f2", "f1", "m1", "c0"]);
         let t = tree(&r);
         assert!(t.contains("m1.txt") && !t.contains("d1.txt"), "{t}");
+    }
+
+    /// Regression (THE-3434): an operand beginning with `-` must be refused,
+    /// not handed to `git rebase` where it parses as an option.
+    #[test]
+    fn rebase_onto_and_branch_refuse_option_shaped_operands() {
+        let r = repo("onto-options");
+        r.commit_file("base.txt", "0\n", "c0");
+        git_in(&r.dir, &["checkout", "-q", "-b", "feat"]);
+        r.commit_file("fa.txt", "a\n", "f1");
+        git_in(&r.dir, &["checkout", "-q", "main"]);
+        r.commit_file("m1.txt", "m\n", "m1");
+        git_in(&r.dir, &["checkout", "-q", "feat"]);
+        git_in(&r.dir, &["branch", "-q", "--set-upstream-to", "main"]);
+        let head = r.head();
+        let evil = "--exec=touch pwned";
+
+        assert!(op::revision(evil).is_err(), "branch operand must be rejected");
+        let error = CliGit.rebase_branch(&r.loc(), evil, &opts()).unwrap_err();
+        assert!(error.to_string().contains("invalid revision"), "{error}");
+        assert!(op::revision(evil).is_err(), "marked base must be rejected");
+        let error = CliGit
+            .rebase_onto(&r.loc(), "main", evil, &opts())
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid revision"), "{error}");
+        assert!(op::revision(evil).is_err(), "target must be rejected");
+        let error = CliGit
+            .rebase_onto(&r.loc(), evil, "main", &opts())
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid revision"), "{error}");
+        assert!(!r.dir.join("pwned").exists(), "--exec ran");
+        assert_eq!(r.head(), head, "nothing was rebased");
+    }
+
+    /// Regression (THE-3434): a symbolic revision naming HEAD rewords in
+    /// place instead of going down the rebase path.
+    #[test]
+    fn reword_recognises_a_symbolic_head_revision() {
+        let r = linear("reword-symbolic");
+        CliGit
+            .reword(&r.loc(), "HEAD", "c4 reworded", &opts())
+            .unwrap();
+        assert_eq!(r.subjects(), ["c4 reworded", "c3", "c2", "c1"]);
+        CliGit
+            .reword(&r.loc(), "HEAD~2", "c2 reworded", &opts())
+            .unwrap();
+        assert_eq!(r.subjects(), ["c4 reworded", "c3", "c2 reworded", "c1"]);
+    }
+
+    /// Regression (THE-3434): a failing staged check is an error, not a
+    /// guess. A corrupt index makes `git diff --cached` exit 128.
+    #[test]
+    fn staged_check_failure_is_an_error_for_amend_and_reword() {
+        let r = linear("staged-check-fails");
+        let c2 = r.sha_of("c2");
+        std::fs::write(r.dir.join(".git/index"), b"not an index").unwrap();
+
+        let err = CliGit.amend_old_commit(&r.loc(), &c2, &opts()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("could not tell whether anything is staged"),
+            "{err:#}"
+        );
+        let err = CliGit
+            .reword(&r.loc(), &c2, "c2 reworded", &opts())
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("could not tell whether anything is staged"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn staged_from_diff_status_maps_exit_codes() {
+        assert!(!staged_from_diff_status(0).unwrap());
+        assert!(staged_from_diff_status(1).unwrap());
+        assert!(staged_from_diff_status(128).is_err());
+        assert!(staged_from_diff_status(-1).is_err());
     }
 
     #[test]
