@@ -566,7 +566,9 @@ Monitor tabs SHALL use one shared key scheme: Enter opens detail or returns to
 the row's home tab; `f`/`F` focuses a panel; `z` zooms; `w` changes grouping;
 and Escape clears a filter or confirmation, then leaves detail, then zoom, then
 closes the monitor. Containers shell uses `e`, and Containers `t` and `r`
-require y/n confirmation. The scheme MUST NOT add `ActionSpec` identifiers.
+require y/n confirmation. The footer keeps `f`/`F` available whenever multiple
+panels are placed, even if a stored zoom target no longer resolves in the
+current layout. The scheme MUST NOT add `ActionSpec` identifiers.
 
 #### Scenario: Shared detail and panel keys work across tabs
 

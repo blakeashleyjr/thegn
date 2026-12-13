@@ -155,14 +155,18 @@ pub(super) fn line(input: FooterInput<'_>) -> Line {
         hints.push(hint("s", format!(" {}", p.scale.label())));
     }
     hints.push(hint("spc", if input.paused { " resume" } else { " pause" }));
-    // A zoomed board places exactly one panel, so `board_panels` alone would
-    // hide the `z unzoom` hint at the one moment it is the way back. Focus
-    // has nothing to cycle while zoomed, so only the unzoom hint shows.
+    // A resolved zoom places exactly one panel, so `board_panels` alone would
+    // hide the `z unzoom` hint at the one moment it is the way back. If the
+    // stored target goes stale and multiple panels return, focus is usable
+    // again even though `z` still clears the zoom state.
     if input.board_zoomed {
         hints.push(hint("z", " unzoom"));
-    } else if input.board_panels > 1 {
+    }
+    if input.board_panels > 1 {
         hints.push(hint("f", " panel"));
-        hints.push(hint("z", " zoom"));
+        if !input.board_zoomed {
+            hints.push(hint("z", " zoom"));
+        }
     }
     super::tabs::hints(&input, &mut hints);
     hints.push(hint("?", " help"));

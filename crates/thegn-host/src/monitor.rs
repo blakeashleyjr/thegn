@@ -1249,7 +1249,7 @@ impl MonitorOverlay {
             // state"). Closing would discard it with the overlay anyway. Only
             // on Processes, where the filter is visible: elsewhere it is not
             // the state in front of the user.
-            if self.tab == MonitorTab::Procs && !self.filter.is_empty() {
+            if self.tab == MonitorTab::Procs && !self.filter.trim().is_empty() {
                 self.filter.clear();
                 self.sel = 0;
                 self.follow = true;

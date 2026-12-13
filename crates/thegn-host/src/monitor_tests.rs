@@ -1062,6 +1062,17 @@ fn esc_clears_an_applied_filter_before_closing() {
     assert_eq!(key(&mut ov, KeyCode::Escape), MonitorOutcome::Close);
 }
 
+#[test]
+fn esc_closes_after_applying_a_whitespace_only_filter() {
+    let (mut ov, _m, _h) = open();
+    goto_procs(&mut ov);
+    ch(&mut ov, '/');
+    ch(&mut ov, ' ');
+    key(&mut ov, KeyCode::Enter);
+    assert!(!ov.filtering && ov.filter == " ");
+    assert_eq!(key(&mut ov, KeyCode::Escape), MonitorOutcome::Close);
+}
+
 /// A zoomed board places a single panel; the footer must still name the
 /// `z unzoom` way back rather than dropping every board hint.
 #[test]
