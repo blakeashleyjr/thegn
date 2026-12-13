@@ -917,3 +917,19 @@ a process exit.
   session
 - THEN the result reports `unknown` with a retryable exit code and does not
   claim that the process exited
+
+### Requirement: A blank-prompt headless resume is refused
+
+An explicit resume launched headless with an empty or whitespace prompt MUST
+be refused with an error naming the headless resume, regardless of whether its
+harness provides a non-interactive resume form. It MUST NOT resolve to an
+interactive resume command, which could leave a session meant to run unattended
+waiting on input forever. For harnesses that provide a non-interactive resume
+form (`Harness::headless_resume_template`), a headless resume with a nonblank
+prompt SHALL use that form with the prompt inside it.
+
+#### Scenario: Headless resume without a prompt is refused
+
+- **WHEN** an agent launch carries `resume` with a valid session id,
+  `headless: true` and an empty or whitespace prompt
+- **THEN** the launch is refused and no interactive resume command is rendered
