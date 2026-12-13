@@ -217,6 +217,19 @@ fn merge_optional(
 ) -> Result<Option<Value>, String> {
     match (base, ours, theirs) {
         (_, Some(ours), Some(theirs)) => {
+            // A base-less add/add of an array outside the selected registry has
+            // no real base: the empty placeholder would read `[]` on one side
+            // as "unchanged" and let the other side win silently.
+            if base.is_none()
+                && matches!((ours, theirs), (Value::Array(_), Value::Array(_)))
+                && array_path.is_some_and(|selected| selected != current_path)
+                && ours != theirs
+            {
+                return Err(format!(
+                    "JSON array at {current_path:?} was added differently on both sides \
+                     outside the selected registry"
+                ));
+            }
             let empty = match (ours, theirs) {
                 (Value::Array(_), Value::Array(_)) => Value::Array(Vec::new()),
                 (Value::Object(_), Value::Object(_)) => Value::Object(serde_json::Map::new()),
@@ -539,6 +552,42 @@ mod tests {
                 {"change":"shared"},
                 {"change":"zeta"}
             ])
+        );
+    }
+
+    #[test]
+    fn json_array_union_conflicts_on_unequal_baseless_add_outside_registry() {
+        let rule = crate::config_merge::MergeStrategyRule {
+            strategy: crate::config_merge::MergeStrategyKind::JsonArrayUnion,
+            identity_key: None,
+            sort_key: None,
+            array_path: Some("entries".to_owned()),
+            sort_order: None,
+        };
+        let base = r#"{"entries":[]}"#;
+        // Both sides add a new non-registry member: an empty array on one side
+        // is not "unchanged", so it must conflict like `[1]` vs `[2]` does.
+        for (ours, theirs) in [
+            (r#"{"entries":[],"x":[]}"#, r#"{"entries":[],"x":[1]}"#),
+            (r#"{"entries":[],"x":[1]}"#, r#"{"entries":[],"x":[]}"#),
+            (r#"{"entries":[],"x":[1]}"#, r#"{"entries":[],"x":[2]}"#),
+        ] {
+            assert!(
+                json_array_union_with_rule(base, ours, theirs, &rule).is_err(),
+                "ours {ours} vs theirs {theirs} must conflict"
+            );
+        }
+        // Identical additions still merge cleanly.
+        let merged = json_array_union_with_rule(
+            base,
+            r#"{"entries":[],"x":[1]}"#,
+            r#"{"entries":[],"x":[1]}"#,
+            &rule,
+        )
+        .expect("identical base-less additions merge");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&merged).expect("merged JSON parses"),
+            serde_json::json!({"entries":[],"x":[1]})
         );
     }
 
