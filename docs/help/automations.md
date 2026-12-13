@@ -80,7 +80,9 @@ rules after the config rules with the trusted layer `lead`, and the reply to
 `thegn api call automations.test` dry-runs a Lead rule by name. `thegn
 automations test` reads config only. `thegn automations list` also reads
 stored Lead rules, rules awaiting arming, the pause state and recent audited
-outcomes from the state database (read-only).
+outcomes from the state database. Opening the database may create or migrate
+it, and startup pruning may update state; only the list queries themselves are
+read-only.
 `automations.runs` returns the newest audited runs, up to 200.
 
 ## Managing stored rules from the CLI

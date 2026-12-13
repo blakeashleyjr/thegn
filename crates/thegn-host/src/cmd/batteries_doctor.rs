@@ -333,22 +333,20 @@ fn inspect_bundled(env: &BatteriesEnv) -> BatteriesReport {
 
 fn ttf_in_package(package: &Path) -> Option<PathBuf> {
     ttf_in_package_with(package, |dir| {
-        fs::read_dir(dir).map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .collect()
-        })
+        fs::read_dir(dir).map(|entries| entries.map(|entry| entry.map(|entry| entry.path())))
     })
 }
 
 /// Walk `share/fonts` for the first regular `.ttf`. A directory that cannot be
 /// listed (permissions, or removed mid-walk) is skipped, not fatal: a sibling
 /// may still hold the font.
-fn ttf_in_package_with(
+fn ttf_in_package_with<I>(
     package: &Path,
-    mut read_dir: impl FnMut(&Path) -> io::Result<Vec<PathBuf>>,
-) -> Option<PathBuf> {
+    mut read_dir: impl FnMut(&Path) -> io::Result<I>,
+) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = io::Result<PathBuf>>,
+{
     let fonts = package.join("share/fonts");
     let mut pending = vec![(fonts, 0u8)];
     while let Some((dir, depth)) = pending.pop() {
@@ -358,7 +356,7 @@ fn ttf_in_package_with(
         let Ok(entries) = read_dir(&dir) else {
             continue;
         };
-        for path in entries {
+        for path in entries.into_iter().filter_map(Result::ok) {
             if path.extension().is_some_and(|extension| extension == "ttf")
                 && path.is_file()
                 && !path.is_symlink()
@@ -794,7 +792,7 @@ mod tests {
                 .collect();
             entries.sort();
             entries.reverse();
-            Ok(entries)
+            Ok(entries.into_iter().map(Ok).collect::<Vec<_>>())
         });
         assert_eq!(found, Some(ttf));
     }

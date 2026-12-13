@@ -139,11 +139,12 @@ fn repo_name(repo_root: &Path) -> String {
 /// The `autopilot_runs.repo_root` journal key for a main checkout. The claim
 /// writer and every reader (`autopilot status`, pickup admission) go through
 /// this one function so their encodings cannot drift. Repository paths are
-/// stored as UTF-8 text throughout the state database, so a non-UTF-8 root is
-/// stored lossily here as everywhere else; the policy lookup must use the real
-/// [`Path`] instead (`Config::repo_autopilot`), never this key.
-pub(crate) fn autopilot_repo_key(repo_root: &Path) -> String {
-    repo_root.to_string_lossy().into_owned()
+/// stored as UTF-8 text throughout the state database. Reject roots without
+/// an unambiguous UTF-8 spelling; U+FFFD is refused because old lossy rows
+/// could have been written for a different native path.
+pub(crate) fn autopilot_repo_key(repo_root: &Path) -> Option<String> {
+    let root = repo_root.to_str()?;
+    (!root.contains('\u{fffd}')).then(|| root.to_owned())
 }
 
 /// The read-only rule id autopilot's pickups are audited under
@@ -192,6 +193,8 @@ pub(crate) fn admit_pickup(
     repo_root: &Path,
     issue_key: &AutopilotIssueKey,
 ) -> Result<i64, String> {
+    autopilot_repo_key(repo_root)
+        .ok_or_else(|| "autopilot requires an unambiguous UTF-8 repository path".to_string())?;
     let db = Db::open().map_err(|error| format!("opening the durable database: {error}"))?;
     let budgets = thegn_core::automation_budget::Budgets::from_config(&cfg.effective_automations());
     admit_pickup_at(
@@ -218,13 +221,16 @@ fn admit_pickup_at(
     now_ms: i64,
 ) -> Result<i64, PickupRefusal> {
     use thegn_core::store::AutomationStore;
+    let repo_key = autopilot_repo_key(repo_root).ok_or_else(|| {
+        PickupRefusal::Unrecorded("autopilot requires an unambiguous UTF-8 repository path".into())
+    })?;
     if thegn_core::automation_control::paused_fail_closed(db) {
         return Err(PickupRefusal::Paused);
     }
     // Best effort: a row this listing misses still reaches the claim, which
     // loses and finishes the run row `skipped`.
     if db
-        .list_autopilot_runs(&autopilot_repo_key(repo_root), 1_000)
+        .list_autopilot_runs(&repo_key, 1_000)
         .is_ok_and(|runs| runs.iter().any(|run| &run.key == issue_key))
     {
         return Err(PickupRefusal::AlreadyClaimed);
@@ -454,7 +460,13 @@ fn pickup_inner(
         let cwd = cwd.to_path_buf();
         let account = account.to_owned();
         let issue = issue.clone();
-        let repo_root_s = autopilot_repo_key(&repo_root);
+        let Some(repo_root_s) = autopilot_repo_key(&repo_root) else {
+            finish_pickup_row_open(
+                run_row,
+                "autopilot requires an unambiguous UTF-8 repository path",
+            );
+            continue;
+        };
         let admission = crate::sched::spawn_bg_reserved(permit, move || {
             let db = match Db::open() {
                 Ok(db) => db,
@@ -1396,8 +1408,11 @@ fn mark_worker_failed(db: &Db, run_id: i64, dispatch_id: i64, reason: &str) {
 /// Close an autopilot run only after the PR queue has observed a real `merged`
 /// row transition.  The caller is already on a blocking worker.
 pub(crate) fn on_pr_merged(cfg: &Config, repo_root: &Path, number: u64) {
+    let Some(repo_key) = autopilot_repo_key(repo_root) else {
+        return;
+    };
     let Ok(db) = Db::open() else { return };
-    let Ok(Some(run)) = db.find_autopilot_by_pr(&repo_root.to_string_lossy(), number) else {
+    let Ok(Some(run)) = db.find_autopilot_by_pr(&repo_key, number) else {
         return;
     };
     let policy = cfg.repo_autopilot(repo_root);

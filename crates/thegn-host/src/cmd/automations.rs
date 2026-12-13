@@ -739,4 +739,12 @@ mod tests {
         )
         .unwrap();
     }
+
+    #[test]
+    fn help_qualifies_database_open_side_effects_for_list() {
+        let help = include_str!("../../../../docs/help/automations.md");
+        assert!(help.contains("Opening the database may create or migrate"));
+        assert!(help.contains("startup pruning may update state"));
+        assert!(help.contains("only the list queries themselves are\nread-only"));
+    }
 }
