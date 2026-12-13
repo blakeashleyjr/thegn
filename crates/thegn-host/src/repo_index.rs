@@ -143,7 +143,14 @@ pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
             })
             .collect();
         // best-effort: the index is derived state (a fresh DB rebuilds it).
-        if db.replace_file_entities(&abs_s, &rows).is_ok() {
+        // A file with no entities still records its hash, or every crawl would
+        // re-parse it and report a change.
+        let written = if rows.is_empty() {
+            db.replace_file_without_entities(&abs_s, &hash)
+        } else {
+            db.replace_file_entities(&abs_s, &rows)
+        };
+        if written.is_ok() {
             outcome.changed = true;
         }
     }
@@ -413,6 +420,35 @@ mod tests {
             remaining
                 .iter()
                 .any(|entity| entity.file.ends_with("/a.rs"))
+        );
+    }
+
+    /// THE-3359: a tree-sitter file with no entities must record its hash so an
+    /// unchanged re-crawl neither re-parses it nor reports a change (wake).
+    #[test]
+    fn crawl_skips_unchanged_file_with_zero_entities() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(git(temp.path(), &["init", "-q"]).success());
+        let root = fs::canonicalize(temp.path()).unwrap();
+        fs::write(root.join("mod.rs"), "").unwrap();
+        assert!(git(&root, &["add", "mod.rs"]).success());
+
+        let db = Db::open_memory().unwrap();
+        let first = crawl_worktree(&root, 100, &db);
+        assert!(first.listed);
+        assert_eq!(first.indexed, 1);
+        assert!(first.changed, "the first crawl records the empty file");
+        assert!(
+            db.entities_under(&root.to_string_lossy())
+                .unwrap()
+                .is_empty(),
+            "the hash marker is not an entity"
+        );
+
+        let second = crawl_worktree(&root, 100, &db);
+        assert!(
+            !second.changed,
+            "an unchanged zero-entity file must not wake the UI on every crawl"
         );
     }
 }

@@ -1295,13 +1295,14 @@ fn record_usage_history_in_store(
             })
         })
         .collect();
-    // best-effort: history is a nicety; a write failure must not fail the poll.
-    if can_write {
-        let _ = db.put_usage_samples(&samples);
-    }
     let since = now.saturating_sub(i64::from(cfg.history_days) * 86_400);
+    // Prune BEFORE inserting so the put's dedupe compares against the retained
+    // window: an unchanged account whose only row has aged out must get a fresh
+    // row this poll, not have the put skip it and the prune then delete it.
     if can_write {
         let _ = db.prune_usage_samples(since); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+        // best-effort: history is a nicety; a write failure must not fail the poll.
+        let _ = db.put_usage_samples(&samples);
     }
     for (account_key, window) in windows {
         let hist = db
@@ -2882,6 +2883,45 @@ mod tests {
             1,
             "increased spend in the same window does not duplicate the alert"
         );
+    }
+
+    /// THE-3359: an account whose usage has not changed for longer than
+    /// `history_days` must still have a history point after the poll.
+    #[test]
+    fn steady_usage_older_than_history_window_still_has_history_after_poll() {
+        use thegn_core::store::{UsageSample, UsageStore};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = thegn_core::db::Db::open_at(&temp.path().join("usage.db")).unwrap();
+        let now = 1_800_000_000;
+        let resets_at = Some(now + 3600);
+        db.put_usage_samples(&[UsageSample {
+            account_key: "claude-fixture".into(),
+            window: "5h".into(),
+            used_percent: 25.0,
+            resets_at,
+            sampled_at: now - 10 * 86_400,
+        }])
+        .unwrap();
+        let mut account = thegn_core::usage::AccountUsage::ok(
+            "claude",
+            "Claude fixture",
+            None,
+            vec![thegn_core::usage::UsageWindow::new("5h", 25.0, resets_at)],
+        );
+        account.key = "claude-fixture".into();
+
+        let history = record_usage_history_in_store(
+            &db,
+            &thegn_core::config::UsageConfig {
+                history_days: 7,
+                ..Default::default()
+            },
+            &[account],
+            now,
+            true,
+        );
+        assert_eq!(history["claude-fixture#5h"], vec![(now, 25.0)]);
     }
 
     #[test]

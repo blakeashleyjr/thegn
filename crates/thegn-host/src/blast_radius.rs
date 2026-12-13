@@ -231,7 +231,13 @@ fn build_graph_with_file_persist_hook(
 
         // Persist this file's entities (drops entities that vanished) + hash.
         let rows = entity_rows(&root_s, &abs_s, &file_entities, &hash);
-        let _ = db.replace_file_entities(&abs_s, &rows); // best-effort: cache write: the symbol graph is derived state; the DB is a cache
+        // A zero-entity file still records its hash so it is skipped while unchanged.
+        let persisted = if rows.is_empty() {
+            db.replace_file_without_entities(&abs_s, &hash)
+        } else {
+            db.replace_file_entities(&abs_s, &rows)
+        };
+        let _ = persisted; // best-effort: cache write: the symbol graph is derived state; the DB is a cache
         after_file_persist();
         if invalidate_cancelled_file(db, cancel, &root_s, &abs_s, &file_entities) {
             return None;
