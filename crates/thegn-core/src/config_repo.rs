@@ -385,7 +385,7 @@ fn parse_repo_config_located(
     body: &str,
     format: OverlayFormat,
 ) -> Result<RepoConfigFile, RepoParseFailure> {
-    let position = match format {
+    let typed_position = match format {
         OverlayFormat::Toml => match toml::from_str(body) {
             Ok(config) => return Ok(config),
             Err(error) => error.span().and_then(|span| line_column(body, span.start)),
@@ -402,12 +402,30 @@ fn parse_repo_config_located(
         },
     };
     // A document that parses as plain data failed only against the schema.
-    let kind = if parse_overlay_value(body, format).is_ok() {
-        "schema error"
-    } else {
-        "syntax error"
+    // If plain parsing also fails, use that syntax error's own location rather
+    // than the earlier typed-deserialization failure's position.
+    let (position, kind) = match parse_overlay_value(body, format) {
+        Ok(_) => (typed_position, "schema error"),
+        Err(_) => (overlay_syntax_position(body, format), "syntax error"),
     };
     Err(RepoParseFailure { position, kind })
+}
+
+fn overlay_syntax_position(body: &str, format: OverlayFormat) -> Option<(u64, u64)> {
+    match format {
+        OverlayFormat::Toml => toml::from_str::<toml::Value>(body)
+            .err()?
+            .span()
+            .and_then(|span| line_column(body, span.start)),
+        OverlayFormat::Yaml => serde_saphyr::from_str::<serde_json::Value>(body)
+            .err()?
+            .location()
+            .map(|location| (location.line(), location.column())),
+        OverlayFormat::Json => {
+            let error = serde_json::from_str::<serde_json::Value>(body).err()?;
+            (error.line() > 0).then(|| (error.line() as u64, error.column() as u64))
+        }
+    }
 }
 
 /// 1-based line and character column of a byte offset into `body`.
@@ -651,6 +669,24 @@ mod tests {
             assert!(failure.position.is_some(), "{format}");
             assert!(!failure.to_string().contains("zq7Xk2"), "{format}");
         }
+    }
+
+    #[test]
+    fn overlay_warning_uses_syntax_error_position_when_schema_error_precedes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".thegn.json"),
+            "{\"sandbox\": true,\n unquoted: 1}\n",
+        )
+        .unwrap();
+
+        let (loaded, warnings, _) =
+            crate::config_diagnostics::capture_quiet(|| load_repo_overlay(dir.path()));
+
+        assert!(loaded.is_none());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("syntax error at line 2"), "{warnings:?}");
+        assert!(!warnings[0].contains("schema error at line 1"), "{warnings:?}");
     }
 
     #[test]

@@ -321,6 +321,28 @@ mod tests {
     }
 
     #[test]
+    fn invalid_cli_override_is_reported_without_the_supplied_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        let token = "zq7Xk2LmNp9QrS4tUvWx";
+        let override_value = format!("sandbox.enabled={token}");
+
+        let (_, warnings, supplied) = capture_quiet(|| {
+            crate::config::Config::try_load_layered(
+                &crate::config::MapEnv::default(),
+                &[override_value],
+                Some(path),
+            )
+        });
+
+        assert_eq!(supplied, vec!["sandbox.enabled:override"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0], "sandbox.enabled: invalid override value (ignored)");
+        assert!(!warnings[0].contains(token), "{}", warnings[0]);
+    }
+
+    #[test]
     fn unrelated_warnings_mentioning_ignoring_are_not_collapsed() {
         // The collapse used to key on the word "ignoring"; a typed signal now
         // decides, so remediation text in unrelated warnings survives.

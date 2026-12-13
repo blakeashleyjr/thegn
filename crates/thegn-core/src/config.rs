@@ -6880,9 +6880,9 @@ impl Config {
         // Apply dot-notation overrides
         for ov in cli_overrides {
             if let Some((key, val)) = ov.split_once('=')
-                && let Err(e) = Self::apply_override_str(&mut cfg, key, val)
+                && Self::apply_override_str(&mut cfg, key, val).is_err()
             {
-                config_warn(&format!("--set {key}={val} failed: {e}"));
+                crate::config_diagnostics::warn_supplied(key, "override");
             }
         }
         if update_check_env == Some(false) {
