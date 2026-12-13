@@ -13,6 +13,7 @@ use crate::grants::{Action, Grant};
 use crate::managed_tool::{ManagedTool, UpdatePolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 config_enum! {
     /// `[mcp_servers.<name>.proxy] scope` — the partition granularity the
@@ -158,6 +159,24 @@ impl McpSource {
         bin.map(str::trim).filter(|b| !b.is_empty()).unwrap_or(name)
     }
 
+    /// Validate the effective binary as a single filename before acquisition
+    /// can probe or write under the managed directory.
+    pub fn validate_bin_name(&self, name: &str) -> Result<(), &'static str> {
+        let bin = self.bin_name(name);
+        let path = Path::new(bin);
+        if bin.is_empty()
+            || bin == "."
+            || bin == ".."
+            || bin.contains('/')
+            || bin.contains('\\')
+            || path.file_name().is_none()
+            || path.components().count() != 1
+        {
+            return Err("MCP source bin must be a single filename");
+        }
+        Ok(())
+    }
+
     /// The managed-tool spec for server `name`, checking the declared binary
     /// ([`Self::bin_name`]) rather than assuming it equals the server name.
     pub fn tool_for(&self, name: &str) -> ManagedTool {
@@ -233,10 +252,8 @@ impl McpServerConfig {
 /// binary — either a declared [`McpSource`] (npm/cargo fetch) or a fetch-on-run
 /// launcher (`npx`/`uvx`/`bunx`/…, the common `npx -y @scope/server` form).
 /// Servers already on PATH (a plain command, no source) launch offline fine and
-/// return `false`. Pure classifier only: no launch or proxy path consults it
-/// yet (there is no offline signal on the MCP launch path), so nothing skips
-/// network MCPs while offline today — a caller that adds offline skipping
-/// should gate on this.
+/// return `false`. Pure classifier only: the MCP launch path does not consult
+/// it, and offline mode currently does not skip or pause network MCPs.
 pub fn needs_network_acquire(cfg: &McpServerConfig) -> bool {
     if cfg.source.is_some() {
         return true;
@@ -439,6 +456,35 @@ bin = "mcp-server-git"
         };
         assert_eq!(plain.bin_name("thing"), "thing");
         assert!(plain.tool_for("thing").bin_path().ends_with("bin/thing"));
+    }
+
+    #[test]
+    fn source_rejects_bin_values_that_are_not_single_filenames() {
+        let invalid = ["/tmp/elsewhere", "../outside", "nested/bin", "..", "C:\\outside"];
+        let sources = [
+            McpSource::Npm {
+                package: "@scope/server".into(),
+                version: "1.0.0".into(),
+                bin: None,
+            },
+            McpSource::Cargo {
+                crate_name: "server".into(),
+                version: "1.0.0".into(),
+                bin: None,
+            },
+        ];
+        for source in sources {
+            for bin in invalid {
+                let mut source = source.clone();
+                match &mut source {
+                    McpSource::Npm { bin: value, .. } | McpSource::Cargo { bin: value, .. } => {
+                        *value = Some(bin.into());
+                    }
+                }
+                assert!(source.validate_bin_name("server").is_err(), "accepted {bin:?}");
+            }
+            assert!(source.validate_bin_name("server").is_ok());
+        }
     }
 
     #[test]

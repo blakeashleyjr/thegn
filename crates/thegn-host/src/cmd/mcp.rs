@@ -1733,7 +1733,21 @@ fn host_install_choice(
     })
 }
 
-fn install(cfg: &Config, name: &str, unsafe_host_install: bool) -> Result<()> {
+fn mcp_install_tool(
+    source: &thegn_core::mcp::config::McpSource,
+    name: &str,
+) -> Result<thegn_core::managed_tool::ManagedTool> {
+    source
+        .validate_bin_name(name)
+        .map_err(anyhow::Error::msg)?;
+    Ok(source.tool_for(name))
+}
+
+fn install_mcp_source(
+    cfg: &Config,
+    name: &str,
+    install_tool: impl FnOnce(&thegn_core::managed_tool::ManagedTool) -> Result<()>,
+) -> Result<thegn_core::managed_tool::ManagedTool> {
     let Some(srv) = cfg.mcp_servers.get(name) else {
         bail!("no such MCP server `{name}` in [mcp_servers]");
     };
@@ -1742,21 +1756,24 @@ fn install(cfg: &Config, name: &str, unsafe_host_install: bool) -> Result<()> {
             "MCP server `{name}` has no `source` to install (put its binary on PATH, or add [mcp_servers.{name}.source])"
         );
     };
-    // Grant check: the declared grants must cover this acquisition.
+    let tool = mcp_install_tool(source, name)?;
     let grants = Grants::new(srv.grants.clone());
     let action = source.install_action();
     if !grants.allows(&action) {
-        bail!(
-            "refusing to install `{name}`: {}",
-            grants.deny_reason(&action)
-        );
+        bail!("refusing to install `{name}`: {}", grants.deny_reason(&action));
     }
-    let tool = source.tool_for(name);
+    install_tool(&tool)?;
+    Ok(tool)
+}
+
+fn install(cfg: &Config, name: &str, unsafe_host_install: bool) -> Result<()> {
     let choice = host_install_choice(
         unsafe_host_install,
         std::io::IsTerminal::is_terminal(&std::io::stdin()),
     )?;
-    crate::managed_tool::install_with(&tool, false, choice)?;
+    let tool = install_mcp_source(cfg, name, |tool| {
+        crate::managed_tool::install_with(tool, false, choice)
+    })?;
     outln!("installed `{name}` → {}", tool.bin_path().display());
     Ok(())
 }
@@ -1769,6 +1786,7 @@ mod tests {
     use super::host_install_choice;
     use super::input_payload;
     use super::issue_write_call;
+    use super::install_mcp_source;
     use super::redact_snapshot_credentials;
     use super::routed_params;
     use super::sessions_for_worktree;
@@ -1776,6 +1794,45 @@ mod tests {
     use super::with_terminal_search_opt_in;
     use thegn_core::config::Config;
     use thegn_core::control::ScopeSet;
+
+    #[test]
+    fn mcp_install_selects_declared_binary_and_recognizes_current_copy() {
+        let dir = tempfile::tempdir().expect("managed install directory");
+        let bin = dir.path().join("node_modules/.bin/mcp-server-git");
+        std::fs::create_dir_all(bin.parent().expect("bin parent")).expect("create bin dir");
+        std::fs::write(&bin, "fixture").expect("write installed binary");
+        std::fs::write(dir.path().join(".version"), "0.5.0\n").expect("write version marker");
+
+        let mut cfg = Config::default();
+        cfg.mcp_servers.insert(
+            "git".into(),
+            thegn_core::mcp::config::McpServerConfig {
+                source: Some(thegn_core::mcp::config::McpSource::Npm {
+                    package: "@modelcontextprotocol/server-git".into(),
+                    version: "0.5.0".into(),
+                    bin: Some("mcp-server-git".into()),
+                }),
+                grants: vec![thegn_core::grants::Grant {
+                    kind: "npm:install".into(),
+                    scope: "@modelcontextprotocol/*".into(),
+                }],
+                ..Default::default()
+            },
+        );
+
+        let mut acquisitions = 0;
+        let tool = install_mcp_source(&cfg, "git", |tool| {
+            assert!(tool.bin_path().ends_with("node_modules/.bin/mcp-server-git"));
+            assert!(tool.is_current_at(dir.path()));
+            if !tool.is_current_at(dir.path()) {
+                acquisitions += 1;
+            }
+            Ok(())
+        })
+        .expect("install selection succeeds");
+        assert_eq!(tool.name, "git");
+        assert_eq!(acquisitions, 0, "already-current binary is reused");
+    }
 
     const READ_CAPS: &[&str] = &[
         // THE-2020: the provider fleet inventory read (no daemon required at
