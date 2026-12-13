@@ -114,6 +114,40 @@ impl SemanticStore for Db {
         Ok(())
     }
 
+    fn edges_from_file(&self, file: &str) -> Result<Vec<(SemEdgeRow, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            r#"SELECT g.src_id, g.dst_id, g.kind, d.name
+               FROM sem_edge g
+               JOIN sem_entity s ON s.id = g.src_id
+               JOIN sem_entity d ON d.id = g.dst_id
+               WHERE s.file = ?1"#,
+        )?;
+        let rows = stmt.query_map(params![file], |r| {
+            Ok((
+                SemEdgeRow {
+                    src_id: r.get(0)?,
+                    dst_id: r.get(1)?,
+                    kind: r.get(2)?,
+                },
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn delete_edges(&self, edges: &[(String, String)]) -> Result<()> {
+        let tx = self.conn().unchecked_transaction()?;
+        for (src, dst) in edges {
+            tx.execute(
+                "DELETE FROM sem_edge WHERE src_id=?1 AND dst_id=?2",
+                params![src, dst],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn callers_of(&self, dst_id: &str) -> Result<Vec<SemEntityRow>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -468,6 +502,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(db.callers_of(&callee_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn edges_from_file_lists_outgoing_edges_and_delete_edges_is_exact() {
+        let db = Db::open_memory().unwrap();
+        let f = entity_id("/wt", "/wt/a.rs", "f", EntityKind::Function);
+        let g = entity_id("/wt", "/wt/b.rs", "g", EntityKind::Function);
+        let h = entity_id("/wt", "/wt/b.rs", "h", EntityKind::Function);
+        db.upsert_entity(&row(&f, "/wt/a.rs", "f", EntityKind::Function, "h1"))
+            .unwrap();
+        db.replace_file_entities(
+            "/wt/b.rs",
+            &[
+                row(&g, "/wt/b.rs", "g", EntityKind::Function, "h1"),
+                row(&h, "/wt/b.rs", "h", EntityKind::Function, "h1"),
+            ],
+        )
+        .unwrap();
+        let edge = |src: &str, dst: &str| SemEdgeRow {
+            src_id: src.to_string(),
+            dst_id: dst.to_string(),
+            kind: "ref".to_string(),
+        };
+        db.replace_edges_for_dsts(
+            &[g.clone(), h.clone(), f.clone()],
+            &[edge(&f, &g), edge(&f, &h), edge(&g, &f)],
+        )
+        .unwrap();
+
+        let mut out = db.edges_from_file("/wt/a.rs").unwrap();
+        out.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(
+            out,
+            vec![
+                (edge(&f, &g), "g".to_string()),
+                (edge(&f, &h), "h".to_string())
+            ]
+        );
+
+        db.delete_edges(&[(f.clone(), g.clone())]).unwrap();
+        let out = db.edges_from_file("/wt/a.rs").unwrap();
+        assert_eq!(out, vec![(edge(&f, &h), "h".to_string())]);
+        // The reverse edge g → f is untouched.
+        assert_eq!(db.callers_of(&f).unwrap().len(), 1);
     }
 
     #[test]

@@ -59,6 +59,16 @@ pub trait SemanticStore {
     /// incoming edges.
     fn replace_edges_for_dsts(&self, dst_ids: &[String], edges: &[SemEdgeRow]) -> Result<()>;
 
+    /// The edges whose caller (`src_id`) is an entity of `file`, each paired
+    /// with the callee entity's stored name. Edges whose callee has no entity
+    /// row are omitted. Used to re-validate a re-parsed caller file's outgoing
+    /// edges, which `replace_edges_for_dsts` never revisits for an unchanged
+    /// callee.
+    fn edges_from_file(&self, file: &str) -> Result<Vec<(SemEdgeRow, String)>>;
+
+    /// Delete the given `(src_id, dst_id)` edges.
+    fn delete_edges(&self, edges: &[(String, String)]) -> Result<()>;
+
     /// The caller entities that reach `dst_id` (join `sem_edge.dst_id` →
     /// `sem_entity` on `src_id`). Empty when the graph has no edges for it.
     fn callers_of(&self, dst_id: &str) -> Result<Vec<SemEntityRow>>;
