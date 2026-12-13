@@ -343,7 +343,8 @@ pub fn refusal_carries_credentials(table: &OverlayTable, refusal: &OverlayRefusa
         }
         // A block bound to the lossy path by `repo_path` may sit under any
         // key, not only the path's legacy key; it would have been selected
-        // had the path not been refused, so its credentials count too.
+        // had the path not been refused, so its credentials count too. Match
+        // the selector's canonical comparison so symlink bindings count too.
         OverlayRefusal::LossyRepositoryPath { key, repo_path } => {
             candidates_carry_credentials(table, key)
                 || table.values().any(|overlay| {
@@ -351,7 +352,9 @@ pub fn refusal_carries_credentials(table: &OverlayTable, refusal: &OverlayRefusa
                         .repo_path
                         .as_deref()
                         .and_then(normalize_repo_path)
-                        .is_some_and(|bound| lexical_same_path(&bound, Path::new(repo_path)))
+                        .is_some_and(|bound| {
+                            same_checkout_paths(&bound, Path::new(repo_path), &lexical_same_path)
+                        })
                         && (!overlay.accounts.is_empty() || overlay.env_bundle.is_some())
                 })
         }
@@ -723,11 +726,16 @@ mod tests {
 
         // The credential block is bound by path under a key that is NOT the
         // lossy path's legacy key, so a key-only credential check misses it.
+        let dir = tempfile::tempdir().unwrap();
+        let registered = dir.path().join("repos").join("foo\u{fffd}");
+        let bound = registered.clone();
+        let unrelated = dir.path().join("repos").join("bar");
         let db = crate::db::Db::open_memory().unwrap();
-        db.slug_for_repo("/repos/foo\u{fffd}", "foo").unwrap();
+        let registered = registered.to_string_lossy().into_owned();
+        db.slug_for_repo(&registered, "foo").unwrap();
         let mut cfg = crate::config::Config::default();
         let work = cfg.workspace.entry("work".into()).or_default();
-        work.repo_path = Some("/repos/foo\u{fffd}/".into());
+        work.repo_path = Some(format!("{}/", bound.display()));
         work.accounts.insert("codex".into(), "work".into());
 
         let refusal = cfg
@@ -742,7 +750,7 @@ mod tests {
         assert!(refusal_carries_credentials(&cfg.workspace, &refusal));
 
         // A credential block bound elsewhere does not make the refusal block.
-        cfg.workspace.get_mut("work").unwrap().repo_path = Some("/repos/bar".into());
+        cfg.workspace.get_mut("work").unwrap().repo_path = Some(unrelated.display().to_string());
         assert!(!refusal_carries_credentials(&cfg.workspace, &refusal));
     }
 

@@ -351,7 +351,9 @@ back to the lexical or repository-aware comparison.
 
 - **WHEN** a repository is resolved from a registry path containing the Unicode
   replacement character
-- **THEN** the overlay is refused before any trusted block is selected
+- **THEN** the overlay is refused before any trusted block is selected, and a
+  configured agent or tool launch is refused if a path-bound block for that
+  repository pins `accounts` or `env_bundle`
 
 ### Requirement: Legacy workspace keys cannot select root-scoped authority
 
