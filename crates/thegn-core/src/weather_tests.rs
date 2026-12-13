@@ -151,6 +151,29 @@ fn j1_numbers_are_strings_and_missing_fields_are_tolerated() {
 }
 
 #[test]
+fn j1_non_finite_numbers_decode_as_zero_and_the_snapshot_still_caches() {
+    // `"inf"`, `"NaN"` and an f32-overflowing literal all parse as f32 but
+    // are not finite. serde_json writes a non-finite float as `null`, which
+    // then fails to load back into the `f32` field, losing the cached row.
+    let body = r#"{"current_condition":[{"temp_C":"inf","FeelsLikeC":"NaN",
+        "windspeedKmph":"1e40","humidity":"nan","weatherCode":"113"}],
+        "weather":[{"date":"2024-05-01","maxtempC":"-inf","mintempC":"3"}]}"#;
+    let s = decode_wttr_j1(body, Units::Metric, 7).expect("tolerant decode");
+    assert_eq!(s.temp, 0.0);
+    assert_eq!(s.feels_like, 0.0);
+    assert_eq!(s.wind, 0.0);
+    assert_eq!(s.hi, 0.0);
+    assert_eq!(s.lo, 3.0);
+    assert_eq!(s.forecast[0].hi, 0.0);
+    assert_eq!(fmt_temp(s.temp, Units::Metric), "0\u{00b0}C");
+    let json = serde_json::to_string(&s).unwrap();
+    assert_eq!(
+        serde_json::from_str::<WeatherSnapshot>(&json).expect("cached row reloads"),
+        s
+    );
+}
+
+#[test]
 fn j1_rejects_garbage_and_an_empty_current_condition() {
     // The body may embed the user's location — the one piece of user data this
     // feature handles — so no error message may quote it.

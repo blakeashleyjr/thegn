@@ -244,15 +244,18 @@ fn day_sky(day: &serde_json::Value) -> Sky {
 }
 
 /// A `j1` number: a JSON string in practice, a real number if a deployment ever
-/// tidies up. Absent or unparseable ⇒ `0.0`, never a failed decode.
+/// tidies up. Absent, unparseable or non-finite (`"inf"`, `"NaN"`, a literal
+/// beyond `f32`) ⇒ `0.0`, never a failed decode. Non-finite values must not
+/// reach the snapshot: serde_json caches them as `null`, which does not load.
 fn number(v: &serde_json::Value, key: &str) -> f32 {
     let Some(field) = v.get(key) else {
         return 0.0;
     };
-    if let Some(s) = field.as_str() {
-        return s.trim().parse::<f32>().unwrap_or(0.0);
-    }
-    field.as_f64().unwrap_or(0.0) as f32
+    let value = match field.as_str() {
+        Some(s) => s.trim().parse::<f32>().unwrap_or(0.0),
+        None => field.as_f64().unwrap_or(0.0) as f32,
+    };
+    if value.is_finite() { value } else { 0.0 }
 }
 
 /// The `j1` "array of one object with a `value`" idiom: `obj[key][0].value`,
