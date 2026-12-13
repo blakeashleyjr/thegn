@@ -23,6 +23,14 @@ pub trait HostStore {
     /// Fetch a host row by id (`None` when absent).
     fn host_get(&self, id: &HostId) -> Result<Option<HostRow>>;
 
+    /// Carry a legacy cloud ID with an empty template's drain onto its
+    /// normalized `default` ID. Returns whether a draining row was migrated.
+    fn host_migrate_legacy_cloud_drain(
+        &self,
+        provider: &str,
+        canonical_id: &HostId,
+    ) -> Result<bool>;
+
     /// All host rows, ordered by id.
     fn hosts_all(&self) -> Result<Vec<HostRow>>;
 

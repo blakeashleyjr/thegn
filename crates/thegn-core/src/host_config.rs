@@ -548,16 +548,38 @@ impl Config {
                     ));
                     return None;
                 }
+                let template = if hc.cloud.template.trim().is_empty() {
+                    "default"
+                } else {
+                    hc.cloud.template.trim()
+                };
+                let ambiguous = self.host.iter().any(|(other_name, other)| {
+                    if other_name == name || other.reach != HostReach::Cloud {
+                        return false;
+                    }
+                    let other_template = if other.cloud.template.trim().is_empty() {
+                        "default"
+                    } else {
+                        other.cloud.template.trim()
+                    };
+                    other.cloud.provider.trim() == hc.cloud.provider.trim()
+                        && other_template == template
+                        && (other.cloud.api_base.trim() != hc.cloud.api_base.trim()
+                            || other.cloud.api_key_env.trim() != hc.cloud.api_key_env.trim())
+                });
+                if ambiguous {
+                    config_warn(&format!(
+                        "[host.{name}] cloud provider/template is also configured with a different API authority; refusing to share provisioning state"
+                    ));
+                    return None;
+                }
                 Reach::Cloud(CloudReach {
                     provider: hc.cloud.provider.trim().to_string(),
                     api_base: hc.cloud.api_base.trim().to_string(),
                     api_key_env: hc.cloud.api_key_env.trim().to_string(),
                     // Same default as a `placement = "provider"` env, so one
                     // provider account maps to one host record.
-                    template: match hc.cloud.template.trim() {
-                        "" => "default".to_string(),
-                        t => t.to_string(),
-                    },
+                    template: template.to_string(),
                 })
             }
         };
@@ -757,11 +779,58 @@ mod tests {
         let b = no_template.host_binding("c").unwrap();
         assert_eq!(b.id, HostId::cloud("sprites", "default"));
         assert_eq!(HostId::parse(b.id.as_str()), Some(b.id.clone()));
+        assert!(HostId::parse("cloud:sprites/").is_none());
         let Reach::Cloud(c) = &b.reach else { panic!() };
         assert_eq!(c.template, "default");
 
         let no_provider = cfg_from("[host.c]\nreach = \"cloud\"\n");
         assert!(no_provider.host_binding("c").is_none());
+    }
+
+    #[test]
+    fn cloud_hosts_default_template_converges_only_for_same_authority() {
+        let same_authority = cfg_from(
+            r#"
+            [host.omitted]
+            reach = "cloud"
+            [host.omitted.cloud]
+            provider = "sprites"
+            api_base = "https://api.example.invalid"
+            api_key_env = "ACCOUNT_TOKEN"
+
+            [host.explicit]
+            reach = "cloud"
+            [host.explicit.cloud]
+            provider = "sprites"
+            api_base = "https://api.example.invalid"
+            api_key_env = "ACCOUNT_TOKEN"
+            template = "default"
+            "#,
+        );
+        let omitted = same_authority.host_binding("omitted").unwrap();
+        let explicit = same_authority.host_binding("explicit").unwrap();
+        assert_eq!(omitted.id, explicit.id);
+
+        let different_authority = cfg_from(
+            r#"
+            [host.omitted]
+            reach = "cloud"
+            [host.omitted.cloud]
+            provider = "sprites"
+            api_base = "https://account-a.example.invalid"
+            api_key_env = "ACCOUNT_A_TOKEN"
+
+            [host.explicit]
+            reach = "cloud"
+            [host.explicit.cloud]
+            provider = "sprites"
+            api_base = "https://account-b.example.invalid"
+            api_key_env = "ACCOUNT_B_TOKEN"
+            template = "default"
+            "#,
+        );
+        assert!(different_authority.host_binding("omitted").is_none());
+        assert!(different_authority.host_binding("explicit").is_none());
     }
 
     #[test]
