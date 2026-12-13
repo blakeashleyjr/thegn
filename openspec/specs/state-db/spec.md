@@ -56,6 +56,14 @@ partial copy.
 - **THEN** it validates the leased schema version instead of treating the
   initialized file as invalid version-zero state
 
+#### Scenario: Concurrent first opens without a migration policy
+
+- **WHEN** several threads or processes that installed no migration policy
+  open the same fresh canonical database at once
+- **THEN** one of them creates the schema under the bootstrap lease and the
+  others join the completed schema instead of refusing half-created tables as
+  version-zero state
+
 #### Scenario: A negative schema stamp is rejected without migration
 
 - **WHEN** a database has a negative `user_version`

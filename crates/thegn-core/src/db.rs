@@ -936,6 +936,9 @@ impl Drop for MigrationGuard {
 struct SchemaAccess {
     version: i64,
     _migration: Option<MigrationGuard>,
+    /// Exclusive bootstrap lease on a fresh canonical DB opened without an
+    /// installed migration policy, held until `user_version` is stamped.
+    _bootstrap: Option<std::fs::File>,
 }
 
 /// Join the process-lifetime shared schema lease, or (only when authorized)
@@ -955,9 +958,41 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
             }
             .into());
         }
+        if initial == 0 {
+            // Creating the schema is not one transaction: a concurrent first
+            // open (another thread or process, still without a policy) would
+            // see the half-created tables at version 0 and refuse them. Take
+            // the same bootstrap lease the policy path uses, so exactly one
+            // opener creates the schema and the others join it.
+            let file = open_schema_lock(database)?;
+            return match wait_for_bootstrap_lease(&file, conn, database, SCHEMA_BOOTSTRAP_WAIT)? {
+                BootstrapLease::Exclusive => {
+                    let version = query_user_version(conn)?;
+                    if version > 0 && version < SCHEMA_VERSION {
+                        return Err(MigrationAccessError::PolicyUninstalled {
+                            database: database.to_path_buf(),
+                            observed: version,
+                            required: SCHEMA_VERSION,
+                        }
+                        .into());
+                    }
+                    Ok(SchemaAccess {
+                        version,
+                        _migration: None,
+                        _bootstrap: (version == 0).then_some(file),
+                    })
+                }
+                BootstrapLease::Joined(version) => Ok(SchemaAccess {
+                    version,
+                    _migration: None,
+                    _bootstrap: None,
+                }),
+            };
+        }
         return Ok(SchemaAccess {
             version: initial,
             _migration: None,
+            _bootstrap: None,
         });
     };
     let mut slot = runtime
@@ -971,6 +1006,7 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
         return Ok(SchemaAccess {
             version: query_user_version(conn)?,
             _migration: None,
+            _bootstrap: None,
         });
     }
     if let Some(lease) = slot.take() {
@@ -990,6 +1026,7 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
             return Ok(SchemaAccess {
                 version: observed,
                 _migration: None,
+                _bootstrap: None,
             });
         }
         // A migration/downgrade landed between the first version read and our
@@ -1030,6 +1067,7 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
                 return Ok(SchemaAccess {
                     version,
                     _migration: None,
+                    _bootstrap: None,
                 });
             }
         }
@@ -1049,6 +1087,7 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
         return Ok(SchemaAccess {
             version: observed,
             _migration: None,
+            _bootstrap: None,
         });
     }
 
@@ -1059,6 +1098,7 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
             database: database.to_path_buf(),
             file: Some(file),
         }),
+        _bootstrap: None,
     })
 }
 pub struct Db {
@@ -2022,10 +2062,13 @@ impl Db {
             SchemaAccess {
                 version: initial_ver,
                 _migration: None,
+                _bootstrap: None,
             }
         };
         let ver = schema_access.version;
         let mut migration_guard = schema_access._migration;
+        // Released (on drop) only when this function returns, after the stamp.
+        let _bootstrap_lease = schema_access._bootstrap;
 
         if ver < 0 {
             anyhow::bail!(
