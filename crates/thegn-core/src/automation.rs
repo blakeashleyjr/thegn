@@ -615,6 +615,15 @@ pub enum EvaluationDecision {
     },
 }
 
+/// Whether `rule` is a candidate for `event` at all: its target (when the
+/// event names one), event kind and predicate all match. Rules that fail this
+/// produce no decision in [`evaluate`].
+pub fn rule_matches_event(rule: &AutomationRule, event: &AutomationEvent) -> bool {
+    event.target_rule.as_ref().is_none_or(|id| id == &rule.id)
+        && rule.event == event.kind
+        && rule.predicate.matches(event)
+}
+
 /// Evaluate matching rules in config order using only injected state and time.
 /// Non-matching rules produce no decision; every policy drop after a match is
 /// explicit so the caller can audit it without re-running policy.
@@ -629,11 +638,7 @@ pub fn evaluate(
     // capability in one event, and mirrors the transactional runtime admission.
     let mut scratch = state.clone();
     let mut decisions = Vec::new();
-    for rule in rules.iter().filter(|rule| {
-        event.target_rule.as_ref().is_none_or(|id| id == &rule.id)
-            && rule.event == event.kind
-            && rule.predicate.matches(event)
-    }) {
+    for rule in rules.iter().filter(|rule| rule_matches_event(rule, event)) {
         let decision = evaluate_one(rule, event, &scratch, now_secs);
         if let EvaluationDecision::Planned(action) = &decision {
             scratch.insert(

@@ -11,6 +11,15 @@ atomically update ledger state and create its run row; outcome completion and
 bounded per-rule retention SHALL be durable. Audit summaries MUST be bounded
 and MUST NOT persist control credentials.
 
+An unreadable ledger SHALL fail closed for its own rule and SHALL NOT block
+admission for other rules. Readable action-fire history in that row still
+counts toward the shared action rate limit. Matching corrupt-ledger events
+remain visible as failed audit rows and obey the configured per-rule
+retention, including when no action is admitted. A started lane-opening run
+holds a lane for six hours; after that it is treated as crash-orphaned for
+lane accounting while continuing to count as a spawn for the full 24-hour
+spawn window.
+
 #### Scenario: Racing admission executes once
 
 - **WHEN** two processes admit the same once-per-key event concurrently
@@ -22,3 +31,23 @@ and MUST NOT persist control credentials.
 - **WHEN** a rule exceeds its configured retained run count
 - **THEN** the oldest rows for that rule are removed while current ledger state
   remains intact
+
+#### Scenario: A corrupt ledger is isolated
+
+- **WHEN** one matching rule has an unreadable ledger and another matching
+  rule has a readable ledger
+- **THEN** the unreadable rule is audited as failed without blocking the
+  readable rule, and valid action-fire history from the unreadable row still
+  contributes to the shared action rate limit
+
+#### Scenario: Corrupt-ledger audit retention is bounded
+
+- **WHEN** matching events repeatedly reach a rule with an unreadable ledger
+  and no action can be admitted
+- **THEN** failed audit rows are pruned to the configured per-rule retention
+
+#### Scenario: Crash-orphaned lane accounting expires before spawn accounting
+
+- **WHEN** a lane-opening run remains started beyond six hours
+- **THEN** it no longer occupies a lane slot but continues to count toward the
+  rolling 24-hour spawn budget
