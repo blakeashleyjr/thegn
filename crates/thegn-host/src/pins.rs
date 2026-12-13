@@ -207,11 +207,25 @@ impl PinSupervisor {
             .into_iter()
             .enumerate()
             .map(|(i, p)| {
+                // A live instance wins. Otherwise the newest registration
+                // still says how the pin last went down: `Failed` must reach
+                // the chip, or a crashed pin reads exactly like one never
+                // started. A down instance still marked `Running` is a
+                // respawn that never landed — the program is dead and was
+                // not restarted, which is what `Failed` means.
                 let health = self
-                    .instances
-                    .iter()
-                    .find(|inst| inst.name == p.name && inst.pane.is_some())
+                    .live_instance(&p.name)
                     .map(|inst| inst.health)
+                    .or_else(|| {
+                        self.instances
+                            .iter()
+                            .rev()
+                            .find(|inst| inst.name == p.name)
+                            .map(|inst| match inst.health {
+                                PinHealth::Running => PinHealth::Failed,
+                                health => health,
+                            })
+                    })
                     .unwrap_or(PinHealth::Stopped);
                 PinChip {
                     index: i + 1,
@@ -253,6 +267,11 @@ impl PinSupervisor {
 
     /// Register a freshly-spawned pin pane. Returns the slot index.
     pub fn attach(&mut self, pin: &Pin, pane: u32) -> usize {
+        // A fresh launch supersedes any down registration of the same pin, so
+        // stale `Failed` records neither pile up nor resurface in the chip once
+        // this launch is unpinned.
+        self.instances
+            .retain(|i| !(i.name == pin.name && i.pane.is_none()));
         let mut inst = PinInstance::from_pin(pin);
         inst.pane = Some(pane);
         inst.health = PinHealth::Running;
@@ -375,21 +394,32 @@ impl PinSupervisor {
         if live.is_empty() || rect.cols == 0 || rect.rows == 0 {
             return Vec::new();
         }
-        let total: f32 = live.iter().map(|i| i.weight.max(0.0)).sum();
-        let total = if total <= 0.0 {
-            live.len() as f32
-        } else {
-            total
+        // A non-finite or non-positive weight falls back to the default 1.0
+        // (`Pin::strip_weight`'s rule); a sum that overflows splits evenly.
+        let weight = |i: &PinInstance| {
+            if i.weight.is_finite() && i.weight > 0.0 {
+                i.weight
+            } else {
+                1.0
+            }
         };
+        let total: f32 = live.iter().map(|i| weight(i)).sum();
+        let uniform = !total.is_finite();
+        let total = if uniform { live.len() as f32 } else { total };
+        // Each pane ends at the rounded *cumulative* boundary, so the widths
+        // always sum to exactly `rect.cols` and no pane starts past the rect,
+        // however many pins share a narrow strip.
         let mut out = Vec::with_capacity(live.len());
         let mut offset = 0usize;
+        let mut acc = 0.0f32;
         for (i, inst) in live.iter().enumerate() {
-            let w = inst.weight.max(0.0);
-            let cols = if i + 1 == live.len() {
-                rect.cols.saturating_sub(offset)
+            acc += if uniform { 1.0 } else { weight(inst) };
+            let end = if i + 1 == live.len() {
+                rect.cols
             } else {
-                ((w / total) * rect.cols as f32).round() as usize
+                (((acc / total) * rect.cols as f32).round() as usize).clamp(offset, rect.cols)
             };
+            let cols = end - offset;
             out.push((
                 inst.pane.unwrap(),
                 Rect {
@@ -744,6 +774,54 @@ mod tests {
     }
 
     #[test]
+    fn strip_layout_never_overflows_a_narrow_strip() {
+        // Four equal pins in a 2-column strip: per-pane rounding gave 1+1+1+0,
+        // three columns wide, with the third pane starting outside the rect.
+        let mut sup = PinSupervisor::new(true, 0.2);
+        for (n, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            sup.attach(&pin(name, PinLocation::Strip), n as u32 + 1);
+        }
+        let rect = Rect {
+            x: 10,
+            y: 0,
+            cols: 2,
+            rows: 4,
+        };
+        let l = sup.strip_layout(rect);
+        assert_eq!(l.len(), 4);
+        assert_eq!(l.iter().map(|(_, r)| r.cols).sum::<usize>(), 2);
+        for (_, r) in &l {
+            assert!(
+                r.x + r.cols <= rect.x + rect.cols,
+                "{r:?} overflows {rect:?}"
+            );
+        }
+        // Contiguous, left to right.
+        let mut x = rect.x;
+        for (_, r) in &l {
+            assert_eq!(r.x, x);
+            x += r.cols;
+        }
+    }
+
+    #[test]
+    fn strip_layout_treats_an_infinite_weight_as_default() {
+        let mut sup = PinSupervisor::new(true, 0.2);
+        let mut a = pin("a", PinLocation::Strip);
+        a.ratio = Some(f32::INFINITY);
+        sup.attach(&a, 1);
+        sup.attach(&pin("b", PinLocation::Strip), 2);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 80,
+            rows: 4,
+        };
+        let l = sup.strip_layout(rect);
+        assert_eq!((l[0].1.cols, l[1].1.cols), (40, 40));
+    }
+
+    #[test]
     fn strip_layout_skips_unmaterialized_and_non_strip() {
         let mut sup = PinSupervisor::new(true, 0.2);
         sup.attach(&pin("float", PinLocation::Float), 1); // wrong placement
@@ -824,5 +902,53 @@ mod tests {
         assert_eq!(chips[0].label, "a");
         assert_eq!(chips[0].glyph, PinHealth::Running.glyph());
         assert_eq!(chips[1].glyph, PinHealth::Stopped.glyph());
+    }
+
+    #[test]
+    fn chips_show_a_crashed_pin_as_failed() {
+        let cfg = Config {
+            pins: vec![pin("a", PinLocation::Strip), pin("b", PinLocation::Strip)],
+            ..Config::default()
+        };
+        let mut sup = PinSupervisor::new(true, 0.2);
+        sup.attach(&cfg.pins[0], 1);
+        sup.attach(&cfg.pins[1], 2);
+        // `a` crashes (restart = never); `b` stops cleanly.
+        assert_eq!(sup.on_exit(1, false), RestartDecision::Leave);
+        assert_eq!(sup.on_exit(2, true), RestartDecision::Leave);
+        let chips = sup.chips(&cfg, None);
+        assert_eq!(chips[0].glyph, PinHealth::Failed.glyph());
+        assert_eq!(chips[1].glyph, PinHealth::Stopped.glyph());
+    }
+
+    #[test]
+    fn chips_show_a_respawn_that_never_landed_as_failed() {
+        let mut always = pin("a", PinLocation::Strip);
+        always.restart = PinRestart::Always;
+        let cfg = Config {
+            pins: vec![always],
+            ..Config::default()
+        };
+        let mut sup = PinSupervisor::new(true, 0.2);
+        sup.attach(&cfg.pins[0], 1);
+        assert_eq!(sup.on_exit(1, false), RestartDecision::Respawn);
+        // The caller's spawn failed, so no `reattach` followed.
+        assert_eq!(sup.chips(&cfg, None)[0].glyph, PinHealth::Failed.glyph());
+    }
+
+    #[test]
+    fn relaunch_supersedes_a_stale_failure() {
+        let cfg = Config {
+            pins: vec![pin("a", PinLocation::Strip)],
+            ..Config::default()
+        };
+        let mut sup = PinSupervisor::new(true, 0.2);
+        sup.attach(&cfg.pins[0], 1);
+        sup.on_exit(1, false); // Failed
+        sup.attach(&cfg.pins[0], 2); // summoned again
+        assert_eq!(sup.instances().len(), 1, "the down record is replaced");
+        assert_eq!(sup.unpin("a"), Some(2));
+        // Unpinning the fresh launch must not resurrect the old crash glyph.
+        assert_eq!(sup.chips(&cfg, None)[0].glyph, PinHealth::Stopped.glyph());
     }
 }
