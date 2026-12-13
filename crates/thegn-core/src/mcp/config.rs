@@ -9,7 +9,7 @@
 //! `thegn agent setup`).
 
 use crate::config::{config_enum, config_warn};
-use crate::grants::{Action, Grant};
+use crate::grants::{Action, Grant, GrantKind};
 use crate::managed_tool::{ManagedTool, UpdatePolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -122,6 +122,26 @@ impl McpProxyConfig {
             cooldown_ms: crate::time_policy::duration_millis(self.cooldown_secs),
         }
     }
+}
+
+/// Config errors for `[mcp_servers.<name>] grants`: every grant `kind` must be
+/// a known [`GrantKind`] token. An unknown kind (a typo such as
+/// `npm-install`) would otherwise parse, never match, and surface only later
+/// as a "no `npm:install` grant" refusal that never names the typo.
+pub fn validate_grants(servers: &BTreeMap<String, McpServerConfig>) -> Vec<String> {
+    let mut errs = Vec::new();
+    for (name, cfg) in servers {
+        for (index, grant) in cfg.grants.iter().enumerate() {
+            if GrantKind::parse(&grant.kind).is_none() {
+                errs.push(format!(
+                    "mcp_servers.{name}.grants[{index}].kind {:?} is not a known grant kind (expected one of: {})",
+                    grant.kind,
+                    GrantKind::ALL.map(GrantKind::token).join(", ")
+                ));
+            }
+        }
+    }
+    errs
 }
 
 /// How to acquire a declared server's binary. Only the single-artifact cases
@@ -252,6 +272,38 @@ mod tests {
             command: cmd.iter().map(|s| s.to_string()).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn validate_grants_names_unknown_kind() {
+        let mut typo = server(&["x"]);
+        typo.grants = vec![
+            Grant {
+                kind: "npm:install".into(),
+                scope: "**".into(),
+            },
+            Grant {
+                kind: "npm-install".into(),
+                scope: "**".into(),
+            },
+        ];
+        let servers = BTreeMap::from([("notes".to_string(), typo)]);
+        let errs = validate_grants(&servers);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("mcp_servers.notes.grants[1].kind"));
+        assert!(errs[0].contains("\"npm-install\""));
+        assert!(errs[0].contains("npm:install"));
+
+        let mut ok = server(&["x"]);
+        ok.grants = GrantKind::ALL
+            .iter()
+            .map(|k| Grant {
+                kind: k.token().into(),
+                scope: "**".into(),
+            })
+            .collect();
+        let servers = BTreeMap::from([("notes".to_string(), ok)]);
+        assert!(validate_grants(&servers).is_empty());
     }
 
     #[test]

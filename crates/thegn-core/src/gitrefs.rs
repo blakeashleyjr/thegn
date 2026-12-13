@@ -539,12 +539,18 @@ pub fn find_culprit(stdout: &str) -> Option<String> {
 
 /// Parse `git version` output ("git version 2.43.0"; vendor suffixes like
 /// "2.39.2.windows.1" only contribute their first three components) into
-/// (major, minor, patch). A missing/non-numeric patch is 0; anything without
-/// numeric major.minor is `None`.
+/// (major, minor, patch). The minor component counts its leading digits, so a
+/// two-component version with a vendor suffix ("2.50 (vendor)") still parses.
+/// A missing/non-numeric patch is 0; anything without numeric major.minor is
+/// `None`.
 pub fn parse_git_version(out: &str) -> Option<(u32, u32, u32)> {
     let mut it = out.trim().strip_prefix("git version ")?.split('.');
     let major = it.next()?.parse().ok()?;
-    let minor = it.next()?.parse().ok()?;
+    let minor_token = it.next()?;
+    let digits = minor_token
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(minor_token.len());
+    let minor = minor_token[..digits].parse().ok()?;
     let patch = it.next().and_then(|p| p.parse().ok()).unwrap_or(0);
     Some((major, minor, patch))
 }
@@ -1100,6 +1106,18 @@ mod tests {
         assert_eq!(parse_git_version(""), None);
         assert_eq!(parse_git_version("git version x.y.z"), None);
         assert_eq!(parse_git_version("git version 2.nope.0"), None);
+    }
+
+    #[test]
+    fn version_two_component_with_vendor_suffix() {
+        // THE-3382: the minor token "50 (vendor)" must contribute its digits.
+        let v = parse_git_version("git version 2.50 (vendor)");
+        assert_eq!(v, Some((2, 50, 0)));
+        assert!(supports_stash_staged(v.unwrap()));
+        assert_eq!(
+            parse_git_version("git version 2.34 (Apple Git-1)"),
+            Some((2, 34, 0))
+        );
     }
 
     #[test]
