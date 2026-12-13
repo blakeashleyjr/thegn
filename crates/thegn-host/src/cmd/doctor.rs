@@ -2582,9 +2582,25 @@ fn harness_report(cfg: &Config) {
             }
         }
     }
-    match crate::agent_run::headless_unsupported() {
+    let capabilities = crate::agent_run::headless_capabilities();
+    match capabilities
+        .iter()
+        .find_map(|row| row.unsupported.as_deref())
+    {
         Some(reason) => outln!("  headless agent handoff: UNSUPPORTED — {reason}"),
         None => outln!("  headless agent handoff: supported"),
+    }
+    for row in &capabilities {
+        outln!(
+            "    {:<16} {:<14} {}",
+            row.kind.as_str(),
+            row.section,
+            if row.unsupported.is_some() {
+                "held (not executable here)"
+            } else {
+                "executable"
+            }
+        );
     }
 }
 
@@ -2781,8 +2797,26 @@ fn agents_json(cfg: &Config) -> serde_json::Value {
     serde_json::Value::Array(agents)
 }
 
-fn headless_handoff_json(reason: Option<&str>) -> serde_json::Value {
-    serde_json::json!({ "supported": reason.is_none(), "reason": reason })
+/// Headless capability report: overall support plus one row per task kind, so
+/// automation can tell which queues would run an agent on this host.
+fn headless_handoff_json(rows: &[crate::agent_run::HeadlessKindCapability]) -> serde_json::Value {
+    let reason = rows.iter().find_map(|row| row.unsupported.as_deref());
+    let kinds: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "kind": row.kind.as_str(),
+                "section": row.section,
+                "executable": row.unsupported.is_none(),
+                "reason": row.unsupported,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "supported": reason.is_none(),
+        "reason": reason,
+        "kinds": kinds,
+    })
 }
 
 fn harness_json() -> serde_json::Value {
@@ -3643,7 +3677,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "harnesses": harness_json(),
         "agents": agents_json(cfg),
         "headless_agent_handoff": headless_handoff_json(
-            crate::agent_run::headless_unsupported().as_deref()
+            &crate::agent_run::headless_capabilities()
         ),
         "skills": super::skills_doctor::inspect(cfg, &super::resolve_worktree(None)),
         "lead_readiness": super::doctor_lead::json(&super::doctor_lead::inspect(cfg)),
@@ -10840,13 +10874,45 @@ args = ["--verbose"]
 
     #[test]
     fn headless_handoff_json_reports_support_and_reason() {
-        assert_eq!(
-            headless_handoff_json(None),
-            serde_json::json!({ "supported": true, "reason": null })
-        );
-        let unsupported = headless_handoff_json(Some("x (THE-235)"));
+        use crate::agent_run::{
+            HeadlessPlatform, headless_capabilities_for, headless_unsupported_on,
+        };
+        let supported = headless_handoff_json(&headless_capabilities_for(headless_unsupported_on(
+            HeadlessPlatform::Unix,
+        )));
+        assert_eq!(supported["supported"], true);
+        assert_eq!(supported["reason"], serde_json::Value::Null);
+        let kinds = supported["kinds"].as_array().unwrap();
+        assert_eq!(kinds.len(), thegn_core::agent_task::ALL_KINDS.len());
+        assert!(kinds.iter().all(|row| row["executable"] == true));
+
+        // The Windows answer, reachable on every host via the injected platform.
+        let unsupported = headless_handoff_json(&headless_capabilities_for(
+            headless_unsupported_on(HeadlessPlatform::Other),
+        ));
         assert!(!unsupported["supported"].as_bool().unwrap());
-        assert_eq!(unsupported["reason"], "x (THE-235)");
+        assert!(unsupported["reason"].as_str().unwrap().contains("THE-235"));
+        let kinds = unsupported["kinds"].as_array().unwrap();
+        let ids: Vec<_> = kinds
+            .iter()
+            .map(|row| row["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "merge_conflict",
+                "gate_failure",
+                "pr_ci_failure",
+                "pr_conflict",
+                "pr_review",
+                "issue"
+            ]
+        );
+        for row in kinds {
+            assert_eq!(row["executable"], false);
+            assert_eq!(row["reason"], unsupported["reason"]);
+            assert!(row["section"].as_str().unwrap().starts_with('['));
+        }
     }
 
     #[test]

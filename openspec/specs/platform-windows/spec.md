@@ -66,11 +66,20 @@ cross-platform `File::try_lock`.
 
 #### Scenario: Merge-queue headless agent on Windows
 
-- **WHEN** a merge-queue drain would dispatch the headless conflict agent
-  (`agent_command`) on native Windows
-- **THEN** the dispatch returns an explicit error naming the missing POSIX
-  shell substrate rather than silently no-opping, and the branch is left for
-  a human
+- **WHEN** a merge-queue, PR-queue, CI-autofix, review, or autopilot drain
+  would dispatch a headless agent on native Windows
+- **THEN** admission refuses with the typed hold naming THE-235 before any
+  active-state change or attempt is spent, and the item is left for a human
+
+#### Scenario: Headless capability report
+
+- **WHEN** `thegn doctor` (text or `--json`) runs on any platform
+- **THEN** `headless_agent_handoff` reports overall support and one row per
+  headless task kind (`kind`, `section`, `executable`, `reason`); on native
+  Windows every row is not executable with the THE-235 reason, and on unix
+  every row is executable
+- **AND** the platform is a parameter of the decision, so the non-unix answer
+  is tested on unix CI as well
 
 #### Scenario: Singleton detection on Windows
 

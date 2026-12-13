@@ -40,6 +40,12 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
   The current budget is 90 minutes; the downloaded-artifact smoke remains
   unproven. Use the Linux build inside WSL2 instead; see [[wsl2]]. WSL2 is
   not yet verified by the maintainers.
+- **Native Windows cannot run headless queue agents.** Merge-queue, PR-queue,
+  CI-autofix, review, and autopilot agent handoffs need a POSIX shell. On
+  Windows each queue holds the item for a human before marking it active or
+  spending an attempt, and the hold names THE-235. `thegn config validate`
+  warns about configured `agent`/`agent_command` keys, and `thegn doctor`
+  lists every headless task kind as held under `headless agent handoff`.
 - **Windows hosts: Win32-OpenSSH has no connection sharing (ControlMaster).**
   thegn opens one ssh connection per control call there. This is not verified
   on hardware yet. On any OS, a control socket path longer than 84 bytes (a

@@ -26,19 +26,89 @@ thread_local! {
     static FORCE_HEADLESS_UNSUPPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The platform family the shared headless runner is asked about.
+///
+/// Production code asks about [`HeadlessPlatform::current`]; the capability
+/// decision itself is a plain function of this value so the non-unix answer is
+/// compiled and tested on every host, not only on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeadlessPlatform {
+    /// POSIX shell substrate: `sh_quote` templating, `$SHELL -lc`, process
+    /// groups. The runner executes here.
+    Unix,
+    /// Anything else (native Windows). There is no defined quoting/payload
+    /// protocol for pwsh/cmd, so the runner refuses rather than guessing.
+    Other,
+}
+
+impl HeadlessPlatform {
+    /// The platform this binary was built for.
+    pub(crate) const fn current() -> Self {
+        if cfg!(unix) { Self::Unix } else { Self::Other }
+    }
+}
+
+/// The typed hold every queue, UI and API surfaces when the runner cannot
+/// execute here. It names the issue so the hold is not mistaken for a code
+/// failure.
+pub(crate) const HEADLESS_UNSUPPORTED_REASON: &str =
+    "headless agent handoff is not supported on this platform (THE-235); held, no attempt spent";
+
+/// Explain why the shared runner cannot execute on `platform`, or `None` when
+/// it can.
+pub(crate) fn headless_unsupported_on(platform: HeadlessPlatform) -> Option<String> {
+    match platform {
+        HeadlessPlatform::Unix => None,
+        HeadlessPlatform::Other => Some(HEADLESS_UNSUPPORTED_REASON.into()),
+    }
+}
+
 /// Explain why the shared runner cannot execute on this platform. Callers use
 /// this before changing queue state or spending an attempt.
 pub(crate) fn headless_unsupported() -> Option<String> {
     #[cfg(test)]
     if FORCE_HEADLESS_UNSUPPORTED.with(std::cell::Cell::get) {
-        return Some("headless agent handoff is not supported on this platform (THE-235); held, no attempt spent".into());
+        return headless_unsupported_on(HeadlessPlatform::Other);
     }
-    #[cfg(not(unix))]
-    {
-        return Some("headless agent handoff is not supported on this platform (THE-235); held, no attempt spent".into());
+    headless_unsupported_on(HeadlessPlatform::current())
+}
+
+/// The config section whose agent settings drive each headless task kind.
+pub(crate) fn headless_kind_section(kind: TaskKind) -> &'static str {
+    match kind {
+        TaskKind::MergeConflict | TaskKind::GateFailure => "[merge_queue]",
+        TaskKind::PrCiFailure | TaskKind::PrConflict | TaskKind::PrReview => "[pr_queue]",
+        TaskKind::Issue => "[autopilot]",
     }
-    #[cfg(unix)]
-    None
+}
+
+/// Whether one headless task kind can execute on a platform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeadlessKindCapability {
+    pub(crate) kind: TaskKind,
+    pub(crate) section: &'static str,
+    /// `None` when executable; otherwise the typed hold reason.
+    pub(crate) unsupported: Option<String>,
+}
+
+/// Capability discovery for the running host (what `thegn doctor` reports).
+pub(crate) fn headless_capabilities() -> Vec<HeadlessKindCapability> {
+    headless_capabilities_for(headless_unsupported())
+}
+
+/// Capability discovery for a decided hold (`None` = executable): one row per
+/// headless task kind, in [`thegn_core::agent_task::ALL_KINDS`] order.
+pub(crate) fn headless_capabilities_for(
+    unsupported: Option<String>,
+) -> Vec<HeadlessKindCapability> {
+    thegn_core::agent_task::ALL_KINDS
+        .iter()
+        .map(|&kind| HeadlessKindCapability {
+            kind,
+            section: headless_kind_section(kind),
+            unsupported: unsupported.clone(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -56,10 +126,14 @@ pub(crate) fn force_headless_unsupported() -> impl Drop {
 /// Name configured headless agent settings that cannot run on this platform.
 /// These are advisory because the queues hold the work for a human instead.
 pub(crate) fn headless_settings_warnings(cfg: &thegn_core::config::Config) -> Vec<String> {
-    let Some(reason) = headless_unsupported() else {
-        return Vec::new();
-    };
+    match headless_unsupported() {
+        Some(reason) => headless_settings_warnings_for(cfg, &reason),
+        None => Vec::new(),
+    }
+}
 
+/// [`headless_settings_warnings`] for an already-decided hold reason.
+fn headless_settings_warnings_for(cfg: &thegn_core::config::Config, reason: &str) -> Vec<String> {
     let mut warnings = Vec::new();
     for (section, agent, agent_command, enabled) in [
         (
@@ -2252,9 +2326,7 @@ pub(crate) fn run_outcome_cancellable(
         kind = %task.kind,
         "headless agent runs are not yet supported on Windows"
     );
-    AgentRunVerdict::NotStarted(
-        "headless agent runs are not yet supported on this platform (THE-235)".into(),
-    )
+    AgentRunVerdict::NotStarted(HEADLESS_UNSUPPORTED_REASON.into())
 }
 
 #[cfg(test)]
@@ -4268,6 +4340,73 @@ mod tests {
             ..Default::default()
         };
         assert!(headless_settings_warnings(&cfg).is_empty());
+    }
+
+    // The non-unix decision runs on every host: the platform is a parameter,
+    // not a `cfg`, so Linux CI exercises the Windows answer.
+    #[test]
+    fn headless_platform_decision_is_injectable() {
+        assert_eq!(headless_unsupported_on(HeadlessPlatform::Unix), None);
+        let reason = headless_unsupported_on(HeadlessPlatform::Other).unwrap();
+        assert_eq!(reason, HEADLESS_UNSUPPORTED_REASON);
+        assert!(reason.contains("THE-235"));
+        assert!(reason.contains("no attempt spent"));
+        assert_eq!(
+            HeadlessPlatform::current(),
+            if cfg!(unix) {
+                HeadlessPlatform::Unix
+            } else {
+                HeadlessPlatform::Other
+            }
+        );
+        // Unix behavior is unchanged: production answers from `current()`.
+        assert_eq!(
+            headless_unsupported(),
+            headless_unsupported_on(HeadlessPlatform::current())
+        );
+    }
+
+    #[test]
+    fn headless_capabilities_report_every_task_kind() {
+        let other = headless_capabilities_for(headless_unsupported_on(HeadlessPlatform::Other));
+        let kinds: Vec<_> = other.iter().map(|row| row.kind).collect();
+        assert_eq!(kinds, thegn_core::agent_task::ALL_KINDS);
+        for row in &other {
+            assert_eq!(row.section, headless_kind_section(row.kind));
+            assert_eq!(
+                row.unsupported.as_deref(),
+                Some(HEADLESS_UNSUPPORTED_REASON)
+            );
+        }
+        assert!(
+            headless_capabilities_for(headless_unsupported_on(HeadlessPlatform::Unix))
+                .iter()
+                .all(|row| row.unsupported.is_none())
+        );
+        assert_eq!(
+            headless_kind_section(TaskKind::GateFailure),
+            "[merge_queue]"
+        );
+        assert_eq!(headless_kind_section(TaskKind::PrReview), "[pr_queue]");
+        assert_eq!(headless_kind_section(TaskKind::Issue), "[autopilot]");
+    }
+
+    #[test]
+    fn headless_settings_warnings_for_other_platform_reason() {
+        let cfg = thegn_core::config::Config {
+            merge_queue: thegn_core::config::MergeQueueConfig {
+                agent: "claude".into(),
+                agent_command: "claude -p {prompt}".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let reason = headless_unsupported_on(HeadlessPlatform::Other).unwrap();
+        let warnings = headless_settings_warnings_for(&cfg, &reason);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("[merge_queue]"));
+        assert!(warnings[0].contains(HEADLESS_UNSUPPORTED_REASON));
+        assert!(warnings[0].contains("agent, agent_command"));
     }
 }
 
