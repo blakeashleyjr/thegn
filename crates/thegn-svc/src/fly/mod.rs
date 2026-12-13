@@ -58,6 +58,33 @@ pub(crate) fn b64_decode(s: &str) -> Result<Vec<u8>> {
 /// dedicated IPv4 unambiguously addresses that machine (and destroy = delete the
 /// app, releasing the IP). Globally unique (Fly app names are), host- + name-
 /// scoped so two hosts never collide.
+/// Test hook: which thread ran each ledger/custody operation, keyed by sandbox.
+#[cfg(test)]
+static LEDGER_IO_THREADS: Mutex<Vec<(String, &'static str, std::thread::ThreadId)>> =
+    Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn note_ledger_io(name: &str, op: &'static str) {
+    LEDGER_IO_THREADS
+        .lock()
+        .unwrap()
+        .push((name.to_string(), op, std::thread::current().id()));
+}
+
+#[cfg(not(test))]
+fn note_ledger_io(_name: &str, _op: &'static str) {}
+
+/// Ledger and custody writes take file locks and fsync: run them on the
+/// blocking pool, never on a runtime worker.
+async fn off_runtime<T: Send + 'static>(
+    what: &'static str,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .with_context(|| format!("fly: {what} worker failed"))?
+}
+
 fn app_name(sandbox: &str) -> String {
     format!(
         "tg-{}",
@@ -385,10 +412,11 @@ impl FlyProvider {
     }
 
     /// Idempotently ensure the app exists (create on 404, tolerate a concurrent
-    /// 409/422 uniqueness win).
+    /// 409/422 uniqueness win once a follow-up GET confirms the app exists).
     async fn ensure_app(&self, app: &str, org_slug: &str) -> Result<()> {
         let base = self.spec.api_base()?;
-        match self.get_json(&machines::app_url(&base, app)).await {
+        let app_url = machines::app_url(&base, app);
+        match self.get_json(&app_url).await {
             Ok(_) => return Ok(()),
             Err(error) if crate::provider::is_provider_auth_expired(&error) => return Err(error),
             Err(_) => {}
@@ -400,7 +428,13 @@ impl FlyProvider {
                 if e.to_string().contains("failed (409")
                     || e.to_string().contains("failed (422") =>
             {
-                Ok(())
+                // A 422 also covers real rejections (an invalid org slug):
+                // only an app that now exists means a concurrent create won.
+                match self.get_json(&app_url).await {
+                    Ok(_) => Ok(()),
+                    Err(error) if crate::provider::is_provider_auth_expired(&error) => Err(error),
+                    Err(_) => Err(e),
+                }
             }
             Err(e) => Err(e),
         }
@@ -509,8 +543,13 @@ impl FlyProvider {
         {
             return Ok(ip);
         }
-        let record = registry::read_checked(name)
-            .with_context(|| format!("fly: the ledger record for {name} is unreadable"))?;
+        let owned = name.to_string();
+        let record = off_runtime("ledger read", move || {
+            note_ledger_io(&owned, "read_checked");
+            registry::read_checked(&owned)
+        })
+        .await
+        .with_context(|| format!("fly: the ledger record for {name} is unreadable"))?;
         if let Some(rec) = record
             .filter(|r| r.provider == LEDGER_PROVIDER && r.state == "ready" && !r.ip.is_empty())
         {
@@ -935,14 +974,19 @@ impl RemoteProvider for FlyProvider {
             };
             // Persist the identity needed to reconcile a create that crashes
             // before its response ID reaches the ready record.
-            thegn_core::managed_ssh::record_authorized(
-                "fly",
-                &thegn_core::managed_ssh::account_label(&self.spec.key_path),
-                &name,
-                &self.spec.key_path,
-                &self.spec.pubkey,
-            )
-            .context("fly: record managed SSH custody before create")?;
+            let custody_account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
+            {
+                let (account, name) = (custody_account.clone(), name.clone());
+                let (key_path, pubkey) = (self.spec.key_path.clone(), self.spec.pubkey.clone());
+                off_runtime("custody record", move || {
+                    note_ledger_io(&name, "record_authorized");
+                    thegn_core::managed_ssh::record_authorized(
+                        "fly", &account, &name, &key_path, &pubkey,
+                    )
+                })
+                .await
+                .context("fly: record managed SSH custody before create")?;
+            }
             let app = app_name(&name);
 
             // `ensure_app` is the FIRST resource-creating call: until it succeeds no
@@ -960,13 +1004,15 @@ impl RemoteProvider for FlyProvider {
                 if crate::provider::is_provider_auth_expired(&e)
                     || e.to_string().contains("failed (4")
                 {
-                    thegn_core::managed_ssh::record_revoked(
-                        "fly",
-                        &thegn_core::managed_ssh::account_label(&self.spec.key_path),
-                        &name,
-                    )
-                    .context("fly: retire SSH custody after app creation was rejected")?;
-                    registry::remove(&name);
+                    let (account, name) = (custody_account, name.clone());
+                    off_runtime("custody retire", move || {
+                        note_ledger_io(&name, "retire_rejected");
+                        thegn_core::managed_ssh::record_revoked("fly", &account, &name)
+                            .context("fly: retire SSH custody after app creation was rejected")?;
+                        registry::remove(&name);
+                        Ok(())
+                    })
+                    .await?;
                 }
                 return Err(e);
             }
@@ -1004,7 +1050,7 @@ impl RemoteProvider for FlyProvider {
                     return Err(e);
                 }
             };
-            registry::write(&registry::VpsRecord {
+            let ready = registry::VpsRecord {
                 name: name.clone(),
                 provider: LEDGER_PROVIDER.into(),
                 state: "ready".into(),
@@ -1014,7 +1060,12 @@ impl RemoteProvider for FlyProvider {
                 owner: self.owner.clone().unwrap_or_default(),
                 account,
                 worktree: String::new(),
-            })?;
+            };
+            off_runtime("ledger write", move || {
+                note_ledger_io(&ready.name, "write_ready");
+                registry::write(&ready)
+            })
+            .await?;
             self.ips.lock().unwrap().insert(name.clone(), ip.clone());
             Ok(SandboxHandle {
                 id: name,
@@ -1863,6 +1914,207 @@ mod tests {
             }
         });
         (base, handle)
+    }
+
+    /// A fake Fly API whose responses come from `route(method, path, request)`.
+    /// Every request line is recorded in `hits`.
+    async fn routed_fly_server<F>(
+        hits: std::sync::Arc<Mutex<Vec<String>>>,
+        route: F,
+    ) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&str, &str, &str) -> (u16, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let route = std::sync::Arc::new(route);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let hits = hits.clone();
+                let route = route.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = req.lines().next().unwrap_or_default().to_string();
+                    let method = first.split(' ').next().unwrap_or("").to_string();
+                    let path = first.split(' ').nth(1).unwrap_or("").to_string();
+                    hits.lock().unwrap().push(first);
+                    let (code, body) = route(&method, &path, &req);
+                    let resp = format!(
+                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await; // best-effort: client may be gone
+                    let _ = sock.flush().await; // best-effort: client may be gone
+                });
+            }
+        });
+        (base, handle)
+    }
+
+    /// Ledger/custody operations recorded for `name` that ran on `thread`.
+    fn ledger_io_on(name: &str, thread: std::thread::ThreadId) -> Vec<&'static str> {
+        LEDGER_IO_THREADS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, _, t)| n == name && *t == thread)
+            .map(|(_, op, _)| *op)
+            .collect()
+    }
+
+    fn ledger_io_ops(name: &str) -> Vec<&'static str> {
+        LEDGER_IO_THREADS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, _, _)| n == name)
+            .map(|(_, op, _)| *op)
+            .collect()
+    }
+
+    /// Regression (THE-3420): a successful create kept the custody record and
+    /// the final ledger write on the runtime thread. A current-thread runtime
+    /// runs every async step on the test thread, so any ledger I/O seen there
+    /// ran on the runtime.
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_ledger_and_custody_io_runs_off_the_runtime_thread() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _srv) = routed_fly_server(hits.clone(), |method, path, _| {
+            match (method, path) {
+                ("GET", p) if p.contains("/apps/") => (404, r#"{"error":"not found"}"#.into()),
+                ("POST", p) if p.contains("/machines") => (
+                    200,
+                    r#"{"id":"m_1","name":"tg-fly-offrt","state":"started"}"#.into(),
+                ),
+                ("POST", "/") => (
+                    200,
+                    r#"{"data":{"app":{"ipAddresses":{"nodes":[{"address":"137.66.60.73","type":"v4"}]}}}}"#
+                        .into(),
+                ),
+                ("POST", p) if p.contains("/apps") => (200, r#"{"name":"tg-app"}"#.into()),
+                _ => (404, "{}".into()),
+            }
+        })
+        .await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-fly-offrt".into(),
+            skip_ready_wait: true,
+            ..spec()
+        });
+        let handle = provider.create().await.expect("create succeeds");
+        assert_eq!(handle.id, "tg-fly-offrt");
+        let record = registry::read("tg-fly-offrt").expect("ready record written");
+        assert_eq!(record.state, "ready");
+        let ops = ledger_io_ops("tg-fly-offrt");
+        assert!(ops.contains(&"record_authorized"), "{ops:?}");
+        assert!(ops.contains(&"write_ready"), "{ops:?}");
+        let on_runtime = ledger_io_on("tg-fly-offrt", std::thread::current().id());
+        assert!(
+            on_runtime.is_empty(),
+            "ran on the runtime thread: {on_runtime:?}"
+        );
+
+        // A cold `resolve_ip` reads the ledger record off the runtime too.
+        provider.ips.lock().unwrap().clear();
+        assert_eq!(
+            provider.resolve_ip("tg-fly-offrt").await.unwrap(),
+            "137.66.60.73"
+        );
+        assert!(ledger_io_ops("tg-fly-offrt").contains(&"read_checked"));
+        let on_runtime = ledger_io_on("tg-fly-offrt", std::thread::current().id());
+        assert!(
+            on_runtime.is_empty(),
+            "ran on the runtime thread: {on_runtime:?}"
+        );
+    }
+
+    /// Regression (THE-3420): a 422 on app create that the follow-up GET does
+    /// not confirm is a real rejection. Create used to swallow it, go on to the
+    /// IPv4 GraphQL call and fail there. It now stops at the app step, retires
+    /// custody and clears the intent (off the runtime thread).
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_unconfirmed_app_422_fails_before_ipv4_and_clears_off_runtime() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _srv) =
+            routed_fly_server(hits.clone(), |method, path, _| match (method, path) {
+                ("GET", p) if p.contains("/apps/") => (404, r#"{"error":"not found"}"#.into()),
+                ("POST", p) if p.contains("/apps") && !p.contains("/machines") => {
+                    (422, r#"{"error":"invalid org slug"}"#.into())
+                }
+                _ => (200, "{}".into()),
+            })
+            .await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-fly-bad-org".into(),
+            skip_ready_wait: true,
+            ..spec()
+        });
+        let error = provider.create().await.unwrap_err();
+        assert!(error.to_string().contains("failed (422"), "{error:#}");
+        let seen = hits.lock().unwrap().clone();
+        assert!(
+            !seen.iter().any(|h| h.starts_with("POST / ")),
+            "an unconfirmed 422 must not reach the IPv4 call; saw {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|h| h.starts_with("DELETE")),
+            "nothing was created, so no teardown; saw {seen:?}"
+        );
+        assert!(registry::read("tg-fly-bad-org").is_none());
+        assert!(ledger_io_ops("tg-fly-bad-org").contains(&"retire_rejected"));
+        let on_runtime = ledger_io_on("tg-fly-bad-org", std::thread::current().id());
+        assert!(
+            on_runtime.is_empty(),
+            "ran on the runtime thread: {on_runtime:?}"
+        );
+    }
+
+    /// A 409/422 counts as "already exists" only once a follow-up GET sees the
+    /// app (a concurrent create won the race).
+    #[tokio::test]
+    async fn ensure_app_conflict_is_success_only_when_the_app_is_confirmed() {
+        for (confirmed, expect_ok) in [(true, true), (false, false)] {
+            let gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let counter = gets.clone();
+            let (base, _srv) = routed_fly_server(hits.clone(), move |method, _, _| match method {
+                "GET" => {
+                    let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n > 0 && confirmed {
+                        (200, r#"{"name":"tg-test-app"}"#.into())
+                    } else {
+                        (404, r#"{"error":"not found"}"#.into())
+                    }
+                }
+                _ => (409, r#"{"error":"conflict"}"#.into()),
+            })
+            .await;
+            let mut fly_spec = spec();
+            fly_spec.api_base = base;
+            let provider = FlyProvider::new(fly_spec);
+            let result = provider.ensure_app("tg-test-app", "org").await;
+            assert_eq!(
+                result.is_ok(),
+                expect_ok,
+                "confirmed={confirmed}: {result:?}"
+            );
+            if let Err(error) = result {
+                assert!(error.to_string().contains("failed (409"), "{error:#}");
+            }
+            assert_eq!(gets.load(std::sync::atomic::Ordering::SeqCst), 2);
+        }
     }
 
     /// Regression: a 4xx on machine-create (after the app + dedicated IPv4 have
