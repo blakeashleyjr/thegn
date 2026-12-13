@@ -1560,6 +1560,19 @@
       "summary": "THE-2242 resolves duplicate terminal matches by logical line distance, keeps the post-Enter mark steppable with n/N, and preserves the missing-line replay fallback; live wrapped-history proof remains unchecked."
     },
     {
+      "change": "fix-github-worktree-host",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3438",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Align GitHub worktree host resolution with gh remote selection and bound iroh call-home registration resources.",
+      "delivered_at": "2026-12-13"
+    },
+    {
       "change": "fix-launch-perf-harness",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",

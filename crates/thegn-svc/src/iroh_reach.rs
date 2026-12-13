@@ -501,8 +501,8 @@ mod tests {
         let b =
             tokio::time::timeout(Duration::from_secs(5), dialer_b.connect(home.addr(), ALPN)).await;
         assert!(
-            !matches!(b, Ok(Ok(_))),
-            "a connection beyond the pending-handshake cap must be refused"
+            matches!(b, Ok(Err(_))),
+            "an excess connection must be refused before the deadline, got {b:?}"
         );
 
         // `a` authenticates; its slot frees.

@@ -32,6 +32,8 @@ pub struct GitHubIssuesBackend {
     /// runs the real `gh`.
     program: Option<std::ffi::OsString>,
     limits: Limits,
+    #[cfg(test)]
+    gh_host_override: Option<Option<String>>,
 }
 
 impl GitHubIssuesBackend {
@@ -41,6 +43,8 @@ impl GitHubIssuesBackend {
             dir: None,
             program: None,
             limits: Limits::default(),
+            #[cfg(test)]
+            gh_host_override: None,
         }
     }
 
@@ -175,7 +179,7 @@ impl GitHubIssuesBackend {
             return Ok(host);
         }
         match &self.dir {
-            Some(dir) => Ok(worktree_remote_host(dir).await),
+            Some(dir) => Ok(worktree_remote_host(dir, self.program.as_deref()).await),
             None => Ok(None),
         }
     }
@@ -187,6 +191,12 @@ impl GitHubIssuesBackend {
                 return Ok(Some((*host).to_owned()));
             }
         }
+        #[cfg(test)]
+        let host = self
+            .gh_host_override
+            .clone()
+            .unwrap_or_else(|| std::env::var("GH_HOST").ok().filter(|h| !h.is_empty()));
+        #[cfg(not(test))]
         let host = std::env::var("GH_HOST").ok().filter(|h| !h.is_empty());
         if let Some(host) = host.as_deref() {
             super::identity::github_host_for_url(host).map_err(IssueError::Parse)?;
@@ -195,7 +205,7 @@ impl GitHubIssuesBackend {
     }
 }
 
-/// Short bound for the local `git config` / `ssh -G` lookups behind
+/// Short bound for the local `git remote -v` / `git config` / `ssh -G` lookups behind
 /// `GitHubIssuesBackend::expected_host`; neither touches the network.
 const LOCAL_LOOKUP_LIMITS: Limits = Limits {
     timeout: std::time::Duration::from_secs(5),
@@ -204,54 +214,80 @@ const LOCAL_LOOKUP_LIMITS: Limits = Limits {
 };
 
 /// The non-github.com host `gh` would resolve the repository in `dir` to, or
-/// `None` (github.com, or nothing usable) to keep the default. Mirrors `gh`:
-/// pick the remote it would (see `pick_gh_remote`) and translate an SSH
-/// host alias through `ssh -G`, as `gh` does, so an alias for github.com
-/// (`git@github-work:o/r`) still means github.com.
-async fn worktree_remote_host(dir: &std::path::Path) -> Option<String> {
+/// `None` (github.com, or nothing usable) to keep the default. Uses
+/// `git remote -v`, which applies Git URL rewrites like `gh`'s remote reader,
+/// and asks `gh` to filter remotes by configured authentication before
+/// applying its remote priority.
+async fn worktree_remote_host(
+    dir: &std::path::Path,
+    gh_program: Option<&std::ffi::OsStr>,
+) -> Option<String> {
     // `git_cmd` scrubs inherited GIT_DIR & co so the lookup reads `dir`'s repo.
     let mut git = thegn_core::util::git_cmd(dir);
-    git.args(["config", "--get-regexp", r"^remote\..*\.(url|gh-resolved)$"]);
-    let config = gh_run::run(git, LOCAL_LOOKUP_LIMITS).await.ok()?;
-    let url = pick_gh_remote(&config)?;
-    let (mut host, ssh) = remote_url_host(&url)?;
-    if ssh {
-        let mut cmd = Command::new("ssh");
-        cmd.args(["-G", "--", &host]).current_dir(dir);
-        if let Ok(out) = gh_run::run(cmd, LOCAL_LOOKUP_LIMITS).await
-            && let Some(resolved) = out
-                .lines()
-                .find_map(|line| line.strip_prefix("hostname "))
-                .map(str::trim)
-                .filter(|h| !h.is_empty())
-        {
-            host = resolved.to_owned();
+    git.args(["remote", "-v"]);
+    let remote_output = gh_run::run(git, LOCAL_LOOKUP_LIMITS).await.ok()?;
+    let mut git = thegn_core::util::git_cmd(dir);
+    git.args(["config", "--get-regexp", r"^remote\..*\.gh-resolved$"]);
+    let resolved_output = gh_run::run(git, LOCAL_LOOKUP_LIMITS).await.unwrap_or_default();
+    for url in pick_gh_remote_candidates(&remote_output, &resolved_output) {
+        let (mut host, ssh) = match remote_url_host(&url) {
+            Some(remote) => remote,
+            None => continue,
+        };
+        if ssh {
+            let mut cmd = Command::new("ssh");
+            cmd.args(["-G", "--", &host]).current_dir(dir);
+            if let Ok(out) = gh_run::run(cmd, LOCAL_LOOKUP_LIMITS).await
+                && let Some(resolved) = out
+                    .lines()
+                    .find_map(|line| line.strip_prefix("hostname "))
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+            {
+                host = resolved.to_owned();
+            }
+        }
+        let mut cmd = match gh_program {
+            Some(program) => Command::new(program),
+            None => Command::new("gh"),
+        };
+        cmd.args(["auth", "status", "--hostname", &host]).current_dir(dir);
+        let host_is_default = matches!(
+            host.to_ascii_lowercase().as_str(),
+            "github.com" | "ssh.github.com"
+        );
+        if host_is_default || gh_run::run(cmd, LOCAL_LOOKUP_LIMITS).await.is_ok() {
+            return normalize_remote_host(&host);
         }
     }
-    normalize_remote_host(&host)
+    None
 }
 
-/// From `git config --get-regexp '^remote\..*\.(url|gh-resolved)$'` output,
-/// the URL of the remote `gh` treats as the base repository: one marked
-/// `gh-resolved` (by `gh repo set-default`) wins, then `gh`'s remote-name
-/// order `upstream`, `github`, `origin`, then the rest in config order.
-fn pick_gh_remote(config: &str) -> Option<String> {
+/// From `git remote -v` output, URLs of remotes `gh` may resolve the repository
+/// from. URLs are already rewritten by Git. Marked `gh-resolved` remotes win,
+/// then `upstream`, `github`, `origin`, and remaining remotes in listed order.
+fn pick_gh_remote_candidates(remotes: &str, resolved: &str) -> Vec<String> {
     let mut urls: Vec<(&str, &str)> = Vec::new();
-    let mut resolved: Vec<&str> = Vec::new();
-    for line in config.lines() {
-        let Some((key, value)) = line.split_once(' ') else {
+    let mut resolved_names = Vec::new();
+    for line in resolved.lines() {
+        if let Some((key, _)) = line.split_once(' ')
+            && let Some(name) = key
+                .strip_prefix("remote.")
+                .and_then(|rest| rest.strip_suffix(".gh-resolved"))
+        {
+            resolved_names.push(name);
+        }
+    }
+    for line in remotes.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.next() else {
             continue;
         };
-        let Some((name, field)) = key
-            .strip_prefix("remote.")
-            .and_then(|rest| rest.rsplit_once('.'))
-        else {
+        let Some(url) = fields.next() else {
             continue;
         };
-        match field {
-            "url" if !urls.iter().any(|(n, _)| *n == name) => urls.push((name, value.trim())),
-            "gh-resolved" => resolved.push(name),
-            _ => {}
+        if !urls.iter().any(|(existing, _)| *existing == name) {
+            urls.push((name, url));
         }
     }
     let rank = |name: &str| {
@@ -261,11 +297,11 @@ fn pick_gh_remote(config: &str) -> Option<String> {
             "origin" => 3,
             _ => 4,
         };
-        if resolved.contains(&name) { 0 } else { by_name }
+        if resolved_names.contains(&name) { 0 } else { by_name }
     };
     // Stable sort: equal ranks keep config order.
     urls.sort_by_key(|(name, _)| rank(name));
-    urls.first().map(|(_, url)| (*url).to_owned())
+    urls.into_iter().map(|(_, url)| url.to_owned()).collect()
 }
 
 /// The host of a git remote URL and whether it is reached over SSH (so the
@@ -1285,24 +1321,32 @@ mod tests {
 
     #[test]
     fn pick_gh_remote_follows_gh_remote_priority() {
-        let config = "remote.fork.url https://ghe.example/me/r.git\n\
-                      remote.origin.url https://ghe.example/o/r.git\n\
-                      remote.upstream.url https://up.example/o/r.git\n";
+        let remotes = "fork https://ghe.example/me/r.git (fetch)\n\
+                       origin https://ghe.example/o/r.git (fetch)\n\
+                       upstream https://up.example/o/r.git (fetch)\n";
         assert_eq!(
-            pick_gh_remote(config).as_deref(),
-            Some("https://up.example/o/r.git")
+            pick_gh_remote_candidates(remotes, ""),
+            vec![
+                "https://up.example/o/r.git".to_owned(),
+                "https://ghe.example/o/r.git".to_owned(),
+                "https://ghe.example/me/r.git".to_owned(),
+            ]
         );
-        let resolved = format!("{config}remote.fork.gh-resolved base\n");
+        let resolved = "remote.fork.gh-resolved base\n";
         assert_eq!(
-            pick_gh_remote(&resolved).as_deref(),
-            Some("https://ghe.example/me/r.git")
+            pick_gh_remote_candidates(remotes, resolved),
+            vec![
+                "https://ghe.example/me/r.git".to_owned(),
+                "https://up.example/o/r.git".to_owned(),
+                "https://ghe.example/o/r.git".to_owned(),
+            ]
         );
         assert_eq!(
-            pick_gh_remote("remote.a.b.url git@ghe.example:o/r.git\n").as_deref(),
-            Some("git@ghe.example:o/r.git"),
+            pick_gh_remote_candidates("a.b git@ghe.example:o/r.git (fetch)\n", ""),
+            vec!["git@ghe.example:o/r.git".to_owned()],
             "remote names may contain dots"
         );
-        assert_eq!(pick_gh_remote(""), None);
+        assert!(pick_gh_remote_candidates("", "").is_empty());
     }
 
     #[test]

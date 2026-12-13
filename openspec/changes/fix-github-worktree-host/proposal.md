@@ -1,4 +1,4 @@
-# GitHub issues: admit the worktree remote's host; validate create titles
+# GitHub issue routing and iroh call-home follow-ups
 
 Linear: THE-3438
 
@@ -10,6 +10,9 @@ the worktree's git remote (returning enterprise URLs) while the adapter still
 expected `github.com`, so every row failed URL admission and the whole list or
 read errored. Separately, `create_issue` forwarded blank or multi-line titles
 to `gh issue create --title`, while `update_issue` rejected them locally.
+The same issue also closes two iroh call-home gaps: a new authenticated
+registration left its replaced connection open, and silent pre-auth
+connections had no concurrency cap.
 
 ## Scope
 
@@ -19,6 +22,9 @@ worktree, derive the expected host from the remote `gh` would pick (a
 translating SSH host aliases with `ssh -G` the way `gh` does. github.com and
 anything unusable keep the existing default. `create_issue` applies the same
 non-empty single-line title check as `update_issue` before spawning `gh`.
+Iroh call-home refuses pre-auth connections above its configured pending
+handshake limit. A successful registration for an existing sandbox closes the
+replaced connection while retaining the new connection.
 
 ## Non-goals
 

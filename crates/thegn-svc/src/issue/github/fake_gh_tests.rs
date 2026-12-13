@@ -437,18 +437,35 @@ async fn cap_positive_limit_met_exactly_is_complete() {
     assert!(calls(dir.path())[0].contains("--limit 5"));
 }
 
-/// A git worktree in `dir/wt` whose only remote is `remote_url`.
-fn git_worktree(dir: &std::path::Path, remote_url: &str) -> Option<std::path::PathBuf> {
+/// A git worktree in `dir/wt` with the supplied remotes. Fixture setup failures
+/// are test failures so a skipped Git command cannot make a regression pass.
+fn git_worktree(dir: &std::path::Path, remote_url: &str) -> std::path::PathBuf {
+    git_worktree_with_remotes(dir, &[("origin", remote_url)])
+}
+
+fn git_worktree_with_remotes(
+    dir: &std::path::Path,
+    remotes: &[(&str, &str)],
+) -> std::path::PathBuf {
     let wt = dir.join("wt");
     std::fs::create_dir_all(&wt).unwrap();
     let git = |args: &[&str]| {
-        thegn_core::util::git_cmd(&wt)
+        let output = thegn_core::util::git_cmd(&wt)
             .args(args)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
-            .is_ok_and(|o| o.status.success())
+            .unwrap_or_else(|e| panic!("git {args:?} fixture command failed to start: {e}"));
+        assert!(
+            output.status.success(),
+            "git {args:?} fixture command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     };
-    (git(&["init", "-q"]) && git(&["remote", "add", "origin", remote_url])).then_some(wt)
+    git(&["init", "-q"]);
+    for (name, url) in remotes {
+        git(&["remote", "add", name, url]);
+    }
+    wt
 }
 
 /// Fake gh that answers every list with one row and every view with one
@@ -459,7 +476,7 @@ fn fake_gh_enterprise(dir: &std::path::Path) -> std::path::PathBuf {
     let log = dir.join("argv.log");
     let row = r#"{"number":7,"title":"t","state":"OPEN","url":"https://ghe.example/o/r/issues/7"}"#;
     let body = format!(
-        "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$2\" in\n  view) echo '{row}' ;;\n  *) echo '[{row}]' ;;\nesac\n",
+        "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = auth ] && [ \"$2\" = status ]; then\n  [ \"$4\" = ghe.example ] || [ \"$4\" = github.com ]\n  exit $?\nfi\ncase \"$2\" in\n  view) echo '{row}' ;;\n  *) echo '[{row}]' ;;\nesac\n",
         log.display()
     );
     make_exec(&script, &body);
@@ -472,17 +489,13 @@ fn fake_gh_enterprise(dir: &std::path::Path) -> std::path::PathBuf {
 /// expecting github.com and failing the whole list/get.
 #[tokio::test]
 async fn enterprise_worktree_without_gh_host_admits_remote_host() {
-    if std::env::var_os("GH_HOST").is_some() {
-        return; // the ambient host would decide; nothing to prove here
-    }
     for remote in ["https://ghe.example/o/r.git", "git@ghe.example:o/r.git"] {
         let d = tempfile::tempdir().unwrap();
-        let Some(wt) = git_worktree(d.path(), remote) else {
-            return; // no git on this machine
-        };
+        let wt = git_worktree(d.path(), remote);
         let gh = fake_gh_enterprise(d.path());
         let mut b = GitHubIssuesBackend::new(Vec::new());
         b.program = Some(gh.into_os_string());
+        b.gh_host_override = Some(None);
         b.set_dir(Some(wt));
 
         let issues = b
@@ -500,20 +513,73 @@ async fn enterprise_worktree_without_gh_host_admits_remote_host() {
     }
 }
 
+/// Regression: gh skips an earlier GitLab remote, selects the authenticated
+/// GitHub Enterprise origin, and observes a Git URL rewrite in `remote -v`.
+#[tokio::test]
+async fn worktree_host_selection_skips_unauthenticated_remote_and_uses_rewrite() {
+    let d = tempfile::tempdir().unwrap();
+    let wt = git_worktree_with_remotes(
+        d.path(),
+        &[
+            ("upstream", "https://gitlab.example/group/project.git"),
+            ("origin", "https://rewrite.example/o/r.git"),
+        ],
+    );
+    let config = thegn_core::util::git_cmd(&wt)
+        .args([
+            "config",
+            "url.https://ghe.example/.insteadOf",
+            "https://rewrite.example/",
+        ])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap_or_else(|e| panic!("git URL rewrite fixture command failed to start: {e}"));
+    assert!(
+        config.status.success(),
+        "git URL rewrite fixture command failed: {}",
+        String::from_utf8_lossy(&config.stderr)
+    );
+
+    let gh = fake_gh_enterprise(d.path());
+    let mut b = GitHubIssuesBackend::new(Vec::new());
+    b.program = Some(gh.into_os_string());
+    b.gh_host_override = Some(None);
+    b.set_dir(Some(wt));
+
+    let issues = b.list_issues(&IssueFilter::default()).await.unwrap();
+    assert_eq!(issues[0].id, "github:ghe.example/o/r#7");
+
+    // The same skipped upstream case keeps an origin on github.com at the
+    // default host while proving gh's host filter reaches that origin.
+    let d = tempfile::tempdir().unwrap();
+    let wt = git_worktree_with_remotes(
+        d.path(),
+        &[
+            ("upstream", "https://gitlab.example/group/project.git"),
+            ("origin", "https://github.com/o/r.git"),
+        ],
+    );
+    let gh = fake_gh_enterprise(d.path());
+    let mut b = GitHubIssuesBackend::new(Vec::new());
+    b.program = Some(gh.into_os_string());
+    b.gh_host_override = Some(None);
+    b.set_dir(Some(wt));
+    assert_eq!(b.expected_host(None).await.unwrap(), None);
+    let auth_calls = std::fs::read_to_string(d.path().join("argv.log")).unwrap();
+    assert!(auth_calls.contains("auth status --hostname gitlab.example"));
+    assert!(auth_calls.contains("auth status --hostname github.com"));
+}
+
 /// A github.com worktree keeps the default (unqualified ids), and a remote
 /// host is never consulted when the configured `--repo` already decides.
 #[tokio::test]
 async fn github_com_worktree_and_configured_repo_keep_default_host() {
-    if std::env::var_os("GH_HOST").is_some() {
-        return;
-    }
     let d = tempfile::tempdir().unwrap();
-    let Some(wt) = git_worktree(d.path(), "https://github.com/o/r.git") else {
-        return;
-    };
+    let wt = git_worktree(d.path(), "https://github.com/o/r.git");
     let gh = fake_gh_rows(d.path(), 1);
     let mut b = GitHubIssuesBackend::new(Vec::new());
     b.program = Some(gh.clone().into_os_string());
+    b.gh_host_override = Some(None);
     b.set_dir(Some(wt.clone()));
     let issues = b.list_issues(&IssueFilter::default()).await.unwrap();
     assert_eq!(issues[0].id, "github:o/r#1");
@@ -521,9 +587,10 @@ async fn github_com_worktree_and_configured_repo_keep_default_host() {
     // An enterprise remote does not override an explicit unqualified --repo
     // (which `gh` sends to github.com).
     let d2 = tempfile::tempdir().unwrap();
-    let wt2 = git_worktree(d2.path(), "https://ghe.example/o/r.git").unwrap();
+    let wt2 = git_worktree(d2.path(), "https://ghe.example/o/r.git");
     let mut b = GitHubIssuesBackend::new(vec!["--repo".into(), "o/r".into()]);
     b.program = Some(gh.into_os_string());
+    b.gh_host_override = Some(None);
     b.set_dir(Some(wt2));
     let issues = b.list_issues(&IssueFilter::default()).await.unwrap();
     assert_eq!(issues[0].id, "github:o/r#1");
