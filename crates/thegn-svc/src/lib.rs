@@ -11,6 +11,7 @@ pub mod bridge;
 pub mod calendar;
 pub mod ci;
 pub mod ci_credential_report;
+pub mod claude_managed;
 pub mod conformance;
 pub mod control;
 pub mod fly;
