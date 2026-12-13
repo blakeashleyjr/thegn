@@ -49,10 +49,14 @@ When `[disk] reclaim_on_low_disk` is enabled and free space on the worktrees'
 filesystem is at or below `[stats] disk_free_critical`, thegn SHALL evict
 worktree `target/` dirs least-recently-touched first, stopping as soon as enough
 bytes have been selected (counting any idle-rule reclaims in the same round) to
-bring free space back to `[stats] disk_free_warn` plus a fixed overshoot margin
-(`LOW_DISK_OVERSHOOT_PCT`, 5 percentage points). The overshoot is deliberate
-hysteresis: stopping exactly on the warn line leaves the filesystem one build
-away from critical, so the rule would fire again on the next round.
+reach a planning target of `[stats] disk_free_warn` plus a fixed overshoot margin
+(`LOW_DISK_OVERSHOOT_PCT`, 5 percentage points), bounded by the bytes available
+in eligible candidates. The planner selects the next candidate only while the
+planned bytes remain below that target; it stops when planned bytes reach or
+exceed it. The target is a planning goal, and actual cleanup may recover fewer
+bytes than planned. The overshoot is deliberate hysteresis: stopping exactly on
+the warn line leaves the filesystem one build away from critical, so the rule
+would fire again on the next round.
 
 This rule SHALL reuse the existing free-space thresholds rather than introduce an
 absolute size budget: an absolute total is permanently exceeded on a machine that
@@ -64,13 +68,17 @@ Unlike the idle rule, uncommitted changes SHALL NOT exempt a worktree — pressu
 is an emergency. The active worktree, a worktree with a running build, and any
 worktree touched within the recent-activity window MUST still be exempt.
 
-Two further exemptions apply to both the idle and the pressure rule. A worktree
-still awaiting verification — one carrying an unclosed pipeline dispatch row —
-MUST NOT be reclaimed at any pressure, because the reviewing stage has still to
-build there. A worktree whose `target/` thegn reclaimed within the reclaim
-cooldown (`RECLAIM_COOLDOWN_SECS`, six hours) MUST NOT be reclaimed again until
-the cooldown has elapsed, so that reclaim and rebuild cannot oscillate on a disk
-that stays near the critical line.
+Two further exemptions apply to both the idle and the pressure rule when the
+host records the corresponding state. A worktree recorded as still awaiting
+verification — one carrying an unclosed pipeline dispatch row — MUST NOT be
+reclaimed at any pressure, because the reviewing stage has still to build
+there. If reading the pipeline roster fails, the host supplies an empty
+dispatch set, so the planner cannot apply this exemption. A worktree whose
+`target/` has a recorded reclaim timestamp within the reclaim cooldown
+(`RECLAIM_COOLDOWN_SECS`, six hours) MUST NOT be reclaimed again until the
+cooldown has elapsed, so that reclaim and rebuild cannot oscillate on a disk
+that stays near the critical line. Missing or unreadable reclaim timestamps are
+treated as no recorded reclaim, so the cooldown exemption cannot be applied.
 
 #### Scenario: The filesystem crosses its critical line
 
@@ -82,24 +90,28 @@ that stays near the critical line.
 
 #### Scenario: Eviction overshoots the warn line
 
-- **WHEN** free space is at or below `disk_free_critical` and reclaiming one
-  more candidate would lift free space past `disk_free_warn` but not past
-  `disk_free_warn` plus the overshoot margin
-- **THEN** eviction continues to the next least-recently-touched candidate, so
-  the next round finds free space above the warn line and the rule stays quiet
+- **WHEN** free space is at or below `disk_free_critical` and the planned bytes
+  remain below `disk_free_warn` plus the overshoot margin after a candidate
+- **THEN** the planner considers the next least-recently-touched candidate; it
+  stops when planned bytes reach or exceed the target, or when no eligible
+  candidates remain. Actual cleanup may recover fewer bytes than planned, so
+  the next round is not guaranteed to find free space above the warn line.
 
 #### Scenario: Unverified work is never evicted
 
-- **WHEN** the filesystem is under pressure and a candidate worktree still has an
-  unclosed pipeline dispatch row awaiting verification
+- **WHEN** the filesystem is under pressure and the host recorded an unclosed
+  pipeline dispatch row awaiting verification for a candidate worktree
 - **THEN** that worktree is skipped at any pressure and the next candidate is
-  considered instead
+  considered instead. If the host cannot read the pipeline roster, it supplies
+  an empty dispatch set and this exemption does not protect the worktree.
 
 #### Scenario: A recently reclaimed worktree is left to rebuild
 
-- **WHEN** a candidate's `target/` was reclaimed by thegn less than the reclaim
-  cooldown ago and has since been rebuilt
+- **WHEN** a candidate's `target/` has a recorded reclaim timestamp less than
+  the reclaim cooldown ago and has since been rebuilt
 - **THEN** neither rule reclaims it again until the cooldown has elapsed
+  Missing or unreadable timestamps are treated as no recorded reclaim and do
+  not trigger this exemption.
 
 #### Scenario: There is room on the disk
 

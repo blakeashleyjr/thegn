@@ -22,7 +22,7 @@ The system SHALL resolve the user's editor through `thegn_core::editor::editor_f
 
 ### Requirement: Program-aware launch lines
 
-The system SHALL compose the launch line using the target program's own line-jump syntax from one program table (`program_profile`): `+N` for the vi/emacs family, `file:N[:M]` for helix/zed/sublime/kakoune, `-g file:N[:M]` for the VS Code family, `--line N` for kate/gedit/JetBrains launchers, and no jump for unknown programs. Paths SHALL be shell-quoted via `sh_quote`. A legacy (non-worktree-validated) request path that starts with `-` SHALL be anchored as `./<path>` so the program cannot read it as an option; quoting alone stops shell injection, not option injection. Columns at the handoff seam are 1-based and SHALL reach Emacs's `+LINE:COLUMN` unchanged, since Emacs reads that column as 1-based too.
+The system SHALL compose the launch line using the target program's own line-jump syntax from one program table (`program_profile`): `+N` for the vi/emacs family, `file:N[:M]` for helix/zed/sublime/kakoune, `-g file:N[:M]` for the VS Code family, `--line N` for kate/gedit/JetBrains launchers, and no jump for unknown programs. Paths SHALL be shell-quoted via `sh_quote`. A legacy (non-worktree-validated) request path that starts with `-` SHALL be anchored as `./<path>` so the program cannot read it as an option; quoting alone stops shell injection, not option injection. When the logical Emacs provider is selected with `[editor] provider = "emacs"`, columns at the handoff seam are 1-based and SHALL reach Emacs's `+LINE:COLUMN` unchanged, since Emacs reads that column as 1-based too.
 
 #### Scenario: Line jump follows the program
 

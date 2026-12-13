@@ -3620,7 +3620,8 @@ pub struct DiskConfig {
     #[schemars(range(max = "crate::time_policy::MAX_DURATION_DAYS"))]
     pub generation_min_age_days: u32,
     /// Under genuine disk pressure, evict least-recently-touched `target/` dirs
-    /// until free space is back above `[stats] disk_free_warn`.
+    /// until the planned free-space target of `[stats] disk_free_warn` plus
+    /// `LOW_DISK_OVERSHOOT_PCT` is reached, bounded by eligible candidates.
     ///
     /// Engages only at or below `[stats] disk_free_critical`, so it is silent on
     /// a roomy disk and needs no absolute GiB figure of its own (an absolute

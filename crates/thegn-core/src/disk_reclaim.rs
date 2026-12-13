@@ -16,9 +16,10 @@
 //!   for work that is still in flight.
 //! * **Low-disk eviction** ([`Policy::on_low_disk`]) — when the filesystem
 //!   crosses the `[stats] disk_free_critical` line, evict least-recently-touched
-//!   `target/` dirs until free space is back above `disk_free_warn`. This is a
-//!   pressure response, so it is decisive: uncommitted work does not exempt a
-//!   worktree, only genuine recency does ([`LOW_DISK_MIN_IDLE_SECS`]).
+//!   `target/` dirs until the planned free-space target of `disk_free_warn` plus
+//!   [`LOW_DISK_OVERSHOOT_PCT`] is reached, bounded by eligible candidates. This
+//!   is a pressure response, so it is decisive: uncommitted work does not exempt
+//!   a worktree, only genuine recency does ([`LOW_DISK_MIN_IDLE_SECS`]).
 //!
 //! Rebasing the pressure rule on **free space** rather than an absolute GiB
 //! figure is deliberate. An absolute total (`warn_threshold_gb`) is permanently
