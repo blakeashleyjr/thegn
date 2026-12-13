@@ -507,6 +507,21 @@ pub fn proxy_process_start_time(_pid: u32) -> Option<u64> {
     None
 }
 
+/// Return the kernel boot identity used to scope Linux process start ticks.
+#[cfg(target_os = "linux")]
+pub fn process_boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|boot_id| boot_id.trim().to_owned())
+        .filter(|boot_id| !boot_id.is_empty())
+}
+
+/// Non-Linux platforms do not expose the Linux boot identity used by status snapshots.
+#[cfg(not(target_os = "linux"))]
+pub fn process_boot_id() -> Option<String> {
+    None
+}
+
 /// Whether this platform requires a process-start identity before proxy state
 /// can be published. Unix is fail-closed; Windows is intentionally deferred.
 #[cfg(unix)]

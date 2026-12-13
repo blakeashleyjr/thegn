@@ -45,12 +45,16 @@ pub struct PluginStatusSnapshot {
     pub schema: u32,
     pub pid: u32,
     /// Platform process-start identity of `pid` when the snapshot was written
-    /// (Linux: `/proc/<pid>/stat` field 22). A reader compares it with the
-    /// live process so a recycled pid is not reported as the publishing UI.
+    /// (Linux: `/proc/<pid>/stat` field 22). On Linux, `pid_boot_id` binds the
+    /// ticks to one boot so a recycled pid is not reported as the publishing UI.
     /// Absent in snapshots written before the field existed, and on platforms
     /// without a start identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid_start: Option<u64>,
+    /// Linux boot ID associated with `pid_start`, preventing `/proc` start
+    /// ticks from matching a different process after a reboot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_boot_id: Option<String>,
     pub published_at_ms: i64,
     pub rows: Vec<PluginStatusRow>,
 }
@@ -64,6 +68,7 @@ pub fn encode(snapshot: &PluginStatusSnapshot) -> Result<Vec<u8>, String> {
         schema: STATUS_SCHEMA,
         pid: snapshot.pid,
         pid_start: snapshot.pid_start,
+        pid_boot_id: snapshot.pid_boot_id.clone(),
         published_at_ms: snapshot.published_at_ms,
         rows: snapshot
             .rows
@@ -149,6 +154,7 @@ mod tests {
             schema: STATUS_SCHEMA,
             pid: 42,
             pid_start: Some(99),
+            pid_boot_id: Some("test-boot".to_owned()),
             published_at_ms: 1234,
             rows: vec![PluginStatusRow {
                 plugin: "example".to_owned(),
@@ -326,6 +332,7 @@ mod tests {
         assert_eq!(decoded.rows[0].sched_skipped, 0);
         assert_eq!(decoded.rows[0].sched_overloaded, 0);
         assert_eq!(decoded.pid_start, None);
+        assert_eq!(decoded.pid_boot_id, None);
     }
 
     #[test]
@@ -333,6 +340,7 @@ mod tests {
         let decoded =
             decode(&encode(&sample_snapshot()).expect("encode snapshot")).expect("decode bytes");
         assert_eq!(decoded.pid_start, Some(99));
+        assert_eq!(decoded.pid_boot_id.as_deref(), Some("test-boot"));
     }
 
     #[test]
@@ -341,6 +349,7 @@ mod tests {
             schema: STATUS_SCHEMA,
             pid: u32::MAX,
             pid_start: Some(u64::MAX),
+            pid_boot_id: Some("b".repeat(36)),
             published_at_ms: i64::MIN,
             rows: (0..MAX_STATUS_ROWS)
                 .map(|index| PluginStatusRow {
