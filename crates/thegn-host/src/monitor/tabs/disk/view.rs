@@ -949,7 +949,9 @@ fn paint_io(grid: &mut CellGrid, rect: Rect, model: &DiskModel) {
             }
         }
     }
-    if !matches!(model.disk_health, Health::Absent(_)) && rect.rows > 5 {
+    // The body's four header lines occupy grid rows 1..=4, so the plots start
+    // at row 5 instead of painting over the trend-scale line.
+    if !matches!(model.disk_health, Health::Absent(_)) && rect.rows > 6 {
         let mut read = [0.0; HISTORY];
         let read_len = if model.telemetry_read_history.len > 0 {
             model.telemetry_read_history.copy_ordered(&mut read)
@@ -967,9 +969,9 @@ fn paint_io(grid: &mut CellGrid, rect: Rect, model: &DiskModel) {
             crate::monitor::kit::history_rect::graph_rect(
                 Rect {
                     x: rect.cols / 2,
-                    y: 4,
+                    y: 5,
                     cols: rect.cols.saturating_sub(rect.cols / 2 + 1),
-                    rows: rect.rows.saturating_sub(5),
+                    rows: rect.rows.saturating_sub(6),
                 },
                 read_len.max(write_len),
                 crate::monitor::graphs::table().braille,
@@ -992,7 +994,7 @@ fn paint_io(grid: &mut CellGrid, rect: Rect, model: &DiskModel) {
                     grid,
                     Rect {
                         x: 1,
-                        y: 4 + row * 3,
+                        y: 5 + row * 3,
                         cols: device_cols,
                         rows: 2,
                     },
