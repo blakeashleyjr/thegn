@@ -41,12 +41,23 @@ pub(crate) struct ValidationRun {
 pub(crate) fn run(cmd: &mut Command, timeout_secs: u64, cancel: &AtomicBool) -> ValidationRun {
     use crate::agent_run::bounded;
     let run = bounded::run_bounded(cmd, bounded::effective_timeout(timeout_secs), cancel);
-    let mut text = String::from_utf8_lossy(&run.stdout.bytes).into_owned();
-    text.push_str(&String::from_utf8_lossy(&run.stderr.bytes));
     ValidationRun {
         end: end_of(&run.outcome),
-        text,
+        text: join_output(&run.stdout.bytes, &run.stderr.bytes),
     }
+}
+
+/// Stdout then stderr, lossily decoded. A stdout tail with no trailing newline
+/// gets one, so its last line and stderr's first never fuse into one line
+/// (`ok 3 testserror: …`) in the report a reviewer reads.
+#[cfg(unix)]
+fn join_output(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(stdout).into_owned();
+    if !text.is_empty() && !stderr.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&String::from_utf8_lossy(stderr));
+    text
 }
 
 /// No bounded group runner off unix: refuse, never run on the host.
@@ -79,9 +90,21 @@ fn end_of(outcome: &crate::agent_run::bounded::AgentRunOutcome) -> ValidationEnd
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{ValidationEnd, end_of};
+    use super::{ValidationEnd, end_of, join_output};
     use crate::agent_run::bounded::AgentRunOutcome;
     use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn stdout_and_stderr_never_fuse_into_one_line() {
+        assert_eq!(
+            join_output(b"ok 3 tests", b"error: boom\n"),
+            "ok 3 tests\nerror: boom\n"
+        );
+        // Already newline-terminated, or one side empty: nothing is added.
+        assert_eq!(join_output(b"ok\n", b"err"), "ok\nerr");
+        assert_eq!(join_output(b"ok", b""), "ok");
+        assert_eq!(join_output(b"", b"err"), "err");
+    }
 
     #[test]
     fn bounded_outcomes_map_to_portable_ends() {
