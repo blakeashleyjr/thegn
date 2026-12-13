@@ -2804,8 +2804,16 @@ async fn pump_attach(
         }
     };
     let hello = hello_frame(&state, &ctx);
-    if let Some(hello) = wire_message(&hello) {
-        let _ = socket.send(hello).await; // best-effort: client may have disconnected already
+    let Some(hello) = wire_message(&hello) else {
+        let _ = socket.close().await;
+        let _ = state.api.detach(&q.client_id, &session).await;
+        let _ = state.api.release_layout(&ctx, &q.client_id, &session).await;
+        return;
+    };
+    if socket.send(hello).await.is_err() {
+        let _ = state.api.detach(&q.client_id, &session).await;
+        let _ = state.api.release_layout(&ctx, &q.client_id, &session).await;
+        return;
     }
     let snapshot_sent = match wire_message(&reply.snapshot) {
         Some(snapshot) => socket.send(snapshot).await.is_ok(),

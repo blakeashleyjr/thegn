@@ -1272,6 +1272,8 @@ kind filters against one canonical set containing only frames the observer
 broadcast can emit. Pane-attach-only `snapshot` and `delta` kinds MUST NOT be
 accepted by generic observer filters. Rejection SHALL use the stable bad-request
 taxonomy and identify the supported observer kinds.
+The binary WebSocket observer SHALL skip an event that exceeds the wire payload
+limit and continue delivering later events on the same subscription.
 
 #### Scenario: Attach frame requested from observer feed
 
@@ -1305,6 +1307,10 @@ unless one is implemented with defined consistency semantics.
 The authenticated session-attach path SHALL continue to deliver an initial pane
 snapshot followed by live pane deltas using its attach-specific vocabulary;
 clarifying the generic observer contract MUST NOT remove or rename those frames.
+Daemon-created session ids SHALL be limited to 256 bytes so pane headers fit the
+binary wire protocol. An attach stream SHALL send a successfully encoded and
+sent `Hello` before its initial snapshot; if the greeting cannot be sent, the
+daemon SHALL close the stream and release its attachment and layout admission.
 
 #### Scenario: Session reattach
 
