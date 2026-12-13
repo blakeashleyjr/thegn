@@ -137,7 +137,20 @@ upload the relevant agents' host config/credential files so the agent is
 logged in there. Auth-critical files (a small explicit allowlist) MUST always
 be uploaded first without a budget check; the remaining config tree is
 uploaded best-effort under a time budget with bounded concurrency, and
-executable bits MUST be preserved.
+executable bits MUST be preserved. Every non-executable file carried into the
+sandbox — auth-critical, the rest of the config tree (per-file or archive
+members) and each `[[accounts]]` credential home — MUST land owner-only
+(mode 0600 where the provider supports modes).
+If an account-home write fails after any write was attempted, including a
+first write that times out, thegn MUST make a bounded best-effort attempt to
+discard the staging directory, even when the upload step budget has expired.
+
+#### Scenario: Account credential homes stay owner-only
+
+- **WHEN** an authed account's home (e.g. `.credentials.json`, `auth.json`) is
+  uploaded to `$HOME/.thegn/accounts/<provider>/<slug>/`
+- **THEN** its non-executable files are owner-only in the sandbox, as the
+  Phase 1 auth files are, and an executable hook keeps its exec bit
 
 #### Scenario: Auth-critical files guarantee a usable agent
 
