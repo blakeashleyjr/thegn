@@ -24,13 +24,13 @@ pub(super) fn row_count(ctx: &SectionCtx) -> usize {
 
 fn all_rows(ctx: &SectionCtx) -> Vec<PanelRow> {
     let s = &ctx.model.stats;
-    if s.cpu_pct.is_none() && s.mem_gib.is_none() && s.net_bps.is_none() {
-        return vec![PanelRow::plain(Line::segs(vec![seg(
+    let no_local_stats = s.cpu_pct.is_none() && s.mem_gib.is_none() && s.net_bps.is_none();
+    let mut rows = if no_local_stats {
+        vec![PanelRow::plain(Line::segs(vec![seg(
             g(),
             "sampling system stats…",
-        )]))];
-    }
-    let mut rows = if ctx.full() {
+        )]))]
+    } else if ctx.full() {
         full(ctx)
     } else if ctx.deep() {
         half(ctx)
@@ -593,9 +593,10 @@ fn disk_rows(ctx: &SectionCtx, meter_w: usize) -> Vec<PanelRow> {
             hue(Hue::Teal)
         };
         let used_pct = 100u8.saturating_sub(disk.free_pct);
+        let mount = display_cell(&disk.mount);
         let mut l = vec![
             sp(1),
-            seg(d(), format!("{} ", trunc_pad(&disk.mount, 10))),
+            seg(d(), format!("{} ", trunc_pad(&mount, 10))),
             seg(t(), format!("{:>3}% ", used_pct)),
         ];
         l.extend(bar_segs(used_pct as f32 / 100.0, meter_w, tone));
@@ -766,6 +767,35 @@ mod tests {
             !rendered.contains("/nix"),
             "duplicate mount omitted: {rendered}"
         );
+    }
+
+    #[test]
+    fn disk_mount_column_is_aligned_after_sanitizing_controls() {
+        let (mut model, ui) = fixture(0);
+        model.stats.disks = vec![thegn_metrics::DiskInfo {
+            name: "device-a".into(),
+            mount: "/mnt/a\nb".into(),
+            free_pct: 50,
+            read_bps: 0,
+            write_bps: 0,
+            kind: thegn_metrics::DiskKind::Ssd,
+            extra_mounts: 0,
+        }]
+        .into();
+        let rows = disk_rows(
+            &SectionCtx {
+                model: &model,
+                ui: &ui,
+                cols: 80,
+                rows: 30,
+            },
+            10,
+        );
+        let Line::Split { l, .. } = &rows[1].line else {
+            panic!("expected split disk row: {:?}", rows[1].line);
+        };
+        assert!(l[1].text.contains('�'), "sanitized mount: {:?}", l[1].text);
+        assert_eq!(UnicodeWidthStr::width(l[1].text.as_str()), 11);
     }
 
     #[test]
@@ -993,5 +1023,54 @@ mod tests {
             "{all}"
         );
         assert!(!all.contains("CPU"), "no fabricated sample: {all}");
+    }
+
+    #[test]
+    fn missing_local_stats_still_show_loop_and_remote_warning() {
+        use thegn_core::remote_health::HealthSample;
+
+        let key = "/test/worktree-without-local-stats";
+        let cache = thegn_core::remote_health::global();
+        cache.record(
+            key,
+            HealthSample::default(),
+            1,
+            Some("sandbox restarted".into()),
+            None,
+        );
+        let mut model = FrameModel::default();
+        model.worktree = "test/worktree".into();
+        model.sidebar_db_worktrees = vec![crate::sidebar::DbWorktree {
+            slug: "test".into(),
+            branch: "worktree".into(),
+            folder_gone: false,
+            repo_path: "/test".into(),
+            tab_name: model.worktree.clone(),
+            path: key.into(),
+            folder_id: None,
+            sandbox_backend: None,
+            env_name: None,
+            sandbox_profile: None,
+            env_degraded: false,
+            external: false,
+        }];
+        let ui = PanelUi {
+            open: Section::Telemetry,
+            width: PanelWidth::Full,
+            ..Default::default()
+        };
+        let rows = content(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 80,
+            rows: 30,
+        });
+        let rendered = text(&rows);
+        cache.remove(key);
+
+        assert!(rendered.contains("sampling system stats"), "{rendered}");
+        assert!(rendered.contains("LOOP"), "{rendered}");
+        assert!(rendered.contains("REMOTE") && rendered.contains("warn"), "{rendered}");
+        assert!(rendered.contains("sandbox restarted"), "{rendered}");
     }
 }

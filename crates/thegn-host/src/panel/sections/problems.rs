@@ -233,13 +233,14 @@ fn diag_detail_segs(d_item: &crate::panel::DiagnosticItem, w: usize) -> Vec<Vec<
 
     // Full message (may wrap across lines). Chunk by display cells, not chars:
     // a wide (CJK) char is two cells, so a char-count chunk overflowed the
-    // detail column and its tail was clipped away. Continuation lines carry a
-    // 2-cell indent, so they get 2 fewer cells.
+    // detail column and its tail was clipped away. Keep the continuation
+    // indent only when the detail column can still fit a wide glyph.
     let message = display_cell(&d_item.message);
     let mut rest = message.as_str();
     let mut first = true;
     while !rest.is_empty() {
-        let budget = if first { w } else { w.saturating_sub(2) }.max(2);
+        let indent = if first || w < 4 { 0 } else { 2 };
+        let budget = w.saturating_sub(indent).max(2);
         let mut chunk = crate::seg::take_cols(rest, budget);
         if chunk.is_empty() {
             // A single glyph wider than the budget: emit it rather than loop.
@@ -251,7 +252,7 @@ fn diag_detail_segs(d_item: &crate::panel::DiagnosticItem, w: usize) -> Vec<Vec<
         if first {
             out.push(vec![seg(t(), chunk)]);
         } else {
-            out.push(vec![sp(2), seg(d(), chunk)]);
+            out.push(vec![sp(indent), seg(d(), chunk)]);
         }
         rest = &rest[chunk.len()..];
         first = false;
@@ -398,6 +399,25 @@ mod tests {
         for line in body {
             let width: usize = line.iter().map(|segment| segment.width()).sum();
             assert!(width <= w, "detail line is {width} cells wide: {line:?}");
+            joined.extend(
+                line.iter()
+                    .filter(|segment| !segment.text.trim().is_empty())
+                    .map(|segment| segment.text.as_str()),
+            );
+        }
+        assert_eq!(joined, message);
+    }
+
+    #[test]
+    fn full_detail_wraps_wide_messages_in_two_cell_detail_without_indent() {
+        let message = "日本語";
+        let d_item = make_diag(Severity::Error, message, "src/main.rs");
+        let detail = diag_detail_segs(&d_item, 2);
+        let body = &detail[1..detail.len() - 1];
+        let mut joined = String::new();
+        for line in body {
+            let width: usize = line.iter().map(|segment| segment.width()).sum();
+            assert!(width <= 2, "detail line is {width} cells wide: {line:?}");
             joined.extend(
                 line.iter()
                     .filter(|segment| !segment.text.trim().is_empty())
