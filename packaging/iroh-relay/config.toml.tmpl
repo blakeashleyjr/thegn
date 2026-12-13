@@ -18,17 +18,17 @@ metrics_bind_addr = "127.0.0.1:9090"
 
 relay_urls = ["https://@@HOSTNAME@@/"]
 
-# Per-client receive cap for this open relay: 1 MiB/s with a 5 MiB burst.
-[limits.client.rx]
-bytes_per_second = 1048576
-max_burst_bytes = 5242880
-
 # Access defaults to everyone. To lock the relay down to clients holding a
 # shared bearer token, uncomment the empty list and set IROH_RELAY_ACCESS_TOKEN
 # in /etc/iroh-relay/env. Upstream applies the environment override before
 # validating it and refuses to start if the secret is missing.
 #
 # access.shared_token = []
+
+# Per-client receive cap for this open relay: 1 MiB/s with a 5 MiB burst.
+[limits.client.rx]
+bytes_per_second = 1048576
+max_burst_bytes = 5242880
 
 [tls]
 cert_mode = "LetsEncrypt"
