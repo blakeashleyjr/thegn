@@ -483,7 +483,7 @@ fn hooks_path(
 }
 
 /// Apply thegn's lifecycle hooks to one agent's settings file. Same rules as
-/// [`wire_file`]: nothing is written unless something changed, an unparseable
+/// `wire_file`: nothing is written unless something changed, an unparseable
 /// file is refused, and `--remove` never creates a file.
 fn wire_hooks_file(
     a: &Adapter,
@@ -528,7 +528,7 @@ fn wire_hooks_file(
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, rendered)?;
+        write_settings_atomic(path, rendered.as_bytes())?;
     }
     Ok(outcome)
 }
@@ -566,9 +566,80 @@ fn wire_file(
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, rendered)?;
+        write_settings_atomic(path, rendered.as_bytes())?;
     }
     Ok(outcomes)
+}
+
+/// Replace an agent settings / config file without ever leaving it truncated.
+///
+/// `std::fs::write` truncates first, so a crash or ENOSPC midway left e.g.
+/// `~/.claude.json` (which holds unrelated user state) empty or half-written.
+/// Instead the bytes go to a sibling temp file that is synced and then renamed
+/// over the target. A symlinked settings file (dotfile managers) is resolved
+/// first so the link survives and its target is what gets replaced. Existing
+/// destinations must be regular, writable files, and their permissions are
+/// carried over to the replacement.
+fn write_settings_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let target = match std::fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if matches!(
+                std::fs::symlink_metadata(path),
+                Ok(meta) if meta.file_type().is_symlink()
+            ) {
+                bail!("cannot replace dangling settings symlink {}", path.display());
+            }
+            path.to_path_buf()
+        }
+        Err(e) => bail!("cannot resolve {}: {e}", path.display()),
+    };
+    let existing = match std::fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                bail!(
+                    "refusing to replace non-regular settings destination {}",
+                    target.display()
+                );
+            }
+            if meta.permissions().readonly() {
+                bail!(
+                    "refusing to replace read-only settings destination {}",
+                    target.display()
+                );
+            }
+            Some(meta)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => bail!("cannot inspect {}: {error}", target.display()),
+    };
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut staged = tempfile::Builder::new()
+        .prefix(&format!(".{name}.tmp-"))
+        .tempfile_in(parent)
+        .map_err(|e| anyhow::anyhow!("cannot stage {}: {e}", target.display()))?;
+    staged.write_all(bytes)?;
+    if let Some(meta) = existing {
+        staged.as_file().set_permissions(meta.permissions())?;
+    }
+    staged.as_file().sync_all()?;
+    // `persist` renames over the target; on failure the temp file is dropped
+    // (and removed) and the original is untouched.
+    staged
+        .persist(&target)
+        .map_err(|e| anyhow::anyhow!("cannot replace {}: {}", target.display(), e.error))?;
+    if let Err(error) = thegn_core::fsperm::sync_parent_dir(parent) {
+        tracing::debug!(%error, path = %target.display(), "settings dir sync failed after replace");
+    }
+    Ok(())
 }
 
 // ── secret ──────────────────────────────────────────────────────────────────
@@ -659,7 +730,22 @@ fn append_preset_to_config(
     config_path: &std::path::Path,
     p: &thegn_core::mcp::presets::Preset,
 ) -> Result<()> {
-    let existing = std::fs::read_to_string(config_path).unwrap_or_default();
+    let existing = match std::fs::read_to_string(config_path) {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if matches!(
+                std::fs::symlink_metadata(config_path),
+                Ok(meta) if meta.file_type().is_symlink()
+            ) {
+                bail!(
+                    "cannot read dangling settings symlink {}",
+                    config_path.display()
+                );
+            }
+            String::new()
+        }
+        Err(error) => bail!("cannot read {}: {error}", config_path.display()),
+    };
     let marker = format!("[mcp_servers.{}]", p.name);
     if existing.contains(&marker) {
         bail!("config already has {marker} — edit it directly rather than appending a duplicate");
@@ -673,13 +759,178 @@ fn append_preset_to_config(
     }
     body.push('\n');
     body.push_str(p.toml);
-    std::fs::write(config_path, body)?;
+    write_settings_atomic(config_path, body.as_bytes())?;
     Ok(())
 }
 
 #[cfg(test)]
 mod wire_tests {
     use super::*;
+
+    /// THE-3305: a settings write never truncates the target in place: the
+    /// new bytes arrive via a renamed sibling (a fresh inode), no staging file
+    /// is left behind, permissions are kept and a symlink stays a symlink.
+    #[test]
+    fn settings_write_replaces_via_rename_and_leaves_no_staging_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".claude.json");
+        std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+        // A second hard link observes the ORIGINAL inode: an in-place
+        // truncate+write would change what it reads, a rename does not.
+        let witness = tmp.path().join("witness");
+        std::fs::hard_link(&path, &witness).unwrap();
+
+        write_settings_atomic(&path, br#"{"theme":"light"}"#).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"theme":"light"}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(&witness).unwrap(),
+            r#"{"theme":"dark"}"#,
+            "target was rewritten in place instead of replaced by rename"
+        );
+        let names: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.contains(".tmp-")), "{names:?}");
+    }
+
+    #[test]
+    fn settings_write_keeps_mode_and_follows_symlinked_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("dotfiles-claude.json");
+        std::fs::write(&real, "{}").unwrap();
+        if crate::platform::test_set_mode(&real, 0o640).is_err() {
+            return;
+        }
+        let link = tmp.path().join(".claude.json");
+        if crate::platform::test_symlink(&real, &link).is_err() {
+            return;
+        }
+
+        write_settings_atomic(&link, b"{\"a\":1}").unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "{\"a\":1}");
+        assert_eq!(thegn_core::fsperm::mode_bits(&real).unwrap(), Some(0o640));
+    }
+
+    #[test]
+    fn settings_write_creates_a_missing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        write_settings_atomic(&path, b"x = 1\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "x = 1\n");
+    }
+
+    #[test]
+    fn wire_file_replaces_existing_settings_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        let witness = tmp.path().join("wire-file-witness");
+        std::fs::hard_link(&path, &witness).unwrap();
+
+        wire_file(adapter("claude").unwrap(), &path, "/bin/thegn", false).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&witness).unwrap(), "{}");
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), "{}");
+    }
+
+    #[test]
+    fn wire_hooks_replaces_existing_settings_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        let witness = tmp.path().join("hooks-witness");
+        std::fs::hard_link(&path, &witness).unwrap();
+
+        wire_hooks_file(adapter("claude").unwrap(), &path, "/bin/thegn", false).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&witness).unwrap(), "{}");
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), "{}");
+    }
+
+    #[test]
+    fn append_preset_replaces_existing_config_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "model = 'test'\n").unwrap();
+        let witness = tmp.path().join("preset-witness");
+        std::fs::hard_link(&path, &witness).unwrap();
+
+        append_preset_to_config(&path, &thegn_core::mcp::presets::PRESETS[0]).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&witness).unwrap(), "model = 'test'\n");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("[mcp_servers."));
+    }
+
+    #[test]
+    fn settings_write_refuses_dangling_symlinks_and_non_regular_destinations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_target = tmp.path().join("missing-target");
+        let dangling = tmp.path().join("settings-link");
+        if !crate::platform::test_symlink_supported()
+            || crate::platform::test_symlink(&missing_target, &dangling).is_err()
+        {
+            return;
+        }
+        assert!(write_settings_atomic(&dangling, b"x").is_err());
+        assert!(std::fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!missing_target.exists());
+
+        let directory = tmp.path().join("settings-directory");
+        std::fs::create_dir(&directory).unwrap();
+        assert!(write_settings_atomic(&directory, b"x").is_err());
+        assert!(directory.is_dir());
+    }
+
+    #[test]
+    fn settings_write_refuses_read_only_files_and_keeps_their_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("read-only.json");
+        let original = b"{\"user\":true}";
+        std::fs::write(&path, original).unwrap();
+        if crate::platform::test_set_mode(&path, 0o440).is_err() {
+            return;
+        }
+
+        let result = write_settings_atomic(&path, b"{\"thegn\":true}");
+        assert!(crate::platform::test_set_mode(&path, 0o640).is_ok());
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn preset_read_failure_preserves_existing_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("private.toml");
+        let original = b"model = 'private'\n";
+        std::fs::write(&path, original).unwrap();
+        if crate::platform::test_set_mode(&path, 0).is_err() {
+            return;
+        }
+        if std::fs::read(&path).is_ok() {
+            assert!(crate::platform::test_set_mode(&path, 0o600).is_ok());
+            return;
+        }
+
+        let result = append_preset_to_config(&path, &thegn_core::mcp::presets::PRESETS[0]);
+        assert!(crate::platform::test_set_mode(&path, 0o600).is_ok());
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
 
     fn no_env(_: &str) -> Option<String> {
         None
