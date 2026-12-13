@@ -6,6 +6,21 @@ Adding, discovering, and removing workspaces (git repos and plain directories): 
 
 ## Requirements
 
+### Requirement: Concurrent creation splashes belong to one generation
+
+Each in-flight worktree creation SHALL own its own loading splash, provisional
+path, and terminal cleanup. If an authoritative name collides with another
+generation's optimistic placeholder, the authoritative creation SHALL receive
+the name and path while the displaced generation retains its splash under a
+unique provisional key until its own authoritative event or failure.
+
+#### Scenario: The authoritative name arrives for the other creation first
+
+- **WHEN** creation A owns optimistic `repo/x` and creation B reports
+  authoritative `repo/x` before A settles
+- **THEN** B's tab uses B's path and terminal event, while A's splash remains
+  owned by A and can reconcile to its later deduped name
+
 ### Requirement: Validate worktree creation identities at every entry
 
 The CLI, control API, and MCP SHALL use shared admission rules for externally

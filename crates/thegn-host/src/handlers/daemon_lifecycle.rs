@@ -307,18 +307,49 @@ pub(crate) async fn flush_orphan_kills(timeout: std::time::Duration) -> usize {
     if batches.is_empty() {
         return 0;
     }
-    let landed = std::sync::atomic::AtomicUsize::new(0);
-    // best-effort: quit-time flush: a timeout keeps whatever already landed
+    flush_orphan_batches(batches, timeout, |dcfg, sids| {
+        Box::pin(async move {
+            let Some(client) = crate::daemon::client::connect_daemon(&dcfg).await else {
+                return 0;
+            };
+            kill_sessions(&client, &sids).await
+        }) as OrphanBatchFuture
+    })
+    .await
+}
+
+type OrphanBatchFuture = std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send>>;
+
+async fn flush_orphan_batches<F>(
+    batches: Vec<(thegn_core::config::DaemonConfig, Vec<String>)>,
+    timeout: std::time::Duration,
+    flush: F,
+) -> usize
+where
+    F: Fn(thegn_core::config::DaemonConfig, Vec<String>) -> OrphanBatchFuture
+        + Send
+        + Sync
+        + 'static,
+{
+    let flush = std::sync::Arc::new(flush);
+    let mut tasks = tokio::task::JoinSet::new();
+    for (dcfg, sids) in batches {
+        let flush = flush.clone();
+        tasks.spawn(async move { flush(dcfg, sids).await });
+    }
+    let mut landed = 0usize;
+    // Endpoints progress independently, but the complete flush remains under
+    // the caller's single quit-time bound.
     let _ = tokio::time::timeout(timeout, async {
-        for (dcfg, sids) in &batches {
-            if let Some(client) = crate::daemon::client::connect_daemon(dcfg).await {
-                let n = kill_sessions(&client, sids).await;
-                landed.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        while let Some(result) = tasks.join_next().await {
+            if let Ok(killed) = result {
+                landed += killed;
             }
         }
     })
     .await;
-    landed.into_inner()
+    tasks.abort_all();
+    landed
 }
 
 /// A daemon pane's warm reattach found its persisted session gone (lease
@@ -736,6 +767,38 @@ mod tests {
                 .iter()
                 .any(|(_, sids)| sids.is_empty()),
             "emptied batches are dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn quit_flush_attempts_healthy_endpoint_while_old_batch_stalls() {
+        let old = thegn_core::config::DaemonConfig {
+            socket: "old-stalled.sock".into(),
+            ..Default::default()
+        };
+        let new = thegn_core::config::DaemonConfig {
+            socket: "new-healthy.sock".into(),
+            ..Default::default()
+        };
+        let landed = flush_orphan_batches(
+            vec![(old, vec!["old-sid".into()]), (new, vec!["new-sid".into()])],
+            std::time::Duration::from_millis(100),
+            |dcfg, sids| {
+                Box::pin(async move {
+                    if dcfg.socket == "old-stalled.sock" {
+                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                        0
+                    } else {
+                        assert_eq!(sids, vec![String::from("new-sid")]);
+                        1
+                    }
+                }) as OrphanBatchFuture
+            },
+        )
+        .await;
+        assert_eq!(
+            landed, 1,
+            "the new endpoint gets a chance within the shared bound"
         );
     }
 }
