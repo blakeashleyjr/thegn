@@ -158,9 +158,10 @@ pub(crate) fn cmdline(pid: u32) -> Option<Vec<String>> {
 }
 
 /// Split a `/proc/<pid>/cmdline` blob into argv. Interior empty arguments are
-/// real argv entries (`grep "" file`) and are kept, so a relaunch reproduces
-/// the original command; only the trailing empties left by the final NUL (or
-/// by `setproctitle` NUL padding) are dropped.
+/// real argv entries (`grep "" file`) and are kept. Trailing empty arguments
+/// are indistinguishable from NUL padding and are trimmed too. `PaneCmd::display`
+/// also joins argv without shell quoting, so captured empty arguments are not
+/// replayed exactly.
 #[cfg(any(target_os = "linux", test))]
 fn parse_cmdline(raw: &[u8]) -> Option<Vec<String>> {
     let mut argv: Vec<String> = raw
@@ -473,11 +474,11 @@ pub(crate) fn cmdline(pid: u32) -> Option<Vec<String>> {
 /// Decode a `KERN_PROCARGS2` blob into argv.
 ///
 /// Layout: a `u32` argc, then the NUL-terminated executable path, then padding
-/// NULs, then exactly `argc` NUL-terminated argument strings (the environment
-/// follows, and is ignored). The exec path is deliberately skipped — it is the
-/// resolved binary, whereas `argv[0]` is what the caller actually invoked, which
-/// is what the Linux `/proc/<pid>/cmdline` arm yields and what the pane
-/// relaunch hint wants.
+/// NULs, then argument strings (the environment follows, and is ignored). The
+/// exec path is deliberately skipped — it is the resolved binary, whereas
+/// `argv[0]` is what the caller actually invoked. Only complete strings up to
+/// argc are captured. Leading zero padding makes an empty `argv[0]` ambiguous;
+/// this parser currently skips it, so that case can misidentify the boundary.
 ///
 /// Kept out of the `cfg(target_os = "macos")` gate for `test` so the parsing —
 /// the only part with real edge cases — is exercised on the Linux dev/CI box.
@@ -492,21 +493,18 @@ fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
     let after_path = rest.iter().position(|&b| b == 0)? + 1;
     let rest = &rest[after_path..];
     let start = rest.iter().position(|&b| b != 0)?;
-    let rest = &rest[start..];
+    let mut rest = &rest[start..];
 
-    let mut pieces: Vec<&[u8]> = rest.split(|&b| b == 0).collect();
-    // The last piece is whatever follows the final NUL: empty for a complete
-    // blob, a cut-off fragment for a truncated one. Never a whole argument.
-    pieces.pop();
-    // Only NUL-terminated strings count. Interior empty arguments are real argv
-    // entries (`grep "" file`) and are kept, so a relaunch reproduces the
-    // command. A truncated blob can yield fewer entries than argc promised;
-    // take what is there rather than dropping the whole answer.
-    let argv: Vec<String> = pieces
-        .into_iter()
-        .take(argc)
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect();
+    // Pull only as many terminated strings as argc asks for. In particular,
+    // do not split/collect the rest of this buffer, which includes the env.
+    let argv: Vec<String> = std::iter::from_fn(|| {
+        let end = rest.iter().position(|&b| b == 0)?;
+        let (argument, tail) = rest.split_at(end);
+        rest = &tail[1..];
+        Some(String::from_utf8_lossy(argument).into_owned())
+    })
+    .take(argc)
+    .collect();
     (!argv.is_empty()).then_some(argv)
 }
 
@@ -714,6 +712,14 @@ mod tests {
             parse_procargs2(&b),
             Some(vec!["printf".to_string(), "x".to_string(), String::new()])
         );
+    }
+
+    #[test]
+    fn procargs2_omits_unterminated_last_argument() {
+        let mut b = blob(2, "/usr/bin/tool", 2, &["tool", "worker"], &[]);
+        // Cut the buffer in the middle of the last argument, before its NUL.
+        b.truncate(b.len() - 3);
+        assert_eq!(parse_procargs2(&b), Some(vec!["tool".to_string()]));
     }
 
     #[test]

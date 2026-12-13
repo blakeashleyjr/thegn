@@ -8,7 +8,9 @@ use std::path::{Component, Path};
 ///
 /// Unix walks with `openat` and `O_NOFOLLOW` for every component. Other
 /// platforms retain the root-relative path check and the platform helper's
-/// final-component protection, which is weaker than the Unix walk.
+/// final-component protection, which is weaker than the Unix walk. On Windows,
+/// replacing an intermediate directory with a junction after root admission
+/// can redirect this path outside the root.
 pub(crate) fn open_regular_beneath(root: &Path, rel: &Path) -> io::Result<File> {
     validate_relative(rel)?;
     #[cfg(unix)]
