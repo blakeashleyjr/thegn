@@ -4123,6 +4123,28 @@ fn get_all_notifications_respects_limit() {
 }
 
 #[test]
+fn get_inbox_item_notifications_is_not_crowded_out_by_newer_kinds() {
+    let db = db();
+    db.put_notification("inbox_item", "work:old", "old inbox", "")
+        .unwrap();
+    for i in 0..20 {
+        db.put_notification("agent_done", &format!("ref:{i}"), "msg", "/wt")
+            .unwrap();
+    }
+    // A cap smaller than the newer non-inbox rows still finds the inbox item.
+    let rows = db.get_inbox_item_notifications(5).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].source_ref, "work:old");
+    assert!(
+        db.get_all_notifications(5)
+            .unwrap()
+            .iter()
+            .all(|n| n.source_ref != "work:old"),
+        "the unfiltered cap is what used to hide it"
+    );
+}
+
+#[test]
 fn update_notification_message_by_source_rearms_only_on_change() {
     let db = db();
     db.put_notification_once("ci_run_failed", "src", "a", "/wt")

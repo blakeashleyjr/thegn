@@ -222,6 +222,18 @@ impl NotificationStore for Db {
         )
     }
 
+    fn get_inbox_item_notifications(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::notification::Notification>> {
+        self.notifications_query(
+            "SELECT id,kind,issue_id,message,created_at_ms,read,worktree_path \
+             FROM notifications WHERE kind='inbox_item' \
+             ORDER BY created_at_ms DESC, id DESC",
+            limit,
+        )
+    }
+
     /// Inbox ordering keeps every unread row ahead of read history.
     fn get_inbox_notifications(
         &self,

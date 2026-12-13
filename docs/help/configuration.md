@@ -687,12 +687,15 @@ show safe error categories and source locations without echoing config values.
 Diagnostic and recovery verbs deliberately stay usable when the
 configuration or the state database is what is broken: `config
 show/get/validate/explain`, `config edit`, `config set`, `doctor`, `logs`,
-`notify`, `host list`, `host rm`, the stdio bridges and `automations test`
+`notify`, `host rm`, the stdio bridges and `automations test`
 run on a tolerant display projection that is never published as authority.
 If the state database cannot be read (a newer schema, a refused migration, a
 damaged host row) the configuration is still admitted — without the stored
 hosts — and a statusbar banner says so; agent and tool launches are refused
 until it is fixed.
+`host list` reads stored host definitions to build its catalog, so it fails
+when the state database cannot be opened or queried instead of reporting an
+empty catalog.
 If the database cannot be opened at all when a pane launches, configured
 agents and tools are refused because the worktree's saved sandbox override and
 credential-overlay gate cannot be checked. A plain shell, including the
