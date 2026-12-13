@@ -306,15 +306,48 @@ fn observed_text(
 }
 
 fn observed_branch_ref(worktree: &Path) -> std::result::Result<String, String> {
-    match git_text(worktree, &["symbolic-ref", "-q", "HEAD"]) {
-        Ok(value) if !value.is_empty() => Ok(value),
-        Ok(_) => Err("branch ref could not be observed (HEAD may be detached)".to_string()),
-        Err(error) if symbolic_ref_is_detached(&error) => {
-            Err("branch ref could not be observed (HEAD may be detached)".to_string())
+    classify_branch_ref(git_text(worktree, &["symbolic-ref", "-q", "HEAD"])).map_err(|error| {
+        match error {
+            BranchRefError::Detached => {
+                "branch ref could not be observed (HEAD may be detached)".to_string()
+            }
+            BranchRefError::Unreadable(error) => {
+                format!("could not read the worktree's branch: {error}")
+            }
         }
-        Err(error) => Err(format!(
-            "branch ref could not be observed (HEAD may be detached): {error}"
-        )),
+    })
+}
+
+/// Why `git symbolic-ref -q HEAD` produced no branch ref.
+#[derive(Debug)]
+enum BranchRefError {
+    /// HEAD is detached: Git exited 1 quietly, or printed nothing.
+    Detached,
+    /// Git could not answer (timeout, spawn failure, corrupt HEAD, ...).
+    Unreadable(thegn_core::git_run::GitTextError),
+}
+
+/// Separate a detached HEAD from any other `symbolic-ref` failure so the
+/// refusal points the operator at the right fix.
+fn classify_branch_ref(
+    result: std::result::Result<String, thegn_core::git_run::GitTextError>,
+) -> std::result::Result<String, BranchRefError> {
+    match result {
+        Ok(value) if !value.is_empty() => Ok(value),
+        Ok(_) => Err(BranchRefError::Detached),
+        Err(error) if symbolic_ref_is_detached(&error) => Err(BranchRefError::Detached),
+        Err(error) => Err(BranchRefError::Unreadable(error)),
+    }
+}
+
+fn branch_ref_refusal(error: BranchRefError) -> String {
+    match error {
+        BranchRefError::Detached => {
+            "worktree has detached HEAD; check out a branch before running the gate".to_string()
+        }
+        BranchRefError::Unreadable(error) => {
+            format!("could not read the worktree's branch: {error}")
+        }
     }
 }
 
@@ -453,29 +486,8 @@ fn gate_row(
             ),
         ));
     }
-    let branch_ref = match git_text(&worktree, &["symbolic-ref", "-q", "HEAD"]) {
-        Ok(value) if !value.is_empty() => value,
-        Ok(_) => {
-            return Err(refusal(
-                id,
-                "worktree has detached HEAD; check out a branch before running the gate",
-            ));
-        }
-        Err(error) if symbolic_ref_is_detached(&error) => {
-            return Err(refusal(
-                id,
-                "worktree has detached HEAD; check out a branch before running the gate",
-            ));
-        }
-        Err(error) => {
-            return Err(refusal(
-                id,
-                format!(
-                    "worktree has detached HEAD; check out a branch before running the gate: {error}"
-                ),
-            ));
-        }
-    };
+    let branch_ref = classify_branch_ref(git_text(&worktree, &["symbolic-ref", "-q", "HEAD"]))
+        .map_err(|error| refusal(id, branch_ref_refusal(error)))?;
     let commit_oid = required_oid(
         id,
         &worktree,
@@ -631,8 +643,8 @@ fn valid_oid(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        gate_row, pipeline_merge_admission, trusted_gate_for, trusted_land_gate,
-        trusted_land_gate_id,
+        branch_ref_refusal, classify_branch_ref, gate_row, pipeline_merge_admission,
+        trusted_gate_for, trusted_land_gate, trusted_land_gate_id,
     };
     use crate::integrate::{GateErrorClass, GatePhase, GateVerdict};
     use std::path::{Path, PathBuf};
@@ -919,6 +931,42 @@ mod tests {
         );
         assert_refused(result, id);
         assert!(db.gate_attestations_for(id, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn gate_branch_refusal_names_detached_head_only_when_detached() {
+        use thegn_core::git_run::{GitOutcome, GitTextError};
+        let detached = classify_branch_ref(Err(GitTextError::Failed(GitOutcome::Exit {
+            code: Some(1),
+            stderr_tail: String::new(),
+        })))
+        .unwrap_err();
+        assert_eq!(
+            branch_ref_refusal(detached),
+            "worktree has detached HEAD; check out a branch before running the gate"
+        );
+        let empty = classify_branch_ref(Ok(String::new())).unwrap_err();
+        assert!(branch_ref_refusal(empty).contains("detached HEAD"));
+
+        for error in [
+            GitTextError::Failed(GitOutcome::Exit {
+                code: Some(128),
+                stderr_tail: "fatal: bad HEAD".to_string(),
+            }),
+            GitTextError::Failed(GitOutcome::Spawn(std::io::Error::other("no git"))),
+            GitTextError::InvalidUtf8,
+        ] {
+            let message = branch_ref_refusal(classify_branch_ref(Err(error)).unwrap_err());
+            assert!(
+                message.starts_with("could not read the worktree's branch: "),
+                "{message}"
+            );
+            assert!(!message.contains("detached"), "{message}");
+        }
+        assert_eq!(
+            classify_branch_ref(Ok("refs/heads/main".to_string())).unwrap(),
+            "refs/heads/main"
+        );
     }
 
     #[test]
