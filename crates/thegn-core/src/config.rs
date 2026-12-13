@@ -4436,7 +4436,7 @@ impl Default for BoreConfig {
     fn default() -> Self {
         BoreConfig {
             to: String::new(),
-            secret: "env:BORE_SECRET".into(),
+            secret: String::new(),
             remote_port: 0,
             local_host: "127.0.0.1".into(),
             extra_args: Vec::new(),

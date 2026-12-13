@@ -3409,20 +3409,16 @@ fn assert_pid_gone(pid: i32, what: &str) {
 }
 
 #[cfg(unix)]
-fn fixed_probe_failure_kills_client(grouping: ProcessGrouping) {
+fn fixed_probe_failure_observes_cleanup(grouping: ProcessGrouping, errno: i32, cleaned_up: bool) {
     let state = tempfile::tempdir().expect("private temporary state");
-    let pid_path = state.path().join("client.pid");
     let plan = SharePlan {
-        program: "sh".into(),
-        args: vec![
-            "-c".into(),
-            format!("echo $$ > '{}'; exec sleep 30", pid_path.display()),
-        ],
+        program: "/bin/sleep".into(),
+        args: vec!["30".into()],
         env: Vec::new(),
         files: Vec::new(),
         url_rule: UrlRule::Fixed("http://fixed.example".into()),
     };
-    super::FAIL_NEXT_EXIT_PROBE.with(|cell| cell.set(Some(libc::ECHILD)));
+    super::FAIL_NEXT_EXIT_PROBE.with(|cell| cell.set(Some(errno)));
     let error = start_with_ambient(
         &plan,
         state.path(),
@@ -3437,45 +3433,69 @@ fn fixed_probe_failure_kills_client(grouping: ProcessGrouping) {
         format!("{error:#}").contains("failed to observe"),
         "unexpected error: {error:#}"
     );
-    // The child may not have written its pid yet if the probe failed first;
-    // wait briefly for it — a killed child never writes it, which is also fine.
-    let mut pid = None;
-    for _ in 0..50 {
-        if let Some(parsed) = std::fs::read_to_string(&pid_path)
-            .ok()
-            .and_then(|text| text.trim().parse::<i32>().ok())
-        {
-            pid = Some(parsed);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if let Some(pid) = pid {
+    let pid = super::LAST_EXIT_PROBE_PID
+        .with(std::cell::Cell::take)
+        .expect("injected probe captures spawned child PID") as i32;
+    if cleaned_up {
         assert_pid_gone(pid, "fixed-URL client after a failed exit probe");
+    } else {
+        assert_pid_alive(pid, "ECHILD must not signal an unverified child PID");
+        // The injected ECHILD leaves this test's real child owned by us; reap
+        // it explicitly after proving startup did not signal its PID/group.
+        // SAFETY: this test captured the PID from the child being started.
+        let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert_eq!(rc, 0, "cleanup of deliberately retained test child");
+        let mut status = 0;
+        // SAFETY: the child is a direct child of this test process and was signaled above.
+        let reaped = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(reaped, pid, "reap deliberately retained test child");
     }
 }
 
 #[cfg(unix)]
-#[test]
-fn fixed_url_exit_probe_failure_aborts_the_foreground_client() {
-    fixed_probe_failure_kills_client(ProcessGrouping::Foreground);
+fn assert_pid_alive(pid: i32, what: &str) {
+    // SAFETY: signal zero checks process existence and does not deliver a signal.
+    let rc = unsafe { libc::kill(pid, 0) };
+    assert_eq!(rc, 0, "{what}");
 }
 
 #[cfg(unix)]
 #[test]
-fn fixed_url_exit_probe_failure_aborts_the_grouped_client() {
-    fixed_probe_failure_kills_client(ProcessGrouping::OwnGroup);
+fn fixed_url_echild_does_not_signal_unverified_foreground_pid() {
+    fixed_probe_failure_observes_cleanup(ProcessGrouping::Foreground, libc::ECHILD, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn fixed_url_echild_does_not_signal_unverified_group() {
+    fixed_probe_failure_observes_cleanup(ProcessGrouping::OwnGroup, libc::ECHILD, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn fixed_url_other_exit_probe_error_cleans_up_foreground_client() {
+    fixed_probe_failure_observes_cleanup(ProcessGrouping::Foreground, libc::EINTR, true);
+}
+
+#[cfg(unix)]
+#[test]
+fn fixed_url_other_exit_probe_error_cleans_up_grouped_client() {
+    fixed_probe_failure_observes_cleanup(ProcessGrouping::OwnGroup, libc::EINTR, true);
 }
 
 #[test]
 fn startup_timeout_message_keeps_sub_second_precision() {
     assert_eq!(
         super::format_startup_timeout(Duration::from_millis(500)),
-        "0.5s"
+        "0.500s"
     );
     assert_eq!(
         super::format_startup_timeout(Duration::from_secs(30)),
-        "30.0s"
+        "30.000s"
+    );
+    assert_eq!(
+        super::format_startup_timeout(Duration::from_millis(20)),
+        "0.020s"
     );
 }
 
@@ -3496,7 +3516,7 @@ fn start_timeout_error_reports_sub_second_timeout() {
     let error = start(&plan, state.path(), Duration::from_millis(500))
         .expect_err("no URL within the timeout");
     let text = error.to_string();
-    assert!(text.contains("within 0.5s"), "unexpected error: {text}");
+    assert!(text.contains("within 0.500s"), "unexpected error: {text}");
     assert!(!text.contains("within 0s"), "unexpected error: {text}");
 }
 
@@ -3519,9 +3539,10 @@ fn bore_refuses_a_configured_secret_ref_that_resolves_to_nothing() {
         "env:THEGN_TEST_3464_BORE_SECRET_UNSET".to_string(),
     ];
     for secret in refs {
+        let configured_ref = secret.clone();
         let spec = spec_with(
             BoreConfig {
-                secret: secret.clone(),
+                secret,
                 ..BoreConfig::default()
             },
             3000,
@@ -3531,23 +3552,42 @@ fn bore_refuses_a_configured_secret_ref_that_resolves_to_nothing() {
             .expect_err("unresolved configured secret must fail planning");
         let text = error.to_string();
         assert!(text.contains("bore") && text.contains("secret"), "{text}");
+        assert!(!text.contains(&configured_ref), "credential reference leaked: {text}");
         assert!(!text.contains("world-readable-secret"), "{text}");
     }
 }
 
 #[test]
 fn bore_default_and_empty_secret_mean_no_secret() {
-    for secret in [String::new(), BoreConfig::default().secret] {
-        let resolved = super::resolve_configured_secret(
-            "bore",
-            "secret",
-            &secret,
-            &BoreConfig::default().secret,
-            || None,
-        )
-        .expect("default or empty secret is not an error");
-        assert_eq!(resolved, None);
-    }
+    let default_secret = BoreConfig::default().secret;
+    assert!(default_secret.is_empty());
+    let resolved = super::resolve_configured_secret(
+        "bore",
+        "secret",
+        &default_secret,
+        "",
+        || None,
+    )
+    .expect("omitted secret is not an error");
+    assert_eq!(resolved, None);
+}
+
+#[test]
+fn bore_explicit_default_environment_secret_must_resolve() {
+    let bore: BoreConfig =
+        toml::from_str("secret = \"env:BORE_SECRET\"").expect("explicit Bore secret parses");
+    let spec = spec_with(bore, 3000);
+    let ShareParams::Bore(bore) = &spec.params else {
+        panic!("expected Bore parameters");
+    };
+    let error = super::plan_bore_resolving_secret(&spec, bore, || None)
+        .expect_err("an explicitly configured unresolved secret must fail planning");
+    let text = error.to_string();
+    assert!(text.contains("bore") && text.contains("secret"), "{text}");
+    assert!(
+        !text.contains("env:BORE_SECRET"),
+        "credential reference leaked: {text}"
+    );
 }
 
 #[test]

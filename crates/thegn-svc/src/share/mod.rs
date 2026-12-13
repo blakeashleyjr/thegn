@@ -669,6 +669,14 @@ impl ShareProvider for BuiltinProvider<'_> {
 const BORE_PUBLIC: &str = "bore.pub";
 
 fn plan_bore(spec: &ShareSpec, b: &BoreConfig) -> Result<SharePlan> {
+    plan_bore_resolving_secret(spec, b, || expand_env_ref(&b.secret))
+}
+
+fn plan_bore_resolving_secret(
+    spec: &ShareSpec,
+    b: &BoreConfig,
+    resolve_secret: impl FnOnce() -> Option<String>,
+) -> Result<SharePlan> {
     if let Some(flag) = bore_secret_flag(&b.extra_args) {
         bail!(
             "bore: extra_args must not carry the secret ({flag}); set [share.bore] secret = \"env:BORE_SECRET\" or \"file:PATH\" instead"
@@ -679,8 +687,8 @@ fn plan_bore(spec: &ShareSpec, b: &BoreConfig) -> Result<SharePlan> {
         "bore",
         "secret",
         &b.secret,
-        &BoreConfig::default().secret,
-        || expand_env_ref(&b.secret),
+        "",
+        resolve_secret,
     )?;
     let mut env = vec![("RUST_LOG".into(), "info".into())];
     if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
@@ -722,7 +730,7 @@ fn resolve_configured_secret(
         Some(value) => Ok(Some(value)),
         None if configured == default_ref.trim() => Ok(None),
         None => bail!(
-            "{provider}: [share.{provider}] {field} = {configured:?} resolved to no value (unset variable, or missing, empty or refused file)"
+            "{provider}: [share.{provider}] {field} resolved to no value (unset variable, or missing, empty or refused file)"
         ),
     }
 }
@@ -2292,9 +2300,13 @@ fn start_inner(
             let exited = match fixed_grace_exit_probe(&mut child, grouping) {
                 Ok(exited) => exited,
                 Err(error) => {
-                    // A failed observation (ECHILD, EINTR, ...) must not drop
-                    // a live, unreaped client with credentials materialized.
-                    abort_child(child, grouping);
+                    // ECHILD means another waiter may have reaped the child,
+                    // so its numeric PID/PGID is no longer a safe target.
+                    // Other observation errors retain ownership and need
+                    // kill-and-reap cleanup.
+                    if !child_identity_lost(&error) {
+                        abort_child(child, grouping);
+                    }
                     return Err(anyhow::Error::new(error).context(format!(
                         "share: failed to observe '{}' during startup",
                         plan.program
@@ -2456,12 +2468,9 @@ fn reject_duplicate_announcement(
     }
 }
 
-/// Perform best-effort startup cleanup, including the supervised group when
-/// one was created. Startup reader joins remain outside this teardown path.
-/// Render a startup timeout for diagnostics without truncating sub-second
-/// values to `0s`.
+/// Render a startup timeout for diagnostics with millisecond precision.
 fn format_startup_timeout(timeout: Duration) -> String {
-    format!("{:.1}s", timeout.as_secs_f64())
+    format!("{:.3}s", timeout.as_secs_f64())
 }
 
 #[cfg(test)]
@@ -2470,6 +2479,8 @@ thread_local! {
     /// thread fails with this errno instead of observing the child.
     static FAIL_NEXT_EXIT_PROBE: std::cell::Cell<Option<i32>> =
         const { std::cell::Cell::new(None) };
+    /// PID passed to the injected exit probe, for cleanup assertions.
+    static LAST_EXIT_PROBE_PID: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the startup client has exited, observed without reaping it when the
@@ -2477,6 +2488,7 @@ thread_local! {
 fn fixed_grace_exit_probe(child: &mut Child, grouping: ProcessGrouping) -> std::io::Result<bool> {
     #[cfg(test)]
     if let Some(errno) = FAIL_NEXT_EXIT_PROBE.with(std::cell::Cell::take) {
+        LAST_EXIT_PROBE_PID.with(|pid| pid.set(Some(child.id())));
         return Err(std::io::Error::from_raw_os_error(errno));
     }
     if matches!(grouping, ProcessGrouping::OwnGroup)
@@ -2488,6 +2500,17 @@ fn fixed_grace_exit_probe(child: &mut Child, grouping: ProcessGrouping) -> std::
     }
 }
 
+fn child_identity_lost(_error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        _error.raw_os_error() == Some(libc::ECHILD)
+    }
+    #[cfg(not(unix))]
+    false
+}
+
+/// Perform best-effort startup cleanup, including the supervised group when
+/// one was created. Startup reader joins remain outside this teardown path.
 fn abort_child(mut child: Child, grouping: ProcessGrouping) {
     let pid = child.id();
     if matches!(grouping, ProcessGrouping::OwnGroup)
