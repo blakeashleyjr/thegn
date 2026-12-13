@@ -4,7 +4,7 @@
 
 ### Requirement: Explicit optional dictation
 
-Voice SHALL remain opt-in and experimental. Disabled voice SHALL open no device,
+Voice SHALL remain stable and opt-in. Disabled voice SHALL open no device,
 start no worker and issue no network request. Native dependencies SHALL live in
 an optional leaf crate and SHALL be omitted from static remote bridge builds.
 
@@ -57,7 +57,7 @@ model list/pull/rm.
 
 - **WHEN** a user runs voice status or doctor
 - **THEN** report whether configuration is complete, naming the first missing step
-  in order: experimental channel, enabled, native build, model or provider
+  in order: enabled, native build, model or provider
 - **AND** never open the microphone, so readiness does not prove device access
 
 ### Requirement: HTTP provider and command compatibility
@@ -65,6 +65,10 @@ model list/pull/rm.
 HTTP SHALL support configured endpoint/model/language and broker credential
 references, multipart WAV input and JSON text output. It SHALL bound deadlines,
 cancellation and response sizes, surface failures, and never silently fall back.
+When HTTP setup omits `--model`, it SHALL preserve an already configured model
+instead of replacing it with the embedded Whisper recommendation. Whenever setup
+receives `--endpoint`, it SHALL validate the URL before saving it, regardless of
+the selected provider kind.
 Setup SHALL disclose repeated audio billing for live requests and offer final-only.
 Existing argv WAV-in/text-out command adapters SHALL remain final-only and accept
 external or native capture.

@@ -72,10 +72,7 @@ struct Facts<'a> {
 fn readiness(cfg: &VoiceConfig, facts: &Facts) -> Option<String> {
     if !facts.channel_allowed {
         // Voice is stable today, so this only fires if a future channel gates it.
-        return Some(
-            "voice is not available on the current release channel; see `thegn help release-channels`"
-                .into(),
-        );
+        return Some("voice is not available on the current release channel".into());
     }
     if !cfg.enabled {
         return Some("voice is disabled; run `thegn voice setup`".into());
@@ -197,8 +194,7 @@ fn default_model(kind: &str, yes: bool, current: &str, recommended: &str) -> Opt
     yes.then(|| recommended.into())
 }
 
-/// Store `--endpoint` after validating it for every provider kind, so a later
-/// switch to `kind = "http"` cannot fail config load on a value setup accepted.
+/// Store `--endpoint` after validating the URL for every provider kind.
 fn set_endpoint(voice: &mut VoiceConfig, endpoint: Option<String>) -> Result<()> {
     if let Some(endpoint) = endpoint {
         thegn_svc::voice_http::validate_endpoint(&endpoint)?;
@@ -494,55 +490,82 @@ mod tests {
     }
 
     #[test]
-    fn setup_without_model_keeps_the_configured_server_model() {
+    fn setup_rerun_without_model_keeps_the_configured_server_model() {
         // HUNT-host-39: rerunning HTTP setup without --model replaced the
         // server model with the local Whisper recommendation.
-        assert_eq!(
-            default_model("http", false, "Systran/faster-whisper-small", "base.en").as_deref(),
-            Some("Systran/faster-whisper-small")
-        );
-        assert_eq!(
-            default_model("command", true, "custom", "base").as_deref(),
-            Some("custom")
-        );
-        assert_eq!(
-            default_model("http", false, "", "base.en").as_deref(),
-            Some("base.en")
-        );
-        assert_eq!(
-            default_model("embedded", true, "small", "base.en").as_deref(),
-            Some("base.en")
-        );
-        assert_eq!(default_model("embedded", false, "small", "base.en"), None);
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.voice.kind = VoiceKind::Http;
+        cfg.voice.model = "Systran/faster-whisper-small".into();
+        cfg.voice.endpoint = "https://build-host-1/stt".into();
+        cfg.voice.capture_command = vec!["capture-audio".into(), "--wav".into()];
+        std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+
+        let setup = || Action::Setup {
+            language: Some("en".into()),
+            model: None,
+            kind: "http".into(),
+            endpoint: None,
+            credential: None,
+            model_path: None,
+            final_only: true,
+            yes: false,
+        };
+        run(&cfg, setup(), path.clone()).unwrap();
+        let saved: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.voice.model, "Systran/faster-whisper-small");
+
+        run(&saved, setup(), path.clone()).unwrap();
+        let rerun: Config = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(rerun.voice.model, "Systran/faster-whisper-small");
     }
 
     #[test]
-    fn setup_validates_endpoint_for_every_kind() {
+    fn setup_rejects_invalid_endpoint_for_command_without_writing_config() {
         // HUNT-host-39: `--kind command --endpoint 'not a url'` was saved
         // unvalidated and broke config load after a switch to kind = "http".
-        let mut voice = VoiceConfig {
-            kind: VoiceKind::Command,
-            ..VoiceConfig::default()
-        };
-        let before = voice.endpoint.clone();
-        assert!(set_endpoint(&mut voice, Some("not a url".into())).is_err());
-        assert_eq!(voice.endpoint, before);
-        set_endpoint(&mut voice, Some("https://build-host-1/stt".into())).unwrap();
-        assert_eq!(voice.endpoint, "https://build-host-1/stt");
-        set_endpoint(&mut voice, None).unwrap();
-        assert_eq!(voice.endpoint, "https://build-host-1/stt");
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.voice.kind = VoiceKind::Command;
+        cfg.voice.model = "custom-command-model".into();
+        cfg.voice.command = vec!["transcribe".into(), "{wav}".into()];
+        cfg.voice.capture_command = vec!["capture-audio".into(), "--wav".into()];
+        cfg.voice.endpoint = "https://build-host-1/stt".into();
+        let original = toml::to_string(&cfg).unwrap();
+        std::fs::write(&path, &original).unwrap();
+
+        let result = run(
+            &cfg,
+            Action::Setup {
+                language: Some("en".into()),
+                model: None,
+                kind: "command".into(),
+                endpoint: Some("not a url".into()),
+                credential: None,
+                model_path: None,
+                final_only: true,
+                yes: false,
+            },
+            path.clone(),
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
 
     #[test]
-    fn readiness_channel_message_does_not_claim_voice_is_experimental() {
+    fn readiness_channel_message_is_generic_and_uses_no_invalid_help_command() {
         // HUNT-host-39: Feature::Voice is stable; the gate text said otherwise.
         assert!(
             thegn_core::channel::Feature::Voice.allowed_in(thegn_core::channel::Channel::Stable)
         );
         let cfg = VoiceConfig::default();
         let msg = readiness(&cfg, &facts(false, true, true)).unwrap();
-        assert!(!msg.contains("experimental"), "{msg}");
-        assert!(!msg.contains("THEGN_CHANNEL=dev"), "{msg}");
+        assert_eq!(msg, "voice is not available on the current release channel");
+        assert!(!msg.contains("thegn help"), "{msg}");
     }
 
     #[test]
