@@ -25,6 +25,11 @@ impl OpBudget {
     }
 
     pub(crate) async fn within<F: Future>(&self, fut: F) -> Option<F::Output> {
+        // `timeout(ZERO, fut)` still polls `fut` once: never begin a call the
+        // budget has no time left for (THE-3328).
+        if self.expired() {
+            return None;
+        }
         tokio::time::timeout(self.remaining(), fut).await.ok()
     }
 
@@ -60,6 +65,26 @@ mod tests {
             .await;
 
         assert_eq!(value, Some(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn within_never_polls_the_operation_once_expired() {
+        // THE-3328: `timeout(ZERO, fut)` polls `fut` once before checking the
+        // deadline, so an expired budget could still start (and finish) a call.
+        let budget = OpBudget::start(Duration::from_secs(2));
+        budget.pause(Duration::from_secs(4)).await;
+        assert!(budget.expired());
+        let started = std::cell::Cell::new(false);
+
+        let value = budget
+            .within(async {
+                started.set(true);
+                7
+            })
+            .await;
+
+        assert_eq!(value, None);
+        assert!(!started.get(), "an expired budget must not begin the call");
     }
 
     #[tokio::test(start_paused = true)]
