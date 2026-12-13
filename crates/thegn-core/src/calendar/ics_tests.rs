@@ -822,3 +822,11 @@ fn dtstamp_is_the_fallback_without_last_modified() {
             .timestamp_millis()
     );
 }
+
+#[test]
+fn epoch_last_modified_wins_over_a_nonzero_dtstamp() {
+    let input = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:x\nDTSTART:20261012T090000Z\nDTSTAMP:20261212T120000Z\nLAST-MODIFIED:19700101T000000Z\nEND:VEVENT\nEND:VCALENDAR";
+    let evs = parse_ics(input, "UTC");
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].updated_at_ms, 0);
+}

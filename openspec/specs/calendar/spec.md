@@ -143,6 +143,11 @@ a subscribed iCalendar URL, a CalDAV collection, and an external program.
 
 Sources are read-only: thegn MUST NOT modify a provider's data.
 
+For iCalendar events, `updated_at_ms` MUST use a successfully parsed
+`LAST-MODIFIED` value, including the Unix epoch value of zero, and MUST fall
+back to a successfully parsed `DTSTAMP` only when `LAST-MODIFIED` is absent or
+invalid. If neither timestamp parses, it MUST be zero.
+
 Each account MUST be independent — one account failing MUST NOT discard,
 overwrite, or delay another account's events — and every event MUST carry the
 identity of the account it came from, so events with the same provider-side
