@@ -20,7 +20,8 @@ Two equivalent homes:
   `api = "0.6.0"`, `command = ["…"]`, contributions).
 - A directory: `<config dir>/plugins/<name>/plugin.toml` with the same
   fields. Its `cwd` defaults to that directory, and a relative `cwd` is
-  resolved against that directory.
+  resolved against that directory. It must resolve inside the plugin directory;
+  parent paths and symlinks that leave the directory are refused.
 
 Plugins start with a clean environment: only PATH, HOME, the user, locale,
 time-zone, terminal, and temp-directory variables (plus the Windows system

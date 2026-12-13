@@ -663,6 +663,12 @@ pub fn resolve_launch_in(
     backend: &Backend,
     host: &SandboxHost,
 ) -> Result<PluginLaunch, SpecProblem> {
+    if let Some(problem) = super::loader::directory_cwd_problem(plugin) {
+        return Err(SpecProblem {
+            plugin: plugin.spec.manifest.id.as_str().to_string(),
+            problem: format!("refused: {problem}; plugin not started"),
+        });
+    }
     let env = super::resolve_launch_env(plugin, state_anchor)?;
     let cwd = plugin.effective_cwd();
     if plugin.spec.trusted_native {

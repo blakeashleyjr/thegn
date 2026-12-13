@@ -69,12 +69,51 @@ impl LoadedPlugin {
         if !cwd.is_empty() {
             let cwd = PathBuf::from(cwd);
             return Some(match &self.dir {
-                Some(dir) if cwd.is_relative() => dir.join(cwd),
+                Some(dir) if cwd.is_relative() => absolute_path(dir).join(cwd),
+                Some(dir) => absolute_path(dir).join(cwd),
                 _ => cwd,
             });
         }
-        self.dir.clone()
+        self.dir.as_deref().map(absolute_path)
     }
+}
+
+fn absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    }
+}
+
+/// A directory plugin's relative cwd must stay inside its canonical plugin
+/// directory. This also rejects Windows drive-relative and root-relative forms.
+pub(crate) fn directory_cwd_problem(plugin: &LoadedPlugin) -> Option<String> {
+    let dir = plugin.dir.as_deref()?;
+    let cwd = Path::new(plugin.spec.cwd.trim());
+    if cwd.as_os_str().is_empty() || cwd.is_absolute() {
+        return None;
+    }
+    if cwd.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        )
+    }) {
+        return Some("directory plugin cwd must be relative to its plugin directory".into());
+    }
+    let canonical_dir = match std::fs::canonicalize(dir) {
+        Ok(path) => path,
+        Err(error) => return Some(format!("cannot resolve plugin directory: {error}")),
+    };
+    let candidate = match std::fs::canonicalize(absolute_path(dir).join(cwd)) {
+        Ok(path) => path,
+        Err(error) => return Some(format!("cannot resolve directory plugin cwd: {error}")),
+    };
+    if !candidate.starts_with(&canonical_dir) {
+        return Some("directory plugin cwd resolves outside its plugin directory".into());
+    }
+    None
 }
 
 /// A validation problem `thegn plugin check` reports.
@@ -618,6 +657,9 @@ fn check_spec_fields(p: &LoadedPlugin) -> Vec<SpecProblem> {
             problem,
         })
     };
+    if let Some(problem) = directory_cwd_problem(p) {
+        push(problem);
+    }
     if !(MIN_PLUGIN_ID_BYTES..=MAX_PLUGIN_ID_BYTES).contains(&id.len())
         || !id
             .bytes()

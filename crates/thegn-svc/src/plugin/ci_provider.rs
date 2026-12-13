@@ -190,7 +190,7 @@ fn parse_runs(value: serde_json::Value, limit: usize) -> Result<CiRunList, CiErr
     })
 }
 
-/// Keep at most [`MAX_PLUGIN_WORKFLOWS`] workflow rows that deserialize, fit
+/// Keep at most `MAX_PLUGIN_WORKFLOWS` workflow rows that deserialize, fit
 /// the field cap and carry an id `trigger` would accept; return them with the
 /// number of rows dropped.
 fn parse_workflows(value: serde_json::Value) -> Result<(Vec<CiWorkflow>, usize), CiError> {
@@ -892,10 +892,8 @@ done
 
     /// THE-3329: a non-UTF-8 local worktree used to be sent through
     /// `to_string_lossy`, naming a path that does not exist.
-    #[cfg(unix)]
     #[test]
     fn non_utf8_local_worktree_is_refused_without_a_round_trip() {
-        use std::os::unix::ffi::OsStringExt;
         let temp = tempfile::tempdir().unwrap();
         let marker = temp.path().join("ops");
         let script = format!(
@@ -905,9 +903,11 @@ done
         let rt = runtime();
         let (_fixture, _session, bridge) = live_ci_bridge(&script, Duration::from_secs(3));
         let provider = adapter(bridge, &rt, all_caps());
-        let bad = GitLoc::Local(std::path::PathBuf::from(std::ffi::OsString::from_vec(
-            b"/tmp/\xff/repo".to_vec(),
-        )));
+        let Some(non_utf8_path) = crate::plugin::platform::non_utf8_path_for_test(temp.path())
+        else {
+            return;
+        };
+        let bad = GitLoc::Local(non_utf8_path);
         let refused = |result: Result<(), CiError>| matches!(result, Err(CiError::Unsupported(message)) if message.contains("UTF-8"));
 
         assert!(refused(provider.runs(&bad, None, 5).map(drop)));

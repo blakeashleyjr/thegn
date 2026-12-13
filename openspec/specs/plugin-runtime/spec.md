@@ -16,6 +16,10 @@ gated plugin unless its user-config `[[plugins]]` entry sets
 `trusted_native = true`; a directory plugin's own `plugin.toml` SHALL NOT
 grant that trust.
 
+Directory-plugin relative `cwd` values SHALL
+resolve beneath the canonical plugin directory; drive-relative, root-relative,
+and canonical targets outside that directory SHALL be refused.
+
 #### Scenario: A directory plugin is discovered
 
 - **WHEN** `<config_dir>/plugins/hello/plugin.toml` declares a valid v0.3 spec and the config declares none
@@ -31,6 +35,25 @@ grant that trust.
 - **WHEN** an enabled directory plugin declares a non-surface capability or
   scope and sets `trusted_native = true` only in its `plugin.toml`
 - **THEN** the loader ignores that value and refuses the plugin as untrusted
+
+#### Scenario: A directory plugin cannot escape its directory through cwd
+
+- **WHEN** a directory plugin uses a relative `cwd` that resolves through a
+  parent component or symlink outside its canonical plugin directory
+- **THEN** launch validation refuses the plugin before creating its sandbox
+
+### Requirement: Trusted-native launches preserve the ambient environment
+
+Trusted-native launches SHALL preserve the complete ambient environment,
+including non-UTF-8 names and values, while configured plugin environment
+entries override ambient values.
+
+#### Scenario: Trusted-native environment keeps non-UTF-8 variables
+
+- **WHEN** a trusted-native plugin starts with ambient variables whose names
+  or values are not UTF-8
+- **THEN** those variables reach the child process and configured entries
+  override matching ambient names
 
 ### Requirement: Both plugin modes run without touching the idle loop
 
@@ -121,7 +144,20 @@ Accepted `PaletteAction` contributions SHALL appear as command-palette rows keye
 
 ### Requirement: A plugin can be an issue provider
 
-A resident plugin with an accepted `IssueProvider` contribution SHALL be bridged onto the issue seam: each `IssueBackend` operation is sent as a `provider.call` request (`{"seam":"issues","op":…,"args":…}`) and the plugin's `RpcResponse` is the operation's result, with `unsupported` errors mapping to the seam's optional-op fall-through and unanswered calls timing out at the plugin's `timeout_secs`. Live plugin providers SHALL join every `IssueRouter` composed in the process that owns their resident session, labeled by the contribution's display label. Daemon processes SHALL route only providers enrolled in that daemon process; a UI-owned provider is not implicitly shared across the process boundary. Repo account restrictions SHALL filter plugin providers as well as configured accounts. Daemon reads for an unavailable plugin provider SHALL return bounded `FailedPrecondition`; account-qualified routing SHALL use a routable account key while retaining the contribution label for display. Plugin `issues.update` and `issues.comment` remain refused by the daemon until their write authority is explicitly owned. `CiProvider` and `ForgeProvider` SHALL be accepted wire vocabulary negotiated unsupported until their seams support dynamic selection.
+A resident plugin with an accepted `IssueProvider` contribution SHALL be bridged onto the issue seam: each `IssueBackend` operation is sent as a `provider.call` request (`{"seam":"issues","op":…,"args":…}`) and the plugin's `RpcResponse` is the operation's result, with `unsupported` errors mapping to the seam's optional-op fall-through and unanswered calls timing out at the plugin's `timeout_secs`. Live plugin providers SHALL join every `IssueRouter` composed in the process that owns their resident session, labeled by the contribution's display label. Daemon processes SHALL route only providers enrolled in that daemon process; a UI-owned provider is not implicitly shared across the process boundary. Repo account restrictions SHALL filter plugin providers as well as configured accounts. Daemon reads for an unavailable plugin provider SHALL return bounded `FailedPrecondition`; account-qualified routing SHALL use a routable account key while retaining the contribution label for display. Plugin `issues.update` and `issues.comment` remain refused by the daemon until their write authority is explicitly owned. `CiProvider` SHALL be accepted and adapted to the CI seam, but remain non-selectable by `[ci] provider` until dynamic provider selection is implemented. `ForgeProvider` SHALL remain negotiated unsupported until its seam and selection path are implemented.
+
+Plugin CI adapters SHALL refuse local worktree paths that are not UTF-8 before
+sending a provider call. Workflow rows SHALL be exposed only when their ids
+pass the same selector validation used by trigger, and the adapter SHALL keep
+at most 256 rows from one reply. `CiProvider` remains non-selectable via
+`[ci] provider` until dynamic provider selection is implemented.
+
+#### Scenario: Plugin CI workflows are safe to display and trigger
+
+- **WHEN** a plugin CI provider returns malformed, untriggerable, or more than
+  256 workflow rows
+- **THEN** the adapter drops invalid and excess rows before exposing them
+- **AND** a non-UTF-8 local worktree path is refused before a provider call
 
 #### Scenario: Plugin issues join the panel feed
 

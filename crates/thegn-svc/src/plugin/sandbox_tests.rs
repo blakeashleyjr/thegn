@@ -185,6 +185,51 @@ fn sandbox_exec_profile_limits_paths_exec_and_network() {
 }
 
 #[test]
+fn relative_discovery_root_produces_absolute_directory_plugin_launch_cwd() {
+    let fx = fixture();
+    let current = std::env::current_dir().unwrap();
+    let root = fx._root.path().join("relative-root");
+    let plugin_dir = root.join("plugins/relative-plugin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let manifest = spec("relative-plugin", &["true"], &[]);
+    std::fs::write(plugin_dir.join("plugin.toml"), toml::to_string(&manifest).unwrap()).unwrap();
+    let relative_root = root.strip_prefix(&current).unwrap();
+    let (plugins, problems) = crate::plugin::loader::discover(
+        &thegn_core::config::Config::default(),
+        relative_root,
+    );
+    assert!(problems.is_empty(), "{problems:?}");
+    let launch = resolve_launch_in(
+        &plugins[0],
+        &fx.state,
+        &Backend::Bwrap(PathBuf::from("/bin/true")),
+        &fx.host,
+    )
+    .unwrap();
+    assert_eq!(launch.cwd.as_deref(), Some(plugin_dir.as_path()));
+    assert!(launch.cwd.as_deref().is_some_and(Path::is_absolute));
+}
+
+#[test]
+fn directory_plugin_relative_cwd_cannot_escape_through_parent_components() {
+    let fx = fixture();
+    let plugin_dir = fx._root.path().join("plugins/relative-plugin");
+    let sibling = fx._root.path().join("sibling");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    let mut plugin = loaded(spec("relative-plugin", &["true"], &[]));
+    plugin.dir = Some(plugin_dir.clone());
+    plugin.spec.cwd = "../sibling".into();
+    let result = resolve_launch_in(
+        &plugin,
+        &fx.state,
+        &Backend::Bwrap(PathBuf::from("/bin/true")),
+        &fx.host,
+    );
+    assert!(result.is_err());
+}
+
+#[test]
 fn sandbox_exec_profile_matches_complete_core_writer_goldens() {
     let readable = [PathBuf::from("/tmp/a\"b\\c")];
     let writable = [PathBuf::from("/tmp/write grant")];
