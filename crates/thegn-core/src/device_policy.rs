@@ -582,7 +582,10 @@ mod tests {
         for refusal in refusals {
             let message = refusal.to_string();
             assert!(message.starts_with(REFUSAL_PREFIX), "{message}");
-            assert!(message.contains(verb_label(refusal.verb())), "{message}");
+            assert!(
+                message.contains(verb_label(refusal.verb()).as_str()),
+                "{message}"
+            );
         }
         let open = DeviceRefusal::Capability {
             verb: Verb::OpenSession,
