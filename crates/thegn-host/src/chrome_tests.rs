@@ -6993,3 +6993,38 @@ fn panel_width_word_click_works_on_the_git_full_help_row() {
         Some(PanelHit::Expand)
     );
 }
+
+/// THE-3376: PR route markers are recognized at the URL suffix, even when a
+/// valid repository path itself contains `pull` or a PR number.
+#[test]
+fn forge_repo_from_url_preserves_repository_segments_before_pr_suffix() {
+    assert_eq!(
+        forge_repo_from_url("https://gitlab.com/group/sub/project/-/merge_requests/7").as_deref(),
+        Some("group/sub/project")
+    );
+    assert_eq!(
+        forge_repo_from_url("https://gitlab.com/group/project/-/merge_requests/7").as_deref(),
+        Some("group/project")
+    );
+    assert_eq!(
+        forge_repo_from_url("https://github.com/owner/repo/pull/7").as_deref(),
+        Some("owner/repo")
+    );
+    assert_eq!(
+        forge_repo_from_url("https://github.com/owner/repo/issues/3").as_deref(),
+        Some("owner/repo")
+    );
+    assert_eq!(
+        forge_repo_from_url(
+            "https://gitlab.example/group/sub/pull/42/repo/-/merge_requests/7"
+        )
+        .as_deref(),
+        Some("group/sub/pull/42/repo")
+    );
+    assert_eq!(
+        forge_repo_from_url("https://github.com/acme/pull/pull/7").as_deref(),
+        Some("acme/pull")
+    );
+    assert_eq!(forge_repo_from_url("https://github.com/owner/pull/7"), None);
+    assert_eq!(forge_repo_from_url("not a url"), None);
+}
