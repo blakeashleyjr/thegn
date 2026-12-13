@@ -2453,6 +2453,44 @@ async fn pass_deadline_abandons_a_hung_account_and_still_applies_its_fast_siblin
 }
 
 #[tokio::test(start_paused = true)]
+async fn pass_deadline_reports_the_hung_duplicate_name_account_not_its_finished_twin() {
+    // Names are validated unique only by `thegn config validate`; the runtime
+    // still builds duplicates. The finished account must clear its own pending
+    // entry, not the first entry that shares its name.
+    let active = std::sync::Arc::new(ActiveFetches::default());
+    let router = timed_router(vec![
+        (
+            "x".into(),
+            FetchClass::Network,
+            "hung-provider",
+            std::time::Duration::from_secs(100_000),
+            false,
+            active.clone(),
+        ),
+        (
+            "x".into(),
+            FetchClass::Command,
+            "fast-provider",
+            std::time::Duration::ZERO,
+            false,
+            active,
+        ),
+    ]);
+    let mut got = Vec::new();
+    router
+        .list_events_each_while_bounded(
+            calendar_window(),
+            &BTreeMap::new(),
+            || true,
+            std::time::Duration::from_secs(30),
+            |result| got.push((result.provider, result.result.is_ok())),
+        )
+        .await;
+
+    assert_eq!(got, vec![("fast-provider", true), ("hung-provider", false)]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn pass_deadline_leaves_queued_accounts_unstarted() {
     let active = std::sync::Arc::new(ActiveFetches::default());
     let router = timed_router(
