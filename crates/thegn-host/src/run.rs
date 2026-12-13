@@ -15522,9 +15522,10 @@ async fn event_loop<T: Terminal>(
                         monitor_prefs.reapply_config(&current_config.monitor, &new_cfg.monitor);
                     }
                     // Metrics hook: re-arm the supervisor on a fresh slot. The
-                    // old inbox drops here, so the old supervisor sees
-                    // `consumer_gone` and exits without publishing again (its
-                    // interval sleep wakes on the drop; nothing joins it).
+                    // old inbox drops here, so the old slot is detached from
+                    // the loop. Its supervisor wakes from an interval wait or
+                    // exits after an in-flight collection returns; an
+                    // already-started publish can still finish on that slot.
                     if let Some(metrics_cfg) = reload_outcome.metrics {
                         let (outbox, inbox) = crate::metrics::metrics_slot({
                             let waker = waker.clone();

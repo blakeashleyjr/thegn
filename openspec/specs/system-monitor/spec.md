@@ -212,7 +212,9 @@ surfaces as scraped targets. A failing or timing-out collector marks its
 target unhealthy exactly like a failed scrape and MUST NOT block the event
 loop or delay other targets. Command collectors MUST be definable in the
 global config only: a repo or workspace overlay attempting to define or
-modify one SHALL be rejected with a visible warning.
+modify one SHALL be rejected with a visible warning. Sidebar metric values
+SHALL promote to the next displayed unit when rounding would otherwise reach
+1000 in the current unit (for example, `999_999` SHALL render as `1.0M`).
 
 #### Scenario: A command collector feeds the sidebar
 
@@ -226,6 +228,15 @@ modify one SHALL be rejected with a visible warning.
 - **WHEN** a collector exceeds its timeout
 - **THEN** it is killed, the target shows an error state, and other targets
   refresh on schedule
+
+#### Scenario: Reload stops the replaced supervisor
+
+- **WHEN** config reload replaces the metrics inbox while the old supervisor
+  waits between collections
+- **THEN** the old supervisor wakes and exits without waiting for the rest of
+  the interval
+- **AND** if a collection is already in flight, it exits when that collection
+  returns
 
 #### Scenario: Repo overlay cannot inject a collector
 

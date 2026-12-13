@@ -302,7 +302,12 @@ fn scrape_target(
         .error_for_status()
         .map_err(|e| e.to_string())?;
 
-    let mut limited = response.take(max_bytes as u64 + 1);
+    read_limited_body(response, max_bytes)
+}
+
+/// Read a successful response body while enforcing its configured byte cap.
+fn read_limited_body(reader: impl Read, max_bytes: usize) -> Result<String, String> {
+    let mut limited = reader.take((max_bytes as u64).saturating_add(1));
     let mut bytes = Vec::new();
     limited.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() > max_bytes {
@@ -391,6 +396,13 @@ mod tests {
         drop(inbox);
         assert!(outbox.consumer_gone());
         assert_eq!(outbox.publish(&MetricsState::default()), None);
+    }
+
+    #[test]
+    fn scrape_body_accepts_small_metrics_with_maximum_body_cap() {
+        let body = "sample_metric 1\n";
+        let read = read_limited_body(body.as_bytes(), usize::MAX).expect("body is within cap");
+        assert_eq!(read, body);
     }
 
     #[cfg(unix)]

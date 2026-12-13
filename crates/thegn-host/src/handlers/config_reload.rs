@@ -79,8 +79,8 @@ pub(crate) struct ReloadOutcome {
     /// caller builds a fresh `metrics_slot` (reusing the loop waker) and
     /// replaces its inbox, which drops the old consumer. The old supervisor
     /// sees `consumer_gone` before its next target or publish and exits; it
-    /// may still sleep up to its old `interval_secs` first, but it publishes
-    /// nothing after the swap (no stop flag, no join on the loop).
+    /// wakes from its interval wait immediately, or exits after an in-flight
+    /// collection returns (no stop flag, no join on the loop).
     pub(crate) metrics: Option<MetricsConfig>,
     /// Re-apply the `[monitor]` ladder and per-tab defaults to the loop's
     /// `MonitorPrefs` (`MonitorPrefs::reapply_config`); the next monitor open
