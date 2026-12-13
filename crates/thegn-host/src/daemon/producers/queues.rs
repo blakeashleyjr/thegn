@@ -20,8 +20,10 @@ use crate::handlers::pr_queue::{DriveMode, PrqMsg, drive_blocking};
 /// At most this many repos are driven per PR queue tick.
 pub(crate) const MAX_REPOS_PER_TICK: usize = 16;
 
-/// Where the next tick's repo window starts, so repos past the cap rotate in.
-static REPO_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The last repo root a tick drove. The next tick's window starts strictly
+/// after it in key order, so repos past the cap rotate in and repos leaving
+/// the list do not shift who goes next (THE-3425).
+static REPO_CURSOR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// One PR queue tick: each repo with active queued PR rows (DB), capped at
 /// [`MAX_REPOS_PER_TICK`], driven in [`DriveMode::Daemon`].
@@ -50,12 +52,18 @@ pub(crate) fn tick_pr_queue(ctx: &TickCtx) -> TickOutcome {
         .iter()
         .map(|r| (r.key.as_str(), r.worktree.as_deref().unwrap_or_default()))
         .collect();
-    let (repos, next) = queued_repos(
-        rows.iter()
-            .map(|r| (r.repo_root.as_str(), r.status.as_str())),
-        REPO_CURSOR.load(std::sync::atomic::Ordering::Relaxed),
-    );
-    REPO_CURSOR.store(next, std::sync::atomic::Ordering::Relaxed);
+    let repos = {
+        let mut cursor = REPO_CURSOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let repos = queued_repos(
+            rows.iter()
+                .map(|r| (r.repo_root.as_str(), r.status.as_str())),
+            cursor.as_deref(),
+        );
+        remember_repo_cursor(&mut cursor, &repos);
+        repos
+    };
     if repos.is_empty() {
         return TickOutcome::Skipped("no queued PR rows");
     }
@@ -92,12 +100,12 @@ pub(crate) fn tick_pr_queue(ctx: &TickCtx) -> TickOutcome {
 
 /// The distinct repo roots with at least one row the driver would still
 /// work on (not merged, closed or needs_human), sorted, capped at
-/// [`MAX_REPOS_PER_TICK`] starting at `cursor` (wrapping), plus the cursor for
-/// the next tick so every repo is eventually driven.
+/// `MAX_REPOS_PER_TICK` starting strictly after `after` (the previous tick's
+/// last repo) in key order and wrapping, so every repo is eventually driven.
 fn queued_repos<'a>(
     rows: impl IntoIterator<Item = (&'a str, &'a str)>,
-    cursor: usize,
-) -> (Vec<PathBuf>, usize) {
+    after: Option<&str>,
+) -> Vec<PathBuf> {
     let set: BTreeSet<&str> = rows
         .into_iter()
         .filter(|(root, status)| {
@@ -107,16 +115,20 @@ fn queued_repos<'a>(
         .collect();
     let all: Vec<&str> = set.into_iter().collect();
     if all.is_empty() {
-        return (Vec::new(), 0);
+        return Vec::new();
     }
-    let start = cursor % all.len();
-    let take = MAX_REPOS_PER_TICK.min(all.len());
-    (
-        (0..take)
-            .map(|i| PathBuf::from(all[(start + i) % all.len()]))
-            .collect(),
-        (start + take) % all.len(),
-    )
+    let start = after.map_or(0, |after| {
+        all.iter().position(|root| *root > after).unwrap_or(0)
+    });
+    (0..MAX_REPOS_PER_TICK.min(all.len()))
+        .map(|i| PathBuf::from(all[(start + i) % all.len()]))
+        .collect()
+}
+
+fn remember_repo_cursor(cursor: &mut Option<String>, repos: &[PathBuf]) {
+    if let Some(last) = repos.last() {
+        *cursor = Some(last.to_string_lossy().into_owned());
+    }
 }
 
 /// The automation pause flag, fail-closed: a DB that cannot be opened or read
@@ -139,6 +151,29 @@ fn automation_paused() -> bool {
 mod tests {
     use super::*;
     use thegn_core::config::Config;
+
+    fn legacy_queued_repos<'a>(
+        rows: impl IntoIterator<Item = (&'a str, &'a str)>,
+        cursor: usize,
+    ) -> (Vec<PathBuf>, usize) {
+        let set: BTreeSet<&str> = rows
+            .into_iter()
+            .filter(|(root, status)| {
+                !root.trim().is_empty() && !matches!(*status, "merged" | "closed" | "needs_human")
+            })
+            .map(|(root, _)| root)
+            .collect();
+        let all: Vec<&str> = set.into_iter().collect();
+        if all.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let start = cursor % all.len();
+        let take = MAX_REPOS_PER_TICK.min(all.len());
+        let repos = (0..take)
+            .map(|i| PathBuf::from(all[(start + i) % all.len()]))
+            .collect();
+        (repos, (start + take) % all.len())
+    }
 
     #[test]
     fn pr_queue_tick_respects_automation_pause_fail_closed() {
@@ -163,22 +198,76 @@ mod tests {
             ("", "watching"),
         ];
         assert_eq!(
-            queued_repos(rows, 0).0,
+            queued_repos(rows, None),
             vec![PathBuf::from("/r/a"), PathBuf::from("/r/b")]
         );
 
         let many: Vec<String> = (0..40).map(|i| format!("/r/{i:02}")).collect();
-        let (picked, next) = queued_repos(many.iter().map(|r| (r.as_str(), "watching")), 0);
+        let picked = queued_repos(many.iter().map(|r| (r.as_str(), "watching")), None);
         assert_eq!(picked.len(), MAX_REPOS_PER_TICK);
         assert_eq!(picked[0], PathBuf::from("/r/00"));
-        assert_eq!(next, 16);
+        assert_eq!(picked.last(), Some(&PathBuf::from("/r/15")));
 
-        let (picked, _) = queued_repos(many.iter().map(|r| (r.as_str(), "watching")), next);
+        let picked = queued_repos(many.iter().map(|r| (r.as_str(), "watching")), Some("/r/15"));
         assert_eq!(picked[0], PathBuf::from("/r/16"));
 
-        let (picked, _) = queued_repos(many.iter().map(|r| (r.as_str(), "watching")), 32);
+        let picked = queued_repos(many.iter().map(|r| (r.as_str(), "watching")), Some("/r/31"));
         assert!(picked.contains(&PathBuf::from("/r/39")));
         assert!(picked.contains(&PathBuf::from("/r/00")));
+    }
+
+    /// THE-3425: repos ahead of the cursor leaving the queue must not push
+    /// back the ones still waiting for their turn.
+    #[test]
+    fn pr_queue_rotation_resumes_after_the_last_repo_when_earlier_repos_leave() {
+        let many: Vec<String> = (0..40).map(|i| format!("/r/{i:02}")).collect();
+        let first = queued_repos(many.iter().map(|r| (r.as_str(), "watching")), None);
+        let after = first.last().unwrap().to_string_lossy().into_owned();
+        let second = queued_repos(many.iter().map(|r| (r.as_str(), "watching")), Some(&after));
+        assert_eq!(second.last(), Some(&PathBuf::from("/r/31")));
+        // Ten repos before the cursor finish: 30 remain.
+        let shrunk = &many[10..];
+        let (legacy_third, _) =
+            legacy_queued_repos(shrunk.iter().map(|r| (r.as_str(), "watching")), 32);
+        assert_eq!(legacy_third[0], PathBuf::from("/r/12"));
+        let third = queued_repos(
+            shrunk.iter().map(|r| (r.as_str(), "watching")),
+            Some("/r/31"),
+        );
+        let expected: Vec<PathBuf> = (32..40)
+            .chain(10..18)
+            .map(|i| PathBuf::from(format!("/r/{i:02}")))
+            .collect();
+        assert_ne!(
+            legacy_third, expected,
+            "the original index selector regresses"
+        );
+        assert_eq!(third, expected);
+        // A cursor that left the list resumes at its successor; one past
+        // every key wraps to the start.
+        let gap = ["/r/a", "/r/c"].map(|r| (r, "watching"));
+        assert_eq!(queued_repos(gap, Some("/r/b"))[0], PathBuf::from("/r/c"));
+        assert_eq!(queued_repos(gap, Some("/r/z"))[0], PathBuf::from("/r/a"));
+    }
+
+    #[test]
+    fn queue_cursor_survives_an_empty_tick() {
+        let many: Vec<String> = (0..40).map(|i| format!("/r/{i:02}")).collect();
+        let mut cursor = None;
+        let first = queued_repos(
+            many.iter().map(|r| (r.as_str(), "watching")),
+            cursor.as_deref(),
+        );
+        remember_repo_cursor(&mut cursor, &first);
+        let before_empty_tick = cursor.clone();
+        let empty = queued_repos([("/r/00", "merged")], cursor.as_deref());
+        remember_repo_cursor(&mut cursor, &empty);
+        assert_eq!(cursor, before_empty_tick);
+        let next = queued_repos(
+            many.iter().map(|r| (r.as_str(), "watching")),
+            cursor.as_deref(),
+        );
+        assert_eq!(next[0], PathBuf::from("/r/16"));
     }
 
     #[test]
