@@ -101,6 +101,14 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
         CommandIntent::StateReadOnly
     );
     case!(Command::Mcp { .. }, ["mcp", "list"]);
+    assert_eq!(
+        classify(parse(&["mcp", "serve", "--scopes", "read"]).command.as_ref()),
+        CommandIntent::StateReadOnly
+    );
+    assert_eq!(
+        classify(parse(&["mcp", "serve", "--scopes", "read,write"]).command.as_ref()),
+        CommandIntent::Configured
+    );
     case!(Command::Agent { .. }, ["agent", "list"]);
     case!(Command::Skills { .. }, ["skills", "list"]);
     case!(Command::Plugin { .. }, ["plugin", "list"]);

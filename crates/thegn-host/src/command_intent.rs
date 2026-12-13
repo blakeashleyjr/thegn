@@ -49,6 +49,18 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
             action: cmd::wt::Action::List(_),
         }
         | Command::List { .. } => StateReadOnly,
+        // MCP state writes are sent through the daemon and authorized by the
+        // resolved capability scope. The stdio server itself only reads host
+        // configuration and the local worktree cache.
+        Command::Mcp {
+            action: cmd::mcp::Action::Serve {
+                scopes: Some(scopes),
+                ..
+            },
+        } if mcp_flag_is_read_only(scopes) => StateReadOnly,
+        Command::Mcp {
+            action: cmd::mcp::Action::Serve { .. },
+        } => Configured,
         Command::Instance { action } => Static(StaticIntent::Instance(action)),
         Command::Completions { shell, static_ } => Static(StaticIntent::Completions {
             shell,
@@ -156,6 +168,21 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
         | Command::SpriteExec { .. }
         | Command::VercelExec { .. } => Configured,
     }
+}
+
+fn mcp_flag_is_read_only(scopes: &[String]) -> bool {
+    use thegn_core::control::{Scope, ScopeSet};
+
+    let parsed = ScopeSet::parse(&scopes.join(","));
+    ![
+        Scope::Write,
+        Scope::Git,
+        Scope::MergeAdd,
+        Scope::Exec,
+        Scope::Admin,
+    ]
+    .into_iter()
+    .any(|scope| parsed.contains(scope))
 }
 
 pub(crate) fn dispatch_static(

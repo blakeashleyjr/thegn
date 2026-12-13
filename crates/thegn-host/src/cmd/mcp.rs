@@ -847,7 +847,7 @@ async fn fetch_state(
         thegn_core::identity::validate_path_identity_name(agent.trim(), "agent name", false)
             .map_err(|error| error.to_string())?;
     }
-    let client = super::session::connect(cfg).await;
+    let client = super::session::connect_read_only(cfg).await;
     match cap {
         "fleet.list" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
@@ -1652,7 +1652,9 @@ fn open_spec_from_args(args: &serde_json::Value) -> Result<thegn_svc::control::O
 /// the control API's `WorktreeInfo`.
 fn db_worktrees() -> Result<Vec<serde_json::Value>, String> {
     use thegn_core::store::WorkspaceStore;
-    let db = thegn_core::db::Db::open().map_err(|e| e.to_string())?;
+    let Some(db) = thegn_core::db::Db::open_read_only_current().map_err(|e| e.to_string())? else {
+        return Ok(Vec::new());
+    };
     let rows = db.worktrees().map_err(|e| e.to_string())?;
     Ok(rows
         .into_iter()
