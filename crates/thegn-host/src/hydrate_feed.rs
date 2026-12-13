@@ -126,66 +126,71 @@ pub(crate) fn populate_notifications(
     // Scope BEFORE capping: with the cap applied first, a noisy sibling repo
     // (50+ rows in the window) pushed this repo's rows out entirely — the
     // ⚑/✉ chips read 0 while the ✋ chip and the sidebar badge still counted.
-    if let Ok(mut notifications) = db.get_inbox_notifications(FETCH_CAP) {
-        use thegn_core::notification::Priority;
-        if !crate::panel::scope::system_all() {
-            let repo_paths = crate::hydrate::repo_worktree_paths(db, repo_root);
-            // The scope rule (and why it is fail-open) lives in
-            // `thegn_core::notification_scope`; "clear all" projects the same
-            // function, so the two cannot drift apart again (THE-68).
-            let all_known: std::collections::HashSet<String> = db
-                .worktrees()
-                .map(|wts| {
-                    thegn_core::notification_scope::registry_known_paths(
-                        wts.iter()
-                            .map(|w| (w.worktree.as_str(), w.repo_root.as_str())),
+    match db.get_inbox_notifications(FETCH_CAP) {
+        Ok(mut notifications) => {
+            use thegn_core::notification::Priority;
+            if !crate::panel::scope::system_all() {
+                let repo_paths = crate::hydrate::repo_worktree_paths(db, repo_root);
+                // The scope rule (and why it is fail-open) lives in
+                // `thegn_core::notification_scope`; "clear all" projects the same
+                // function, so the two cannot drift apart again (THE-68).
+                let all_known: std::collections::HashSet<String> = db
+                    .worktrees()
+                    .map(|wts| {
+                        thegn_core::notification_scope::registry_known_paths(
+                            wts.iter()
+                                .map(|w| (w.worktree.as_str(), w.repo_root.as_str())),
+                        )
+                    })
+                    .unwrap_or_default();
+                notifications.retain(|n| {
+                    thegn_core::notification_scope::shows_in_repo_inbox(
+                        &n.worktree_path,
+                        &repo_paths,
+                        &all_known,
                     )
-                })
-                .unwrap_or_default();
-            notifications.retain(|n| {
-                thegn_core::notification_scope::shows_in_repo_inbox(
-                    &n.worktree_path,
-                    &repo_paths,
-                    &all_known,
-                )
-            });
-        }
-        // Counts are over the whole scoped set; only the list is capped.
-        let unread = notifications.iter().filter(|n| !n.read);
-        let (mut alert, mut counted) = (0usize, 0usize);
-        for n in unread {
-            match app_cfg.notifications.priority_of(n.kind) {
-                Priority::Alert => {
-                    alert += 1;
-                    counted += 1;
-                }
-                Priority::Notice => counted += 1,
-                Priority::Info => {}
+                });
             }
+            // Counts are over the whole scoped set; only the list is capped.
+            let unread = notifications.iter().filter(|n| !n.read);
+            let (mut alert, mut counted) = (0usize, 0usize);
+            for n in unread {
+                match app_cfg.notifications.priority_of(n.kind) {
+                    Priority::Alert => {
+                        alert += 1;
+                        counted += 1;
+                    }
+                    Priority::Notice => counted += 1,
+                    Priority::Info => {}
+                }
+            }
+            panel.alert_notifications = alert;
+            panel.unread_notifications = counted;
+            panel.notification_priority = thegn_core::notification::NotificationKind::ALL
+                .iter()
+                .map(|k| (k.as_str(), app_cfg.notifications.priority_of(*k)))
+                .collect();
+            let (notifications, hidden_read) = cap_inbox(notifications, INBOX_READ_ROWS);
+            panel.notifications_hidden_read = hidden_read;
+            panel.approval_descriptions = notifications
+                .iter()
+                .filter(|n| crate::panel::sections::notifications::is_approval(n))
+                .filter_map(|n| {
+                    let (issue, stage, sha) =
+                        thegn_core::approval_request::parse_source_ref(&n.source_ref)?;
+                    let text = crate::daemon::approval_effects::describe(db, &issue, &stage, &sha);
+                    let text = thegn_core::pipeline_report::display_clip(
+                        &thegn_core::pipeline_report::display_cell(&text),
+                        160,
+                    );
+                    Some((n.source_ref.clone(), text))
+                })
+                .collect();
+            panel.notifications = notifications;
         }
-        panel.alert_notifications = alert;
-        panel.unread_notifications = counted;
-        panel.notification_priority = thegn_core::notification::NotificationKind::ALL
-            .iter()
-            .map(|k| (k.as_str(), app_cfg.notifications.priority_of(*k)))
-            .collect();
-        let (notifications, hidden_read) = cap_inbox(notifications, INBOX_READ_ROWS);
-        panel.notifications_hidden_read = hidden_read;
-        panel.approval_descriptions = notifications
-            .iter()
-            .filter(|n| crate::panel::sections::notifications::is_approval(n))
-            .filter_map(|n| {
-                let (issue, stage, sha) =
-                    thegn_core::approval_request::parse_source_ref(&n.source_ref)?;
-                let text = crate::daemon::approval_effects::describe(db, &issue, &stage, &sha);
-                let text = thegn_core::pipeline_report::display_clip(
-                    &thegn_core::pipeline_report::display_cell(&text),
-                    160,
-                );
-                Some((n.source_ref.clone(), text))
-            })
-            .collect();
-        panel.notifications = notifications;
+        Err(error) => {
+            tracing::warn!(%error, "notification inbox query failed during hydration");
+        }
     }
 }
 

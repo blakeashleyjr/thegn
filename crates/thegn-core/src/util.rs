@@ -202,7 +202,10 @@ pub fn meta_identity(meta: &std::fs::Metadata) -> (u64, i64) {
 ///
 /// Canonical paths are not enough: a bind mount resolves to a different
 /// canonical path for the same inode, so identity has to come from the
-/// filesystem. Unix uses `(st_dev, st_ino)`; elsewhere the canonical path is
+/// filesystem. Unix uses `(st_dev, st_ino)`; Windows uses the volume serial
+/// number and full 128-bit file ID from `GetFileInformationByHandleEx`, so a file
+/// replaced in place (for example a state DB restored from backup) gets a new
+/// identity. Elsewhere, or when the handle query fails, the canonical path is
 /// the best available approximation.
 pub fn file_identity(path: &std::path::Path) -> Option<String> {
     #[cfg(unix)]
@@ -213,12 +216,72 @@ pub fn file_identity(path: &std::path::Path) -> Option<String> {
     }
     #[cfg(not(unix))]
     {
+        #[cfg(windows)]
+        if let Some(identity) = windows_file_identity(path) {
+            return Some(identity);
+        }
         Some(
             std::fs::canonicalize(path)
                 .ok()?
                 .to_string_lossy()
                 .into_owned(),
         )
+    }
+}
+
+/// Volume serial number plus full file ID of `path` (file or directory).
+#[cfg(windows)]
+fn windows_file_identity(path: &std::path::Path) -> Option<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FILE_FLAG_BACKUP_SEMANTICS, FileIdInfo, GetFileInformationByHandleEx,
+    };
+    // Metadata-only access (no read/write rights) with backup semantics so
+    // directories open too; std's default share mode never blocks others.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut info = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+    // SAFETY: `file` owns a live kernel handle and `info` is valid output
+    // storage for the fixed-size Win32 structure.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return None;
+    }
+    // SAFETY: the call above initialized all fields on success.
+    let info = unsafe { info.assume_init() };
+    Some(format!(
+        "{:x}:{:02x?}",
+        info.VolumeSerialNumber, info.FileId.Identifier
+    ))
+}
+
+/// Return a filesystem identity suitable for memoizing schema verification.
+/// A path-only fallback is useful to callers that group filesystem paths, but
+/// cannot prove that a database was not replaced in place.
+pub(crate) fn file_identity_for_memo(path: &std::path::Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        file_identity(path)
+    }
+    #[cfg(windows)]
+    {
+        windows_file_identity(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -2292,6 +2355,26 @@ mod tests {
         // their ids.
         let utf8 = Path::new("/w/x/main");
         assert_eq!(path_short_hash(utf8, 12), short_hash("/w/x/main", 12));
+    }
+
+    #[test]
+    fn file_identity_changes_when_a_file_is_replaced_in_place() {
+        // THE-3367: the DB open memo keys verification on this identity, so a
+        // state DB restored from backup over the live path must not keep the
+        // old identity (it did on Windows when identity was path-only).
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("state.db");
+        let backup = dir.path().join("backup.db");
+        std::fs::write(&live, b"live").unwrap();
+        std::fs::write(&backup, b"backup").unwrap();
+        let before = file_identity(&live).unwrap();
+        assert_eq!(file_identity(&live).as_deref(), Some(before.as_str()));
+        std::fs::rename(&backup, &live).unwrap();
+        let after = file_identity(&live).unwrap();
+        assert_ne!(before, after, "a replaced file needs a fresh identity");
+        // Directories still have an identity (callers key directories too).
+        assert!(file_identity(dir.path()).is_some());
+        assert!(file_identity(&dir.path().join("absent")).is_none());
     }
 
     #[test]
