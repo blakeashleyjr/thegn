@@ -16,6 +16,11 @@ gated plugin unless its user-config `[[plugins]]` entry sets
 `trusted_native = true`; a directory plugin's own `plugin.toml` SHALL NOT
 grant that trust.
 
+If any enabled plugin fails set validation during startup or config reload, no
+plugin in that set SHALL start. The status line SHALL show a bounded,
+source-free summary naming the first failed plugin manifest and direct the
+user to `thegn plugin check` for details.
+
 #### Scenario: A directory plugin is discovered
 
 - **WHEN** `<config_dir>/plugins/hello/plugin.toml` declares a valid v0.3 spec and the config declares none
@@ -31,6 +36,13 @@ grant that trust.
 - **WHEN** an enabled directory plugin declares a non-surface capability or
   scope and sets `trusted_native = true` only in its `plugin.toml`
 - **THEN** the loader ignores that value and refuses the plugin as untrusted
+
+#### Scenario: A malformed manifest is refused without showing its source
+
+- **WHEN** an enabled plugin directory contains a malformed `plugin.toml`
+- **THEN** startup and config reload keep the set from starting and show a
+  bounded status summary naming that manifest and directing the user to
+  `thegn plugin check`, without displaying manifest source text
 
 ### Requirement: Both plugin modes run without touching the idle loop
 
@@ -51,6 +63,13 @@ Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON
 - **WHEN** a resident restart worker cannot start and its retry is waiting for backoff
 - **AND** the plugin is disabled or its host generation shuts down
 - **THEN** the retry timer is canceled and cannot enqueue a restart for that plugin
+
+#### Scenario: A no-interval initial run retries after worker start failure
+
+- **WHEN** a one-shot plugin has no interval contribution and its initial-run
+  worker cannot start
+- **THEN** the initial run remains pending and the scheduler retries starting
+  it until the worker starts, the plugin is disabled, or the host shuts down
 
 ### Requirement: Verbs apply to the negotiated model
 
