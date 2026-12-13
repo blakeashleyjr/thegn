@@ -345,14 +345,28 @@ impl TestPanelState {
     /// targets), so the moment a run reports actual tests the target stand-ins
     /// drop out and only real per-test rows remain.
     pub fn merge_results(&mut self, incoming: &[TestNode]) {
+        // Unknown rows emitted by Dart for a hidden successful loader are
+        // retirement markers: a prior failed load for the same suite must go.
+        for n in incoming.iter().filter(|n| {
+            n.kind == TestNodeKind::Test && n.state == TestState::Unknown
+        }) {
+            self.by_id.remove(&n.id);
+        }
         let real: Vec<&TestNode> = incoming
             .iter()
-            .filter(|n| n.kind == TestNodeKind::Test && !n.placeholder)
+            .filter(|n| {
+                n.kind == TestNodeKind::Test && !n.placeholder && n.state != TestState::Unknown
+            })
             .collect();
         if !real.is_empty() {
             self.by_id.retain(|_, n| !n.placeholder);
         }
         for n in real {
+            // Parser fixes can change ids while old worktree caches still hold
+            // the previous spelling. Retire only the known legacy forms:
+            // text marker prefixes, JUnit class-only ids, and TAP hash tails.
+            self.by_id
+                .retain(|id, _| !legacy_cached_id_matches(id, &n.id));
             self.by_id.insert(n.id.clone(), n.clone());
         }
         self.discovered = true;
@@ -444,6 +458,14 @@ impl TestPanelState {
         self.stale = true;
         self.summary.stale = true;
     }
+}
+
+fn legacy_cached_id_matches(cached: &str, current: &str) -> bool {
+    cached.strip_prefix("FAIL ") == Some(current)
+        || cached.strip_prefix("PASS ") == Some(current)
+        || current
+            .strip_prefix(cached)
+            .is_some_and(|suffix| suffix.starts_with("::") || suffix.starts_with(" #"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -826,6 +848,27 @@ mod tests {
         st.merge_results(&passed);
         assert_eq!(st.summary.failed, 0);
         assert_eq!(st.summary.passed, 1);
+    }
+
+    #[test]
+    fn corrected_result_ids_retire_legacy_cached_failures() {
+        let mut state = TestPanelState::default();
+        state.apply_cache(TestCache {
+            nodes: vec![
+                test_node("FAIL src/sum.test.js", TestState::Fail, None, None),
+                test_node("tests.test_calc", TestState::Fail, None, None),
+                test_node("handles issue", TestState::Fail, None, None),
+            ],
+            ..TestCache::default()
+        });
+        state.merge_results(&[
+            test_node("src/sum.test.js", TestState::Pass, None, None),
+            test_node("tests.test_calc::test_adds", TestState::Pass, None, None),
+            test_node("handles issue #42", TestState::Pass, None, None),
+        ]);
+        assert_eq!(state.summary.failed, 0);
+        assert_eq!(state.summary.passed, 3);
+        assert_eq!(test_nodes(&state.nodes).len(), 3);
     }
 
     #[test]

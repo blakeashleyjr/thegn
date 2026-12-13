@@ -302,11 +302,10 @@ mod tests {
         assert_eq!(nodes[0].id, "tests.test_calc::test_adds");
     }
 
-    #[cfg(unix)]
     #[test]
     fn recursive_glob_does_not_follow_a_directory_symlink_loop() {
-        let dir = std::env::temp_dir().join(format!("tg-report-loop-{}", std::process::id()));
-        let reports = dir.join("build/test-results");
+        let dir = tempfile::tempdir().unwrap();
+        let reports = dir.path().join("build/test-results");
         std::fs::create_dir_all(&reports).unwrap();
         std::fs::write(
             reports.join("TEST-a.xml"),
@@ -314,14 +313,15 @@ mod tests {
         )
         .unwrap();
         // A symlink back to an ancestor: following it recursed without end.
-        std::os::unix::fs::symlink(&dir, reports.join("loop")).unwrap();
-        let nodes = parse_glob(&dir, "build/test-results/**/*.xml");
+        if thegn_core::fsperm::create_symlink(dir.path(), &reports.join("loop"), true).is_err() {
+            return;
+        }
+        let nodes = parse_glob(dir.path(), "build/test-results/**/*.xml");
         let tests: Vec<_> = nodes
             .iter()
             .filter(|n| n.kind == TestNodeKind::Test)
             .collect();
         assert_eq!(tests.len(), 1);
-        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
     }
 
     #[test]
