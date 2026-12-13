@@ -109,6 +109,16 @@ When repositories exist under the configured root directories, the native create
 - **AND** selecting the row uses the existing manual input flow, including its
   create-project confirmation
 
+#### Scenario: Reload projects directory while the picker is open
+
+- **WHEN** the configured projects directory changes while the fuzzy workspace
+  picker is open
+- **THEN** a selected create offer remains selected while its destination is
+  recomputed
+- **AND** submitting during that refresh does not open a different repository
+- **AND** after the replacement offer arrives, selecting it uses the new
+  projects directory
+
 #### Scenario: Tab carries the active picker text
 
 - **WHEN** the user switches between fuzzy and manual picker modes with Tab

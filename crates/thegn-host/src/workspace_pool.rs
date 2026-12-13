@@ -12,7 +12,7 @@
 //! header collapses to "—". So the pool is **bounded** by
 //! `[session].resident_pool_limit`, evicting the least-recently-used parked
 //! workspace once the cap is exceeded — the same bounded-pool shape as
-//! [`crate::drawer_state::DrawerPool`].
+//! `crate::drawer_state::DrawerPool`.
 //!
 //! Eviction (and the `limit = 0` reap-on-switch) drops each evicted pane
 //! through `Panes::detach_pane`, **not** a
@@ -26,7 +26,7 @@ use std::collections::VecDeque;
 
 use crate::panes::Panes;
 
-/// A workspace parked in the [`WorkspacePool`]: just the center pane trees and
+/// A workspace parked in the `WorkspacePool`: just the center pane trees and
 /// the active group index. Its `PtyPane`s stay live in `Panes` (we never reap on
 /// a switch), so restoring it reattaches the still-running processes by id. The
 /// drawer rides the shared (dir-keyed) `DrawerPool`, so it isn't parked here.
@@ -50,7 +50,7 @@ impl ResidentWorkspace {
     /// unchanged — a workspace whose only group is a terminal has nothing better
     /// to offer, and clamping it to 0 would be the same index anyway.
     ///
-    /// See [`WorkspacePool::stash`] for why a terminal is never a valid landing.
+    /// See `WorkspacePool::stash` for why a terminal is never a valid landing.
     fn landing_index(&self) -> usize {
         let is_worktree =
             |g: &crate::session::WorktreeGroup| g.kind != crate::session::GroupKind::Terminal;
@@ -103,7 +103,7 @@ pub(crate) struct WorkspacePool {
     parked: VecDeque<(String, ResidentWorkspace)>,
     /// Cap on parked entries. `None` (the `Default`) = unbounded — the safe
     /// pre-feature behavior, so an unconfigured pool never reaps unexpectedly;
-    /// the loop calls [`set_limit`](Self::set_limit) from config at startup and
+    /// the loop calls `set_limit` from config at startup and
     /// on live reload.
     limit: Option<usize>,
 }
@@ -129,7 +129,7 @@ impl WorkspacePool {
         self.parked.iter().flat_map(|(_, rw)| rw.worktrees.iter())
     }
 
-    /// Like [`resident_groups`](Self::resident_groups) but keeps the repo key
+    /// Like `resident_groups` but keeps the repo key
     /// each group is parked under, for the CPU/memory attribution index.
     pub(crate) fn parked_groups(
         &self,
@@ -146,11 +146,32 @@ impl WorkspacePool {
     /// (the active session does the same in `remove_workspace_in_memory`):
     /// once their group is gone they are absent from `parked_pane_ids`, so an
     /// in-process PTY left behind would keep its fd, reader thread and child
-    /// alive until quit. Daemon sessions are detached here and killed by the
-    /// caller through the returned session ids.
+    /// alive until quit. Daemon sessions are dropped with kill-on-drop, and
+    /// cached or current daemon session ids are returned for relay cleanup.
     pub(crate) fn retain_groups_for_removed_workspace(
         &mut self,
         slug: &str,
+        panes: &mut Panes,
+    ) -> Vec<String> {
+        self.prune_groups(slug, None, panes)
+    }
+
+    /// Prune only successfully removed worktrees from parked workspaces.
+    /// Destructive workspace deletion is asynchronous, so failed or pending
+    /// paths must retain their live panes and group snapshots.
+    pub(crate) fn retain_removed_workspace_paths(
+        &mut self,
+        slug: &str,
+        paths: &[String],
+        panes: &mut Panes,
+    ) -> Vec<String> {
+        self.prune_groups(slug, Some(paths), panes)
+    }
+
+    fn prune_groups(
+        &mut self,
+        slug: &str,
+        paths: Option<&[String]>,
         panes: &mut Panes,
     ) -> Vec<String> {
         let prefix = format!("{slug}/");
@@ -160,14 +181,16 @@ impl WorkspacePool {
             let active_name = rw.worktrees.get(rw.active).map(|group| group.name.clone());
             rw.worktrees.retain(|group| {
                 let keep = group.kind == crate::session::GroupKind::Terminal
-                    || !group.name.starts_with(&prefix);
+                    || !group.name.starts_with(&prefix)
+                    || paths.is_some_and(|paths| !paths.iter().any(|path| path == &group.path));
                 if !keep {
-                    orphaned_sids.extend(group.tabs.iter().flat_map(|tab| {
+                    let cached_ids = group.tabs.iter().flat_map(|tab| {
                         tab.pane_sessions
                             .values()
                             .filter(|provider| provider.provider == "daemon")
                             .map(|provider| provider.session.clone())
-                    }));
+                    });
+                    orphaned_sids.extend(cached_ids);
                     orphaned_panes.extend(group.tabs.iter().flat_map(|tab| tab.center.pane_ids()));
                 }
                 keep
@@ -180,9 +203,17 @@ impl WorkspacePool {
             rw.active = rw.landing_index();
         }
         for id in orphaned_panes {
-            panes.detach_pane(id);
+            if let Some(pane) = panes.table.remove(&id)
+                && let Some(session) = pane.provider_session()
+                && session.provider == "daemon"
+            {
+                orphaned_sids.push(session.session);
+            }
+            panes.forget_pane_metadata(id);
         }
         self.parked.retain(|(_, rw)| !rw.worktrees.is_empty());
+        orphaned_sids.sort_unstable();
+        orphaned_sids.dedup();
         orphaned_sids
     }
 
@@ -314,7 +345,7 @@ impl WorkspacePool {
     /// detaches the workspace's panes immediately (no pooling); an unset limit
     /// (`None`) keeps every entry (unbounded); otherwise the least-recently
     /// parked entries beyond the limit are evicted and their panes dropped from
-    /// the table via [`Panes::detach_pane`] (daemon sessions survive; in-process
+    /// the table via `Panes::detach_pane` (daemon sessions survive; in-process
     /// PTYs die). Re-parking an already-present key replaces it in place (its
     /// live panes are the same ids, so they are not dropped).
     pub(crate) fn stash(&mut self, repo: String, mut rw: ResidentWorkspace, panes: &mut Panes) {
@@ -376,7 +407,7 @@ pub(crate) fn remap_cold_workspace_ids(session: &mut crate::session::Session, pa
 }
 
 /// Move ONE group's persisted pane ids onto a fresh disjoint range (the
-/// per-group body of [`remap_cold_workspace_ids`], shared with the cold
+/// per-group body of `remap_cold_workspace_ids`, shared with the cold
 /// terminal restore in `handlers::sidebar_activate`).
 ///
 /// All four id-keyed side maps travel with the tree. That is the whole point:
@@ -515,6 +546,71 @@ mod tests {
         );
         assert!(p.table.contains_key(&41));
         assert_eq!(pool.parked_pane_ids(), [41]);
+    }
+
+    #[test]
+    fn removed_workspace_kills_live_daemon_pane_without_cached_session_id() {
+        let mut pool = WorkspacePool::default();
+        let mut p = panes();
+        let live_id = p.insert_test_daemon_pane("announced-session".into());
+        p.spawn_times.insert(live_id, std::time::Instant::now());
+        let mut removed = group("lib/home", GroupKind::Home, live_id);
+        removed.path = "/repo/lib".into();
+        let mut cached = group("lib/other", GroupKind::Branch, 99);
+        cached.path = "/repo/lib".into();
+        cached.tabs[0].pane_sessions.insert(
+            99,
+            crate::session::ProviderSession {
+                provider: "daemon".into(),
+                id: "build-host-1".into(),
+                session: "cached-only-session".into(),
+            },
+        );
+        pool.stash(
+            "repo".into(),
+            ResidentWorkspace {
+                worktrees: vec![removed, cached],
+                active: 0,
+            },
+            &mut p,
+        );
+
+        let orphaned_sids = pool.retain_groups_for_removed_workspace("lib", &mut p);
+
+        assert_eq!(orphaned_sids, ["announced-session", "cached-only-session"]);
+        assert!(!p.table.contains_key(&live_id));
+        assert!(!p.spawn_times.contains_key(&live_id));
+    }
+
+    #[test]
+    fn successful_paths_prune_without_dropping_failed_workspace_groups() {
+        let mut pool = WorkspacePool::default();
+        let mut p = panes();
+        p.insert_test_pane(40);
+        p.insert_test_pane(41);
+        let mut removed = group("lib/removed", GroupKind::Home, 40);
+        removed.path = "/repo/removed".into();
+        let mut refused = group("lib/refused", GroupKind::Branch, 41);
+        refused.path = "/repo/refused".into();
+        pool.stash(
+            "repo".into(),
+            ResidentWorkspace {
+                worktrees: vec![removed, refused],
+                active: 0,
+            },
+            &mut p,
+        );
+
+        pool.retain_removed_workspace_paths(
+            "lib",
+            &["/repo/removed".into()],
+            &mut p,
+        );
+
+        let groups: Vec<_> = pool.resident_groups().map(|group| group.name.as_str()).collect();
+        assert_eq!(groups, ["lib/refused"]);
+        assert!(!p.table.contains_key(&40));
+        assert!(p.table.contains_key(&41));
     }
 
     #[test]
