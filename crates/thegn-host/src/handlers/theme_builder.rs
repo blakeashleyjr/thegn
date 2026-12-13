@@ -60,7 +60,7 @@ fn route(builder: &mut ThemeBuilder, store: &ThemeStore, event: BuilderEvent) ->
     match event {
         BuilderEvent::None => {}
         BuilderEvent::Close => {
-            crate::chrome::set_palette(builder.cancel_palette());
+            install_palette_if_changed(builder.cancel_palette());
             return false;
         }
         BuilderEvent::Import(path) => {
@@ -83,8 +83,14 @@ fn route(builder: &mut ThemeBuilder, store: &ThemeStore, event: BuilderEvent) ->
             }
         }
     }
-    crate::chrome::set_palette(builder.candidate().clone());
+    install_palette_if_changed(builder.candidate().clone());
     true
+}
+
+fn install_palette_if_changed(palette: thegn_core::theme::Palette) {
+    if crate::chrome::palette_snapshot() != palette {
+        crate::chrome::set_palette(palette);
+    }
 }
 
 pub(crate) fn drain(
@@ -121,7 +127,7 @@ pub(crate) fn drain(
                 }
             }
         }
-        crate::chrome::set_palette(builder.candidate().clone());
+        install_palette_if_changed(builder.candidate().clone());
     }
     outcome
 }
@@ -166,7 +172,6 @@ mod tests {
         let store = ThemeStore::detached_for_test();
         let mut builder = ThemeBuilder::open(&cfg, &[]);
         let opened = builder.candidate().clone();
-        crate::chrome::set_palette(opened.clone());
         let screen = Rect::full(140, 40);
         let index = builder.catalog_index_differing_for_test();
         let (x, y) = builder.catalog_row_point_for_test(screen, index);
@@ -178,22 +183,57 @@ mod tests {
         };
         let mut left_down = false;
 
-        assert!(super::mouse(
-            &mut builder,
-            &store,
-            &press,
-            x,
-            y,
-            screen,
-            true,
-            &mut left_down,
-        ));
+        crate::chrome::with_test_palette(opened.clone(), || {
+            assert!(super::mouse(
+                &mut builder,
+                &store,
+                &press,
+                x,
+                y,
+                screen,
+                true,
+                &mut left_down,
+            ));
 
-        assert_ne!(*builder.candidate(), opened, "the click selected a theme");
-        assert_eq!(
-            crate::chrome::palette_snapshot(),
-            *builder.candidate(),
-            "a click must install the candidate palette, as keys do"
-        );
+            assert_ne!(*builder.candidate(), opened, "the click selected a theme");
+            assert_eq!(
+                crate::chrome::palette_snapshot(),
+                *builder.candidate(),
+                "a click must install the candidate palette, as keys do"
+            );
+            assert_eq!(crate::chrome::test_palette_write_count(), 1);
+        });
+    }
+
+    #[test]
+    fn a_scroll_only_mouse_event_does_not_publish_a_palette_update() {
+        let cfg = thegn_core::config::Config::default();
+        let store = ThemeStore::detached_for_test();
+        let mut builder = ThemeBuilder::open(&cfg, &[]);
+        let opened = builder.candidate().clone();
+        let screen = Rect::full(140, 40);
+        let index = builder.catalog_index_differing_for_test();
+        let (x, y) = builder.catalog_row_point_for_test(screen, index);
+        let wheel = MouseEvent {
+            x: x as u16,
+            y: y as u16,
+            mouse_buttons: MouseButtons::VERT_WHEEL,
+            modifiers: Modifiers::NONE,
+        };
+        let mut left_down = false;
+
+        crate::chrome::with_test_palette(opened, || {
+            assert!(super::mouse(
+                &mut builder,
+                &store,
+                &wheel,
+                x,
+                y,
+                screen,
+                true,
+                &mut left_down,
+            ));
+            assert_eq!(crate::chrome::test_palette_write_count(), 0);
+        });
     }
 }

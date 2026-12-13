@@ -194,6 +194,12 @@ impl ThemeBuilder {
             self.status = Some("Waiting for theme store…".into());
             return BuilderEvent::None;
         }
+        let invalid_hex_edit = press && self.editing.is_some() && self.draft.validate().is_err();
+        if press {
+            // Resolve the edit before outside-click dismissal checks whether
+            // the restored candidate still contains any kept changes.
+            self.leave_hex_editor();
+        }
         if !outer.contains(mx, my) {
             if press && dismiss_outside && !self.is_dirty() && self.input.is_none() {
                 return BuilderEvent::Close;
@@ -217,13 +223,12 @@ impl ThemeBuilder {
         if !press {
             return BuilderEvent::None;
         }
-        // A click leaves the typed hex editor before it acts: the value is
-        // kept when it is valid (Enter) and reverted otherwise (Esc). Leaving
-        // the editor open would let a catalog click swap the draft under it,
-        // so later keys edit the new theme at a stale cursor (a panic once the
-        // cursor is past the new value) and Esc writes the old theme's value
-        // into it.
-        self.leave_hex_editor();
+        // An invalid hex edit is reverted before a click acts, but a click on
+        // Apply still needs a separate confirmation after that rejection.
+        if invalid_hex_edit && layout.apply.contains(mx, my) {
+            self.status = Some("Use #rgb or #rrggbb".into());
+            return BuilderEvent::None;
+        }
         if self.picker.is_some() {
             // The picker is a sub-modal: only its own cells take clicks, so a
             // stray click cannot swap the theme under an open preview.
@@ -2705,6 +2710,83 @@ mod tests {
         assert_eq!(role_value(&b.draft, ColorRole::Text), original);
         assert!(b.draft.validate().is_ok());
         assert!(b.edited.is_empty());
+    }
+
+    #[test]
+    fn invalid_hex_outside_click_restores_a_kept_preview_without_dismissing() {
+        let screen = Rect::full(106, 30);
+        let (outer, _) = layout_at(screen);
+        let mut b = builder();
+        open_picker_on(&mut b, ColorRole::Bg0);
+        b.handle_key(&KeyCode::RightArrow, Modifiers::NONE);
+        b.handle_key(&KeyCode::Enter, Modifiers::NONE);
+        let kept = role_value(&b.draft, ColorRole::Bg0);
+        let kept_palette = b.candidate().clone();
+        assert!(b.is_dirty());
+
+        b.handle_key(&KeyCode::Enter, Modifiers::NONE);
+        b.handle_key(&KeyCode::Char('#'), Modifiers::NONE);
+        b.handle_key(&KeyCode::Backspace, Modifiers::NONE);
+        assert!(b.draft.validate().is_err());
+        assert_ne!(*b.candidate(), kept_palette);
+
+        let (x, y) = (outer.x.saturating_sub(1), outer.y.saturating_sub(1));
+        let mut left_down = false;
+        assert_eq!(
+            b.handle_mouse(&press(x, y), x, y, screen, true, &mut left_down),
+            BuilderEvent::None
+        );
+        assert!(b.editing.is_none());
+        assert_eq!(role_value(&b.draft, ColorRole::Bg0), kept);
+        assert_eq!(*b.candidate(), kept_palette);
+        assert!(b.is_dirty());
+    }
+
+    #[test]
+    fn invalid_hex_outside_click_dismisses_after_restoring_a_clean_candidate() {
+        let screen = Rect::full(106, 30);
+        let (outer, _) = layout_at(screen);
+        let mut b = builder();
+        open_picker_on(&mut b, ColorRole::Bg0);
+        b.handle_key(&KeyCode::Char('#'), Modifiers::NONE);
+        b.handle_key(&KeyCode::Backspace, Modifiers::NONE);
+        assert!(b.draft.validate().is_err());
+
+        let (x, y) = (outer.x.saturating_sub(1), outer.y.saturating_sub(1));
+        let mut left_down = false;
+        assert_eq!(
+            b.handle_mouse(&press(x, y), x, y, screen, true, &mut left_down),
+            BuilderEvent::Close
+        );
+        assert!(b.editing.is_none());
+        assert_eq!(*b.candidate(), b.snapshot);
+        assert!(!b.is_dirty());
+    }
+
+    #[test]
+    fn invalid_hex_apply_click_is_rejected_until_a_second_confirmation() {
+        let screen = Rect::full(106, 30);
+        let (_, layout) = layout_at(screen);
+        let mut b = builder();
+        open_picker_on(&mut b, ColorRole::Bg0);
+        b.handle_key(&KeyCode::Char('#'), Modifiers::NONE);
+        b.handle_key(&KeyCode::Backspace, Modifiers::NONE);
+        assert!(b.draft.validate().is_err());
+        let restored = role_value(&b.draft, ColorRole::Bg0);
+
+        let (x, y) = (layout.apply.x, layout.apply.y);
+        let mut left_down = false;
+        assert_eq!(
+            b.handle_mouse(&press(x, y), x, y, screen, false, &mut left_down),
+            BuilderEvent::None
+        );
+        assert_eq!(role_value(&b.draft, ColorRole::Bg0), restored);
+        assert!(b.status().is_some());
+        left_down = false;
+        assert!(matches!(
+            b.handle_mouse(&press(x, y), x, y, screen, false, &mut left_down),
+            BuilderEvent::Apply { .. }
+        ));
     }
 
     #[test]

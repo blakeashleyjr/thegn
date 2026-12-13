@@ -149,6 +149,19 @@ value in effect. Confirmed token edits SHALL persist as `[theme.colors]` /
 - **THEN** the token keeps its previous value and the input is rejected with a
   message
 
+#### Scenario: Invalid hex is reverted before an outside click
+
+- **WHEN** the user makes a hex edit invalid and clicks outside the builder
+- **THEN** the invalid edit is reverted before dismissal is considered; the
+  builder closes if the candidate is clean, and otherwise retains the kept
+  preview and stays open
+
+#### Scenario: Invalid hex cannot confirm Apply with the same click
+
+- **WHEN** the user makes a hex edit invalid and clicks Apply
+- **THEN** the invalid edit is reverted, an error is shown, and the builder
+  stays open until the user confirms Apply again
+
 ### Requirement: The current palette can be saved as a named user theme
 
 thegn SHALL save the currently resolved palette as a named user theme file
