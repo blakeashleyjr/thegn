@@ -30,35 +30,8 @@ pub(crate) fn key(
     key: &KeyCode,
     mods: Modifiers,
 ) -> bool {
-    match builder.handle_key(key, mods) {
-        BuilderEvent::None => true,
-        BuilderEvent::Close => {
-            crate::chrome::set_palette(builder.cancel_palette());
-            false
-        }
-        BuilderEvent::Import(path) => {
-            if let Err(error) = store.import(path) {
-                builder.import_completed(Err(error));
-            }
-            true
-        }
-        BuilderEvent::Save(theme) => {
-            if let Err(error) = store.save(theme) {
-                builder.saved(Err(error));
-            }
-            true
-        }
-        BuilderEvent::Apply {
-            preset,
-            theme,
-            overrides,
-        } => {
-            if let Err(error) = store.apply(preset, theme, overrides) {
-                builder.apply_completed(Err(error));
-            }
-            true
-        }
-    }
+    let event = builder.handle_key(key, mods);
+    route(builder, store, event)
 }
 
 /// Route one mouse event. Every event is forwarded, wheel ticks included:
@@ -75,23 +48,30 @@ pub(crate) fn mouse(
     dismiss_outside: bool,
     mouse_left_down: &mut bool,
 ) -> bool {
-    match builder.handle_mouse(event, mx, my, screen, dismiss_outside, mouse_left_down) {
-        BuilderEvent::None => true,
+    let event = builder.handle_mouse(event, mx, my, screen, dismiss_outside, mouse_left_down);
+    route(builder, store, event)
+}
+
+/// Act on one reducer event and install the palette the workspace should
+/// show next: the snapshot on close, else the live candidate. Keys and mouse
+/// share this so a click (catalog row, picker swatch) previews live exactly
+/// as the matching key does. Returns whether the builder stays open.
+fn route(builder: &mut ThemeBuilder, store: &ThemeStore, event: BuilderEvent) -> bool {
+    match event {
+        BuilderEvent::None => {}
         BuilderEvent::Close => {
             crate::chrome::set_palette(builder.cancel_palette());
-            false
+            return false;
         }
         BuilderEvent::Import(path) => {
             if let Err(error) = store.import(path) {
                 builder.import_completed(Err(error));
             }
-            true
         }
         BuilderEvent::Save(theme) => {
             if let Err(error) = store.save(theme) {
                 builder.saved(Err(error));
             }
-            true
         }
         BuilderEvent::Apply {
             preset,
@@ -101,9 +81,10 @@ pub(crate) fn mouse(
             if let Err(error) = store.apply(preset, theme, overrides) {
                 builder.apply_completed(Err(error));
             }
-            true
         }
     }
+    crate::chrome::set_palette(builder.candidate().clone());
+    true
 }
 
 pub(crate) fn drain(
@@ -169,4 +150,50 @@ pub(crate) fn render(
     chrome: &crate::layout::ChromeLayout,
 ) {
     builder.render(surface, screen, chrome);
+}
+
+#[cfg(test)]
+mod tests {
+    use termwiz::input::{Modifiers, MouseButtons, MouseEvent};
+
+    use crate::compositor::Rect;
+    use crate::theme_builder::ThemeBuilder;
+    use crate::theme_store::ThemeStore;
+
+    #[test]
+    fn a_catalog_click_previews_the_selected_theme_live_like_a_key() {
+        let cfg = thegn_core::config::Config::default();
+        let store = ThemeStore::detached_for_test();
+        let mut builder = ThemeBuilder::open(&cfg, &[]);
+        let opened = builder.candidate().clone();
+        crate::chrome::set_palette(opened.clone());
+        let screen = Rect::full(140, 40);
+        let index = builder.catalog_index_differing_for_test();
+        let (x, y) = builder.catalog_row_point_for_test(screen, index);
+        let press = MouseEvent {
+            x: x as u16,
+            y: y as u16,
+            mouse_buttons: MouseButtons::LEFT,
+            modifiers: Modifiers::NONE,
+        };
+        let mut left_down = false;
+
+        assert!(super::mouse(
+            &mut builder,
+            &store,
+            &press,
+            x,
+            y,
+            screen,
+            true,
+            &mut left_down,
+        ));
+
+        assert_ne!(*builder.candidate(), opened, "the click selected a theme");
+        assert_eq!(
+            crate::chrome::palette_snapshot(),
+            *builder.candidate(),
+            "a click must install the candidate palette, as keys do"
+        );
+    }
 }

@@ -26,7 +26,10 @@ pub(crate) fn rename_theme(
         ));
     }
 
-    let (themes, _warnings, hashes) = crate::theme_store::scan_dir_hashed(dir, active);
+    // Pin the theme being renamed, not the active one: the scan reads only a
+    // bounded set of files, and the active theme is refused below anyway, so
+    // pinning `old` keeps a theme past the file cap renameable.
+    let (themes, _warnings, hashes) = crate::theme_store::scan_dir_hashed(dir, Some(old));
     let Some(found) = themes
         .iter()
         .find(|theme| crate::theme_store::identity_slug(&theme.meta.name) == old_slug)
@@ -226,6 +229,28 @@ mod tests {
             );
             assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
         }
+    }
+
+    #[test]
+    fn rename_finds_a_theme_past_the_scan_file_cap() {
+        let temp = private_temp_dir();
+        let dir = temp.path();
+        // More files than the bounded scan reads; `zz-old` sorts last.
+        for index in 0..=256 {
+            let name = format!("t{index:03}");
+            std::fs::write(
+                dir.join(format!("{name}.toml")),
+                theme(&name).to_toml().unwrap(),
+            )
+            .unwrap();
+        }
+        save(dir, "zz-old");
+
+        let outcome = rename_theme(dir, "zz-old", "zz-new", Some("prism")).unwrap();
+
+        assert!(outcome.old_removed);
+        assert!(!dir.join("zz-old.toml").exists());
+        assert!(dir.join("zz-new.toml").exists());
     }
 
     #[test]

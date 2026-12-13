@@ -217,6 +217,13 @@ impl ThemeBuilder {
         if !press {
             return BuilderEvent::None;
         }
+        // A click leaves the typed hex editor before it acts: the value is
+        // kept when it is valid (Enter) and reverted otherwise (Esc). Leaving
+        // the editor open would let a catalog click swap the draft under it,
+        // so later keys edit the new theme at a stale cursor (a panic once the
+        // cursor is past the new value) and Esc writes the old theme's value
+        // into it.
+        self.leave_hex_editor();
         if self.picker.is_some() {
             // The picker is a sub-modal: only its own cells take clicks, so a
             // stray click cannot swap the theme under an open preview.
@@ -395,6 +402,18 @@ impl ThemeBuilder {
         });
         self.editing = None;
         self.status = None;
+    }
+
+    /// Close the typed hex editor, keeping a valid value and reverting an
+    /// invalid one to what the role held before the edit.
+    fn leave_hex_editor(&mut self) {
+        let Some((role, original, _, was_edited)) = self.editing.take() else {
+            return;
+        };
+        if self.draft.validate().is_err() {
+            self.restore_role(role, original, was_edited);
+            self.status = None;
+        }
     }
 
     /// Undo an in-progress edit of `role`: the hex editor's and the picker's
@@ -2646,6 +2665,49 @@ mod tests {
     }
 
     #[test]
+    fn a_catalog_click_closes_the_hex_editor_so_later_keys_cannot_panic() {
+        let screen = Rect::full(140, 40);
+        let (_, layout) = layout_at(screen);
+        let mut b = builder();
+        open_picker_on(&mut b, ColorRole::Bg0);
+        b.handle_key(&KeyCode::Char('#'), Modifiers::NONE);
+        // Grow the typed value past seven characters: the cursor sits at 10.
+        for c in ['a', 'b', 'c'] {
+            b.handle_key(&KeyCode::Char(c), Modifiers::NONE);
+        }
+        assert!(b.editing.is_some());
+        let index = b.catalog_index_differing_for_test();
+        let (x, y) = b.catalog_row_point_for_test(screen, index);
+        let mut left_down = false;
+        b.handle_mouse(&press(x, y), x, y, screen, true, &mut left_down);
+        assert_eq!(b.selected, index);
+        assert!(b.editing.is_none(), "the click left the hex editor");
+        let selected_bg0 = role_value(&b.draft, ColorRole::Bg0);
+        // Before the fix this inserted at byte 10 of a 7-byte value and
+        // panicked; Esc then wrote the previous theme's bg0 into this draft.
+        b.handle_key(&KeyCode::Char('d'), Modifiers::NONE);
+        b.handle_key(&KeyCode::Escape, Modifiers::NONE);
+        assert_eq!(role_value(&b.draft, ColorRole::Bg0), selected_bg0);
+        assert!(b.edited.is_empty());
+
+        // A click elsewhere reverts an invalid typed value instead of
+        // leaving it half-typed in the draft.
+        let mut b = builder();
+        let original = role_value(&b.draft, ColorRole::Text);
+        open_picker_on(&mut b, ColorRole::Text);
+        b.handle_key(&KeyCode::Char('#'), Modifiers::NONE);
+        b.handle_key(&KeyCode::Backspace, Modifiers::NONE);
+        assert!(b.draft.validate().is_err());
+        let (x, y) = (layout.editor.x + 1, layout.editor.y);
+        left_down = false;
+        b.handle_mouse(&press(x, y), x, y, screen, true, &mut left_down);
+        assert!(b.editing.is_none());
+        assert_eq!(role_value(&b.draft, ColorRole::Text), original);
+        assert!(b.draft.validate().is_ok());
+        assert!(b.edited.is_empty());
+    }
+
+    #[test]
     fn contrast_line_names_a_failing_pair_for_the_selected_role() {
         let mut b = builder();
         let bg0 = role_value(&b.draft, ColorRole::Bg0);
@@ -2665,6 +2727,31 @@ mod tests {
     impl ThemeBuilder {
         fn input_value_for_test(&self) -> Option<&str> {
             self.input.as_ref().map(|(_, value)| value.as_str())
+        }
+
+        /// A catalog index whose palette differs from the current candidate.
+        pub(crate) fn catalog_index_differing_for_test(&self) -> usize {
+            self.catalog
+                .iter()
+                .position(|item| item.palette != self.candidate)
+                .expect("a catalog theme with another palette")
+        }
+
+        /// The screen cell of catalog row `index` (unscrolled) at `screen`.
+        pub(crate) fn catalog_row_point_for_test(
+            &self,
+            screen: Rect,
+            index: usize,
+        ) -> (usize, usize) {
+            let (_, layout) = layout_at(screen);
+            let start = list_start(
+                self.catalog_scroll,
+                self.selected,
+                layout.catalog.rows,
+                self.catalog.len(),
+            );
+            assert!(index >= start && index - start < layout.catalog.rows);
+            (layout.catalog.x + 1, layout.catalog.y + index - start)
         }
 
         fn set_role_for_test(&mut self, role: ColorRole, value: &str) {

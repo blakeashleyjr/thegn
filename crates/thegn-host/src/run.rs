@@ -21052,8 +21052,6 @@ async fn event_loop<T: Terminal>(
                     );
                     if !keep {
                         theme_builder = None;
-                    } else {
-                        crate::chrome::set_palette(builder.candidate().clone());
                     }
                     dirty = true;
                     continue;
