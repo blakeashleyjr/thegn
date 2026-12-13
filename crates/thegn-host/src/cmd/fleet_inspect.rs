@@ -123,8 +123,16 @@ pub fn run(cfg: &Config, args: InspectArgs) -> Result<()> {
         None
     };
     let health = args.probe.then(|| {
+        // An adopted sprite's lifetime counts from adoption (the record's
+        // `created_at`), as `env reap` and the lifetime reaper count it.
+        let recorded_secs = sprites
+            .scope()
+            .and_then(|scope| thegn_svc::sprites::ledger::scoped_record(scope, &args.name).ok())
+            .flatten()
+            .map(|record| record.created_at);
         let lifetime_left_secs = lifetime_left_secs(
             info.created_at.as_deref(),
+            recorded_secs,
             pc.max_lifetime_secs,
             thegn_core::util::now_ms(),
         );
@@ -235,18 +243,30 @@ pub(crate) fn lifetime_left_from_ms(
         .map(|max| max.saturating_sub(age_secs))
 }
 
-/// Seconds left before `max_lifetime_secs` from the API `created_at` (negative
-/// = overdue); `None` when no lifetime is configured or the time is unreadable.
+/// Seconds left before `max_lifetime_secs` (negative = overdue), aged from
+/// the LATER of the API `created_at` and this scope's ledger record
+/// `created_at` (epoch secs, written at create or at adoption), so an old
+/// sprite adopted recently is aged from its adoption as `env reap` ages it.
+/// Either alone when the other is unknown; `None` when no lifetime is
+/// configured or neither time is known.
 fn lifetime_left_secs(
     created_at: Option<&str>,
+    recorded_secs: Option<i64>,
     max_lifetime_secs: u64,
     now_ms: i64,
 ) -> Option<i64> {
     if max_lifetime_secs == 0 {
         return None;
     }
-    let created = chrono::DateTime::parse_from_rfc3339(created_at?.trim()).ok()?;
-    let age_secs = (now_ms / 1000).saturating_sub(created.timestamp());
+    let api = created_at
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t.trim()).ok())
+        .map(|t| t.timestamp());
+    let recorded = recorded_secs.filter(|&secs| secs > 0);
+    let start = match (api, recorded) {
+        (Some(api), Some(rec)) => api.max(rec),
+        (api, rec) => api.or(rec)?,
+    };
+    let age_secs = (now_ms / 1000).saturating_sub(start);
     i64::try_from(max_lifetime_secs)
         .ok()
         .map(|max| max.saturating_sub(age_secs))
@@ -534,11 +554,74 @@ mod tests {
         // 2026-11-25T00:00:00Z
         let created = Some("2026-11-25T00:00:00Z");
         let at = 1_795_564_800_000_i64;
-        assert_eq!(lifetime_left_secs(created, 0, at), None, "no lifetime");
-        assert_eq!(lifetime_left_secs(None, 3600, at), None, "no created_at");
-        assert_eq!(lifetime_left_secs(Some("junk"), 3600, at), None, "bad time");
-        assert_eq!(lifetime_left_secs(created, 3600, at + 600_000), Some(3000));
-        assert_eq!(lifetime_left_secs(created, 60, at + 600_000), Some(-540));
+        assert_eq!(
+            lifetime_left_secs(created, None, 0, at),
+            None,
+            "no lifetime"
+        );
+        assert_eq!(
+            lifetime_left_secs(None, None, 3600, at),
+            None,
+            "no created_at"
+        );
+        assert_eq!(
+            lifetime_left_secs(Some("junk"), None, 3600, at),
+            None,
+            "bad time"
+        );
+        assert_eq!(
+            lifetime_left_secs(created, None, 3600, at + 600_000),
+            Some(3000)
+        );
+        assert_eq!(
+            lifetime_left_secs(created, None, 60, at + 600_000),
+            Some(-540)
+        );
+    }
+
+    #[test]
+    fn lifetime_left_ages_an_adopted_sprite_from_its_ledger_record() {
+        // Created months ago (API), adopted 10 minutes ago (ledger record):
+        // `env reap` counts from adoption, so --probe must too.
+        let at = 1_795_564_800_000_i64; // 2026-11-25T00:00:00Z
+        let months_ago = Some("2026-08-01T00:00:00Z");
+        let adopted_secs = at / 1000 - 600;
+        assert_eq!(
+            lifetime_left_secs(months_ago, Some(adopted_secs), 3600, at),
+            Some(3000)
+        );
+        // A record older than the API time (re-created name) keeps the API time.
+        let created = Some("2026-11-24T23:50:00Z");
+        assert_eq!(
+            lifetime_left_secs(created, Some(adopted_secs - 86_400), 3600, at),
+            Some(3000)
+        );
+        // Either alone when the other is unknown; a zero record is unknown.
+        assert_eq!(
+            lifetime_left_secs(None, Some(adopted_secs), 3600, at),
+            Some(3000)
+        );
+        assert_eq!(
+            lifetime_left_secs(Some("junk"), Some(adopted_secs), 3600, at),
+            Some(3000)
+        );
+        assert_eq!(lifetime_left_secs(created, Some(0), 3600, at), Some(3000));
+    }
+
+    #[test]
+    fn probe_lifetime_reads_this_scopes_ledger_record() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let scope = thegn_svc::sprites::ledger::OwnerScope {
+            owner: "ctl-inspect".into(),
+            account: "acct-inspect".into(),
+        };
+        thegn_svc::sprites::ledger::adopt(&scope, "sx-old", 0).unwrap();
+        let recorded = thegn_svc::sprites::ledger::scoped_record(&scope, "sx-old")
+            .unwrap()
+            .map(|r| r.created_at);
+        let now = thegn_core::util::now_ms();
+        let left = lifetime_left_secs(Some("2026-01-01T00:00:00Z"), recorded, 3600, now).unwrap();
+        assert!((3500..=3600).contains(&left), "aged from adoption: {left}");
     }
 
     #[test]
