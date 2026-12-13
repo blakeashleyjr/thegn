@@ -250,6 +250,12 @@ distinct occurrences distinct; one landing in a repeated local time MUST resolve
 to the earlier instant. An excluded occurrence MUST still count against a rule's
 occurrence limit.
 
+Provider events with zoned endpoints whose references resolve to the same zone
+MUST be treated as sharing one wall-time frame, even when the zone spellings
+differ in case. Unknown endpoint zones MUST still be rejected during admission,
+and recurring endpoints resolving to genuinely different zones MUST still be
+rejected as an incompatible recurrence shape.
+
 Expansion MUST be bounded by the requested window, so a rule with no end costs
 no more than one with an end.
 
@@ -259,6 +265,13 @@ no more than one with an end.
   across the transition
 - **THEN** every occurrence keeps the same local time, and their absolute
   instants differ by the transition
+
+#### Scenario: A command provider uses case-variant zone endpoints
+
+- **WHEN** a recurring provider event starts in `America/New_York` and ends in
+  `america/new_york`
+- **THEN** the event is admitted and every occurrence keeps its local wall-time
+  duration across daylight-saving transitions
 
 #### Scenario: A monthly rule on a day some months lack
 

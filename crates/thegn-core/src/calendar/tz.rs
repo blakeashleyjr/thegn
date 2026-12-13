@@ -56,6 +56,14 @@ impl TzRef {
     pub fn resolve(&self) -> Option<Tz> {
         resolve_tzid(&self.0)
     }
+    /// Whether two references name the same zone. Resolvable names compare by
+    /// the zone they resolve to; unresolvable names fall back to string equality.
+    pub fn same_zone(&self, other: &TzRef) -> bool {
+        match (self.resolve(), other.resolve()) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.0 == other.0,
+        }
+    }
 }
 
 impl std::fmt::Display for TzRef {
