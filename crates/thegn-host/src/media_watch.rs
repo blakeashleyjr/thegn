@@ -243,7 +243,16 @@ fn push_read_wait(
 /// A last-known-good badge may survive a short provider outage, but never
 /// longer than three poll periods or ten seconds, whichever is greater.
 fn stale_grace(period: std::time::Duration) -> std::time::Duration {
-    (period * 3).max(std::time::Duration::from_secs(10))
+    period
+        .saturating_mul(3)
+        .max(std::time::Duration::from_secs(10))
+}
+
+/// The `[media] poll_interval_secs` cadence. The permissive base-config loader
+/// keeps an out-of-range value (it only reports a diagnostic), so cap it here
+/// like every other cadence consumer instead of overflowing duration arithmetic.
+fn poll_period(secs: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(secs.clamp(1, thegn_core::time_policy::MAX_CADENCE_SECS))
 }
 
 #[derive(Default)]
@@ -399,6 +408,16 @@ fn drain_ready_changes(
     (drained, false)
 }
 
+/// Resolves when the last-known-good grace runs out; never without a pending
+/// expiry. Every wait honours it, so the stale state ends at the documented
+/// grace rather than at the next (up to one period later) timer.
+async fn stale_expiry(expiry: Option<std::time::Duration>) {
+    match expiry {
+        Some(delay) => tokio::time::sleep(delay).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn next_push_wake(
     watch: &mut (dyn thegn_media::MediaWatch + Send),
     active: bool,
@@ -406,22 +425,26 @@ async fn next_push_wake(
     safety: &mut tokio::time::Interval,
     probe: &mut tokio::time::Interval,
 ) -> bool {
-    if active && let Some(delay) = expiry {
+    if active {
         tokio::select! {
             changed = watch.changed() => changed,
-            _ = tokio::time::sleep(delay) => true,
-            _ = probe.tick() => true,
-        }
-    } else if active {
-        tokio::select! {
-            changed = watch.changed() => changed,
+            () = stale_expiry(expiry) => true,
             _ = probe.tick() => true,
         }
     } else {
         tokio::select! {
             changed = watch.changed() => changed,
+            () = stale_expiry(expiry) => true,
             _ = safety.tick() => true,
         }
+    }
+}
+
+/// The polling backends' wait: the next tick, or the stale-grace expiry.
+async fn next_poll_wake(ticker: &mut tokio::time::Interval, expiry: Option<std::time::Duration>) {
+    tokio::select! {
+        _ = ticker.tick() => {}
+        () = stale_expiry(expiry) => {}
     }
 }
 
@@ -584,7 +607,7 @@ async fn run_with<R, F>(
     R: FnMut() -> F + Send,
     F: std::future::Future<Output = Result<thegn_media::MediaClient, String>> + Send,
 {
-    let period = std::time::Duration::from_secs(cfg.poll_interval_secs.max(1));
+    let period = poll_period(cfg.poll_interval_secs);
     let max_backoff = std::time::Duration::from_secs(30);
     let mut backoff = std::time::Duration::from_secs(1);
     let grace = stale_grace(period);
@@ -746,7 +769,10 @@ async fn poll_media(
     let mut ticker = interval(period);
     ticker.tick().await;
     loop {
-        ticker.tick().await;
+        let expiry = state
+            .freshness
+            .until_expiry(tokio::time::Instant::now(), state.grace);
+        next_poll_wake(&mut ticker, expiry).await;
         match push_snapshot(client, generation, tx, waker, *active, state).await {
             Some(next_active) => {
                 note_cleared(*active, next_active);
@@ -837,9 +863,9 @@ mod tests {
         FlapAction, Freshness, MediaConfig, MediaHealth, MediaSnapshotDelivery, PUSH_DRAIN_MAX,
         PUSH_READ_MIN_SPACING, STREAM_STABILITY, WatchState, WatcherRegistry, WatcherStop,
         abort_and_join, backoff_after_stream, drain_ready_changes, drain_snapshots,
-        failure_delivery, flap_action, interval, jittered, join_stops, join_within, next_push_wake,
-        offer, push_read_wait, reset_probe_on_activation, run_with, should_confirm_flap,
-        should_deliver, stale_grace,
+        failure_delivery, flap_action, interval, jittered, join_stops, join_within, next_poll_wake,
+        next_push_wake, offer, poll_period, push_read_wait, reset_probe_on_activation, run_with,
+        should_confirm_flap, should_deliver, stale_grace,
     };
     use thegn_core::media::{LoopMode, MediaCaps, MediaSnapshot, MediaState, Playlist};
 
@@ -1611,6 +1637,56 @@ mod tests {
         let started = tokio::time::Instant::now();
         assert!(next_push_wake(&mut watch, false, None, &mut safety, &mut probe).await);
         assert_eq!(tokio::time::Instant::now() - started, period);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inactive_push_wait_wakes_at_the_stale_grace_expiry() {
+        // A shown no-badge snapshot (a stopped player) can be Degraded; its
+        // stale marker must end at the grace, not at the next safety tick.
+        let mut watch = SilentWatch;
+        let mut safety = interval(std::time::Duration::from_secs(3));
+        safety.tick().await;
+        let mut probe = interval(STREAM_STABILITY);
+        probe.tick().await;
+        let started = tokio::time::Instant::now();
+        let expiry = Some(std::time::Duration::from_secs(1));
+        assert!(next_push_wake(&mut watch, false, expiry, &mut safety, &mut probe).await);
+        assert_eq!(
+            tokio::time::Instant::now() - started,
+            std::time::Duration::from_secs(1)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_wait_wakes_at_the_stale_grace_expiry() {
+        let mut ticker = interval(std::time::Duration::from_secs(3));
+        ticker.tick().await;
+        let started = tokio::time::Instant::now();
+        next_poll_wake(&mut ticker, Some(std::time::Duration::from_secs(1))).await;
+        assert_eq!(
+            tokio::time::Instant::now() - started,
+            std::time::Duration::from_secs(1)
+        );
+        // Without a pending expiry the ticker alone paces the poll.
+        next_poll_wake(&mut ticker, None).await;
+        assert_eq!(
+            tokio::time::Instant::now() - started,
+            std::time::Duration::from_secs(3)
+        );
+    }
+
+    #[test]
+    fn out_of_range_poll_interval_is_capped_not_overflowed() {
+        let cap = std::time::Duration::from_secs(thegn_core::time_policy::MAX_CADENCE_SECS);
+        assert_eq!(poll_period(0), std::time::Duration::from_secs(1));
+        assert_eq!(poll_period(3), std::time::Duration::from_secs(3));
+        assert_eq!(poll_period(u64::MAX), cap);
+        assert_eq!(stale_grace(poll_period(u64::MAX)), cap * 3);
+        // Even an uncapped period saturates instead of panicking.
+        assert_eq!(
+            stale_grace(std::time::Duration::from_secs(u64::MAX)),
+            std::time::Duration::MAX
+        );
     }
 
     #[tokio::test(start_paused = true)]
