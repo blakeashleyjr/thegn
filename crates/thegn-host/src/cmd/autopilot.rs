@@ -95,12 +95,17 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         use thegn_core::config::{Config, WorkspaceConfig};
 
-        // `caf\xff` has no legacy overlay key; its lossy spelling `caf\u{fffd}`
-        // slugifies to `caf` and would wrongly select `[workspace.caf]`.
+        // A trusted binding spelled with U+FFFD matches the LOSSY spelling of
+        // `caf\xff` but not the real path the autopilot writer looks up, so a
+        // lossy status lookup would report autopilot enabled while the writer
+        // treats the repository as disabled.
         let root = std::path::Path::new("/nonexistent/thegn-3397")
             .join(std::ffi::OsStr::from_bytes(b"caf\xff"));
         let mut cfg = Config::default();
-        let mut overlay = WorkspaceConfig::default();
+        let mut overlay = WorkspaceConfig {
+            repo_path: Some("/nonexistent/thegn-3397/caf\u{fffd}".into()),
+            ..WorkspaceConfig::default()
+        };
         overlay.autopilot.enabled = Some(true);
         cfg.workspace.insert("caf".into(), overlay);
 
@@ -108,7 +113,7 @@ mod tests {
         assert_eq!(policy.enabled, cfg.repo_autopilot(&root).enabled);
         assert!(
             !policy.enabled,
-            "a non-UTF-8 root must not alias [workspace.caf]"
+            "a non-UTF-8 root must not select a binding for its lossy spelling"
         );
         assert_eq!(key, crate::autopilot_driver::autopilot_repo_key(&root));
     }
