@@ -95,30 +95,34 @@ fn notify_ci_run_failed(db: &thegn_core::db::Db, entry: &CiLogEntry) {
     if newer_exists {
         return;
     }
-    let mut job_names = notifications
-        .iter()
-        .find(|notification| {
-            notification.kind.as_str() == kind
-                && notification.source_ref == source_ref
-                && notification.worktree_path == entry.worktree
-        })
-        .and_then(|notification| {
-            notification
-                .message
-                .split_once("failed jobs: ")
-                .map(|(_, jobs)| jobs.to_string())
-        })
-        .map(|jobs| {
-            jobs.split(", ")
-                .filter(|job| !job.is_empty())
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if !job_names.iter().any(|job| job == &entry.job_name) {
-        job_names.push(entry.job_name.clone());
-    }
+    // The job set lives in the structured CI-log cache (one row per failed job,
+    // keyed by worktree and run; `consider` runs only after the entry is cached).
+    // The message is rendered from it and never parsed back, so job names with
+    // commas or unbalanced brackets cannot merge or duplicate entries.
+    let cached_jobs = match db.list_ci_logs(&entry.worktree) {
+        Ok(logs) => logs
+            .into_iter()
+            .filter(|log| log.run_id == entry.run_id)
+            .map(|log| log.job_name)
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            tracing::debug!(target: "thegn::ci_autofix", %error, "could not read cached CI jobs for the run notification");
+            let exists = notifications.iter().any(|notification| {
+                notification.kind.as_str() == kind
+                    && notification.source_ref == source_ref
+                    && notification.worktree_path == entry.worktree
+            });
+            if exists {
+                // Keep the existing job list rather than shrink it to one job.
+                return;
+            }
+            Vec::new()
+        }
+    };
+    let mut job_names = cached_jobs;
+    job_names.push(entry.job_name.clone());
     job_names.sort();
+    job_names.dedup();
     let message = format!(
         "CI run {} failed; failed jobs: {}",
         entry.run_id,
@@ -141,23 +145,34 @@ fn notify_ci_run_failed(db: &thegn_core::db::Db, entry: &CiLogEntry) {
         }
     }
 
-    match db.update_notification_message_by_source(kind, &source_ref, &message, &entry.worktree) {
-        Ok(0) => match db.has_notification(kind, &source_ref) {
+    upsert_notification(db, kind, &source_ref, &message, &entry.worktree);
+}
+
+/// Keep one notification per `(kind, source_ref)`: replace an existing row's
+/// message (re-arming it when the text changed) and insert only when none
+/// exists. Best-effort, like every notification write here.
+fn upsert_notification(
+    db: &thegn_core::db::Db,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+) {
+    match db.update_notification_message_by_source(kind, source_ref, message, worktree) {
+        Ok(0) => match db.has_notification(kind, source_ref) {
             Ok(true) => {}
             Ok(false) => {
-                if let Err(error) =
-                    db.put_notification_once(kind, &source_ref, &message, &entry.worktree)
-                {
-                    tracing::debug!(target: "thegn::ci_autofix", %error, "could not save CI run failure notification");
+                if let Err(error) = db.put_notification_once(kind, source_ref, message, worktree) {
+                    tracing::debug!(target: "thegn::ci_autofix", %error, kind, "could not save CI notification");
                 }
             }
             Err(error) => {
-                tracing::debug!(target: "thegn::ci_autofix", %error, "could not check CI run failure notification");
+                tracing::debug!(target: "thegn::ci_autofix", %error, kind, "could not check CI notification");
             }
         },
         Ok(_) => {}
         Err(error) => {
-            tracing::debug!(target: "thegn::ci_autofix", %error, "could not update CI run failure notification");
+            tracing::debug!(target: "thegn::ci_autofix", %error, kind, "could not update CI notification");
         }
     }
 }
@@ -289,12 +304,16 @@ fn consider_candidate_with_forge(
 
     let candidate = entry.candidate();
     let ref_id = candidate_ref_id(&candidate);
+    // One row per candidate: a changed hold reason replaces the existing
+    // message (and re-arms it) instead of adding another unread row.
     let notify = |message: String| {
-        if let Err(error) =
-            db.put_notification_once("pr_queue_needs_human", &ref_id, &message, &entry.worktree)
-        {
-            tracing::debug!(target: "thegn::ci_autofix", %error, "could not save CI autofix notification");
-        }
+        upsert_notification(
+            db,
+            "pr_queue_needs_human",
+            &ref_id,
+            &message,
+            &entry.worktree,
+        );
     };
 
     if entry.text.trim().is_empty() {
@@ -305,8 +324,19 @@ fn consider_candidate_with_forge(
         return;
     }
 
-    let item = match queue_row_for_worktree(db.list_pr_queue().unwrap_or_default(), &entry.worktree)
-    {
+    let rows = match db.list_pr_queue() {
+        Ok(rows) => rows,
+        Err(error) => {
+            // A locked or corrupt queue is not "no PR": report the read
+            // failure as a hold rather than a generic CI-run notification.
+            notify(format!(
+                "CI autofix for job {} held: could not read the PR queue ({error}); agent dispatch refused",
+                entry.job_name
+            ));
+            return;
+        }
+    };
+    let item = match queue_row_for_worktree(rows, &entry.worktree) {
         QueueRowPick::One(row) => *row,
         QueueRowPick::None => {
             notify_ci_run_failed(db, entry);
@@ -1091,7 +1121,31 @@ mod tests {
         sentinel: std::path::PathBuf,
     }
 
+    /// The uncontained agent floor gate reads the worktree isolation pin from
+    /// the process-wide state DB (`Db::open`). Concurrent first opens of a fresh
+    /// state DB race: one opener sees tables without a stamped schema version and
+    /// refuses, which holds the dispatch as `IsolationRefused` before the agent
+    /// spawns. Initialize that DB once, serialized and retried, so no dispatch
+    /// fixture depends on winning the race under parallel load.
+    fn warm_process_state_db() {
+        static WARM: std::sync::Once = std::sync::Once::new();
+        WARM.call_once(|| {
+            let mut last_error = None;
+            for _ in 0..100 {
+                match thegn_core::db::Db::open() {
+                    Ok(_) => return,
+                    Err(error) => {
+                        last_error = Some(error);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+            panic!("could not initialize the process state database: {last_error:?}");
+        });
+    }
+
     fn handoff(fixture: &Fixture, mode: CiAutofixMode, head_sha: &str) -> Handoff {
+        warm_process_state_db();
         let path = fixture.dir.path().to_str().unwrap();
         let db_path = fixture.dir.path().join("ci.db");
         let db = thegn_core::db::Db::open_at(&db_path).unwrap();
@@ -1323,7 +1377,7 @@ mod tests {
         consider(&handoff, false);
 
         let row = handoff.db.list_pr_queue().unwrap().remove(0);
-        assert_eq!(row.status, PrqStatus::BlockedCi.as_str());
+        assert_eq!(row.status, PrqStatus::BlockedCi.as_str(),);
         assert!(
             row.detail
                 .as_deref()
@@ -1472,6 +1526,9 @@ mod tests {
             let mut entry = handoff.entry.clone();
             entry.job_id = job_id.into();
             entry.job_name = job_name.into();
+            // Production caches the log before `consider` runs; the job list is
+            // rendered from that cache.
+            handoff.db.put_ci_log(&entry).unwrap();
             consider_candidate_with_forge(&handoff.config, &handoff.db, &entry, false, None);
         }
 
@@ -1493,6 +1550,7 @@ mod tests {
         next_run.run_id = "next-run".into();
         next_run.job_id = "job-4".into();
         next_run.job_name = "nightly".into();
+        handoff.db.put_ci_log(&next_run).unwrap();
         consider_candidate_with_forge(&handoff.config, &handoff.db, &next_run, false, None);
 
         let all = handoff.db.get_all_notifications(usize::MAX).unwrap();
@@ -1531,6 +1589,100 @@ mod tests {
         assert_eq!(notifications[0].source_ref, "ci-run:/wt/ci:200");
         assert!(!notifications[0].read);
         assert!(!notifications[0].message.contains("macos"));
+    }
+
+    #[test]
+    fn ci_run_failed_job_list_survives_commas_and_unbalanced_brackets() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let base = CiLogEntry {
+            worktree: "/wt/ci".into(),
+            run_id: "300".into(),
+            head_sha: "a".repeat(40),
+            text: "failure".into(),
+            ..Default::default()
+        };
+        let jobs = [
+            ("job-1", "deploy ("),
+            ("job-2", "test (ubuntu-latest, stable)"),
+            ("job-3", "lint"),
+        ];
+        let mut entries = Vec::new();
+        for (job_id, job_name) in jobs {
+            let mut entry = base.clone();
+            entry.job_id = job_id.into();
+            entry.job_name = job_name.into();
+            db.put_ci_log(&entry).unwrap();
+            notify_ci_run_failed(&db, &entry);
+            entries.push(entry);
+        }
+        // A later refresh sees every job again.
+        for entry in &entries {
+            notify_ci_run_failed(&db, entry);
+        }
+
+        let notifications = db.get_all_notifications(usize::MAX).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(
+            notifications[0].message,
+            "CI run 300 failed; failed jobs: deploy (, lint, test (ubuntu-latest, stable)"
+        );
+    }
+
+    #[test]
+    fn pr_queue_read_error_holds_with_the_error_instead_of_a_ci_run_notification() {
+        let fixture = Fixture::new();
+        let handoff = handoff(&fixture, CiAutofixMode::Auto, &fixture.pr.head_ref_oid);
+        let conn = rusqlite::Connection::open(&handoff.db_path).unwrap();
+        conn.execute_batch("ALTER TABLE pr_queue RENAME TO pr_queue_unreadable;")
+            .unwrap();
+        drop(conn);
+
+        consider(&handoff, false);
+
+        assert!(!handoff.sentinel.exists());
+        let notifications = handoff.db.get_unread_notifications().unwrap();
+        assert_eq!(notifications.len(), 1, "{notifications:?}");
+        assert_eq!(
+            notifications[0].kind,
+            thegn_core::notification::NotificationKind::PrQueueNeedsHuman
+        );
+        let message = &notifications[0].message;
+        assert!(
+            message.contains("held: could not read the PR queue (") && message.contains("pr_queue"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn changed_hold_reason_replaces_the_candidate_notification() {
+        let fixture = Fixture::new();
+        let handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        let row = handoff.db.list_pr_queue().unwrap().remove(0);
+        handoff
+            .db
+            .set_pr_agent_attempts(&row.key, handoff.config.pr_queue.agent_max_attempts)
+            .unwrap();
+        consider(&handoff, false);
+
+        // The next refresh holds the same candidate for a different reason.
+        handoff.db.set_pr_agent_attempts(&row.key, 0).unwrap();
+        consider(&handoff, false);
+
+        let ref_id = candidate_ref_id(&handoff.entry.candidate());
+        let rows: Vec<_> = handoff
+            .db
+            .get_all_notifications(usize::MAX)
+            .unwrap()
+            .into_iter()
+            .filter(|notification| notification.source_ref == ref_id)
+            .collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(!rows[0].read);
+        assert!(
+            rows[0].message.contains("ready for a PR-agent handoff"),
+            "{}",
+            rows[0].message
+        );
     }
 
     #[test]
