@@ -198,7 +198,8 @@ there).
   applied, nothing is uploaded. An allow-all policy is replaced in upload mode.
 - The env is resolved from the sandbox's owner worktree and its bound env; if
   that fails and exactly one vercel env exists, that one is used; otherwise
-  upload is skipped with one warning (mode `none` behaviour).
+  `vercel-exec` refuses to open the session and names the configured Vercel
+  envs, so bind the worktree with `thegn env set <name> --worktree <path>`.
 
 ## Network egress
 

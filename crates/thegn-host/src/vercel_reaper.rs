@@ -399,7 +399,13 @@ impl VercelLedger for LiveLedger<'_> {
     fn retire(&mut self, name: &str) -> Result<()> {
         registry::remove(name);
         match registry::read_checked(name) {
-            Ok(None) => Ok(()),
+            Ok(None) => {
+                // The sandbox is deleted (or never landed): nothing is left to
+                // pull. A kept marker would inflate the doctor count and flag
+                // a later sandbox re-created under the same derived name.
+                crate::vercel_pull_marker::clear(name);
+                Ok(())
+            }
             Ok(Some(_)) => anyhow::bail!("the ledger record is still present after removal"),
             Err(error) => Err(error.context("ledger re-read after removal failed")),
         }
@@ -1099,6 +1105,25 @@ mod tests {
         ))));
         assert_eq!(run(&record("ready", ""), &fake, true), Outcome::Deleted);
         assert_eq!(fake.calls(), ["view", "revoke", "delete", "retire"]);
+    }
+
+    #[test]
+    fn retiring_a_record_clears_its_unpulled_marker() {
+        let _state = crate::testenv::IsolatedState::new();
+        let rec = record("ready", "");
+        registry::write(&rec).unwrap();
+        crate::vercel_pull_marker::mark(&rec.name);
+        crate::vercel_pull_marker::mark("tg-other");
+        assert!(crate::vercel_pull_marker::is_marked(&rec.name));
+        let pc = EnvProviderConfig::default();
+        let mut ledger = LiveLedger { pc: &pc };
+        ledger.retire(&rec.name).unwrap();
+        assert!(registry::read_checked(&rec.name).unwrap().is_none());
+        assert!(
+            !crate::vercel_pull_marker::is_marked(&rec.name),
+            "a deleted sandbox has nothing left to pull"
+        );
+        assert!(crate::vercel_pull_marker::is_marked("tg-other"));
     }
 
     #[test]

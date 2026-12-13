@@ -77,11 +77,21 @@ pub(crate) fn is_marked(sandbox: &str) -> bool {
     is_marked_in(&thegn_core::util::xdg_state_home(), sandbox)
 }
 
-/// How many markers exist (doctor).
+/// How many markers exist (doctor). Only entries named like a sandbox count:
+/// a stray file (editor backup, non-UTF-8 name) is not an unpulled result.
 pub(crate) fn count() -> usize {
-    existing_dir(&thegn_core::util::xdg_state_home())
+    count_in(&thegn_core::util::xdg_state_home())
+}
+
+fn count_in(anchor: &Path) -> usize {
+    existing_dir(anchor)
         .and_then(|dir| dir.file_names().ok())
-        .map(|names| names.len())
+        .map(|names| {
+            names
+                .iter()
+                .filter(|name| name.to_str().is_some_and(valid_sandbox_name))
+                .count()
+        })
         .unwrap_or(0)
 }
 
@@ -138,5 +148,16 @@ mod tests {
         }
         assert_eq!(count(), 0);
         assert!(mark_in(&thegn_core::util::xdg_state_home(), "../x").is_err());
+    }
+
+    #[test]
+    fn count_ignores_entries_that_are_not_markers() {
+        let _state = crate::testenv::IsolatedState::new();
+        mark("tg-abc");
+        let dir = thegn_core::util::xdg_state_home().join(rel());
+        std::fs::write(dir.join(".DS_Store"), b"").unwrap();
+        std::fs::write(dir.join("tg-abc~"), b"").unwrap();
+        std::fs::create_dir(dir.join("Sub")).unwrap();
+        assert_eq!(count(), 1, "only the one real marker counts");
     }
 }
