@@ -1154,13 +1154,14 @@ fn telemetry_memory_gaps_hold_interior_values_and_keep_invalid_readings_blank() 
 fn reclaim_history_stops_above_the_scan_and_refault_sections() {
     // A tall paging panel draws the direct-reclaim chart from row 9 and the
     // scan / refault sections from rows 11 and 14; the reclaim chart must not
-    // paint underneath them.
+    // paint underneath them, and both labels must remain visible.
     let mut model = MemoryModel::default();
     for _ in 0..20 {
         let mut frame = fixture(true);
         use thegn_metrics::collect::model::vmstat::VmRate;
         frame.parts.vmstat.rates[VmRate::ScanDirect as usize] = Some(0.0);
         frame.parts.vmstat.rates[VmRate::ScanKswapd as usize] = Some(0.0);
+        frame.parts.vmstat.rates[VmRate::RefaultAnon as usize] = Some(2.0);
         model.absorb_frame(&frame);
     }
     assert!(model.reclaim_history.len > 0);
@@ -1180,11 +1181,53 @@ fn reclaim_history_stops_above_the_scan_and_refault_sections() {
             .count()
     };
     assert!(ink(9) > 0, "reclaim chart is drawn below its label");
-    for row in [12, 13, 15, 16] {
+    let row_text = |y: usize| -> String {
+        (0..body.cols)
+            .filter_map(|x| grid.get(x, y))
+            .map(|cell| cell.ch)
+            .collect()
+    };
+    assert!(row_text(11).contains("scan / sec"));
+    assert!(row_text(14).contains("refaults / sec"));
+    for row in [12, 13] {
         assert_eq!(
             ink(row),
             0,
-            "zero scan/refault histories leave row {row} blank; reclaim must not draw there"
+            "the reclaim chart must stop before the paging section at row {row}"
+        );
+    }
+    for row in [15, 16] {
+        assert!(ink(row) > 0, "the refault chart should render at row {row}");
+    }
+}
+
+#[test]
+fn reclaim_chart_keeps_rows_when_paging_histories_are_empty() {
+    let mut model = MemoryModel::default();
+    for _ in 0..20 {
+        model.absorb_frame(&fixture(true));
+    }
+    model.scan_history.len = 0;
+    model.refault_history.len = 0;
+    let body = Rect {
+        x: 0,
+        y: 0,
+        cols: 60,
+        rows: 13,
+    };
+    let mut grid = crate::monitor::kit::grid::CellGrid::new(body.cols, body.rows);
+    MemoryView(&model).paint_paging(&mut grid, body);
+    let table = crate::monitor::graphs::table();
+    for row in 9..13 {
+        let ink = (0..body.cols)
+            .filter_map(|x| grid.get(x, row))
+            .filter(|cell| {
+                cell.ch != ' ' && cell.ch != table.blank && cell.ch != table.cell_blank
+            })
+            .count();
+        assert!(
+            ink > 0,
+            "reclaim chart should use row {row} when later histories are absent"
         );
     }
 }

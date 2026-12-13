@@ -1792,7 +1792,7 @@ impl MemoryView<'_> {
                 &self.0.refault_history,
             ),
         ] {
-            if history.len < 2 || body.rows < offset + 3 {
+            if !paging_history_visible(history, body, offset) {
                 continue;
             }
             let mut values = [0.0_f32; HISTORY_CAPACITY];
@@ -1850,7 +1850,7 @@ impl MemoryView<'_> {
     }
 
     fn paint_reclaim_history(&self, grid: &mut CellGrid, body: Rect) {
-        if self.0.reclaim_history.len == 0 || body.rows < 10 || body.cols == 0 {
+        if self.0.reclaim_history.len == 0 || body.rows < 11 || body.cols == 0 {
             return;
         }
         let label_y = body.y.saturating_add(8);
@@ -1862,12 +1862,26 @@ impl MemoryView<'_> {
         if len == 0 || peak <= 0.0 {
             return;
         }
-        // Stop above the scan section that `paint_paging_histories` draws at
-        // row `PAGING_SCAN_ROW` of a tall panel.
-        let chart_end = body
-            .y
-            .saturating_add(body.rows)
-            .min(body.y.saturating_add(PAGING_SCAN_ROW));
+        // Stop at the first paging history section that will actually render.
+        let next_section = if paging_history_visible(
+            &self.0.scan_history,
+            body,
+            PAGING_SCAN_ROW,
+        ) {
+            Some(PAGING_SCAN_ROW)
+        } else if paging_history_visible(
+            &self.0.refault_history,
+            body,
+            PAGING_REFAULT_ROW,
+        ) {
+            Some(PAGING_REFAULT_ROW)
+        } else {
+            None
+        };
+        let chart_end = next_section.map_or_else(
+            || body.y.saturating_add(body.rows),
+            |offset| body.y.saturating_add(offset),
+        );
         let chart = Rect {
             x: body.x,
             y: label_y + 1,
@@ -1911,6 +1925,10 @@ impl MemoryView<'_> {
             viz_raster::area,
         );
     }
+}
+
+fn paging_history_visible(history: &MemoryHistory, body: Rect, offset: usize) -> bool {
+    history.len >= 2 && body.rows >= offset + 3
 }
 
 fn numeric_limit(limit: Option<thegn_metrics::collect::model::cgroup::Limit>) -> Option<u64> {

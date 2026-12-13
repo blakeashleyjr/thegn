@@ -85,7 +85,13 @@ impl Registry {
             copy_part(&mut self.backup, &frame.parts, id);
             let result = self.slots[id.index()].sample(ctx, frame);
             match result {
-                Ok(()) => self.health[id.index()] = self.health[id.index()].after_ok(),
+                Ok(()) => {
+                    if id == CollectorId::NetWifi {
+                        frame.parts.net_wifi.revision =
+                            self.backup.net_wifi.revision.saturating_add(1);
+                    }
+                    self.health[id.index()] = self.health[id.index()].after_ok();
+                }
                 Err(CollectError::Gone) => {
                     copy_part(&mut frame.parts, &self.backup, id);
                     self.slots[id.index()].close();
@@ -443,6 +449,65 @@ mod tests {
                 .due(Mode::Open, demand, 2)
                 .contains(CollectorId::Loadavg)
         );
+    }
+
+    struct WifiWritesThenFails(u8);
+    impl Collector for WifiWritesThenFails {
+        fn id(&self) -> CollectorId {
+            CollectorId::NetWifi
+        }
+        fn cadence(&self) -> Cadence {
+            Cadence::Every(1)
+        }
+        fn discover(&mut self, _env: &Env) -> Health {
+            Health::Ok
+        }
+        fn sample(&mut self, _ctx: &TickCtx, frame: &mut MonitorFrame) -> Result<(), CollectError> {
+            self.0 += 1;
+            frame.parts.net_wifi.ifaces.clear();
+            frame
+                .parts
+                .net_wifi
+                .ifaces
+                .push(crate::collect::model::net_wifi::WifiRow {
+                    ifindex: 7,
+                    signal_dbm: Some(if self.0 == 1 { -54 } else { -20 }),
+                    ..Default::default()
+                });
+            if self.0 == 1 {
+                frame.sampled.insert(CollectorId::NetWifi);
+                Ok(())
+            } else {
+                Err(CollectError::Parse("injected"))
+            }
+        }
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn successful_wifi_revision_advances_and_failed_attempt_restores_it() {
+        let mut registry = Registry::new(vec![Box::new(WifiWritesThenFails(0))]);
+        registry.discover(&Env::default());
+        let mut frame = MonitorFrame::default();
+        let demand = demand(CollectorId::NetWifi);
+        registry.tick(
+            Mode::Open,
+            demand,
+            &TickCtx { tick: 0, now_ms: 0 },
+            &mut frame,
+        );
+        assert_eq!(frame.parts.net_wifi.revision, 1);
+        assert_eq!(frame.parts.net_wifi.ifaces[0].signal_dbm, Some(-54));
+
+        let attempted = registry.tick(
+            Mode::Open,
+            demand,
+            &TickCtx { tick: 1, now_ms: 1 },
+            &mut frame,
+        );
+        assert!(attempted.contains(CollectorId::NetWifi));
+        assert_eq!(frame.parts.net_wifi.revision, 1);
+        assert_eq!(frame.parts.net_wifi.ifaces[0].signal_dbm, Some(-54));
     }
 
     #[test]
