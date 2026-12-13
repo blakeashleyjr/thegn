@@ -185,9 +185,14 @@ pub fn resolve_worktree(arg: Option<String>) -> PathBuf {
 /// Pure core of [`resolve_worktree`] (env/cwd read out) so the fallthrough is
 /// unit-testable. A `$THEGN_WORKTREE` that doesn't exist locally (a remote
 /// sprite's host path) is skipped in favor of the cwd's git toplevel.
+///
+/// An explicit worktree is made absolute against `cwd` and lexically cleaned
+/// (`.`, `..` and trailing separators), because records are keyed by the
+/// absolute worktree path: `--worktree .` or `--worktree wt/` must name the
+/// same record as the path the compositor stored.
 fn resolve_worktree_from(arg: Option<String>, env_wt: Option<String>, cwd: &Path) -> PathBuf {
     if let Some(arg) = arg {
-        return PathBuf::from(arg);
+        return absolute_clean(cwd, Path::new(&arg));
     }
     let env_wt = env_wt.map(PathBuf::from).filter(|p| p.exists());
     let top = thegn_core::repo::toplevel(cwd);
@@ -207,6 +212,32 @@ fn resolve_worktree_from(arg: Option<String>, env_wt: Option<String>, cwd: &Path
         (None, Some(env)) => env,
         (None, None) => cwd.to_path_buf(),
     }
+}
+
+/// `path` joined onto `cwd` when relative, with `.` dropped, `..` popped and
+/// trailing separators gone. Lexical only: symlinks are left as written.
+fn absolute_clean(cwd: &Path, path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component);
+                }
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                out.push(component);
+            }
+        }
+    }
+    out
 }
 
 /// Yes/no confirmation (gum if present, else a y/N stdin prompt).
@@ -262,6 +293,20 @@ mod resolve_worktree_tests {
             Path::new("/cwd"),
         );
         assert_eq!(got, PathBuf::from("/some/arg"));
+    }
+
+    #[test]
+    fn explicit_relative_arg_matches_the_stored_absolute_path() {
+        // Regression (THE-3296): `forward stop 3000 --worktree .` (or a trailing
+        // slash) was used verbatim, so it never matched the absolute worktree
+        // path the compositor records forwards under.
+        let cwd = Path::new("/home/dev/repo");
+        for arg in [".", "./", "/home/dev/repo/", "sub/..", "../repo"] {
+            let got = resolve_worktree_from(Some(arg.into()), None, cwd);
+            assert_eq!(got, PathBuf::from("/home/dev/repo"), "arg {arg:?}");
+        }
+        let got = resolve_worktree_from(Some("wt/".into()), None, cwd);
+        assert_eq!(got, PathBuf::from("/home/dev/repo/wt"));
     }
 
     fn git_repo(dir: &Path) {

@@ -746,22 +746,28 @@ fn remote_agents(view: &FleetView) -> std::collections::BTreeMap<String, FleetAg
     }
 }
 
+/// At most this many SSH probes run at once; each is bounded by the probe's
+/// own timeout, so the whole read takes about one probe per batch.
+const SSH_PROBE_CONCURRENCY: usize = 8;
+
+/// One registered SSH worktree awaiting its host probe.
+struct SshCandidate {
+    worktree: String,
+    ssh: thegn_core::placement::SshPlacement,
+    path: String,
+}
+
 /// SSH worktrees are not provider inventory rows. Read their registered location
-/// and make one bounded probe per worktree, on the command/control worker only.
+/// and probe each distinct SSH placement once, concurrently, on the
+/// command/control worker only.
 fn ssh_worktrees(cfg: &Config, only_env: Option<&str>) -> Vec<SshFleetWorktree> {
-    use thegn_core::store::WorkspaceStore;
-    let rows = match thegn_core::db::Db::open().and_then(|db| db.worktrees()) {
-        Ok(rows) => rows,
-        Err(error) => {
-            tracing::debug!(target: "thegn::fleet", %error, "SSH worktree records unavailable");
-            return Vec::new();
-        }
-    };
-    rows.into_iter()
+    let rows = ssh_worktree_records(thegn_core::db::Db::open_read_only_current);
+    let candidates = rows
+        .into_iter()
         .filter_map(|row| {
             let location = thegn_core::remote::GitLoc::from_db(&row.worktree, Some(&row.location));
             let path = match &location {
-                thegn_core::remote::GitLoc::Remote { path, .. } => Some(path.as_str()),
+                thegn_core::remote::GitLoc::Remote { path, .. } => path.clone(),
                 thegn_core::remote::GitLoc::Local(_)
                 | thegn_core::remote::GitLoc::Provider { .. } => return None,
             };
@@ -778,16 +784,83 @@ fn ssh_worktrees(cfg: &Config, only_env: Option<&str>) -> Vec<SshFleetWorktree> 
             if only_env.is_some_and(|name| name != env.name.as_str()) {
                 return None;
             }
-            let status = crate::ssh_probe::probe(&ssh, path);
-            Some(SshFleetWorktree {
+            Some(SshCandidate {
                 worktree: row.worktree,
-                host: status.host,
-                state: if status.reachable {
+                ssh,
+                path,
+            })
+        })
+        .collect();
+    probe_ssh_candidates(candidates, &|ssh, path| crate::ssh_probe::probe(ssh, path))
+}
+
+/// The registered worktree rows, read without creating or migrating the state
+/// DB: a fleet report is a read, and a missing DB simply has no SSH worktrees.
+fn ssh_worktree_records(
+    open: impl FnOnce() -> Result<Option<thegn_core::db::Db>>,
+) -> Vec<thegn_core::models::WorktreeRow> {
+    use thegn_core::store::WorkspaceStore;
+    match open() {
+        Ok(Some(db)) => db.worktrees().unwrap_or_else(|error| {
+            tracing::debug!(target: "thegn::fleet", %error, "SSH worktree records unavailable");
+            Vec::new()
+        }),
+        Ok(None) => Vec::new(),
+        Err(error) => {
+            tracing::debug!(target: "thegn::fleet", %error, "SSH worktree records unavailable");
+            Vec::new()
+        }
+    }
+}
+
+/// Probe each distinct SSH placement once (worktrees sharing a host share its
+/// answer), running up to `SSH_PROBE_CONCURRENCY` probes at a time so N
+/// worktrees on unreachable hosts cost about one probe timeout, not N.
+fn probe_ssh_candidates(
+    candidates: Vec<SshCandidate>,
+    probe: &(
+         dyn Fn(&thegn_core::placement::SshPlacement, Option<&str>) -> crate::ssh_probe::SshStatus
+             + Sync
+     ),
+) -> Vec<SshFleetWorktree> {
+    let mut distinct: Vec<(String, &SshCandidate)> = Vec::new();
+    for candidate in &candidates {
+        let key = crate::ssh_probe::placement_key(&candidate.ssh);
+        if !distinct.iter().any(|(seen, _)| *seen == key) {
+            distinct.push((key, candidate));
+        }
+    }
+    let mut statuses = std::collections::HashMap::new();
+    for batch in distinct.chunks(SSH_PROBE_CONCURRENCY) {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|(key, candidate)| {
+                    let handle = scope.spawn(move || probe(&candidate.ssh, Some(&candidate.path)));
+                    (key, handle)
+                })
+                .collect();
+            for (key, handle) in handles {
+                if let Ok(status) = handle.join() {
+                    statuses.insert(key.clone(), status);
+                }
+            }
+        });
+    }
+    candidates
+        .iter()
+        .map(|candidate| {
+            let status = statuses.get(&crate::ssh_probe::placement_key(&candidate.ssh));
+            SshFleetWorktree {
+                worktree: candidate.worktree.clone(),
+                host: status
+                    .map_or_else(|| candidate.ssh.host.clone(), |status| status.host.clone()),
+                state: if status.is_some_and(|status| status.reachable) {
                     "reachable".into()
                 } else {
                     "unreachable".into()
                 },
-            })
+            }
         })
         .collect()
 }
@@ -2078,6 +2151,101 @@ mod tests {
         assert!(text.contains("SSH worktrees:"), "{text}");
         assert!(text.contains("test-host"), "{text}");
         assert!(text.contains("reachable"), "{text}");
+    }
+
+    fn ssh_candidate(worktree: &str, host: &str) -> SshCandidate {
+        SshCandidate {
+            worktree: worktree.into(),
+            ssh: thegn_core::placement::SshPlacement::plain(
+                host.into(),
+                22,
+                false,
+                thegn_core::placement::TransportKind::Ssh,
+            ),
+            path: format!("/srv/{worktree}"),
+        }
+    }
+
+    fn unreachable_status(host: &str) -> crate::ssh_probe::SshStatus {
+        crate::ssh_probe::probe_with(
+            &thegn_core::placement::SshPlacement::plain(
+                host.into(),
+                22,
+                false,
+                thegn_core::placement::TransportKind::Ssh,
+            ),
+            None,
+            |_, _| Some((crate::ssh_probe::SshProbeResult::TimedOut, String::new())),
+        )
+    }
+
+    #[test]
+    fn ssh_worktrees_on_one_host_share_one_probe() {
+        // Regression (THE-3296): ten worktrees on one unreachable host cost ten
+        // sequential probe timeouts.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let candidates = (0..10)
+            .map(|index| ssh_candidate(&format!("wt-{index}"), "build-host-1"))
+            .collect();
+        let rows = probe_ssh_candidates(candidates, &|ssh, _| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            unreachable_status(&ssh.host)
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(rows.len(), 10);
+        assert!(
+            rows.iter()
+                .all(|row| row.host == "build-host-1" && row.state == "unreachable")
+        );
+        assert_eq!(rows[3].worktree, "wt-3");
+    }
+
+    #[test]
+    fn ssh_probes_of_distinct_hosts_run_concurrently() {
+        // Regression (THE-3296): distinct hosts were probed one after another,
+        // so each slow host added a full probe timeout. Every fake probe waits
+        // until all four are in flight; run in sequence, none of them sees that.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let in_flight = AtomicUsize::new(0);
+        let saw_all = AtomicUsize::new(0);
+        let candidates = (1..=4)
+            .map(|index| ssh_candidate(&format!("wt-{index}"), &format!("build-host-{index}")))
+            .collect();
+        let rows = probe_ssh_candidates(candidates, &|ssh, _| {
+            in_flight.fetch_add(1, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while in_flight.load(Ordering::SeqCst) < 4 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if in_flight.load(Ordering::SeqCst) >= 4 {
+                saw_all.fetch_add(1, Ordering::SeqCst);
+            }
+            unreachable_status(&ssh.host)
+        });
+        assert_eq!(saw_all.load(Ordering::SeqCst), 4, "probes ran sequentially");
+        let hosts: Vec<_> = rows.iter().map(|row| row.host.as_str()).collect();
+        assert_eq!(
+            hosts,
+            [
+                "build-host-1",
+                "build-host-2",
+                "build-host-3",
+                "build-host-4"
+            ]
+        );
+    }
+
+    #[test]
+    fn ssh_worktree_read_does_not_create_the_state_db() {
+        // Regression (THE-3296): the SSH worktree read opened the state DB
+        // read-write, creating it on a fresh machine as a side effect of
+        // `fleet list`.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn").join("thegn.db");
+        let rows = ssh_worktree_records(|| thegn_core::db::Db::open_read_only_current_at(&path));
+        assert!(rows.is_empty());
+        assert!(!path.exists(), "a read created the state DB");
+        assert!(!path.parent().unwrap().exists());
     }
 
     #[test]

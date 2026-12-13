@@ -40,12 +40,33 @@ pub(crate) struct SshStatus {
 pub(crate) fn probe(ssh: &SshPlacement, path: Option<&str>) -> SshStatus {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<ProbeCache>> = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(ProbeCache::default()));
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    probe_cached_with(&mut cache, ssh, path, Instant::now(), run_probe)
+    probe_shared_with(cache, ssh, path, Instant::now, run_probe)
 }
 
+/// The cache lock is held only to read or record a sample, never across the
+/// SSH call itself, so callers probing distinct hosts concurrently (`fleet
+/// list`) are not serialized behind one slow or unreachable host.
+fn probe_shared_with(
+    cache: &std::sync::Mutex<ProbeCache>,
+    ssh: &SshPlacement,
+    path: Option<&str>,
+    now: impl Fn() -> Instant,
+    runner: impl FnOnce(&[String], Duration) -> Option<(SshProbeResult, String)>,
+) -> SshStatus {
+    let lock = || {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some(status) = lock().cached(ssh, path, now()) {
+        return status;
+    }
+    let status = probe_with(ssh, path, runner);
+    lock().record(ssh, now(), &status);
+    status
+}
+
+#[cfg(test)]
 fn probe_cached_with(
     cache: &mut ProbeCache,
     ssh: &SshPlacement,
@@ -53,23 +74,39 @@ fn probe_cached_with(
     now: Instant,
     runner: impl FnOnce(&[String], Duration) -> Option<(SshProbeResult, String)>,
 ) -> SshStatus {
-    cache.entries.retain(|_, (sampled_at, _)| {
-        now.saturating_duration_since(*sampled_at) < STATUS_REFRESH_INTERVAL
-    });
-    let key = placement_key(ssh);
-    if let Some((sampled_at, status)) = cache.entries.get(&key)
-        && now.saturating_duration_since(*sampled_at) < STATUS_REFRESH_INTERVAL
-    {
-        let mut status = status.clone();
-        status.worktree_path = path.map(str::to_owned);
+    if let Some(status) = cache.cached(ssh, path, now) {
         return status;
     }
     let status = probe_with(ssh, path, runner);
-    cache.entries.insert(key, (now, status.clone()));
+    cache.record(ssh, now, &status);
     status
 }
 
-fn placement_key(ssh: &SshPlacement) -> String {
+impl ProbeCache {
+    fn cached(
+        &mut self,
+        ssh: &SshPlacement,
+        path: Option<&str>,
+        now: Instant,
+    ) -> Option<SshStatus> {
+        self.entries.retain(|_, (sampled_at, _)| {
+            now.saturating_duration_since(*sampled_at) < STATUS_REFRESH_INTERVAL
+        });
+        let (_, status) = self.entries.get(&placement_key(ssh))?;
+        let mut status = status.clone();
+        status.worktree_path = path.map(str::to_owned);
+        Some(status)
+    }
+
+    fn record(&mut self, ssh: &SshPlacement, now: Instant, status: &SshStatus) {
+        self.entries
+            .insert(placement_key(ssh), (now, status.clone()));
+    }
+}
+
+/// Identity of one SSH placement for probe sharing: two worktrees with equal
+/// keys reach the same host the same way, so one probe answers for both.
+pub(crate) fn placement_key(ssh: &SshPlacement) -> String {
     format!(
         "{}:{}:{:?}:{}:{:?}:{:?}:{:?}:{:?}",
         ssh.host,
@@ -330,6 +367,46 @@ mod tests {
             assert_eq!(status.worktree_path.as_deref(), Some("/srv/worktree"));
         }
         assert_eq!(launches, 12);
+    }
+
+    #[test]
+    fn probes_of_distinct_hosts_do_not_wait_on_each_other_behind_the_cache_lock() {
+        // Regression (THE-3296): the shared cache lock was held across the SSH
+        // call, so concurrent `fleet list` probes of distinct hosts ran one
+        // after another. Each fake probe waits until both are in flight; with
+        // the lock held across the call the second never starts and the first
+        // gives up.
+        use std::sync::atomic::Ordering;
+        let cache = std::sync::Mutex::new(ProbeCache::default());
+        let met = std::sync::atomic::AtomicUsize::new(0);
+        let hosts = [
+            SshPlacement::plain("build-host-1".into(), 22, false, TransportKind::Ssh),
+            SshPlacement::plain("build-host-2".into(), 22, false, TransportKind::Ssh),
+        ];
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for host in &hosts {
+                let (cache, met, tx) = (&cache, &met, tx.clone());
+                scope.spawn(move || {
+                    probe_shared_with(cache, host, None, Instant::now, |_, _| {
+                        met.fetch_add(1, Ordering::SeqCst);
+                        let deadline = Instant::now() + Duration::from_secs(3);
+                        while met.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        tx.send(met.load(Ordering::SeqCst) >= 2).unwrap();
+                        Some((SshProbeResult::Unreachable, String::new()))
+                    });
+                });
+            }
+        });
+        drop(tx);
+        let seen: Vec<bool> = rx.iter().collect();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[0],
+            "the first probe ran alone: the cache lock serialized the probes"
+        );
     }
 
     #[test]

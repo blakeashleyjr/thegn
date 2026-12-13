@@ -103,6 +103,10 @@ fn enqueue(
     brief_file: Option<&std::path::Path>,
     priority: i64,
 ) -> Result<(LaneRow, bool)> {
+    // One queue name per queue: surrounding whitespace must not split
+    // idempotency (`--queue "default "` is the `default` queue).
+    let queue = queue.trim();
+    anyhow::ensure!(!queue.is_empty(), "queue must not be empty");
     if let Some(row) = db.lane_for_issue(queue, spec.issue)? {
         return Ok((row, false));
     }
@@ -274,6 +278,21 @@ mod tests {
         let (again, inserted) = enqueue(&db, spec, "default", Some(&brief), 0).unwrap();
         assert!(!inserted);
         assert_eq!(again.id, first.id);
+    }
+
+    #[test]
+    fn queue_whitespace_does_not_split_idempotency() {
+        // Regression (THE-3296): the queue was stored untrimmed, so
+        // `--queue "default "` and `--queue default` queued one issue twice.
+        let db = Db::open_memory().unwrap();
+        let spec = parse_spec("THE-2963").unwrap();
+        let (first, inserted) = enqueue(&db, spec, "default ", None, 0).unwrap();
+        assert!(inserted);
+        assert_eq!(first.queue, "default");
+        let (again, inserted) = enqueue(&db, spec, " default", None, 0).unwrap();
+        assert!(!inserted);
+        assert_eq!(again.id, first.id);
+        assert!(enqueue(&db, spec, "   ", None, 0).is_err());
     }
 
     #[test]
