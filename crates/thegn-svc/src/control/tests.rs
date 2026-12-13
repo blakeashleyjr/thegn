@@ -2829,6 +2829,22 @@ async fn automation_and_tool_verbs_have_catalog_routes_and_exact_scopes() {
             .status(),
         StatusCode::FORBIDDEN
     );
+    // THE-3419: "exact" means Write (and Git) do not imply Exec either; a
+    // write-capable token must be refused before the handler runs.
+    let write = token(&r, "read,write,git");
+    assert_eq!(
+        router(r.state.clone())
+            .oneshot(tool_request(&write))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        !r.api.calls().iter().any(|call| call == "tools_run"),
+        "refused tools.run reached the handler: {:?}",
+        r.api.calls()
+    );
     assert_eq!(
         router(r.state.clone())
             .oneshot(tool_request(&exec))
@@ -3304,11 +3320,11 @@ async fn mutating_calls_and_rejections_emit_audit_records() {
     // No record carries a token secret (only the public pairing id half).
     for m in &recs {
         for v in m.values() {
+            // THE-3419: check every bearer this test used, and the secret
+            // prefix anywhere in a value, not only at its start.
             assert!(!v.contains(&git), "audit record leaked a token: {m:?}");
-            assert!(
-                !v.starts_with("tgc1_"),
-                "audit record leaked a token: {m:?}"
-            );
+            assert!(!v.contains(&read), "audit record leaked a token: {m:?}");
+            assert!(!v.contains("tgc1_"), "audit record leaked a token: {m:?}");
         }
     }
 }
