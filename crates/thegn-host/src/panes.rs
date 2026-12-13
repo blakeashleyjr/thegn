@@ -954,7 +954,9 @@ fn native_reattach_session(
     sandbox_id: &str,
 ) -> Option<String> {
     persisted
-        .filter(|s| s.provider == provider_name && s.id == sandbox_id)
+        .filter(|s| {
+            s.provider.trim().eq_ignore_ascii_case(provider_name.trim()) && s.id == sandbox_id
+        })
         .map(|s| s.session.clone())
 }
 
@@ -1545,6 +1547,7 @@ impl Panes {
             }
         }
         self.table.remove(&id);
+        self.forget_pane_metadata(id);
     }
 
     /// Reserve `n` fresh, never-reused pane ids and return the first. Used to
@@ -1933,7 +1936,6 @@ impl Panes {
                     let (detach, kill) = materialize_rollback_plan(&map, &reattached);
                     for id in detach {
                         self.detach_pane(id);
-                        self.forget_pane_metadata(id);
                     }
                     for id in kill {
                         self.table.remove(&id);
@@ -2758,7 +2760,12 @@ mod tests {
             Some("sess-1".to_string())
         );
         assert_eq!(
-            native_reattach_session(Some(&session("daemon", "/tmp/app")), "sprites", "sb-1"),
+            native_reattach_session(Some(&session("Sprites", "sb-1")), "sprites", "sb-1"),
+            Some("sess-1".to_string()),
+            "provider identity matches the factory's case-insensitive normalization"
+        );
+        assert_eq!(
+            native_reattach_session(Some(&session("daemon", "sb-1")), "sprites", "sb-1"),
             None,
             "a pane-daemon session is not a provider exec session"
         );
@@ -2785,38 +2792,55 @@ mod tests {
     }
 
     #[test]
+    fn detaching_a_pane_forgets_its_spawn_metadata() {
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let mut panes = Panes::new(tx);
+        panes.insert_test_pane(7);
+        panes.spawn_times.insert(7, std::time::Instant::now());
+        panes.launch_started_at.insert(7, std::time::Instant::now());
+
+        panes.detach_pane(7);
+
+        assert!(!panes.table.contains_key(&7));
+        assert!(panes.pane_age(7).is_none());
+        assert!(!panes.launch_started_at.contains_key(&7));
+    }
+
+    #[test]
     fn partial_materialize_keeps_focus_and_history_on_live_leaves() {
-        // Leaf `second` is already live and focused; only `first` is missing
-        // (a split, or a retry after a failed spawn). Materializing `first`
-        // must not move focus off `second` nor drop `second` from history.
+        // The middle leaf is missing; the first and last leaves are already
+        // live. Materialization must preserve the previously focused live leaf
+        // in history so closing the current focus returns to it.
         let _state = crate::testenv::IsolatedState::new();
         let mut session = one_tab_session();
         let path = session.worktrees[0].path.clone();
         let tab = &mut session.worktrees[0].tabs[0];
         let first = tab.center.pane_ids()[0];
         let second = first + 1000;
+        let third = first + 2000;
         assert!(tab.center.split(first, crate::center::Dir::Row, second));
+        assert!(tab.center.split(second, crate::center::Dir::Row, third));
         tab.focus_history.clear();
+        tab.focus_pane(third);
         tab.focus_pane(first);
-        tab.focus_pane(second);
         let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(1024);
         let mut panes = Panes::new(tx);
-        panes.insert_test_pane(second);
+        panes.insert_test_pane(first);
+        panes.insert_test_pane(third);
         let cfg = thegn_core::config::Config::default();
-        let specs = [(first, host_spec(&["/bin/sh"], Vec::new()))];
+        let specs = [(second, host_spec(&["/bin/sh"], Vec::new()))];
         let chrome = layout::compute(160, 40, true, true);
 
         panes
             .materialize_with_specs(&cfg, tab, &path, &specs, chrome.center, &[], None)
             .expect("materialize the missing leaf");
 
-        assert!(panes.table.contains_key(&first));
-        assert_eq!(tab.focused_pane, second, "focus stays on the live leaf");
-        assert_eq!(
-            tab.focus_history,
-            vec![first, second],
-            "history keeps the live leaf"
-        );
+        assert!(panes.table.contains_key(&second));
+        assert_eq!(tab.focused_pane, first, "focus stays on the live leaf");
+
+        assert!(tab.remove_pane_and_refocus(first), "close focused first leaf");
+        assert_eq!(tab.focused_pane, third, "focus returns to prior live leaf");
+        assert_ne!(tab.focused_pane, first, "return target is not first tree leaf");
     }
 
     #[test]

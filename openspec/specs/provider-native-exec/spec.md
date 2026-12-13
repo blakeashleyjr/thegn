@@ -45,18 +45,26 @@ An env's provider config SHALL accept an `exec` mode of `auto`, `api`, or `cli` 
 
 ### Requirement: Native exec sessions reattach across restart
 
-A native-exec pane's provider session id SHALL be persisted with the tab layout, and on restart the pane MUST reattach that session (replaying its scrollback) when it still exists, falling back to a fresh exec otherwise.
+A native-exec pane's provider session id SHALL be persisted with the tab layout. On restart, the pane MUST reattach and replay scrollback when the persisted provider and sandbox match the currently selected target and the session remains live. If the selected provider or sandbox differs, the pane SHALL start a fresh exec on the selected target without trying to attach the old target's session. During recovery on the same target, a fresh exec is allowed only after a successful, valid authoritative session roster proves the persisted identifier absent.
 
 #### Scenario: Restart resumes the live session
 
 - **WHEN** thegn restarts with a persisted native-exec pane whose remote session is still alive
 - **THEN** the resurrected pane reattaches and replays the scrollback rather than starting a new shell
 
+#### Scenario: Selected target changed since the session was persisted
+
+- **WHEN** the persisted session's provider or sandbox differs from the currently selected target
+- **THEN** the pane starts a fresh exec on the selected target without attaching the persisted session
+
 ### Requirement: Provider fallback requires authoritative session absence
 
-Native provider recovery SHALL open a fresh session only after a successful,
-valid authoritative session roster proves the persisted identifier is absent.
-Named sessions MUST remain on their native identity-bearing transport.
+Native provider recovery on the same provider and sandbox SHALL open a fresh
+session only after a successful, valid authoritative session roster proves the
+persisted identifier is absent. Named sessions MUST remain on their native
+identity-bearing transport. A provider or sandbox change selects a different
+target and starts a fresh exec there; the old target's session identifier is
+not queried against the newly selected target.
 
 #### Scenario: Provider roster is inaccessible
 
