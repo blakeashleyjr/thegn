@@ -438,8 +438,13 @@ pub fn band(lo: &[f32], hi: &[f32], table: &RasterTable, buf: &mut CellBuf) {
         for c in 0..buf.w {
             let low = clamp01(aligned_sample(lo, c, buf.w).unwrap_or(0.0));
             let high = clamp01(aligned_sample(hi, c, buf.w).unwrap_or(0.0));
-            let lower = (low.min(high) * buf.h as f32).floor() as usize;
-            let upper = (high.max(low) * buf.h as f32).ceil() as usize;
+            let lower =
+                ((low.min(high) * buf.h as f32).floor() as usize).min(buf.h.saturating_sub(1));
+            let mut upper = (high.max(low) * buf.h as f32).ceil() as usize;
+            if high.max(low) > 0.0 {
+                // A flat band on a cell edge still covers one cell, as in braille.
+                upper = upper.max(lower + 1);
+            }
             for r in 0..buf.h {
                 let d = buf.h - 1 - r;
                 if d >= lower && d < upper {
@@ -1033,6 +1038,29 @@ mod tests {
         b.reset(1, 4);
         mirrored(&[1.0], &[1.0], &RasterTable::ASCII, &mut b);
         assert_eq!(chars(&b), ["#", "#", "#", "#"]);
+    }
+
+    #[test]
+    fn ascii_flat_band_at_a_cell_boundary_stays_visible() {
+        // A flat band (lo == hi) whose value lands exactly on a cell edge used
+        // to draw nothing in ASCII, while braille draws one dot for it.
+        let mut b = CellBuf::new();
+        b.reset(1, 2);
+        band(&[1.0], &[1.0], &RasterTable::ASCII, &mut b);
+        assert_eq!(chars(&b), [":", " "]);
+        b.reset(1, 2);
+        band(&[0.5], &[0.5], &RasterTable::ASCII, &mut b);
+        assert_eq!(chars(&b), [":", " "]);
+        // Braille shows both flat bands too.
+        for v in [1.0, 0.5] {
+            b.reset(1, 2);
+            band(&[v, v], &[v, v], &RasterTable::FULL, &mut b);
+            assert_ne!(chars(&b), ["\u{2800}", "\u{2800}"]);
+        }
+        // An all-zero band and a missing sample stay blank.
+        b.reset(2, 2);
+        band(&[0.0], &[0.0], &RasterTable::ASCII, &mut b);
+        assert_eq!(chars(&b), ["  ", "  "]);
     }
 
     #[test]
