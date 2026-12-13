@@ -5,7 +5,7 @@
 #![allow(clippy::disallowed_macros)]
 
 use clap::Subcommand;
-use thegn_core::log_view::{LogLevel, parse_log_line};
+use thegn_core::log_view::{LogLevel, LogLine, parse_log_line};
 
 #[derive(Subcommand, Clone)]
 pub enum Action {
@@ -57,7 +57,9 @@ pub fn run(cfg: &thegn_core::config::Config, action: Action) -> anyhow::Result<(
                 println!("{}", log_path.display());
                 return Ok(());
             }
-            if !log_path.exists() {
+            if !log_path.exists()
+                && !(run.is_some() && log_path.with_file_name(DAEMON_LOG_FILE).exists())
+            {
                 eprintln!(
                     "log file not found: {} (set THEGN_LOG to enable logging)",
                     log_path.display()
@@ -67,24 +69,14 @@ pub fn run(cfg: &thegn_core::config::Config, action: Action) -> anyhow::Result<(
 
             let threshold = parse_level(level.as_deref())?;
             let filter_lc = filter.map(|f| f.to_lowercase());
-
-            let content = std::fs::read_to_string(&log_path)?;
-            let filtered: Vec<_> = content
-                .lines()
-                .filter_map(parse_log_line)
-                .filter(|l| {
-                    threshold.is_none_or(|thr| l.level <= thr)
-                        && filter_lc
-                            .as_deref()
-                            .is_none_or(|f| l.raw.to_lowercase().contains(f))
-                        && run
-                            .as_deref()
-                            .is_none_or(|r| thegn_core::log_view::line_run_id(&l.raw) == Some(r))
-                })
-                .collect();
-
-            let start = filtered.len().saturating_sub(lines);
-            for l in &filtered[start..] {
+            let filtered = tail_entries(
+                &log_path,
+                threshold,
+                filter_lc.as_deref(),
+                run.as_deref(),
+                lines,
+            )?;
+            for l in &filtered {
                 println!("{}", tail_output(l, json));
             }
         }
@@ -97,25 +89,108 @@ pub fn run(cfg: &thegn_core::config::Config, action: Action) -> anyhow::Result<(
 
             let threshold = parse_level(level.as_deref())?;
             let filter_lc = filter.map(|f| f.to_lowercase());
-
-            let content = std::fs::read_to_string(&log_path)?;
-            let count = content
-                .lines()
-                .filter_map(parse_log_line)
-                .filter(|l| {
-                    threshold.is_none_or(|thr| l.level <= thr)
-                        && filter_lc
-                            .as_deref()
-                            .is_none_or(|f| l.raw.to_lowercase().contains(f))
-                })
-                .count();
+            let count = count_entries(&log_path, threshold, filter_lc.as_deref())?;
             println!("{count}");
         }
     }
     Ok(())
 }
 
-fn tail_output(line: &thegn_core::log_view::LogLine, json: bool) -> String {
+fn entry_matches(l: &LogLine, threshold: Option<LogLevel>, filter_lc: Option<&str>) -> bool {
+    threshold.is_none_or(|thr| l.level <= thr)
+        && filter_lc.is_none_or(|f| l.raw.to_lowercase().contains(f))
+}
+
+/// The last `lines` matching entries of `log_path`. With `run`, the daemon's
+/// sibling file is read too and both are merged by timestamp: `--run`
+/// correlates one process run across the compositor's and the daemon's
+/// files, and a daemon run has no lines in `thegn.log` at all. A missing
+/// file contributes no entries.
+fn tail_entries(
+    log_path: &std::path::Path,
+    threshold: Option<LogLevel>,
+    filter_lc: Option<&str>,
+    run: Option<&str>,
+    lines: usize,
+) -> std::io::Result<Vec<LogLine>> {
+    let mut entries = read_entries(log_path)?;
+    if run.is_some() {
+        let daemon = read_entries(&log_path.with_file_name(DAEMON_LOG_FILE))?;
+        entries = merge_by_timestamp(entries, daemon);
+    }
+    let mut filtered: Vec<_> = entries
+        .into_iter()
+        .filter(|l| {
+            entry_matches(l, threshold, filter_lc)
+                && run.is_none_or(|r| thegn_core::log_view::line_run_id(&l.raw) == Some(r))
+        })
+        .collect();
+    let start = filtered.len().saturating_sub(lines);
+    Ok(filtered.split_off(start))
+}
+
+/// The number of matching entries in `log_path`.
+fn count_entries(
+    log_path: &std::path::Path,
+    threshold: Option<LogLevel>,
+    filter_lc: Option<&str>,
+) -> std::io::Result<usize> {
+    Ok(read_entries(log_path)?
+        .iter()
+        .filter(|l| entry_matches(l, threshold, filter_lc))
+        .count())
+}
+
+/// Parsed entries of one log file; a missing file has none.
+fn read_entries(path: &std::path::Path) -> std::io::Result<Vec<LogLine>> {
+    match read_log_lossy(path) {
+        Ok(content) => Ok(parse_entries(&content)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The pane daemon's own log file, a sibling of `thegn.log` (see
+/// `thegn_core::log_trace::Role::Daemon`).
+const DAEMON_LOG_FILE: &str = "thegn-daemon.log";
+
+/// Read a log file, replacing invalid UTF-8 instead of failing: a torn or
+/// partial write must not make every other line unreadable.
+fn read_log_lossy(path: &std::path::Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Parse log content into entries. A line that does not parse as a log
+/// record (backtrace frame, pretty-printed error) is a continuation of the
+/// previous record and is appended to its `raw` and `message`, so `tail`
+/// shows it and `--filter` can match it. Lines before the first record are
+/// dropped.
+fn parse_entries(content: &str) -> Vec<LogLine> {
+    let mut entries: Vec<LogLine> = Vec::new();
+    for line in content.lines() {
+        if let Some(parsed) = parse_log_line(line) {
+            entries.push(parsed);
+        } else if let Some(prev) = entries.last_mut() {
+            prev.raw.push('\n');
+            prev.raw.push_str(line);
+            prev.message.push('\n');
+            prev.message.push_str(line);
+        }
+    }
+    entries
+}
+
+/// Merge two files' entries into timestamp order. Both sinks write the same
+/// fixed-width local timestamp, so string order is time order; the sort is
+/// stable, keeping each file's own order for equal timestamps.
+fn merge_by_timestamp(mut a: Vec<LogLine>, b: Vec<LogLine>) -> Vec<LogLine> {
+    a.extend(b);
+    a.sort_by(|x, y| x.timestamp.cmp(&y.timestamp));
+    a
+}
+
+fn tail_output(line: &LogLine, json: bool) -> String {
     if json {
         let obj = serde_json::json!({
             "timestamp": line.timestamp,
@@ -125,7 +200,13 @@ fn tail_output(line: &thegn_core::log_view::LogLine, json: bool) -> String {
         });
         thegn_core::pipeline_report::json_terminal_safe(&obj.to_string()).into_owned()
     } else {
-        thegn_core::pipeline_report::display_cell(&line.raw)
+        // Sanitize each physical line on its own so a multi-line record keeps
+        // its line breaks instead of having them replaced.
+        line.raw
+            .split('\n')
+            .map(thegn_core::pipeline_report::display_cell)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
@@ -143,8 +224,111 @@ fn parse_level(s: Option<&str>) -> anyhow::Result<Option<LogLevel>> {
 
 #[cfg(test)]
 mod tests {
-    use super::tail_output;
+    use super::{DAEMON_LOG_FILE, count_entries, tail_entries, tail_output};
     use thegn_core::log_view::{LogLevel, LogLine};
+
+    fn write_logs(host: &[u8], daemon: Option<&[u8]>) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let host_path = dir.path().join("thegn.log");
+        std::fs::write(&host_path, host).unwrap();
+        if let Some(d) = daemon {
+            std::fs::write(dir.path().join(DAEMON_LOG_FILE), d).unwrap();
+        }
+        (dir, host_path)
+    }
+
+    fn raws(lines: &[LogLine]) -> Vec<&str> {
+        lines.iter().map(|l| l.raw.as_str()).collect()
+    }
+
+    #[test]
+    fn tail_run_reads_daemon_log_and_merges_by_timestamp() {
+        let host = b"2026-12-12T10:00:01  INFO  thegn::host  proc=host run=r1  host one\n\
+2026-12-12T10:00:03  INFO  thegn::host  proc=host run=r1  host two\n\
+2026-12-12T10:00:04  INFO  thegn::host  proc=host run=other  unrelated\n";
+        let daemon = b"2026-12-12T10:00:00  INFO  thegn::daemon  proc=daemon run=r1  daemon zero\n\
+2026-12-12T10:00:02  INFO  thegn::daemon  proc=daemon run=r1  daemon one\n\
+2026-12-12T10:00:05  INFO  thegn::daemon  proc=daemon run=d9  daemon only\n";
+        let (_dir, path) = write_logs(host, Some(daemon));
+
+        let out = tail_entries(&path, None, None, Some("r1"), 50).unwrap();
+        let msgs: Vec<_> = out.iter().map(|l| l.message.as_str()).collect();
+        assert_eq!(msgs, ["daemon zero", "host one", "daemon one", "host two"]);
+
+        // A daemon-only run is found even though thegn.log has none of it.
+        let out = tail_entries(&path, None, None, Some("d9"), 50).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].message, "daemon only");
+
+        // Without --run, tail stays on thegn.log alone.
+        let out = tail_entries(&path, None, None, None, 50).unwrap();
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|l| l.target == "thegn::host"));
+    }
+
+    #[test]
+    fn tail_run_works_when_only_the_daemon_log_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.log");
+        std::fs::write(
+            dir.path().join(DAEMON_LOG_FILE),
+            "2026-12-12T10:00:00  INFO  thegn::daemon  proc=daemon run=d1  up\n",
+        )
+        .unwrap();
+        let out = tail_entries(&path, None, None, Some("d1"), 50).unwrap();
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn tail_and_count_survive_invalid_utf8() {
+        let mut host = b"2026-12-12T10:00:00  INFO  thegn::x  before\n".to_vec();
+        host.extend_from_slice(b"2026-12-12T10:00:01  WARN  thegn::x  torn \xff write\n");
+        host.extend_from_slice(b"2026-12-12T10:00:02  INFO  thegn::x  after\n");
+        let (_dir, path) = write_logs(&host, None);
+
+        let out = tail_entries(&path, None, None, None, 50).unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[1].message, "torn \u{fffd} write");
+        assert_eq!(count_entries(&path, None, None).unwrap(), 3);
+        assert_eq!(count_entries(&path, Some(LogLevel::Warn), None).unwrap(), 1);
+    }
+
+    #[test]
+    fn continuation_lines_attach_to_the_previous_entry() {
+        let host = concat!(
+            "orphan before any record\n",
+            "2026-12-12T10:00:00  ERROR thegn::x  request failed:\n",
+            "Error {\n",
+            "    kind: DeepCause,\n",
+            "}\n",
+            "2026-12-12T10:00:01  INFO  thegn::x  next\n",
+        )
+        .as_bytes();
+        let (_dir, path) = write_logs(host, None);
+
+        let out = tail_entries(&path, None, None, None, 50).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            out[0].raw,
+            "2026-12-12T10:00:00  ERROR thegn::x  request failed:\nError {\n    kind: DeepCause,\n}"
+        );
+        assert_eq!(
+            out[0].message,
+            "request failed:\nError {\n    kind: DeepCause,\n}"
+        );
+        assert_eq!(out[1].message, "next");
+
+        // --filter matches text that lives only on a continuation line.
+        let hit = tail_entries(&path, None, Some("deepcause"), None, 50).unwrap();
+        assert_eq!(raws(&hit).len(), 1);
+        assert!(hit[0].raw.starts_with("2026-12-12T10:00:00  ERROR"));
+        assert_eq!(count_entries(&path, None, Some("deepcause")).unwrap(), 1);
+
+        // Human output keeps the line breaks, each physical line sanitized.
+        let human = tail_output(&out[0], false);
+        assert_eq!(human.lines().count(), 4);
+        assert!(human.ends_with("    kind: DeepCause,\n}"));
+    }
 
     #[test]
     fn tail_output_neutralizes_controls_in_human_and_json() {
