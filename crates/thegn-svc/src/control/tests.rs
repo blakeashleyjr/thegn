@@ -55,6 +55,10 @@ struct FakeApi {
     issue_patches: Mutex<Vec<thegn_core::issue::IssuePatch>>,
     fail_issues_list_with_resource_exhausted: std::sync::atomic::AtomicBool,
     events: std::sync::OnceLock<tokio::sync::broadcast::Sender<Arc<EventFrame>>>,
+    /// The live-frame sender of the last `attach`, kept so the attach pump
+    /// stays in its loop (dropping it closes the stream right after the
+    /// snapshot, leaving no upstream to test).
+    attach_frames: Mutex<Option<tokio::sync::mpsc::Sender<EventFrame>>>,
 }
 
 impl FakeApi {
@@ -439,8 +443,9 @@ impl ControlApi for FakeApi {
         _history: bool,
     ) -> BoxFuture<'a, ControlResult<AttachReply>> {
         self.record("attach");
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        *self.attach_frames.lock().unwrap() = Some(tx);
         Box::pin(async {
-            let (_tx, rx) = tokio::sync::mpsc::channel(1);
             Ok(AttachReply {
                 snapshot: EventFrame::PaneSnapshot {
                     session: "s1".into(),
@@ -4502,4 +4507,289 @@ async fn the_default_confined_open_fails_closed() {
         err.to_string()
             .contains(thegn_core::lead_confine::REFUSAL_PREFIX)
     );
+}
+
+// --- THE-3213: observer attach is read-only and read-scoped -----------------
+//
+// Iroh carries no attach code of its own: `control::iroh::serve` serves the
+// same `http::router`, so these WebSocket tests cover it too.
+
+type AttachStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// The same server as `event_server`, returning its `ws://host:port` base.
+async fn attach_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
+    let (url, server) = event_server(r).await;
+    let base = url
+        .strip_suffix("/v1/events")
+        .expect("event url")
+        .to_owned();
+    (base, server)
+}
+
+async fn try_connect(
+    url: &str,
+    token: &str,
+) -> Result<AttachStream, tokio_tungstenite::tungstenite::Error> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    tokio_tungstenite::connect_async(request)
+        .await
+        .map(|(stream, _)| stream)
+}
+
+async fn next_msg(stream: &mut AttachStream) -> tokio_tungstenite::tungstenite::Message {
+    use futures_util::StreamExt as _;
+    tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("attach frame deadline")
+        .expect("attach stream open")
+        .expect("attach frame")
+}
+
+/// Read the hello and the warm-attach snapshot every attach starts with.
+async fn expect_hello_and_snapshot(stream: &mut AttachStream) {
+    use tokio_tungstenite::tungstenite::Message;
+    assert!(
+        matches!(next_msg(stream).await, Message::Binary(_)),
+        "hello"
+    );
+    let Message::Binary(bytes) = next_msg(stream).await else {
+        panic!("snapshot must be a binary frame");
+    };
+    let frame = thegn_core::control_wire::EventDecoder::decode_message(&bytes).unwrap();
+    assert!(
+        matches!(frame, EventFrame::PaneSnapshot { .. }),
+        "{frame:?}"
+    );
+}
+
+/// Send a Ping and collect every Text frame that arrives before its Pong, so
+/// a test sees exactly what the pump answered to the frames sent before it
+/// and proves the stream is still open.
+async fn texts_until_pong(stream: &mut AttachStream) -> Vec<String> {
+    use futures_util::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    stream
+        .send(Message::Ping(b"p".to_vec().into()))
+        .await
+        .unwrap();
+    let mut texts = Vec::new();
+    loop {
+        match next_msg(stream).await {
+            Message::Text(t) => texts.push(t.to_string()),
+            Message::Pong(_) => return texts,
+            other => panic!("unexpected frame before pong: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn observer_attach_with_read_token_receives_snapshot() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    let (base, server) = attach_server(&r).await;
+    let mut stream = try_connect(
+        &format!("{base}/v1/sessions/s1/attach?client_id=c1&observer=true"),
+        &read,
+    )
+    .await
+    .expect("a read token may attach as an observer");
+    expect_hello_and_snapshot(&mut stream).await;
+    assert!(
+        r.api.calls().iter().any(|c| c == "attach"),
+        "{:?}",
+        r.api.calls()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn observer_attach_refuses_input_paste_and_resize() {
+    use futures_util::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let captured = audit_capture::Captured::default();
+    let _guard = tracing::subscriber::set_default(audit_capture::AuditSubscriber(captured.clone()));
+
+    let r = rig(false);
+    // A write token, so the refusal under test is the pump's, not auth's.
+    let write = token(&r, "write");
+    let (base, server) = attach_server(&r).await;
+    let mut stream = try_connect(
+        &format!("{base}/v1/sessions/s1/attach?client_id=c1&observer=true"),
+        &write,
+    )
+    .await
+    .unwrap();
+    expect_hello_and_snapshot(&mut stream).await;
+
+    for msg in [
+        Message::Text(r#"{"type":"input","b64":"aGk="}"#.into()),
+        Message::Binary(b"hi".to_vec().into()),
+        Message::Text(r#"{"type":"paste","text":"x"}"#.into()),
+        Message::Text(r#"{"type":"resize","rows":50,"cols":200}"#.into()),
+    ] {
+        stream.send(msg).await.unwrap();
+    }
+    let texts = texts_until_pong(&mut stream).await;
+    assert_eq!(
+        texts.len(),
+        3,
+        "input, binary and resize are refused: {texts:?}"
+    );
+    for text in &texts {
+        let body: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["code"], "no_scope", "{text}");
+    }
+    let calls = r.api.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("send_input") || c == "resize"),
+        "observer upstream reached the PTY: {calls:?}"
+    );
+    let refusals: Vec<_> = captured
+        .records()
+        .into_iter()
+        .filter(|m| m.get("outcome").map(String::as_str) == Some("no_scope"))
+        .collect();
+    assert_eq!(
+        refusals.len(),
+        1,
+        "only the first refusal is audited: {refusals:?}"
+    );
+    assert_eq!(
+        refusals[0].get("capability").map(String::as_str),
+        Some("sessions.input")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn interactive_attach_requires_write_scope() {
+    let captured = audit_capture::Captured::default();
+    let _guard = tracing::subscriber::set_default(audit_capture::AuditSubscriber(captured.clone()));
+
+    let r = rig(false);
+    let read = token(&r, "read");
+    let (base, server) = attach_server(&r).await;
+    let error = try_connect(&format!("{base}/v1/sessions/s1/attach?client_id=c1"), &read)
+        .await
+        .expect_err("a read token may not attach interactively");
+    let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+        panic!("expected an HTTP refusal, got {error:?}");
+    };
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
+    let refusals: Vec<_> = captured
+        .records()
+        .into_iter()
+        .filter(|m| m.get("outcome").map(String::as_str) == Some("no_scope"))
+        .collect();
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(
+        refusals[0].get("capability").map(String::as_str),
+        Some("sessions.attach")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn interactive_attach_forwards_input_and_resize() {
+    use futures_util::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let r = rig(false);
+    let write = token(&r, "write");
+    let (base, server) = attach_server(&r).await;
+    let mut stream = try_connect(
+        &format!("{base}/v1/sessions/s1/attach?client_id=c1"),
+        &write,
+    )
+    .await
+    .unwrap();
+    expect_hello_and_snapshot(&mut stream).await;
+    for msg in [
+        Message::Text(r#"{"type":"input","b64":"aGk="}"#.into()),
+        Message::Binary(b"hi".to_vec().into()),
+        Message::Text(r#"{"type":"resize","rows":50,"cols":200}"#.into()),
+    ] {
+        stream.send(msg).await.unwrap();
+    }
+    let texts = texts_until_pong(&mut stream).await;
+    assert!(
+        texts.is_empty(),
+        "interactive upstream is not refused: {texts:?}"
+    );
+    let calls = r.api.calls();
+    assert_eq!(
+        calls.iter().filter(|c| *c == "send_input").count(),
+        2,
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls.iter().filter(|c| *c == "resize").count(),
+        1,
+        "{calls:?}"
+    );
+    server.abort();
+}
+
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_observer_attach_needs_only_read_scope() {
+    use super::grpc::{GrpcControl, proto};
+    use futures_util::StreamExt as _;
+    use proto::control_server::Control;
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let grpc = GrpcControl {
+        api: r.api.clone(),
+        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        local_admin: false,
+        daemon_euid: None,
+        server_label: "test thegn".into(),
+    };
+    let req = |scope: &str, observer: bool| {
+        let token = token(&r, scope);
+        let mut request = tonic::Request::new(proto::AttachRequest {
+            client_id: "c1".into(),
+            session: "s1".into(),
+            observer,
+            rows: 24,
+            cols: 80,
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        request
+    };
+
+    let mut stream = grpc
+        .attach(req("read", true))
+        .await
+        .expect("a read token may attach as an observer")
+        .into_inner();
+    let first = stream.next().await.expect("snapshot").expect("snapshot ok");
+    assert!(
+        matches!(first.kind, Some(proto::event::Kind::Snapshot(_))),
+        "{first:?}"
+    );
+    assert_eq!(r.api.calls(), ["attach"]);
+
+    let error = grpc
+        .attach(req("read", false))
+        .await
+        .err()
+        .expect("refused");
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    assert_eq!(r.api.calls(), ["attach"], "denial must not reach the API");
+
+    grpc.attach(req("write", false))
+        .await
+        .expect("a write token may attach interactively");
+    assert_eq!(r.api.calls(), ["attach", "attach"]);
 }

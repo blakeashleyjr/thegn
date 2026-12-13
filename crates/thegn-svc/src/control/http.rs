@@ -26,7 +26,9 @@ use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use thegn_core::control::{ScopeSet, TokenKind, Verb, required_scope};
+use thegn_core::control::{
+    Scope, ScopeSet, TokenKind, Verb, required_attach_scope, required_scope,
+};
 use thegn_core::control_audit::{AuditOutcome, AuditRecord, is_audited};
 use thegn_core::control_wire::{EventFrame, FeedFilter, Hello, PROTO_VERSION, PairingState};
 use thegn_core::lead_confine::RequestShape;
@@ -432,6 +434,33 @@ pub(super) fn authed_shaped(
     target: &str,
     shape: &RequestShape<'_>,
 ) -> Result<AuthCtx, Response> {
+    authed_with(state, headers, verb, required_scope(verb), target, shape)
+}
+
+/// `authed_target` with the required scope given explicitly, only for verbs
+/// whose scope depends on the request — today only attach, whose observer
+/// form needs read (`required_attach_scope`). Everything else in the chain
+/// (admitted capability, route-to-host, Lead confinement, audit) is unchanged.
+#[allow(clippy::result_large_err)]
+fn authed_needing(
+    state: &ControlState,
+    headers: &HeaderMap,
+    verb: Verb,
+    need: Scope,
+    target: &str,
+) -> Result<AuthCtx, Response> {
+    authed_with(state, headers, verb, need, target, &RequestShape::Opaque)
+}
+
+#[allow(clippy::result_large_err)]
+fn authed_with(
+    state: &ControlState,
+    headers: &HeaderMap,
+    verb: Verb,
+    need: Scope,
+    target: &str,
+    shape: &RequestShape<'_>,
+) -> Result<AuthCtx, Response> {
     let ctx = if auth::implicit_local_admin(
         state.local_admin,
         state.daemon_euid,
@@ -478,7 +507,7 @@ pub(super) fn authed_shaped(
             "admitted capability does not match the routed method",
         ));
     }
-    if let Err(e) = ctx.require(required_scope(verb)) {
+    if let Err(e) = ctx.require(need) {
         audit(&ctx, verb, target, AuditOutcome::NoScope);
         return Err(e.into_response());
     }
@@ -2724,10 +2753,13 @@ enum AttachClientMsg {
 }
 
 /// Warm-attach over WebSocket: the snapshot frame arrives first, then live
-/// deltas; input/resize ride back as JSON text frames. Write scope (an
-/// attached client holds the session and can resize it); observers should
-/// still hold write for now — the read-only view is `snapshot` + the event
-/// feed.
+/// deltas; input/resize ride back as JSON text frames (or raw binary stdin).
+/// An interactive attach needs write scope (the client holds the session and
+/// can type into and resize it). An `observer=true` attach needs only read
+/// (`required_attach_scope`): its input and resize are refused in the pump
+/// with a `no_scope` error frame and the stream stays open. Read scope
+/// therefore includes live terminal contents, as `sessions.snapshot` already
+/// does.
 pub(super) async fn attach_ws(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -2735,7 +2767,8 @@ pub(super) async fn attach_ws(
     Query(q): Query<AttachQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let ctx = match authed_target(&state, &headers, Verb::Attach, &s) {
+    let need = required_attach_scope(q.observer);
+    let ctx = match authed_needing(&state, &headers, Verb::Attach, need, &s) {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -2797,6 +2830,8 @@ async fn pump_attach(
         return;
     }
     let mut frames = reply.frames;
+    let observer = q.observer;
+    let mut refused_once = false;
     loop {
         tokio::select! {
             frame = frames.recv() => match frame {
@@ -2810,6 +2845,16 @@ async fn pump_attach(
             msg = socket.next() => match msg {
                 Some(Ok(Message::Text(text))) => {
                     match serde_json::from_str::<AttachClientMsg>(&text) {
+                        Ok(AttachClientMsg::Input { .. }) if observer => {
+                            if !refuse_observer_upstream(&mut socket, &ctx, &session, Verb::SendInput, &mut refused_once).await {
+                                break;
+                            }
+                        }
+                        Ok(AttachClientMsg::Resize { .. }) if observer => {
+                            if !refuse_observer_upstream(&mut socket, &ctx, &session, Verb::Resize, &mut refused_once).await {
+                                break;
+                            }
+                        }
                         Ok(AttachClientMsg::Input { b64 }) => {
                             if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&b64)
                                 && let Err(error) = state.api.send_typed_input(&session, bytes).await
@@ -2824,6 +2869,11 @@ async fn pump_attach(
                     }
                 }
                 // Raw binary from the client = stdin bytes (the CLI's path).
+                Some(Ok(Message::Binary(_))) if observer => {
+                    if !refuse_observer_upstream(&mut socket, &ctx, &session, Verb::SendInput, &mut refused_once).await {
+                        break;
+                    }
+                }
                 Some(Ok(Message::Binary(bytes))) => {
                     if let Err(error) = state.api.send_typed_input(&session, bytes.to_vec()).await {
                         tracing::debug!(%error, session, "attach keystroke send failed");
@@ -2836,6 +2886,32 @@ async fn pump_attach(
     }
     let _ = state.api.detach(&q.client_id, &session).await; // best-effort: detach on the way out; nothing to surface to a closing socket
     let _ = state.api.release_layout(&ctx, &q.client_id, &session).await;
+}
+
+/// Error text an observer attach gets back for each input/resize it sends.
+const OBSERVER_REFUSAL: &str = "observer attach is read-only: input and resize are refused";
+
+/// Refuse one upstream (input/resize) message on an observer attach. Only the
+/// first refusal is audited, so a chatty client cannot flood the audit target;
+/// every refusal gets a `no_scope` error frame and the stream stays open.
+/// Returns false when the socket is gone.
+async fn refuse_observer_upstream(
+    socket: &mut WebSocket,
+    ctx: &AuthCtx,
+    session: &str,
+    verb: Verb,
+    refused_once: &mut bool,
+) -> bool {
+    if !*refused_once {
+        audit(ctx, verb, session, AuditOutcome::NoScope);
+        *refused_once = true;
+    }
+    let body = super::ErrorBody {
+        error: OBSERVER_REFUSAL.to_owned(),
+        code: ControlErrorCode::NoScope,
+    };
+    let text = serde_json::to_string(&body).unwrap_or_else(|_| OBSERVER_REFUSAL.to_owned());
+    socket.send(Message::Text(text.into())).await.is_ok()
 }
 
 #[cfg(test)]

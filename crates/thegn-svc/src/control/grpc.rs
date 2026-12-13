@@ -15,7 +15,7 @@ use axum::extract::ConnectInfo;
 use futures_util::Stream;
 use tonic::{Request, Response, Status};
 
-use thegn_core::control::{Scope, Verb, required_scope};
+use thegn_core::control::{Scope, Verb, required_attach_scope, required_scope};
 use thegn_core::control_audit::{AuditOutcome, AuditRecord, is_audited};
 use thegn_core::control_wire::{EventFrame, FeedFilter, LeaseEventKind, PairingState};
 use thegn_core::store::ControlStore;
@@ -85,6 +85,19 @@ impl GrpcControl {
     // The Err IS the RPC's whole response; produced once per request.
     #[allow(clippy::result_large_err)]
     fn checked_auth<T>(&self, req: &Request<T>, verb: Verb) -> Result<AuthCtx, Status> {
+        self.checked_auth_needing(req, verb, required_scope(verb))
+    }
+
+    /// `Self::checked_auth` with the required scope given explicitly, only
+    /// for verbs whose scope depends on the request — today only attach
+    /// (`required_attach_scope`).
+    #[allow(clippy::result_large_err)]
+    fn checked_auth_needing<T>(
+        &self,
+        req: &Request<T>,
+        verb: Verb,
+        need: Scope,
+    ) -> Result<AuthCtx, Status> {
         let peer = req
             .extensions()
             .get::<ConnectInfo<IpcConnectInfo>>()
@@ -113,7 +126,7 @@ impl GrpcControl {
                 }
             }
         };
-        if let Err(e) = ctx.require(required_scope(verb)) {
+        if let Err(e) = ctx.require(need) {
             grpc_audit(&ctx.pairing_id, &ctx.label, verb, AuditOutcome::NoScope);
             return Err(Status::from(e));
         }
@@ -377,7 +390,14 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::AttachRequest>,
     ) -> Result<Response<Self::AttachStream>, Status> {
-        self.authed(&req, Verb::Attach)?;
+        // THE-3213: an observer attach needs only read. gRPC carries no
+        // upstream on this stream (input and resize are the separate
+        // write-scoped `SendInput`/`Resize` RPCs), so the scope is the whole fix.
+        let need = required_attach_scope(req.get_ref().observer);
+        let ctx = self.checked_auth_needing(&req, Verb::Attach, need)?;
+        if is_audited(Verb::Attach) {
+            grpc_audit(&ctx.pairing_id, &ctx.label, Verb::Attach, AuditOutcome::Ok);
+        }
         let r = req.into_inner();
         let kind = if r.observer {
             AttachKind::Observer
