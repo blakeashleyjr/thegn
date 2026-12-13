@@ -720,10 +720,7 @@ fn parse_codex_app_server(snapshot: &serde_json::Value, now: i64) -> Option<Acco
             "weekly"
         };
         windows.push(thegn_core::usage::UsageWindow::with_len(
-            label,
-            used as f32,
-            resets_at,
-            minutes,
+            label, used as f32, resets_at, minutes,
         ));
     }
     (!windows.is_empty()).then(|| AccountUsage::ok("codex", "Codex", None, windows))
@@ -753,11 +750,7 @@ fn parse_claude_statusline(bytes: &[u8], now: i64) -> Option<AccountUsage> {
         if reset.is_some_and(|at| at <= now) {
             continue;
         }
-        windows.push(thegn_core::usage::UsageWindow::new(
-            label,
-            used as f32,
-            reset,
-        ));
+        windows.push(thegn_core::usage::UsageWindow::new(label, used as f32, reset));
     }
     (!windows.is_empty()).then(|| AccountUsage::ok("claude", "Claude", None, windows))
 }
