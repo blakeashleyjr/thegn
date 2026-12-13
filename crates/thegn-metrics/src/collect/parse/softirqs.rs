@@ -107,7 +107,7 @@ mod tests {
     fn accepts_counts_above_u32() {
         let mut table = SoftirqTable::default();
         assert!(parse(b" CPU0 CPU1\nTIMER: 4294967296 2\n", &mut table));
-        assert_eq!(table.counts[1][0], 4_294_967_296);
-        assert_eq!(table.counts[1][1], 2);
+        assert_eq!(u128::from(table.counts[1][0]), 4_294_967_296);
+        assert_eq!(u128::from(table.counts[1][1]), 2);
     }
 }

@@ -211,8 +211,10 @@ mod tests {
         ));
         assert_eq!(table.numeric.len(), 1);
         assert_eq!(table.numeric[0].irq, 7);
-        assert_eq!(table.numeric[0].counts.as_slice(), &[4_294_967_296, 1]);
+        assert_eq!(u128::from(table.numeric[0].counts[0]), 4_294_967_296);
+        assert_eq!(u128::from(table.numeric[0].counts[1]), 1);
         assert_eq!(table.named.len(), 1);
-        assert_eq!(table.named[0].counts.as_slice(), &[4_294_967_296, 5]);
+        assert_eq!(u128::from(table.named[0].counts[0]), 4_294_967_296);
+        assert_eq!(u128::from(table.named[0].counts[1]), 5);
     }
 }

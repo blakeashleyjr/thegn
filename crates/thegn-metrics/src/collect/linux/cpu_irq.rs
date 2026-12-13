@@ -474,7 +474,7 @@ mod tests {
         let write = |path: &std::path::Path, bytes: &[u8]| {
             let file = fs::OpenOptions::new().write(true).open(path).unwrap();
             file.set_len(0).unwrap();
-            file.write_at(bytes, 0).unwrap();
+            file.write_all_at(bytes, 0).unwrap();
         };
         write(&soft, b" CPU0 CPU1\nTIMER: 20 30\nNET_RX: 25 45\n");
         write(&irq, b" CPU0 CPU1\nRES: 20 30\nCAL: 20 30\nTLB: 20 30\nLOC: 20 30\nTHR: 3 4\nMCE: 3 4\nDFR: 3 4\n7: 20 30 device\n");
