@@ -169,10 +169,11 @@ type, and `config set` MUST retain its atomic rollback behavior.
 
 - **WHEN** `thegn config set weather.location 02134` targets a string-typed key
 - **THEN** the file holds `location = "02134"` (leading zero kept, not the
-  integer `2134`) and still deserializes as a whole config; a digit run with a
-  leading zero is never written as an integer, and any inferred
-  bool/integer/float the schema rejects where the literal string fits is
-  written as the string
+  integer `2134`); the writer chooses the value's TOML type from the target
+  field's schema, so a leading-zero value for an integer-typed key such as
+  `window_margin` remains an integer. An inferred bool/integer/float that the
+  schema rejects where the literal string fits is written as a string, even if
+  another field in the existing document has a deserialization error.
 
 ### Requirement: One configuration format per trust tier
 
