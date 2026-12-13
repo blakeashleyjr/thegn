@@ -78,6 +78,150 @@ fn tidy_preview_preserves_rows_that_startup_pruning_would_remove() {
 }
 
 #[test]
+fn tidy_json_previews_from_immutable_snapshot_when_wal_has_no_shm() {
+    let temp = tempfile::tempdir().unwrap();
+    let state_home = temp.path().join("state-home");
+    let db_path = state_home.join("thegn/thegn.db");
+    drop(thegn_core::db::Db::open_at(&db_path).unwrap());
+    let writer = rusqlite::Connection::open(&db_path).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(writer);
+    let shm_path = db_path.with_extension("db-shm");
+    if shm_path.exists() {
+        std::fs::remove_file(&shm_path).unwrap();
+    }
+    std::fs::write(db_path.with_extension("db-wal"), b"non-empty WAL").unwrap();
+
+    let output = isolated_command(&state_home)
+        .args(["db", "tidy", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "thegn db tidy failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["applied"], false);
+    assert_eq!(report["worktrees"], serde_json::json!([]));
+    assert!(!shm_path.exists(), "immutable preview creates no SHM file");
+}
+
+#[cfg(unix)]
+#[test]
+fn tidy_json_keeps_native_backup_names_and_newest_subsecond_copy() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::time::{Duration, SystemTime};
+
+    let temp = tempfile::tempdir().unwrap();
+    let state_home = temp.path().join("state-home");
+    let state_dir = state_home.join("thegn");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let old_name = OsString::from_vec(b"thegn.db.pre-migrate-\xff.bak".to_vec());
+    let newer_name = OsString::from("thegn.db.pre-migrate-\u{fffd}.bak");
+    assert_eq!(old_name.to_string_lossy(), newer_name.to_string_lossy());
+    let old_path = state_dir.join(old_name);
+    let newer_path = state_dir.join(newer_name);
+    std::fs::write(&old_path, b"old").unwrap();
+    std::fs::write(&newer_path, b"newer").unwrap();
+    let same_second = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for (path, nanos) in [(&old_path, 100), (&newer_path, 200)] {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(
+            same_second + Duration::from_nanos(nanos),
+        ))
+        .unwrap();
+    }
+
+    let output = isolated_command(&state_home)
+        .args(["db", "tidy", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["backups"].as_array().unwrap().len(), 1);
+    assert_eq!(report["backups"][0]["bytes"], 3);
+    assert_eq!(report["backups"][0]["name"], "thegn.db.pre-migrate-�.bak");
+}
+
+#[cfg(unix)]
+#[test]
+fn tidy_json_refuses_immutable_snapshot_without_worktree_schema() {
+    let temp = tempfile::tempdir().unwrap();
+    let state_home = temp.path().join("state-home");
+    let db_path = state_home.join("thegn/thegn.db");
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let writer = rusqlite::Connection::open(&db_path).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE checkpointed(value TEXT);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             CREATE TABLE worktrees(worktree TEXT, repo_path TEXT, location TEXT);",
+        )
+        .unwrap();
+    let wal_path = db_path.with_extension("db-wal");
+    assert!(std::fs::metadata(&wal_path).unwrap().len() > 0);
+    let shm_path = db_path.with_extension("db-shm");
+    if shm_path.exists() {
+        std::fs::remove_file(&shm_path).unwrap();
+    }
+
+    let output = isolated_command(&state_home)
+        .args(["db", "tidy", "--json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("checkpointed state database has no worktree schema"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("open thegn once to recover"), "{stderr}");
+    assert!(!shm_path.exists(), "refusal does not create an SHM file");
+    drop(writer);
+}
+
+#[cfg(unix)]
+#[test]
+fn config_edit_refuses_non_utf8_path_before_seeding_or_editor_launch() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let state_home = temp.path().join("state-home");
+    let config_path = temp
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"config-\xff.toml"));
+    let editor_marker = temp.path().join("editor-launched");
+    let editor_stub = temp.path().join("stub-editor.sh");
+    std::fs::write(
+        &editor_stub,
+        format!("#!/bin/sh\ntouch '{}'\n", editor_marker.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&editor_stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let output = isolated_command(&state_home)
+        .arg("--config")
+        .arg(&config_path)
+        .args(["config", "edit"])
+        .env("VISUAL", &editor_stub)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("config path"), "{stderr}");
+    assert!(stderr.contains("not valid UTF-8"), "{stderr}");
+    assert!(!config_path.exists(), "refused config was not seeded");
+    assert!(!editor_marker.exists(), "editor was not launched");
+}
+
+#[test]
 fn tidy_apply_waiting_on_maintenance_lease_leaves_state_unchanged() {
     use std::time::Duration;
 

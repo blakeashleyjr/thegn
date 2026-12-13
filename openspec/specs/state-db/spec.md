@@ -128,8 +128,11 @@ or its WAL/SHM files. A backup that vanished between the plan and its removal
 SHALL be skipped, and a per-backup recheck or removal error SHALL be reported
 for that entry without stopping the rest of the cleanup; the command then
 exits non-zero. The preview SHALL fall back to the immutable read-only view
-when a non-empty WAL has no `-shm` index. `--json` SHALL emit one
-machine-readable report.
+when a non-empty WAL has no `-shm` index, provided the checkpointed main
+database contains the worktree schema needed by the preview. If that schema is
+absent from the checkpointed snapshot, tidy SHALL refuse with recovery guidance
+instead of returning a raw query error. `--json` SHALL emit one machine-readable
+report.
 
 #### Scenario: Tidy previews only eligible worktrees and expired backups
 
@@ -159,6 +162,12 @@ machine-readable report.
   `thegn.db-shm` is missing
 - **THEN** it previews from the immutable view of the main database file
   instead of failing
+
+#### Scenario: Tidy refuses an incomplete checkpointed schema
+
+- **WHEN** the WAL without its index contains the worktree schema, but the
+  checkpointed main database does not
+- **THEN** tidy explains that the database must be recovered before previewing
 
 #### Scenario: Tidy preserves uncertain and remote worktree locations
 

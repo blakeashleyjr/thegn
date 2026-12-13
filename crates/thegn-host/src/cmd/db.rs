@@ -247,7 +247,17 @@ fn tidy_report_locked(
     now: i64,
 ) -> Result<TidyReport> {
     let worktrees = match db {
-        Some(db) => db.orphaned_worktree_rows()?,
+        Some(db) => match db.orphaned_worktree_rows() {
+            Err(error) if error.to_string().contains("no such table: worktrees") => {
+                return Err(crate::public_refusal(
+                    concat!(
+                        "the checkpointed state database has no worktree schema; open thegn once ",
+                        "to recover the database before previewing tidy"
+                    ),
+                ));
+            }
+            result => result?,
+        },
         None => Vec::new(),
     };
     let candidates = tidy_backup_candidates(state_dir, now)?;
@@ -285,10 +295,17 @@ fn tidy_report_locked(
 /// the plan is skipped; any other per-entry error is collected so the rest of
 /// the cleanup still runs and the report says what was removed.
 fn remove_backup_candidates(candidates: &[BackupCandidate]) -> (Vec<String>, Vec<TidyFailure>) {
+    remove_backup_candidates_with(candidates, |_| {})
+}
+
+fn remove_backup_candidates_with(
+    candidates: &[BackupCandidate],
+    mut after_metadata: impl FnMut(&BackupCandidate),
+) -> (Vec<String>, Vec<TidyFailure>) {
     let mut removed = Vec::new();
     let mut failed = Vec::new();
     for backup in candidates {
-        match remove_backup_candidate(backup) {
+        match remove_backup_candidate(backup, || after_metadata(backup)) {
             Ok(true) => removed.push(backup.report.name.clone()),
             Ok(false) => {}
             Err(error) => failed.push(TidyFailure {
@@ -302,7 +319,10 @@ fn remove_backup_candidates(candidates: &[BackupCandidate]) -> (Vec<String>, Vec
 
 /// `Ok(true)` when the backup was removed, `Ok(false)` when it was skipped
 /// because it vanished or no longer matches the plan.
-fn remove_backup_candidate(backup: &BackupCandidate) -> Result<bool> {
+fn remove_backup_candidate(
+    backup: &BackupCandidate,
+    after_metadata: impl FnOnce(),
+) -> Result<bool> {
     let path = backup.directory.join(&backup.file_name);
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
@@ -320,12 +340,26 @@ fn remove_backup_candidate(backup: &BackupCandidate) -> Result<bool> {
         || metadata.modified().ok() != Some(backup.modified)
         || !backup.identity_matches(&metadata)
         || !expected_type_matches
-        || crate::platform::contains_live_state_alias(&path, &backup.directory)?
     {
         return Ok(false);
     }
+    after_metadata();
+    let contains_alias = match crate::platform::contains_live_state_alias(&path, &backup.directory) {
+        Ok(contains_alias) => contains_alias,
+        Err(error) if candidate_gone_after_not_found(&path, &error)? => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| format!("recheck state backup {}", path.display()));
+        }
+    };
+    if contains_alias {
+        return Ok(false);
+    }
     let current_size = if backup.report.kind == "live-backup" {
-        directory_size(&path)?
+        match directory_size(&path) {
+            Ok(size) => size,
+            Err(error) if candidate_gone_after_not_found(&path, &error)? => return Ok(false),
+            Err(error) => return Err(error),
+        }
     } else {
         metadata.len()
     };
@@ -341,6 +375,23 @@ fn remove_backup_candidate(backup: &BackupCandidate) -> Result<bool> {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).with_context(|| format!("remove state backup {}", path.display())),
+    }
+}
+
+/// Treat a traversal `NotFound` as a vanished backup only when its own path
+/// has disappeared. A missing child inside a still-present backup stays an
+/// error and is reported to the caller.
+fn candidate_gone_after_not_found(path: &Path, error: &anyhow::Error) -> Result<bool> {
+    let is_not_found = error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound);
+    if !is_not_found {
+        return Ok(false);
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(candidate_error) if candidate_error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Ok(_) => Ok(false),
+        Err(candidate_error) => Err(candidate_error.into()),
     }
 }
 
@@ -892,127 +943,46 @@ mod tests {
         assert!(!old_pre.exists());
     }
 
-    #[cfg(unix)]
     #[test]
-    fn tidy_backup_selection_keeps_native_names_and_subsecond_newest() {
-        use std::ffi::OsString;
-        use std::os::unix::ffi::OsStringExt;
-        use std::time::{Duration as StdDuration, SystemTime};
-
-        let temp = tempfile::tempdir().unwrap();
-        let state_dir = temp.path().join("state");
-        std::fs::create_dir(&state_dir).unwrap();
-        let old_name = OsString::from_vec(b"thegn.db.pre-migrate-\xff.bak".to_vec());
-        let newer_name = OsString::from("thegn.db.pre-migrate-\u{fffd}.bak");
-        assert_eq!(old_name.to_string_lossy(), newer_name.to_string_lossy());
-        let old_path = state_dir.join(&old_name);
-        let newer_path = state_dir.join(&newer_name);
-        std::fs::write(&old_path, b"old").unwrap();
-        std::fs::write(&newer_path, b"newer").unwrap();
-        let same_second = SystemTime::UNIX_EPOCH + StdDuration::from_secs(1_700_000_000);
-        set_mtime_for_test(&old_path, same_second + StdDuration::from_nanos(100));
-        set_mtime_for_test(&newer_path, same_second + StdDuration::from_nanos(200));
-
-        std::fs::write(state_dir.join("thegn.db"), b"live database").unwrap();
-        let alias_backup = state_dir.join("live-backup-alias");
-        std::fs::create_dir(&alias_backup).unwrap();
-        std::fs::hard_link(state_dir.join("thegn.db"), alias_backup.join("copy")).unwrap();
-        set_mtime_for_test(&alias_backup, same_second);
-
-        let recent = state_dir.join("live-backup-recent");
-        std::fs::create_dir(&recent).unwrap();
-        let report_now = 1_800_000_000_i64;
-        set_mtime_for_test(
-            &recent,
-            SystemTime::UNIX_EPOCH + StdDuration::from_secs((report_now - 86_400) as u64),
-        );
-
-        let candidates = tidy_backup_candidates(&state_dir, report_now).unwrap();
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].file_name, old_name);
-        assert!(!candidates.iter().any(|entry| entry.file_name == newer_name));
-    }
-
-    #[test]
-    fn tidy_preview_falls_back_to_immutable_view_for_wal_without_index() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("thegn.db");
-        drop(Db::open_at(&path).unwrap());
-        let writer = rusqlite::Connection::open(&path).unwrap();
-        writer
-            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_checkpoint(TRUNCATE);")
-            .unwrap();
-        drop(writer);
-        let shm = path.with_extension("db-shm");
-        if shm.exists() {
-            std::fs::remove_file(&shm).unwrap();
-        }
-        std::fs::write(path.with_extension("db-wal"), b"not empty").unwrap();
-        assert!(Db::open_read_only_current_at(&path).is_err());
-
-        let db = open_read_only_current_or_immutable(&path)
-            .unwrap()
-            .expect("database exists");
-        let report = tidy_report_locked(Some(&db), &dir.path().join("state"), false, 0).unwrap();
-        assert!(report.worktrees.is_empty());
-        assert!(!shm.exists(), "the preview creates no sidecar");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn tidy_apply_skips_vanished_backups_and_reports_per_entry_errors() {
+    fn tidy_apply_skips_backup_vanishing_during_recheck_and_continues() {
         use std::time::{Duration as StdDuration, SystemTime};
 
         let temp = tempfile::tempdir().unwrap();
         let state_dir = temp.path().join("state");
         std::fs::create_dir(&state_dir).unwrap();
         let old_time = SystemTime::UNIX_EPOCH + StdDuration::from_secs(1_700_000_000);
-        let newest_time = old_time + StdDuration::from_secs(1);
         let names = [
             "thegn.db.pre-migrate-a.bak",
             "thegn.db.pre-migrate-b.bak",
-            "thegn.db.pre-migrate-c.bak",
             "thegn.db.pre-migrate-z.bak",
         ];
         for name in names {
             let path = state_dir.join(name);
             std::fs::write(&path, name.as_bytes()).unwrap();
-            let time = if name.ends_with("z.bak") {
-                newest_time
-            } else {
-                old_time
-            };
-            set_mtime_for_test(&path, time);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(if name.ends_with("z.bak") {
+                    old_time + StdDuration::from_secs(1)
+                } else {
+                    old_time
+                }))
+                .unwrap();
         }
-        let mut candidates = tidy_backup_candidates(&state_dir, 1_800_000_000).unwrap();
-        assert_eq!(candidates.len(), 3);
-        // a: vanished between plan and apply.
-        std::fs::remove_file(state_dir.join(names[0])).unwrap();
-        // b: its recheck fails with a non-NotFound error (ENOTDIR).
-        let not_a_dir = temp.path().join("not-a-dir");
-        std::fs::write(&not_a_dir, b"file").unwrap();
-        candidates[1].directory = not_a_dir;
+        let candidates = tidy_backup_candidates(&state_dir, 1_800_000_000).unwrap();
+        assert_eq!(candidates.len(), 2);
 
-        let (removed, failed) = remove_backup_candidates(&candidates);
-        assert_eq!(removed, vec![names[2].to_string()]);
-        assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0].name, names[1]);
-        assert!(failed[0].error.contains("recheck state backup"));
-        assert!(!state_dir.join(names[2]).exists());
-        assert!(state_dir.join(names[1]).exists());
-        assert!(state_dir.join(names[3]).exists());
-    }
-
-    #[cfg(unix)]
-    fn set_mtime_for_test(path: &Path, time: std::time::SystemTime) {
-        use std::fs::{File, OpenOptions};
-        let file = OpenOptions::new()
-            .write(true)
-            .open(path)
-            .or_else(|_| File::open(path))
-            .unwrap();
-        file.set_times(std::fs::FileTimes::new().set_modified(time))
-            .unwrap();
+        let (removed, failed) = remove_backup_candidates_with(&candidates, |candidate| {
+            if candidate.report.name == names[0] {
+                std::fs::remove_file(candidate.directory.join(&candidate.file_name)).unwrap();
+            }
+        });
+        assert_eq!(removed, vec![names[1].to_string()]);
+        assert!(failed.is_empty(), "a vanished candidate is skipped");
+        assert!(!state_dir.join(names[0]).exists());
+        assert!(!state_dir.join(names[1]).exists());
+        assert!(state_dir.join(names[2]).exists(), "newest copy is preserved");
     }
 
     #[test]

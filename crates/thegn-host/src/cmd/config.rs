@@ -603,10 +603,10 @@ fn edit(cfg: &Config, path: &Path) -> Result<()> {
 
 fn editor_path(path: &Path) -> Result<&str> {
     path.to_str().ok_or_else(|| {
-        anyhow::anyhow!(
+        crate::public_refusal(format!(
             "config path {} is not valid UTF-8; the editor cannot be pointed at it",
             path.display()
-        )
+        ))
     })
 }
 
@@ -643,24 +643,6 @@ fn validate(path: &Path, repo_context: Option<PathBuf>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn edit_refuses_a_non_utf8_config_path_before_seeding() {
-        use std::os::unix::ffi::OsStrExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir
-            .path()
-            .join(std::ffi::OsStr::from_bytes(b"config-\xff.toml"));
-        let error = edit(&Config::default(), &path).unwrap_err();
-        assert!(error.to_string().contains("not valid UTF-8"), "{error}");
-        assert!(!path.exists(), "nothing is seeded for a refused path");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-        assert_eq!(
-            editor_path(Path::new("/tmp/config.toml")).unwrap(),
-            "/tmp/config.toml"
-        );
-    }
 
     #[test]
     fn set_reports_the_reload_class_of_the_key() {
