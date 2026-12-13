@@ -1037,14 +1037,26 @@ impl PrivateDir {
     /// The returned name can be passed to [`Self::remove_file`] for cleanup.
     #[cfg(unix)]
     pub fn create_owner_only_temp(&self, bytes: &[u8]) -> std::io::Result<(String, PathBuf)> {
+        self.create_owner_only_temp_with_prefix("prompt-", bytes)
+    }
+
+    /// Create an owner-only temporary file with a caller-selected filename
+    /// prefix beneath this pinned directory.
+    #[cfg(unix)]
+    pub fn create_owner_only_temp_with_prefix(
+        &self,
+        prefix: &str,
+        bytes: &[u8],
+    ) -> std::io::Result<(String, PathBuf)> {
         use nix::fcntl::{OFlag, openat};
         use nix::sys::stat::Mode;
 
         for _ in 0..8 {
-            let name = format!("prompt-{}", temp_token());
+            let name = format!("{prefix}{}", temp_token());
+            let name_path = single_component(&name)?;
             let fd = match openat(
                 &self.fd,
-                name.as_str(),
+                name_path,
                 OFlag::O_CREAT
                     | OFlag::O_EXCL
                     | OFlag::O_NOFOLLOW
@@ -1099,6 +1111,31 @@ impl PrivateDir {
         {
             open_regular_file_nofollow(&self.path.join(name_path))
         }
+    }
+
+    /// Open an existing regular child for read and write without following a
+    /// leaf symlink, relative to this held directory handle. The file is not
+    /// created or truncated.
+    #[cfg(unix)]
+    pub fn open_regular_nofollow_read_write(&self, name: &str) -> std::io::Result<std::fs::File> {
+        let name_path = single_component(name)?;
+        use nix::fcntl::{OFlag, openat};
+        use nix::sys::stat::{SFlag, fstat};
+        let fd = openat(
+            &self.fd,
+            name_path,
+            OFlag::O_RDWR | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+            nix::sys::stat::Mode::empty(),
+        )
+        .map_err(nix_io_error)?;
+        let stat = fstat(&fd).map_err(nix_io_error)?;
+        if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "private directory entry is not a regular file",
+            ));
+        }
+        Ok(std::fs::File::from(fd))
     }
 
     /// Check for an entry without following a leaf symlink.
