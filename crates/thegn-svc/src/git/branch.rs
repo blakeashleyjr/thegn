@@ -67,19 +67,37 @@ pub trait BranchOps: GitBackend {
 
     /// Fast-forward a branch to its upstream. The CURRENT branch
     /// fast-forwards via `merge --ff-only @{u}`; any other branch via the
-    /// fetch-refspec trick (`git fetch <remote> <b>:<b>`) — no checkout
+    /// fetch-refspec trick (`git fetch <remote> <rb>:<b>`) — no checkout
     /// needed, and git refuses non-ff updates by default. Local repositories
     /// fetch to a private ref first, then update the branch under the lock.
-    fn fast_forward(&self, loc: &GitLoc, branch: &str, current: bool, remote: &str) -> Result<()> {
+    ///
+    /// `remote_branch` is the upstream's branch name on `remote` (the
+    /// `branch.<name>.merge` short name), which need not equal `branch`: a
+    /// local `feat` tracking `upstream/feature-x` fetches `feature-x`.
+    fn fast_forward(
+        &self,
+        loc: &GitLoc,
+        branch: &str,
+        current: bool,
+        remote: &str,
+        remote_branch: &str,
+    ) -> Result<()> {
         let branch = op::branch_name(branch)?;
         if current {
             run_w(loc, &[], &["merge", "--ff-only", "@{u}"]).map(|_| ())
         } else {
             let remote = op::remote_name(remote)?;
+            let remote_branch = op::branch_name(remote_branch)?;
             if !loc.is_remote() && crate::bridge::for_loc(loc).is_none() {
-                fast_forward_local(loc, remote, branch, super::MUTATION_LOCK_WAIT)
+                fast_forward_local(
+                    loc,
+                    remote,
+                    remote_branch,
+                    branch,
+                    super::MUTATION_LOCK_WAIT,
+                )
             } else {
-                let spec = format!("{branch}:{branch}");
+                let spec = format!("refs/heads/{remote_branch}:refs/heads/{branch}");
                 run_w(loc, &[], &["fetch", remote, &spec]).map(|_| after_ref_mutation(loc))
             }
         }
@@ -199,6 +217,7 @@ fn after_ref_mutation(loc: &GitLoc) {
 fn fast_forward_local(
     loc: &GitLoc,
     remote: &str,
+    remote_branch: &str,
     branch: &str,
     lock_wait: std::time::Duration,
 ) -> Result<()> {
@@ -210,7 +229,7 @@ fn fast_forward_local(
         std::process::id(),
         FAST_FORWARD_SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
-    let fetch_spec = format!("+refs/heads/{branch}:{scratch}");
+    let fetch_spec = format!("+refs/heads/{remote_branch}:{scratch}");
     let update_spec = format!("{scratch}:refs/heads/{branch}");
     let lock_args = [
         "fetch",
@@ -491,7 +510,7 @@ mod tests {
         let loc = GitLoc::Local(clone);
         let cache = GlyphBaseSentinel::seed(&loc);
         CliGit
-            .fast_forward(&loc, "feature", false, "origin")
+            .fast_forward(&loc, "feature", false, "origin", "feature")
             .unwrap();
         assert!(!cache.is_present(), "fast_forward invalidates the cache");
     }
@@ -607,7 +626,9 @@ mod tests {
         commit_empty(&repo.dir, "r1");
         git_in(&repo.dir, &["push", "-q", "origin", "main"]);
 
-        CliGit.fast_forward(&loc, "main", false, "origin").unwrap();
+        CliGit
+            .fast_forward(&loc, "main", false, "origin", "main")
+            .unwrap();
         assert_eq!(out_in(&clone, &["rev-parse", "main"]), repo.head());
         assert_eq!(
             CliGit.current_branch(&loc).unwrap(),
@@ -619,7 +640,42 @@ mod tests {
         // git refuses it.
         commit_empty(&clone, "local divergence");
         git_in(&clone, &["branch", "-f", "main", "HEAD"]);
-        assert!(CliGit.fast_forward(&loc, "main", false, "origin").is_err());
+        assert!(
+            CliGit
+                .fast_forward(&loc, "main", false, "origin", "main")
+                .is_err()
+        );
+    }
+
+    /// THE-3462: a non-HEAD branch whose upstream has a different name
+    /// (`feat` tracking `origin/feature-x`) used to fetch `refs/heads/feat`
+    /// from the remote — which here does not exist, so the fast-forward
+    /// failed (or, had a same-named remote branch existed, moved `feat` to
+    /// the wrong tip). It must fetch the upstream's own name.
+    #[test]
+    fn fast_forward_non_current_branch_follows_a_differently_named_upstream() {
+        let repo = TestRepo::new("br-ff-renamed");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let loc = GitLoc::for_worktree(&clone);
+        git_in(&repo.dir, &["push", "-q", "origin", "main:feature-x"]);
+        git_in(&clone, &["fetch", "-q", "origin"]);
+        git_in(
+            &clone,
+            &["branch", "-q", "--track", "feat", "origin/feature-x"],
+        );
+        let before = out_in(&clone, &["rev-parse", "feat"]);
+
+        // The remote's feature-x advances; there is no remote `feat`.
+        commit_empty(&repo.dir, "r1");
+        git_in(&repo.dir, &["push", "-q", "origin", "main:feature-x"]);
+        assert_ne!(repo.head(), before);
+
+        CliGit
+            .fast_forward(&loc, "feat", false, "origin", "feature-x")
+            .unwrap();
+        assert_eq!(out_in(&clone, &["rev-parse", "feat"]), repo.head());
+        assert_eq!(CliGit.current_branch(&loc).unwrap(), "main");
     }
 
     #[test]
@@ -935,6 +991,7 @@ mod tests {
             &loc,
             "origin",
             "main",
+            "main",
             std::time::Duration::from_millis(100),
         )
         .unwrap_err();
@@ -953,8 +1010,14 @@ mod tests {
         );
 
         drop(held);
-        super::fast_forward_local(&loc, "origin", "main", super::super::MUTATION_LOCK_WAIT)
-            .unwrap();
+        super::fast_forward_local(
+            &loc,
+            "origin",
+            "main",
+            "main",
+            super::super::MUTATION_LOCK_WAIT,
+        )
+        .unwrap();
         assert_eq!(out_in(&clone, &["rev-parse", "main"]), remote_tip);
         assert!(
             out_in(
@@ -997,7 +1060,11 @@ mod tests {
         git_in(&repo.dir, &["push", "-q", "origin", "main"]);
         let original_main = out_in(&clone, &["rev-parse", "main"]);
 
-        assert!(CliGit.fast_forward(&loc, "main", false, "origin").is_err());
+        assert!(
+            CliGit
+                .fast_forward(&loc, "main", false, "origin", "main")
+                .is_err()
+        );
         assert_eq!(out_in(&clone, &["rev-parse", "main"]), original_main);
         assert!(
             out_in(
@@ -1048,7 +1115,11 @@ mod tests {
         git_in(&clone, &["branch", "-f", "main", "HEAD"]);
         let old_main = out_in(&clone, &["rev-parse", "main"]);
 
-        assert!(CliGit.fast_forward(&loc, "main", false, "origin").is_err());
+        assert!(
+            CliGit
+                .fast_forward(&loc, "main", false, "origin", "main")
+                .is_err()
+        );
         assert_eq!(out_in(&clone, &["rev-parse", "main"]), old_main);
         assert!(
             out_in(
