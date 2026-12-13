@@ -131,7 +131,9 @@ pub enum End {
     OutputLimit(Which),
     /// `Command::spawn` failed; nothing ran. Callers read `.kind()` (e.g. NotFound).
     Spawn(io::Error),
-    /// Observing the leader (waitid) failed: the pgid is no longer pinned, so the group was NOT signalled.
+    /// Observing the leader (waitid) failed: the pgid is no longer pinned, so the group was NOT
+    /// signalled (`GroupState::Unknown`). Also a failed pipe setup before supervision began: the
+    /// still-pinned group was killed and the leader reaped (`GroupState::Terminated`).
     Supervise(io::Error),
 }
 
@@ -143,7 +145,7 @@ pub enum GroupState {
     Terminated,
     /// Members outlived SIGKILL + kill_settle (uninterruptible sleep, or not observable).
     Survivors,
-    /// Not observed and not signalled (End::Spawn or End::Supervise).
+    /// Not observed and not signalled (End::Spawn, or End::Supervise after a failed waitid).
     Unknown,
     /// The leader exited and other members were deliberately left running; not signalled
     /// ([`LeaderExit::Detach`]).

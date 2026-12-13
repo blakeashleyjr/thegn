@@ -69,6 +69,10 @@ struct Pipes<'a> {
     out_open: bool,
     err_open: bool,
     feed: Feed<'a>,
+    /// Consecutive `poll_pipes` failures other than EINTR; reset by a
+    /// successful poll. Reading stops only once this reaches
+    /// `POLL_ERROR_LIMIT`.
+    poll_errors: u32,
     /// The one consumer for every `Stream::Consume` stream; each Accumulator
     /// only flags whether its stream is delivered (two streams cannot each hold
     /// this `&mut`).
@@ -83,6 +87,10 @@ struct Feed<'a> {
 }
 
 const FEED_PUMP_CAP: usize = 1 << 20;
+
+/// Consecutive non-EINTR `poll` failures (e.g. a transient ENOMEM) tolerated,
+/// each followed by a backoff sleep, before the pipes are given up on.
+const POLL_ERROR_LIMIT: u32 = 8;
 
 impl Feed<'_> {
     fn pending(&self) -> bool {
@@ -291,6 +299,14 @@ const GLOBAL_SCAN_CACHE: Duration = Duration::from_millis(50);
 thread_local! {
     static PROC_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static GLOBAL_PROC_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Fault injection: make the next pipe setup (`O_NONBLOCK`) fail.
+    static FAIL_PIPE_SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Fault injection: fail this many upcoming `poll_pipes` calls with ENOMEM.
+    static POLL_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Default)]
@@ -646,6 +662,14 @@ fn own_group_live(
 }
 
 fn poll_pipes(pipes: &Pipes<'_>, timeout: Duration) -> io::Result<bool> {
+    #[cfg(test)]
+    if POLL_FAILURES.with(|failures| {
+        let left = failures.get();
+        failures.set(left.saturating_sub(1));
+        left > 0
+    }) {
+        return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+    }
     let mut fds = [
         libc::pollfd {
             fd: pipes
@@ -704,9 +728,10 @@ fn drain(
     {
         let (_, overflow) = match out.read(pipe.as_raw_fd(), &mut *pipes.consume) {
             Ok(result) => result,
+            // A failed stdout read must not skip this call's stderr read.
             Err(_error) => {
                 pipes.out_open = false;
-                return Ok(result);
+                (false, false)
             }
         };
         if out.capture.eof {
@@ -739,8 +764,15 @@ fn drain(
 fn nap(pipes: &mut Pipes<'_>, backoff: Duration) -> io::Result<()> {
     if pipes.out_open || pipes.err_open || pipes.feed.pending() {
         match poll_pipes(pipes, backoff) {
-            Ok(_) => {}
+            Ok(_) => pipes.poll_errors = 0,
+            Err(_error) if pipes.poll_errors.saturating_add(1) < POLL_ERROR_LIMIT => {
+                // Possibly transient (ENOMEM): keep the pipes and retry on the
+                // next nap rather than stop draining a still-running child.
+                pipes.poll_errors = pipes.poll_errors.saturating_add(1);
+                std::thread::sleep(backoff);
+            }
             Err(error) => {
+                pipes.poll_errors = POLL_ERROR_LIMIT;
                 pipes.out_open = false;
                 pipes.err_open = false;
                 pipes.feed.close();
@@ -988,12 +1020,19 @@ fn run_inner(
         stdout,
         stderr,
         feed,
+        poll_errors: 0,
         consume,
     };
     let setup_error = [&pipes.stdout, &pipes.stderr, &pipes.feed.stdin]
         .into_iter()
         .flatten()
-        .find_map(|pipe| set_nonblocking(pipe).err());
+        .find_map(|pipe| {
+            #[cfg(test)]
+            if FAIL_PIPE_SETUP.with(|fail| fail.replace(false)) {
+                return Some(io::Error::from_raw_os_error(libc::EBADF));
+            }
+            set_nonblocking(pipe).err()
+        });
     if let Some(error) = setup_error {
         if pipes.feed.pending() {
             pipes.feed.state.error = Some(error.kind());
@@ -1009,9 +1048,11 @@ fn run_inner(
             Err(wait_error) => Leader::ReapFailed(wait_error),
         };
         guard.disarm();
+        // The run never started supervising: report the setup failure itself,
+        // not a timeout that never happened.
         return (
             Run {
-                end: End::TimedOut,
+                end: End::Supervise(error),
                 group: GroupState::Terminated,
                 leader,
                 leader_exited_first: false,
@@ -2959,5 +3000,129 @@ mod tests {
         assert!(matches!(&run.end, End::TimedOut), "{:?}", run.end);
         assert!(!run.idle_expired);
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    fn test_pipe() -> (File, File) {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: fds is writable for the two descriptors pipe fills in.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: pipe just returned these two fresh descriptors; each File
+        // takes sole ownership of one.
+        let (read, write) = unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
+        set_nonblocking(&read).unwrap();
+        (read, write)
+    }
+
+    fn test_accumulator(which: Which) -> Accumulator {
+        Accumulator {
+            capture: Capture::default(),
+            stream: Stream::Tail { cap: 4096 },
+            which,
+            consume: false,
+        }
+    }
+
+    fn test_feed(stdin: Option<File>) -> Feed<'static> {
+        Feed {
+            stdin,
+            input: b"payload",
+            pos: 0,
+            state: InputFeed::default(),
+        }
+    }
+
+    /// THE-3319: an error reading stdout used to return before stderr was read
+    /// in the same drain call.
+    #[test]
+    fn drain_reads_stderr_in_the_same_call_after_a_stdout_read_error() {
+        let (err_read, mut err_write) = test_pipe();
+        err_write.write_all(b"diagnostic").unwrap();
+        let mut consume = |_which: Which, _bytes: &[u8]| {};
+        let mut pipes = Pipes {
+            // read(2) on a directory descriptor fails with EISDIR.
+            stdout: Some(File::open("/").unwrap()),
+            stderr: Some(err_read),
+            out_open: true,
+            err_open: true,
+            feed: test_feed(None),
+            poll_errors: 0,
+            consume: &mut consume,
+        };
+        let mut out = test_accumulator(Which::Stdout);
+        let mut err = test_accumulator(Which::Stderr);
+
+        assert!(matches!(drain(&mut pipes, &mut out, &mut err), Ok(None)));
+
+        assert!(!pipes.out_open);
+        assert!(pipes.err_open);
+        assert_eq!(err.capture.bytes, b"diagnostic");
+    }
+
+    /// THE-3319: a failed O_NONBLOCK setup used to be reported as End::TimedOut.
+    #[test]
+    fn pipe_setup_failure_is_reported_as_supervise_not_timeout() {
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        FAIL_PIPE_SETUP.with(|fail| fail.set(true));
+        let started = Instant::now();
+
+        let outcome = run(
+            &mut command,
+            &limits(Duration::from_secs(10)),
+            &AtomicBool::new(false),
+        );
+
+        FAIL_PIPE_SETUP.with(|fail| fail.set(false));
+        assert!(
+            matches!(&outcome.end, End::Supervise(error) if error.raw_os_error() == Some(libc::EBADF)),
+            "{:?}",
+            outcome.end
+        );
+        assert_eq!(outcome.group, GroupState::Terminated);
+        assert!(matches!(outcome.leader, Leader::Reaped(_)));
+        assert!(matches!(
+            outcome.error(),
+            Some(crate::ProcError::Supervise { .. })
+        ));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// THE-3319: one non-EINTR poll error used to close both pipes and drop
+    /// stdin, so a still-running child stopped being drained.
+    #[test]
+    fn nap_keeps_pipes_open_across_transient_poll_errors() {
+        let (out_read, _out_write) = test_pipe();
+        let (err_read, _err_write) = test_pipe();
+        let (_in_read, in_write) = test_pipe();
+        let mut consume = |_which: Which, _bytes: &[u8]| {};
+        let mut pipes = Pipes {
+            stdout: Some(out_read),
+            stderr: Some(err_read),
+            out_open: true,
+            err_open: true,
+            feed: test_feed(Some(in_write)),
+            poll_errors: 0,
+            consume: &mut consume,
+        };
+
+        POLL_FAILURES.with(|failures| failures.set(POLL_ERROR_LIMIT - 1));
+        for _ in 1..POLL_ERROR_LIMIT {
+            nap(&mut pipes, Duration::from_millis(1)).unwrap();
+        }
+        assert!(pipes.out_open && pipes.err_open && pipes.feed.pending());
+        assert_eq!(pipes.feed.state.error, None);
+
+        // A successful poll resets the streak.
+        nap(&mut pipes, Duration::from_millis(1)).unwrap();
+        assert_eq!(pipes.poll_errors, 0);
+
+        // A persistent failure still gives up, bounded by the limit.
+        POLL_FAILURES.with(|failures| failures.set(POLL_ERROR_LIMIT));
+        for _ in 0..POLL_ERROR_LIMIT {
+            nap(&mut pipes, Duration::from_millis(1)).unwrap();
+        }
+        POLL_FAILURES.with(|failures| failures.set(0));
+        assert!(!pipes.out_open && !pipes.err_open && !pipes.feed.pending());
+        assert_eq!(pipes.feed.state.error, Some(io::ErrorKind::OutOfMemory));
     }
 }
