@@ -406,10 +406,10 @@ pub(super) fn scan_drawer_controls(bytes: &[u8]) -> Vec<DrawerCmd> {
                 continue;
             }
             if let Some((seq, len)) = osc_seq(body) {
-                if let Some(rest) = seq.strip_prefix(DRAWER_OSC) {
-                    if let Some(command) = decode_drawer_cmd(rest) {
-                        commands.push(command);
-                    }
+                if let Some(rest) = seq.strip_prefix(DRAWER_OSC)
+                    && let Some(command) = decode_drawer_cmd(rest)
+                {
+                    commands.push(command);
                 }
                 i += 2 + len;
                 continue;

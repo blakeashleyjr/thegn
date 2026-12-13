@@ -256,7 +256,7 @@ pub fn tasks_all_ticked(tasks: Option<&str>) -> bool {
     let boxes: Vec<(&str, &str)> = tasks
         .lines()
         .filter_map(|line| {
-            let line = line.trim_start_matches(|character| character == ' ' || character == '\t');
+            let line = line.trim_start_matches([' ', '\t']);
             let rest = line
                 .strip_prefix("- [")
                 .or_else(|| line.strip_prefix("* ["))?;

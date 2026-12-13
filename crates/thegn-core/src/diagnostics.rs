@@ -356,9 +356,7 @@ fn write_crash_report_at(
     let first_suffix = next_report_suffix(dir, &base);
     let mut created = None;
     for offset in 0..REPORT_NAME_ATTEMPTS {
-        let Some(suffix) = first_suffix.checked_add(offset) else {
-            return None;
-        };
+        let suffix = first_suffix.checked_add(offset)?;
         let path = dir.join(suffixed_report_name(&base, suffix));
         match create_report_file(&path) {
             Ok(file) => {
@@ -429,10 +427,8 @@ fn compare_report_names(left: &str, right: &str) -> std::cmp::Ordering {
                 && bytes[9..].iter().all(u8::is_ascii_digit)
                 && base.as_bytes().get(18) == Some(&b'-')
         });
-        if valid_timestamp {
-            if let Ok(suffix) = suffix.parse() {
-                return (base, suffix);
-            }
+        if valid_timestamp && let Ok(suffix) = suffix.parse() {
+            return (base, suffix);
         }
         (stem, 0)
     }

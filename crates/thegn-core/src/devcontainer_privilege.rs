@@ -339,7 +339,7 @@ fn parse_gpu_request(value: &str) -> Option<GpuDeviceRequest> {
             _ => return None,
         }
     }
-    let count = count.unwrap_or_else(|| if device_ids.is_empty() { 1 } else { 0 });
+    let count = count.unwrap_or(if device_ids.is_empty() { 1 } else { 0 });
     Some(GpuDeviceRequest {
         driver,
         device_ids,

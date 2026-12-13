@@ -76,7 +76,7 @@ pub fn parse_log(line: &str) -> ParsedLog {
     // with parse-time `now`.
     let parts: Vec<&str> = line.split_whitespace().collect();
 
-    let has_timestamp = parts.first().is_some_and(|part| is_text_timestamp(*part));
+    let has_timestamp = parts.first().is_some_and(|part| is_text_timestamp(part));
     let is_brand = parts.len() >= 3 && has_timestamp && is_text_level(parts[1]);
     let target = is_brand.then(|| parts[2].to_string());
     let (timestamp, level, message) = if parts.len() >= 3 {
