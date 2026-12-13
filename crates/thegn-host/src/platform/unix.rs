@@ -921,13 +921,18 @@ pub fn signal_pid(pid: u32, sig: super::ProcSignal) -> Result<(), String> {
 /// can contain secrets echoed by tools, so their `.cast` files must never be
 /// group/world readable.
 pub fn create_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .open(path)
+        .open(path)?;
+    // `mode` applies only when the file is created. A pre-existing file keeps
+    // its old (possibly group/world-readable) mode across the truncate, so
+    // narrow it on the opened descriptor before any content is written.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
 }
 
 /// Create a new owner-only file without replacing an existing path.
@@ -1585,8 +1590,52 @@ pub fn open_read_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::Fi
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        // Opening a FIFO for reading blocks until a writer appears, before the
+        // caller's metadata check can reject it. `O_NONBLOCK` is inert for the
+        // regular files callers accept (see `open_nofollow`).
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
+}
+
+#[cfg(test)]
+mod private_open_tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn open_read_nofollow_returns_promptly_for_a_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("report.fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let probe = fifo.clone();
+        std::thread::spawn(move || {
+            let opened = super::open_read_nofollow(&probe)
+                .map(|file| file.metadata().map(|metadata| metadata.is_file()));
+            let _ = send.send(opened.is_ok());
+        });
+        let result = receive.recv_timeout(std::time::Duration::from_secs(5));
+        if result.is_err() {
+            // Release the blocked opener so the test thread does not linger.
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+        }
+        assert!(
+            result.is_ok(),
+            "open_read_nofollow blocked on a FIFO with no writer"
+        );
+    }
+
+    #[test]
+    fn create_private_file_narrows_a_preexisting_readable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.cast");
+        std::fs::write(&path, b"old secret output").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let file = super::create_private_file(&path).unwrap();
+        drop(file);
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(metadata.len(), 0, "prior contents are truncated");
+    }
 }
 
 pub(crate) fn os_path_from_git_bytes(bytes: &[u8]) -> anyhow::Result<std::path::PathBuf> {
