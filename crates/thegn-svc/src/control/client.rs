@@ -816,7 +816,7 @@ impl ControlClient {
                 // Bind, QUIC connect and the first bidirectional stream all
                 // sit under the connect bound, even for an unbounded wait.
                 let stream = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    iroh_control_stream(endpoint, connect).await
+                    iroh_control_stream(endpoint).await
                 })
                 .await?;
                 send_request(stream, method, path, self.token(), body, connect, max).await
@@ -1392,7 +1392,7 @@ impl ControlClient {
         if value.get("queued").and_then(Value::as_bool) == Some(true) {
             Ok(())
         } else {
-            // Never echo the reply: it is peer-controlled and unbounded.
+            // Never echo the reply: it is peer-controlled and size-capped.
             Err(anyhow!(
                 "malformed editor-open reply: `queued` was not true"
             ))
@@ -1828,7 +1828,7 @@ impl ControlClient {
             #[cfg(feature = "iroh")]
             ControlAddr::Iroh { endpoint, .. } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    let stream = iroh_control_stream(endpoint, connect).await?;
+                    let stream = iroh_control_stream(endpoint).await?;
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
                         req,
                         stream,
@@ -2005,7 +2005,7 @@ impl ControlClient {
             #[cfg(feature = "iroh")]
             ControlAddr::Iroh { endpoint, .. } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    let stream = iroh_control_stream(endpoint, connect).await?;
+                    let stream = iroh_control_stream(endpoint).await?;
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
                         req,
                         stream,
@@ -2555,10 +2555,7 @@ async fn send_origin_request(
 
 /// Send one HTTP/1.1 request over `stream` and collect the JSON body.
 #[cfg(feature = "iroh")]
-async fn iroh_control_stream(
-    addr: &iroh::EndpointAddr,
-    connect_timeout: Duration,
-) -> Result<tokio::io::DuplexStream> {
+async fn iroh_control_stream(addr: &iroh::EndpointAddr) -> Result<tokio::io::DuplexStream> {
     use iroh::TransportAddr;
     use iroh::endpoint::RelayMode;
     use iroh::endpoint::presets::Minimal;
@@ -2591,13 +2588,10 @@ async fn iroh_control_stream(
         .bind()
         .await
         .context("bind direct Iroh control endpoint")?;
-    let connection = tokio::time::timeout(
-        connect_timeout,
-        endpoint.connect(addr.clone(), IROH_CONTROL_ALPN),
-    )
-    .await
-    .context("direct Iroh control connect timed out")?
-    .context("connect to direct Iroh control endpoint")?;
+    let connection = endpoint
+        .connect(addr.clone(), IROH_CONTROL_ALPN)
+        .await
+        .context("connect to direct Iroh control endpoint")?;
     let (mut send, mut recv) = connection
         .open_bi()
         .await
@@ -4956,35 +4950,23 @@ mod tests {
         assert_eq!(bound_of(&err), Some(ControlBoundError::ConnectTimeout));
     }
 
-    /// A loopback listener whose accept queue is full, so the next TCP
-    /// connect stalls in SYN retransmission instead of completing.
-    async fn saturated_listener() -> (tokio::net::TcpListener, Vec<tokio::net::TcpStream>) {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let listener = socket.listen(0).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let mut held = Vec::new();
-        for _ in 0..16 {
-            match tokio::time::timeout(
-                Duration::from_millis(100),
-                tokio::net::TcpStream::connect(addr),
-            )
-            .await
-            {
-                Ok(Ok(stream)) => held.push(stream),
-                _ => return (listener, held),
-            }
-        }
-        panic!("loopback accept queue never filled");
-    }
-
     #[tokio::test]
     async fn http_origin_unary_honours_configured_connect_timeout() {
-        let (listener, _held) = saturated_listener().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
         let addr = listener.local_addr().unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        }));
         let mut limits = tiny_limits();
         limits.request_timeout = Duration::from_secs(3);
-        let client = clients(addr)[1].clone().with_limits(limits);
+        let client = ControlClient::new(ControlAddr::HttpOrigin {
+            origin: format!("https://{addr}"),
+            token: "t".into(),
+        })
+        .with_limits(limits);
         let err = client.health().await.unwrap_err();
         assert_eq!(
             bound_of(&err),
@@ -5064,7 +5046,10 @@ mod tests {
             let err = if editor {
                 client
                     .open_editor(&EditorOpenRequest {
-                        worktree: "/srv/worktree".into(),
+                        worktree: std::env::current_dir()
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned(),
                         path: None,
                         line: None,
                         col: None,
@@ -5083,6 +5068,12 @@ mod tests {
                     .await
                     .unwrap_err()
             };
+            let expected = if editor {
+                "malformed editor-open reply: `queued` was not true"
+            } else {
+                "malformed notify reply: missing integer `id`"
+            };
+            assert_eq!(err.to_string(), expected);
             let shown = format!("{err:#} {err:?}");
             assert!(
                 !shown.contains(MARKER),
