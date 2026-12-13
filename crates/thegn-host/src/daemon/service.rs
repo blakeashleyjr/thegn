@@ -36,6 +36,10 @@ use super::tombstone::Tombstone;
 const SESSION_SEARCH_MAX_RESULTS: usize = 1_000;
 const SESSION_SEARCH_MAX_BYTES: usize = 256 * 1024;
 const SESSION_SEARCH_JSON_RESERVE: usize = SESSION_SEARCH_MAX_RESULTS + 64;
+/// How long `sessions.search` waits for one live actor to hand over its
+/// history. A wedged actor (full mailbox, stuck loop) is skipped and the reply
+/// is marked truncated, rather than holding the whole request open forever.
+const SESSION_SEARCH_ACTOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn session_search_scope_matches(worktree: Option<&str>, session_worktree: Option<&str>) -> bool {
     worktree.is_none_or(|path| {
@@ -409,6 +413,27 @@ impl DaemonService {
         Ok((true, Some(root), roster))
     }
 
+    /// Drop the shared-layout authority (snapshot and owner rows) of every
+    /// session that has left the live table. Run on each layout call, so the
+    /// maps never hold more than the live sessions plus the one being
+    /// addressed: a client that disconnects without releasing, or a session
+    /// that simply ends, no longer leaves rows behind for the daemon's lifetime.
+    /// `addressed` is spared so a call about a session that just ended still
+    /// gets the binding's own "expired" answer rather than a bare refusal.
+    async fn sweep_ended_layouts(&self, addressed: &str) {
+        let live: std::collections::HashSet<String> =
+            self.sessions.lock().await.keys().cloned().collect();
+        let keep = |session: &str| session == addressed || live.contains(session);
+        self.shared_layouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|session, _| keep(session));
+        self.layout_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(session, _), _| keep(session));
+    }
+
     fn layout_admitted(&self, ctx: &thegn_svc::control::auth::AuthCtx, session: &str) -> bool {
         Self::layout_admin(ctx)
             || self
@@ -443,6 +468,7 @@ impl DaemonService {
         session: &str,
     ) -> ControlResult<()> {
         ctx.require(thegn_core::control::Scope::Write)?;
+        self.sweep_ended_layouts(session).await;
         let (live, _, _) = self.live_layout_context(session).await?;
         if !live {
             return Err(Self::not_found(session));
@@ -488,6 +514,7 @@ impl DaemonService {
         session: &str,
     ) -> ControlResult<LayoutSnapshot> {
         ctx.require(thegn_core::control::Scope::Read)?;
+        self.sweep_ended_layouts(session).await;
         if !self.layout_admitted(ctx, session) {
             return Err(Self::layout_owner_error());
         }
@@ -538,6 +565,7 @@ impl DaemonService {
         update: LayoutUpdate,
     ) -> ControlResult<LayoutSnapshot> {
         ctx.require(thegn_core::control::Scope::Write)?;
+        self.sweep_ended_layouts(&update.session_id).await;
         if !self.layout_admitted(ctx, &update.session_id) {
             return Err(Self::layout_owner_error());
         }
@@ -1512,6 +1540,22 @@ impl DaemonService {
         }
     }
 
+    /// The `exited` outcome of a session that was live at a wait's lookup and
+    /// has since gone: the actor buries its tombstone before it drops its
+    /// mailbox or matchers, so the exit code is read from the graveyard.
+    async fn exited_after_live(&self, session: &str) -> WaitOutcome {
+        WaitOutcome {
+            matched: true,
+            condition: "exited".into(),
+            exit_code: self
+                .tombs
+                .lock()
+                .await
+                .get(session, now_ms())
+                .and_then(|t| t.exit_code),
+        }
+    }
+
     pub(crate) fn emit(&self, frame: EventFrame) {
         let _ = self.events.send(Arc::new(frame)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
     }
@@ -1655,6 +1699,32 @@ where
         .filter(|row| is_local(row))
         .find(|row| canonicalize(&row.worktree) == want)
         .map(|row| IssueRoot::Repo(std::path::PathBuf::from(&row.repo_root)))
+}
+
+/// The registered repo root whose merge queue `merge.list` reads for
+/// `requested`: a registered workspace root, or a registered worktree's
+/// `repo_root` (remote rows included: the queue is keyed by the registry's
+/// strings, so no host filesystem access is needed for them). Matching follows
+/// `registered_issue_root` and runs no git. `None` when unregistered.
+fn registered_merge_root<F>(
+    workspaces: &[thegn_core::models::WorkspaceRow],
+    worktrees: &[thegn_core::models::WorktreeRow],
+    requested: &str,
+    canonicalize: F,
+) -> Option<std::path::PathBuf>
+where
+    F: Fn(&str) -> std::path::PathBuf,
+{
+    match registered_issue_root(workspaces, worktrees, requested, canonicalize)? {
+        IssueRoot::Repo(root) => Some(root),
+        // Only an exact match to a non-local row yields `Global`.
+        IssueRoot::Global => worktrees
+            .iter()
+            .find(|row| row.worktree == requested)
+            .map(|row| row.repo_root.trim())
+            .filter(|root| !root.is_empty())
+            .map(std::path::PathBuf::from),
+    }
 }
 
 impl DaemonService {
@@ -2752,20 +2822,38 @@ impl ControlApi for DaemonService {
 
             let mut hits = Vec::new();
             let mut histories = Vec::new();
-            for (session_id, worktree, tx) in targets {
-                let (reply_tx, reply_rx) = oneshot::channel();
-                if tx
-                    .send(SessionMsg::SearchHistory { reply: reply_tx })
-                    .await
-                    .is_err()
-                {
-                    continue;
+            // Every actor is asked at once, each under its own deadline, so one
+            // wedged session costs at most one timeout and never the request.
+            let replies = futures::future::join_all(targets.into_iter().map(
+                |(session_id, worktree, tx)| async move {
+                    let ask = async {
+                        let (reply_tx, reply_rx) = oneshot::channel();
+                        tx.send(SessionMsg::SearchHistory { reply: reply_tx })
+                            .await
+                            .ok()?;
+                        reply_rx.await.ok()
+                    };
+                    let reply = tokio::time::timeout(SESSION_SEARCH_ACTOR_TIMEOUT, ask).await;
+                    (session_id, worktree, reply)
+                },
+            ))
+            .await;
+            let mut missed_actor = false;
+            for (session_id, worktree, reply) in replies {
+                match reply {
+                    Ok(Some(history)) => histories.push((session_id, worktree, history, None)),
+                    // The actor ended mid-search: its tombstone tail below
+                    // stands in for it.
+                    Ok(None) => {}
+                    Err(_) => {
+                        tracing::warn!(
+                            target: "thegn::daemon",
+                            session = %session_id,
+                            "sessions.search skipped an actor that did not answer in time"
+                        );
+                        missed_actor = true;
+                    }
                 }
-                let history = match reply_rx.await {
-                    Ok(history) => history,
-                    Err(_) => continue,
-                };
-                histories.push((session_id, worktree, history, None));
             }
             // Tombstones already retain a small, bounded plain-text tail. Add
             // that existing memory to the same off-loop matcher; do not read
@@ -2838,7 +2926,7 @@ impl ControlApi for DaemonService {
                 if let Some(error) = engine.error() {
                     return Err(ControlError::InvalidArgument(error.to_string()));
                 }
-                let mut truncated = engine.truncated();
+                let mut truncated = engine.truncated() || missed_actor;
                 for matched in engine.matches() {
                     let Some((session_id, worktree, closed_at_ms)) =
                         metadata.get(matched.pane_id as usize)
@@ -3401,37 +3489,48 @@ impl ControlApi for DaemonService {
             // waiting on the feed rather than lost in the gap.
             let mut rx = self.events.subscribe();
 
+            // ONE lookup, and every branch below works off its answer. A second
+            // lookup would race the actor's teardown: a session that buries its
+            // tombstone and leaves the table in between would read as a 404 or a
+            // conflict, though a closed session still answers. The live sender
+            // stays valid for the whole call (a send to a gone actor simply
+            // fails), and the feed was subscribed first, so a later exit is seen.
+            //
             // A dead session answers every condition at once. No supervisor
             // should ever block on a corpse, and the exit code is the answer it
             // actually wanted.
-            if let Lookup::Dead(t) = self.lookup(session).await {
-                if let WaitCondition::OutputMatches { regex } = &cond {
-                    // ...except a pattern that genuinely appears in the retained
-                    // tail: it did match, and saying "exited" would be a lie.
-                    let re = thegn_core::output_match::compile_wait_regex(regex)
-                        .map_err(|e| ControlError::Conflict(e.to_string()))?;
-                    if thegn_core::output_match::first_match_line(
-                        &re,
-                        t.history_tail.iter().map(String::as_str),
-                    )
-                    .is_some()
-                    {
-                        return Ok(WaitOutcome {
-                            matched: true,
-                            condition: "output_matches".into(),
-                            exit_code: t.exit_code,
-                        });
+            let tx = match self.lookup(session).await {
+                Lookup::Live(tx) => tx,
+                Lookup::Unknown => return Err(Self::not_found(session)),
+                Lookup::Dead(t) => {
+                    if let WaitCondition::OutputMatches { regex } = &cond {
+                        // ...except a pattern that genuinely appears in the retained
+                        // tail: it did match, and saying "exited" would be a lie.
+                        let re = thegn_core::output_match::compile_wait_regex(regex)
+                            .map_err(|e| ControlError::Conflict(e.to_string()))?;
+                        if thegn_core::output_match::first_match_line(
+                            &re,
+                            t.history_tail.iter().map(String::as_str),
+                        )
+                        .is_some()
+                        {
+                            return Ok(WaitOutcome {
+                                matched: true,
+                                condition: "output_matches".into(),
+                                exit_code: t.exit_code,
+                            });
+                        }
                     }
+                    return Ok(Self::exited_outcome(&t));
                 }
-                return Ok(Self::exited_outcome(&t));
-            }
+            };
 
             match cond {
                 // Event-driven, never polled: block on the feed until the
-                // target session exits.
+                // target session exits. The session was live at the lookup and
+                // the feed predates it, so its exit frame is still ahead of us.
                 WaitCondition::Exited => {
-                    // best-effort: registered-send that surfaces 404 via `?`; the discard drops only the success value
-                    let _ = self.entry_tx(session).await?; // 404 if already gone
+                    drop(tx);
                     let feed = async {
                         loop {
                             match rx.recv().await {
@@ -3483,7 +3582,6 @@ impl ControlApi for DaemonService {
                         _ => PaneAgentState::Done,
                     };
                     let label = state_label(want);
-                    let tx = self.live_tx(session).await?;
 
                     // Level check before blocking: a condition that is ALREADY
                     // true must resolve now, not wait for a transition that has
@@ -3498,6 +3596,7 @@ impl ControlApi for DaemonService {
                         });
                     }
 
+                    drop(tx);
                     let feed = await_state(&mut rx, session, want, label);
                     Ok(with_timeout(feed, timeout_ms, label).await)
                 }
@@ -3509,14 +3608,19 @@ impl ControlApi for DaemonService {
                         // caller's mistake and deserves a 4xx, not an internal
                         // error raised from a task nobody is awaiting.
                         .map_err(|e| ControlError::Conflict(e.to_string()))?;
-                    let tx = self.live_tx(session).await?;
                     let (reply_tx, reply_rx) = oneshot::channel();
-                    tx.send(SessionMsg::WatchOutput {
-                        re: Box::new(re),
-                        reply: reply_tx,
-                    })
-                    .await
-                    .map_err(|_| Self::not_found(session))?;
+                    let sent = tx
+                        .send(SessionMsg::WatchOutput {
+                            re: Box::new(re),
+                            reply: reply_tx,
+                        })
+                        .await;
+                    drop(tx);
+                    if sent.is_err() {
+                        // The actor left after the lookup: it buried its
+                        // tombstone first, so the outcome is knowable.
+                        return Ok(self.exited_after_live(session).await);
+                    }
 
                     // The actor checks the retained scrollback on receipt, so a
                     // pattern that already scrolled past resolves immediately;
@@ -3534,16 +3638,7 @@ impl ControlApi for DaemonService {
                             // observable, so the outcome is knowable here — and
                             // a supervisor that waited on a line it never got
                             // still has to tell a clean finish from a crash.
-                            Err(_) => WaitOutcome {
-                                matched: true,
-                                condition: "exited".into(),
-                                exit_code: self
-                                    .tombs
-                                    .lock()
-                                    .await
-                                    .get(session, now_ms())
-                                    .and_then(|t| t.exit_code),
-                            },
+                            Err(_) => self.exited_after_live(session).await,
                         }
                     };
                     Ok(with_timeout(feed, timeout_ms, "output_matches").await)
@@ -3720,11 +3815,28 @@ impl ControlApi for DaemonService {
         worktree: &'a str,
     ) -> BoxFuture<'a, ControlResult<Vec<thegn_core::db::MergeQueueRow>>> {
         Box::pin(async move {
-            let wt = worktree.to_string();
+            // Confined like every control-plane git/merge verb: the repo root
+            // comes from the registry, never from running git on the caller's
+            // string. A path thegn does not know has no thegn queue, so it reads
+            // as an empty queue (the MCP contract), identically for a real
+            // unregistered repo, a non-repo and a missing path.
+            let (workspaces, worktrees) = self
+                .with_db(|db| {
+                    use thegn_core::store::WorkspaceStore;
+                    Ok((db.workspaces()?, db.worktrees()?))
+                })
+                .await?;
+            let requested = worktree.to_string();
             tokio::task::spawn_blocking(move || {
+                let Some(root) =
+                    registered_merge_root(&workspaces, &worktrees, &requested, |path| {
+                        std::fs::canonicalize(path)
+                            .unwrap_or_else(|_| std::path::PathBuf::from(path))
+                    })
+                else {
+                    return Ok(Vec::new());
+                };
                 let db = thegn_core::db::Db::open()?;
-                let root = crate::merge_ops::repo_root_of(std::path::Path::new(&wt))
-                    .ok_or_else(|| anyhow::anyhow!("{wt}: not inside a git repository"))?;
                 crate::merge_ops::rows_for_repo(&db, &root)
             })
             .await
@@ -5177,21 +5289,38 @@ impl ControlApi for DaemonService {
                             anyhow::bail!("worktrees.create: {message}");
                         }
                     };
-                {
+                // The registration itself is NOT best-effort: a created worktree
+                // is always registered, so a failed `put_worktree` rolls the
+                // worktree back (after the DB lock is released: the rollback runs
+                // git) and reports the path, instead of handing the caller an
+                // error for a worktree that exists on disk but not in the registry.
+                let registered = {
                     let db = db.lock().expect("daemon db lock");
                     let tab = thegn_core::repo::branch_tab(&slug, branch);
-                    let _ = db.put_worktree(&tab, &root_w, &wt_w, branch, None, None); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                    if let Some(id) = &issue {
-                        let _ = db.link_issue(&wt_w, id); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                    }
-                    if let Some(warning) = crate::cmd::wt::file_configured_default(
-                        &db,
-                        cfg.default_folder.as_deref(),
-                        &root_w,
-                        &wt_w,
-                    ) {
-                        tracing::warn!(target: "thegn::worktree_create", "{warning}");
-                    }
+                    db.put_worktree(&tab, &root_w, &wt_w, branch, None, None)
+                        .map(|_| {
+                            if let Some(id) = &issue {
+                                let _ = db.link_issue(&wt_w, id); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+                            }
+                            if let Some(warning) = crate::cmd::wt::file_configured_default(
+                                &db,
+                                cfg.default_folder.as_deref(),
+                                &root_w,
+                                &wt_w,
+                            ) {
+                                tracing::warn!(target: "thegn::worktree_create", "{warning}");
+                            }
+                        })
+                };
+                if let Err(e) = registered {
+                    let message = crate::worktree_lifecycle::create_failure_with_rollback(
+                        format!("registering {wt_w} failed: {e}"),
+                        cfg,
+                        root,
+                        path,
+                        branch,
+                    );
+                    anyhow::bail!("worktrees.create: {message}");
                 }
                 if background_post_create
                     && let Err(e) = crate::worktree_lifecycle::spawn_event(
@@ -5661,6 +5790,47 @@ mod tests {
             .await
             .expect("worktree-scoped tombstone search");
         assert!(other_worktree.hits.is_empty());
+    }
+
+    /// One wedged actor must not hang `sessions.search` (THE-3426): it is
+    /// skipped after a bounded wait, the reply says it is truncated, and the
+    /// sessions that did answer are still searched.
+    #[tokio::test(start_paused = true)]
+    async fn session_search_skips_a_wedged_actor_and_reports_truncation() {
+        let (svc, _) = service(0);
+        // Accepts the request into its mailbox and never answers.
+        let (wedged_tx, _wedged_rx) = mpsc::channel(1);
+        svc.sessions
+            .lock()
+            .await
+            .insert("wedged".into(), shutdown_test_entry(wedged_tx));
+        let (live_tx, mut live_rx) = mpsc::channel(1);
+        let mut answering = shutdown_test_entry(live_tx);
+        answering.meta.id = "answering".into();
+        svc.sessions
+            .lock()
+            .await
+            .insert("answering".into(), answering);
+        tokio::spawn(async move {
+            while let Some(msg) = live_rx.recv().await {
+                if let SessionMsg::SearchHistory { reply } = msg {
+                    let mut history = thegn_core::history::HistoryBuffer::new(4);
+                    history.push_line_at("needle-42", std::time::SystemTime::now());
+                    let _ = reply.send(history);
+                }
+            }
+        });
+
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            svc.search_sessions("needle-42", None, false),
+        )
+        .await
+        .expect("a wedged actor must not hang the search")
+        .expect("search");
+        assert!(reply.truncated, "a skipped actor marks the reply truncated");
+        assert_eq!(reply.hits.len(), 1, "{:?}", reply.hits);
+        assert_eq!(reply.hits[0].session_id, "answering");
     }
 
     #[tokio::test]
@@ -6998,6 +7168,46 @@ mod tests {
         db.worktrees().unwrap().remove(0)
     }
 
+    /// `merge.list` resolves its repo root from the registry alone: a remote
+    /// row's registered root is used as-is, an unregistered path is `None`.
+    #[test]
+    fn registered_merge_root_matching_rules() {
+        use std::path::PathBuf;
+        let workspaces = [ws("/r")];
+        let rows = [
+            wt_row("/r-wt", "/r", "local"),
+            wt_row("/prov/wt", "/r", r#"{"kind":"provider"}"#),
+        ];
+        let canon = |p: &str| PathBuf::from(p);
+        let root = |p: &str| registered_merge_root(&workspaces, &rows, p, canon);
+        assert_eq!(root("/r"), Some(PathBuf::from("/r")));
+        assert_eq!(root("/r-wt"), Some(PathBuf::from("/r")));
+        assert_eq!(root("/prov/wt"), Some(PathBuf::from("/r")));
+        assert_eq!(root("/r/sub"), None, "a subpath is not registered");
+        assert_eq!(root("/elsewhere"), None);
+    }
+
+    /// `merge.list` never runs git on an unregistered caller path (THE-3426):
+    /// a real git repo with queued rows that thegn's registry does not know
+    /// reads as an empty queue, while the same repo once registered lists them.
+    #[tokio::test]
+    async fn merge_list_reads_only_registered_repos() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (_dir, root) = claimed_queue_repo(false);
+        let root_s = root.to_string_lossy().to_string();
+
+        let (unregistered, _rx) = service(0);
+        assert!(
+            unregistered.merge_list(&root_s).await.unwrap().is_empty(),
+            "an unregistered repo is never resolved through git"
+        );
+
+        let registered = service_with_registered(&root, &root).await;
+        let rows = registered.merge_list(&root_s).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].worktree, root_s);
+    }
+
     #[test]
     fn registered_issue_root_matching_rules() {
         use std::path::PathBuf;
@@ -7663,6 +7873,74 @@ mod tests {
         assert_eq!(
             svc.db.lock().unwrap().worktree_env(&info.path).unwrap(),
             Some("build".into())
+        );
+    }
+
+    /// A created worktree is always registered (THE-3426): when the registry
+    /// write fails, `worktrees.create` rolls the worktree back and reports the
+    /// failure, rather than answering success for an unregistered worktree.
+    #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture git command")]
+    async fn worktree_create_rolls_back_when_registration_fails() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = thegn_core::util::git_cmd(repo.path())
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ]);
+
+        let state = tempfile::tempdir().unwrap();
+        let db_path = state.path().join("daemon.db");
+        let (mut svc, _rx) = service(0);
+        svc.db = Arc::new(Mutex::new(Db::open_at(&db_path).unwrap()));
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_worktree_rows BEFORE INSERT ON worktrees
+                 BEGIN SELECT RAISE(ABORT, 'registry write refused'); END;",
+            )
+            .unwrap();
+
+        let result = svc
+            .worktree_create(thegn_svc::control::WorktreeCreateReq {
+                repo: Some(repo.path().to_string_lossy().into_owned()),
+                branch: Some("registration-fails".into()),
+                ..Default::default()
+            })
+            .await;
+        match &result {
+            Err(ControlError::Internal(e)) => assert!(
+                e.to_string().contains("registering"),
+                "the failure names the registration: {e}"
+            ),
+            other => panic!("an unregistered worktree must not be reported created: {other:?}"),
+        }
+        let listed = git(&["worktree", "list", "--porcelain"]);
+        assert_eq!(
+            listed.matches("worktree ").count(),
+            1,
+            "the created worktree is rolled back: {listed}"
         );
     }
 
@@ -9580,6 +9858,121 @@ mod tests {
             );
             assert_eq!(out.condition, "exited", "{cond:?}");
             assert_eq!(out.exit_code, Some(5), "the outcome survives: {cond:?}");
+        }
+    }
+
+    /// Shared-layout authority does not outlive its session (THE-3426): once a
+    /// session leaves the live table, the next layout call drops its snapshot
+    /// and every owner row — including one left by a client that disconnected
+    /// without releasing — so a long-running daemon's maps stay bounded.
+    #[tokio::test]
+    async fn layout_authority_is_pruned_once_its_session_ends() {
+        let (svc, _rx) = service(0);
+        let ctx = thegn_svc::control::auth::AuthCtx {
+            pairing_id: "pair-1".into(),
+            label: "remote client".into(),
+            scopes: thegn_core::control::ScopeSet::parse("write"),
+            lead_confined: false,
+        };
+        for id in ["ended", "alive"] {
+            let (msg_tx, _msg_rx) = mpsc::channel(1);
+            svc.sessions
+                .lock()
+                .await
+                .insert(id.into(), shutdown_test_entry(msg_tx));
+            svc.admit_layout(&ctx, "client-a", id).await.expect("admit");
+        }
+        svc.shared_layouts.lock().unwrap().insert(
+            "ended".into(),
+            LayoutSnapshot {
+                binding: thegn_core::shared_layout::LayoutBinding {
+                    session_id: "ended".into(),
+                    workspace: "/w".into(),
+                    owner: "pair-1".into(),
+                    epoch: "d0".into(),
+                },
+                sequence: 0,
+                panes: vec!["ended".into()],
+            },
+        );
+        // The session ends; its client never releases.
+        svc.sessions.lock().await.remove("ended");
+
+        svc.admit_layout(&ctx, "client-b", "alive")
+            .await
+            .expect("admit on the live session");
+
+        let owners = svc.layout_owners.lock().unwrap();
+        assert!(
+            owners.keys().all(|(session, _)| session == "alive"),
+            "owner rows of an ended session are dropped: {owners:?}"
+        );
+        assert_eq!(owners.len(), 2, "the live session keeps both clients");
+        assert!(
+            !svc.shared_layouts.lock().unwrap().contains_key("ended"),
+            "an ended session's snapshot is dropped"
+        );
+    }
+
+    /// A session that exits while a wait is being resolved still answers
+    /// `exited` with its code (THE-3426). The interleave is forced with the
+    /// session-table lock on the current-thread runtime: the waiter's lookup
+    /// sees the live session, and the teardown (remove from the table, bury the
+    /// tombstone, drop the mailbox, emit the exit) lands before the waiter can
+    /// read the table again. A second lookup there answered 404 / Conflict.
+    #[tokio::test]
+    async fn a_wait_racing_the_session_teardown_still_answers_exited() {
+        for cond in [
+            WaitCondition::Exited,
+            WaitCondition::Idle,
+            WaitCondition::Blocked,
+            WaitCondition::Done,
+            WaitCondition::OutputMatches {
+                regex: "NEVER".into(),
+            },
+        ] {
+            let (svc, _rx) = service(0);
+            let svc = Arc::new(svc);
+            let (msg_tx, msg_rx) = mpsc::channel(4);
+            svc.sessions
+                .lock()
+                .await
+                .insert("s1".into(), shutdown_test_entry(msg_tx));
+
+            let table = Arc::clone(&svc.sessions);
+            let held = table.lock().await;
+            let waiter = tokio::spawn({
+                let svc = Arc::clone(&svc);
+                let cond = cond.clone();
+                async move { svc.wait("s1", cond, Some(5_000)).await }
+            });
+            // Let the waiter subscribe and queue on the table lock.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            drop(held);
+            // FIFO: the waiter's lookup runs first, then this teardown.
+            let mut guard = table.lock().await;
+            guard.remove("s1");
+            svc.tombs.lock().await.insert(
+                "s1".into(),
+                super::super::tombstone::tests::tomb("s1", Some(7)),
+                now_ms(),
+            );
+            drop(msg_rx);
+            svc.emit(EventFrame::SessionExit {
+                session: "s1".into(),
+                code: Some(7),
+            });
+            drop(guard);
+
+            let out = waiter
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("a closed session still answers {cond:?}: {e:?}"));
+            assert!(out.matched, "{cond:?}");
+            assert_eq!(out.condition, "exited", "{cond:?}");
+            assert_eq!(out.exit_code, Some(7), "the outcome survives: {cond:?}");
         }
     }
 
