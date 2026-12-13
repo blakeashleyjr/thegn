@@ -1,7 +1,9 @@
 //! Host-local filesystem snapshot store — the zero-config default. Layout:
 //! `<root>/<repo>/<worktree>/<env>/<snapshot-id>/{manifest.json,bundle,patch,tar}`
 //! with `<root>` = `[lifecycle.snapshot] dir` or
-//! `$XDG_STATE_HOME/thegn/snapshots`.
+//! `$XDG_STATE_HOME/thegn/snapshots`. A relative `dir` resolves against
+//! `$XDG_STATE_HOME/thegn`, never the process working directory, so the host
+//! and a CLI restore started elsewhere agree on one root.
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -11,7 +13,7 @@ use anyhow::{Context, Result};
 use thegn_core::config_env_tables::SnapshotStoreConfig;
 use thegn_core::snapshot_meta::{SnapshotKey, SnapshotManifest};
 
-use super::SnapshotStore;
+use super::{SnapshotAlreadyExists, SnapshotStore};
 
 const MAX_SNAPSHOT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -21,15 +23,10 @@ pub struct FsSnapshotStore {
 
 impl FsSnapshotStore {
     pub fn new(cfg: &SnapshotStoreConfig) -> Self {
-        let dir = cfg.dir.trim();
-        let root = if dir.is_empty() {
-            thegn_core::util::xdg_state_home()
-                .join("thegn")
-                .join("snapshots")
-        } else {
-            PathBuf::from(dir)
-        };
-        FsSnapshotStore { root }
+        let state_dir = thegn_core::util::xdg_state_home().join("thegn");
+        FsSnapshotStore {
+            root: resolve_root(&cfg.dir, &state_dir),
+        }
     }
 
     /// Root for one snapshot id. `id` and artifact names come from manifests
@@ -112,10 +109,7 @@ impl FsSnapshotStore {
                     dst.display()
                 );
             }
-            Ok(_) => anyhow::bail!(
-                "snapshot object {} already exists; refusing to overwrite a published snapshot",
-                dst.display()
-            ),
+            Ok(_) => return Err(already_exists(&dst)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).with_context(|| format!("stat {}", dst.display())),
         }
@@ -127,10 +121,9 @@ impl FsSnapshotStore {
             drop(file);
             match fs::hard_link(&tmp, &dst) {
                 Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => anyhow::bail!(
-                    "snapshot object {} already exists; refusing to overwrite a published snapshot",
-                    dst.display()
-                ),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err(already_exists(&dst))
+                }
                 Err(error) => Err(error.into()),
             }
         })();
@@ -181,6 +174,27 @@ impl FsSnapshotStore {
         }
         Ok(bytes)
     }
+}
+
+/// The store root: empty ⇒ `<state_dir>/snapshots`; a relative `dir` is
+/// anchored at `state_dir` so the result never depends on the cwd.
+fn resolve_root(dir: &str, state_dir: &Path) -> PathBuf {
+    let dir = dir.trim();
+    if dir.is_empty() {
+        state_dir.join("snapshots")
+    } else {
+        // `join` keeps an absolute `dir` as is.
+        state_dir.join(dir)
+    }
+}
+
+/// Create-only conflict, typed so callers can tell a generation collision
+/// from a retryable failure (see [`SnapshotAlreadyExists`]).
+fn already_exists(dst: &Path) -> anyhow::Error {
+    anyhow::Error::new(SnapshotAlreadyExists {
+        object: dst.display().to_string(),
+    })
+    .context("refusing to overwrite a published snapshot")
 }
 
 fn create_staging_file(dir: &Path, name: &str) -> Result<(PathBuf, File)> {
@@ -319,11 +333,22 @@ impl SnapshotStore for FsSnapshotStore {
                 .map_err(|_| anyhow::anyhow!("non-UTF-8 snapshot directory name"))?;
             check_component(&id)?;
             let meta = fs::symlink_metadata(entry.path())?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if meta.file_type().is_symlink() {
+                // A symlink could redirect restore outside the private root.
                 anyhow::bail!(
-                    "refusing non-directory snapshot entry {}",
+                    "refusing symlinked snapshot entry {}",
                     entry.path().display()
                 );
+            }
+            if !meta.is_dir() {
+                // Stray files (.DS_Store, editor backups) are not snapshots;
+                // they must not block restore or retention for the worktree.
+                tracing::warn!(
+                    target: "thegn::lifecycle",
+                    path = %entry.path().display(),
+                    "skipping non-directory entry in snapshot prefix"
+                );
+                continue;
             }
             match self.get_manifest(key, &id) {
                 Ok(manifest) => out.push(manifest),
@@ -570,6 +595,59 @@ mod tests {
         .unwrap();
         assert!(s.get_manifest(&k, "directory-id").is_err());
         assert!(s.list(&k).is_err());
+    }
+
+    #[test]
+    fn create_only_conflicts_are_typed_snapshot_already_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(tmp.path());
+        let k = key();
+        s.put(&k, "gen-1", "bundle", b"data").unwrap();
+        let m = manifest(10);
+        s.put_manifest(&k, &m).unwrap();
+
+        let artifact = s.put(&k, "gen-1", "bundle", b"evil").unwrap_err();
+        let manifest_error = s.put_manifest(&k, &m).unwrap_err();
+
+        for error in [&artifact, &manifest_error] {
+            let typed = error
+                .downcast_ref::<SnapshotAlreadyExists>()
+                .unwrap_or_else(|| panic!("untyped create-only conflict: {error:#}"));
+            assert!(typed.object.ends_with("bundle") || typed.object.ends_with("manifest.json"));
+        }
+    }
+
+    #[test]
+    fn relative_dir_resolves_against_state_dir_not_cwd() {
+        let state = Path::new("/state/thegn");
+        assert_eq!(resolve_root("", state), state.join("snapshots"));
+        assert_eq!(resolve_root("  ", state), state.join("snapshots"));
+        assert_eq!(resolve_root("snaps", state), state.join("snaps"));
+        assert_eq!(
+            resolve_root("/srv/thegn-snaps", state),
+            PathBuf::from("/srv/thegn-snaps")
+        );
+        let cfg = SnapshotStoreConfig {
+            dir: "snaps".into(),
+            ..SnapshotStoreConfig::default()
+        };
+        let root = FsSnapshotStore::new(&cfg).root;
+        assert_ne!(root, Path::new("snaps"));
+        assert!(root.ends_with("thegn/snaps"));
+    }
+
+    #[test]
+    fn list_skips_stray_non_directory_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(tmp.path());
+        let k = key();
+        let m = manifest(10);
+        s.put_manifest(&k, &m).unwrap();
+        let prefix = tmp.path().join(k.prefix());
+        fs::write(prefix.join(".DS_Store"), b"junk").unwrap();
+        fs::write(prefix.join("notes.txt~"), b"junk").unwrap();
+
+        assert_eq!(s.list(&k).unwrap(), vec![m]);
     }
 
     #[test]

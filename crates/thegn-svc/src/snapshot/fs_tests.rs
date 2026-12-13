@@ -102,3 +102,16 @@ fn accepts_legacy_private_directories_and_rejects_writable_ones() {
     assert!(s.get(&k, &m.id, "bundle").is_err());
     assert!(s.list(&k).is_err());
 }
+
+#[test]
+fn list_still_refuses_symlinked_snapshot_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store(tmp.path());
+    let k = key();
+    let m = manifest();
+    s.put_manifest(&k, &m).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join(k.prefix()).join("linked")).unwrap();
+    let error = s.list(&k).unwrap_err();
+    assert!(format!("{error:#}").contains("symlinked snapshot entry"));
+}
