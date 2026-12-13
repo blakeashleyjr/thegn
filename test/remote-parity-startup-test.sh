@@ -115,6 +115,9 @@ case "$*" in
   ;;
 "daemon stop") exit 0 ;;
 "session list --json")
+  if [ -n "${STUB_EFFECTIVE_BUDGET_FILE:-}" ]; then
+    printf '%s' "$RP_SELF_TEST_EFFECTIVE_STARTUP_TIMEOUT_SECONDS" >"$STUB_EFFECTIVE_BUDGET_FILE"
+  fi
   if [ "${STUB_SESSION_MODE:-ready-after}" = stall ]; then
     printf '%s\n' "$$" >"$STUB_PROBE_PID_FILE"
     exec sleep 10
@@ -136,17 +139,24 @@ run_startup_self_test() {
   shift
   startup_start="$(python3 -I -c 'import time; print(time.monotonic())')"
   set +e
-  env THEGN_BIN="$startup_bin/thegn" \
+  env -u RP_SELF_TEST_STARTUP_TIMEOUT_SECONDS \
+    THEGN_BIN="$startup_bin/thegn" \
     STUB_DAEMON_PID_FILE="$TMP/$label.daemon-pid" \
     STUB_SCRATCH_FILE="$TMP/$label.scratch" \
     STUB_PROBE_PID_FILE="$TMP/$label.probe-pid" \
     STUB_PROBE_COUNT_FILE="$TMP/$label.probe-count" \
+    STUB_EFFECTIVE_BUDGET_FILE="$TMP/$label.effective-budget" \
     RP_SELF_TEST_STARTUP_ONLY=1 "$@" bash "$SCRIPT" --self-test \
     >"$TMP/$label.out" 2>&1
   STARTUP_SELF_TEST_RC=$?
   set -e
   STARTUP_SELF_TEST_ELAPSED="$(STARTUP_START="$startup_start" python3 -I -c 'import os, time; print(time.monotonic() - float(os.environ["STARTUP_START"]))')"
 }
+
+run_startup_self_test default-startup-budget \
+  STUB_SESSION_MODE=ready-after STUB_READY_AFTER_PROBES=1
+[ "$STARTUP_SELF_TEST_RC" -eq 0 ]
+[ "$(cat "$TMP/default-startup-budget.effective-budget")" = 300 ]
 
 run_startup_self_test ready-after-old-cutoff \
   RP_SELF_TEST_STARTUP_TIMEOUT_SECONDS=3 RP_SELF_TEST_RETRY_INTERVAL_SECONDS=0.01 \

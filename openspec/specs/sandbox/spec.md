@@ -160,9 +160,14 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
 ### Requirement: Remote parity self-test tolerates host load
 
 The local remote-parity self-test SHALL allow up to five minutes for daemon
-startup and up to 30 seconds for an attached session's initial repaint. The
-driver SHALL wait for a bounded quiet period after command completion markers
-before comparing captured output, so delayed terminal frames are included.
+startup and up to 30 seconds, shared across both sessions, for initial attach
+repaints. If an attach subprocess exits before repainting, the driver SHALL
+retry it within that shared readiness budget and report its last error if the
+budget expires. The driver SHALL wait for a bounded quiet period after command
+completion markers before comparing captured output. For P08, after sending
+Ctrl-\\ the driver SHALL wait until both shell prompts repaint before sending
+the completion markers, so each compared region includes the completed
+foreground command's prompt repaint.
 
 #### Scenario: Daemon becomes ready after a slow start
 
@@ -171,12 +176,11 @@ before comparing captured output, so delayed terminal frames are included.
 - **THEN** the self-test continues without failing on the previous 60-second
   startup deadline
 
-#### Scenario: A final terminal frame arrives after the command marker
+#### Scenario: A signal returns both shells to their prompts
 
-- **WHEN** attached output receives another frame after a command completion
-  marker
-- **THEN** the parity driver includes that frame before normalizing and
-  comparing output
+- **WHEN** P08 sends Ctrl-\\ to the foreground sleep command
+- **THEN** the parity driver waits until both shells repaint their prompts
+  before delimiting and comparing the captured output
 
 ### Requirement: TUI parity probe reports skipped runs consistently
 

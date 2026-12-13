@@ -5,8 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
-import threading
-import time
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -35,39 +34,80 @@ def load_driver():
 
 
 class RemoteParityDriverTests(unittest.TestCase):
-    def test_initial_repaint_waits_for_delayed_attach_bytes(self) -> None:
+    def test_attach_retries_failed_subprocess_before_initial_repaint(self) -> None:
         driver = load_driver()
-        stream = driver.Attach("session")
-        stream.data = bytearray()
-        stream.events = []
-        stream.lock = threading.Lock()
+        with tempfile.TemporaryDirectory() as directory:
+            stub = Path(directory) / "thegn"
+            count = Path(directory) / "attach-count"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, pathlib, sys\n"
+                "count = pathlib.Path(os.environ['ATTACH_COUNT'])\n"
+                "attempt = int(count.read_text()) + 1 if count.exists() else 1\n"
+                "count.write_text(str(attempt))\n"
+                "if attempt == 1:\n"
+                "    print('temporary handshake failure', file=sys.stderr)\n"
+                "    raise SystemExit(1)\n"
+                "print('repaint', flush=True)\n"
+            )
+            stub.chmod(0o755)
+            stream = driver.Attach("session")
+            with patch.object(driver, "BIN", str(stub)), patch.dict(
+                os.environ, {"ATTACH_COUNT": str(count)}
+            ):
+                stream.start()
+                try:
+                    driver.wait_initial_repaints([stream], "stub")
+                    self.assertEqual(stream.text(), "repaint\n")
+                    self.assertEqual(count.read_text(), "2")
+                    self.assertIn("temporary handshake failure", stream.errors)
+                finally:
+                    stream.stop()
 
-        def repaint() -> None:
-            time.sleep(0.08)
-            with stream.lock:
-                stream.data.extend(b"repaint")
+    def test_p08_waits_for_both_prompts_before_comparing_marked_output(self) -> None:
+        driver = load_driver()
+        output = {
+            "local": "@@BP08@@sleep terminated\nPARITY$ \n",
+            "remote": "@@BP08@@sleep terminated\n",
+        }
 
-        threading.Thread(target=repaint, daemon=True).start()
-        self.assertTrue(stream.wait_initial(timeout=0.5))
+        def prompts_arrive(sessions):
+            self.assertEqual(sessions, ("local", "remote"))
+            output["remote"] += "PARITY$ \n"
 
-    def test_output_drain_waits_for_a_late_frame(self) -> None:
+        def send_marker(session, command, enter=True, paste=False):
+            self.assertIn("@@%s%s rc=%s@@", command)
+            output[session] += "@@EP08 rc=131@@"
+
+        with patch.object(driver, "wait_prompts", side_effect=prompts_arrive) as wait:
+            with patch.object(driver, "send", side_effect=send_marker):
+                driver.finish_interactive_case("P08", ("local", "remote"), wait_for_prompt=True)
+        wait.assert_called_once_with(("local", "remote"))
+        values = [driver.extract(output[side], "P08")[0] for side in ("local", "remote")]
+        self.assertEqual(driver.compare(values[0], values[1]), ("PASS", ""))
+
+    def test_output_drain_uses_scripted_arrivals_at_quiet_period_boundary(self) -> None:
         driver = load_driver()
         streams = [driver.Attach("local"), driver.Attach("remote")]
         for stream in streams:
             stream.data = bytearray(b"marker")
-            stream.events = []
-            stream.lock = threading.Lock()
 
-        def repaint(stream, delay: float) -> None:
-            time.sleep(delay)
-            with stream.lock:
+        now = [0.0]
+        arrivals = [(0.08, streams[1]), (0.16, streams[0])]
+
+        def sleep(duration: float) -> None:
+            now[0] += duration
+            while arrivals and arrivals[0][0] <= now[0]:
+                _, stream = arrivals.pop(0)
                 stream.data.extend(b"late frame")
 
-        started = time.monotonic()
-        threading.Thread(target=repaint, args=(streams[1], 0.08), daemon=True).start()
-        threading.Thread(target=repaint, args=(streams[0], 0.16), daemon=True).start()
-        self.assertTrue(driver.wait_streams_quiet(streams, timeout=1, quiet_period=0.12))
-        self.assertGreaterEqual(time.monotonic() - started, 0.26)
+        self.assertTrue(
+            driver.wait_streams_quiet(
+                streams, timeout=1, quiet_period=0.12,
+                clock=lambda: now[0], sleep=sleep,
+            )
+        )
+        self.assertGreaterEqual(now[0], 0.28)
         self.assertTrue(all(stream.text().endswith("late frame") for stream in streams))
 
 

@@ -255,7 +255,8 @@ FAKE_THEGN
   daemon_pid=$!
   startup_timeout_seconds="${RP_SELF_TEST_STARTUP_TIMEOUT_SECONDS:-300}"
   startup_retry_interval_seconds="${RP_SELF_TEST_RETRY_INTERVAL_SECONDS:-0.5}"
-  if ! python3 -I - "$THEGN_BIN" "$startup_timeout_seconds" "$startup_retry_interval_seconds" <<'PY'
+  if ! RP_SELF_TEST_EFFECTIVE_STARTUP_TIMEOUT_SECONDS="$startup_timeout_seconds" \
+    python3 -I - "$THEGN_BIN" "$startup_timeout_seconds" "$startup_retry_interval_seconds" <<'PY'
 import subprocess
 import sys
 import time
