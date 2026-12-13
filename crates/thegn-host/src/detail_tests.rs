@@ -2558,11 +2558,10 @@ fn open_notifications_on(model: &FrameModel, cols: usize, rows: usize) -> Detail
     .expect("notifications always opens")
 }
 
-/// THE-3440: the in-place log drill swaps in a fixed 18-row box; on a short
-/// terminal it must keep the screen clamp, or the tail-pinned scroll reasons
-/// about rows that are never drawn.
+/// THE-3440: a resize after opening notifications must update the cap used by
+/// the in-place log drill, so the tail cursor follows the viewport actually drawn.
 #[test]
-fn log_drill_keeps_the_screen_clamp() {
+fn log_drill_uses_resized_screen_clamp() {
     let lines: Vec<LogLine> = (0..40).map(|i| err_line(&format!("boom {i}"))).collect();
     let model = notif_model(
         vec![notif(
@@ -2573,22 +2572,41 @@ fn log_drill_keeps_the_screen_clamp() {
         )],
         lines,
     );
-    let mut ov = open_notifications_on(&model, 80, 12);
+    let mut ov = open_notifications_on(&model, 80, 24);
     assert_eq!(
-        ov.handle_key(&KeyCode::Enter, Modifiers::NONE),
+        ov.handle_key_on_screen(
+            &KeyCode::Enter,
+            Modifiers::NONE,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 12,
+            },
+        ),
         DetailOutcome::Pending
     );
     assert!(matches!(ov.content, DetailContent::Log(_)));
     assert_eq!(ov.rows, 12 - 3, "clamped to screen − 3");
+    let viewport = ov
+        .inner_rect(Rect {
+            x: 0,
+            y: 0,
+            cols: 80,
+            rows: 12,
+        })
+        .unwrap();
+    assert_eq!(viewport.rows, 9, "viewport drawn at the resized height");
     // Tail-pinned: the last match sits on the last drawn body row.
     assert_eq!(ov.sel, 39);
     assert_eq!(ov.scroll, 40 - ov.visible_rows());
+    assert_eq!(ov.sel - ov.scroll, viewport.rows - 2);
 }
 
-/// THE-3440: the notification full-text drill sizes to its wrapped text (up
-/// to 22 rows) and must not outgrow the screen either.
+/// THE-3440: growing the terminal after opening notifications must let the
+/// notification drill use the larger current screen cap.
 #[test]
-fn notification_drill_keeps_the_screen_clamp() {
+fn notification_drill_uses_resized_screen_clamp() {
     let long = format!("spawn failed: {} end-marker", "word ".repeat(200));
     let model = notif_model(
         vec![notif(NotificationKind::LogError, "pane", &long, 5)],
@@ -2596,12 +2614,30 @@ fn notification_drill_keeps_the_screen_clamp() {
     );
     let mut ov = open_notifications_on(&model, 80, 12);
     assert_eq!(
-        ov.handle_key(&KeyCode::Enter, Modifiers::NONE),
+        ov.handle_key_on_screen(
+            &KeyCode::Enter,
+            Modifiers::NONE,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        ),
         DetailOutcome::Pending
     );
     assert_eq!(ov.title(), "Notification");
-    assert_eq!(ov.rows, 12 - 3, "clamped to screen − 3");
-    assert_eq!(ov.cols, 72);
+    assert!(ov.rows > 9, "drill cap grows with the screen: {}", ov.rows);
+    let viewport = ov
+        .inner_rect(Rect {
+            x: 0,
+            y: 0,
+            cols: 80,
+            rows: 24,
+        })
+        .unwrap();
+    assert_eq!(viewport.rows, ov.rows, "viewport matches the current drill size");
+    assert!(ov.sel >= ov.scroll && ov.sel < ov.scroll + viewport.rows);
 }
 
 #[test]

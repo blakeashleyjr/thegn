@@ -80,6 +80,13 @@ day-of-month when paging on to a month long enough for it.
 - **THEN** the selection, month, or both change accordingly, and the popup stays
   open
 
+#### Scenario: Clicking an agenda row
+
+- **WHEN** the user clicks a visible agenda row within the popup content
+- **THEN** that event becomes selected
+- **WHEN** the user clicks the popup's padding columns at the same height
+- **THEN** the agenda selection and focus remain unchanged
+
 ### Requirement: World clocks are configurable and timezone-accurate
 
 thegn SHALL show a configurable list of world clocks, always including the

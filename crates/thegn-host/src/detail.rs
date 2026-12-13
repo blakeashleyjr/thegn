@@ -524,8 +524,8 @@ pub struct DetailOverlay {
     ci_autofix: Option<CiAutofixAvailability>,
     /// The grouped/foldable model when this is the unified notifications list.
     notif: Option<notif_tree::NotifTree>,
-    /// The `(cols, rows)` content cap `fit_to_screen` last applied, kept so an
-    /// in-place drill that swaps content (and resizes the box) stays within
+    /// The `(cols, rows)` content cap for the latest screen size observed by
+    /// `fit_to_screen` or key handling, kept so an in-place drill stays within
     /// what the layer will draw. `None` until the overlay has been fitted.
     screen_cap: Option<(usize, usize)>,
 }
@@ -931,6 +931,19 @@ impl DetailOverlay {
         }
     }
 
+    /// Handle a key using the current terminal dimensions for in-place drills.
+    pub(crate) fn handle_key_on_screen(
+        &mut self,
+        key: &KeyCode,
+        mods: Modifiers,
+        screen: Rect,
+    ) -> DetailOutcome {
+        if self.screen_cap.is_some() {
+            self.screen_cap = Some((screen.cols.saturating_sub(6), screen.rows.saturating_sub(3)));
+        }
+        self.handle_key(key, mods)
+    }
+
     /// The Enter action for the selected row (if any).
     fn selected_enter(&self) -> Option<DetailAction> {
         if let Some(c) = self.sections_cursor() {
@@ -1121,9 +1134,9 @@ impl DetailOverlay {
         l.lines.get(idx).map(|ln| ln.raw.clone())
     }
 
-    /// Re-clamp `cols`/`rows` to the cap the last `fit_to_screen` recorded, so
-    /// key-driven scroll state (`scroll_max`/`scroll_to_sel`) reasons about the
-    /// box that is actually drawn. No-op for an overlay never fitted.
+    /// Re-clamp `cols`/`rows` to the latest screen cap, so key-driven scroll
+    /// state (`scroll_max`/`scroll_to_sel`) reasons about the box actually drawn.
+    /// No-op for an overlay never fitted.
     fn apply_screen_cap(&mut self) {
         if let Some((cols, rows)) = self.screen_cap {
             self.cols = self.cols.min(cols).max(1);
