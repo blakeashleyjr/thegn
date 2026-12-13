@@ -44,6 +44,61 @@ impl std::fmt::Display for DispatchTimeout {
 }
 impl std::error::Error for DispatchTimeout {}
 
+/// Upper bound on a buffered 2xx upstream body. A larger (or endless) reply is
+/// abandoned as a network error instead of being held in memory until the
+/// router's total deadline.
+pub const SUCCESS_BODY_CAP: usize = 64 * 1024 * 1024;
+/// Upper bound on a buffered non-2xx body: only the error message is classified,
+/// so the tail is discarded rather than treated as a failure.
+const ERROR_BODY_CAP: usize = 64 * 1024;
+
+/// A 2xx upstream body exceeded [`SUCCESS_BODY_CAP`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyTooLarge {
+    pub cap: usize,
+}
+impl std::fmt::Display for BodyTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "upstream response body exceeds {} bytes", self.cap)
+    }
+}
+impl std::error::Error for BodyTooLarge {}
+
+/// Buffers an upstream body under the idle deadline. Non-2xx bodies are
+/// truncated at [`ERROR_BODY_CAP`]; a 2xx body larger than `success_cap` fails
+/// with [`BodyTooLarge`] so the router falls through to the next lane.
+async fn read_buffered_body(
+    resp: reqwest::Response,
+    status: u16,
+    success_cap: usize,
+    idle: std::time::Duration,
+    what: &'static str,
+) -> Result<Vec<u8>> {
+    let success = (200..300).contains(&status);
+    let cap = if success { success_cap } else { ERROR_BODY_CAP };
+    let mut stream = resp.bytes_stream();
+    let mut bytes = Vec::new();
+    loop {
+        match tokio::time::timeout(idle, stream.next()).await {
+            Err(_) => return Err(anyhow::Error::new(DispatchTimeout::Idle)),
+            Ok(None) => break,
+            Ok(Some(Err(error))) => return Err(error).context(what),
+            Ok(Some(Ok(chunk))) => {
+                let remaining = cap - bytes.len();
+                if chunk.len() > remaining {
+                    if success {
+                        return Err(anyhow::Error::new(BodyTooLarge { cap })).context(what);
+                    }
+                    bytes.extend_from_slice(&chunk[..remaining]);
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 /// A normalized backend reply in OpenAI shape. `headers` carries the upstream
 /// response headers for cost / Retry-After extraction (see [`crate::headers`]).
 pub struct BackendResponse {
@@ -147,24 +202,14 @@ impl ModelUpstream for OpenAiCompatUpstream {
                 .with_context(|| format!("POST {url}"))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
-            let mut stream = resp.bytes_stream();
-            let mut bytes = Vec::new();
-            let body_cap = if (200..300).contains(&status) {
-                usize::MAX
-            } else {
-                64 * 1024
-            };
-            while bytes.len() < body_cap {
-                match tokio::time::timeout(deadlines.idle, stream.next()).await {
-                    Err(_) => return Err(anyhow::Error::new(DispatchTimeout::Idle)),
-                    Ok(None) => break,
-                    Ok(Some(Err(error))) => return Err(error).context("read upstream body"),
-                    Ok(Some(Ok(chunk))) => {
-                        let remaining = body_cap - bytes.len();
-                        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-                    }
-                }
-            }
+            let bytes = read_buffered_body(
+                resp,
+                status,
+                SUCCESS_BODY_CAP,
+                deadlines.idle,
+                "read upstream body",
+            )
+            .await?;
             Ok(BackendResponse {
                 status,
                 body: bytes,
@@ -227,24 +272,14 @@ impl ModelUpstream for AzureOpenAiUpstream {
                 .with_context(|| format!("POST {url}"))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
-            let mut stream = resp.bytes_stream();
-            let mut bytes = Vec::new();
-            let body_cap = if (200..300).contains(&status) {
-                usize::MAX
-            } else {
-                64 * 1024
-            };
-            while bytes.len() < body_cap {
-                match tokio::time::timeout(deadlines.idle, stream.next()).await {
-                    Err(_) => return Err(anyhow::Error::new(DispatchTimeout::Idle)),
-                    Ok(None) => break,
-                    Ok(Some(Err(error))) => return Err(error).context("read Azure OpenAI body"),
-                    Ok(Some(Ok(chunk))) => {
-                        let remaining = body_cap - bytes.len();
-                        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-                    }
-                }
-            }
+            let bytes = read_buffered_body(
+                resp,
+                status,
+                SUCCESS_BODY_CAP,
+                deadlines.idle,
+                "read Azure OpenAI body",
+            )
+            .await?;
             Ok(BackendResponse {
                 status,
                 body: bytes,
@@ -384,24 +419,14 @@ impl ModelUpstream for AnthropicUpstream {
                 .with_context(|| format!("POST {url}"))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
-            let mut stream = resp.bytes_stream();
-            let mut raw = Vec::new();
-            let body_cap = if (200..300).contains(&status) {
-                usize::MAX
-            } else {
-                64 * 1024
-            };
-            while raw.len() < body_cap {
-                match tokio::time::timeout(deadlines.idle, stream.next()).await {
-                    Err(_) => return Err(anyhow::Error::new(DispatchTimeout::Idle)),
-                    Ok(None) => break,
-                    Ok(Some(Err(error))) => return Err(error).context("read anthropic body"),
-                    Ok(Some(Ok(chunk))) => {
-                        let remaining = body_cap - raw.len();
-                        raw.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-                    }
-                }
-            }
+            let raw = read_buffered_body(
+                resp,
+                status,
+                SUCCESS_BODY_CAP,
+                deadlines.idle,
+                "read anthropic body",
+            )
+            .await?;
             if !(200..300).contains(&status) {
                 // Pass the upstream error through unchanged so the router classifies it.
                 return Ok(BackendResponse {
@@ -614,6 +639,105 @@ mod tests {
             assert!(request.contains(auth_header.as_str()));
             assert!(!request.contains("authorization: bearer"));
         }
+    }
+
+    fn test_backend(base_url: String, wire: Wire) -> Backend {
+        Backend {
+            name: "p".into(),
+            key_id: String::new(),
+            base_url,
+            api_version: String::new(),
+            model: "m".into(),
+            api_key: "k".into(),
+            wire,
+            context_limit: 0,
+            defaults: serde_json::Map::new(),
+            rate: thegn_core::proxy::ratelimit::RatePolicy {
+                rpm: 60.0,
+                burst: 5.0,
+            },
+            inflight_cap: 0,
+            pool: None,
+        }
+    }
+
+    /// Serves one response with `status` whose chunked body never ends.
+    async fn endless_body_server(status: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut scratch = [0_u8; 4096];
+            assert!(socket.read(&mut scratch).await.unwrap() > 0);
+            let head = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n"
+            );
+            if socket.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk = vec![b' '; 1024 * 1024];
+            let frame = [
+                format!("{:x}\r\n", chunk.len()).into_bytes(),
+                chunk,
+                b"\r\n".to_vec(),
+            ]
+            .concat();
+            while socket.write_all(&frame).await.is_ok() {}
+        });
+        format!("http://{addr}")
+    }
+
+    fn quick_deadlines() -> DispatchDeadlines {
+        DispatchDeadlines {
+            first_byte: std::time::Duration::from_secs(5),
+            idle: std::time::Duration::from_secs(5),
+        }
+    }
+
+    #[tokio::test]
+    async fn endless_success_body_is_capped_and_fails_as_a_network_error() {
+        for wire in [Wire::OpenAi, Wire::Anthropic] {
+            let backend = test_backend(endless_body_server("200 OK").await, wire);
+            let upstreams = Upstreams::new();
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                upstreams.for_backend(&backend).dispatch(
+                    &reqwest::Client::new(),
+                    &backend,
+                    br#"{"model":"m","messages":[]}"#,
+                    quick_deadlines(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{wire:?}: an endless 2xx body must not be buffered forever")
+            })
+            .err()
+            .unwrap_or_else(|| panic!("{wire:?}: an oversized 2xx body must fail"));
+            assert_eq!(
+                error.downcast_ref::<BodyTooLarge>(),
+                Some(&BodyTooLarge {
+                    cap: SUCCESS_BODY_CAP
+                }),
+                "{wire:?}: {error:#}"
+            );
+            assert!(error.downcast_ref::<DispatchTimeout>().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn endless_error_body_is_truncated_not_failed() {
+        let backend = test_backend(
+            endless_body_server("500 Internal Server Error").await,
+            Wire::OpenAi,
+        );
+        let response = OpenAiCompatUpstream
+            .dispatch(&reqwest::Client::new(), &backend, b"{}", quick_deadlines())
+            .await
+            .expect("an oversized error body is truncated for classification");
+        assert_eq!(response.status, 500);
+        assert_eq!(response.body.len(), ERROR_BODY_CAP);
     }
 
     #[test]

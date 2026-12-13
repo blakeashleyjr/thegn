@@ -692,11 +692,9 @@ async fn try_stream_chain(
                             Some(("idle_timeout", anyhow::anyhow!("error body idle timeout"))),
                         ),
                     };
-                if let Some((read_reason, error)) = read_error {
-                    tracing::debug!(backend = %ident, %error, "upstream error body read failed");
-                    state.metrics.inc_backend_attempt(&ident, read_reason);
-                    state.metrics.inc_fallthrough(&ident, read_reason);
-                }
+                // The status alone still decides health (a 429 cools the lane
+                // even when its body could not be read), but each attempt
+                // records exactly one fall-through reason.
                 let (kind, reason) = classify_response(status, &bytes);
                 if kind == FailKind::Exhausted {
                     let until = parse_reset_from_body(&bytes, now)
@@ -704,10 +702,17 @@ async fn try_stream_chain(
                     state
                         .health
                         .mark_exhausted(&ident, &backend.model, &reason, until, now);
-                    state.metrics.inc_fallthrough(&ident, "exhausted");
-                } else {
-                    state.metrics.inc_fallthrough(&ident, "soft_fail");
                 }
+                let fallthrough = match read_error {
+                    Some((read_reason, error)) => {
+                        tracing::debug!(backend = %ident, %error, "upstream error body read failed");
+                        state.metrics.inc_backend_attempt(&ident, read_reason);
+                        read_reason
+                    }
+                    None if kind == FailKind::Exhausted => "exhausted",
+                    None => "soft_fail",
+                };
+                state.metrics.inc_fallthrough(&ident, fallthrough);
                 continue;
             }
             Ok(Err(e)) => {
@@ -1961,8 +1966,17 @@ mod tests {
         .expect("the total error-body read deadline should fall through");
         assert!(matches!(outcome, StreamOutcome::Failed));
         assert!(start.elapsed() < Duration::from_millis(300));
-        assert!(state.metrics.render().contains("reason=\"idle_timeout\""));
+        let rendered = state.metrics.render();
+        assert!(rendered.contains("reason=\"idle_timeout\""));
         assert!(state.health.is_exhausted(&ident, &model, now_ms()));
+        // One attempt, one fall-through: the read failure is not counted
+        // again as `exhausted`/`soft_fail`.
+        let fallthroughs: Vec<&str> = rendered
+            .lines()
+            .filter(|line| line.starts_with("model_proxy_fallthroughs_total{"))
+            .collect();
+        assert_eq!(fallthroughs.len(), 1, "{fallthroughs:?}");
+        assert!(fallthroughs[0].ends_with(" 1"), "{fallthroughs:?}");
     }
 
     #[tokio::test]
