@@ -1745,8 +1745,8 @@ pub fn parse_image_list(v: &Value) -> Result<Vec<CheckpointInfo>> {
 }
 
 /// Parse a `size_list` response into sizes. A size is NVMe-backed when its name
-/// carries the `-nvme` suffix; GPU when the `gpu` field is non-null. Rows whose
-/// `vcpu`/`ramGb`/`diskGb` do not fit a `u32` are skipped. Pure.
+/// carries the `-nvme` suffix; GPU when the `gpu` field is non-null. Rows with
+/// unsigned `vcpu`/`ramGb`/`diskGb` values above `u32::MAX` are skipped. Pure.
 pub fn parse_size_list(v: &Value) -> Vec<Machine0Size> {
     array_field(v, &["sizes", "items"])
         .iter()

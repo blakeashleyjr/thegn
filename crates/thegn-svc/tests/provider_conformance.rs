@@ -1033,3 +1033,54 @@ async fn machine0_checkpoint_refuses_a_running_vm_without_an_id() {
         "image_create must not run: {tools:?}"
     );
 }
+
+#[tokio::test]
+async fn machine0_checkpoint_refuses_id_lost_while_settling_vm() {
+    // THE-3328: a transitioning VM had an id initially, but the settled RUNNING
+    // lookup lost it. Checkpoint must refuse instead of sending image_create.
+    use thegn_svc::machine0::Machine0Provider;
+    use thegn_svc::provider::ProviderCheckpoints;
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = machine0_fake();
+    fake.script(
+        "vm_get_by_name",
+        ScriptedMcpResponse::Result(serde_json::json!({
+            "id": "id-tg-machine0-settling", "name": "tg-machine0-settling",
+            "status": "STARTING"
+        })),
+    );
+    fake.script(
+        "vm_get_by_name",
+        ScriptedMcpResponse::Result(serde_json::json!({
+            "name": "tg-machine0-settling", "status": "RUNNING",
+            "ipAddress": "192.0.2.10"
+        })),
+    );
+    let provider: Machine0Provider =
+        match machine0_provider(&fake, tmp.path().join("id_ed25519"), "tg-machine0-settling") {
+            Provider::Machine0(provider) => provider,
+            _ => unreachable!(),
+        };
+
+    let error = provider
+        .checkpoint("tg-machine0-settling", Some("snap"))
+        .await
+        .expect_err("a transitioning VM that loses its id must not be imaged");
+    assert!(
+        format!("{error:#}").contains("no id"),
+        "checkpoint must explain the missing id, got: {error:#}"
+    );
+    let tools: Vec<String> = fake
+        .state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .map(|(tool, _)| tool.clone())
+        .collect();
+    assert!(
+        !tools.iter().any(|tool| tool == "image_create"),
+        "image_create must not run: {tools:?}"
+    );
+}

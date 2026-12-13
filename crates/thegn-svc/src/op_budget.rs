@@ -25,12 +25,13 @@ impl OpBudget {
     }
 
     pub(crate) async fn within<F: Future>(&self, fut: F) -> Option<F::Output> {
-        // `timeout(ZERO, fut)` still polls `fut` once: never begin a call the
-        // budget has no time left for (THE-3328).
-        if self.expired() {
+        // Read once so a budget that expires between checks cannot start `fut`
+        // under `timeout(ZERO, fut)`, which polls the inner future first.
+        let remaining = self.remaining();
+        if remaining.is_zero() {
             return None;
         }
-        tokio::time::timeout(self.remaining(), fut).await.ok()
+        tokio::time::timeout(remaining, fut).await.ok()
     }
 
     pub(crate) async fn pause(&self, poll: Duration) {

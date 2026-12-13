@@ -1572,8 +1572,15 @@ WSS-native exec provider.
 
 - **WHEN** `thegn env snapshot` runs against a machine0 sandbox and `env
 restore <image>` is later invoked
-- **THEN** an `image_create` captures the VM, and restore destroys the VM and
-  recreates it from the saved image under the same sandbox name
+- **THEN** checkpoint creation first ensures the VM is STOPPED before
+  `image_create`, and restore destroys the VM and recreates it from the saved
+  image under the same sandbox name
+
+#### Scenario: Checkpoint refuses when a VM cannot be stopped without its id
+
+- **WHEN** checkpoint creation needs to stop a machine0 VM but `vm_get_by_name`
+  has no VM id, including when its id disappears while the VM settles
+- **THEN** thegn refuses the checkpoint and does not call `image_create`
 
 #### Scenario: An idle machine0 sandbox suspends instead of being destroyed
 
