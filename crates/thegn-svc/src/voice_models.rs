@@ -414,7 +414,7 @@ mod tests {
             .spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut request = [0u8; 1024];
-                let _ = stream.read(&mut request);
+                stream.read(&mut request).unwrap();
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {chunks}\r\nConnection: close\r\n\r\n"
                 );
