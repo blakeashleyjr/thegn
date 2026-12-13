@@ -556,7 +556,12 @@ pub(crate) fn note_discarded_clipboard(
     append_to_status: bool,
 ) {
     if discarded {
-        if append_to_status && !model.status.is_empty() {
+        // Several panes can discard in one drain (a daemon restart degrades
+        // every pane at once), and the status survives across drains: say it
+        // once rather than growing the line with repeats.
+        if model.status.contains(PANE_CLIPBOARD_DISCARDED) {
+            *dirty = true;
+        } else if append_to_status && !model.status.is_empty() {
             model.status.push_str("; ");
             model.status.push_str(PANE_CLIPBOARD_DISCARDED);
         } else {
@@ -1998,9 +2003,15 @@ fn detach_exited_terminal(
         // Other tabs are still alive — close just this one, keep the terminal.
         let g = &mut session.worktrees[gi];
         g.tabs.remove(ti);
+        // `Vec::remove` shifts every later tab down one slot: keep the same
+        // tab focused when the dead one sat before it, then clamp.
+        if ti < g.active_tab {
+            g.active_tab -= 1;
+        }
         if g.active_tab >= g.tabs.len() {
             g.active_tab = g.tabs.len().saturating_sub(1);
         }
+        g.renumber();
         None
     } else {
         // Last tab: drop the group. On an interactive close also remove the
@@ -2392,6 +2403,45 @@ mod tests {
             .expect("terminal still present");
         assert_eq!(g.tabs.len(), 1, "only the dead tab was closed");
         assert_eq!(db_terminals.len(), 1, "DB registry row untouched");
+    }
+
+    #[test]
+    fn detach_exited_terminal_keeps_focus_on_the_active_tab_when_an_earlier_tab_dies() {
+        // Tabs [main, 2, 3] with "2" focused. The background "main" tab's
+        // shell dies: the focused tab must stay focused (its index shifts
+        // down with the removal) and the ordinal chips renumber like an
+        // interactive close does.
+        let mut session = Session::default();
+        session.add_group(WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app"));
+        let mut term = WorktreeGroup::terminal("local");
+        term.add_tab();
+        term.add_tab();
+        for (ti, tab) in term.tabs.iter_mut().enumerate() {
+            let id = 10 + ti as u32;
+            tab.center = crate::center::CenterTree::Leaf(id);
+            tab.focused_pane = id;
+        }
+        term.active_tab = 1;
+        session.add_group(term); // gi 1
+        session.switch_to(1);
+        let mut db_terminals = vec![term_row(7, "local")];
+
+        let closed = detach_exited_terminal(&mut session, &mut db_terminals, 1, 0, true);
+
+        assert_eq!(closed, None);
+        let g = session.active_group().expect("terminal still active");
+        assert_eq!(g.name, "local");
+        assert_eq!(g.tabs.len(), 2);
+        assert_eq!(
+            g.tabs[g.active_tab].focused_pane, 11,
+            "the tab the user was on stays focused"
+        );
+        let titles: Vec<&str> = g.tabs.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["1", "2"],
+            "ordinal chips renumber after the removal"
+        );
     }
 
     #[test]
@@ -3150,6 +3200,24 @@ mod tests {
         assert!(dirty);
         assert!(!model.status.contains("eA=="));
         assert!(!model.status.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn discarded_clipboard_note_is_not_repeated_on_the_status_line() {
+        // Two panes discard in one drain (or a second refusal lands while the
+        // first notice is still shown): the notice appears once.
+        let mut model = FrameModel {
+            status: "Session restarted; press Enter to relaunch".into(),
+            ..FrameModel::default()
+        };
+        let mut dirty = false;
+        note_discarded_clipboard(&mut model, &mut dirty, true, true);
+        note_discarded_clipboard(&mut model, &mut dirty, true, true);
+        note_discarded_clipboard(&mut model, &mut dirty, true, false);
+
+        assert_eq!(model.status.matches(PANE_CLIPBOARD_DISCARDED).count(), 1);
+        assert!(model.status.contains("press Enter to relaunch"));
+        assert!(dirty);
     }
 
     #[test]
