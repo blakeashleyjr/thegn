@@ -1759,17 +1759,29 @@ async fn reconcile_pending_cleans_a_stale_reserved_row_that_named_a_sandbox() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let (mock, fs) = start(script(vec![exit_line(0)]));
     let (_dir, store) = store();
-    let runner = runner(&mock, store.clone());
-    let receipt = finished_attempt(&runner).await;
+    let unpriced_runner = runner(&mock, store.clone());
+    let receipt = finished_attempt(&unpriced_runner).await;
     revive(&store, &fs, 0);
     let mut reserved = store.read(1).unwrap().unwrap();
     reserved.state = AttemptState::Reserved;
     reserved.lease = None;
+    reserved.session = None;
+    reserved.command = None;
+    reserved.spent_micros = None;
+    reserved.reserved_micros = 2_000_000;
     store.mark(&reserved).unwrap();
     assert!(!reserved.sandbox.is_empty());
     let deletes = mock.count("DELETE", &receipt.sandbox);
+    let priced_runner = runner_with(
+        &mock,
+        store.clone(),
+        AttemptOptions {
+            micros_per_second: 1,
+            ..options()
+        },
+    );
 
-    let touched = runner.reconcile_pending().await.unwrap();
+    let touched = priced_runner.reconcile_pending().await.unwrap();
 
     assert_eq!(
         touched,
@@ -1782,7 +1794,29 @@ async fn reconcile_pending_cleans_a_stale_reserved_row_that_named_a_sandbox() {
     assert_eq!(settled.state, AttemptState::Indeterminate);
     assert_eq!(settled.cleanup, Cleanup::Done);
     assert!(settled.sandbox_deleted);
+    let spent = settled
+        .spent_micros
+        .expect("a priced, confirmed cleanup records estimated spend");
+    assert!(spent < reserved.reserved_micros);
     assert_eq!(mock.count("DELETE", &receipt.sandbox), deletes + 1);
+
+    let source = content().digest().unwrap();
+    let next_cap = 1_000;
+    let next = store
+        .reserve(
+            &JobBinding::new("proj", TEAM, PROJECT).unwrap(),
+            ReserveRequest {
+                attempt: None,
+                recipe: Recipe::CargoBuild,
+                source: &source,
+                checkout_root: DEFAULT_CHECKOUT_ROOT,
+                deadline_ms: 0,
+                spend_cap_micros: next_cap,
+                spend_envelope_micros: spent.saturating_add(next_cap),
+            },
+        )
+        .expect("the recovered estimate frees the unused reservation");
+    assert_eq!(next.attempt, 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

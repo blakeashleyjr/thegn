@@ -502,6 +502,13 @@ const LEDGER_LOCK_WAIT: Duration = Duration::from_secs(1);
 /// backoff for at most [`LEDGER_LOCK_WAIT`]: a writer that keeps it longer is a
 /// retryable refusal, never an unbounded block. Callers run on blocking threads.
 fn lock_ledger(root: &PrivateDir) -> Result<std::fs::File> {
+    lock_ledger_with_wait(root, std::thread::sleep)
+}
+
+fn lock_ledger_with_wait(
+    root: &PrivateDir,
+    mut wait: impl FnMut(Duration),
+) -> Result<std::fs::File> {
     let file = root
         .open_or_create_regular_nofollow(RESERVE_LOCK)
         .context("vercel job ledger: cannot open the ledger lock")?;
@@ -515,7 +522,7 @@ fn lock_ledger(root: &PrivateDir) -> Result<std::fs::File> {
                 if waited >= LEDGER_LOCK_WAIT {
                     bail!("vercel job ledger: another attempt is reserving; retry");
                 }
-                std::thread::sleep(backoff.min(LEDGER_LOCK_WAIT - waited));
+                wait(backoff.min(LEDGER_LOCK_WAIT - waited));
                 backoff = (backoff * 2).min(Duration::from_millis(100));
             }
             Err(std::fs::TryLockError::Error(error)) => {
@@ -2095,6 +2102,9 @@ impl VercelSelectedRunner {
             );
         }
         let expected = record.clone();
+        let estimate_reserved_spend = record.state == AttemptState::Reserved
+            && !record.sandbox.is_empty()
+            && record.spent_micros.is_none();
         let mut record = record;
         let name = record.sandbox.clone();
         let gone = if name.is_empty() {
@@ -2135,6 +2145,11 @@ impl VercelSelectedRunner {
             Cleanup::Pending
         };
         record.sandbox_deleted = gone;
+        if gone && estimate_reserved_spend {
+            let elapsed_ms = thegn_core::util::now_ms().saturating_sub(record.created_ms);
+            let elapsed = Duration::from_millis(u64::try_from(elapsed_ms).unwrap_or(u64::MAX));
+            record.spent_micros = self.cost(elapsed).0;
+        }
         if self.persist_if_unchanged(&expected, &record).await? {
             Ok((record, false))
         } else {
@@ -2243,14 +2258,20 @@ mod tests {
         let root = store.open(true).unwrap().unwrap();
         // A heartbeat-length hold is waited out, not refused.
         let held = lock_ledger(&root).unwrap();
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
-            drop(held);
+        let (retrying, observed_retry) = std::sync::mpsc::channel();
+        let waiter_store = store.clone();
+        let waiter = std::thread::spawn(move || {
+            let waiter_root = waiter_store.open(true).unwrap().unwrap();
+            lock_ledger_with_wait(&waiter_root, |duration| {
+                retrying.send(()).unwrap();
+                std::thread::sleep(duration);
+            })
         });
-        let started = std::time::Instant::now();
-        let second = lock_ledger(&root).expect("a brief holder is waited out");
-        assert!(started.elapsed() >= Duration::from_millis(100));
-        releaser.join().unwrap();
+        observed_retry
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the waiter observes the held lock before release");
+        drop(held);
+        let second = waiter.join().unwrap().expect("the brief holder is waited out");
         // A holder that never lets go is still a bounded, retryable refusal.
         let started = std::time::Instant::now();
         let error = lock_ledger(&root).expect_err("a stuck holder is refused");
