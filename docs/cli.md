@@ -680,10 +680,10 @@ until its scope is granted.
 | `dispatches_list`           | `read`        | the agent-dispatch roster, newest first (limit/before paging)             |
 | `merge_add`                 | `git`         | enqueue a worktree's branch on the merge queue                            |
 | `notify_push`               | `write`       | push a tray notification (title, optional body/urgency/source)            |
-| `sessions_open`             | `write`       | open a session — raw `argv`, or a configured agent by name                |
+| `sessions_open`             | `write` **+** | open a session — raw `argv`, or a configured agent by name                |
 | `sessions_kill`             | `write`       | kill a session's process (idempotent)                                     |
 | `sessions_resize`           | `write`       | resize a live session's PTY (`session`, `rows`, `cols`)                   |
-| `sessions_split`            | `write`       | split a session: sibling pane (`session`, `dir`, `argv`, `cwd`, `env`)    |
+| `sessions_split`            | `write` **+** | split a session: sibling pane (`session`, `dir`, `argv`, `cwd`, `env`)    |
 | `worktrees_open`            | `write`       | focus a workspace in the running instance (`repo`, optional `branch`)     |
 | `dispatches_put`            | `write`       | append a roster row (`issue_id`, `worktree_path`, `agent_name`, ...)      |
 | `dispatches_set_status`     | `write`       | set a roster row's status (`id`, `status`, optional `lead` proof)         |
@@ -716,17 +716,27 @@ under `--scopes write` until an operator opts in per-invocation:
 thegn mcp serve --scopes write --allow-session-input
 ```
 
+Raw-launch tools `sessions_open` and `sessions_split` also need the explicit
+`--allow-raw-session-launch` flag, in addition to `write` scope. They are
+advertised as destructive when enabled, and their audit records show argv
+element lengths rather than command text:
+
+```sh
+thegn mcp serve --scopes write --allow-raw-session-launch
+```
+
 Every mutating tool call is audited (`tracing`, target `thegn::mcp`) with its
-capability id and a redacted view of its arguments — terminal input bytes and
-launch environment values are replaced by a size descriptor, and free text (an
+capability id and a redacted view of its arguments — terminal input bytes,
+launch argv elements and environment values are replaced by size descriptors, and free text (an
 issue comment body, a dispatch task) by a length-and-digest marker, never logged
 verbatim.
 
 Every tool in `tools/list` carries MCP `annotations`: the docs tools and the
 `read`-scope state tools (including `sessions_snapshot`) are `readOnlyHint: true`; `sessions_kill`,
-`sessions_input`, `agent_dispatch`, `dispatches_set_status`, `issues_update` and `tools_run` are `destructiveHint: true`; `folders_assign`,
-`editor_open`, `merge_add`, `notify_push`, `sessions_open`, `sessions_fork`,
-`sessions_resize`, `sessions_split`, `worktrees_open`, `dispatches_put` and `issues_comment` are write tools marked `destructiveHint: false`. A new write tool is marked destructive until it is
+`sessions_input`, `sessions_open`, `sessions_split`, `agent_dispatch`,
+`dispatches_set_status`, `issues_update` and `tools_run` are `destructiveHint: true`; `folders_assign`,
+`editor_open`, `merge_add`, `notify_push`, `sessions_fork`,
+`sessions_resize`, `worktrees_open`, `dispatches_put` and `issues_comment` are write tools marked `destructiveHint: false`. A new write tool is marked destructive until it is
 reviewed. The hints help clients ask before acting; the scopes above are what
 thegn enforces.
 

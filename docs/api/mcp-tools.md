@@ -8,8 +8,9 @@ tool or excluded with a typed disposition (see `surface-gaps.md`). Rows whose su
 MCP (admin, secrets, programs, streams) are not applicable to MCP.
 
 Categories: `read` (observes only), `write` (additive or reversible), `destructive` (can lose work
-or interrupt a client). A tool is advertised only when `--scopes` grants its scope; discovery
-carries the category, scope and contract version 1 in each entry's `_meta`.
+or interrupt a client). A tool is advertised only when `--scopes` and any required tool-specific
+opt-in allow it; discovery carries the category, scope and contract version 2 in each entry's
+`_meta`.
 
 Applicable: 62. Tools: 60. Excluded: 2.
 
@@ -66,11 +67,11 @@ Applicable: 62. Tools: 60. Excluded: 2.
 | sessions.input            | `sessions_input`            | destructive | write | tool                                                                                        |
 | sessions.kill             | `sessions_kill`             | destructive | write | tool                                                                                        |
 | sessions.list             | `sessions_list`             | read        | read  | tool                                                                                        |
-| sessions.open             | `sessions_open`             | write       | write | tool                                                                                        |
+| sessions.open             | `sessions_open`             | destructive | write | tool                                                                                        |
 | sessions.resize           | `sessions_resize`           | write       | write | tool                                                                                        |
 | sessions.search           | `sessions_search`           | read        | read  | tool                                                                                        |
 | sessions.snapshot         | `sessions_snapshot`         | read        | read  | tool                                                                                        |
-| sessions.split            | `sessions_split`            | write       | write | tool                                                                                        |
+| sessions.split            | `sessions_split`            | destructive | write | tool                                                                                        |
 | sessions.wait             | `sessions_wait`             | read        | read  | tool                                                                                        |
 | tools.run                 | `tools_run`                 | destructive | exec  | tool                                                                                        |
 | worktrees.create          | `worktrees_create`          | destructive | git   | tool                                                                                        |

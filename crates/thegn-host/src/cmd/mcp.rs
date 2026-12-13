@@ -35,6 +35,52 @@ use thegn_core::outln;
 /// agent as `thegn://doc/*` resources without touching the filesystem.
 const CLI_DOC: &str = include_str!("../../../../docs/cli.md");
 const README_DOC: &str = include_str!("../../../../README.md");
+const MAX_MCP_REQUEST_BYTES: usize = 64 * 1024;
+const MCP_REQUEST_TOO_LARGE: &str = "Request too large; maximum frame size is 65536 bytes";
+
+enum McpFrame {
+    Eof,
+    Line(Vec<u8>),
+    TooLarge,
+}
+
+/// Read one newline-delimited JSON-RPC frame without retaining more than the
+/// configured request limit. An oversized frame is drained through its newline
+/// so the next request can still be served.
+fn read_mcp_frame(reader: &mut impl BufRead) -> io::Result<McpFrame> {
+    let mut frame = Vec::with_capacity(1024);
+    let mut oversized = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if oversized {
+                McpFrame::TooLarge
+            } else if frame.is_empty() {
+                McpFrame::Eof
+            } else {
+                McpFrame::Line(frame)
+            });
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let consumed = newline.map_or(available.len(), |index| index + 1);
+        if !oversized {
+            if frame.len().saturating_add(consumed) > MAX_MCP_REQUEST_BYTES {
+                oversized = true;
+                frame.clear();
+            } else {
+                frame.extend_from_slice(&available[..consumed]);
+            }
+        }
+        reader.consume(consumed);
+        if newline.is_some() {
+            return Ok(if oversized {
+                McpFrame::TooLarge
+            } else {
+                McpFrame::Line(frame)
+            });
+        }
+    }
+}
 
 #[derive(clap::Subcommand, Clone)]
 pub enum Action {
@@ -134,12 +180,13 @@ pub enum Action {
         /// `merge_list`, `pr_status`, `leases_list`, `me`,
         /// `agent_sessions`, `sessions_wait`, `sessions_snapshot`, `semantic_map`,
         /// `semantic_blast_radius`); the mutating tools (`sessions_open`,
-        /// `sessions_input`, `sessions_kill`, `sessions_resize`, `sessions_split`,
+        /// `sessions_input`, `sessions_kill`, `sessions_resize`,
         /// `worktrees_open`, `agent_dispatch`, `agents_run`,
         /// `notify_push`, `dispatches_put`,
         /// `dispatches_set_status`, `issues_update`, `issues_comment`) additionally need
         /// `write`, `folders_assign`, `worktrees_create`, `merge_add` and `merge_drain`
-        /// need `git`. Explicit env
+        /// need `git`; raw `sessions_open`/`sessions_split` additionally require
+        /// `--allow-raw-session-launch`. Explicit env
         /// selection additionally requires `[mcp.serve] allowed_envs`. Pass
         /// `none` (or any empty/unknown set) to serve docs tools only.
         #[arg(long, value_delimiter = ',')]
@@ -154,6 +201,10 @@ pub enum Action {
         /// opt-in on top of (never instead of) the `write` scope check.
         #[arg(long)]
         allow_session_input: bool,
+        /// Also enable sessions_open and sessions_split, which accept raw
+        /// command arguments and can launch arbitrary programs.
+        #[arg(long)]
+        allow_raw_session_launch: bool,
     },
 }
 
@@ -233,7 +284,14 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
         Action::Serve {
             scopes,
             allow_session_input,
-        } => serve(cfg, config_path, scopes.as_deref(), allow_session_input),
+            allow_raw_session_launch,
+        } => serve(
+            cfg,
+            config_path,
+            scopes.as_deref(),
+            allow_session_input,
+            allow_raw_session_launch,
+        ),
         Action::Proxy { profile } => crate::lead::mcp::run_proxy(cfg, profile.as_deref()),
         Action::Status { json } => super::mcp_proxy_cmd::status(cfg, json),
         Action::Reload => super::mcp_proxy_cmd::reload(cfg),
@@ -323,6 +381,7 @@ fn serve(
     config_path: PathBuf,
     scopes: Option<&[String]>,
     allow_session_input: bool,
+    allow_raw_session_launch: bool,
 ) -> Result<()> {
     use thegn_core::mcp::docs::{DocResource, DocsRouter, redact};
     use thegn_core::mcp::state::StateRouter;
@@ -372,9 +431,12 @@ fn serve(
         clamp.as_str()
     ));
     let token_addressed = super::session::env_control_addr(&|k| std::env::var(k).ok()).is_some();
-    let allowed_caps = with_terminal_search_opt_in(
-        allowed_state_caps(scope_set, allow_session_input),
-        cfg.mcp.terminal_search,
+    let allowed_caps = with_raw_session_launch_opt_in(
+        with_terminal_search_opt_in(
+            allowed_state_caps(scope_set, allow_session_input),
+            cfg.mcp.terminal_search,
+        ),
+        allow_raw_session_launch,
     );
     let allowed = without_local_orchestration(allowed_caps, token_addressed);
     let worktree_scope = Some(super::resolve_worktree(None).to_string_lossy().into_owned());
@@ -403,13 +465,23 @@ fn serve(
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    let mut input = stdin.lock();
+    loop {
+        let frame = read_mcp_frame(&mut input)?;
+        let bytes = match frame {
+            McpFrame::Eof => break,
+            McpFrame::TooLarge => {
+                let resp = oversized_frame_response();
+                writeln!(stdout, "{resp}")?;
+                stdout.flush()?;
+                continue;
+            }
+            McpFrame::Line(bytes) => bytes,
+        };
+        if bytes.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let val: serde_json::Value = match serde_json::from_str(trimmed) {
+        let val: serde_json::Value = match serde_json::from_slice(&bytes) {
             Ok(v) => v,
             Err(e) => {
                 let resp = serde_json::json!({ "jsonrpc": "2.0", "id": serde_json::Value::Null,
@@ -429,6 +501,14 @@ fn serve(
         stdout.flush()?;
     }
     Ok(())
+}
+
+fn oversized_frame_response() -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": serde_json::Value::Null,
+        "error": { "code": -32600, "message": MCP_REQUEST_TOO_LARGE },
+    })
 }
 
 /// Render a config key's layer-resolution trace (effective value + which layer
@@ -525,6 +605,24 @@ fn with_terminal_search_opt_in(
         caps.retain(|id| *id != "sessions.search");
     }
     caps
+}
+
+fn with_raw_session_launch_opt_in(
+    mut caps: Vec<&'static str>,
+    allow_raw_session_launch: bool,
+) -> Vec<&'static str> {
+    if !allow_raw_session_launch {
+        caps.retain(|id| !matches!(*id, "sessions.open" | "sessions.split"));
+    }
+    caps
+}
+
+fn normalize_state_args(args: &serde_json::Value) -> serde_json::Value {
+    if args.is_null() {
+        serde_json::json!({})
+    } else {
+        args.clone()
+    }
 }
 
 /// `agent.dispatch` and `agents.run` write their roster row from this MCP
@@ -838,6 +936,8 @@ async fn fetch_state(
     serving_worktree: &str,
 ) -> Result<serde_json::Value, String> {
     use serde_json::json;
+    let normalized_args = normalize_state_args(args);
+    let args = &normalized_args;
     // Semantic read tools answer from the state DB + git listing directly — no
     // daemon required (a repo map is a structural summary of source the caller
     // can already open). Handle them before connecting a control client.
@@ -1811,9 +1911,245 @@ mod tests {
     use super::routed_params;
     use super::sessions_for_worktree;
     use super::state_fetch_jsonrpc_error;
+    use super::with_raw_session_launch_opt_in;
     use super::with_terminal_search_opt_in;
+    use super::{MCP_REQUEST_TOO_LARGE, MAX_MCP_REQUEST_BYTES};
     use thegn_core::config::Config;
     use thegn_core::control::ScopeSet;
+
+    fn mcp_host_request(
+        scopes: &str,
+        allow_session_input: bool,
+        allow_raw_session_launch: bool,
+        request: serde_json::Value,
+    ) -> serde_json::Value {
+        use thegn_core::help::registry::HelpRegistry;
+        use thegn_core::mcp::docs::DocsRouter;
+        use thegn_core::mcp::state::StateRouter;
+
+        let scope_set = ScopeSet::parse(scopes);
+        let allowed = with_raw_session_launch_opt_in(
+            with_terminal_search_opt_in(
+                allowed_state_caps(scope_set, allow_session_input),
+                true,
+            ),
+            allow_raw_session_launch,
+        );
+        let state = StateRouter::new_with_error_codes(allowed, move |cap, args| {
+            let row = thegn_core::capability::lookup(cap)
+                .ok_or_else(|| (-32601, format!("unknown capability {cap}")))?;
+            let required = thegn_core::control::required_scope(row.verb);
+            if !ScopeSet::parse(scopes).allows(required) {
+                return Err((
+                    -32001,
+                    format!("canonical control route requires scope `{}`", required.as_str()),
+                ));
+            }
+            let params = super::normalize_state_args(args)
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)
+                .map_err(|error| (-32602, error))?;
+            Ok(serde_json::json!({ "method": method, "path": path, "body": body }))
+        });
+        let registry = HelpRegistry::default();
+        let router = DocsRouter::new(
+            &registry,
+            serde_json::json!({}),
+            serde_json::json!({}),
+            Vec::new(),
+            &crate::fff_backend::fuzzy_rank,
+            |_, _| String::new(),
+        )
+        .with_state(state);
+        router.handle(&request)
+    }
+
+    #[test]
+    fn mcp_stdio_rejects_oversized_frame_and_serves_next_request() {
+        use std::io::Cursor;
+
+        let mut input = vec![b'x'; MAX_MCP_REQUEST_BYTES + 1];
+        input.push(b'\n');
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n");
+        let mut reader = Cursor::new(input);
+        assert!(matches!(super::read_mcp_frame(&mut reader).unwrap(), super::McpFrame::TooLarge));
+        let error = super::oversized_frame_response();
+        assert_eq!(error["error"]["code"], -32600);
+        assert_eq!(error["error"]["message"], MCP_REQUEST_TOO_LARGE);
+
+        let super::McpFrame::Line(next) = super::read_mcp_frame(&mut reader).unwrap() else {
+            panic!("valid frame must follow the oversized frame");
+        };
+        let request: serde_json::Value = serde_json::from_slice(&next).unwrap();
+        let response = mcp_host_request("read", false, false, request);
+        assert_eq!(response["result"]["protocolVersion"], "2024-11-05");
+    }
+
+    #[test]
+    fn mcp_entry_conforms_to_scope_routes_and_session_input_opt_in() {
+        let allowed = mcp_host_request(
+            "read",
+            false,
+            false,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "overview_get" }
+            }),
+        );
+        assert!(allowed.get("error").is_none(), "{allowed}");
+        let result: serde_json::Value = serde_json::from_str(
+            allowed["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["method"], "POST");
+
+        let under_scoped = mcp_host_request(
+            "read",
+            false,
+            false,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "sessions_kill", "arguments": { "session": "s1" } }
+            }),
+        );
+        assert_eq!(under_scoped["error"]["code"], -32001);
+        let listed = mcp_host_request(
+            "read",
+            false,
+            false,
+            serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+        );
+        assert!(!listed["result"]["tools"].as_array().unwrap().iter().any(|tool| {
+            tool["name"] == "sessions_kill"
+        }));
+
+        let gated = mcp_host_request(
+            "write",
+            false,
+            false,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "sessions_input", "arguments": { "session": "s1", "text": "hi" } }
+            }),
+        );
+        assert_eq!(gated["error"]["code"], -32001);
+        assert!(gated["error"]["message"].as_str().unwrap().contains("--allow-session-input"));
+
+        let opted_in = mcp_host_request(
+            "write",
+            true,
+            false,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "sessions_input", "arguments": { "session": "s1", "text": "hi" } }
+            }),
+        );
+        assert!(opted_in.get("error").is_none(), "{opted_in}");
+        let routed: serde_json::Value = serde_json::from_str(
+            opted_in["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(routed["path"], "/v1/sessions/s1/input");
+    }
+
+    #[test]
+    fn raw_session_launches_need_write_scope_and_explicit_opt_in() {
+        let ordinary = mcp_host_request(
+            "write",
+            false,
+            false,
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        );
+        let names = ordinary["result"]["tools"].as_array().unwrap();
+        assert!(!names.iter().any(|tool| tool["name"] == "sessions_open"));
+        assert!(!names.iter().any(|tool| tool["name"] == "sessions_split"));
+        let refused = mcp_host_request(
+            "write",
+            false,
+            false,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": "sessions_open", "arguments": { "argv": ["/bin/echo"] } }
+            }),
+        );
+        assert_eq!(refused["error"]["code"], -32001);
+
+        let opted_list = mcp_host_request(
+            "write",
+            false,
+            true,
+            serde_json::json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }),
+        );
+        let launch = opted_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "sessions_open")
+            .unwrap();
+        assert_eq!(launch["_meta"]["thegn/category"], "destructive");
+        assert_eq!(launch["_meta"]["thegn/contract"], 2);
+
+        let admitted = mcp_host_request(
+            "write",
+            false,
+            true,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "sessions_open", "arguments": { "argv": ["/bin/echo"] } }
+            }),
+        );
+        assert!(admitted.get("error").is_none(), "{admitted}");
+        let routed: serde_json::Value = serde_json::from_str(
+            admitted["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(routed["path"], "/v1/sessions");
+
+        let opted_without_scope = mcp_host_request(
+            "read",
+            false,
+            true,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "sessions_open", "arguments": { "argv": ["/bin/echo"] } }
+            }),
+        );
+        assert_eq!(opted_without_scope["error"]["code"], -32001);
+    }
+
+    #[test]
+    fn no_argument_tools_normalize_omission_and_reject_extra_fields_at_entry() {
+        for arguments in [None, Some(serde_json::json!({}))] {
+            let mut params = serde_json::json!({ "name": "overview_get" });
+            if let Some(arguments) = arguments {
+                params["arguments"] = arguments;
+            }
+            let response = mcp_host_request(
+                "read",
+                false,
+                false,
+                serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params }),
+            );
+            assert!(response.get("error").is_none(), "{response}");
+            let routed: serde_json::Value = serde_json::from_str(
+                response["result"]["content"][0]["text"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(routed["body"], serde_json::json!({}));
+        }
+        let extra = mcp_host_request(
+            "read",
+            false,
+            false,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "overview_get", "arguments": { "unexpected": true } }
+            }),
+        );
+        assert_eq!(extra["error"]["code"], -32602);
+    }
 
     const READ_CAPS: &[&str] = &[
         // THE-2020: the provider fleet inventory read (no daemon required at

@@ -752,8 +752,8 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
         cap: "sessions.open",
         description: "Open a new terminal session: a raw argv, or a configured agent (an \
                       [[agents]]/[[tools]] name or provider id) launched with the daemon's \
-                      full sandbox/env/credential composition. Write-scoped \
-                      (`--scopes write`). Requires a running daemon.",
+                      full sandbox/env/credential composition. Requires \
+                      `--allow-raw-session-launch`, `--scopes write` and a running daemon.",
         args: &[
             ArgSpec {
                 name: "argv",
@@ -1113,8 +1113,8 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
         cap: "sessions.split",
         description: "Create a sibling pane/session next to an existing one (the wire \
                       mirror of `POST /v1/sessions/{s}/split`). It launches `argv` (a login \
-                      shell when empty) but never sends input to the target. Write-scoped \
-                      (`--scopes write`); requires a running daemon.",
+                      shell when empty) but never sends input to the target. Requires \
+                      `--allow-raw-session-launch`, `--scopes write` and a running daemon.",
         args: &[
             ArgSpec {
                 name: "session",
@@ -1689,6 +1689,14 @@ impl<'a> StateRouter<'a> {
         let spec = STATE_TOOLS.iter().find(|t| tool_name(t.cap) == name)?;
         if !self.allowed.contains(&spec.cap) {
             let scope = tool_scope(spec.cap).unwrap_or(Scope::Read).as_str();
+            if spec.cap == "sessions.input" && self.allowed.contains(&"sessions.kill") {
+                return Some(Err((
+                    -32001,
+                    format!(
+                        "tool `{name}` requires `--allow-session-input` in addition to scope `{scope}`"
+                    ),
+                )));
+            }
             return Some(Err((
                 -32001,
                 format!(
@@ -1844,7 +1852,7 @@ fn shrink_result(value: &mut Value) -> bool {
 /// rejecting it beats silently ignoring it.
 fn input_schema(args: &[ArgSpec]) -> Value {
     if args.is_empty() {
-        return json!({ "type": "object", "properties": {} });
+        return json!({ "type": "object", "properties": {}, "additionalProperties": false });
     }
     let mut properties = Map::new();
     let mut required = Vec::new();
@@ -1881,10 +1889,8 @@ const NON_DESTRUCTIVE_WRITE_CAPS: &[&str] = &[
     "editor.open",
     "merge.add",
     "notify.push",
-    "sessions.open",
     "sessions.fork",
     "sessions.resize",
-    "sessions.split",
     "worktrees.open",
     // Lead tool surface (THE-2172): acknowledging only marks rows read, a
     // request only asks, and enabling is reversible.
@@ -1910,7 +1916,7 @@ fn tool_annotations(cap: &str) -> Value {
 /// schemas and result JSON paths are additive-only within one version; an
 /// incompatible change bumps it (and keeps the old name as a deprecated
 /// catalog alias), so agents can pin the contract they were written against.
-pub const MCP_TOOL_CONTRACT_VERSION: u32 = 1;
+pub const MCP_TOOL_CONTRACT_VERSION: u32 = 2;
 
 /// The explicit safety category of an MCP state tool, advertised in
 /// discovery (`_meta["thegn/category"]`) and mirrored by the standard
@@ -1999,8 +2005,8 @@ edit by hand.\n\nEvery catalog row whose surface set includes MCP is listed: eit
 `thegn mcp serve`\ntool or excluded with a typed disposition (see `surface-gaps.md`). Rows whose \
 surface set omits\nMCP (admin, secrets, programs, streams) are not applicable to MCP.\n\n\
 Categories: `read` (observes only), `write` (additive or reversible), `destructive` (can lose \
-work\nor interrupt a client). A tool is advertised only when `--scopes` grants its scope; \
-discovery\ncarries the category, scope and contract version {MCP_TOOL_CONTRACT_VERSION} in each \
+work\nor interrupt a client). A tool is advertised only when `--scopes` and any required \
+tool-specific opt-in allow it; discovery\ncarries the category, scope and contract version {MCP_TOOL_CONTRACT_VERSION} in each \
 entry's `_meta`.\n\nApplicable: {}. Tools: {tools}. Excluded: {excluded}.\n\n\
 | Capability | Tool | Category | Scope | Status |\n| --- | --- | --- | --- | --- |\n",
         rows.len()
@@ -2225,6 +2231,13 @@ pub fn redact_for_audit(cap: &str, args: &Value) -> Value {
             }
         }
         "sessions.open" | "sessions.split" => {
+            if let Some(argv) = out.get("argv").and_then(Value::as_array) {
+                let safe = argv
+                    .iter()
+                    .map(|arg| format!("<{} bytes>", arg.as_str().map_or(0, str::len)))
+                    .collect::<Vec<_>>();
+                out.insert("argv".to_string(), json!(safe));
+            }
             if let Some(v) = out.get("prompt").and_then(Value::as_str) {
                 let digest = text_digest(v);
                 out.insert("prompt".to_string(), json!(digest));
@@ -2288,7 +2301,7 @@ mod tests {
     #[test]
     fn mcp_tools_doc_matches_the_catalog() {
         // Compare cell content, not padding, so a markdown formatter's table
-        // alignment never reads as drift; the counts line is pinned too.
+        // alignment never reads as drift; the counts line and prose are pinned.
         fn table_rows(doc: &str) -> Vec<Vec<String>> {
             doc.lines()
                 .filter(|line| line.starts_with('|'))
@@ -2314,6 +2327,20 @@ mod tests {
         assert_eq!(
             counts(DOC),
             counts(&rendered),
+            "regenerate with `just ratchet-update`"
+        );
+        let prose = |doc: &str| {
+            doc.lines()
+                .take_while(|line| !line.starts_with('|'))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(
+            prose(DOC),
+            prose(&rendered),
             "regenerate with `just ratchet-update`"
         );
         assert!(counts(&rendered).is_some());
@@ -2366,7 +2393,8 @@ mod tests {
         assert_eq!(ToolCategory::Write.as_str(), "write");
         assert_eq!(ToolCategory::Destructive.as_str(), "destructive");
         assert_eq!(tool_category("sessions.list"), ToolCategory::Read);
-        assert_eq!(tool_category("sessions.open"), ToolCategory::Write);
+        assert_eq!(tool_category("sessions.open"), ToolCategory::Destructive);
+        assert_eq!(tool_category("sessions.split"), ToolCategory::Destructive);
         assert_eq!(tool_category("sessions.kill"), ToolCategory::Destructive);
         assert_eq!(tool_category("no.such.cap"), ToolCategory::Destructive);
         assert_eq!(tool_scope("merge.add"), Some(Scope::Git));
@@ -2440,15 +2468,13 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(names, ["worktrees_list", "me"]);
-        // No-arg tools keep the exact pre-existing schema shape (no
-        // additionalProperties/required leaking onto tools that never
-        // declared any args).
+        // No-arg tools reject extra fields just like the runtime validator.
         for t in r.tool_entries() {
             assert!(!t["description"].as_str().unwrap().is_empty());
             assert_eq!(t["inputSchema"]["type"], "object");
             assert_eq!(
                 t["inputSchema"],
-                json!({ "type": "object", "properties": {} })
+                json!({ "type": "object", "properties": {}, "additionalProperties": false })
             );
         }
     }
@@ -3100,6 +3126,26 @@ mod tests {
         let env = red["env"].as_str().unwrap();
         assert!(!env.contains("sk-verysecret"), "{env}");
         assert!(env.contains("1 vars"), "{env}");
+    }
+
+    #[test]
+    fn redact_for_audit_hides_raw_session_launch_arguments() {
+        for (cap, args, expected) in [
+            (
+                "sessions.open",
+                json!({ "argv": ["/bin/tool", "--token=launch-secret"] }),
+                json!(["<9 bytes>", "<21 bytes>"]),
+            ),
+            (
+                "sessions.split",
+                json!({ "session": "s1", "argv": ["/bin/tool", "launch-secret"] }),
+                json!(["<9 bytes>", "<13 bytes>"]),
+            ),
+        ] {
+            let redacted = redact_for_audit(cap, &args);
+            assert!(!redacted.to_string().contains("launch-secret"), "{redacted}");
+            assert_eq!(redacted["argv"], expected);
+        }
     }
 
     #[test]

@@ -160,9 +160,13 @@ Three reversible write tools need `--scopes write`, the same scope HTTP and
 plugin `host.call` require, with no extra flag: `sessions_resize` resizes a
 live session's PTY (`session`, `rows`, `cols`; sizes over 1000x1000 are refused, as on every other surface), and `worktrees_open` focuses a
 workspace in the running instance (`repo`, optional `branch`), like `thegn
-open`. It never creates a worktree on disk. `sessions_split` (also `write`,
-no extra flag) creates a sibling pane next to a session (`session`, optional
-`dir` of `right` or `down`, `argv`, `cwd`, `env`, `rows`, `cols`); it sends
+open`. It never creates a worktree on disk. `sessions_open` and
+`sessions_split` accept arbitrary command arguments, so both require
+`--scopes write` and the explicit `--allow-raw-session-launch` flag. The flag
+also controls their listing in MCP discovery. Their audit events show each
+argument's byte length, never its content. `sessions_split` creates a sibling
+pane next to a session (`session`, optional `dir` of `right` or `down`, `argv`,
+`cwd`, `env`, `rows`, `cols`); it sends
 no input to the target. `sessions_snapshot` returns a session's current
 screen and needs only `--scopes read`.
 The dispatch roster's writes are MCP tools too, under the same `--scopes

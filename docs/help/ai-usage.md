@@ -351,6 +351,11 @@ activity is approximate and `partial` always says `activity: daemon-only view`.
 
 ### Driving sessions over MCP
 
+Raw-launch tools `sessions_open` and `sessions_split` require `write` scope
+and `--allow-raw-session-launch`. They are advertised as destructive tools
+only when both are granted; audit entries replace every argv value with its
+byte length.
+
 `sessions_input` takes exactly one of `text`, `bytes_b64` or `keys`. `keys` is
 an array of at most 64 key names, in the syntax of `thegn session send --key`
 (see [[daemon-and-sessions]]). `paste: true` goes with `text` only and sends it
