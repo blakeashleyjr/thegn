@@ -433,13 +433,19 @@ impl Db {
                             ValueRef::Integer(value) if value >= 0 => value,
                             _ => return Err(malformed(4, "operation_revision is not a bounded integer")),
                         };
-                        let state = match row.get_ref(5)? {
-                            ValueRef::Text(bytes) if bytes == b"legacy" => true,
-                            _ => return Err(malformed(5, "worktree claim is not legacy UTF-8 text")),
+                        // A well-formed claim that is not (or no longer) an
+                        // unquarantined legacy row is a CAS miss, not corrupt
+                        // data; only wrongly typed columns are malformed.
+                        let is_legacy = match row.get_ref(5)? {
+                            ValueRef::Text(bytes) => bytes == b"legacy",
+                            _ => return Err(malformed(5, "worktree claim state is not UTF-8 text")),
                         };
-                        if !matches!(row.get_ref(6)?, ValueRef::Null) {
-                            return Err(malformed(6, "legacy worktree claim has a quarantine reason"));
-                        }
+                        let unquarantined = match row.get_ref(6)? {
+                            ValueRef::Null => true,
+                            ValueRef::Text(_) => false,
+                            _ => return Err(malformed(6, "quarantine reason is not text or NULL")),
+                        };
+                        let state = is_legacy && unquarantined;
                         let path = match row.get_ref(0)? {
                             ValueRef::Blob(bytes) => bytes.to_vec(),
                             _ => unreachable!("preflight checked path type"),
@@ -633,6 +639,68 @@ mod tests {
                 .unwrap()
                 .state
                 == "legacy"
+        );
+    }
+
+    #[test]
+    fn verifying_a_non_legacy_claim_is_a_cas_miss_not_an_error() {
+        // Regression: verified or quarantined rows made the row closure
+        // report a "malformed" error instead of the documented `Ok(false)`.
+        let db = Db::open_memory().unwrap();
+        let legacy = row(6, b"/repo/.worktrees/verify");
+        db.put_worktree_instance(&legacy).unwrap();
+        let expected = ExpectedWorktreeRevision::new(&legacy.generation, 0).unwrap();
+        assert!(
+            db.verify_worktree_instance(&legacy.instance_id, &expected)
+                .unwrap()
+        );
+        // Re-verifying the now-verified claim at its new revision misses.
+        let again = ExpectedWorktreeRevision::new(&legacy.generation, 1).unwrap();
+        assert!(
+            !db.verify_worktree_instance(&legacy.instance_id, &again)
+                .unwrap()
+        );
+
+        let mut quarantined = row(7, b"/repo/.worktrees/quarantined");
+        quarantined.state = "quarantined".into();
+        quarantined.quarantine_reason = Some("contested".into());
+        db.put_worktree_instance(&quarantined).unwrap();
+        let expected = ExpectedWorktreeRevision::new(&quarantined.generation, 0).unwrap();
+        assert!(
+            !db.verify_worktree_instance(&quarantined.instance_id, &expected)
+                .unwrap()
+        );
+        assert_eq!(
+            db.worktree_instance(&quarantined.instance_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "quarantined"
+        );
+
+        // A legacy row carrying a stray reason (a hand-edited or older
+        // database) is also a CAS miss, never promoted.
+        db.conn()
+            .execute(
+                "UPDATE worktree_instances SET state='legacy' WHERE instance_id=?1",
+                [&quarantined.instance_id],
+            )
+            .unwrap();
+        assert!(
+            !db.verify_worktree_instance(&quarantined.instance_id, &expected)
+                .unwrap()
+        );
+
+        // A wrongly typed quarantine reason is still reported as malformed.
+        db.conn()
+            .execute(
+                "UPDATE worktree_instances SET quarantine_reason=X'00' WHERE instance_id=?1",
+                [&quarantined.instance_id],
+            )
+            .unwrap();
+        assert!(
+            db.verify_worktree_instance(&quarantined.instance_id, &expected)
+                .is_err()
         );
     }
 

@@ -25,6 +25,65 @@ fn local_repo_presence_recognizes_nested_worktrees_and_plain_directories() {
 }
 
 #[test]
+fn legacy_tab_quarantine_reconcile_failure_is_logged() {
+    // Regression: the reconcile error was discarded with `let _ =`.
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(capture.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        // A blank reason makes the database call fail deterministically.
+        reconcile_tab_quarantine(&db, &["/repo/.worktrees/a".to_string()], " ");
+    });
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("WARN thegn::db:"), "log: {log}");
+    assert!(
+        log.contains("legacy tab quarantine reconcile failed"),
+        "log: {log}"
+    );
+
+    // The happy path stays quiet.
+    let quiet = Capture(Arc::new(Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(quiet.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        reconcile_tab_quarantine(&db, &[], QUARANTINE_AMBIGUOUS_TAB);
+    });
+    assert!(quiet.0.lock().unwrap().is_empty());
+}
+
+#[test]
 fn config_source_path_is_none_until_set() {
     assert!(super::config_source_path().is_none());
 }

@@ -80,17 +80,17 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             args,
         } => {
             let selected = select_adapter(adapter)?;
-            let bin = ensure_bin(cfg)?;
+            let (bin, bin_args) = ensure_bin(cfg)?;
             let adapter = debug::adapter_for(cfg);
             debug_assert_eq!(adapter.kind(), selected);
-            exec_replace(adapter.launch_argv(&bin, &program, &args)?)
+            exec_replace(adapter.launch_argv(&bin, &bin_args, &program, &args)?)
         }
         Action::Attach { adapter, pid } => {
             let selected = select_adapter(adapter)?;
-            let bin = ensure_bin(cfg)?;
+            let (bin, bin_args) = ensure_bin(cfg)?;
             let adapter = debug::adapter_for(cfg);
             debug_assert_eq!(adapter.kind(), selected);
-            exec_replace(adapter.attach_argv(&bin, pid)?)
+            exec_replace(adapter.attach_argv(&bin, &bin_args, pid)?)
         }
     }
 }
@@ -144,8 +144,9 @@ fn path(cfg: &Config) -> Result<()> {
 }
 
 /// Resolve `bs`, installing or verifying the managed copy when that's the
-/// selected tier. Returns the binary path to exec only after that check.
-fn ensure_bin(cfg: &Config) -> Result<String> {
+/// selected tier. Returns the binary path to exec only after that check, plus
+/// the override's extra launch arguments (empty for the PATH/managed tiers).
+fn ensure_bin(cfg: &Config) -> Result<(String, Vec<String>)> {
     require_supported()?;
     let tool = bs_tool();
     use thegn_core::managed_tool::Resolution;
@@ -153,13 +154,14 @@ fn ensure_bin(cfg: &Config) -> Result<String> {
         cfg.managed_tools.get(&tool.name),
         thegn_core::util::which_path,
     ) {
-        Resolution::Override { path, .. } | Resolution::OnPath { path } => Ok(path),
+        Resolution::Override { path, args } => Ok((path, args)),
+        Resolution::OnPath { path } => Ok((path, Vec::new())),
         Resolution::Managed { path, current } => {
             if !current {
                 msg::info(&format!("installing BugStalker {} via cargo", tool.version));
             }
             crate::managed_tool::install(&tool, false)?;
-            Ok(path)
+            Ok((path, Vec::new()))
         }
     }
 }

@@ -1588,7 +1588,7 @@ pub(crate) fn db_worktree_list_with_snapshot(
     // best-effort: the stamp is a cache annotation for the report; the skip
     // below is what keeps the contested rows out of routing this pass. It is
     // reconciled every pass, so resolving the ambiguity clears it.
-    let _ = db.reconcile_legacy_tab_quarantine(&contested, QUARANTINE_AMBIGUOUS_TAB);
+    reconcile_tab_quarantine(db, &contested, QUARANTINE_AMBIGUOUS_TAB);
     for w in rows {
         if ambiguous.contains(&(w.repo_root.clone(), w.tab_name.clone())) {
             continue;
@@ -1770,6 +1770,20 @@ fn observe_rows_warm(
 /// The reason string stamped on registry rows whose legacy tab name is
 /// claimed by more than one worktree. Shared with the startup notice and
 /// `thegn doctor` so the report and the stamp cannot drift.
+/// Best-effort legacy tab quarantine reconcile: a database error leaves stale
+/// stamps (or contested rows unstamped) for `thegn doctor`, so it is logged
+/// rather than dropped.
+fn reconcile_tab_quarantine(db: &thegn_core::db::Db, contested: &[String], reason: &str) {
+    if let Err(error) = db.reconcile_legacy_tab_quarantine(contested, reason) {
+        tracing::warn!(
+            target: "thegn::db",
+            error = %format!("{error:#}"),
+            contested = contested.len(),
+            "legacy tab quarantine reconcile failed; quarantine stamps may be stale"
+        );
+    }
+}
+
 pub(crate) const QUARANTINE_AMBIGUOUS_TAB: &str = "legacy tab name is claimed by several worktrees";
 
 /// `(repo_root, tab_name)` pairs claimed by more than one registry row. Pure.

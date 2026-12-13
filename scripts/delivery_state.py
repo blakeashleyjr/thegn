@@ -38,7 +38,9 @@ LIVE_COUNT_PATTERNS = (
     re.compile(r"\bowns\s+\d+\b", re.IGNORECASE),
     re.compile(r"\b(?:ten|twenty|thirty|forty|fifty)\s+(?:projects?|milestones?)\b", re.IGNORECASE),
 )
-TASK_RE = re.compile(r"^- \[([ xX])\]", re.MULTILINE)
+# Keep in step with `tasks_all_ticked` in crates/thegn-core/src/delivery_registry.rs:
+# indented (nested) checkboxes and `*` bullets count too.
+TASK_RE = re.compile(r"^[ \t]*[-*] \[([ xX])\]", re.MULTILINE)
 
 
 class DuplicateKey(ValueError):
