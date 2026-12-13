@@ -74,3 +74,55 @@ blocker connection is complete.
   page cannot be read
 - **THEN** the provider returns an error instead of presenting the issue as
   unblocked
+
+### Requirement: Router reads validate tracker identity per row and per request
+
+The issue router SHALL validate each returned row's provider/id identity
+individually. A row that fails validation SHALL be dropped with a warning and
+SHALL NOT remove the account's other rows from merged listings or search
+results. A per-account listing used for caching that dropped a row SHALL be
+reported as a partial listing carrying the remaining rows, never as complete.
+
+By-ref reads and updates SHALL refuse a tracker response for any id other than
+the ref's. By-id reads and updates SHALL follow a tracker that answers with a
+renamed key (for example a Linear issue moved to another team) but SHALL
+refuse a response from a provider other than the one the id routed to.
+
+#### Scenario: One malformed row does not blank an account
+
+- **WHEN** an account's complete listing contains one row whose id does not
+  match its provider
+- **THEN** `list` and `search` return the account's other rows
+- **AND** the per-account listing is partial with those rows
+
+#### Scenario: A by-id read follows a renamed key
+
+- **WHEN** a by-id read for `github:owner/repo#1` returns `github:owner/repo#2`
+- **THEN** the router returns the renamed issue, while the same response to a
+  by-ref read is refused
+
+#### Scenario: A by-id read crosses providers
+
+- **WHEN** a by-id read routed to the GitHub account returns a Linear issue
+- **THEN** the router refuses the response
+
+### Requirement: Kaneo stored login tokens resolve off the event loop
+
+When a Kaneo account has no configured API key, the backend SHALL fall back to
+the token stored by `thegn kaneo login`. Building an issue router SHALL NOT read
+the token store; the backend SHALL read it on the blocking pool on its first
+request. The stored value SHALL be resolved as a secret reference like
+configured tokens, so a `keyring:` reference reaches the host broker or fails
+closed and is never sent as a literal bearer token.
+
+#### Scenario: Router construction does no token-store I/O
+
+- **WHEN** a router is built for a Kaneo account with no API key
+- **THEN** no token-store read happens until the account's first request, and
+  that read runs off the event-loop thread
+
+#### Scenario: A keyring reference without a broker fails closed
+
+- **WHEN** the stored Kaneo token is a `keyring:` reference and no host
+  resolver is installed
+- **THEN** the backend sends no bearer derived from the reference text

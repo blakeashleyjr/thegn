@@ -23,7 +23,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-use thegn_core::config::{IssueAccount, IssueProviderKind, IssuesConfig, expand_env_ref};
+use thegn_core::config::{IssueAccount, IssueProviderKind, IssuesConfig};
 use thegn_core::issue::{Issue, IssueDetail, IssueDraft, IssueFilter, IssuePatch, IssueRef};
 use thegn_core::seam::{ErrorClass, SeamError};
 
@@ -513,19 +513,24 @@ pub(crate) fn backend_from_account(
             )))
         }
         IssueProviderKind::Kaneo => {
-            let mut api_key = secret::resolve_account_token(&a.token, "kaneo").unwrap_or_default();
-            // No configured key ⇒ fall back to a token stored by
-            // `thegn kaneo login` (device flow) for this instance.
-            if api_key.is_empty() {
-                api_key = kaneo_stored_token(&a.base_url).unwrap_or_default();
-            }
-            Some(Box::new(kaneo::KaneoBackend::new_with_budget(
+            let api_key = secret::resolve_account_token(&a.token, "kaneo").unwrap_or_default();
+            let no_key = api_key.is_empty();
+            let backend = kaneo::KaneoBackend::new_with_budget(
                 a.base_url.clone(),
                 api_key,
                 (!a.workspace_id.is_empty()).then(|| a.workspace_id.clone()),
                 (!a.project_id.is_empty()).then(|| a.project_id.clone()),
                 http_budget,
-            )))
+            );
+            // No configured key ⇒ fall back to a token stored by
+            // `thegn kaneo login` (device flow) for this instance. The lookup
+            // opens SQLite, so the backend defers it to the blocking pool on
+            // its first request; building a router stays I/O-free.
+            Some(Box::new(if no_key {
+                backend.with_stored_token_fallback(kaneo_stored_token)
+            } else {
+                backend
+            }))
         }
         IssueProviderKind::None => None,
     }
@@ -536,9 +541,12 @@ pub(crate) fn backend_from_account(
 /// backend then runs unauthenticated (and the panel shows it empty).
 ///
 /// The DB no longer holds the raw token (THE-66): `thegn kaneo login` stores it
-/// in the broker and records a `file:`/`env:` SecretRef in `kaneo_auth`. Resolve
-/// that ref through `expand_env_ref`. A legacy row that still holds a bare raw
-/// token resolves as itself (read-through fallback for one release).
+/// in the broker and records a SecretRef in `kaneo_auth`. Resolve that ref the
+/// same way configured tokens are, so a `keyring:` ref reaches the broker (or
+/// fails closed) instead of being sent as a literal bearer. A legacy row that
+/// still holds a bare raw token resolves as itself (read-through fallback).
+///
+/// Blocking (opens SQLite): the Kaneo backend calls this on the blocking pool.
 fn kaneo_stored_token(base_url: &str) -> Option<String> {
     use thegn_core::store::CacheStore;
     let base = base_url.trim_end_matches('/');
@@ -547,7 +555,11 @@ fn kaneo_stored_token(base_url: &str) -> Option<String> {
         .get_kaneo_token(base)
         .ok()
         .flatten()?;
-    expand_env_ref(&stored).filter(|s| !s.trim().is_empty())
+    resolve_kaneo_stored_ref(&stored)
+}
+
+fn resolve_kaneo_stored_ref(stored: &str) -> Option<String> {
+    secret::resolve_account_token(stored, "kaneo").filter(|s| !s.trim().is_empty())
 }
 
 /// A configured backend tagged with the account name it was built from, so the
@@ -785,28 +797,13 @@ impl IssueRouter {
                 }
             };
             match result {
-                Ok(issues) => match validate_issues(issues) {
-                    Ok(valid) => per_account.push(stamp_issues(valid, &b.account)),
-                    Err(e) => {
-                        tracing::warn!(provider = b.inner.provider_id(), error = %e, "issue identity rejected")
-                    }
-                },
+                Ok(issues) => {
+                    let (valid, _) = validate_issues(issues, &b.account, b.inner.provider_id());
+                    per_account.push(stamp_issues(valid, &b.account));
+                }
                 Err(IssueError::PartialList { issues, reason }) => {
-                    let valid = issues
-                        .into_iter()
-                        .filter_map(|issue| match validate_issue_identity(&issue) {
-                            Ok(()) => Some(stamp_issue(issue, &b.account)),
-                            Err(error) => {
-                                tracing::warn!(
-                                    account = %b.account,
-                                    provider = b.inner.provider_id(),
-                                    error = %error,
-                                    "partial issue identity rejected"
-                                );
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>();
+                    let (valid, _) = validate_issues(issues, &b.account, b.inner.provider_id());
+                    let valid = stamp_issues(valid, &b.account);
                     tracing::warn!(
                         account = %b.account,
                         provider = b.inner.provider_id(),
@@ -839,13 +836,21 @@ impl IssueRouter {
                 let account = b.account.clone();
                 (metadata, async move {
                     // Keep PartialList as an error so cache refreshes never persist it as complete.
+                    // A listing that lost a malformed row is no longer complete:
+                    // keep the good rows but report it as partial.
+                    let provider = b.inner.provider_id();
                     match b.inner.list_issues(filter).await {
-                        Ok(issues) => {
-                            validate_issues(issues).map(|issues| stamp_issues(issues, &account))
-                        }
+                        Ok(issues) => match validate_issues(issues, &account, provider) {
+                            (valid, false) => Ok(stamp_issues(valid, &account)),
+                            (valid, true) => Err(IssueError::PartialList {
+                                issues: stamp_issues(valid, &account),
+                                reason: "tracker rows failed identity validation",
+                            }),
+                        },
                         Err(IssueError::PartialList { issues, reason }) => {
+                            let (valid, _) = validate_issues(issues, &account, provider);
                             Err(IssueError::PartialList {
-                                issues: stamp_issues(issues, &account),
+                                issues: stamp_issues(valid, &account),
                                 reason,
                             })
                         }
@@ -864,11 +869,16 @@ impl IssueRouter {
             .collect()
     }
 
+    /// Fetch by `"<provider>:<key>"` id. Unlike [`get_issue_ref`](Self::get_issue_ref),
+    /// the returned key may differ from the requested one: a tracker that
+    /// renames keys (a Linear issue moved to another team answers its old key
+    /// with the new one) is followed. The provider namespace must still match.
     pub async fn get_issue(&self, id: &str) -> Result<IssueDetail, IssueError> {
         validate_control_issue_id(id)?;
         match self.backend_for_id(id) {
             Ok(Some(b)) => b.inner.get_issue(id).await.and_then(|mut detail| {
                 validate_issue_identity(&detail.issue)?;
+                validate_same_provider(b.inner.provider_id(), &detail.issue)?;
                 detail.issue.account = Some(b.account.clone());
                 Ok(detail)
             }),
@@ -877,6 +887,9 @@ impl IssueRouter {
         }
     }
 
+    /// Fetch through an exact ref. The ref names one stored issue, so a
+    /// response for any other id (including a renamed key) is refused; the
+    /// by-id [`get_issue`](Self::get_issue) is the path that follows renames.
     pub async fn get_issue_ref(&self, issue_ref: &IssueRef) -> Result<IssueDetail, IssueError> {
         validate_issue_ref(issue_ref)?;
         let backend = self.backend_for_ref(issue_ref)?;
@@ -942,7 +955,7 @@ impl IssueRouter {
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(IssueError::Api(format!(
-                "could not determine Linear team {team} in account(s): {details}"
+                "could not determine {provider} team {team} in account(s): {details}"
             )));
         }
         match matches.len() {
@@ -1077,6 +1090,8 @@ impl IssueRouter {
         Ok(stamp_issue(issue, &backend.account))
     }
 
+    /// Update by id. Follows key renames like [`get_issue`](Self::get_issue);
+    /// [`update_issue_ref`](Self::update_issue_ref) stays exact.
     pub async fn update_issue(&self, id: &str, patch: &IssuePatch) -> Result<Issue, IssueError> {
         validate_control_issue_id(id)?;
         match self.backend_for_id(id) {
@@ -1084,6 +1099,7 @@ impl IssueRouter {
                 validate_patch_capabilities(b.inner.caps(), patch)?;
                 b.inner.update_issue(id, patch).await.and_then(|issue| {
                     validate_issue_identity(&issue)?;
+                    validate_same_provider(b.inner.provider_id(), &issue)?;
                     Ok(stamp_issue(issue, &b.account))
                 })
             }
@@ -1166,28 +1182,13 @@ impl IssueRouter {
                 Ok(result) => result,
             };
             match result {
-                Ok(issues) => match validate_issues(issues) {
-                    Ok(valid) => per_account.push(stamp_issues(valid, &b.account)),
-                    Err(e) => {
-                        tracing::warn!(provider = b.inner.provider_id(), error = %e, "issue identity rejected")
-                    }
-                },
+                Ok(issues) => {
+                    let (valid, _) = validate_issues(issues, &b.account, b.inner.provider_id());
+                    per_account.push(stamp_issues(valid, &b.account));
+                }
                 Err(IssueError::PartialList { issues, reason }) => {
-                    let valid = issues
-                        .into_iter()
-                        .filter_map(|issue| match validate_issue_identity(&issue) {
-                            Ok(()) => Some(stamp_issue(issue, &b.account)),
-                            Err(error) => {
-                                tracing::warn!(
-                                    account = %b.account,
-                                    provider = b.inner.provider_id(),
-                                    error = %error,
-                                    "partial issue identity rejected"
-                                );
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>();
+                    let (valid, _) = validate_issues(issues, &b.account, b.inner.provider_id());
+                    let valid = stamp_issues(valid, &b.account);
                     tracing::warn!(
                         account = %b.account,
                         provider = b.inner.provider_id(),
@@ -1203,6 +1204,18 @@ impl IssueRouter {
             }
         }
         Ok(merge_fair(per_account, limit))
+    }
+}
+
+/// By-id reads follow key renames but never cross providers: the response
+/// must come from the provider of the backend the id routed to.
+fn validate_same_provider(provider: &str, issue: &Issue) -> Result<(), IssueError> {
+    if issue.provider == provider {
+        Ok(())
+    } else {
+        Err(IssueError::Policy(
+            "tracker returned an issue from a different provider",
+        ))
     }
 }
 
@@ -1274,14 +1287,25 @@ fn merge_fair(per_account: Vec<Vec<Issue>>, limit: usize) -> Vec<Issue> {
     }
 }
 
-fn validate_issues(issues: Vec<Issue>) -> Result<Vec<Issue>, IssueError> {
-    issues
+/// Keep the rows that pass [`validate_issue_identity`], warning once per
+/// rejected row, so one malformed tracker row never blanks an otherwise good
+/// account. Complete and partial pages share this per-row rule. Returns the
+/// kept rows and whether any row was dropped; callers that cache a listing as
+/// complete must treat a dropped row as a partial listing.
+fn validate_issues(issues: Vec<Issue>, account: &str, provider: &str) -> (Vec<Issue>, bool) {
+    let mut dropped = false;
+    let valid = issues
         .into_iter()
-        .map(|issue| {
-            validate_issue_identity(&issue)?;
-            Ok(issue)
+        .filter(|issue| match validate_issue_identity(issue) {
+            Ok(()) => true,
+            Err(error) => {
+                dropped = true;
+                tracing::warn!(account, provider, error = %error, "issue identity rejected");
+                false
+            }
         })
-        .collect()
+        .collect();
+    (valid, dropped)
 }
 
 fn validate_patch_capabilities(caps: IssueCaps, patch: &IssuePatch) -> Result<(), IssueError> {
@@ -3257,6 +3281,148 @@ mod tests {
             runtime.block_on(router.get_issue_for_unique_team("linear:THE-1", "THE")),
             Err(IssueError::Api(message)) if message.contains("b: auth:")
         ));
+    }
+
+    #[test]
+    fn failed_team_lookup_error_names_the_ids_provider() {
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        for account in ["a", "b"] {
+            let mut issue = ref_issue("github:owner/repo#1");
+            issue.title = "search failure".into();
+            router
+                .push_backend(
+                    account.into(),
+                    Box::new(RefCallBackend {
+                        issue,
+                        provider: "github",
+                        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    }),
+                )
+                .unwrap();
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result =
+            runtime.block_on(router.get_issue_for_unique_team("github:owner/repo#1", "THE"));
+        let Err(IssueError::Api(message)) = result else {
+            panic!("expected an Api error, got {result:?}");
+        };
+        assert!(message.contains("github team THE"), "{message}");
+        assert!(!message.contains("Linear"), "{message}");
+    }
+
+    #[test]
+    fn by_id_get_and_update_refuse_an_issue_from_another_provider() {
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        router
+            .push_backend(
+                "work".into(),
+                Box::new(RefCallBackend {
+                    issue: fixed_issue("THE-1"),
+                    provider: "github",
+                    calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                }),
+            )
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let different_provider = |result: Result<_, IssueError>| {
+            matches!(
+                result,
+                Err(IssueError::Policy(
+                    "tracker returned an issue from a different provider"
+                ))
+            )
+        };
+        assert!(different_provider(
+            runtime
+                .block_on(router.get_issue("github:owner/repo#1"))
+                .map(|_| ())
+        ));
+        let patch = IssuePatch {
+            status: Some(thegn_core::issue::IssueStatus::Done),
+            ..Default::default()
+        };
+        assert!(different_provider(
+            runtime
+                .block_on(router.update_issue("github:owner/repo#1", &patch))
+                .map(|_| ())
+        ));
+    }
+
+    #[test]
+    fn by_id_get_and_update_follow_a_renamed_key_but_refs_stay_exact() {
+        let (router, _) = ref_router(&["work"], "github:owner/repo#2");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let detail = runtime
+            .block_on(router.get_issue("github:owner/repo#1"))
+            .unwrap();
+        assert_eq!(detail.issue.id, "github:owner/repo#2");
+        assert_eq!(detail.issue.account.as_deref(), Some("work"));
+        let patch = IssuePatch {
+            status: Some(thegn_core::issue::IssueStatus::Done),
+            ..Default::default()
+        };
+        let updated = runtime
+            .block_on(router.update_issue("github:owner/repo#1", &patch))
+            .unwrap();
+        assert_eq!(updated.id, "github:owner/repo#2");
+        let issue_ref = IssueRef::new("github", "work", "github:owner/repo#1").unwrap();
+        assert!(matches!(
+            runtime.block_on(router.update_issue_ref(&issue_ref, &patch)),
+            Err(IssueError::Policy(
+                "tracker returned a different issue than the ref"
+            ))
+        ));
+    }
+
+    #[test]
+    fn one_malformed_row_does_not_blank_a_complete_listing() {
+        let mut bad = fixed_issue("BAD-1");
+        bad.id = "github:owner/repo#9".into();
+        let router = fixed_router(vec![("work", vec![fixed_issue("THE-1"), bad])]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ids = |issues: &[Issue]| issues.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        let listed = runtime
+            .block_on(router.list_issues(&IssueFilter::default()))
+            .unwrap();
+        assert_eq!(ids(&listed), ["linear:THE-1"]);
+        let searched = runtime.block_on(router.search("q", 10)).unwrap();
+        assert_eq!(ids(&searched), ["linear:THE-1"]);
+        // The cache path keeps the good row but never stores the listing as
+        // complete once a row was dropped.
+        let per_provider = runtime.block_on(router.list_per_provider(&IssueFilter::default()));
+        let Err(IssueError::PartialList { issues, reason }) = &per_provider[0].2 else {
+            panic!("expected a partial listing, got {:?}", per_provider[0].2);
+        };
+        assert_eq!(ids(issues), ["linear:THE-1"]);
+        assert_eq!(issues[0].account.as_deref(), Some("work"));
+        assert_eq!(*reason, "tracker rows failed identity validation");
+    }
+
+    #[test]
+    fn kaneo_stored_keyring_ref_is_never_sent_as_a_literal_bearer() {
+        // No host resolver is installed in svc tests, so a keyring ref must
+        // fail closed rather than resolve to its own text.
+        assert_eq!(
+            resolve_kaneo_stored_ref("keyring:thegn/kaneo-fixture"),
+            None
+        );
+        assert_eq!(
+            resolve_kaneo_stored_ref("legacy-raw-token").as_deref(),
+            Some("legacy-raw-token")
+        );
+        assert_eq!(resolve_kaneo_stored_ref("   "), None);
     }
 
     #[test]
