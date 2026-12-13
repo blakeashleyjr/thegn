@@ -1767,9 +1767,6 @@ fn observe_rows_warm(
     crate::worktree_snapshot::observe_rows_cheap(rows, |path| cached.get(path).cloned())
 }
 
-/// The reason string stamped on registry rows whose legacy tab name is
-/// claimed by more than one worktree. Shared with the startup notice and
-/// `thegn doctor` so the report and the stamp cannot drift.
 /// Best-effort legacy tab quarantine reconcile: a database error leaves stale
 /// stamps (or contested rows unstamped) for `thegn doctor`, so it is logged
 /// rather than dropped.
@@ -1784,6 +1781,9 @@ fn reconcile_tab_quarantine(db: &thegn_core::db::Db, contested: &[String], reaso
     }
 }
 
+/// The reason string stamped on registry rows whose legacy tab name is
+/// claimed by more than one worktree. Shared with the startup notice and
+/// `thegn doctor` so the report and the stamp cannot drift.
 pub(crate) const QUARANTINE_AMBIGUOUS_TAB: &str = "legacy tab name is claimed by several worktrees";
 
 /// `(repo_root, tab_name)` pairs claimed by more than one registry row. Pure.

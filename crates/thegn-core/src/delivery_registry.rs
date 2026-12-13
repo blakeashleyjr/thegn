@@ -246,7 +246,9 @@ pub fn reconcile(index_text: &str, changes: &[ChangeState]) -> Result<ReconcileR
 /// checkbox is ticked. Missing and empty task lists are never delivered.
 /// Checkboxes may be indented (nested subtasks) and use `-` or `*` bullets,
 /// matching `TASK_RE` in `scripts/delivery_state.py`
-/// (`^[ \t]*[-*] \[([ xX])\]`); keep the two in step.
+/// (`^[ \t]*[-*] \[([ xX])\]`); keep the two in step. Only ASCII spaces and
+/// tabs count as indentation, so the Rust and Python parsers see the same
+/// checkbox lines.
 pub fn tasks_all_ticked(tasks: Option<&str>) -> bool {
     let Some(tasks) = tasks else {
         return false;
@@ -254,7 +256,7 @@ pub fn tasks_all_ticked(tasks: Option<&str>) -> bool {
     let boxes: Vec<(&str, &str)> = tasks
         .lines()
         .filter_map(|line| {
-            let line = line.trim_start();
+            let line = line.trim_start_matches(|character| character == ' ' || character == '\t');
             let rest = line
                 .strip_prefix("- [")
                 .or_else(|| line.strip_prefix("* ["))?;
@@ -820,9 +822,13 @@ mod tests {
     fn indented_unticked_subtasks_block_delivery() {
         // Regression: nested checkboxes were skipped, so a change with
         // unticked subtasks counted as complete.
-        assert!(!tasks_all_ticked(Some(
-            "- [x] 9.1 Parent\n  - [ ] 9.2 run the gates\n"
-        )));
+        let tasks = concat!(
+            "- [x] 9.1 parent\n",
+            "  - [ ] 9.2 run the gates\n",
+            "\t* [X] 9.3 star\n",
+            "\u{00a0}- [ ] 9.4 non-breaking-space child\n",
+        );
+        assert!(!tasks_all_ticked(Some(tasks)));
         assert!(!tasks_all_ticked(Some("- [x] Done\n\t* [ ] Tabbed star")));
         assert!(tasks_all_ticked(Some(
             "- [x] Parent\n    - [X] Child\n* [x] Star"

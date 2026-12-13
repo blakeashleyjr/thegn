@@ -70,7 +70,12 @@ class AgentWorkflowTests(unittest.TestCase):
             root = Path(temp)
             tasks = root / "openspec/changes/demo/tasks.md"
             tasks.parent.mkdir(parents=True)
-            tasks.write_text("- [x] 9.1 parent\n  - [ ] 9.2 run the gates\n\t* [X] 9.3 star\n")
+            tasks.write_text(
+                "- [x] 9.1 parent\n"
+                "  - [ ] 9.2 run the gates\n"
+                "\t* [X] 9.3 star\n"
+                "\u00a0- [ ] 9.4 non-breaking-space child\n"
+            )
             self.assertEqual((2, 1), delivery_state.task_progress(root, "demo"))
 
     def test_issue_handoff_directory_is_scoped_to_the_worktree(self):

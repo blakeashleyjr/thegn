@@ -66,6 +66,14 @@ pub enum Action {
 }
 
 pub fn run(cfg: &Config, action: Action) -> Result<()> {
+    run_with_exec(cfg, action, exec_replace)
+}
+
+fn run_with_exec(
+    cfg: &Config,
+    action: Action,
+    mut exec: impl FnMut(Vec<String>) -> Result<()>,
+) -> Result<()> {
     match action {
         Action::Setup { force } => setup(force),
         Action::Adapters => adapters(),
@@ -83,14 +91,14 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             let (bin, bin_args) = ensure_bin(cfg)?;
             let adapter = debug::adapter_for(cfg);
             debug_assert_eq!(adapter.kind(), selected);
-            exec_replace(adapter.launch_argv(&bin, &bin_args, &program, &args)?)
+            exec(adapter.launch_argv(&bin, &bin_args, &program, &args)?)
         }
         Action::Attach { adapter, pid } => {
             let selected = select_adapter(adapter)?;
             let (bin, bin_args) = ensure_bin(cfg)?;
             let adapter = debug::adapter_for(cfg);
             debug_assert_eq!(adapter.kind(), selected);
-            exec_replace(adapter.attach_argv(&bin, &bin_args, pid)?)
+            exec(adapter.attach_argv(&bin, &bin_args, pid)?)
         }
     }
 }
@@ -180,4 +188,71 @@ fn exec_replace(argv: Vec<String>) -> Result<()> {
 #[cfg(not(unix))]
 fn exec_replace(_argv: Vec<String>) -> Result<()> {
     bail!("debug sessions require a Unix host")
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use thegn_core::managed_tool::ToolOverride;
+
+    #[test]
+    fn run_and_attach_pass_override_args_to_the_debugger() {
+        let mut cfg = Config::default();
+        cfg.managed_tools.insert(
+            "bugstalker".into(),
+            ToolOverride {
+                path: "/stub/bs".into(),
+                args: vec!["--theme".into(), "none".into()],
+            },
+        );
+
+        let mut run_argv: Option<Vec<String>> = None;
+        run_with_exec(
+            &cfg,
+            Action::Run {
+                adapter: None,
+                program: "program".into(),
+                args: vec!["--verbose".into()],
+            },
+            |argv| {
+                run_argv = Some(argv);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            run_argv.unwrap(),
+            vec![
+                "/stub/bs".to_string(),
+                "--theme".to_string(),
+                "none".to_string(),
+                "program".to_string(),
+                "--verbose".to_string(),
+            ]
+        );
+
+        let mut attach_argv: Option<Vec<String>> = None;
+        run_with_exec(
+            &cfg,
+            Action::Attach {
+                adapter: None,
+                pid: 42,
+            },
+            |argv| {
+                attach_argv = Some(argv);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            attach_argv.unwrap(),
+            vec![
+                "/stub/bs".to_string(),
+                "--theme".to_string(),
+                "none".to_string(),
+                "-p".to_string(),
+                "42".to_string(),
+            ]
+        );
+    }
 }

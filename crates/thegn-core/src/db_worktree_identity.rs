@@ -406,7 +406,6 @@ impl Db {
         if instance_id.len() != INSTANCE_ID_BYTES {
             bail!("instance_id must contain exactly {INSTANCE_ID_BYTES} bytes");
         }
-        ensure_revision_can_advance(expected)?;
         self.transaction(|db| {
             let Some((path, repo_id, admin_id, generation, revision, state)) = db
                 .conn()
@@ -436,13 +435,17 @@ impl Db {
                         // A well-formed claim that is not (or no longer) an
                         // unquarantined legacy row is a CAS miss, not corrupt
                         // data; only wrongly typed columns are malformed.
+                        preflight_text_len(row, 5, "state", 32)?;
                         let is_legacy = match row.get_ref(5)? {
                             ValueRef::Text(bytes) => bytes == b"legacy",
                             _ => return Err(malformed(5, "worktree claim state is not UTF-8 text")),
                         };
                         let unquarantined = match row.get_ref(6)? {
                             ValueRef::Null => true,
-                            ValueRef::Text(_) => false,
+                            ValueRef::Text(_) => {
+                                preflight_text_len(row, 6, "quarantine_reason", MAX_REASON_BYTES)?;
+                                false
+                            }
                             _ => return Err(malformed(6, "quarantine reason is not text or NULL")),
                         };
                         let state = is_legacy && unquarantined;
@@ -479,6 +482,11 @@ impl Db {
             {
                 return Ok(false);
             }
+            // A stale or already-transitioned claim is a CAS miss even when
+            // its observed revision cannot advance. Exhaustion matters only
+            // once this is confirmed as a matching legacy row eligible for
+            // promotion.
+            ensure_revision_can_advance(expected)?;
             let competing_path: bool = db.conn().query_row(
                 "SELECT EXISTS(
                    SELECT 1 FROM worktree_instances
@@ -691,7 +699,8 @@ mod tests {
                 .unwrap()
         );
 
-        // A wrongly typed quarantine reason is still reported as malformed.
+        // Wrongly typed and invalid UTF-8 quarantine reasons are malformed,
+        // even though both would otherwise look like reason-bearing misses.
         db.conn()
             .execute(
                 "UPDATE worktree_instances SET quarantine_reason=X'00' WHERE instance_id=?1",
@@ -700,6 +709,47 @@ mod tests {
             .unwrap();
         assert!(
             db.verify_worktree_instance(&quarantined.instance_id, &expected)
+                .is_err()
+        );
+        db.conn()
+            .execute(
+                "UPDATE worktree_instances SET quarantine_reason=CAST(X'FF' AS TEXT) WHERE instance_id=?1",
+                [&quarantined.instance_id],
+            )
+            .unwrap();
+        assert!(
+            db.verify_worktree_instance(&quarantined.instance_id, &expected)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn verify_revision_exhaustion_applies_only_to_matching_legacy_claims() {
+        let db = Db::open_memory().unwrap();
+        let mut legacy = row(8, b"/repo/.worktrees/last-revision");
+        legacy.operation_revision = i64::MAX - 1;
+        db.put_worktree_instance(&legacy).unwrap();
+
+        let before_exhaustion =
+            ExpectedWorktreeRevision::new(&legacy.generation, i64::MAX - 1).unwrap();
+        assert!(
+            db.verify_worktree_instance(&legacy.instance_id, &before_exhaustion)
+                .unwrap()
+        );
+
+        let verified_at_max = ExpectedWorktreeRevision::new(&legacy.generation, i64::MAX).unwrap();
+        assert!(
+            !db.verify_worktree_instance(&legacy.instance_id, &verified_at_max)
+                .unwrap()
+        );
+
+        let mut still_legacy = row(9, b"/repo/.worktrees/legacy-max");
+        still_legacy.operation_revision = i64::MAX;
+        db.put_worktree_instance(&still_legacy).unwrap();
+        let matching_legacy =
+            ExpectedWorktreeRevision::new(&still_legacy.generation, i64::MAX).unwrap();
+        assert!(
+            db.verify_worktree_instance(&still_legacy.instance_id, &matching_legacy)
                 .is_err()
         );
     }

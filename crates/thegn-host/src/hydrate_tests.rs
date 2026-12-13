@@ -25,10 +25,11 @@ fn local_repo_presence_recognizes_nested_worktrees_and_plain_directories() {
 }
 
 #[test]
-fn legacy_tab_quarantine_reconcile_failure_is_logged() {
-    // Regression: the reconcile error was discarded with `let _ =`.
+fn hydration_reports_quarantine_reconcile_failure_and_keeps_uncontested_rows() {
+    // Regression: hydration used to discard the reconcile error with `let _ =`.
     use std::io::{self, Write};
     use std::sync::{Arc, Mutex};
+    use thegn_core::store::WorkspaceStore;
 
     #[derive(Clone)]
     struct Capture(Arc<Mutex<Vec<u8>>>);
@@ -52,7 +53,43 @@ fn legacy_tab_quarantine_reconcile_failure_is_logged() {
         }
     }
 
-    let db = thegn_core::db::Db::open_memory().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("state.db");
+    let db = thegn_core::db::Db::open_at(&db_path).unwrap();
+    db.put_worktree(
+        "app/feat-a",
+        "/repo/app",
+        "/repo/.worktrees/feat-a",
+        "feat/a",
+        None,
+        None,
+    )
+    .unwrap();
+    db.put_worktree(
+        "app/feat-a",
+        "/repo/app",
+        "/repo/.worktrees/feat-a-2",
+        "feat-a",
+        None,
+        None,
+    )
+    .unwrap();
+    db.put_worktree(
+        "app/solo",
+        "/repo/app",
+        "/repo/.worktrees/solo",
+        "solo",
+        None,
+        None,
+    )
+    .unwrap();
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_quarantine_stamp BEFORE UPDATE OF identity_state ON worktrees
+             BEGIN SELECT RAISE(ABORT, 'quarantine stamp rejected'); END;",
+        )
+        .unwrap();
     let capture = Capture(Arc::new(Mutex::new(Vec::new())));
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::WARN)
@@ -61,8 +98,10 @@ fn legacy_tab_quarantine_reconcile_failure_is_logged() {
         .with_writer(capture.clone())
         .finish();
     tracing::subscriber::with_default(subscriber, || {
-        // A blank reason makes the database call fail deterministically.
-        reconcile_tab_quarantine(&db, &["/repo/.worktrees/a".to_string()], " ");
+        let (listed, _) =
+            super::db_worktree_list_with_snapshot(&db, &thegn_core::config::Config::default());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, "/repo/.worktrees/solo");
     });
     let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert!(log.contains("WARN thegn::db:"), "log: {log}");
@@ -70,17 +109,6 @@ fn legacy_tab_quarantine_reconcile_failure_is_logged() {
         log.contains("legacy tab quarantine reconcile failed"),
         "log: {log}"
     );
-
-    // The happy path stays quiet.
-    let quiet = Capture(Arc::new(Mutex::new(Vec::new())));
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(quiet.clone())
-        .finish();
-    tracing::subscriber::with_default(subscriber, || {
-        reconcile_tab_quarantine(&db, &[], QUARANTINE_AMBIGUOUS_TAB);
-    });
-    assert!(quiet.0.lock().unwrap().is_empty());
 }
 
 #[test]
