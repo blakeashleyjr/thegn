@@ -9,9 +9,9 @@ and every wait condition SHALL work off that one answer. A session that was live
 ends before the condition is met SHALL answer `exited` with its exit code, never not-found or a
 conflict.
 
-#### Scenario: A session ends while the wait is being resolved
+#### Scenario: A session exits before the wait condition resolves
 
-- **WHEN** a session is live when a wait looks it up and it exits before the wait reads it again
+- **WHEN** a session is live when a wait looks it up and exits before the requested condition resolves
 - **THEN** the wait answers `exited` with the session's exit code for every condition
 
 ### Requirement: merge.list reads only registered repositories
@@ -42,9 +42,15 @@ admission of a client that disconnected without releasing it.
 `worktrees.create` SHALL treat the registry write as part of the create. If registering the new
 worktree fails, the daemon SHALL roll the worktree back and report the failure, naming the path; it
 SHALL NOT report success, or fail a later step, for a worktree that exists on disk but not in the
-registry.
+registry. If rollback also fails, the caller-visible error SHALL say rollback failed and identify
+the path that may still contain the checkout, without exposing raw database diagnostics.
 
 #### Scenario: The registry write fails
 
 - **WHEN** the worktree is added on disk but its registry row cannot be written
 - **THEN** the create fails with an error naming the registration and the worktree is removed
+
+#### Scenario: Registration fails and rollback leaves the checkout
+
+- **WHEN** the worktree registry write fails and rollback cannot remove the checkout
+- **THEN** the create fails with a safe recovery summary naming the path that may remain

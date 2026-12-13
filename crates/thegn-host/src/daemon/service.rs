@@ -169,6 +169,40 @@ pub(crate) struct CiLogFlight {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CiLogFlightBusy;
 
+#[derive(Debug)]
+struct WorktreeCreateRegistrationFailure {
+    path: String,
+    rollback_failed: bool,
+}
+
+impl std::fmt::Display for WorktreeCreateRegistrationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.rollback_failed {
+            write!(
+                f,
+                "worktrees.create registration failed; rollback failed; checkout may remain at {}",
+                self.path
+            )
+        } else {
+            write!(
+                f,
+                "worktrees.create could not register the worktree; rollback completed for {}",
+                self.path
+            )
+        }
+    }
+}
+
+impl std::error::Error for WorktreeCreateRegistrationFailure {}
+
+fn worktree_create_control_error(error: anyhow::Error) -> ControlError {
+    if let Some(failure) = error.downcast_ref::<WorktreeCreateRegistrationFailure>() {
+        ControlError::FailedPrecondition(failure.to_string())
+    } else {
+        ControlError::Internal(error)
+    }
+}
+
 impl CiLogFlights {
     pub(crate) const fn new() -> Self {
         Self {
@@ -413,17 +447,27 @@ impl DaemonService {
         Ok((true, Some(root), roster))
     }
 
-    /// Drop the shared-layout authority (snapshot and owner rows) of every
-    /// session that has left the live table. Run on each layout call, so the
-    /// maps never hold more than the live sessions plus the one being
-    /// addressed: a client that disconnects without releasing, or a session
-    /// that simply ends, no longer leaves rows behind for the daemon's lifetime.
-    /// `addressed` is spared so a call about a session that just ended still
-    /// gets the binding's own "expired" answer rather than a bare refusal.
-    async fn sweep_ended_layouts(&self, addressed: &str) {
-        let live: std::collections::HashSet<String> =
-            self.sessions.lock().await.keys().cloned().collect();
-        let keep = |session: &str| session == addressed || live.contains(session);
+    /// Drop shared-layout authority for every session that has left the live
+    /// table. Keep the session-table lock through both map sweeps so a new
+    /// session cannot be admitted between the membership snapshot and retain.
+    /// Return true when this call addressed an ended session that had layout
+    /// state, allowing its caller to return the binding's expired response.
+    async fn sweep_ended_layouts(&self, addressed: &str) -> bool {
+        let sessions = self.sessions.lock().await;
+        let addressed_live = sessions.contains_key(addressed);
+        let addressed_had_state = !addressed_live
+            && (self
+                .shared_layouts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(addressed)
+                || self
+                    .layout_owners
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .keys()
+                    .any(|(session, _)| session == addressed));
+        let keep = |session: &str| sessions.contains_key(session);
         self.shared_layouts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -432,6 +476,7 @@ impl DaemonService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(session, _), _| keep(session));
+        addressed_had_state
     }
 
     fn layout_admitted(&self, ctx: &thegn_svc::control::auth::AuthCtx, session: &str) -> bool {
@@ -468,7 +513,9 @@ impl DaemonService {
         session: &str,
     ) -> ControlResult<()> {
         ctx.require(thegn_core::control::Scope::Write)?;
-        self.sweep_ended_layouts(session).await;
+        if self.sweep_ended_layouts(session).await {
+            return Err(Self::layout_error(LayoutError::Expired));
+        }
         let (live, _, _) = self.live_layout_context(session).await?;
         if !live {
             return Err(Self::not_found(session));
@@ -514,7 +561,9 @@ impl DaemonService {
         session: &str,
     ) -> ControlResult<LayoutSnapshot> {
         ctx.require(thegn_core::control::Scope::Read)?;
-        self.sweep_ended_layouts(session).await;
+        if self.sweep_ended_layouts(session).await {
+            return Err(Self::layout_error(LayoutError::Expired));
+        }
         if !self.layout_admitted(ctx, session) {
             return Err(Self::layout_owner_error());
         }
@@ -565,7 +614,9 @@ impl DaemonService {
         update: LayoutUpdate,
     ) -> ControlResult<LayoutSnapshot> {
         ctx.require(thegn_core::control::Scope::Write)?;
-        self.sweep_ended_layouts(&update.session_id).await;
+        if self.sweep_ended_layouts(&update.session_id).await {
+            return Err(Self::layout_error(LayoutError::Expired));
+        }
         if !self.layout_admitted(ctx, &update.session_id) {
             return Err(Self::layout_owner_error());
         }
@@ -1553,6 +1604,38 @@ impl DaemonService {
                 .await
                 .get(session, now_ms())
                 .and_then(|t| t.exit_code),
+        }
+    }
+
+    /// Wait for the exit frame after a live actor rejects or drops a request.
+    /// The actor publishes this only after inserting its tombstone, so a
+    /// mailbox handoff cannot resolve with a missing exit code.
+    async fn exited_after_live_feed(
+        &self,
+        rx: &mut broadcast::Receiver<Arc<EventFrame>>,
+        session: &str,
+    ) -> WaitOutcome {
+        loop {
+            match rx.recv().await {
+                Ok(frame) => {
+                    if let EventFrame::SessionExit {
+                        session: exited,
+                        code,
+                    } = &*frame
+                        && exited == session
+                    {
+                        return WaitOutcome {
+                            matched: true,
+                            condition: "exited".into(),
+                            exit_code: *code,
+                        };
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => {
+                    return self.exited_after_live(session).await;
+                }
+            }
         }
     }
 
@@ -3525,6 +3608,31 @@ impl ControlApi for DaemonService {
                 }
             };
 
+            // The actor inserts its tombstone before broadcasting SessionExit.
+            // If this request subscribed just after that broadcast but looked
+            // up the still-present live entry before teardown removed it, the
+            // feed cannot deliver the frame retroactively. Recheck only the
+            // tombstone (never the session table) to close that handoff.
+            if let Some(t) = self.tombstone(session).await {
+                if let WaitCondition::OutputMatches { regex } = &cond {
+                    let re = thegn_core::output_match::compile_wait_regex(regex)
+                        .map_err(|e| ControlError::Conflict(e.to_string()))?;
+                    if thegn_core::output_match::first_match_line(
+                        &re,
+                        t.history_tail.iter().map(String::as_str),
+                    )
+                    .is_some()
+                    {
+                        return Ok(WaitOutcome {
+                            matched: true,
+                            condition: "output_matches".into(),
+                            exit_code: t.exit_code,
+                        });
+                    }
+                }
+                return Ok(Self::exited_outcome(&t));
+            }
+
             match cond {
                 // Event-driven, never polled: block on the feed until the
                 // target session exits. The session was live at the lookup and
@@ -3617,9 +3725,10 @@ impl ControlApi for DaemonService {
                         .await;
                     drop(tx);
                     if sent.is_err() {
-                        // The actor left after the lookup: it buried its
-                        // tombstone first, so the outcome is knowable.
-                        return Ok(self.exited_after_live(session).await);
+                        // If the tombstone is not visible yet, wait for the
+                        // actor's exit frame; publication follows the tombstone.
+                        let feed = self.exited_after_live_feed(&mut rx, session);
+                        return Ok(with_timeout(feed, timeout_ms, "output_matches").await);
                     }
 
                     // The actor checks the retained scrollback on receipt, so a
@@ -3638,7 +3747,7 @@ impl ControlApi for DaemonService {
                             // observable, so the outcome is knowable here — and
                             // a supervisor that waited on a line it never got
                             // still has to tell a clean finish from a crash.
-                            Err(_) => self.exited_after_live(session).await,
+                            Err(_) => self.exited_after_live_feed(&mut rx, session).await,
                         }
                     };
                     Ok(with_timeout(feed, timeout_ms, "output_matches").await)
@@ -3837,7 +3946,7 @@ impl ControlApi for DaemonService {
                     return Ok(Vec::new());
                 };
                 let db = thegn_core::db::Db::open()?;
-                crate::merge_ops::rows_for_repo(&db, &root)
+                crate::merge_driver::rows_for_registered_repo(&db, &root)
             })
             .await
             .map_err(|e| ControlError::Internal(anyhow::anyhow!("merge task join: {e}")))?
@@ -5312,15 +5421,15 @@ impl ControlApi for DaemonService {
                             }
                         })
                 };
-                if let Err(e) = registered {
-                    let message = crate::worktree_lifecycle::create_failure_with_rollback(
-                        format!("registering {wt_w} failed: {e}"),
-                        cfg,
-                        root,
-                        path,
-                        branch,
-                    );
-                    anyhow::bail!("worktrees.create: {message}");
+                if registered.is_err() {
+                    let rollback_failed = crate::worktree_lifecycle::rollback_remove(
+                        cfg, root, path, branch,
+                    )
+                    .is_err();
+                    return Err(anyhow::Error::new(WorktreeCreateRegistrationFailure {
+                        path: wt_w,
+                        rollback_failed,
+                    }));
                 }
                 if background_post_create
                     && let Err(e) = crate::worktree_lifecycle::spawn_event(
@@ -5340,7 +5449,7 @@ impl ControlApi for DaemonService {
             })
             .await
             .map_err(join)?
-            .map_err(ControlError::Internal)?;
+            .map_err(worktree_create_control_error)?;
             if let Some(env_name) = req.env_name.as_deref() {
                 let path = wt_str.clone();
                 let env_name = env_name.to_string();
@@ -7195,6 +7304,14 @@ mod tests {
         let _state = crate::testenv::IsolatedState::new();
         let (_dir, root) = claimed_queue_repo(false);
         let root_s = root.to_string_lossy().to_string();
+        let nested = root.join("unregistered-queue-row");
+        std::fs::create_dir(&nested).unwrap();
+        let nested_s = nested.to_string_lossy().into_owned();
+        use thegn_core::store::WorktreeAuxStore;
+        thegn_core::db::Db::open()
+            .unwrap()
+            .enqueue_merge(&nested_s, "orphan", "main")
+            .unwrap();
 
         let (unregistered, _rx) = service(0);
         assert!(
@@ -7204,7 +7321,7 @@ mod tests {
 
         let registered = service_with_registered(&root, &root).await;
         let rows = registered.merge_list(&root_s).await.unwrap();
-        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows.len(), 1, "unregistered queue paths are ignored: {rows:?}");
         assert_eq!(rows[0].worktree, root_s);
     }
 
@@ -7914,6 +8031,14 @@ mod tests {
         let db_path = state.path().join("daemon.db");
         let (mut svc, _rx) = service(0);
         svc.db = Arc::new(Mutex::new(Db::open_at(&db_path).unwrap()));
+        let expected_path = thegn_core::worktree::allocate_worktree_path(
+            repo.path(),
+            "registration-fails",
+            &thegn_core::config::Config::default(),
+        )
+        .unwrap()
+        .display()
+        .to_string();
         rusqlite::Connection::open(&db_path)
             .unwrap()
             .execute_batch(
@@ -7930,10 +8055,18 @@ mod tests {
             })
             .await;
         match &result {
-            Err(ControlError::Internal(e)) => assert!(
-                e.to_string().contains("registering"),
-                "the failure names the registration: {e}"
-            ),
+            Err(ControlError::FailedPrecondition(message)) => {
+                assert!(message.contains("could not register"), "{message}");
+                assert!(message.contains("rollback completed"), "{message}");
+                assert!(
+                    message.contains(&expected_path),
+                    "the caller can locate the checkout: {message}"
+                );
+                assert!(
+                    !message.contains("registry write refused"),
+                    "database details stay private: {message}"
+                );
+            }
             other => panic!("an unregistered worktree must not be reported created: {other:?}"),
         }
         let listed = git(&["worktree", "list", "--porcelain"]);
@@ -7942,6 +8075,21 @@ mod tests {
             1,
             "the created worktree is rolled back: {listed}"
         );
+
+        let rollback_failure = worktree_create_control_error(anyhow::Error::new(
+            WorktreeCreateRegistrationFailure {
+                path: "/safe/recovery/path".into(),
+                rollback_failed: true,
+            },
+        ));
+        match rollback_failure {
+            ControlError::FailedPrecondition(message) => {
+                assert!(message.contains("rollback failed"), "{message}");
+                assert!(message.contains("/safe/recovery/path"), "{message}");
+                assert!(message.contains("may remain"), "{message}");
+            }
+            other => panic!("rollback failure must reach the caller safely: {other:?}"),
+        }
     }
 
     #[test]
@@ -9861,6 +10009,81 @@ mod tests {
         }
     }
 
+    /// The actor's exit frame can precede removal from the live table. A
+    /// waiter that subscribes in that interval has already missed the frame,
+    /// but the tombstone written before the broadcast makes the result
+    /// available from the one live lookup's follow-up check.
+    #[tokio::test]
+    async fn wait_after_exit_broadcast_before_live_removal_keeps_the_exit_code() {
+        let (svc, _rx) = service(0);
+        let (msg_tx, _msg_rx) = mpsc::channel(1);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), shutdown_test_entry(msg_tx));
+        svc.tombs.lock().await.insert(
+            "s1".into(),
+            super::super::tombstone::tests::tomb("s1", Some(17)),
+            now_ms(),
+        );
+        svc.emit(EventFrame::SessionExit {
+            session: "s1".into(),
+            code: Some(17),
+        });
+
+        let out = svc
+            .wait("s1", WaitCondition::Exited, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(out.condition, "exited");
+        assert_eq!(out.exit_code, Some(17));
+    }
+
+    /// Teardown closes and drains the actor mailbox only after the tombstone
+    /// is written. Even while the live entry is still visible, a rejected
+    /// output-watch request therefore resolves with the known child status.
+    #[tokio::test]
+    async fn output_wait_after_mailbox_close_keeps_the_tombstone_exit_code() {
+        let (svc, _rx) = service(0);
+        let svc = Arc::new(svc);
+        let (msg_tx, msg_rx) = mpsc::channel(1);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), shutdown_test_entry(msg_tx));
+        drop(msg_rx);
+
+        let waiter = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move {
+                svc.wait(
+                    "s1",
+                    WaitCondition::OutputMatches {
+                        regex: "never-seen".into(),
+                    },
+                    Some(5_000),
+                )
+                .await
+            }
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        svc.tombs.lock().await.insert(
+            "s1".into(),
+            super::super::tombstone::tests::tomb("s1", Some(23)),
+            now_ms(),
+        );
+        svc.emit(EventFrame::SessionExit {
+            session: "s1".into(),
+            code: Some(23),
+        });
+
+        let out = waiter.await.unwrap().unwrap();
+        assert_eq!(out.condition, "exited");
+        assert_eq!(out.exit_code, Some(23));
+    }
+
     /// Shared-layout authority does not outlive its session (THE-3426): once a
     /// session leaves the live table, the next layout call drops its snapshot
     /// and every owner row — including one left by a client that disconnected
@@ -9898,6 +10121,27 @@ mod tests {
         // The session ends; its client never releases.
         svc.sessions.lock().await.remove("ended");
 
+        let ended_read = svc.shared_layout_read(&ctx, "ended").await;
+        assert!(
+            matches!(
+                &ended_read,
+                Err(ControlError::FailedPrecondition(message)) if message.contains("expired")
+            ),
+            "an ended binding keeps its expired response: {ended_read:?}"
+        );
+        assert!(
+            !svc.shared_layouts.lock().unwrap().contains_key("ended"),
+            "the expired response does not retain the snapshot"
+        );
+        assert!(
+            svc.layout_owners
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|(session, _)| session != "ended"),
+            "the expired response does not retain authority"
+        );
+
         svc.admit_layout(&ctx, "client-b", "alive")
             .await
             .expect("admit on the live session");
@@ -9912,6 +10156,74 @@ mod tests {
             !svc.shared_layouts.lock().unwrap().contains_key("ended"),
             "an ended session's snapshot is dropped"
         );
+    }
+
+    /// Hold the first layout map after the sweep has started. A registration
+    /// racing that sweep must wait for the session-membership lock and then
+    /// install fresh authority after cleanup, rather than being removed using
+    /// the sweep's stale live-session snapshot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn layout_sweep_serializes_with_concurrent_session_registration() {
+        let (svc, _rx) = service(0);
+        let svc = Arc::new(svc);
+        let layouts = Arc::clone(&svc.shared_layouts);
+        let (locked_tx, locked_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let lock_task = tokio::task::spawn_blocking(move || {
+            let _guard = layouts.lock().unwrap();
+            locked_tx.send(()).expect("report layout-map lock acquired");
+            release_rx.recv().expect("release layout-map lock");
+        });
+        locked_rx.await.expect("layout-map lock is held");
+
+        let sweep_svc = Arc::clone(&svc);
+        let sweep = tokio::spawn(async move { sweep_svc.sweep_ended_layouts("ended").await });
+        tokio::task::yield_now().await;
+
+        let registration_svc = Arc::clone(&svc);
+        let (started_tx, started_rx) = oneshot::channel();
+        let registration = tokio::spawn(async move {
+            started_tx.send(()).expect("report registration start");
+            let (msg_tx, _msg_rx) = mpsc::channel(1);
+            registration_svc
+                .sessions
+                .lock()
+                .await
+                .insert("fresh".into(), shutdown_test_entry(msg_tx));
+            registration_svc
+                .layout_owners
+                .lock()
+                .unwrap()
+                .insert(("fresh".into(), "client".into()), "pair".into());
+            registration_svc.shared_layouts.lock().unwrap().insert(
+                "fresh".into(),
+                LayoutSnapshot {
+                    binding: thegn_core::shared_layout::LayoutBinding {
+                        session_id: "fresh".into(),
+                        workspace: "/w".into(),
+                        owner: "pair".into(),
+                        epoch: "d0".into(),
+                    },
+                    sequence: 0,
+                    panes: vec!["fresh".into()],
+                },
+            );
+        });
+        started_rx.await.expect("registration task started");
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        release_tx.send(()).expect("release layout-map lock");
+        lock_task.await.expect("layout-map lock task completes");
+        sweep.await.expect("sweep completes");
+        registration.await.expect("registration completes");
+
+        assert!(svc.sessions.lock().await.contains_key("fresh"));
+        assert!(svc.layout_owners.lock().unwrap().contains_key(&(
+            "fresh".into(),
+            "client".into()
+        )));
+        assert!(svc.shared_layouts.lock().unwrap().contains_key("fresh"));
     }
 
     /// A session that exits while a wait is being resolved still answers

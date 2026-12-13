@@ -579,20 +579,18 @@ impl SessionActor {
             self.record_truncated = Some(reason.to_string());
         }
 
-        self.drain_mailbox_after_exit(&mut msg_rx);
-
-        // Bury the corpse BEFORE anything observable. The ordering is the whole
-        // fix for a real, reproduced bug: a `wait` woken by the exit event
-        // re-queries the session table, and if the entry has already been
-        // removed it gets `NotFound` and the run's exit code — and its entire
-        // output — are lost. Inserting the tombstone first means the id is
-        // never absent from *both* maps, so no observer can look between them
-        // and see nothing. This is closed by construction, not by timing.
+        // Bury the corpse before closing the mailbox or publishing the exit.
+        // A rejected or drained WatchOutput request must be able to recover
+        // this code, and a waiter that subscribes after the exit frame but
+        // before the live-table removal must be able to observe that the
+        // session has already ended.
         let tomb = self.build_tombstone(exit_code);
         self.tombs
             .lock()
             .await
             .insert(self.meta.id.clone(), tomb, now_ms());
+
+        self.drain_mailbox_after_exit(&mut msg_rx);
 
         // Any waiter still holding a matcher will never be satisfied now; drop
         // the senders so their `wait` resolves as exited rather than hanging
