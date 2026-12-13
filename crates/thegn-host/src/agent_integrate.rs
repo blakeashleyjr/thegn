@@ -312,16 +312,12 @@ mod tests {
 
     #[expect(
         clippy::disallowed_methods,
-        reason = "test-only: runs the probe script on a temp dir, no event loop"
+        reason = "test-only: runs the platform probe on a temp dir, no event loop"
     )]
-    fn run_probe(path: &std::path::Path) -> i32 {
-        std::process::Command::new("/bin/sh")
-            .args(["-c", PROBE_SCRIPT, "sh"])
-            .arg(path)
-            .status()
-            .unwrap()
-            .code()
-            .unwrap()
+    fn run_probe(path: &std::path::Path) -> Option<i32> {
+        let mut command = crate::platform::gate_test_shell(PROBE_SCRIPT)?;
+        command.arg("sh").arg(path);
+        command.status().unwrap().code()
     }
 
     #[test]
@@ -332,14 +328,36 @@ mod tests {
         let file = dir.path().join("present");
         std::fs::write(&file, "x").unwrap();
         let link = dir.path().join("dangling");
-        std::os::unix::fs::symlink(dir.path().join("nowhere"), &link).unwrap();
+        let missing = dir.path().join("nowhere");
+        if !crate::platform::private_fs::symlink_for_test(
+            &missing.to_string_lossy(),
+            &link,
+        )
+        .unwrap()
+        {
+            return;
+        }
         let live = dir.path().join("live-link");
-        std::os::unix::fs::symlink(&file, &live).unwrap();
+        if !crate::platform::private_fs::symlink_for_test(&file.to_string_lossy(), &live).unwrap() {
+            return;
+        }
 
-        assert!(probe_outcome("p", run_probe(&file)).unwrap());
-        assert!(probe_outcome("p", run_probe(&live)).unwrap());
-        assert!(!probe_outcome("p", run_probe(&dir.path().join("missing"))).unwrap());
-        let err = probe_outcome("p", run_probe(&link)).unwrap_err();
+        let Some(present) = run_probe(&file) else {
+            return;
+        };
+        let Some(link_present) = run_probe(&live) else {
+            return;
+        };
+        let Some(absent) = run_probe(&dir.path().join("missing")) else {
+            return;
+        };
+        let Some(dangling) = run_probe(&link) else {
+            return;
+        };
+        assert!(probe_outcome("p", present).unwrap());
+        assert!(probe_outcome("p", link_present).unwrap());
+        assert!(!probe_outcome("p", absent).unwrap());
+        let err = probe_outcome("p", dangling).unwrap_err();
         assert!(err.to_string().contains("dangling symlink"), "{err}");
     }
 

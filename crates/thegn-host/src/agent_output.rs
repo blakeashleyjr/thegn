@@ -91,10 +91,11 @@ fn cell() -> &'static Mutex<Registry> {
     })
 }
 
-/// Lock a registry, recovering from poison. `publish` rebuilds every field
-/// from the live session on each pass, so a panic under the lock leaves
-/// nothing worth refusing; refusing instead froze hints and live agents
-/// forever (THE-3301).
+/// Lock a registry, recovering from poison. `publish` refreshes the pane-to-
+/// worktree map in place and recomputes the published hints and agent sets
+/// from the live session, so a panic under the lock leaves no reason to refuse
+/// the registry; refusing instead froze hints and live agents forever
+/// (THE-3301).
 fn lock_registry(m: &Mutex<Registry>) -> MutexGuard<'_, Registry> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
