@@ -896,8 +896,9 @@ fn prune_stale_health(map: &mut HashMap<String, CiHealth>, keep: &str, now: i64)
 }
 
 /// Record a successful fetch: clear the note and the backoff.
-fn record_success(worktree: &str) {
+fn record_success(worktree: &str, now: i64) {
     if let Ok(mut map) = health().lock() {
+        prune_stale_health(&mut map, worktree, now);
         map.remove(worktree);
     }
 }
@@ -1189,7 +1190,7 @@ fn refresh_ci_cache_for(
                 if !crate::hydrate_schedule::generation_is_current(generation.as_ref()) {
                     return false;
                 }
-                record_success(&key);
+                record_success(&key, now);
                 // A CI round trip got through — online evidence for the app-wide holder.
                 if !crate::hydrate_schedule::generation_is_current(generation.as_ref()) {
                     return false;
@@ -1361,19 +1362,6 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
             .ok()
             .is_some_and(|memo| memo.complete(&run_key))
         {
-            continue;
-        }
-        if ingest_memo().lock().ok().is_some_and(|memo| {
-            memo.entries.iter().any(|(memo_key, entry)| {
-                memo_key.worktree == key
-                    && memo_key.run == run.id
-                    && memo_key.sha == run.sha
-                    && memo_key.started_at == run.started_at
-                    && memo_key.finished_at == run.finished_at
-                    && !entry.complete
-                    && now < entry.backoff_until
-            })
-        }) {
             continue;
         }
         if !call_budget.take() {
@@ -1564,6 +1552,7 @@ mod tests {
 
     struct FakeCi {
         log_failures: HashSet<String>,
+        job_log_failures: HashSet<String>,
         detail_failures: HashSet<String>,
         details: HashMap<String, thegn_svc::ci::CiRunDetail>,
         detail_calls: AtomicUsize,
@@ -1575,6 +1564,7 @@ mod tests {
         fn new(log_failures: &[&str]) -> Self {
             Self {
                 log_failures: log_failures.iter().map(|id| (*id).to_string()).collect(),
+                job_log_failures: HashSet::new(),
                 detail_failures: HashSet::new(),
                 details: HashMap::new(),
                 detail_calls: AtomicUsize::new(0),
@@ -1598,6 +1588,11 @@ mod tests {
 
         fn with_log_text(mut self, text: String) -> Self {
             self.log_text = text;
+            self
+        }
+
+        fn with_job_log_failures(mut self, job_ids: impl IntoIterator<Item = String>) -> Self {
+            self.job_log_failures = job_ids.into_iter().collect();
             self
         }
 
@@ -1649,7 +1644,7 @@ mod tests {
                 .lock()
                 .expect("log-call lock")
                 .push((run_id.to_string(), job_id.to_string()));
-            if self.log_failures.contains(run_id) {
+            if self.log_failures.contains(run_id) || self.job_log_failures.contains(job_id) {
                 Err(thegn_core::ci::CiError::Offline)
             } else {
                 Ok(thegn_core::ci::CiLog {
@@ -1837,6 +1832,46 @@ mod tests {
     }
 
     #[test]
+    fn failing_logs_do_not_starve_later_jobs_after_the_per_run_ceiling() {
+        use thegn_core::store::CacheStore;
+
+        let temp = private_tempdir();
+        let jobs = MAX_FAILED_JOB_LOG_FETCHES_PER_RUN + 1;
+        let failures = (0..MAX_FAILED_JOB_LOG_FETCHES_PER_RUN)
+            .map(|n| format!("job-{n}"))
+            .collect::<Vec<_>>();
+        let mut provider = FakeCi::new(&[])
+            .with_job_log_failures(failures)
+            .with_log_text("later job log\n".into());
+        let mut detail = ci_detail("starvation", "sha");
+        let template = detail.run.jobs[0].clone();
+        detail.run.jobs = (0..jobs)
+            .map(|n| thegn_core::ci::CiJob {
+                id: format!("job-{n}"),
+                ..template.clone()
+            })
+            .collect();
+        provider.details.insert("starvation".into(), detail);
+        let runs = [ci_run("starvation", "sha")];
+
+        ingest_test(&temp, &provider, &runs, MAX_LOG_INGEST_CALLS, 17_000);
+        ingest_test(&temp, &provider, &runs, MAX_LOG_INGEST_CALLS, 17_001);
+
+        let calls = provider.log_calls.lock().expect("log-call lock");
+        assert!(calls.iter().any(|(_, job)| job == "job-16"));
+        let db = thegn_core::db::Db::open_at(&temp.path().join("ci.db")).expect("temp DB");
+        assert!(
+            db.get_ci_log(
+                &thegn_core::remote::GitLoc::worktree_cache_key(temp.path()),
+                "starvation",
+                "job-16"
+            )
+            .expect("read later log")
+            .is_some()
+        );
+    }
+
+    #[test]
     fn health_entries_of_long_idle_keys_are_pruned() {
         let entry = |backoff_until| CiHealth {
             note: Some("boom".into()),
@@ -1858,6 +1893,20 @@ mod tests {
             ["backing-off", "failing-again", "recent"],
             "only an entry idle for hours is dropped; the failing key is kept"
         );
+    }
+
+    #[test]
+    fn successful_refresh_prunes_a_stale_failed_health_key() {
+        let suffix = std::process::id();
+        let stale = format!("stale-health-{suffix}");
+        let successful = format!("successful-health-{suffix}");
+        let failed_at = 100_000;
+        record_failure(&stale, "boom", failed_at, 5);
+        assert!(note_for(&stale).is_some());
+
+        record_success(&successful, failed_at + HEALTH_STALE_SECS + 1);
+
+        assert!(note_for(&stale).is_none());
     }
 
     #[test]
@@ -2962,7 +3011,7 @@ mod tests {
             Some("CI provider API rate limited — retrying in 60s")
         );
         // Success clears note + backoff.
-        record_success(&wt);
+        record_success(&wt, base + 1001);
         assert_eq!(note_for(&wt), None);
         assert!(!backoff_active(&wt, base + 1001));
     }

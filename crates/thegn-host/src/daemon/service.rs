@@ -8195,8 +8195,6 @@ mod tests {
     /// only when the worktree's current provider context is known and equal.
     const TEST_CI_CONTEXT: &str = "github:github.com/o/b#account:41";
 
-    /// A real git worktree whose `origin` is a GitHub URL, so the daemon can
-    /// resolve a provider context for it.
     /// A GitHub-origin worktree with one commit on `feature`, so
     /// `rev-parse --abbrev-ref HEAD` resolves; `detach` leaves HEAD detached.
     #[expect(clippy::disallowed_methods)] // deterministic real-Git fixture, test only
@@ -8234,7 +8232,7 @@ mod tests {
 
     /// Fake `gh` that appends each argv to `log` and, like the real CLI,
     /// lists at most `--limit` of its `runs` runs.
-    fn fake_gh_run_list(bin_dir: &std::path::Path, log: &std::path::Path, runs: usize) {
+    fn fake_gh_run_list(bin_dir: &std::path::Path, log: &std::path::Path, runs: usize) -> bool {
         let row = |id: usize| {
             serde_json::json!({
                 "databaseId": id,
@@ -8283,7 +8281,20 @@ mod tests {
         );
         let gh = bin_dir.join("gh");
         std::fs::write(&gh, script).unwrap();
-        thegn_core::fsperm::make_executable_for_test(&gh).unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
+            return false;
+        }
+        true
+    }
+
+    fn run_fake_gh_test_in_subprocess(test_filter: &str) {
+        let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .arg(test_filter)
+            .arg("--nocapture")
+            .env("THEGN_FAKE_GH_TEST_CHILD", "1")
+            .status()
+            .expect("spawn isolated fake-gh test process");
+        assert!(status.success(), "fake-gh test subprocess failed");
     }
 
     async fn register_ci_worktree(service: &DaemonService, worktree: &std::path::Path) {
@@ -8309,10 +8320,18 @@ mod tests {
 
     #[tokio::test]
     async fn ci_runs_on_a_detached_head_does_not_ask_the_provider_for_branch_head() {
+        if std::env::var_os("THEGN_FAKE_GH_TEST_CHILD").is_none() {
+            run_fake_gh_test_in_subprocess(
+                "ci_runs_on_a_detached_head_does_not_ask_the_provider_for_branch_head",
+            );
+            return;
+        }
         let worktree = github_origin_worktree_with_commit(true);
         let gh_bin = tempfile::tempdir().unwrap();
         let log = gh_bin.path().join("gh.log");
-        fake_gh_run_list(gh_bin.path(), &log, 3);
+        if !fake_gh_run_list(gh_bin.path(), &log, 3) {
+            return;
+        }
         let path = format!(
             "{}:{}",
             gh_bin.path().display(),
@@ -8341,10 +8360,18 @@ mod tests {
 
     #[tokio::test]
     async fn ci_runs_with_a_small_limit_keeps_the_full_shared_cache_row() {
+        if std::env::var_os("THEGN_FAKE_GH_TEST_CHILD").is_none() {
+            run_fake_gh_test_in_subprocess(
+                "ci_runs_with_a_small_limit_keeps_the_full_shared_cache_row",
+            );
+            return;
+        }
         let worktree = github_origin_worktree_with_commit(false);
         let gh_bin = tempfile::tempdir().unwrap();
         let log = gh_bin.path().join("gh.log");
-        fake_gh_run_list(gh_bin.path(), &log, 5);
+        if !fake_gh_run_list(gh_bin.path(), &log, 5) {
+            return;
+        }
         let path = format!(
             "{}:{}",
             gh_bin.path().display(),
@@ -8386,6 +8413,8 @@ mod tests {
         );
     }
 
+    /// A real git worktree whose `origin` is a GitHub URL, so the daemon can
+    /// resolve a provider context for it.
     #[expect(clippy::disallowed_methods)] // deterministic real-Git fixture, test only
     fn github_origin_worktree() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

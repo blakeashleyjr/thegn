@@ -574,8 +574,9 @@ fn consider_candidate_with_forge(
         return;
     }
 
-    let dispatch = crate::agent_run::agent_floor_gate(
+    let dispatch = crate::agent_run::agent_floor_gate_with_db(
         full,
+        db,
         worktree,
         pq.agent_sandbox,
         pq.agent_isolation_floor,
@@ -999,53 +1000,8 @@ fn queue_row_for_worktree(rows: Vec<thegn_core::db::PrQueueRow>, worktree: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pr_authorship::tests::Fixture;
     use std::sync::atomic::Ordering;
-
-    /// The shared PR fixture plus a private state root. The agent dispatch
-    /// gate reads the worktree isolation pin through `Db::open()`, the default
-    /// state DB under `XDG_STATE_HOME`; with one process-wide root every
-    /// fixture shared that database (and its first-open bootstrap, which raced
-    /// before the bootstrap lease covered openers without a migration policy).
-    /// Each fixture owns its state root for its lifetime instead.
-    struct Fixture {
-        inner: crate::pr_authorship::tests::Fixture,
-        // Declared last so it drops after the fixture's databases.
-        _state: crate::testenv::IsolatedState,
-    }
-
-    impl Fixture {
-        fn new() -> Self {
-            let state = crate::testenv::IsolatedState::new();
-            Self {
-                inner: crate::pr_authorship::tests::Fixture::new(),
-                _state: state,
-            }
-        }
-    }
-
-    impl std::ops::Deref for Fixture {
-        type Target = crate::pr_authorship::tests::Fixture;
-
-        fn deref(&self) -> &Self::Target {
-            &self.inner
-        }
-    }
-
-    #[test]
-    fn fixture_owns_a_private_default_state_database() {
-        let first = {
-            let _fixture = Fixture::new();
-            thegn_core::util::xdg_state_home()
-        };
-        let second = {
-            let _fixture = Fixture::new();
-            thegn_core::util::xdg_state_home()
-        };
-        assert_ne!(
-            first, second,
-            "each fixture needs its own default state DB; a shared one races on first open"
-        );
-    }
 
     #[test]
     fn admitted_head_check_accepts_the_admitted_head_and_refuses_a_moved_or_unreadable_one() {
@@ -1374,6 +1330,34 @@ mod tests {
                 .as_deref()
                 .is_some_and(|detail| detail.starts_with("CI autofix finished"))
         );
+    }
+
+    #[test]
+    fn dispatch_gate_reads_the_fixture_worktree_isolation_pin() {
+        let fixture = Fixture::new();
+        let db = thegn_core::db::Db::open_at(&fixture.dir.path().join("ci.db")).unwrap();
+        let worktree = fixture.dir.path().join("not-created").display().to_string();
+        db.set_worktree_sandbox_profile(
+            &worktree,
+            Some(thegn_core::config::SandboxProfile::Sealed),
+        )
+        .unwrap();
+        let mut full = Config::default();
+        full.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+
+        let dispatch = crate::agent_run::agent_floor_gate_with_db(
+            &full,
+            &db,
+            &worktree,
+            false,
+            thegn_core::config::IsolationFloor::Off,
+            thegn_core::config::OnFloorMiss::Degrade,
+        );
+        assert!(matches!(
+            dispatch,
+            crate::agent_run::AgentDispatch::InfraHold(reason)
+                if reason.contains("sealed worktree")
+        ));
     }
 
     #[test]

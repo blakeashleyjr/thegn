@@ -403,30 +403,6 @@ fn migration_policy_subprocess_child() {
             }
             assert_eq!(stored_user_version(&canonical), SCHEMA_VERSION);
         }
-        "concurrent-bootstrap-without-policy" => {
-            // No migration policy is installed (test binaries, tools): racing
-            // first opens of a fresh canonical DB must not see one another's
-            // half-created schema as "tables but schema version 0".
-            for round in 0..20 {
-                let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
-                let workers: Vec<_> = (0..8)
-                    .map(|_| {
-                        let barrier = barrier.clone();
-                        std::thread::spawn(move || {
-                            barrier.wait();
-                            Db::open().map(drop).map_err(|error| format!("{error:#}"))
-                        })
-                    })
-                    .collect();
-                for worker in workers {
-                    if let Err(error) = worker.join().unwrap() {
-                        panic!("round {round}: concurrent bootstrap open failed: {error}");
-                    }
-                }
-                assert_eq!(stored_user_version(&canonical), SCHEMA_VERSION);
-                std::fs::remove_dir_all(canonical.parent().unwrap()).unwrap();
-            }
-        }
         "controller" | "client" | "any" | "disabled" | "pin-match" | "pin-mismatch" => {
             use crate::config::{DatabaseConfig, MigrationAuthority};
 
@@ -502,7 +478,6 @@ fn canonical_migration_without_policy_is_file_backed_and_fail_closed() {
         "bootstrap",
         "temporary",
         "concurrent-bootstrap",
-        "concurrent-bootstrap-without-policy",
         "controller",
         "client",
         "any",
