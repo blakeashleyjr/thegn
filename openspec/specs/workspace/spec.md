@@ -472,9 +472,17 @@ sandbox binding, and branch-tip stability.
 
 - **WHEN** `--target` names a remote-tracking branch such as `origin/main` and
   a linked worktree is on the local branch that tracks it as upstream or has
-  the same name (`main`)
+  the branch suffix after the configured remote name (`main`, including when
+  the remote name contains `/`)
 - **THEN** the worktree is kept as the target branch, even with `--cherry`
-  and a tip equal to the target
+  and a tip equal to the target, and this protection is checked again before
+  apply removes any planned candidate
+
+#### Scenario: Local upstream does not protect a lane from remote-target rules
+
+- **WHEN** `--target` names a local branch and a merged lane tracks that local
+  branch as its upstream
+- **THEN** the lane is not kept solely because of that upstream configuration
 
 ### Requirement: Worktree pruning recognizes contained trees and missing rows
 
