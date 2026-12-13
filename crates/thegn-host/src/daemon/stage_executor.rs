@@ -677,13 +677,18 @@ fn scope_setup_failure(
         .iter()
         .position(|word| word == "systemd-run")
         .is_some_and(|index| argv[index..].iter().any(|word| word == "--scope"));
+    // systemd-run prints its bring-up diagnostic before the payload starts,
+    // so a failed scope leaves it at the head of the output (stdout is empty,
+    // stderr follows). The same line later in the output is the payload's
+    // own (e.g. a D-Bus client test failing in the sandbox): a code failure.
+    let head = text.trim_start();
     let diagnostic = [
         "Failed to connect to bus:",
         "Failed to start transient scope unit:",
         "Failed to start scope:",
     ]
     .iter()
-    .any(|needle| text.contains(needle));
+    .any(|needle| head.starts_with(needle));
     (wrapper && diagnostic).then(|| format!("systemd scope could not start validation: {text}"))
 }
 
@@ -1348,6 +1353,26 @@ mod tests {
                 "Failed to connect to bus: No medium found",
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn a_payload_printing_a_bus_diagnostic_is_a_code_failure() {
+        // THE-3428: a worker's own test printing the systemd line anywhere in
+        // its output was retried as an environment error.
+        use crate::platform::bounded_validation::ValidationEnd;
+        let argv = ["systemd-run", "--scope", "--", "cargo", "test"].map(str::to_owned);
+        let text = "running 1 test\ntest dbus_client ... FAILED\n\
+                    Failed to connect to bus: No such file or directory\n";
+        assert!(scope_setup_failure(&argv, &ValidationEnd::Exited(Some(101)), text).is_none());
+        // Leading whitespace before systemd-run's own line is still bring-up.
+        assert!(
+            scope_setup_failure(
+                &argv,
+                &ValidationEnd::Exited(Some(1)),
+                "\nFailed to start transient scope unit: Access denied\n",
+            )
+            .is_some()
         );
     }
 

@@ -629,6 +629,50 @@ pub(crate) fn escalation_key(row: i64, head_sha: &str, token: &str) -> String {
     format!("escalation:{row}@{head7}:{token}")
 }
 
+/// The approval an escalation raises, checked before anything is recorded.
+/// `Err` (with the reason) when it would be rejected, e.g. the lane head
+/// could not be read so there is no commit to approve.
+fn escalation_approval(
+    issue_id: &str,
+    lane_stage: &str,
+    worktree: &str,
+    head_sha: &str,
+    why: &EscalationReason,
+) -> Result<ApprovalRequest, String> {
+    let (stage, commit_sha) = match why {
+        EscalationReason::AwaitingApproval { stage, commit_sha } => {
+            (stage.clone(), commit_sha.clone())
+        }
+        _ => (lane_stage.to_string(), head_sha.trim().to_string()),
+    };
+    if commit_sha.is_empty() {
+        return Err("the lane head could not be read".into());
+    }
+    let request = ApprovalRequest {
+        issue_id: issue_id.to_string(),
+        stage,
+        commit_sha,
+        worktree: Some(worktree.to_string()),
+        reason: Some(bound_reason(&why.explain())),
+    };
+    thegn_core::approval_request::validate_request(&request)?;
+    Ok(request)
+}
+
+/// The attention text of an escalation; says when no approval was raised.
+fn escalation_message(
+    issue_id: &str,
+    stage: &str,
+    token: &str,
+    skipped: Option<&String>,
+) -> String {
+    let mut text = format!("Pipeline lane needs you: {issue_id} stage {stage} ({token})");
+    if let Some(why) = skipped {
+        text.push_str(&format!("; no approval raised: {why}"));
+    }
+    bound_reason(&text)
+}
+
 /// Handle any other `Escalate`.
 #[allow(dead_code, reason = "called by the b155 lane 2 executor")]
 pub(crate) async fn on_escalate(
@@ -646,10 +690,13 @@ pub(crate) async fn on_escalate(
     }
     let token = why.token();
     let key = escalation_key(ctx.row, &ctx.head_sha, token);
-    let message = bound_reason(&format!(
-        "Pipeline lane needs you: {} stage {} ({token})",
-        ctx.issue_id, ctx.stage
-    ));
+    // Build and check the approval before the dedupe notification is
+    // recorded: once the key is written no later pass on this head retries,
+    // so an approval that cannot be raised (the lane head was unreadable)
+    // must be said in the notification instead of only logged.
+    let approval =
+        escalation_approval(&ctx.issue_id, &ctx.stage, &ctx.worktree, &ctx.head_sha, why);
+    let message = escalation_message(&ctx.issue_id, &ctx.stage, token, approval.as_ref().err());
     let worktree = ctx.worktree.clone();
     let notification_open_db = Arc::clone(open_db);
     let fresh = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -665,26 +712,19 @@ pub(crate) async fn on_escalate(
     };
     super::lead_caps::feed::notification(&svc.events, id);
 
-    let (stage, commit_sha) = match why {
-        EscalationReason::AwaitingApproval { stage, commit_sha } => {
-            (stage.clone(), commit_sha.clone())
+    let stage = match &approval {
+        Ok(request) => {
+            let stage = request.stage.clone();
+            if let Err(error) = super::lead_caps::approvals::raise(svc, request.clone()).await {
+                tracing::warn!(target: "thegn::pipeline", row = ctx.row, %error, "escalation approval not raised");
+            }
+            stage
         }
-        _ => (ctx.stage.clone(), ctx.head_sha.clone()),
+        Err(error) => {
+            tracing::warn!(target: "thegn::pipeline", row = ctx.row, %error, "escalation approval skipped");
+            ctx.stage.clone()
+        }
     };
-    let raised = super::lead_caps::approvals::raise(
-        svc,
-        ApprovalRequest {
-            issue_id: ctx.issue_id.clone(),
-            stage: stage.clone(),
-            commit_sha,
-            worktree: Some(ctx.worktree.clone()),
-            reason: Some(bound_reason(&why.explain())),
-        },
-    )
-    .await;
-    if let Err(error) = raised {
-        tracing::warn!(target: "thegn::pipeline", row = ctx.row, %error, "escalation approval not raised");
-    }
 
     if cfg.lead.is_some() {
         let (cfg, row, issue) = (Arc::clone(cfg), ctx.row, ctx.issue_id.clone());
@@ -805,6 +845,29 @@ mod tests {
         assert!(!escalation_acts(OnBlocked::Park, true, &awaiting));
         assert!(!escalation_acts(OnBlocked::Park, false, &failed));
         assert!(!escalation_acts(OnBlocked::Abandon, false, &failed));
+    }
+
+    #[test]
+    fn escalation_with_an_unreadable_head_skips_the_approval_and_says_so() {
+        let failed = EscalationReason::StageMissing { name: "x".into() };
+        // THE-3428: an empty head used to reach `approvals::raise`, which
+        // rejected it after the dedupe notification was recorded.
+        let skipped = escalation_approval("THE-1", "plan", "/wt", "", &failed);
+        let why = skipped.as_ref().unwrap_err();
+        assert!(why.contains("head"), "{why}");
+        let text = escalation_message("THE-1", "plan", "stage-missing", Some(why));
+        assert!(text.contains("no approval raised"), "{text}");
+        // A readable head raises a valid request on the lane's stage.
+        let ok = escalation_approval("THE-1", "plan", "/wt", SHA, &failed).unwrap();
+        assert_eq!((ok.stage.as_str(), ok.commit_sha.as_str()), ("plan", SHA));
+        assert!(!escalation_message("THE-1", "plan", "stage-missing", None).contains("approval"));
+        // A gated advance uses its own commit, whatever the head read.
+        let awaiting = EscalationReason::AwaitingApproval {
+            stage: "review".into(),
+            commit_sha: SHA.into(),
+        };
+        let gated = escalation_approval("THE-1", "plan", "/wt", "", &awaiting).unwrap();
+        assert_eq!(gated.stage, "review");
     }
 
     #[test]

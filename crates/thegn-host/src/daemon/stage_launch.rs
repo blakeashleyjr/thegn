@@ -153,18 +153,12 @@ impl LaunchRegistry {
                 LaunchState::Refused(message) => LaunchAdmit::Refused(message.clone()),
             };
         }
+        // Every entry left is inside its TTL, so evicting one would forget a
+        // launch whose client may still retry it and be admitted as Fresh,
+        // opening a second worker. Refuse the new launch instead; it frees
+        // once the oldest entry ages out.
         if self.entries.len() >= MAX_TOMBSTONES {
-            let oldest = self
-                .entries
-                .iter()
-                .filter(|(_, entry)| !matches!(&entry.state, LaunchState::Opening))
-                .min_by_key(|(_, entry)| entry.at_ms)
-                .map(|(id, _)| id.clone());
-            if let Some(oldest) = oldest {
-                self.entries.remove(&oldest);
-            } else {
-                return LaunchAdmit::Refused("too many stage launches in flight".into());
-            }
+            return LaunchAdmit::Refused("too many recent stage launches; retry shortly".into());
         }
         self.entries.insert(
             id.to_string(),
