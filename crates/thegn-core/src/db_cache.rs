@@ -406,6 +406,7 @@ impl CacheStore for Db {
         else {
             return Ok(None);
         };
+        snapshot.diff.clear_malformed_hunk_anchors();
         if snapshot.worktree_key != worktree
             || snapshot.branch != branch
             || u64::try_from(pr_number).ok() != Some(snapshot.pr_number)
@@ -531,6 +532,64 @@ mod tests {
         assert_eq!(got.pr_number, snapshot.pr_number);
         assert_eq!(got.head_oid, snapshot.head_oid);
         assert!(got.fetched_at > 0);
+    }
+
+    #[test]
+    fn review_cache_clears_legacy_anchors_for_malformed_hunk_headers() {
+        use crate::forge::model::{DiffFile, DiffHunk, DiffLine, DiffLineKind};
+
+        let db = Db::open_memory().unwrap();
+        let snapshot = crate::review::PrReviewSnapshot {
+            worktree_key: "/wt/review".into(),
+            branch: "feature".into(),
+            pr_number: 27,
+            head_oid: "abc".into(),
+            diff: crate::forge::model::PrDiff {
+                files: vec![DiffFile {
+                    path: "src/lib.rs".into(),
+                    old_path: None,
+                    is_submodule: false,
+                    hunks: vec![
+                        DiffHunk {
+                            header: "@@ -10,1 +10,1 @@".into(),
+                            lines: vec![DiffLine {
+                                kind: DiffLineKind::Add,
+                                text: "valid".into(),
+                                new_lineno: Some(10),
+                                old_lineno: None,
+                            }],
+                        },
+                        DiffHunk {
+                            header: "@@ garbage @@".into(),
+                            lines: vec![DiffLine {
+                                kind: DiffLineKind::Add,
+                                text: "legacy".into(),
+                                new_lineno: Some(11),
+                                old_lineno: Some(10),
+                            }],
+                        },
+                    ],
+                }],
+            },
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&snapshot).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO pr_review_cache(worktree,branch,pr_number,head_oid,json,fetched_at)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params!["/wt/review", "feature", 27_i64, "abc", json, 123_i64],
+            )
+            .unwrap();
+
+        let loaded = db.get_pr_review_cache("/wt/review").unwrap().unwrap();
+        let hunks = &loaded.diff.files[0].hunks;
+        assert_eq!(hunks[0].lines[0].new_lineno, Some(10));
+        assert_eq!(hunks[1].header, "@@ garbage @@");
+        assert_eq!(hunks[1].lines[0].old_lineno, None);
+        assert_eq!(hunks[1].lines[0].new_lineno, None);
+        assert_eq!(hunks[1].lines[0].text, "legacy");
+        assert_eq!(loaded.fetched_at, 123);
     }
 
     #[test]
