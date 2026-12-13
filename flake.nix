@@ -926,6 +926,8 @@
             pkgs.cargo-nextest
             # `just test-packaging` runs the pure release-policy Python suite.
             (pkgs.python3.withPackages (ps: [ps.pyyaml]))
+            # The iroh-relay `check.sh` selftest in that suite drives curl.
+            pkgs.curl
             # Native SQLite/ring build scripts and optional Linux ALSA probing.
             pkgs.pkg-config
           ]
