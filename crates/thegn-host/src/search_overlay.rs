@@ -187,7 +187,7 @@ impl SearchReplaceOverlay {
         // Only a textual search yields a worker (`take_search_request`); a
         // structural query has none, so it must not leave the spinner up
         // forever.
-        self.searching = self.spec().is_some();
+        self.searching = self.has_search_spec();
         self.dirty = self.searching;
     }
 
@@ -213,10 +213,14 @@ impl SearchReplaceOverlay {
         }
     }
 
+    fn has_search_spec(&self) -> bool {
+        !self.query.is_empty() && self.regex_error.is_none() && !self.structural
+    }
+
     /// The valid search spec, or `None` when empty / invalid regex / structural
     /// (structural search is not driven by this textual worker).
     pub fn spec(&self) -> Option<SearchSpec> {
-        if self.query.is_empty() || self.regex_error.is_some() || self.structural {
+        if !self.has_search_spec() {
             return None;
         }
         Some(self.spec_raw())
@@ -636,7 +640,9 @@ impl SearchReplaceOverlay {
             }
         }
         if rows.is_empty() && !self.searching {
-            let msg = if self.query.is_empty() {
+            let msg = if self.structural && !self.query.is_empty() {
+                "AST search runs via CLI: thegn search --structural …"
+            } else if self.query.is_empty() {
                 "type a pattern"
             } else {
                 "no matches"
@@ -937,6 +943,29 @@ mod tests {
         o.toggle_structural();
         assert!(o.searching);
         assert!(o.take_search_request().is_some());
+    }
+
+    #[test]
+    fn structural_query_renders_cli_handoff_without_overlay_worker() {
+        let mut o = overlay();
+        o.toggle_structural();
+        o.push_char('x');
+        assert!(o.take_search_request().is_none());
+        let mut surface = Surface::new(100, 24);
+        o.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 100,
+                rows: 24,
+            },
+        );
+        assert!(
+            surface
+                .screen_chars_to_string()
+                .contains("thegn search --structural")
+        );
     }
 
     #[test]

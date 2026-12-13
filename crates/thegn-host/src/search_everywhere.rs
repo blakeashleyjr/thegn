@@ -314,6 +314,7 @@ pub enum AsyncSearchResult {
         sg: u64,
         matches: Vec<ContentMatch>,
         done: bool,
+        truncated: bool,
     },
     GitMatches {
         sg: u64,
@@ -333,6 +334,7 @@ pub struct AsyncResults {
     pub partial_sources: Vec<thegn_core::palette_search::Source>,
     pub content: Vec<ContentMatch>,
     pub content_done: bool,
+    pub content_truncated: bool,
     pub git: Vec<GitRefMatch>,
     pub symbols: Vec<SymbolMatch>,
     // Synchronous (local) providers — filled from panel state (item 523).
@@ -349,6 +351,7 @@ impl AsyncResults {
         self.partial_sources.clear();
         self.content.clear();
         self.content_done = false;
+        self.content_truncated = false;
         self.git.clear();
         self.symbols.clear();
         self.tasks.clear();
@@ -586,6 +589,7 @@ impl PaletteSession {
             // query's rows would stay on screen (and selectable).
             self.async_results.content.clear();
             self.async_results.content_done = true;
+            self.async_results.content_truncated = false;
             self.async_results.symbols.clear();
             self.searching = false;
         }
@@ -675,9 +679,8 @@ impl PaletteSession {
                 .git
                 .get(self.selected)
                 .map(|m| match m.kind {
-                    GitRefKind::Branch | GitRefKind::RemoteBranch => {
-                        format!("git-branch:{}", m.name)
-                    }
+                    GitRefKind::Branch => format!("git-branch:{}", m.name),
+                    GitRefKind::RemoteBranch => format!("git-remote-branch:{}", m.extra),
                     GitRefKind::Tag => format!("git-tag:{}", m.name),
                     GitRefKind::Commit => format!("git-commit:{}", m.name),
                     GitRefKind::Stash => format!("git-stash:{}", m.extra),
@@ -780,8 +783,10 @@ impl PaletteSession {
                     sg: g,
                     matches,
                     done,
+                    truncated,
                 } if g == sg => {
                     self.async_results.content.extend(matches);
+                    self.async_results.content_truncated |= truncated;
                     if done {
                         self.async_results.content_done = true;
                         self.searching = false;
@@ -1151,7 +1156,11 @@ impl PaletteSession {
                         GitRefKind::Commit => "● ",
                         GitRefKind::Stash => "⟳ ",
                     };
-                    let label = format!("{glyph}{}", m.name);
+                    let label = if m.kind == GitRefKind::RemoteBranch {
+                        format!("{glyph}{} (remote)", m.name)
+                    } else {
+                        format!("{glyph}{}", m.name)
+                    };
                     draw_single_line_item(surface, inner.x, row_y, inner.cols, &label, selected);
                     row_y += 1;
                 }
@@ -1320,7 +1329,9 @@ impl PaletteSession {
                 };
                 let end = (offset + rendered_hit_count).min(total);
                 format!("{}-{}/{}", offset + 1, end, total)
-            } else if self.mode == PaletteMode::Content && !self.async_results.content_done {
+            } else if self.mode == PaletteMode::Content
+                && (!self.async_results.content_done || self.async_results.content_truncated)
+            {
                 format!("{total}+ matches")
             } else {
                 format!("{total} matches")
@@ -1579,7 +1590,11 @@ pub fn spawn_content_search(
             return;
         }
         // The bounded grep worker returns its result set in one call.
-        let matches = crate::fff_backend::content_search(&root, &query, max_results)
+        let mut hits =
+            crate::fff_backend::content_search(&root, &query, max_results.saturating_add(1));
+        let truncated = hits.len() > max_results;
+        hits.truncate(max_results);
+        let matches = hits
             .into_iter()
             .map(|hit| ContentMatch {
                 path: hit.path,
@@ -1592,6 +1607,7 @@ pub fn spawn_content_search(
             sg,
             matches,
             done: true,
+            truncated,
         });
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
     });
@@ -1607,86 +1623,92 @@ pub fn spawn_git_search(
     waker: termwiz::terminal::TerminalWaker,
 ) {
     tokio::task::spawn_blocking(move || {
-        let mut matches: Vec<GitRefMatch> = Vec::new();
-        let q_lower = query.to_ascii_lowercase();
-
-        // Branches via `git for-each-ref`
-        if let Ok(out) = thegn_core::util::git_cmd(&root)
-            .args([
-                "for-each-ref",
-                "--format=%(refname)",
-                "refs/heads/",
-                "refs/remotes/",
-                "refs/tags/",
-            ])
-            .output()
-        {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let Some((kind, name)) = classify_ref(line.trim()) else {
-                    continue;
-                };
-                let name_lower = name.to_ascii_lowercase();
-                if !q_lower.is_empty() && !name_lower.contains(&q_lower) {
-                    continue;
-                }
-                matches.push(GitRefMatch {
-                    kind,
-                    name: name.to_string(),
-                    extra: String::new(),
-                });
-                if matches.len() >= 100 {
-                    break;
-                }
-            }
-        }
-
-        // Recent commits (last 50)
-        if let Ok(out) = thegn_core::util::git_cmd(&root)
-            .args(["log", "--oneline", "-50", "--no-decorate"])
-            .output()
-        {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Some((sha, msg)) = line.split_once(' ') {
-                    let haystack = format!("{sha} {msg}").to_ascii_lowercase();
-                    if !q_lower.is_empty() && !haystack.contains(&q_lower) {
-                        continue;
-                    }
-                    matches.push(GitRefMatch {
-                        kind: GitRefKind::Commit,
-                        name: format!("{sha} {msg}"),
-                        extra: sha.to_string(),
-                    });
-                }
-            }
-        }
-
-        // Stash list
-        if let Ok(out) = thegn_core::util::git_cmd(&root)
-            .args(["stash", "list"])
-            .output()
-        {
-            for (idx, line) in String::from_utf8_lossy(&out.stdout).lines().enumerate() {
-                let line_lower = line.to_ascii_lowercase();
-                if !q_lower.is_empty() && !line_lower.contains(&q_lower) {
-                    continue;
-                }
-                // line format: "stash@{0}: ..."
-                let name = line
-                    .split_once(": ")
-                    .map(|x| x.1)
-                    .unwrap_or(line)
-                    .to_string();
-                matches.push(GitRefMatch {
-                    kind: GitRefKind::Stash,
-                    name,
-                    extra: idx.to_string(),
-                });
-            }
-        }
-
+        let matches = collect_git_matches(&root, &query);
         let _ = tx.send(AsyncSearchResult::GitMatches { sg, matches }); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
     });
+}
+
+#[expect(clippy::disallowed_methods)]
+fn collect_git_matches(root: &std::path::Path, query: &str) -> Vec<GitRefMatch> {
+    let mut matches: Vec<GitRefMatch> = Vec::new();
+    let q_lower = query.to_ascii_lowercase();
+
+    // Full ref names preserve their namespace through classification and dispatch.
+    if let Ok(out) = thegn_core::util::git_cmd(root)
+        .args([
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/",
+            "refs/remotes/",
+            "refs/tags/",
+        ])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let full = line.trim();
+            let Some((kind, name)) = classify_ref(full) else {
+                continue;
+            };
+            let name_lower = name.to_ascii_lowercase();
+            if !q_lower.is_empty() && !name_lower.contains(&q_lower) {
+                continue;
+            }
+            matches.push(GitRefMatch {
+                kind,
+                name: name.to_string(),
+                extra: full.to_string(),
+            });
+            if matches.len() >= 100 {
+                break;
+            }
+        }
+    }
+
+    // Recent commits (last 50)
+    if let Ok(out) = thegn_core::util::git_cmd(root)
+        .args(["log", "--oneline", "-50", "--no-decorate"])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((sha, msg)) = line.split_once(' ') {
+                let haystack = format!("{sha} {msg}").to_ascii_lowercase();
+                if !q_lower.is_empty() && !haystack.contains(&q_lower) {
+                    continue;
+                }
+                matches.push(GitRefMatch {
+                    kind: GitRefKind::Commit,
+                    name: format!("{sha} {msg}"),
+                    extra: sha.to_string(),
+                });
+            }
+        }
+    }
+
+    // Stash list
+    if let Ok(out) = thegn_core::util::git_cmd(root)
+        .args(["stash", "list"])
+        .output()
+    {
+        for (idx, line) in String::from_utf8_lossy(&out.stdout).lines().enumerate() {
+            let line_lower = line.to_ascii_lowercase();
+            if !q_lower.is_empty() && !line_lower.contains(&q_lower) {
+                continue;
+            }
+            // line format: "stash@{0}: ..."
+            let name = line
+                .split_once(": ")
+                .map(|x| x.1)
+                .unwrap_or(line)
+                .to_string();
+            matches.push(GitRefMatch {
+                kind: GitRefKind::Stash,
+                name,
+                extra: idx.to_string(),
+            });
+        }
+    }
+    matches
 }
 
 /// Classify a full ref name (`refs/heads/…`, `refs/remotes/…`, `refs/tags/…`)
@@ -2087,6 +2109,7 @@ pub fn kick_palette_search(
             }
             session.async_results.content.clear();
             session.async_results.content_done = false;
+            session.async_results.content_truncated = false;
             spawn_content_search(
                 worktree_root,
                 query,
@@ -3054,6 +3077,7 @@ mod tests {
                 line_text: "needle".into(),
             }],
             done: true,
+            truncated: false,
         });
         assert!(s.drain_results());
         assert!(!s.searching);
@@ -3147,5 +3171,163 @@ mod tests {
         );
         assert_eq!(classify_ref("refs/stash"), None);
         assert_eq!(classify_ref("refs/heads/"), None);
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture creates a temporary git repository"
+    )]
+    fn git_fixture_command(root: &std::path::Path, args: &[&str]) -> std::process::Output {
+        thegn_core::util::git_cmd(root)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("run git fixture command")
+    }
+
+    #[test]
+    fn git_provider_and_selection_keep_ref_namespace_identity() {
+        let dir = tempfile::tempdir().expect("temporary git repository");
+        let root = dir.path();
+        assert!(git_fixture_command(root, &["init", "-q"]).status.success());
+        std::fs::write(root.join("seed"), "seed\n").expect("write seed file");
+        assert!(git_fixture_command(root, &["add", "seed"]).status.success());
+        assert!(
+            git_fixture_command(
+                root,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.test",
+                    "commit",
+                    "-qm",
+                    "seed",
+                ],
+            )
+            .status
+            .success()
+        );
+        assert!(
+            git_fixture_command(root, &["branch", "origin/topic"])
+                .status
+                .success()
+        );
+        assert!(
+            git_fixture_command(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"],)
+                .status
+                .success()
+        );
+        assert!(git_fixture_command(root, &["tag", "v1.0"]).status.success());
+        std::fs::write(root.join("seed"), "stashed change\n").expect("modify seed file");
+        assert!(
+            git_fixture_command(
+                root,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.test",
+                    "stash",
+                    "push",
+                    "-m",
+                    "fixture-stash",
+                ],
+            )
+            .status
+            .success()
+        );
+
+        let matches = collect_git_matches(root, "");
+        assert!(
+            matches
+                .iter()
+                .any(|m| m.kind == GitRefKind::Branch && m.name == "origin/topic")
+        );
+        assert!(
+            matches
+                .iter()
+                .any(|m| m.kind == GitRefKind::RemoteBranch && m.name == "origin/topic")
+        );
+        assert!(
+            matches
+                .iter()
+                .any(|m| m.kind == GitRefKind::Tag && m.name == "v1.0")
+        );
+        assert!(
+            matches
+                .iter()
+                .any(|m| m.kind == GitRefKind::Stash && m.name.contains("fixture-stash"))
+        );
+
+        let mut session = PaletteSession::new_main(vec![]);
+        session.mode = PaletteMode::Git;
+        session.async_results.git = matches;
+        let local = session
+            .async_results
+            .git
+            .iter()
+            .position(|m| m.kind == GitRefKind::Branch && m.name == "origin/topic")
+            .expect("local collision row");
+        session.selected = local;
+        assert_eq!(
+            session.selected_key().as_deref(),
+            Some("git-branch:origin/topic")
+        );
+        let remote = session
+            .async_results
+            .git
+            .iter()
+            .position(|m| m.kind == GitRefKind::RemoteBranch && m.name == "origin/topic")
+            .expect("remote collision row");
+        session.selected = remote;
+        assert_eq!(
+            session.selected_key().as_deref(),
+            Some("git-remote-branch:refs/remotes/origin/topic")
+        );
+        let mut surface = Surface::new(90, 20);
+        session.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 20,
+            },
+        );
+        assert!(surface.screen_chars_to_string().contains("(remote)"));
+    }
+
+    #[test]
+    fn content_footer_marks_capped_count_but_not_complete_count() {
+        let content = ContentMatch {
+            path: "src/a.rs".into(),
+            line_no: 1,
+            line_text: "needle".into(),
+        };
+        for (truncated, expected) in [(false, "1 matches"), (true, "1+ matches")] {
+            let mut session = PaletteSession::new_main(vec![]);
+            for c in "/needle".chars() {
+                session.push_char(c);
+            }
+            let _ = session.result_tx.send(AsyncSearchResult::ContentMatches {
+                sg: session.search_gen,
+                matches: vec![content.clone()],
+                done: true,
+                truncated,
+            });
+            session.drain_results();
+            let mut surface = Surface::new(90, 20);
+            session.render(
+                &mut surface,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 90,
+                    rows: 20,
+                },
+            );
+            assert!(surface.screen_chars_to_string().contains(expected));
+        }
     }
 }
