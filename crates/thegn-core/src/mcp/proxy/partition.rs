@@ -95,7 +95,8 @@ pub fn partition_key(scope: ProxyScope, ctx: &WorktreeContext) -> Result<String,
             Some(w) => Ok(format!("worktree:{w}")),
             None => Err(Withheld::new(
                 "worktree-scoped upstream withheld: this connection is outside any \
-                 registered worktree (no {worktree} context)",
+                 registered worktree (no absolute {worktree_root} context; \
+                 {worktree} is only a display name)",
             )),
         },
     }
