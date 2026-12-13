@@ -322,9 +322,9 @@ pub fn parse_action_status(v: &serde_json::Value, action_id: i64) -> Option<Stri
 
 pub fn parse_image_state(v: &serde_json::Value) -> Option<(String, Option<i64>)> {
     let status = v.pointer("/image/status")?.as_str()?.to_string();
-    let source = match v.pointer("/image/created_from/id") {
-        Some(id) => Some(id.as_i64()?),
-        None => None,
+    let source = match v.pointer("/image/created_from") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(_) => Some(v.pointer("/image/created_from/id")?.as_i64()?),
     };
     Some((status, source))
 }
@@ -701,6 +701,44 @@ mod tests {
             Some(("creating".into(), None))
         );
         assert_eq!(parse_image_state(&serde_json::json!({"image":{}})), None);
+    }
+
+    #[test]
+    fn snapshot_bind_image_state_distinguishes_missing_null_and_invalid_sources() {
+        assert_eq!(
+            parse_image_state(&serde_json::json!({"image":{"status":"creating"}})),
+            Some(("creating".into(), None)),
+            "an absent created_from is allowed while creating"
+        );
+        assert_eq!(
+            parse_image_state(
+                &serde_json::json!({"image":{"status":"creating","created_from":null}})
+            ),
+            Some(("creating".into(), None)),
+            "a null created_from is allowed while creating"
+        );
+        assert_eq!(
+            parse_image_state(
+                &serde_json::json!({"image":{"status":"creating","created_from":{}}})
+            ),
+            None,
+            "a non-null source must contain an integer id"
+        );
+        assert_eq!(
+            parse_image_state(
+                &serde_json::json!({"image":{"status":"creating","created_from":{"id":"7"}}})
+            ),
+            None,
+            "a non-integer source id is malformed"
+        );
+        let (status, source) = parse_image_state(
+            &serde_json::json!({"image":{"status":"creating","created_from":{"id":8}}}),
+        )
+        .unwrap();
+        assert_eq!(
+            classify_image_poll(&status, source, "7"),
+            ImagePoll::NotBound
+        );
     }
 
     #[test]

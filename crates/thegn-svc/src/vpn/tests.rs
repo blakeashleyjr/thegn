@@ -1608,8 +1608,6 @@ fn pending_teardown_cap_fits_the_record_size_limit() {
 fn pending_teardown_updates_under_the_record_lock_keep_both_ports() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let worktree = pending_fixture_worktree();
-    write_sidecar_record_for_test("c-tgvpn", worktree.path(), &"a".repeat(64), 4, Vec::new())
-        .unwrap();
 
     // Two concurrent marks: without the record lock, one read-modify-write
     // overwrites the other and a port is lost.

@@ -60,7 +60,7 @@ fn publish_temporary_name(id: &str) -> String {
 
 /// Remove a publish temporary, treating an already-removed one as done: a
 /// concurrent reader may have removed it as a stray link (see
-/// [`remove_stray_publish_link`]).
+/// `remove_stray_publish_link_from`).
 fn remove_publish_temporary(temporary: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(temporary) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -71,8 +71,8 @@ fn remove_publish_temporary(temporary: &Path) -> std::io::Result<()> {
 /// When the only extra hard link of the open id file is this root's own publish
 /// temporary for `id` (a minter that has not unlinked it yet, or whose cleanup
 /// failed), remove that temporary and confirm the file now has a single link.
-fn remove_stray_publish_link(
-    path: &Path,
+fn remove_stray_publish_link_from(
+    temporary_root: &Path,
     file: &std::fs::File,
     metadata: &std::fs::Metadata,
     id: &str,
@@ -80,10 +80,7 @@ fn remove_stray_publish_link(
     if thegn_core::fsperm::extra_hard_links(metadata) != 1 {
         return Err(ControllerIdError::Linked);
     }
-    let Some(root) = path.parent() else {
-        return Err(ControllerIdError::Linked);
-    };
-    let temporary = root.join(publish_temporary_name(id));
+    let temporary = temporary_root.join(publish_temporary_name(id));
     match std::fs::symlink_metadata(&temporary) {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => return Err(ControllerIdError::Linked),
@@ -93,17 +90,58 @@ fn remove_stray_publish_link(
         }
         Err(_) => return Err(ControllerIdError::Linked),
     }
+    remove_stray_publish_link_after_lookup(temporary_root, file, &temporary, || {})
+}
+
+fn remove_stray_publish_link_after_lookup(
+    temporary_root: &Path,
+    file: &std::fs::File,
+    temporary: &Path,
+    after_lookup: impl FnOnce(),
+) -> Result<(), ControllerIdError> {
+    after_lookup();
+    let temporary_file = match thegn_core::fsperm::open_regular_file_nofollow(temporary) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return single_link_after_cleanup(file);
+        }
+        Err(_) => return Err(ControllerIdError::Linked),
+    };
     let same = file
         .try_clone()
         .and_then(same_file::Handle::from_file)
-        .and_then(|ours| Ok(ours == same_file::Handle::from_path(&temporary)?));
+        .and_then(|ours| same_file::Handle::from_file(temporary_file).map(|other| ours == other));
     if !matches!(same, Ok(true)) {
         return Err(ControllerIdError::Linked);
     }
+    if !trusted_publish_directory(temporary_root) {
+        return Err(ControllerIdError::StrayTemporary(
+            temporary.to_path_buf(),
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        ));
+    }
     remove_publish_temporary(&temporary)
         .map_err(|error| ControllerIdError::StrayTemporary(temporary.clone(), error))?;
-    thegn_core::fsperm::sync_parent_dir(root)?;
+    thegn_core::fsperm::sync_parent_dir(temporary_root)?;
     single_link_after_cleanup(file)
+}
+
+fn trusted_publish_directory(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.is_dir() || !thegn_core::fsperm::owned_by_current_user(&metadata) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o022 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 fn single_link_after_cleanup(file: &std::fs::File) -> Result<(), ControllerIdError> {
@@ -113,6 +151,14 @@ fn single_link_after_cleanup(file: &std::fs::File) -> Result<(), ControllerIdErr
 }
 
 fn read_existing(path: &Path) -> Result<String, ControllerIdError> {
+    let temporary_root = path.parent().ok_or(ControllerIdError::Linked)?;
+    read_existing_with_temporary_root(path, temporary_root)
+}
+
+fn read_existing_with_temporary_root(
+    path: &Path,
+    temporary_root: &Path,
+) -> Result<String, ControllerIdError> {
     let file = thegn_core::fsperm::open_regular_file_nofollow(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::InvalidInput {
             ControllerIdError::Linked
@@ -134,7 +180,7 @@ fn read_existing(path: &Path) -> Result<String, ControllerIdError> {
     // A linked file is refused unless its only other name is this root's own
     // publish temporary for the id it holds.
     let id = parse_id(bytes).map_err(|_| ControllerIdError::Linked)?;
-    remove_stray_publish_link(path, &file, &metadata, &id)?;
+    remove_stray_publish_link_from(temporary_root, &file, &metadata, &id)?;
     Ok(id)
 }
 
@@ -233,7 +279,14 @@ pub fn controller_id() -> anyhow::Result<String> {
             )
         })?;
     }
-    controller_id_in(root).with_context(|| {
+    let result = controller_id_in(root);
+    let result = match result {
+        Err(ControllerIdError::Linked) if path == new => {
+            read_existing_with_temporary_root(&path, legacy.parent().unwrap_or(&legacy))
+        }
+        result => result,
+    };
+    result.with_context(|| {
         format!(
             "vps: cannot load the controller id at {}; refusing to create",
             path.display()
@@ -381,6 +434,67 @@ mod tests {
     }
 
     #[test]
+    fn controller_id_rechecks_open_id_when_temporary_disappears_after_lookup() {
+        if cfg!(unix) {
+            let root = tempfile::tempdir().unwrap();
+            let id = "0123456789abcdef0123456789abcdef";
+            let id_path = root.path().join(CONTROLLER_ID_FILE);
+            let temporary = root.path().join(publish_temporary_name(id));
+            std::fs::write(&temporary, format!("{id}\n")).unwrap();
+            std::fs::hard_link(&temporary, &id_path).unwrap();
+            let file = thegn_core::fsperm::open_regular_file_nofollow(&id_path).unwrap();
+            let metadata = file.metadata().unwrap();
+            assert!(std::fs::symlink_metadata(&temporary).unwrap().is_file());
+
+            let result =
+                remove_stray_publish_link_after_lookup(root.path(), &file, &temporary, || {
+                    std::fs::remove_file(&temporary).unwrap()
+                });
+
+            assert!(
+                result.is_ok(),
+                "opened id is single-linked after unlink: {result:?}"
+            );
+            assert_eq!(
+                thegn_core::fsperm::extra_hard_links(&metadata),
+                1,
+                "the pre-unlink snapshot had the extra link"
+            );
+            single_link_after_cleanup(&file).unwrap();
+        }
+    }
+
+    #[test]
+    fn controller_id_reports_verified_strays_in_untrusted_directories() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("private");
+        std::fs::create_dir(&root).unwrap();
+        let alias = parent.path().join("untrusted");
+        if !cfg!(unix) {
+            return;
+        }
+        let id = "0123456789abcdef0123456789abcdef";
+        let id_path = root.join(CONTROLLER_ID_FILE);
+        let target_temporary = root.join(publish_temporary_name(id));
+        std::fs::write(&target_temporary, format!("{id}\n")).unwrap();
+        std::fs::hard_link(&target_temporary, &id_path).unwrap();
+        thegn_core::fsperm::create_symlink(&root, &alias, true).unwrap();
+        let temporary = alias.join(publish_temporary_name(id));
+        let file = thegn_core::fsperm::open_regular_file_nofollow(&id_path).unwrap();
+        let metadata = file.metadata().unwrap();
+        assert!(std::fs::symlink_metadata(&temporary).unwrap().is_file());
+
+        assert!(matches!(
+            remove_stray_publish_link_from(&alias, &file, &metadata, id),
+            Err(ControllerIdError::StrayTemporary(path, _)) if path == temporary
+        ));
+        assert!(
+            target_temporary.is_file(),
+            "manual cleanup path is preserved"
+        );
+    }
+
+    #[test]
     fn controller_id_refuses_a_temporary_link_named_for_another_id() {
         if cfg!(unix) {
             let root = tempfile::tempdir().unwrap();
@@ -488,6 +602,25 @@ mod tests {
         );
         assert!(new.starts_with(state.state_home()));
         assert_eq!(controller_id().unwrap(), legacy_id, "stable once promoted");
+    }
+
+    #[test]
+    fn controller_id_recovers_leftover_publish_link_after_legacy_promotion() {
+        if cfg!(unix) {
+            let state = thegn_core::testenv::IsolatedState::new();
+            let legacy_root = state.thegn_dir();
+            let id = "0123456789abcdef0123456789abcdef";
+            let legacy = legacy_root.join(CONTROLLER_ID_FILE);
+            let temporary = legacy_root.join(publish_temporary_name(id));
+            std::fs::write(&temporary, format!("{id}\n")).unwrap();
+            std::fs::hard_link(&temporary, &legacy).unwrap();
+            let new = crate::state_promote::state_root().join(CONTROLLER_ID_FILE);
+            assert!(std::fs::symlink_metadata(&new).is_err());
+
+            assert_eq!(controller_id().unwrap(), id);
+            assert_eq!(std::fs::read(&new).unwrap(), format!("{id}\n").as_bytes());
+            assert!(std::fs::symlink_metadata(&temporary).is_err());
+        }
     }
 
     #[test]
