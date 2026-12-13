@@ -1161,6 +1161,13 @@ setup commands, agent CLIs + their logins, atuin) to host-backed sandboxes by
 default, over the host's generic exec channel, honoring the existing shell
 strategy knobs; personal-layer failures MUST be best-effort (warned, never
 blocking the pane).
+When setup is enabled, a configured setup script that exists on the host MUST
+be read as host-backed setup content; unreadable or non-UTF-8 host scripts
+MUST be reported as a failed best-effort setup step. A missing host path, or
+a path that cannot exist on the host because an intermediate component is a
+file, remains an in-sandbox `sh <path>` command. Clean strategy MUST omit
+setup-script resolution entirely. A resolution failure MUST NOT skip other
+host provisioning steps or record the success marker.
 
 #### Scenario: Agent logins ride into a host sandbox
 

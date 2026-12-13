@@ -85,6 +85,19 @@ async fn write_agent_file(
     }
 }
 
+async fn write_account_file(
+    provider: &thegn_svc::provider::Provider,
+    id: &str,
+    dest: &str,
+    data: &[u8],
+    exec: bool,
+) -> anyhow::Result<()> {
+    match SandboxFileMode::for_source(exec) {
+        SandboxFileMode::Exec => provider.write_exec(id, dest, data).await,
+        SandboxFileMode::Private => provider.write_private(id, dest, data).await,
+    }
+}
+
 /// A Claude Code settings file that can carry a `hooks` block.
 fn is_claude_settings(rel: &str) -> bool {
     rel.ends_with(".claude/settings.json") || rel.ends_with(".claude/settings.local.json")
@@ -1454,9 +1467,14 @@ fn account_stage_needs_discard(attempted_writes: usize) -> bool {
     attempted_writes > 0
 }
 
-fn account_cleanup_timeout(deadline: std::time::Instant) -> Option<std::time::Duration> {
+fn account_cleanup_timeout(
+    deadline: std::time::Instant,
+    attempted: bool,
+) -> Option<std::time::Duration> {
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    (remaining > std::time::Duration::ZERO).then_some(AGENT_CONFIG_UPLOAD_TIMEOUT.min(remaining))
+    (remaining > std::time::Duration::ZERO)
+        .then_some(AGENT_CONFIG_UPLOAD_TIMEOUT.min(remaining))
+        .or_else(|| attempted.then_some(std::time::Duration::from_secs(5)))
 }
 
 fn account_publish_timeout(deadline: std::time::Instant) -> std::time::Duration {
@@ -1628,7 +1646,7 @@ pub(crate) fn upload_agent_accounts(
                     let write_timeout = AGENT_CONFIG_UPLOAD_TIMEOUT.min(remaining);
                     match tokio::time::timeout(
                         write_timeout,
-                        write_agent_file(
+                        write_account_file(
                             provider,
                             id,
                             &format!("{}/{rel}", upload.stage_root),
@@ -1684,7 +1702,7 @@ pub(crate) fn upload_agent_accounts(
                 failure = Some("account upload incomplete or step budget exhausted".to_string());
             }
             let reason = failure.unwrap_or_else(|| "account upload failed".to_string());
-            let Some(cleanup_timeout) = account_cleanup_timeout(deadline) else {
+            let Some(cleanup_timeout) = account_cleanup_timeout(deadline, attempted > 0) else {
                 tracing::warn!(target: "thegn::startup", provider = %upload.provider_id, account = %identity, reason = %reason, "account home publish failed or outcome unknown");
                 publish_failures.push(account_failure_line(&upload.provider_id, identity, &reason));
                 continue;
@@ -1732,7 +1750,7 @@ pub(crate) fn upload_agent_accounts(
                     continue;
                 }
                 let identity = upload.dest_root.rsplit('/').next().unwrap_or("unknown");
-                let Some(cleanup_timeout) = account_cleanup_timeout(deadline) else {
+                let Some(cleanup_timeout) = account_cleanup_timeout(deadline, written > 0) else {
                     let reason = error.to_string();
                     tracing::warn!(target: "thegn::startup", provider = %upload.provider_id, account = %identity, reason = %reason, "account home publish failed or outcome unknown");
                     failures.push(account_failure_line(&upload.provider_id, identity, &reason));
@@ -2693,9 +2711,10 @@ mod tests {
     #[test]
     fn account_cleanup_timeout_stays_within_remaining_budget() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let timeout = account_cleanup_timeout(deadline).unwrap();
+        let timeout = account_cleanup_timeout(deadline, true).unwrap();
         assert!(timeout <= std::time::Duration::from_secs(2));
-        assert!(account_cleanup_timeout(std::time::Instant::now()).is_none());
+        assert!(account_cleanup_timeout(std::time::Instant::now(), false).is_none());
+        assert!(account_cleanup_timeout(std::time::Instant::now(), true).is_some());
         assert!(account_publish_timeout(std::time::Instant::now()) <= AGENT_CONFIG_UPLOAD_TIMEOUT);
         assert!(
             account_publish_timeout(std::time::Instant::now()) >= std::time::Duration::from_secs(5)

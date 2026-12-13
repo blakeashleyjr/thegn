@@ -83,6 +83,9 @@ executable bits MUST be preserved. Every non-executable file carried into the
 sandbox — auth-critical, the rest of the config tree (per-file or archive
 members) and each `[[accounts]]` credential home — MUST land owner-only
 (mode 0600 where the provider supports modes).
+If an account-home write fails after any write was attempted, including a
+first write that times out, thegn MUST make a bounded best-effort attempt to
+discard the staging directory, even when the upload step budget has expired.
 
 #### Scenario: Account credential homes stay owner-only
 

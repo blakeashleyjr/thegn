@@ -19,7 +19,8 @@ use crate::agent::default_dotfiles;
 /// host script is reported instead of silently running something else in
 /// the sandbox. `~` and `~/…` expand against the host `$HOME`.
 pub(crate) fn resolve_setup(home: &thegn_core::config::HomeConfig) -> anyhow::Result<Vec<String>> {
-    resolve_setup_with_home(home, std::env::var("HOME").ok().as_deref())
+    let host_home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    resolve_setup_with_home(home, host_home.as_deref().and_then(|path| path.to_str()))
 }
 
 fn resolve_setup_with_home(
@@ -38,7 +39,12 @@ fn resolve_setup_with_home(
         };
         match std::fs::read_to_string(&host_path) {
             Ok(body) => cmds.push(body),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
                 cmds.push(format!("sh {}", thegn_core::util::sh_quote(script)));
             }
             Err(error) => anyhow::bail!(
@@ -263,6 +269,16 @@ mod tests {
         let error = resolve_setup_with_home(&setup_config("~/setup.sh"), Some(home_str))
             .expect_err("a non-UTF-8 host script must not fall back to `sh <path>`");
         assert!(error.to_string().contains("setup.sh"), "{error}");
+    }
+
+    #[test]
+    fn sandbox_only_setup_path_survives_host_file_in_intermediate_component() {
+        let root = tempfile::tempdir().unwrap();
+        let component = root.path().join("tool");
+        std::fs::write(&component, "host file").unwrap();
+        let script = format!("{}/tool/setup.sh", root.path().display());
+        let cmds = resolve_setup_with_home(&setup_config(&script), None).unwrap();
+        assert_eq!(cmds[1], format!("sh {}", thegn_core::util::sh_quote(&script)));
     }
 
     #[test]
