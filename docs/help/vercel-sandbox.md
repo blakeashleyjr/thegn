@@ -136,8 +136,10 @@ branch fast-forwards. See [[sandboxing]].
 - **Exec keep-alive.** While a command runs, the exec checks the session once
   at the start and then every 5 minutes (`EXTEND_CHECK_SECS`) and extends it
   when it is due, so a long command is not cut off by the 30 minute session
-  timeout. The lifetime ceiling still bounds it. A failed check is logged at
-  debug level and never fails the exec.
+  timeout. The lifetime ceiling still bounds it. A failed or timed-out check
+  is logged at debug level and does not fail the exec. If the extend reports
+  the session gone (HTTP 404 or 410), the exec ends with that error, because
+  the command can no longer finish.
 - **Live sentinels.** `test/vercel-live.sh` step `3s` checks that the
   `fleet list --json` response shapes parse, and `7s` does the same for
   `fleet cost --json`. Step `4b` checks the exec exit code. Both sentinels

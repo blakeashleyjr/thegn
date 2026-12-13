@@ -1257,6 +1257,59 @@ async fn interactive_open_never_resumes_past_the_lifetime_ceiling() {
     assert_eq!(fake.count("resume"), 1);
 }
 
+/// A view with `createdAt` 0 has an unknown age, as every other caller reads
+/// it: the terminal open resumes it instead of refusing with the
+/// "past its max_lifetime_secs ceiling" message.
+#[tokio::test]
+async fn interactive_open_treats_a_zero_created_at_as_unknown_age() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.gets.lock().unwrap().push_back(Some(SandboxView {
+        created_at_ms: Some(0),
+        ..view(NAME, SessionStatus::Stopped, None)
+    }));
+    *fake.resume.lock().unwrap() = Some(view(NAME, SessionStatus::Running, Some("sess_2")));
+    let p = provider(&fake, ledger.path(), 2);
+    assert_eq!(p.interactive_session(NAME).await.unwrap(), "sess_2");
+    assert_eq!(fake.count("resume"), 1, "{:?}", fake.calls());
+}
+
+/// After an extension made from a stale (past) estimate, the stored estimate
+/// is `max(stored, now) + step`, so the next check does not extend again early.
+#[tokio::test]
+async fn extend_if_due_extends_a_stale_estimate_from_now() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.by_name.lock().unwrap().insert(
+        NAME.into(),
+        view(NAME, SessionStatus::Running, Some("sess_1")),
+    );
+    let mut test_spec = spec(2);
+    test_spec.max_lifetime_secs = 10 * 365 * 24 * 60 * 60;
+    let api: Arc<dyn Api> = fake.clone();
+    let p = VercelProvider::with_client_for_test(test_spec, api, ledger.path().into())
+        .expect("test provider admits its spec");
+    let stale = now_ms() - 20 * 60 * 1000;
+    p.expiry
+        .lock()
+        .unwrap()
+        .insert(NAME.into(), ("sess_1".into(), stale));
+
+    let before = now_ms();
+    let ms = p.extend_if_due(NAME).await.unwrap().expect("due");
+    let step = i64::try_from(ms).unwrap();
+    let (_, est) = p.expiry.lock().unwrap().get(NAME).cloned().unwrap();
+    assert!(
+        est >= before + step,
+        "est {est} < now {before} + step {step}"
+    );
+    // Not due again right away: exactly one extension.
+    assert_eq!(p.extend_if_due(NAME).await.unwrap(), None);
+    assert_eq!(fake.count("extend"), 1, "{:?}", fake.calls());
+}
+
 /// The `vercel-exec` login upload resumes through `resume_interactive`: past
 /// the lifetime ceiling it refuses before any resume (no compute is bought).
 #[tokio::test]

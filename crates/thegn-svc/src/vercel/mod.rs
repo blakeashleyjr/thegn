@@ -821,8 +821,12 @@ impl VercelProvider {
             let cap_ms = i64::try_from(policy::max_lifetime_secs(self.spec.max_lifetime_secs))
                 .unwrap_or(i64::MAX)
                 .saturating_mul(1000);
+            // An unknown creation time (absent or <= 0, as every other caller
+            // reads it) cannot prove the sandbox is past the ceiling, so it is
+            // resumed like a sandbox with no createdAt at all.
             if view
                 .created_at_ms
+                .filter(|c| *c > 0)
                 .is_some_and(|c| now_ms().saturating_sub(c) >= cap_ms)
             {
                 bail!(
@@ -891,9 +895,12 @@ impl VercelProvider {
         };
         match self.api().extend(session, ms).await? {
             client::ExtendOutcome::Extended => {
-                if let Some((_, est)) = self.expiry.lock().unwrap().get_mut(name) {
+                if let Some((_, stored)) = self.expiry.lock().unwrap().get_mut(name) {
+                    // Extend from the same base the due check used: a stale
+                    // estimate in the past would stay too early and buy the
+                    // next extension sooner than needed.
                     let step = i64::try_from(ms).unwrap_or(i64::MAX);
-                    *est = est.saturating_add(step);
+                    *stored = est.saturating_add(step);
                 }
                 Ok(Some(ms))
             }
