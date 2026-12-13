@@ -573,6 +573,9 @@ mod tests {
             let row = time_axis(span, 40);
             assert_eq!(row.chars().count(), 40, "span {span}");
             assert!(row.ends_with("now"), "span {span}: {row:?}");
+            if span == 4_294_967_296.0 {
+                assert!(row.starts_with("49710d"), "oldest tick missing: {row:?}");
+            }
         }
     }
 

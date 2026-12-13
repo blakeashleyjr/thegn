@@ -280,7 +280,7 @@ fn source_digest(
             langs.sort();
             hash_field(&mut hasher, langs.join(",").as_bytes());
             for name in SYNTHESIZED_INPUTS {
-                if worktree.join(name).exists() {
+                if input_present_without_following(&worktree.join(name)) {
                     hash_field(&mut hasher, name.as_bytes());
                     hash_field(&mut hasher, file_digest(&worktree.join(name)).as_bytes());
                 }
@@ -307,7 +307,7 @@ fn source_digest(
                 _ => &DEVENV_INPUTS,
             };
             for name in inputs {
-                if worktree.join(name).exists() {
+                if input_present_without_following(&worktree.join(name)) {
                     hash_field(&mut hasher, name.as_bytes());
                     hash_field(&mut hasher, file_digest(&worktree.join(name)).as_bytes());
                 }
@@ -319,6 +319,11 @@ fn source_digest(
             None => String::new(),
         },
     }
+}
+
+/// Check whether an input directory entry exists without resolving a symlink.
+fn input_present_without_following(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
 }
 
 /// Hash a single file without following symlinks. An unreadable file is
@@ -584,6 +589,58 @@ mod tests {
         write(dir.path(), "devenv.yaml", "inputs: {}\n");
         let configured = detect_root(dir.path()).unwrap();
         assert_ne!(relocked.image_key, configured.image_key);
+        write(dir.path(), "devenv.yaml", "inputs: { devenv: latest }\n");
+        let updated = detect_root(dir.path()).unwrap();
+        assert_ne!(configured.image_key, updated.image_key);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nix_lockfile_symlink_keys_ignore_target_presence() {
+        use std::os::unix::fs::symlink;
+
+        let flake = tempfile::tempdir().unwrap();
+        let devenv = tempfile::tempdir().unwrap();
+        let targets = tempfile::tempdir().unwrap();
+        write(
+            flake.path(),
+            "flake.nix",
+            "{ outputs = { self }: { devShells.default = {}; }; }",
+        );
+        write(devenv.path(), "devenv.nix", "{ pkgs, ... }: { }\n");
+        symlink(
+            targets.path().join("flake-target"),
+            flake.path().join("flake.lock"),
+        )
+        .unwrap();
+        symlink(
+            targets.path().join("devenv-lock-target"),
+            devenv.path().join("devenv.lock"),
+        )
+        .unwrap();
+        symlink(
+            targets.path().join("devenv-yaml-target"),
+            devenv.path().join("devenv.yaml"),
+        )
+        .unwrap();
+
+        let dangling_flake = detect_root(flake.path()).unwrap();
+        let dangling_devenv = detect_root(devenv.path()).unwrap();
+        write(targets.path(), "flake-target", "flake lock bytes");
+        write(targets.path(), "devenv-lock-target", "devenv lock bytes");
+        write(targets.path(), "devenv-yaml-target", "devenv yaml bytes");
+        let targets_present_flake = detect_root(flake.path()).unwrap();
+        let targets_present_devenv = detect_root(devenv.path()).unwrap();
+        assert_eq!(dangling_flake.image_key, targets_present_flake.image_key);
+        assert_eq!(dangling_devenv.image_key, targets_present_devenv.image_key);
+
+        std::fs::remove_file(targets.path().join("flake-target")).unwrap();
+        std::fs::remove_file(targets.path().join("devenv-lock-target")).unwrap();
+        std::fs::remove_file(targets.path().join("devenv-yaml-target")).unwrap();
+        let targets_removed_flake = detect_root(flake.path()).unwrap();
+        let targets_removed_devenv = detect_root(devenv.path()).unwrap();
+        assert_eq!(dangling_flake.image_key, targets_removed_flake.image_key);
+        assert_eq!(dangling_devenv.image_key, targets_removed_devenv.image_key);
     }
 
     #[test]
