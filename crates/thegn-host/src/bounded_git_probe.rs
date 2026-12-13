@@ -13,6 +13,8 @@ use thegn_proc::{End, GroupState, InputFeed, Leader, Limits, Run, Stream};
 
 static GIT_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static CAPABILITY_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+const CAPABILITY_OUTPUT_LIMIT: usize = 16 * 1024;
+const LARGE_CAPABILITY_OUTPUT_LIMIT: usize = 256 * 1024;
 
 #[derive(Clone, Copy)]
 enum CaptureLane {
@@ -86,7 +88,26 @@ pub(crate) fn capture_capability(
     timeout: std::time::Duration,
     byte_limit: usize,
 ) -> Result<std::process::Output, ProbeError> {
-    if timeout > std::time::Duration::from_secs(5) || byte_limit > 16 * 1024 {
+    capture_capability_with_limit(command, timeout, byte_limit, CAPABILITY_OUTPUT_LIMIT)
+}
+
+/// Capture a bounded capability probe with room for large path-info JSON. The
+/// shared capability lane and timeout ceiling remain unchanged.
+pub(crate) fn capture_capability_large(
+    command: std::process::Command,
+    timeout: std::time::Duration,
+    byte_limit: usize,
+) -> Result<std::process::Output, ProbeError> {
+    capture_capability_with_limit(command, timeout, byte_limit, LARGE_CAPABILITY_OUTPUT_LIMIT)
+}
+
+fn capture_capability_with_limit(
+    command: std::process::Command,
+    timeout: std::time::Duration,
+    byte_limit: usize,
+    max_byte_limit: usize,
+) -> Result<std::process::Output, ProbeError> {
+    if timeout > std::time::Duration::from_secs(5) || byte_limit > max_byte_limit {
         return Err(probe_error(
             "capability capture exceeds its fixed safety policy",
         ));
