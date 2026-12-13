@@ -164,14 +164,6 @@ pub(crate) fn run_with_timeout(
     stdin: &[u8],
     timeout: Duration,
 ) -> Result<String> {
-    super::require_remote_mutation_transaction(loc, args)?;
-    if stdin.len() > MAX_BACKGROUND_COMMIT_MESSAGE_BYTES {
-        return Err(BackgroundCommitFailure::MessageTooLarge {
-            len: stdin.len(),
-            limit: MAX_BACKGROUND_COMMIT_MESSAGE_BYTES,
-        }
-        .into());
-    }
     let timeout = timeout.min(MAX_BACKGROUND_COMMIT_TIMEOUT);
     // One deadline covers the mutation-lock wait and the process together, so
     // a lock held for most of `timeout` cannot double the caller's wait.
@@ -181,6 +173,25 @@ pub(crate) fn run_with_timeout(
         .checked_add(timeout)
         .or_else(|| now.checked_add(MAX_BACKGROUND_COMMIT_TIMEOUT))
         .unwrap_or(now);
+    run_with_deadline(loc, envs, args, stdin, timeout, deadline)
+}
+
+fn run_with_deadline(
+    loc: &GitLoc,
+    envs: &[(&str, &str)],
+    args: &[&str],
+    stdin: &[u8],
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<String> {
+    super::require_remote_mutation_transaction(loc, args)?;
+    if stdin.len() > MAX_BACKGROUND_COMMIT_MESSAGE_BYTES {
+        return Err(BackgroundCommitFailure::MessageTooLarge {
+            len: stdin.len(),
+            limit: MAX_BACKGROUND_COMMIT_MESSAGE_BYTES,
+        }
+        .into());
+    }
     let _lock = if loc.is_remote() {
         None
     } else {
@@ -197,6 +208,11 @@ pub(crate) fn run_with_timeout(
             })?,
         )
     };
+    // The lock helper tries acquisition before checking its own deadline. A
+    // delayed wake can therefore return a guard after this caller's budget.
+    if Instant::now() >= deadline {
+        return Err(timeout_error(args, timeout));
+    }
     let mut env: Vec<(&str, &str)> = vec![
         ("GIT_TERMINAL_PROMPT", "0"),
         ("GIT_ASKPASS", ""),
@@ -500,7 +516,7 @@ mod unix_tests {
     use super::{
         BackgroundCommitFailure, BackgroundCommitTimeout, MAX_BACKGROUND_COMMIT_MESSAGE_BYTES,
         MAX_BACKGROUND_COMMIT_TIMEOUT, collect_capture, parse_background_commit_timeout,
-        run_with_timeout,
+        run_with_deadline, run_with_timeout,
     };
     use crate::git::testutil::{TestRepo, git_in};
     use std::os::unix::fs::PermissionsExt;
@@ -656,6 +672,32 @@ mod unix_tests {
     }
 
     #[test]
+    fn expired_deadline_after_lock_acquisition_never_starts_git() {
+        let repo = TestRepo::new("plumb-expired-deadline-before-spawn");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "one\n", "c0");
+        let loc = repo.loc();
+        let expired = std::time::Instant::now();
+
+        // The lock helper attempts acquisition before checking its wait budget,
+        // so a free lock can still produce a guard for an already expired deadline.
+        let error = run_with_deadline(
+            &loc,
+            &[],
+            &["--version"],
+            b"",
+            std::time::Duration::from_millis(1),
+            expired,
+        )
+        .expect_err("an expired shared deadline must stop before Git starts");
+
+        assert!(
+            error.downcast_ref::<BackgroundCommitTimeout>().is_some(),
+            "expired budget must remain a typed timeout: {error:#}"
+        );
+    }
+
+    #[test]
     fn held_lock_bounds_background_commit_by_its_timeout() {
         let repo = TestRepo::new("plumb-lock-timeout");
         ident(&repo.dir);
@@ -761,12 +803,18 @@ mod unix_tests {
         let head = repo.head();
         let tree = repo.out(&["rev-parse", "HEAD^{tree}"]);
         let signer = repo.dir.join("hung-signer.sh");
-        std::fs::write(&signer, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let signer_started = repo.dir.join("signer-started");
+        std::fs::write(
+            &signer,
+            "#!/bin/sh\n: > \"$THEGN_TEST_SIGNER_STARTED\"\nexec sleep 30\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).unwrap();
         git_in(
             &repo.dir,
             &["config", "gpg.program", signer.to_str().unwrap()],
         );
+        git_in(&repo.dir, &["config", "gpg.format", "openpgp"]);
         let timeout = std::time::Duration::from_millis(1500);
         // Hold the mutation lock for most of the timeout, then release it so
         // the commit starts and its signer hangs.
@@ -779,7 +827,10 @@ mod unix_tests {
         let started = std::time::Instant::now();
         let error = run_with_timeout(
             &loc,
-            &[],
+            &[(
+                "THEGN_TEST_SIGNER_STARTED",
+                signer_started.to_str().unwrap(),
+            )],
             &["commit-tree", &tree, "-p", &head, "-S"],
             b"signed fold\n",
             timeout,
@@ -790,6 +841,10 @@ mod unix_tests {
         assert!(
             error.downcast_ref::<BackgroundCommitTimeout>().is_some(),
             "the signer, not the lock, must time out: {error:#}"
+        );
+        assert!(
+            signer_started.exists(),
+            "the fake signer must start before the timeout is reported"
         );
         // One shared deadline ends near 1.5s; a fresh process deadline after
         // the lock would end near 2.6s.
@@ -806,14 +861,34 @@ mod unix_tests {
         ident(&repo.dir);
         repo.commit_file("f.txt", "one\n", "c0");
         let loc = repo.loc();
-        let pid_file = repo.dir.join("escaped-holder.pid");
-        // A shell alias inherits git's stdin. Its background child starts a new
-        // session (escaping the process-group kill) while keeping the message
-        // pipe open and never reading it; the foreground `sleep` keeps git busy.
-        let alias = format!(
-            "alias.hold=!exec 3<&0; setsid sleep 30 <&3 3<&- >/dev/null 2>&1 & printf '%s' \"$!\" > '{}'; exec sleep 30 <&-",
-            pid_file.display()
+        let ready_file = repo.dir.join("escaped-holder-ready");
+        let cleanup_file = repo.dir.join("escaped-holder-cleanup");
+        let exited_file = repo.dir.join("escaped-holder-exited");
+        let executable = std::env::current_exe().unwrap();
+        let executable = executable.to_str().unwrap();
+        // The fixture calls setsid itself and reports readiness only after the
+        // syscall succeeds. Environment variables keep temp paths out of shell
+        // syntax, including paths containing apostrophes.
+        let alias = concat!(
+            "alias.hold=!exec 3<&0; \"$THEGN_TEST_STDIN_HOLDER_EXE\" --exact ",
+            "git::background_commit::unix_tests::stdin_holder_process_fixture ",
+            "--nocapture >/dev/null 2>&1"
         );
+        let fixture_env = [
+            ("THEGN_TEST_STDIN_HOLDER_EXE", executable),
+            (
+                "THEGN_TEST_STDIN_HOLDER_READY",
+                ready_file.to_str().unwrap(),
+            ),
+            (
+                "THEGN_TEST_STDIN_HOLDER_CLEANUP",
+                cleanup_file.to_str().unwrap(),
+            ),
+            (
+                "THEGN_TEST_STDIN_HOLDER_EXITED",
+                exited_file.to_str().unwrap(),
+            ),
+        ];
         let message = vec![b'm'; 512 * 1024];
         assert!(message.len() <= MAX_BACKGROUND_COMMIT_MESSAGE_BYTES);
         let worker_loc = loc.clone();
@@ -821,30 +896,70 @@ mod unix_tests {
         let worker = std::thread::spawn(move || {
             let result = run_with_timeout(
                 &worker_loc,
-                &[],
+                &fixture_env,
                 &["-c", &alias, "hold"],
                 &message,
-                std::time::Duration::from_millis(500),
+                std::time::Duration::from_secs(2),
             );
             if sender.send(result).is_err() {}
         });
 
         let received = receiver.recv_timeout(std::time::Duration::from_secs(10));
-        let holder_pid: Option<i32> = std::fs::read_to_string(&pid_file)
+        let holder_pid: Option<i32> = std::fs::read_to_string(&ready_file)
             .ok()
             .and_then(|pid| pid.trim().parse().ok());
-        if let Some(pid) = holder_pid {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
         let error = received
             .expect("the stdin deadline must return despite the escaped pipe holder")
             .expect_err("the write cannot finish before the deadline");
+        let holder_pid = holder_pid.expect("fixture reports readiness after entering its session");
+        assert!(holder_pid > 0, "fixture reports its own positive pid");
+        assert_eq!(
+            unsafe { libc::getsid(holder_pid) },
+            holder_pid,
+            "fixture is still in the separate session it reported"
+        );
+        assert_eq!(
+            unsafe { libc::kill(holder_pid, 0) },
+            0,
+            "verified fixture still holds stdin when the runner returns"
+        );
+        let holder_pid_text = holder_pid.to_string();
+        std::fs::write(&cleanup_file, &holder_pid_text).unwrap();
+        let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !exited_file.exists() && std::time::Instant::now() < cleanup_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         worker.join().unwrap();
         assert!(
             error.downcast_ref::<BackgroundCommitTimeout>().is_some(),
             "stdin deadline is a typed timeout: {error:#}"
         );
-        assert!(holder_pid.is_some(), "alias recorded the escaped holder");
+        let exited_pid = std::fs::read_to_string(&exited_file)
+            .expect("fixture exits after its owner requests cleanup");
+        assert_eq!(exited_pid.trim(), holder_pid_text);
+    }
+
+    #[test]
+    fn stdin_holder_process_fixture() {
+        let (Ok(ready), Ok(cleanup), Ok(exited)) = (
+            std::env::var("THEGN_TEST_STDIN_HOLDER_READY"),
+            std::env::var("THEGN_TEST_STDIN_HOLDER_CLEANUP"),
+            std::env::var("THEGN_TEST_STDIN_HOLDER_EXITED"),
+        ) else {
+            return;
+        };
+        assert_eq!(unsafe { libc::setsid() }, std::process::id() as i32);
+        let pid = std::process::id().to_string();
+        std::fs::write(ready, &pid).unwrap();
+        let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < cleanup_deadline {
+            if std::fs::read_to_string(&cleanup).is_ok_and(|value| value == pid) {
+                std::fs::write(exited, pid).unwrap();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("stdin holder fixture timed out waiting for its owner cleanup");
     }
 
     #[test]
