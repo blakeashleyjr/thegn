@@ -621,9 +621,8 @@ fn resolve_program(plugin: &LoadedPlugin, cwd: Option<&Path>) -> Option<PathBuf>
     }
 }
 
-/// The plugin's own paths: its directory, its effective cwd `cwd` (already
-/// absolute, see `absolute_cwd`), and its program when that is a path or
-/// resolves on `PATH`.
+/// The plugin's own paths: its directory, an absolute effective cwd, and its
+/// program when that is a path or resolves on `PATH`.
 fn own_paths(plugin: &LoadedPlugin, cwd: Option<&Path>) -> Vec<PathBuf> {
     let mut own = Vec::new();
     if let Some(dir) = &plugin.dir {
@@ -638,10 +637,9 @@ fn own_paths(plugin: &LoadedPlugin, cwd: Option<&Path>) -> Vec<PathBuf> {
     own
 }
 
-/// The plugin's effective cwd as an absolute path. A relative cwd is
-/// resolved against the host's working directory, exactly as the loader's
-/// command check and an unsandboxed spawn resolve it, so the sandbox starts
-/// the plugin in that same directory instead of its state directory.
+/// Resolve the plugin's effective cwd against the host working directory for
+/// bwrap. Relative paths follow the loader's command check and unsandboxed
+/// spawn; callers canonicalize existing directories for bwrap's mount plan.
 fn absolute_cwd(plugin: &LoadedPlugin) -> Option<PathBuf> {
     let cwd = plugin.effective_cwd()?;
     if cwd.is_absolute() {
@@ -683,7 +681,12 @@ pub fn resolve_launch_in(
             containment: CONTAINMENT_NONE,
         });
     }
-    let cwd = absolute_cwd(plugin);
+    let bwrap_cwd = if matches!(backend, Backend::Bwrap(_)) {
+        absolute_cwd(plugin).map(|cwd| std::fs::canonicalize(&cwd).unwrap_or(cwd))
+    } else {
+        None
+    };
+    let resolved_cwd = bwrap_cwd.as_ref().or(cwd.as_ref());
     let refuse = |why: String| SpecProblem {
         plugin: plugin.spec.manifest.id.as_str().to_string(),
         problem: format!(
@@ -702,14 +705,14 @@ pub fn resolve_launch_in(
         .get(PLUGIN_STATE_DIR_ENV)
         .map(PathBuf::from)
         .ok_or_else(|| refuse("the plugin state directory was not resolved".to_string()))?;
-    let chdir = cwd
-        .clone()
+    let chdir = resolved_cwd
+        .cloned()
         .filter(|dir| dir.is_absolute() && dir.is_dir())
         .unwrap_or_else(|| state_dir.clone());
     let plan = mount_plan(
         host,
         &needs,
-        &own_paths(plugin, cwd.as_deref()),
+        &own_paths(plugin, resolved_cwd.map(PathBuf::as_path)),
         &state_dir,
         &chdir,
     )
@@ -734,7 +737,7 @@ pub fn resolve_launch_in(
     let launch_cwd = if matches!(backend, Backend::SandboxExec(_)) {
         Some(chdir)
     } else {
-        cwd
+        bwrap_cwd
     };
     Ok(PluginLaunch {
         argv,

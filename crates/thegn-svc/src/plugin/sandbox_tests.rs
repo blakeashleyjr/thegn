@@ -432,6 +432,72 @@ fn bwrap_launch_resolves_a_relative_cwd_for_chdir_and_mounts() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn bwrap_chdir_uses_the_canonical_target_of_a_symlinked_relative_cwd() {
+    use std::os::unix::fs::symlink;
+
+    let fx = fixture();
+    let target = fx._root.path().join("plugin-target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("run.sh"), "#!/bin/sh\n").unwrap();
+    symlink(&fx.home, fx._root.path().join("plugins")).unwrap();
+    symlink(&target, fx.home.join("demo")).unwrap();
+
+    let here = std::env::current_dir().unwrap();
+    let relative = fx
+        ._root
+        .path()
+        .join("plugins/demo")
+        .strip_prefix(&here)
+        .unwrap()
+        .to_path_buf();
+    let mut plugin = loaded(spec("demo", &["./run.sh"], &[]));
+    plugin.spec.cwd = relative.display().to_string();
+    let backend = Backend::Bwrap(PathBuf::from("/usr/bin/bwrap"));
+    let launch = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap();
+
+    let canonical = std::fs::canonicalize(&target).unwrap();
+    let chdir = launch
+        .argv
+        .iter()
+        .position(|arg| arg == "--chdir")
+        .map(|index| PathBuf::from(&launch.argv[index + 1]))
+        .expect("bwrap argv has --chdir");
+    assert_eq!(chdir, canonical, "{:?}", launch.argv);
+    assert!(
+        launch.argv.windows(3).any(|window| {
+            window[0] == "--ro-bind"
+                && Path::new(&window[1]) == canonical
+                && Path::new(&window[2]) == canonical
+        }),
+        "canonical plugin cwd is not mounted read-only: {:?}",
+        launch.argv
+    );
+}
+
+#[test]
+fn sandbox_exec_keeps_relative_cwd_out_of_its_path_grants() {
+    let fx = fixture();
+    let plugin_dir = fx._root.path().join("plugins/demo");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let here = std::env::current_dir().unwrap();
+    let relative = plugin_dir.strip_prefix(&here).unwrap();
+    let mut plugin = loaded(spec("demo", &["/bin/sh", "-c", "true"], &[]));
+    plugin.spec.cwd = relative.display().to_string();
+
+    let backend = Backend::SandboxExec(PathBuf::from("/usr/bin/sandbox-exec"));
+    let launch = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap();
+    let cwd = launch.cwd.expect("sandbox-exec launch has a cwd");
+    assert!(cwd.ends_with("plugins/demo"), "{}", cwd.display());
+    let canonical = std::fs::canonicalize(&plugin_dir).unwrap();
+    assert!(
+        !launch.argv[2].contains(&format!("(subpath \"{}\")", canonical.display())),
+        "relative cwd unexpectedly received a Seatbelt path grant: {}",
+        launch.argv[2]
+    );
+}
+
 #[test]
 fn plan_refuses_fs_grants_that_reach_hidden_dirs_or_contain_home() {
     let fx = fixture();
