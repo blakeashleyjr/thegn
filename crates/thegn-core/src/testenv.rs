@@ -132,7 +132,7 @@ impl EnvGuard {
             restore: Vec::new(),
         };
         for (k, new) in ops {
-            guard.restore.push((k.clone(), std::env::var_os(&k)));
+            let previous = std::env::var_os(&k);
             // SAFETY: the guard holds ENV_LOCK for its whole lifetime, so no
             // other ENV_LOCK-respecting test reads/writes the env concurrently.
             unsafe {
@@ -141,6 +141,7 @@ impl EnvGuard {
                     None => std::env::remove_var(&k),
                 }
             }
+            guard.restore.push((k, previous));
         }
         guard
     }
@@ -635,6 +636,18 @@ mod tests {
             super::EnvGuard::set(&[(KEY, "leaked"), ("THEGN_TESTENV_BAD_VALUE", "nul\0byte")])
         });
         assert!(result.is_err(), "a NUL in a value must make set_var panic");
+        let _lock = super::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(std::env::var_os(KEY), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_guard_restores_earlier_vars_when_a_later_key_is_invalid() {
+        const KEY: &str = "THEGN_TESTENV_INVALID_KEY_RESTORE";
+        let result = std::panic::catch_unwind(|| {
+            super::EnvGuard::set(&[(KEY, "leaked"), ("THEGN_TESTENV_BAD=KEY", "value")])
+        });
+        assert!(result.is_err(), "an equals sign in a key must make set_var panic");
         let _lock = super::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(std::env::var_os(KEY), None);
     }

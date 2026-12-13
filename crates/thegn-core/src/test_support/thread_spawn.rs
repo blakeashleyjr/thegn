@@ -94,8 +94,11 @@ fn inline_test_module_start(code: &str) -> Option<usize> {
 /// that is only a string (`feature = "test"`) or sits under `not(..)` or
 /// `any(..)` does not count.
 fn has_test_only_cfg(attributes: &str) -> bool {
+    let attributes = crate::test_support::ratchet::blank_literals(
+        &crate::test_support::ratchet::code_only(attributes),
+    );
     let opener = Regex::new(r"#\[\s*cfg\s*\(").expect("cfg opener regex is valid");
-    opener.find_iter(attributes).any(|open| {
+    opener.find_iter(&attributes).any(|open| {
         balanced_args(&attributes[open.end()..]).is_some_and(|args| {
             let [predicate] = args.as_slice() else {
                 return false;
@@ -237,6 +240,19 @@ mod tests {
         for (source, expected) in cases {
             assert_eq!(spawns_unnamed_thread(source), expected, "{source}");
         }
+    }
+
+    #[test]
+    fn cfg_text_inside_doc_literals_does_not_hide_production_modules() {
+        let source = r##"#[doc = "Example: #[cfg (test)]"]
+mod production {
+    thread::spawn(|| {});
+    std::thread::Builder::new().name("bad-worker");
+}"##;
+
+        assert!(spawns_unnamed_thread(source));
+        assert!(builds_thread_directly(source));
+        assert_eq!(bad_thread_name_literals(source), vec!["bad-worker".to_string()]);
     }
 
     #[test]

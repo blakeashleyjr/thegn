@@ -277,14 +277,21 @@ fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
             index += 1;
             if bytes.get(index) == Some(&b'u') && bytes.get(index + 1) == Some(&b'{') {
                 index += 2;
-                let digits_start = index;
-                while bytes
-                    .get(index)
-                    .is_some_and(|byte| byte.is_ascii_hexdigit())
-                {
-                    index += 1;
+                let mut digits = 0;
+                while let Some(byte) = bytes.get(index) {
+                    if byte.is_ascii_hexdigit() {
+                        digits += 1;
+                        index += 1;
+                    } else if *byte == b'_' && digits > 0
+                        && bytes
+                            .get(index + 1)
+                            .is_some_and(|next| next.is_ascii_hexdigit())
+                    {
+                        index += 1;
+                    } else {
+                        break;
+                    }
                 }
-                let digits = index - digits_start;
                 if !(1..=6).contains(&digits) || bytes.get(index) != Some(&b'}') {
                     return None;
                 }
@@ -379,7 +386,7 @@ pub fn code_only(body: &str) -> String {
 /// with spaces of the same byte length, so byte offsets still line up with
 /// `code` but literal text can neither look like code nor hide statement
 /// boundaries (`;`, `{`, `}` inside a `format!` string).
-fn blank_literals(code: &str) -> String {
+pub(crate) fn blank_literals(code: &str) -> String {
     let bytes = code.as_bytes();
     let mut output = String::with_capacity(code.len());
     let mut index = 0;
@@ -600,6 +607,15 @@ pub fn discards_spawned_child(body: &str) -> bool {
     let code = blank_literals(&code_only(body));
     code.match_indices(".spawn()").any(|(at, _)| {
         let after = code[at + ".spawn()".len()..].trim_start();
+        // These chains consume or otherwise retain the spawned child before
+        // yielding their result, even when that result is later discarded.
+        let ownership_tail = after.strip_prefix('?').unwrap_or(after).trim_start();
+        if [".wait(", ".wait_with_output(", ".and_then("]
+            .iter()
+            .any(|chain| ownership_tail.starts_with(*chain))
+        {
+            return false;
+        }
         // `.ok()?` / `.is_ok()` / `.is_err()` are distinguished by what follows the call.
         let discarded_tail = if let Some(rest) = after.strip_prefix(".ok()") {
             !rest.trim_start().starts_with('?')
@@ -857,12 +873,18 @@ mod tests {
         assert!(discards_spawned_child(
             "fn d() { let _ = Command::new(\"x\").arg(&'}'.to_string()).spawn(); }"
         ));
+        assert!(discards_spawned_child(
+            r#"fn e() { drop(Command::new("x").arg('\u{00_7D}'.to_string()).spawn()); }"#
+        ));
         // Text inside a literal is never code.
         assert!(!discards_spawned_child(
-            "fn e() { let hint = \"let _ = cmd.spawn();\"; let c = cmd.spawn()?; }"
+            "fn f() { let hint = \"let _ = cmd.spawn();\"; let c = cmd.spawn()?; }"
         ));
         assert!(!discards_spawned_child(
-            "fn f() { let c = cmd.spawn()?; log(\"x.spawn().ok();\"); }"
+            "fn g() { let c = cmd.spawn()?; log(\"x.spawn().ok();\"); }"
+        ));
+        assert!(!discards_spawned_child(
+            r#"fn h() { drop(Command::new(format!("{bin}")).spawn()?.wait_with_output()); }"#
         ));
     }
 
