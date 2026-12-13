@@ -160,8 +160,8 @@ pub struct SessionLayout {
     /// …and ends with this extension, without the dot (`"jsonl"`).
     pub extension: &'static str,
     /// The session id is the UUID that ends the stem rather than the whole
-    /// stem (`true` for Codex: `rollout-<ts>-<uuid>.jsonl`, whose `resume` /
-    /// `fork` accept only the UUID).
+    /// stem (`true` for Codex, whose rollout filename carries the native
+    /// thread UUID at the end or immediately before a revised-rollout suffix).
     pub id_is_trailing_uuid: bool,
 }
 
@@ -175,9 +175,9 @@ impl SessionLayout {
     }
 
     /// The session id carried by a transcript filename: its stem (the name with
-    /// the extension stripped), or the stem's trailing UUID when
-    /// `id_is_trailing_uuid`. `None` when the name is not one of ours, or
-    /// carries no trailing UUID where one is required.
+    /// the extension stripped), or the Codex native thread UUID when
+    /// `id_is_trailing_uuid`. Revised Codex rollouts carry a separate rollout
+    /// UUID after `_`; `None` when the name is not ours or lacks a valid id.
     pub fn session_id(&self, filename: &str) -> Option<String> {
         if !self.matches(filename) {
             return None;
@@ -189,8 +189,17 @@ impl SessionLayout {
         if !self.id_is_trailing_uuid {
             return Some(stem);
         }
-        let tail = stem.get(stem.len().checked_sub(UUID_LEN)?..)?;
-        let boundary_ok = stem.len() == UUID_LEN || stem[..stem.len() - UUID_LEN].ends_with('-');
+        let thread_stem = if let Some((thread, rollout)) = stem.rsplit_once('_') {
+            if !is_uuid(rollout) {
+                return None;
+            }
+            thread
+        } else {
+            &stem
+        };
+        let tail = thread_stem.get(thread_stem.len().checked_sub(UUID_LEN)?..)?;
+        let boundary_ok = thread_stem.len() == UUID_LEN
+            || thread_stem[..thread_stem.len() - UUID_LEN].ends_with('-');
         (boundary_ok && is_uuid(tail)).then(|| tail.to_string())
     }
 }
@@ -1297,14 +1306,18 @@ mod tests {
             "non-rollout is not a session"
         );
         assert!(!codex.matches("rollout-2026.txt"), "wrong extension");
-        // Upstream `codex resume|fork` only accepts the thread UUID (it
-        // rejects anything `Uuid::parse_str` refuses), so the id is the
-        // stem's trailing UUID, never the whole `rollout-<ts>-<uuid>` stem.
+        // This is Codex's native thread ID, not the rollout filename stem.
         let rollout = "rollout-2026-08-12T10-00-00-0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b.jsonl";
         assert!(codex.matches(rollout));
         assert_eq!(
             codex.session_id(rollout).as_deref(),
             Some("0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b")
+        );
+        let revised = "rollout-2026-08-12T10-00-00-0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b_0299a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5c.jsonl";
+        assert_eq!(
+            codex.session_id(revised).as_deref(),
+            Some("0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"),
+            "revised rollout IDs remain the native thread UUID"
         );
         assert_eq!(
             codex.session_id("rollout-2026-08-12T10-00-00-abc.jsonl"),

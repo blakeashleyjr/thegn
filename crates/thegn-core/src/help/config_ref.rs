@@ -47,8 +47,8 @@ fn strip_hash(line: &str) -> &str {
 
 /// The header text when `line` is a TOML table header: an unindented
 /// `[name]` / `[[name]]` with an optional trailing comment, where `name` is a
-/// dotted key (bare or quoted parts). Indented lines and array values such as
-/// `["a", "b"],` are not headers.
+/// dotted key (bare or quoted parts). Array context is tracked by the page
+/// renderer, so array values that look like headers are not section breaks.
 fn table_header(line: &str) -> Option<&str> {
     let (open, close) = if line.starts_with("[[") {
         ("[[", "]]")
@@ -62,8 +62,11 @@ fn table_header(line: &str) -> Option<&str> {
     let bytes = line.as_bytes();
     let mut quote: Option<u8> = None;
     let mut end = None;
+    let mut escaped = false;
     for (i, &b) in bytes.iter().enumerate().skip(inner_start) {
         match quote {
+            Some(b'"') if escaped => escaped = false,
+            Some(b'"') if b == b'\\' => escaped = true,
             Some(q) if b == q => quote = None,
             Some(_) => {}
             None if b == b'"' || b == b'\'' => quote = Some(b),
@@ -86,19 +89,32 @@ fn table_header(line: &str) -> Option<&str> {
     dotted_key(name).then_some(line)
 }
 
-/// Whether `name` is a dotted TOML key with at least one bare part
-/// (`a`, `a.b`, `a."b c"`); a lone quoted string (`"c"`) is rejected
-/// because it is far likelier an array element than a table name.
+/// Whether `name` is a dotted TOML key (`a`, `a.b`, `a."b c"`, or `"c"`).
 fn dotted_key(name: &str) -> bool {
-    let mut has_bare = false;
     let mut rest = name;
     loop {
         rest = rest.trim_start();
         if let Some(q @ ('"' | '\'')) = rest.chars().next() {
-            let Some(close) = rest[1..].find(q) else {
+            let mut escaped = false;
+            let mut close = None;
+            for (index, ch) in rest.char_indices().skip(1) {
+                if q == '"' && escaped {
+                    escaped = false;
+                    continue;
+                }
+                if q == '"' && ch == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if ch == q {
+                    close = Some(index);
+                    break;
+                }
+            }
+            let Some(close) = close else {
                 return false;
             };
-            rest = &rest[close + 2..];
+            rest = &rest[close + q.len_utf8()..];
         } else {
             let len = rest
                 .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
@@ -106,13 +122,61 @@ fn dotted_key(name: &str) -> bool {
             if len == 0 {
                 return false;
             }
-            has_bare = true;
             rest = &rest[len..];
         }
         rest = rest.trim_start();
         match rest.strip_prefix('.') {
             Some(r) => rest = r,
-            None => return rest.is_empty() && has_bare,
+            None => return rest.is_empty(),
+        }
+    }
+}
+
+/// Update the open TOML array depth for a non-header line. Quoted strings and
+/// comments do not contribute brackets; quoted-key escapes are handled too.
+fn update_array_depth(line: &str, depth: &mut usize, multiline_quote: &mut Option<u8>) {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(q) = *multiline_quote {
+            if q == b'"' && bytes[index] == b'\\' {
+                index += 2;
+            } else if bytes[index..].starts_with(&[q, q, q]) {
+                *multiline_quote = None;
+                index += 3;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        match bytes[index] {
+            b'#' => break,
+            q @ (b'"' | b'\'') if bytes[index..].starts_with(&[q, q, q]) => {
+                *multiline_quote = Some(q);
+                index += 3;
+            }
+            q @ (b'"' | b'\'') => {
+                index += 1;
+                while index < bytes.len() {
+                    if q == b'"' && bytes[index] == b'\\' {
+                        index += 2;
+                    } else if bytes[index] == q {
+                        index += 1;
+                        break;
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+            b'[' => {
+                *depth += 1;
+                index += 1;
+            }
+            b']' => {
+                *depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            _ => index += 1,
         }
     }
 }
@@ -146,14 +210,16 @@ pub fn page(example: &str) -> String {
         body: Vec::new(),
     }];
     let mut pending: Vec<String> = Vec::new();
+    let mut array_depth = 0;
+    let mut multiline_quote = None;
 
     for line in lines {
         let t = line.trim_start();
-        if t.starts_with('#') {
+        if multiline_quote.is_none() && t.starts_with('#') {
             pending.push(line.to_string());
             continue;
         }
-        if table_header(line).is_some() {
+        if array_depth == 0 && multiline_quote.is_none() && table_header(line).is_some() {
             // A comment block directly above a table header is its prose.
             let prose = pending
                 .drain(..)
@@ -173,6 +239,7 @@ pub fn page(example: &str) -> String {
             push_body_blank(&mut cur.body);
             continue;
         }
+        update_array_depth(line, &mut array_depth, &mut multiline_quote);
         // A key line: preceding comments document it — keep them in the fence.
         cur.body.append(&mut pending);
         cur.body.push(line.to_string());
@@ -339,8 +406,11 @@ name = \"x\"
 # Argument pairs, one per line.
 pairs = [
   [\"a\", \"b\"],
-[\"c\"]
+[1]
 ]
+message = \"\"\"
+[1]
+\"\"\"
 after = 1
 
 [ui] # trailing comment
@@ -367,8 +437,37 @@ language = \"auto\"
         assert!(agents_fence.contains("# Argument pairs, one per line."));
         assert!(agents_fence.contains("pairs = ["));
         assert!(agents_fence.contains("  [\"a\", \"b\"],"));
-        assert!(agents_fence.contains("[\"c\"]"));
+        assert!(agents_fence.contains("[1]"));
+        assert!(agents_fence.contains("message = \"\"\"\n[1]\n\"\"\""));
         assert!(agents_fence.contains("after = 1"));
+    }
+
+    #[test]
+    fn quoted_table_headers_keep_their_own_sections() {
+        let example = "\
+[\"agent settings\"]
+enabled = true
+
+[\"agent \\\"settings\\\"\"]
+mode = \"safe\"
+
+[[\"named agents\"]]
+name = \"worker\"
+";
+        let src = page(example);
+        let headers: Vec<&str> = src.lines().filter(|l| l.starts_with("## ")).collect();
+        assert_eq!(
+            headers,
+            vec![
+                "## `[\"agent settings\"]`",
+                "## `[\"agent \\\"settings\\\"]`",
+                "## `[[\"named agents\"]]`",
+            ],
+            "{src}"
+        );
+        assert!(src.contains("enabled = true"));
+        assert!(src.contains("mode = \"safe\""));
+        assert!(src.contains("name = \"worker\""));
     }
 
     #[test]
@@ -381,7 +480,17 @@ language = \"auto\"
         );
         assert_eq!(table_header("  [theme]"), None, "indented");
         assert_eq!(table_header("[\"a\", \"b\"],"), None, "array value");
-        assert_eq!(table_header("[\"c\"]"), None, "quoted-only element");
+        assert_eq!(table_header("[\"c\"]"), Some("[\"c\"]"));
+        assert_eq!(
+            table_header("[\"agent \\\"settings\\\"\"]"),
+            Some("[\"agent \\\"settings\\\"\"]"),
+            "escaped quote in quoted table name"
+        );
+        assert_eq!(
+            table_header("[[\"named agents\"]]"),
+            Some("[[\"named agents\"]]"),
+            "quoted array-of-tables name"
+        );
         assert_eq!(table_header("[1, 2]"), None);
         assert_eq!(table_header("[]"), None);
         assert_eq!(table_header("[theme] x"), None, "trailing junk");
