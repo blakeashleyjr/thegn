@@ -199,14 +199,14 @@ impl Db {
                 crate::util::now()
             ],
         )?;
-        // Prune to the newest MAX rows, but never the row just written (it can
-        // sort oldest when other rows carry future `started_at` stamps — clock
-        // stepped back, or a fast-clocked host) nor another live clone's
-        // 'cloning' row. Stale 'cloning' rows of dead owners stay prunable.
+        // Prune to the newest MAX terminal rows, but never the row just written
+        // or any in-progress clone. The owner PID probe can be false across PID
+        // namespaces, so every 'cloning' row must survive until finalized or
+        // reconciled.
         let victims: Vec<(String, String, Option<i64>)> = {
             let mut statement = tx.prepare(
                 "SELECT dest, state, clone_pid FROM workspace_clone_provenance
-                 WHERE dest <> ?2 AND dest NOT IN (
+                 WHERE dest <> ?2 AND state <> 'cloning' AND dest NOT IN (
                      SELECT dest FROM workspace_clone_provenance
                      ORDER BY started_at DESC, dest ASC LIMIT ?1
                  )",
@@ -598,6 +598,10 @@ mod tests {
                 db.begin_clone_provenance(&new(&dest, 7), &|_| false)
                     .unwrap()
             );
+            assert!(
+                db.finish_clone_provenance(dest.as_str(), 7, CloneProvenanceState::Complete)
+                    .unwrap()
+            );
         }
         db.conn()
             .execute(
@@ -636,20 +640,22 @@ mod tests {
     fn prune_never_evicts_the_fresh_row_or_live_clones_under_clock_skew() {
         // THE-3453: with MAX rows stamped in the future (clock stepped back,
         // or a fast-clocked host wrote them), the just-inserted row sorts
-        // oldest. The prune must not evict it — nor another live process's
-        // 'cloning' row — inside the same transaction. A dead owner's stale
-        // 'cloning' row stays prunable so crashes cannot grow the table.
+        // oldest. The prune must not evict it or another 'cloning' row, even
+        // when the owner PID probe says that owner is dead.
         let db = Db::open_memory().unwrap();
+        let root = std::env::temp_dir().join("thegn-clone-provenance-prune");
+        let live = root.join("live").to_string_lossy().into_owned();
+        let stale = root.join("stale").to_string_lossy().into_owned();
         let alive = |pid: u32| pid == 5;
-        for (dest, pid) in [("/ws/live", 5), ("/ws/stale", 6)] {
-            assert!(db.begin_clone_provenance(&new(dest, pid), &alive).unwrap());
+        for (dest, pid) in [(&live, 5), (&stale, 6)] {
+            assert!(db.begin_clone_provenance(&new(dest.as_str(), pid), &alive).unwrap());
         }
         db.conn()
             .execute("UPDATE workspace_clone_provenance SET started_at = 1", [])
             .unwrap();
         for index in 0..MAX_CLONE_PROVENANCE_ROWS {
-            let dest = format!("/ws/f{index}");
-            assert!(db.begin_clone_provenance(&new(&dest, 7), &alive).unwrap());
+            let dest = root.join(format!("f{index}")).to_string_lossy().into_owned();
+            assert!(db.begin_clone_provenance(&new(dest.as_str(), 7), &alive).unwrap());
             assert!(
                 db.finish_clone_provenance(&dest, 7, CloneProvenanceState::Complete)
                     .unwrap()
@@ -658,33 +664,36 @@ mod tests {
         db.conn()
             .execute(
                 "UPDATE workspace_clone_provenance
-                 SET started_at = 4102444800 + rowid WHERE dest LIKE '/ws/f%'",
+                 SET started_at = 4102444800 + rowid WHERE state = 'complete'",
                 [],
             )
             .unwrap();
+        let new_dest = root.join("new").to_string_lossy().into_owned();
+        assert!(db.begin_clone_provenance(&new(new_dest.as_str(), 8), &alive).unwrap());
         assert!(
-            db.begin_clone_provenance(&new("/ws/new", 8), &alive)
-                .unwrap()
-        );
-        assert!(
-            db.clone_provenance("/ws/new").unwrap().is_some(),
+            db.clone_provenance(new_dest.as_str()).unwrap().is_some(),
             "the freshly begun row survives its own prune"
         );
         assert!(
-            db.clone_provenance("/ws/live").unwrap().is_some(),
+            db.clone_provenance(live.as_str()).unwrap().is_some(),
             "another live process's clone is not evicted"
         );
         assert!(
-            db.clone_provenance("/ws/stale").unwrap().is_none(),
-            "a dead owner's stale 'cloning' row is still pruned"
+            db.clone_provenance(stale.as_str()).unwrap().is_some(),
+            "a cloning row survives a false-negative owner PID probe"
         );
         assert!(
-            db.finish_clone_provenance("/ws/new", 8, CloneProvenanceState::Complete)
+            db.finish_clone_provenance(new_dest.as_str(), 8, CloneProvenanceState::Complete)
                 .unwrap()
         );
         assert!(
-            db.finish_clone_provenance("/ws/live", 5, CloneProvenanceState::Complete)
+            db.finish_clone_provenance(live.as_str(), 5, CloneProvenanceState::Complete)
                 .unwrap()
+        );
+        assert!(
+            db.finish_clone_provenance(stale.as_str(), 6, CloneProvenanceState::Complete)
+                .unwrap(),
+            "a retained cloning row can still be finalized"
         );
     }
 

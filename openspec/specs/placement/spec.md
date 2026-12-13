@@ -332,7 +332,9 @@ onto already-paid hosts keeps serving.
 - **WHEN** reading a compute budget row errors (database busy past its
   timeout, missing or corrupt table)
 - **THEN** paid creates are refused (or queued per `on_exhaustion`) exactly as
-  on a cap breach, never allowed as if no budget existed
+  on a cap breach, never allowed as if no budget existed, and the operator sees
+  the failing scope and underlying database error in the refusal or queue
+  diagnostic
 
 #### Scenario: Accrual is idempotent across gaps
 

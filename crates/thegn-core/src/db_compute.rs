@@ -79,8 +79,8 @@ pub enum ComputeVerdict {
     Allow,
     /// Kill-switch or cap breach with `on_exhaustion` ∈ {reject, error}.
     Refuse(String),
-    /// Cap breach with `on_exhaustion = queue`.
-    Queue,
+    /// Cap breach or unreadable ledger with `on_exhaustion = queue`.
+    Queue(String),
 }
 
 /// Walk `global` (+ the zone scope when any): kill-switch always refuses; a
@@ -104,7 +104,9 @@ pub fn check_compute_budget<S: ComputeLedgerStore>(
             Ok(None) => continue,
             Err(e) => {
                 return if queue_on_breach {
-                    ComputeVerdict::Queue
+                    ComputeVerdict::Queue(format!(
+                        "compute ledger unreadable ({scope}): {e:#}"
+                    ))
                 } else {
                     ComputeVerdict::Refuse(format!("compute ledger unreadable ({scope}): {e:#}"))
                 };
@@ -122,7 +124,7 @@ pub fn check_compute_budget<S: ComputeLedgerStore>(
                 b.spent_cost, limit
             );
             return if queue_on_breach {
-                ComputeVerdict::Queue
+                ComputeVerdict::Queue(why)
             } else {
                 ComputeVerdict::Refuse(why)
             };
@@ -410,7 +412,7 @@ mod tests {
         assert_eq!(check_compute_budget(&db, None, true), ComputeVerdict::Allow);
         assert_eq!(
             check_compute_budget(&db, Some("clientA"), true),
-            ComputeVerdict::Queue
+            ComputeVerdict::Queue("compute cap reached (zone:clientA: 10.00/10.00 USD)".to_string())
         );
         assert!(matches!(
             check_compute_budget(&db, Some("clientA"), false),
@@ -437,14 +439,19 @@ mod tests {
             ComputeVerdict::Refuse(why) => {
                 assert!(why.contains("global"), "{why}");
                 assert!(why.contains("unreadable"), "{why}");
+                assert!(why.contains("compute_budgets"), "{why}");
+                assert!(why.contains("no such table"), "{why}");
             }
             other => panic!("ledger outage must refuse, got {other:?}"),
         }
-        assert_eq!(
-            check_compute_budget(&db, Some("clientA"), true),
-            ComputeVerdict::Queue,
-            "queue_on_breach defers instead of refusing"
-        );
+        match check_compute_budget(&db, None, true) {
+            ComputeVerdict::Queue(why) => {
+                assert!(why.contains("global"), "{why}");
+                assert!(why.contains("compute_budgets"), "{why}");
+                assert!(why.contains("no such table"), "{why}");
+            }
+            other => panic!("ledger outage must queue with a diagnostic, got {other:?}"),
+        }
     }
 
     #[test]
