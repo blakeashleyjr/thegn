@@ -31,9 +31,10 @@ pub enum Action {
     //
     // Bespoke `--worktree` (not the shared `super::target::WorktreeTarget`):
     // its no-arg default is "the most recent decision overall", NOT the
-    // current worktree, so it must never be resolved against the cwd.
+    // current worktree, so only an explicit filter is resolved against cwd.
     Explain {
-        /// Worktree path (defaults to the most recent decision overall).
+        /// Worktree path (defaults to the newest decision overall). An explicit relative path is
+        /// resolved from cwd.
         #[arg(long)]
         worktree: Option<String>,
         /// Hidden legacy spelling: the trailing positional worktree.
@@ -61,8 +62,8 @@ pub enum Action {
         /// Release the kill-switch.
         #[arg(long)]
         unkill: bool,
-        /// Change a scope that is neither `global`, a configured zone or
-        /// provider, nor already in the ledger (nothing would charge it).
+        /// Change a scope that is neither `global`, a configured zone nor
+        /// provider. Every unknown scope mutation requires this flag.
         #[arg(long)]
         force: bool,
     },
@@ -135,20 +136,16 @@ fn budget(
     force: bool,
 ) -> Result<()> {
     use thegn_core::store::ComputeLedgerStore;
+    let mutating = set_limit.is_some() || kill || unkill;
+    if mutating && !force && !budget_scope_configured(cfg, scope) {
+        let safe_scope = thegn_svc::lsp::sanitize_for_terminal(&format!("{scope:?}"));
+        return Err(crate::public_refusal(format!(
+            "placement: unknown budget scope {safe_scope}; expected `global`, `zone:<configured zone>` or `provider:<configured provider>`; pass --force to change it"
+        )));
+    }
     let db = Db::open()?;
     // Config-declared caps land first (the zone-CLI idiom), so `show` is live.
     thegn_core::zone::sync_compute_budget_caps(cfg, &db);
-    let mutating = set_limit.is_some() || kill || unkill;
-    if mutating
-        && !force
-        && !budget_scope_configured(cfg, scope)
-        && db.compute_budget(scope)?.is_none()
-    {
-        anyhow::bail!(
-            "unknown budget scope {scope:?}: nothing charges it (expected `global`, \
-             `zone:<configured zone>` or `provider:<configured provider>`); pass --force to set it anyway"
-        );
-    }
     if let Some(limit) = set_limit {
         let cap = (limit > 0.0).then_some(limit);
         db.set_compute_budget_limits(scope, "monthly", cap, 0)?;
@@ -426,9 +423,19 @@ mod tests {
     #[test]
     fn explain_filter_makes_a_relative_worktree_absolute() {
         let t = tempfile::tempdir().unwrap();
-        let canon = t.path().canonicalize().unwrap();
+        let repo = t.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        #[expect(clippy::disallowed_methods)]
+        let output = thegn_core::util::git_cmd(&repo)
+            .args(["-c", "commit.gpgsign=false", "init", "-q"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let sub = repo.join("src");
+        std::fs::create_dir(&sub).unwrap();
+        let canon = repo.canonicalize().unwrap();
         assert_eq!(
-            explain_filter(Some(".".into()), t.path()),
+            explain_filter(Some(".".into()), &sub),
             Some(canon.to_string_lossy().into_owned())
         );
         assert_eq!(

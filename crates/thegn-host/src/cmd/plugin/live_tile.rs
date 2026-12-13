@@ -16,12 +16,15 @@ pub(super) const MAX_OUTSTANDING_REQUESTS: usize = thegn_svc::plugin::session::M
 
 #[derive(Default)]
 pub(super) struct Inbox {
-    latest_view: Option<AppView>,
+    latest_view: Option<(u64, AppView)>,
     rejected_views: u64,
+    sequence: u64,
+    transient_note: Option<(u64, String)>,
     events: VecDeque<Incoming>,
     /// Plugin requests awaiting a "denied" reply, queued apart from `events` so
     /// a junk or response flood can never crowd one out (THE-3306).
     requests: VecDeque<u64>,
+    request_overflow: bool,
     dropped: u64,
     exited: Option<Option<i32>>,
     signalled: bool,
@@ -46,6 +49,8 @@ pub(super) struct LiveTile {
     dirty: bool,
     area: Rect,
     pending: BTreeMap<u64, Pending>,
+    pending_denials: VecDeque<u64>,
+    denial_retry_at: Option<Instant>,
     /// Transient note (rejected views, dropped events); cleared when a valid
     /// view arrives so later UI diagnostics surface again.
     status_note: Option<String>,
@@ -69,6 +74,8 @@ impl LiveTile {
             dirty: true,
             area: Rect::default(),
             pending: BTreeMap::new(),
+            pending_denials: VecDeque::new(),
+            denial_retry_at: None,
             status_note: None,
             exit_note: None,
             request_timeout,
@@ -220,8 +227,18 @@ pub(super) fn on_session_event(
                     .cloned()
                     .and_then(|value| serde_json::from_value::<AppView>(value).ok());
                 match view {
-                    Some(view) if view.validate().is_ok() => inbox.latest_view = Some(view),
-                    _ => inbox.rejected_views = inbox.rejected_views.saturating_add(1),
+                    Some(view) if view.validate().is_ok() => {
+                        inbox.sequence = inbox.sequence.saturating_add(1);
+                        inbox.latest_view = Some((inbox.sequence, view));
+                    }
+                    _ => {
+                        inbox.sequence = inbox.sequence.saturating_add(1);
+                        inbox.rejected_views = inbox.rejected_views.saturating_add(1);
+                        inbox.transient_note = Some((
+                            inbox.sequence,
+                            format!("{} invalid plugin view(s) rejected", inbox.rejected_views),
+                        ));
+                    }
                 }
             }
             SessionEvent::Message(message) => {
@@ -239,6 +256,7 @@ pub(super) fn on_session_event(
             || !inbox.events.is_empty()
             || !inbox.requests.is_empty()
             || inbox.rejected_views > 0
+            || inbox.request_overflow
             || inbox.exited.is_some();
         let signal = changed && !inbox.signalled;
         if signal {
@@ -252,18 +270,48 @@ pub(super) fn on_session_event(
 }
 
 fn push_event(inbox: &mut Inbox, event: Incoming) {
+    if matches!(&event, Incoming::Request { .. }) && inbox.requests.len() >= MAX_PENDING_EVENTS {
+        inbox.request_overflow = true;
+        inbox.dropped = inbox.dropped.saturating_add(1);
+        inbox.sequence = inbox.sequence.saturating_add(1);
+        inbox.transient_note = Some((
+            inbox.sequence,
+            format!("{} events dropped", inbox.dropped),
+        ));
+        return;
+    }
     let queued = match &event {
         Incoming::Request { .. } => inbox.requests.len(),
         Incoming::Response(_) | Incoming::Junk => inbox.events.len(),
     };
     if queued >= MAX_PENDING_EVENTS {
         inbox.dropped = inbox.dropped.saturating_add(1);
+        inbox.sequence = inbox.sequence.saturating_add(1);
+        inbox.transient_note = Some((
+            inbox.sequence,
+            format!("{} events dropped", inbox.dropped),
+        ));
         return;
     }
     match event {
         Incoming::Request { id } => inbox.requests.push_back(id),
         other => inbox.events.push_back(other),
     }
+}
+
+fn admit_denials(
+    pending: &mut VecDeque<u64>,
+    mut respond: impl FnMut(&RpcResponse) -> Result<(), thegn_svc::plugin::session::SessionFailure>,
+) -> Result<(), thegn_svc::plugin::session::SessionFailure> {
+    while let Some(id) = pending.front().copied() {
+        let response = RpcResponse::err(
+            id,
+            RpcError::new(RpcErrorCode::Denied, "plugin preview grants no host calls"),
+        );
+        respond(&response)?;
+        pending.pop_front();
+    }
+    Ok(())
 }
 
 impl AppTile for LiveTile {
@@ -276,35 +324,75 @@ impl AppTile for LiveTile {
     }
 
     fn pump(&mut self) -> bool {
-        let (latest_view, events, requests, rejected, dropped, exited) = {
+        let (
+            latest_view,
+            events,
+            requests,
+            request_overflow,
+            _rejected,
+            _dropped,
+            transient_note,
+            exited,
+        ) = {
             let mut inbox = self.inbox.lock().unwrap_or_else(|error| error.into_inner());
             inbox.signalled = false;
             (
                 inbox.latest_view.take(),
                 std::mem::take(&mut inbox.events),
                 std::mem::take(&mut inbox.requests),
+                std::mem::take(&mut inbox.request_overflow),
                 std::mem::take(&mut inbox.rejected_views),
                 std::mem::take(&mut inbox.dropped),
+                std::mem::take(&mut inbox.transient_note),
                 inbox.exited.take(),
             )
         };
         let mut changed = false;
-        if let Some(view) = latest_view {
+        let view_sequence = latest_view.as_ref().map(|(sequence, _)| *sequence);
+        if let Some((sequence, view)) = latest_view {
             match self.ui.replace_view(view) {
-                Ok(()) => self.status_note = None,
+                Ok(()) => {
+                    if transient_note
+                        .as_ref()
+                        .is_none_or(|(note_sequence, _)| *note_sequence <= sequence)
+                    {
+                        self.status_note = None;
+                    }
+                }
                 Err(error) => self.ui.delivery_failed(error),
             }
             changed = true;
         }
+        let had_requests = !requests.is_empty();
         for id in requests {
-            let response = RpcResponse::err(
-                id,
-                RpcError::new(RpcErrorCode::Denied, "plugin preview grants no host calls"),
+            self.pending_denials.push_back(id);
+        }
+        if request_overflow {
+            self.writer.close();
+            self.pending_denials.clear();
+            self.denial_retry_at = None;
+            self.status_note = Some(
+                "plugin preview host-call queue exhausted; session closed".into(),
             );
-            if let Err(error) = self.writer.respond(&response) {
-                tracing::debug!(target: "thegn::plugin::preview", %error, "denial not delivered");
-            }
             changed = true;
+        } else {
+            let has_pending_denials = !self.pending_denials.is_empty();
+            let writer = &self.writer;
+            match admit_denials(&mut self.pending_denials, |response| writer.respond(response)) {
+                Ok(()) => self.denial_retry_at = None,
+                Err(thegn_svc::plugin::session::SessionFailure::Full) => {
+                    self.denial_retry_at = Some(Instant::now() + Duration::from_millis(10));
+                }
+                Err(error) => {
+                    self.writer.close();
+                    self.pending_denials.clear();
+                    self.denial_retry_at = None;
+                    self.ui.delivery_failed(format!(
+                        "plugin preview could not deny host call; session closed: {error}"
+                    ));
+                }
+            }
+            changed |= had_requests || has_pending_denials;
         }
         for event in events {
             match event {
@@ -313,12 +401,11 @@ impl AppTile for LiveTile {
                 Incoming::Junk | Incoming::Request { .. } => changed = true,
             }
         }
-        if rejected > 0 {
-            self.status_note = Some(format!("{rejected} invalid plugin view(s) rejected"));
-            changed = true;
-        }
-        if dropped > 0 {
-            self.status_note = Some(format!("{dropped} events dropped"));
+        if !request_overflow
+            && let Some((sequence, note)) = transient_note
+            && view_sequence.is_none_or(|view_sequence| sequence > view_sequence)
+        {
+            self.status_note = Some(note);
             changed = true;
         }
         if let Some(code) = exited {
@@ -400,7 +487,11 @@ impl AppTile for LiveTile {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        self.pending.values().map(|pending| pending.deadline).min()
+        self.pending
+            .values()
+            .map(|pending| pending.deadline)
+            .chain(self.denial_retry_at)
+            .min()
     }
 }
 
@@ -459,6 +550,26 @@ for line in sys.stdin:
         denied = message.get("error", {}).get("code") == "denied"
         app = {"state_scope":"fixture","revision":1,"status":"Synthetic","root":{"kind":"text","id":"text","title":"Fixture","text":"denied" if denied else "allowed"}}
         print(json.dumps({"method":"update","params":{"surface":"fixture.workspace","app":app}}), flush=True)
+    if message.get("method") == "deactivate":
+        break
+"#,
+                )
+                .unwrap();
+                vec!["python3".to_string(), script.display().to_string()]
+            } else if mode == "denial-backpressure" {
+                let script = temp.path().join("denial_backpressure.py");
+                std::fs::write(
+                    &script,
+                    r#"import json, pathlib, sys, time
+result = pathlib.Path(__file__).with_name("denials.txt")
+for request_id in range(1, 71):
+    print(json.dumps({"id":request_id,"method":"host.call","params":{"capability":"sessions.list","params":{}}}), flush=True)
+time.sleep(1.5)
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("id") in range(1, 71) and "error" in message:
+        with result.open("a") as output:
+            output.write(str(message["id"]) + "\n")
     if message.get("method") == "deactivate":
         break
 "#,
@@ -639,7 +750,7 @@ raise SystemExit(3)
             );
         }
         assert_eq!(
-            inbox.lock().unwrap().latest_view.as_ref().unwrap().revision,
+            inbox.lock().unwrap().latest_view.as_ref().unwrap().1.revision,
             2_000
         );
         if !python_available() {
@@ -823,16 +934,24 @@ raise SystemExit(3)
             return;
         }
         let mut harness = Harness::new("junk-then-request");
-        // Let the whole burst land before the first pump: 44 junk lines overflow
-        // the inbox, then the request arrives (queued, or dropped before the fix).
+        // The first pump must not free inbox slots until the entire burst lands.
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             let inbox = harness.tile.inbox.lock().unwrap();
-            if !inbox.requests.is_empty() || inbox.dropped > (300 - MAX_PENDING_EVENTS) as u64 {
+            if inbox.events.len() == MAX_PENDING_EVENTS
+                && inbox.dropped == (300 - MAX_PENDING_EVENTS) as u64
+                && inbox.requests.len() == 1
+            {
                 break;
             }
             drop(inbox);
             std::thread::sleep(Duration::from_millis(10));
+        }
+        {
+            let inbox = harness.tile.inbox.lock().unwrap();
+            assert_eq!(inbox.events.len(), MAX_PENDING_EVENTS, "junk burst reached the inbox");
+            assert_eq!(inbox.dropped, (300 - MAX_PENDING_EVENTS) as u64);
+            assert_eq!(inbox.requests.len(), 1, "host call arrived before the first pump");
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline && !shows_denied(&harness.tile) {
@@ -846,6 +965,62 @@ raise SystemExit(3)
             shows_denied(&harness.tile),
             "the host call behind the junk flood must get its denied reply"
         );
+        harness.close();
+    }
+
+    #[test]
+    fn live_tile_clears_rejection_before_a_later_valid_view_in_the_same_pump() {
+        if !python_available() {
+            return;
+        }
+        let mut harness = Harness::new("no-read");
+        let hook: ChangeHook = Arc::new(|| {});
+        let inbox = harness.tile.inbox.clone();
+        let mut invalid = view(1);
+        invalid.root = thegn_core::plugin_app::Widget::Text {
+            id: String::new(),
+            title: "Fixture".into(),
+            text: "bad".into(),
+        };
+        on_session_event(&inbox, "fixture.workspace", &hook, update_message(invalid));
+        on_session_event(&inbox, "fixture.workspace", &hook, update_message(view(2)));
+        harness.tile.pump();
+        assert_eq!(harness.tile.ui.view().unwrap().revision, 2);
+        assert!(!harness
+            .tile
+            .status_line()
+            .unwrap_or_default()
+            .contains("invalid plugin view(s) rejected"));
+
+        harness.tile.pending.insert(
+            99,
+            Pending {
+                event: AppEventParams {
+                    surface: "fixture.workspace".into(),
+                    session: "fixture".into(),
+                    state_scope: "fixture".into(),
+                    revision: 2,
+                    focus_ticket: None,
+                    event: AppEvent::Focus { focused: true },
+                },
+                deadline: Instant::now() + Duration::from_secs(5),
+            },
+        );
+        on_session_event(
+            &inbox,
+            "fixture.workspace",
+            &hook,
+            thegn_svc::plugin::SessionEvent::Response(RpcResponse::err(
+                99,
+                RpcError::new(RpcErrorCode::Other, "later delivery failure"),
+            )),
+        );
+        harness.tile.pump();
+        assert!(harness
+            .tile
+            .status_line()
+            .unwrap()
+            .contains("later delivery failure"));
         harness.close();
     }
 
@@ -913,5 +1088,141 @@ raise SystemExit(3)
         }
         assert_eq!(inbox.events.len(), MAX_PENDING_EVENTS);
         assert_eq!(inbox.dropped, 9);
+    }
+
+    #[test]
+    fn live_tile_request_overflow_marks_an_explicit_session_failure() {
+        let mut inbox = Inbox::default();
+        for id in 0..=MAX_PENDING_EVENTS as u64 {
+            push_event(&mut inbox, Incoming::Request { id });
+        }
+        assert_eq!(inbox.requests.len(), MAX_PENDING_EVENTS);
+        assert!(inbox.request_overflow);
+        assert_eq!(inbox.dropped, 1);
+    }
+
+    #[test]
+    fn live_tile_closes_the_session_when_request_inbox_exhausts() {
+        if !python_available() {
+            return;
+        }
+        let mut harness = Harness::new("no-read");
+        {
+            let mut inbox = harness.tile.inbox.lock().unwrap();
+            for id in 0..=MAX_PENDING_EVENTS as u64 {
+                push_event(&mut inbox, Incoming::Request { id });
+            }
+        }
+        harness.tile.pump();
+        assert!(harness.writer.is_closed());
+        assert!(harness
+            .tile
+            .status_line()
+            .unwrap()
+            .contains("queue exhausted; session closed"));
+        harness.close();
+    }
+
+    #[test]
+    fn live_tile_keeps_denials_pending_until_writer_capacity_returns() {
+        let mut pending = VecDeque::from_iter(0..70);
+        let mut accepted = Vec::new();
+        let mut available = 0;
+        let first = admit_denials(&mut pending, |response| {
+            if available == 0 {
+                return Err(thegn_svc::plugin::session::SessionFailure::Full);
+            }
+            available -= 1;
+            accepted.push(response.id);
+            Ok(())
+        });
+        assert_eq!(
+            first,
+            Err(thegn_svc::plugin::session::SessionFailure::Full)
+        );
+        assert_eq!(pending.len(), 70, "Full must not discard the first request");
+
+        available = 32;
+        assert_eq!(
+            admit_denials(&mut pending, |response| {
+                if available == 0 {
+                    return Err(thegn_svc::plugin::session::SessionFailure::Full);
+                }
+                available -= 1;
+                accepted.push(response.id);
+                Ok(())
+            }),
+            Err(thegn_svc::plugin::session::SessionFailure::Full)
+        );
+        assert_eq!(accepted, (0..32).collect::<Vec<_>>());
+        assert_eq!(pending, VecDeque::from_iter(32..70));
+
+        available = 32;
+        admit_denials(&mut pending, |response| {
+            if available == 0 {
+                return Err(thegn_svc::plugin::session::SessionFailure::Full);
+            }
+            available -= 1;
+            accepted.push(response.id);
+            Ok(())
+        })
+        .unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(accepted, (0..70).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn live_tile_retries_every_denial_after_the_session_writer_fills() {
+        if !python_available() {
+            return;
+        }
+        let mut harness = Harness::new("denial-backpressure");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if harness.tile.inbox.lock().unwrap().requests.len() == 70 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(harness.tile.inbox.lock().unwrap().requests.len(), 70);
+
+        let filler = serde_json::json!({"padding":"x".repeat(800_000)});
+        let mut admitted = 0;
+        loop {
+            match harness
+                .writer
+                .notify_control(PluginCallback::OnEvent, filler.clone())
+            {
+                Ok(()) => admitted += 1,
+                Err(thegn_svc::plugin::session::SessionFailure::Full) => break,
+                Err(error) => panic!("writer fill failed: {error}"),
+            }
+        }
+        assert!(admitted > 0, "the fixture must occupy the outbound writer");
+        harness.tile.pump();
+        assert!(
+            !harness.tile.pending_denials.is_empty(),
+            "denials that hit Full remain pending"
+        );
+
+        let recorded = harness._temp.path().join("denials.txt");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ids = Vec::new();
+        while Instant::now() < deadline {
+            harness.tile.pump();
+            ids = std::fs::read_to_string(&recorded)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.parse::<u64>().ok())
+                .collect();
+            if ids.len() == 70 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=70).collect::<Vec<_>>());
+        assert!(harness.tile.pending_denials.is_empty());
+        harness.close();
     }
 }

@@ -170,14 +170,14 @@ Two verbs keep their own default rule: `wt disk` scans **all** known
 worktrees unless `--worktree` narrows it to one, and `placement explain`
 shows the most recent decision overall unless `--worktree` filters it.
 An explicit relative `--worktree` (such as `.`) is resolved against the
-current directory to the same real absolute path thegn records, so
+current directory to the owning local Git worktree root, so
 `placement plan --worktree .` and `placement explain --worktree .` match the
 worktree's pins and decision traces.
 
 `placement budget --scope <scope>` refuses to set a cap or kill-switch on a
 scope nothing charges (anything other than `global`, `zone:<configured zone>`,
-`provider:<configured provider>` or a scope already in the ledger); pass
-`--force` to write it anyway.
+`provider:<configured provider>`); every mutation of an unknown scope requires
+`--force`, even if an earlier release wrote a row for that scope.
 
 The legacy trailing worktree positional on actions that flatten
 `WorktreeTarget`, including target-bearing `env` actions, `placement plan|explain`,
