@@ -31,8 +31,9 @@ a laptop and on a GPU-less server. On a terminal too narrow for the whole
 strip, the bar scrolls to keep the active tab whole and marks the tabs scrolled
 off each end, rather than clipping the tab you are on.
 
-Tabs only appear when their source is available — no battery means no Power
-tab, and the GPU tab appears when a GPU reports utilisation. AMD cards and APUs
+Tabs only appear when their source is available — the Power tab appears when a
+battery, power rail, platform profile, or mains/USB power source is available,
+and the GPU tab appears when a GPU reports utilisation. AMD cards and APUs
 use sysfs, NVIDIA uses NVML when its library is installed and falls back to
 `nvidia-smi`, and Apple silicon uses its system GPU reader. A metric that
 disappears while you are looking at it (an unplugged battery, an unmounted

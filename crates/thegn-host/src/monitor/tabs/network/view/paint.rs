@@ -587,9 +587,11 @@ fn paint_wifi_signal(ring: &super::Ring, x: usize, y: usize, width: usize, surfa
 
 /// Wi-Fi band for a channel centre frequency. The 6 GHz band starts at
 /// 5925 MHz (channel 1 is 5955 MHz), so a plain `< 6000` split mislabels the
-/// lowest 6 GHz channels as 5 GHz; 802.11ad/ay channels sit near 60 GHz.
+/// lowest 6 GHz channels as 5 GHz; 802.11ah also uses sub-1 GHz frequencies.
 fn band_ghz(mhz: u32) -> &'static str {
-    if mhz < 3_000 {
+    if mhz < 1_000 {
+        "0.9"
+    } else if mhz < 3_000 {
         "2.4"
     } else if mhz < 5_925 {
         "5"
@@ -942,6 +944,7 @@ mod tests {
 
     #[test]
     fn wifi_band_boundaries_follow_the_regulatory_bands() {
+        assert_eq!(band_ghz(915), "0.9");
         assert_eq!(band_ghz(2_412), "2.4");
         assert_eq!(band_ghz(5_180), "5");
         assert_eq!(band_ghz(5_885), "5");
