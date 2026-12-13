@@ -16,6 +16,12 @@ Panels are the visualization units of an Observe dashboard. Observe ships a core
 - **THEN** lines append with level coloring and label display without unbounded
   memory growth
 
+#### Scenario: Logs panel shows the newest lines that fit
+
+- **WHEN** a logs panel's frame holds more lines than fit inside its border
+- **THEN** for a frame already sorted in ascending time order, the newest lines
+  are shown in ascending time order, oldest of them at the top
+
 ### Requirement: Per-panel field config and interactive legend
 
 [M] A panel SHALL be `(query refs) + (transform pipeline) + (viz type) + (field config) + (grid position)`, with field config covering units, decimals, thresholds, color mode, min/max, legend placement, and null handling; the legend MUST show per-series values (last/min/max/mean) and support key-to-toggle a series.

@@ -37,3 +37,23 @@ Data sources are the backend abstraction behind every Observe query. Each implem
 
 - **WHEN** Observe starts with no configured external source
 - **THEN** the built-in test and `host` sources still render data
+
+#### Scenario: Loki rows are ascending in time
+
+- **WHEN** Loki answers a range query newest first (`direction=backward`)
+- **THEN** each stream frame's time field is in ascending order, with rows that
+  share a timestamp kept in response order
+
+#### Scenario: Loki time bounds outside the nanosecond range
+
+- **WHEN** a Loki query's start or end cannot be expressed as an `i64`
+  nanosecond timestamp
+- **THEN** the query fails with an error and no request is sent, rather than
+  querying a window that starts or ends at the Unix epoch
+
+#### Scenario: Prometheus native-histogram samples
+
+- **WHEN** a Prometheus response carries native-histogram samples
+  (`[ts, {count, sum, buckets}]`) alongside or instead of float samples
+- **THEN** those samples are skipped, series with only histogram samples are
+  omitted, and the float series still render
