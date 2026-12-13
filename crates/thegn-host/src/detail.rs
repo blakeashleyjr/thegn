@@ -595,8 +595,13 @@ impl DetailOverlay {
     /// The loop calls this every frame before [`DetailOverlay::render`], so a
     /// terminal resize re-clamps the box too.
     pub fn note_screen(&mut self, screen: Rect) {
-        self.max_rows = screen.rows.saturating_sub(3).max(1);
+        let max_rows = screen.rows.saturating_sub(3).max(1);
+        if self.max_rows == max_rows {
+            return;
+        }
+        self.max_rows = max_rows;
         self.refit_calendar();
+        self.refit_ci_drill();
     }
 
     /// Re-derive a calendar popup's box height from its current content.
@@ -610,6 +615,18 @@ impl DetailOverlay {
         if let DetailContent::Calendar(c) = &self.content {
             self.rows = calendar::content_height(&c.st).min(self.max_rows).max(1);
         }
+    }
+
+    /// Re-derive a CI drill's box height from its content and the last screen.
+    /// CI detail can arrive before the first paint, and its log tail can be
+    /// taller than a later resized viewport. Keep the scroll offset within the
+    /// rows the layer can actually draw.
+    fn refit_ci_drill(&mut self) {
+        if !self.title.starts_with("CI ") {
+            return;
+        }
+        self.rows = self.content_rows().clamp(3, 22).min(self.max_rows).max(1);
+        self.scroll = self.scroll.min(self.scroll_max());
     }
 
     /// Total stacked row height of a Sections popup (0 otherwise).

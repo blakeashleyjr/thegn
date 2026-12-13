@@ -207,6 +207,29 @@ attempt SHALL leave the current drill pending rather than replacing its data.
   head SHA but a different provider attempt
 - **THEN** the response is discarded and the selected drill remains pending
 
+### Requirement: CI drill popup sizing follows its recorded screen
+
+The CI run drill SHALL size its content rows to the latest recorded screen,
+including when detail arrives before the first paint. When the screen shrinks,
+the drill SHALL clamp its scroll offset to the resulting viewport so the final
+log rows remain reachable.
+
+#### Scenario: Detail fills before first paint on a short screen
+
+- **WHEN** a CI detail fill arrives before the event loop records the first
+  screen for the drill
+- **AND** that screen has less interior height than the drill's preferred
+  content height
+- **THEN** the drill's rows fit the available interior height
+- **AND** scrolling can reach the final log row
+
+#### Scenario: A completed drill is resized shorter
+
+- **WHEN** a completed CI drill is scrolled to its final log row
+- **AND** the terminal is resized to a screen with less interior height
+- **THEN** the drill refits to the new interior height
+- **AND** its scroll offset is clamped so the final log row remains reachable
+
 ### Requirement: Log content is redacted before it is stored or leaves the process
 
 CI log text SHALL pass through a single pure redaction chokepoint

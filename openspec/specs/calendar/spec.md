@@ -46,8 +46,10 @@ ASCII-only, non-colour terminal.
 - **WHEN** navigation, a delivered month, or a weather change alters the
   popup's content height (a six-week month, a day with more agenda rows)
 - **THEN** the popup's box height follows the new content, capped to what the
-  terminal can draw, so the weather and world-clock blocks are never pushed
-  below the box edge and no blank rows are left behind
+  terminal can draw
+- **AND** when the full content stack fits within the available interior height,
+  the weather and world-clock blocks are visible and no blank rows are left
+  behind
 
 ### Requirement: Month navigation is immediate and never blocks
 
