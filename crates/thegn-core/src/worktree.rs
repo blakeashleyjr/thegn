@@ -890,27 +890,23 @@ pub fn exclude_in_repo_worktrees(root: &Path) {
     if !git_dir.is_dir() {
         return;
     }
-    if let Err(error) = append_exclude_line(&git_dir.join("info/exclude"), ".worktrees/") {
+    if let Err(error) = append_exclude_line(&git_dir, ".worktrees/") {
         tracing::debug!(%error, "could not add .worktrees/ to .git/info/exclude");
     }
 }
 
-/// Append `pattern` as its own line to the exclude file at `path` unless a line
+/// Append `pattern` as its own line to `<git_dir>/info/exclude` unless a line
 /// already equals it. A last line without a trailing newline is terminated
 /// first (so `*.swp` never fuses into `*.swp.worktrees/`), and a missing file
 /// (and `info/` dir) is created.
-pub(crate) fn append_exclude_line(path: &Path, pattern: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let contents = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            Vec::new()
-        }
-        Err(error) => return Err(error),
-    };
+pub(crate) fn append_exclude_line(git_dir: &Path, pattern: &str) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+
+    let git_dir = crate::fsperm::open_rooted_dir(git_dir)?;
+    let info_dir = git_dir.ensure_child_dir("info")?;
+    let mut exclude = info_dir.open_or_create_regular_nofollow_append("exclude")?;
+    let mut contents = Vec::new();
+    exclude.read_to_end(&mut contents)?;
     if contents
         .split(|&b| b == b'\n')
         .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == pattern.as_bytes())
@@ -923,11 +919,7 @@ pub(crate) fn append_exclude_line(path: &Path, pattern: &str) -> std::io::Result
     }
     line.extend_from_slice(pattern.as_bytes());
     line.push(b'\n');
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?
-        .write_all(&line)
+    exclude.write_all(&line)
 }
 
 /// [`add`] with the failure reason returned instead of warned, for callers
@@ -1697,23 +1689,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exclude_append_terminates_an_unterminated_last_line() {
+    fn worktree_add_terminates_an_unterminated_exclude_line() {
         // THE-3461: `*.swp` without a trailing newline fused into
         // `*.swp.worktrees/`, breaking both patterns.
-        let dir = tempfile::tempdir().unwrap();
-        let exclude = dir.path().join("exclude");
-        std::fs::write(&exclude, "*.swp").unwrap();
-        append_exclude_line(&exclude, ".worktrees/").unwrap();
+        let repo = temp_repo("exclude-newline");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        std::fs::write(repo.join(".git/info/exclude"), "*.swp").unwrap();
+        let cfg = Config {
+            worktree_mode: WorktreeMode::InRepo,
+            worktrees_dir: repo.join(".worktrees").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let path = allocate_worktree_path(&repo, "exclude-newline", &cfg).unwrap();
+        add_checked(&repo, "exclude-newline", "main", &path, &cfg).unwrap();
+        let exclude = repo.join(".git/info/exclude");
         assert_eq!(
             std::fs::read_to_string(&exclude).unwrap(),
             "*.swp\n.worktrees/\n"
         );
         // Idempotent once present.
-        append_exclude_line(&exclude, ".worktrees/").unwrap();
+        append_exclude_line(&repo.join(".git"), ".worktrees/").unwrap();
         assert_eq!(
             std::fs::read_to_string(&exclude).unwrap(),
             "*.swp\n.worktrees/\n"
         );
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
@@ -1725,6 +1725,19 @@ mod tests {
             std::fs::read_to_string(dir.path().join(".git/info/exclude")).unwrap(),
             ".worktrees/\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclude_append_refuses_a_dangling_link_without_creating_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("info")).unwrap();
+        let target = dir.path().join("outside/exclude");
+        std::os::unix::fs::symlink(&target, git_dir.join("info/exclude")).unwrap();
+
+        assert!(append_exclude_line(&git_dir, ".worktrees/").is_err());
+        assert!(!target.exists(), "dangling target remains absent");
     }
 
     fn temp_repo(tag: &str) -> PathBuf {

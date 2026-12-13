@@ -13,6 +13,9 @@
 //!   `killpg`) and a kill-on-close Job Object on Windows — there, dropping the
 //!   last [`GroupHandle`] also reaps the tree (orphan hygiene beyond pgids).
 
+mod gate_socket;
+pub(crate) use gate_socket::{SocketScan, scan_for_socket};
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

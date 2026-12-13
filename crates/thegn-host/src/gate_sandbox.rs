@@ -29,6 +29,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::platform::{SocketScan, scan_for_socket};
 use thegn_core::config::{Config, GateSandbox, MergeQueueConfig, Network};
 use thegn_core::sandbox::{Mount, SandboxSpec, SecretEnvFile};
 
@@ -85,16 +86,9 @@ fn sealed_spec(full: &Config, repo_root: &Path) -> Result<GateExec, String> {
     );
     match gate {
         AgentDispatch::Run(Some(spec)) if host_validation_isolated(&spec) => {
-            match spec.mounts.iter().find(|m| {
-                m.host != "/dev/null"
-                    && (reaches_host_services(&m.host)
-                        || std::fs::metadata(&m.host).is_ok_and(|md| !md.is_dir() && !md.is_file())
-                        || contains_socket(Path::new(&m.host)))
-            }) {
-                Some(m) => Err(format!(
-                    "the sealed merge gate refuses mount '{}': it is, or contains, a host socket or device, which reaches a host service",
-                    m.dest
-                )),
+            let common_git = thegn_core::util::git_common_dir(repo_root);
+            match refused_mount(&spec, &common_git) {
+                Some(reason) => Err(reason),
                 None => Ok(GateExec::Sealed(Box::new(spec))),
             }
         }
@@ -103,6 +97,39 @@ fn sealed_spec(full: &Config, repo_root: &Path) -> Result<GateExec, String> {
             Err(with_runtime_remedy(reason))
         }
     }
+}
+
+/// Refuse a mount only when it survives the same checkout/common-git filter
+/// used by `gate_spec`, since discarded mounts never reach the child sandbox.
+pub(crate) fn refused_mount(spec: &SandboxSpec, common_git: &Path) -> Option<String> {
+    let original = spellings(&spec.worktree);
+    let common_spellings = spellings(common_git);
+    spec.mounts
+        .iter()
+        .filter(|mount| mount.host != "/dev/null")
+        .filter(|mount| !mount_is_removed_by_gate(mount, &original, &common_spellings))
+        .find_map(|mount| {
+            let refusal = if reaches_host_services(&mount.host)
+                || std::fs::metadata(&mount.host)
+                    .is_ok_and(|metadata| !metadata.is_dir() && !metadata.is_file())
+            {
+                Some("it is, or reaches, a host socket or device")
+            } else if std::fs::metadata(&mount.host).is_ok_and(|metadata| metadata.is_dir()) {
+                match scan_for_socket(Path::new(&mount.host)) {
+                    SocketScan::Clear => None,
+                    SocketScan::Found => Some("it contains a host socket"),
+                    SocketScan::Incomplete => Some("its host socket scan was incomplete"),
+                }
+            } else {
+                None
+            };
+            refusal.map(|reason| {
+                format!(
+                    "the sealed merge gate refuses mount '{}': {reason}; this is an infrastructure hold",
+                    mount.dest
+                )
+            })
+        })
 }
 
 /// Add the user actions that resolve a missing or unusable gate runtime.
@@ -148,48 +175,6 @@ fn is_under_ssh_agent_dir(path: &Path) -> bool {
         .ok()
         .and_then(|rest| rest.components().next())
         .is_some_and(|first| first.as_os_str().to_string_lossy().starts_with("ssh-"))
-}
-
-/// Whether a directory mount holds a unix socket within a bounded walk
-/// (symlinks are not followed). The walk stops after `SOCKET_WALK_DEPTH`
-/// levels or `SOCKET_WALK_ENTRIES` entries; well-known socket trees are
-/// refused by `reaches_host_services` regardless of the bound.
-#[cfg(unix)]
-fn contains_socket(root: &Path) -> bool {
-    use std::os::unix::fs::FileTypeExt;
-    /// Directory levels the walk descends into a mount.
-    const SOCKET_WALK_DEPTH: usize = 4;
-    /// Directory entries the walk inspects before giving up.
-    const SOCKET_WALK_ENTRIES: usize = 10_000;
-    let mut budget = SOCKET_WALK_ENTRIES;
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if budget == 0 {
-                return false;
-            }
-            budget -= 1;
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_socket() {
-                return true;
-            }
-            if kind.is_dir() && depth + 1 < SOCKET_WALK_DEPTH {
-                stack.push((entry.path(), depth + 1));
-            }
-        }
-    }
-    false
-}
-
-/// No unix sockets to find off unix.
-#[cfg(not(unix))]
-fn contains_socket(_root: &Path) -> bool {
-    false
 }
 
 /// Why `spec` cannot carry the sealed gate, or `None`. Bwrap receives the
@@ -435,6 +420,19 @@ fn under_any(a: &[PathBuf], b: &[PathBuf]) -> bool {
     a.iter().any(|a| b.iter().any(|b| under(a, b)))
 }
 
+fn mount_is_removed_by_gate(mount: &Mount, original: &[PathBuf], common: &[PathBuf]) -> bool {
+    let (host, dest) = (
+        spellings(Path::new(&mount.host)),
+        spellings(Path::new(&mount.dest)),
+    );
+    under_any(&host, original)
+        || under_any(&dest, original)
+        || under_any(original, &host)
+        || under_any(original, &dest)
+        || under_any(&host, common)
+        || under_any(&dest, common)
+}
+
 /// The sealed spec for one gate command: `spec` re-rooted at `checkout`.
 /// The repo's own mounts (its main checkout, anything above it, its `.git`
 /// carve-outs) are dropped, every remaining profile mount becomes read-only,
@@ -453,15 +451,8 @@ pub(crate) fn gate_spec(
     let original = spellings(&spec.worktree);
     let common_spellings = spellings(common_git);
     let mut spec = spec.clone();
-    spec.mounts.retain(|m| {
-        let (h, d) = (spellings(Path::new(&m.host)), spellings(Path::new(&m.dest)));
-        !(under_any(&h, &original)
-            || under_any(&d, &original)
-            || under_any(&original, &h)
-            || under_any(&original, &d)
-            || under_any(&h, &common_spellings)
-            || under_any(&d, &common_spellings))
-    });
+    spec.mounts
+        .retain(|mount| !mount_is_removed_by_gate(mount, &original, &common_spellings));
     for m in &mut spec.mounts {
         m.ro = true;
     }
@@ -560,19 +551,6 @@ mod tests {
         ] {
             assert!(!reaches_host_services(host), "{host} allowed");
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_directory_mount_holding_a_socket_is_detected() {
-        // THE-3461: the refusal said "is, or contains, a host socket" but a
-        // directory with a socket inside (e.g. an ssh-agent dir) passed.
-        let dir = tempfile::tempdir().unwrap();
-        let nested = dir.path().join("a/b");
-        std::fs::create_dir_all(&nested).unwrap();
-        assert!(!contains_socket(dir.path()), "no socket yet");
-        let _listener = std::os::unix::net::UnixListener::bind(nested.join("agent.1")).unwrap();
-        assert!(contains_socket(dir.path()), "nested socket found");
     }
 
     #[test]
