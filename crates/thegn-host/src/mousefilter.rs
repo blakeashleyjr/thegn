@@ -14,11 +14,8 @@ use std::collections::VecDeque;
 use termwiz::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 
 const CSI_KEY_BUFFER_LIMIT: usize = 8;
-/// An SGR mouse body is `b;x;y`: two separators, and no field wider than a
-/// 16-bit coordinate. Anything longer is not a mouse report, so the filter
-/// stops swallowing instead of eating typed digits indefinitely.
+/// An SGR mouse body is `b;x;y`, with two field separators.
 const SGR_MAX_SEPARATORS: u8 = 2;
-const SGR_MAX_FIELD_DIGITS: u8 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 enum State {
@@ -27,9 +24,8 @@ enum State {
     Idle,
     /// Saw `Alt+[` (or `ESC` then `[`): the CSI introducer of a fragment.
     SawCsi,
-    /// Inside `< digits ; digits ; digits` — swallowing until `M`/`m`, bounded
-    /// by the SGR body shape (separators seen, digits in the current field).
-    InMouse { separators: u8, digits: u8 },
+    /// Inside `< digits ; digits ; digits` — swallowing until `M`/`m` or expiry.
+    InMouse { separators: u8 },
     /// Buffering the body of a possible xterm `CSI n[;m]~` key.
     InKeyCsi(Vec<KeyEvent>),
 }
@@ -74,7 +70,6 @@ impl MouseResidueFilter {
                 KeyCode::Char('<') if mods.is_empty() => {
                     self.state = State::InMouse {
                         separators: 0,
-                        digits: 0,
                     };
                     Verdict::Swallow
                 }
@@ -87,20 +82,14 @@ impl MouseResidueFilter {
                     key_event(key, mods),
                 ]),
             },
-            State::InMouse { separators, digits } => match key {
-                KeyCode::Char(c)
-                    if mods.is_empty() && c.is_ascii_digit() && digits < SGR_MAX_FIELD_DIGITS =>
-                {
-                    self.state = State::InMouse {
-                        separators,
-                        digits: digits + 1,
-                    };
+            State::InMouse { separators } => match key {
+                KeyCode::Char(c) if mods.is_empty() && c.is_ascii_digit() => {
+                    self.state = State::InMouse { separators };
                     Verdict::Swallow
                 }
                 KeyCode::Char(';') if mods.is_empty() && separators < SGR_MAX_SEPARATORS => {
                     self.state = State::InMouse {
                         separators: separators + 1,
-                        digits: 0,
                     };
                     Verdict::Swallow
                 }
@@ -117,11 +106,15 @@ impl MouseResidueFilter {
         }
     }
 
-    /// Whether the event loop should keep a short deadline for a possible
-    /// split CSI body. Only the introducer itself is time-ambiguous; once a
-    /// mouse marker or key body arrives, its parser handles the rest.
+    /// Whether the filter is waiting to distinguish a standalone introducer
+    /// from the start of a split sequence.
     pub fn has_pending_introducer(&self) -> bool {
         matches!(&self.state, State::SawCsi)
+    }
+
+    /// Whether the event loop should keep the short residue deadline armed.
+    pub fn has_pending_deadline(&self) -> bool {
+        matches!(&self.state, State::SawCsi | State::InMouse { .. })
     }
 
     /// Flush a standalone Alt+[ after the event loop's bounded wait expires.
@@ -134,23 +127,38 @@ impl MouseResidueFilter {
         Some(self.replay(vec![key_event(&KeyCode::Char('['), Modifiers::ALT)]))
     }
 
-    /// Expire an ambiguous introducer before a ready event is dispatched.
-    /// The event is queued after the one-shot replay, preserving input order.
+    /// Expire an incomplete residue before a ready event is dispatched.
+    /// An introducer is replayed; an incomplete mouse body is discarded.
+    /// The ready event is queued after any replay, preserving input order.
     pub fn flush_before_ready_event(
         &mut self,
         ready: Option<InputEvent>,
         pending: &mut VecDeque<InputEvent>,
     ) -> bool {
-        let Some(Verdict::Replay(keys)) = self.flush_pending_introducer() else {
-            return false;
-        };
-        if let Some(event) = ready {
-            pending.push_front(event);
+        match std::mem::replace(&mut self.state, State::Idle) {
+            State::SawCsi => {
+                let replay = self.replay(vec![key_event(&KeyCode::Char('['), Modifiers::ALT)]);
+                if let Some(event) = ready {
+                    pending.push_front(event);
+                }
+                if let Verdict::Replay(keys) = replay {
+                    for key in keys.into_iter().rev() {
+                        pending.push_front(InputEvent::Key(key));
+                    }
+                }
+                true
+            }
+            State::InMouse { .. } => {
+                if let Some(event) = ready {
+                    pending.push_front(event);
+                }
+                true
+            }
+            state => {
+                self.state = state;
+                false
+            }
         }
-        for key in keys.into_iter().rev() {
-            pending.push_front(InputEvent::Key(key));
-        }
-        true
     }
 
     fn replay(&mut self, keys: Vec<KeyEvent>) -> Verdict {
@@ -356,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn mouse_swallow_is_bounded_by_the_sgr_body_shape() {
+    fn mouse_swallow_stops_at_the_sgr_separator_limit() {
         // A truncated fragment must not eat later typed digits forever.
         let mut f = MouseResidueFilter::default();
         assert!(feed(&mut f, "[<32;5", true).iter().all(|&s| s));
@@ -368,15 +376,41 @@ mod tests {
             assert!(!f.swallow(&KeyCode::Char(c), Modifiers::NONE), "{c}");
         }
 
-        // An over-wide field is not a coordinate either.
+        // Long zero-padded fields remain valid split reports.
         let mut f = MouseResidueFilter::default();
-        assert!(feed(&mut f, "[<12345", true).iter().all(|&s| s));
-        assert!(!f.swallow(&KeyCode::Char('6'), Modifiers::NONE));
-        assert!(!f.swallow(&KeyCode::Char('7'), Modifiers::NONE));
+        assert!(feed(&mut f, "[<0;000001;2M", true).iter().all(|&s| s));
+    }
 
-        // Widest legitimate report still swallows whole.
-        let mut f = MouseResidueFilter::default();
-        assert!(feed(&mut f, "[<255;65535;65535M", true).iter().all(|&s| s));
+    #[test]
+    fn expired_mouse_body_does_not_swallow_a_ready_key() {
+        let mut filter = MouseResidueFilter::default();
+        let mut pending = VecDeque::new();
+        assert_eq!(
+            filter.feed(&KeyCode::Char('['), Modifiers::ALT),
+            Verdict::Swallow
+        );
+        assert_eq!(
+            filter.feed(&KeyCode::Char('<'), Modifiers::NONE),
+            Verdict::Swallow
+        );
+        assert_eq!(
+            filter.feed(&KeyCode::Char('3'), Modifiers::NONE),
+            Verdict::Swallow
+        );
+        assert!(filter.has_pending_deadline());
+        assert!(filter.flush_before_ready_event(
+            Some(InputEvent::Key(key_event(&KeyCode::Char('x'), Modifiers::NONE))),
+            &mut pending,
+        ));
+        assert_eq!(
+            pending.pop_front(),
+            Some(InputEvent::Key(key_event(&KeyCode::Char('x'), Modifiers::NONE)))
+        );
+        assert_eq!(
+            filter.feed(&KeyCode::Char('x'), Modifiers::NONE),
+            Verdict::Pass
+        );
+        assert!(!filter.has_pending_deadline());
     }
 
     #[test]

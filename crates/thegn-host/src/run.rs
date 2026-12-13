@@ -18821,7 +18821,7 @@ async fn event_loop<T: Terminal>(
         }
         if residue_expired {
             residue_deadline = None;
-            if residue.has_pending_introducer()
+            if residue.has_pending_deadline()
                 && let Ok(event) = &mut polled
             {
                 let ready = event.take();
@@ -20954,7 +20954,7 @@ async fn event_loop<T: Terminal>(
                 // keymap can turn their suffix into pane text; mouse residue
                 // continues to be discarded here as before.
                 let verdict = residue.feed(&k.key, k.modifiers);
-                if residue.has_pending_introducer() {
+                if residue.has_pending_deadline() {
                     residue_deadline.get_or_insert_with(|| {
                         std::time::Instant::now() + std::time::Duration::from_millis(40)
                     });

@@ -14,6 +14,9 @@ use crate::spawn_progress::SpawnProgress;
 
 #[cfg(test)]
 type TestDaemonSpawn = Box<dyn FnMut(&mut Panes, Option<&str>) -> Result<u32>>;
+#[cfg(test)]
+type TestArgvSpawn =
+    Box<dyn FnMut(&mut Panes, &[String], Option<&std::path::Path>, Rect) -> Result<u32>>;
 
 /// The shell argv used for new panes. Non-login interactive shells are the
 /// default because login startup files are expensive and can trigger user
@@ -925,6 +928,8 @@ pub(crate) struct Panes {
     /// same selection and graft path.
     #[cfg(test)]
     test_daemon_spawn: Option<TestDaemonSpawn>,
+    #[cfg(test)]
+    test_argv_spawn: Option<TestArgvSpawn>,
     /// Spawn-progress trackers (THE-213) for panes waiting for their first
     /// shell prompt, keyed by pane id. Created at the materialize fork from
     /// a pending leaf tracker; retired by the drain on the pane's first
@@ -997,6 +1002,8 @@ impl Panes {
             control_addr: None,
             #[cfg(test)]
             test_daemon_spawn: None,
+            #[cfg(test)]
+            test_argv_spawn: None,
             spawn_progress: std::collections::HashMap::new(),
             spawn_pending: std::collections::HashMap::new(),
         }
@@ -1051,6 +1058,8 @@ impl Panes {
             control_addr: None,
             #[cfg(test)]
             test_daemon_spawn: None,
+            #[cfg(test)]
+            test_argv_spawn: None,
             spawn_progress: std::collections::HashMap::new(),
             spawn_pending: std::collections::HashMap::new(),
         }
@@ -1109,6 +1118,15 @@ impl Panes {
         effect: impl FnMut(&mut Panes, Option<&str>) -> Result<u32> + 'static,
     ) {
         self.test_daemon_spawn = Some(Box::new(effect));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_argv_spawn(
+        &mut self,
+        effect: impl FnMut(&mut Panes, &[String], Option<&std::path::Path>, Rect) -> Result<u32>
+        + 'static,
+    ) {
+        self.test_argv_spawn = Some(Box::new(effect));
     }
 
     /// Attach a fresh recording ring to a just-spawned pane when replay is on.
@@ -1184,6 +1202,12 @@ impl Panes {
         let _phase = crate::perf_timing::LaunchPhase::start("pane.host_spawn_and_session_schedule");
         let argv = strip_git_scrub_prefix(argv).unwrap_or(argv);
         let env = git_scrubbed_env(env);
+        #[cfg(test)]
+        if let Some(mut spawn) = self.test_argv_spawn.take() {
+            let result = spawn(self, argv, cwd, center);
+            self.test_argv_spawn = Some(spawn);
+            return result;
+        }
         let _admission =
             crate::worktree_admission::admit_pane_open(root).map_err(|why| anyhow::anyhow!(why))?;
         if self.daemon_cfg.is_some() {

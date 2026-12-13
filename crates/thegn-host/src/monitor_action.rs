@@ -6,7 +6,7 @@
 //! wait — never on the event loop — and report their outcome through a process
 //! queue the loop drains into the monitor footer (`drain_results`). Shell-in and
 //! logs open a pane from structured argv via `open_argv_pane` (no shell
-//! string), and a pane that fails to open is reported in the footer.
+//! string), and synchronous spawn or split failures are reported in the footer.
 //!
 //! Ownership is re-checked at the seam: the argv is built only from an
 //! [`OwnedContainer`] witness, so a
@@ -119,9 +119,10 @@ pub fn dispatch(
         ContainerReqKind::Logs | ContainerReqKind::Shell => {
             let (verb, argv) = pane_argv(req.kind, prefix, &owned);
             let label = format!("{verb}: {}", owned.name());
-            // Structured argv straight to the PTY: the container name never
-            // passes through a shell, and a failed spawn/split is reported
-            // instead of closing the monitor over a pane that never opened.
+            // Structured argv straight to the PTY as defense in depth. The
+            // normal UI caller also checks exact name/backend ownership; a
+            // synchronous spawn/split failure is reported instead of claiming
+            // the monitor opened a pane that never appeared.
             if open_argv_pane(session, panes, focused, &argv, active_cwd(cfg), center) {
                 Dispatched {
                     notice: label,
@@ -278,20 +279,36 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_that_cannot_open_is_reported_not_claimed_opened() {
+    fn pane_dispatch_passes_argv_to_spawn_and_cleans_up_on_split_failure() {
         if !crate::platform::sound_process::test_support::UNIX {
             return;
         }
         let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
-        // No active tab: the split cannot land, so no pane opens.
         let mut session = Session::default();
         let (tx, _rx) = tokio::sync::mpsc::channel(16);
         let mut panes = Panes::new(tx);
-        for kind in [ContainerReqKind::Logs, ContainerReqKind::Shell] {
+        let spawned = std::sync::Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        for (kind, expected) in [
+            (
+                ContainerReqKind::Logs,
+                ["docker", "logs", "-f", "--tail", "500", "thegn-test"].to_vec(),
+            ),
+            (
+                ContainerReqKind::Shell,
+                ["docker", "exec", "-it", "thegn-test", "/bin/sh"].to_vec(),
+            ),
+        ] {
+            let spawned_argv = spawned.clone();
+            panes.set_test_argv_spawn(move |panes, argv, _cwd, _center| {
+                spawned_argv.lock().unwrap().push(argv.to_vec());
+                let id = 7;
+                panes.insert_test_pane(id);
+                Ok(id)
+            });
             let dispatched = dispatch(
                 ContainerRequest {
                     kind,
-                    name: "thegn-missing".into(),
+                    name: "thegn-test".into(),
                     backend: "docker".into(),
                     running: true,
                 },
@@ -308,8 +325,15 @@ mod tests {
                 "{kind:?}: {}",
                 dispatched.notice
             );
+            let actual = spawned
+                .lock()
+                .unwrap()
+                .last()
+                .map(|argv| argv.iter().map(String::as_str).collect::<Vec<_>>())
+                .expect("pane spawn hook captured argv");
+            assert_eq!(actual, expected, "{kind:?} argv at pane spawn boundary");
+            assert!(panes.table.is_empty(), "split failure removes test pane");
         }
-        assert!(panes.table.is_empty(), "the orphan pane is dropped");
     }
 
     #[test]
