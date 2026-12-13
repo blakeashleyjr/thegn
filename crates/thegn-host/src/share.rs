@@ -1093,8 +1093,74 @@ fn supervise(
                         url,
                     });
                 }
-                Err(e) => fail(e.to_string()),
+                Err(e) if e.downcast_ref::<share::TeardownUnverified>().is_some() => {
+                    // The serve may still be live: record how to tear it down so a
+                    // stop retries it, and keep the row as a visible failure.
+                    *shared.teardown.lock().unwrap() = Some(ServeTeardown {
+                        sidecar,
+                        serve: serve.clone(),
+                    });
+                    emit(serve_up_failure_event(
+                        worktree,
+                        port,
+                        generation,
+                        provider,
+                        e.to_string(),
+                        true,
+                        shared.shutdown.load(Ordering::SeqCst),
+                    ));
+                }
+                Err(e) => emit(serve_up_failure_event(
+                    worktree,
+                    port,
+                    generation,
+                    provider,
+                    e.to_string(),
+                    false,
+                    shared.shutdown.load(Ordering::SeqCst),
+                )),
             }
+        }
+    }
+}
+
+/// The event for a failed sidecar `serve` bring-up. A typed unverified teardown
+/// (`thegn_svc::share::TeardownUnverified`) means the serve may still be
+/// reachable, so it stays a retryable `Failed { teardown_unverified: true }`
+/// (its saved row kept as `failed`) even when a stop raced the bring-up; any
+/// other failure is a plain failure, or `Down` when a stop was requested.
+fn serve_up_failure_event(
+    worktree: String,
+    port: u16,
+    generation: u64,
+    provider: &'static str,
+    error: String,
+    teardown_unverified: bool,
+    shutdown: bool,
+) -> ShareEvent {
+    if teardown_unverified {
+        ShareEvent::Failed {
+            worktree,
+            port,
+            generation,
+            provider,
+            error: format!("{error}; stop it again to retry"),
+            teardown_unverified: true,
+        }
+    } else if shutdown {
+        ShareEvent::Down {
+            worktree,
+            port,
+            generation,
+        }
+    } else {
+        ShareEvent::Failed {
+            worktree,
+            port,
+            generation,
+            provider,
+            error,
+            teardown_unverified: false,
         }
     }
 }
@@ -1336,6 +1402,65 @@ mod tests {
         assert_eq!(views.len(), 1);
         assert!(views[0].failed);
         assert_eq!(views[0].error.as_deref(), Some(reason));
+    }
+
+    /// Regression: a typed unverified-teardown bring-up failure from
+    /// `serve_up_for_worktree` was reported as a plain failure, so the saved row
+    /// was deleted, the possibly-live serve had no recorded teardown, and a stop
+    /// or a raced shutdown silently forgot it.
+    #[test]
+    fn unverified_serve_up_failure_stays_failed_and_keeps_the_row() {
+        for shutdown in [false, true] {
+            let ev = serve_up_failure_event(
+                "/wt".into(),
+                443,
+                9,
+                "tailscale",
+                "serve up response was lost and ingress state is unverified".into(),
+                true,
+                shutdown,
+            );
+            assert!(
+                matches!(
+                    &ev,
+                    ShareEvent::Failed { teardown_unverified: true, error, .. }
+                        if error.contains("unverified") && error.contains("retry")
+                ),
+                "shutdown={shutdown}: {ev:?}"
+            );
+            assert!(matches!(
+                share_persist_for(&ev),
+                SharePersist::MarkFailed { .. }
+            ));
+        }
+        // A plain failure still drops the row, and a raced stop is a clean Down.
+        assert!(matches!(
+            serve_up_failure_event(
+                "/wt".into(),
+                443,
+                9,
+                "tailscale",
+                "boom".into(),
+                false,
+                false
+            ),
+            ShareEvent::Failed {
+                teardown_unverified: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            serve_up_failure_event(
+                "/wt".into(),
+                443,
+                9,
+                "tailscale",
+                "boom".into(),
+                false,
+                true
+            ),
+            ShareEvent::Down { .. }
+        ));
     }
 
     #[test]
