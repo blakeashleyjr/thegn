@@ -891,6 +891,10 @@ pub enum Command {
         /// Total lifetime deadline in seconds; 0 disables it.
         #[arg(long)]
         lifetime_secs: Option<u64>,
+        /// Per-run connection cap (`forward.reverse_max_connections`); 0
+        /// rejects every connection. Defaults to 256.
+        #[arg(long)]
+        max_connections: Option<usize>,
     },
     /// Hidden: ssh `ProxyCommand` for a provider env with `connect = "ssh"`. Opens
     /// the provider's TCP-over-WebSocket proxy to the in-sandbox `sshd`
@@ -1765,6 +1769,21 @@ fn verb_manages_own_logging(command: &Command) -> bool {
     )
 }
 
+async fn run_bridge_revtunnel<S>(
+    stream: S,
+    listener: tokio::net::TcpListener,
+    max_connections: Option<usize>,
+    deadlines: thegn_svc::revtunnel::TunnelDeadlines,
+) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let max_connections = max_connections
+        .unwrap_or(thegn_core::config::ForwardConfig::default().reverse_max_connections);
+    thegn_svc::revtunnel::run_sandbox_with_limits(stream, listener, max_connections, deadlines)
+        .await
+}
+
 /// Dispatch a non-interactive verb. Loads the layered config (the verbs that
 /// need it) and routes to the ported `cmd` module.
 fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
@@ -2160,6 +2179,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             write_stall_secs,
             idle_secs,
             lifetime_secs,
+            max_connections,
         } => {
             // Reverse-tunnel sandbox endpoint: listen on loopback and mux every
             // accepted connection back to the host over stdin/stdout.
@@ -2167,9 +2187,10 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             rt.block_on(async move {
                 let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
                 let stream = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
-                thegn_svc::revtunnel::run_sandbox_with_deadlines(
+                run_bridge_revtunnel(
                     stream,
                     listener,
+                    max_connections,
                     thegn_svc::revtunnel::TunnelDeadlines::from_secs(
                         write_stall_secs,
                         idle_secs,
@@ -2308,6 +2329,84 @@ mod runtime_sizing_tests {
     fn client_runtime_thread_counts_are_bounded_for_a_tui() {
         assert_eq!(CLIENT_RUNTIME_WORKER_THREADS, 4);
         assert_eq!(CLIENT_RUNTIME_MAX_BLOCKING_THREADS, 8);
+    }
+}
+
+#[cfg(test)]
+mod bridge_revtunnel_tests {
+    use super::run_bridge_revtunnel;
+    use std::time::Duration;
+    use thegn_core::revtunnel::{Frame, FrameDecoder, SYNC_MAGIC};
+    use thegn_svc::revtunnel::TunnelDeadlines;
+    use tokio::io::AsyncReadExt;
+
+    async fn next_frame<R>(reader: &mut R, decoder: &mut FrameDecoder) -> Frame
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        loop {
+            if let Some(frame) = decoder.next_frame().unwrap() {
+                return frame;
+            }
+            let mut bytes = [0; 1024];
+            let count = reader.read(&mut bytes).await.unwrap();
+            assert_ne!(count, 0, "bridge stream ended before the expected frame");
+            decoder.push(&bytes[..count]);
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_revtunnel_enforces_configured_low_connection_cap() {
+        let (sandbox, mut peer) = tokio::io::duplex(4096);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bridge = tokio::spawn(run_bridge_revtunnel(
+            sandbox,
+            listener,
+            Some(1),
+            TunnelDeadlines::default(),
+        ));
+
+        let mut sync = vec![0; SYNC_MAGIC.len()];
+        tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut sync))
+            .await
+            .expect("bridge sync marker timed out")
+            .unwrap();
+        assert_eq!(sync, SYNC_MAGIC);
+
+        let first = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut decoder = FrameDecoder::new();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), next_frame(&mut peer, &mut decoder))
+                .await
+                .expect("first sandbox connection did not open"),
+            Frame::Open(1)
+        );
+
+        let mut excess = tokio::net::TcpStream::connect(addr).await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                next_frame(&mut peer, &mut decoder)
+            )
+            .await
+            .is_err(),
+            "bridge sent a second Open despite the configured cap of one"
+        );
+        let mut byte = [0; 1];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), excess.read(&mut byte))
+                .await
+                .expect("bridge kept the excess socket open")
+                .unwrap(),
+            0,
+            "bridge should drop the excess sandbox socket"
+        );
+
+        drop(first);
+        drop(excess);
+        drop(peer);
+        bridge.abort();
     }
 }
 

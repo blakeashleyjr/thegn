@@ -1929,6 +1929,19 @@
       "summary": "THE-2683 restores each recorded daemon session exactly once on relaunch: the drain drops attach targets a live-leaf daemon record names in both the materialize and prewarm-skip paths, so a quit-relaunch tab keeps its pane shape while headless targets still land; coordinator build and live repro remain unchecked."
     },
     {
+      "change": "fix-revtunnel-connection-admission",
+      "lifecycle": "delivered-awaiting-archive",
+      "delivered_at": "2026-12-13",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3346",
+          "project": "Sandbox & Remote 01: Truth and fixes"
+        }
+      ],
+      "summary": "Correct reverse-tunnel queue deadline cleanup and enforce the configured sandbox connection cap."
+    },
+    {
       "change": "fix-shallow-provider-seeding",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

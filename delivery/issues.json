@@ -2097,6 +2097,13 @@
       "changes": [
         "harden-proxy-hunt-followups"
       ]
+    },
+    {
+      "issue": "THE-3346",
+      "project": "Sandbox & Remote 01: Truth and fixes",
+      "changes": [
+        "fix-revtunnel-connection-admission"
+      ]
     }
   ]
 }
