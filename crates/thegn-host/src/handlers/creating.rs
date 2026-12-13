@@ -421,7 +421,10 @@ pub(crate) fn on_submit(
     if let crate::wizard::NameChoice::Human(tail) = &choices.name
         && let Some(cp) = wizard_gen.and_then(|g| inflight.progress.get_mut(&g))
     {
-        cp.branch = format!("{}{}", cfg.branch_prefix, tail);
+        let prefix = wizard_ui
+            .as_ref()
+            .map_or(cfg.branch_prefix.as_str(), |w| w.branch_prefix());
+        cp.branch = format!("{prefix}{tail}");
     }
     // Capture the host pick before `choices` is moved into the Submit command, so
     // the optimistic splash below can reflect it immediately (see `open_optimistic`).

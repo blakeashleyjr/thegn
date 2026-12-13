@@ -529,7 +529,10 @@ impl NewWorktreeWizard {
         if let Some(kind) = self.setup_kind() {
             return WizardOutcome::SetupEnv(kind);
         }
-        if self.tail.trim().is_empty() {
+        // The worker slugifies a typed name; one with no letters or digits
+        // (e.g. "!!!") slugifies to nothing and could only name the bare
+        // prefix, so it is as blank as an empty field.
+        if util::slugify(&self.tail).is_empty() {
             return WizardOutcome::Pending;
         }
         let name = if self.name_edited {
@@ -553,6 +556,21 @@ impl NewWorktreeWizard {
     /// The full branch-name candidate (prefix + tail) the worker speculates on.
     pub fn candidate(&self) -> String {
         format!("{}{}", self.prefix, self.tail)
+    }
+
+    /// The branch prefix the form shows (a template's override, else config).
+    pub fn branch_prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// The config the creation worker must run with. A template can override
+    /// the branch prefix shown in the form; the worker builds a typed name as
+    /// `branch_prefix + slug`, so it must see the same prefix or a custom name
+    /// silently loses the template's prefix.
+    pub fn worker_config(&self, cfg: &Config) -> Config {
+        let mut cfg = cfg.clone();
+        cfg.branch_prefix = self.prefix.clone();
+        cfg
     }
 
     /// Seed the wizard from a worktree template (item 54): override the branch
@@ -594,7 +612,10 @@ impl NewWorktreeWizard {
         if self.failure.is_some() || self.focus != Field::Name {
             return;
         }
-        for c in text.chars().filter(|c| !matches!(c, '\n' | '\r')) {
+        // Drop every control character (newlines so a paste can't submit, and
+        // tabs/escape sequences from copied terminal output), like the other
+        // wizards' text fields.
+        for c in text.chars().filter(|c| !c.is_control()) {
             self.tail.push(c);
             self.name_edited = true;
         }
@@ -1623,6 +1644,20 @@ pub fn run_worker(
         }
         NameChoice::Human(tail) => {
             let want = match worktree::BranchSet::load_checked(root) {
+                // A name with no letters or digits slugifies to nothing: the
+                // only rename target would be the bare prefix (invalid, or
+                // empty with `branch_prefix = ""`), so keep the generated name
+                // and say why instead of leaving the step unreported.
+                Ok(_) if util::slugify(tail).is_empty() => {
+                    step(
+                        CreateStep::FinalizeName,
+                        StepState::Done,
+                        Some(format!(
+                            "typed name has no letters or digits — kept {branch}"
+                        )),
+                    );
+                    String::new()
+                }
                 Ok(taken) => worktree::dedupe(&worktree::human_base(tail, cfg), &taken),
                 Err(why) => {
                     // Cannot prove the typed name free: do not rename; keep the
@@ -2410,6 +2445,86 @@ mod tests {
     }
 
     #[test]
+    fn name_without_letters_or_digits_refuses_to_submit() {
+        let cfg = test_cfg();
+        let root = tempfile::tempdir().unwrap();
+        let mut w = NewWorktreeWizard::new_isolated_for_test(root.path().to_path_buf(), &cfg);
+        for _ in 0..4 {
+            key(&mut w, KeyCode::UpArrow);
+        }
+        assert_eq!(w.focus, Field::Name);
+        for _ in 0..64 {
+            key(&mut w, KeyCode::Backspace);
+        }
+        for c in "!! -".chars() {
+            key(&mut w, KeyCode::Char(c));
+        }
+        for _ in 0..4 {
+            key(&mut w, KeyCode::DownArrow);
+        }
+        assert_eq!(w.focus, Field::Program);
+        // "!! -" slugifies to nothing: submitting would target the bare prefix.
+        assert_eq!(key(&mut w, KeyCode::Enter), WizardOutcome::Pending);
+    }
+
+    #[test]
+    fn paste_drops_control_characters() {
+        let cfg = test_cfg();
+        let root = tempfile::tempdir().unwrap();
+        let mut w = NewWorktreeWizard::new_isolated_for_test(root.path().to_path_buf(), &cfg);
+        for _ in 0..4 {
+            key(&mut w, KeyCode::UpArrow);
+        }
+        for _ in 0..64 {
+            key(&mut w, KeyCode::Backspace);
+        }
+        w.handle_paste("fix\t\u{1b}[31mbug\u{7}\r\n");
+        assert_eq!(w.tail, "fix[31mbug");
+    }
+
+    #[test]
+    fn template_prefix_reaches_the_worker_for_a_typed_name() {
+        let cfg = test_cfg();
+        assert_ne!(cfg.branch_prefix, "feat/");
+        let root = tempfile::tempdir().unwrap();
+        let mut w = NewWorktreeWizard::new_isolated_for_test(root.path().to_path_buf(), &cfg);
+        w.apply_template(&thegn_core::config::WorktreeTemplate {
+            branch_prefix: Some("feat/".into()),
+            ..Default::default()
+        });
+        // The launch path speculates on the pristine candidate.
+        let candidate = w.candidate();
+        assert!(candidate.starts_with("feat/"));
+        w.focus = Field::Name;
+        for _ in 0..64 {
+            key(&mut w, KeyCode::Backspace);
+        }
+        w.handle_paste("login");
+        assert_eq!(w.candidate(), "feat/login", "what the form shows");
+        w.focus = Field::Program;
+        let WizardOutcome::Submit(mut choices) = key(&mut w, KeyCode::Enter) else {
+            panic!("expected Submit");
+        };
+        assert_eq!(choices.name, NameChoice::Human("login".into()));
+        choices.env = "default".into();
+        choices.sandbox = "host".into();
+        choices.agent = "shell".into();
+
+        let repo = temp_repo("template-prefix");
+        let db = repo.join("state/thegn.db");
+        let events = drive_worker_cfg(
+            w.worker_config(&cfg),
+            &repo,
+            &candidate,
+            vec![WizardCmd::Submit(choices)],
+            &db,
+        );
+        let p = expect_done(&events);
+        assert_eq!(p.branch, "feat/login");
+        let _ = std::fs::remove_dir_all(&repo); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
     fn esc_cancels_from_any_field_and_ctrl_c_cancels_anywhere() {
         let cfg = test_cfg();
         // Escape cancels from every field along the focus ring.
@@ -3052,6 +3167,44 @@ mod tests {
         let set = worktree::BranchSet::load(&repo);
         assert!(set.taken("tg/my-fix"));
         assert!(!set.taken("tg/generated-x"));
+        let _ = std::fs::remove_dir_all(&repo); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn worker_reports_and_keeps_generated_name_for_a_symbol_only_human_name() {
+        let repo = temp_repo("symbol-name");
+        let db = repo.join("state/thegn.db");
+        let mut cfg = test_cfg();
+        // With an empty prefix the slug-less name used to dedupe to "" and the
+        // finalize-name step was never reported.
+        cfg.branch_prefix = String::new();
+        let events = drive_worker_cfg(
+            cfg,
+            &repo,
+            "generated-y",
+            vec![WizardCmd::Submit(WizardChoices {
+                name: NameChoice::Human("!!!".into()),
+                env: "default".into(),
+                sandbox: "host".into(),
+                agent: "shell".into(),
+                profile: None,
+            })],
+            &db,
+        );
+        let p = expect_done(&events);
+        assert_eq!(p.branch, "generated-y");
+        let reported = events.iter().any(|e| {
+            matches!(
+                e,
+                CreateEvent::Step {
+                    step: CreateStep::FinalizeName,
+                    state: StepState::Done,
+                    detail: Some(d),
+                    ..
+                } if d.contains("kept generated-y")
+            )
+        });
+        assert!(reported, "finalize-name must explain the kept name");
         let _ = std::fs::remove_dir_all(&repo); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 

@@ -70,7 +70,8 @@ pub(crate) fn begin_worktree_wizard(
     }
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let ctx = wizard::WorkerCtx {
-        cfg: cfg.clone(),
+        // Carries a template's branch prefix so a typed name keeps it.
+        cfg: w.worker_config(cfg),
         repo_root: root,
         candidate: w.candidate(),
         exact_branch: false,
