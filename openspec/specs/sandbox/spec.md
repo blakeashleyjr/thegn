@@ -157,6 +157,15 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
   `ssh`, and the harness runs its remote commands through that environment's
   configured SSH target without treating it as a provider-ledger sandbox
 
+#### Scenario: Remote live readiness reports unknown bindings when worktrees cannot be read
+
+- **WHEN** a provider env has a nonempty sandbox ledger and `thegn doctor`
+  cannot read the worktree table
+- **THEN** its `remote_live` row has `unbound: []` and
+  `unbound_error: "could not read worktrees"`
+- **AND** the text report classifies unbound sandboxes as unknown with the
+  reason `could not read worktrees`
+
 ### Requirement: TUI parity probe reports skipped runs consistently
 
 The remote TUI parity probe SHALL retain JSON status `SKIP` when no known shell

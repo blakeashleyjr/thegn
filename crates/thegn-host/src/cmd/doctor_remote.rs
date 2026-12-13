@@ -180,9 +180,11 @@ fn warm_pool_report_line(
 }
 
 /// Names of sandboxes bound to a worktree row of this env, or spares.
-fn bound_names(cfg: &Config, db: &thegn_core::db::Db, env_name: &str) -> BTreeSet<String> {
+/// `None` when the worktree table cannot be read: an empty set would list
+/// every ledger sandbox as unbound.
+fn bound_names(cfg: &Config, db: &thegn_core::db::Db, env_name: &str) -> Option<BTreeSet<String>> {
     let mut out = BTreeSet::new();
-    for row in db.worktrees().unwrap_or_default() {
+    for row in db.worktrees().ok()? {
         let effective = db
             .effective_env_checked(&row.worktree, &row.repo_root)
             .ok()
@@ -199,7 +201,7 @@ fn bound_names(cfg: &Config, db: &thegn_core::db::Db, env_name: &str) -> BTreeSe
             out.insert(name);
         }
     }
-    out
+    Some(out)
 }
 
 pub(crate) fn json(cfg: &Config) -> serde_json::Value {
@@ -281,16 +283,20 @@ pub(crate) fn json_with(
                 .iter()
                 .filter(|(_, s, at)| s == "creating" && now.saturating_sub(*at) > STALE_CREATING_SECS)
                 .count();
-            let unbound: Vec<String> = match db {
-                Some(db) => {
-                    let bound = bound_names(cfg, db, name);
-                    ledger
-                        .iter()
-                        .map(|(n, _, _)| n)
-                        .filter(|n| !bound.contains(*n))
-                        .filter(|n| !matches!(db.pool_spare_by_name(n), Ok(Some(_))))
-                        .map(|n| clean(n))
-                        .collect()
+            let mut unbound_error = String::new();
+            let unbound: Vec<String> = match db.map(|db| (db, bound_names(cfg, db, name))) {
+                Some((db, Some(bound))) => ledger
+                    .iter()
+                    .map(|(n, _, _)| n)
+                    .filter(|n| !bound.contains(*n))
+                    .filter(|n| !matches!(db.pool_spare_by_name(n), Ok(Some(_))))
+                    .map(|n| clean(n))
+                    .collect(),
+                Some((_, None)) => {
+                    if !ledger.is_empty() {
+                        unbound_error = "could not read worktrees".to_string();
+                    }
+                    Vec::new()
                 }
                 None => Vec::new(),
             };
@@ -302,7 +308,8 @@ pub(crate) fn json_with(
                 != thegn_core::config::PlacementMode::Provider
             {
                 format!(
-                    "[env.{name}] has a provider table but placement = \"{placement}\": worktrees on it run on this machine, not in a sandbox; set placement = \"provider\""
+                    "[env.{}] has a provider table but placement = \"{placement}\": worktrees on it run on this machine, not in a sandbox; set placement = \"provider\"",
+                    clean(name)
                 )
             } else {
                 String::new()
@@ -350,7 +357,8 @@ pub(crate) fn json_with(
             };
             let credentials_warning = if implicit {
                 format!(
-                    "credentials are not forwarded until you approve them on this project's first launch; set model_credentials = \"upload\" in [env.{name}.provider] to forward them, or \"none\" to never send them"
+                    "credentials are not forwarded until you approve them on this project's first launch; set model_credentials = \"upload\" in [env.{}.provider] to forward them, or \"none\" to never send them",
+                    clean(name)
                 )
             } else {
                 String::new()
@@ -398,6 +406,7 @@ pub(crate) fn json_with(
                     ""
                 },
                 "unbound": unbound,
+                "unbound_error": unbound_error,
                 "forwarded_env": forwarded,
                 "git_token": !credential_free && sandbox.git.admits_git_token(),
                 "login_upload": login_upload,
@@ -495,7 +504,12 @@ pub(crate) fn report(cfg: &Config) {
                 .unwrap_or_default()
         };
         let unbound = names("unbound");
-        if !unbound.is_empty() {
+        if !s("unbound_error").is_empty() {
+            outln!(
+                "               unbound sandboxes: unknown ({})",
+                s("unbound_error")
+            );
+        } else if !unbound.is_empty() {
             outln!(
                 "               not bound to any worktree: {} (they may still bill; thegn env reap --provider {} lists them)",
                 unbound.join(", "),
@@ -745,6 +759,7 @@ mod tests {
                 "pool_size_config",
                 "review",
                 "unbound",
+                "unbound_error",
                 "forwarded_env",
                 "git_token",
                 "login_upload",
@@ -959,5 +974,57 @@ mod tests {
                 .unwrap()
                 .contains('/')
         );
+    }
+
+    #[test]
+    fn warnings_sanitize_control_characters_in_env_names() {
+        let _state = IsolatedState::new();
+        let mut cfg = cfg_with("sprites");
+        let mut env = cfg.env.remove("remote").unwrap();
+        env.placement = thegn_core::config::PlacementMode::Local;
+        cfg.env.insert("re\u{1b}[2Jmote".into(), env);
+
+        let out = json_with(&cfg, None, &[], 0, &[]);
+        let row = &out.as_array().unwrap()[0];
+        let placement = row["placement_warning"].as_str().unwrap();
+        let credentials = row["credentials_warning"].as_str().unwrap();
+        assert!(
+            placement.starts_with("[env.re\u{fffd}[2Jmote]"),
+            "{placement}"
+        );
+        assert!(
+            credentials.contains("[env.re\u{fffd}[2Jmote.provider]"),
+            "{credentials}"
+        );
+        assert!(!placement.contains('\u{1b}') && !credentials.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn unreadable_worktrees_are_not_reported_as_unbound() {
+        let _state = IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE worktrees")
+            .unwrap();
+        let records = [rec("live-1", "sprites", "ready", 0)];
+
+        let out = json_with(&cfg_with("sprites"), Some(&db), &records, 0, &[]);
+        let row = &out.as_array().unwrap()[0];
+        assert_eq!(row["unbound"], serde_json::json!([]));
+        assert_eq!(row["unbound_error"], "could not read worktrees");
+    }
+
+    #[test]
+    fn readable_worktrees_leave_unbound_error_empty() {
+        let _state = IsolatedState::new();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let records = [rec("orphan-1", "sprites", "ready", 0)];
+        let out = json_with(&cfg_with("sprites"), Some(&db), &records, 0, &[]);
+        let row = &out.as_array().unwrap()[0];
+        assert_eq!(row["unbound"], serde_json::json!(["orphan-1"]));
+        assert_eq!(row["unbound_error"], "");
     }
 }

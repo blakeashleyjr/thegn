@@ -728,7 +728,8 @@ lists the sandbox. A partial listing proves nothing.
 - `thegn doctor` has a "Remote live readiness" block per sprites and vercel
   env (offline; names only, never values): whether the token resolves and the
   controller id is readable, ledger counts, ledger sandboxes no worktree or
-  spare is bound to, and which env var names, git token and agent logins go
+  spare is bound to (or "unknown" when the worktree table can't be read,
+  rather than calling every sandbox unbound), and which env var names, git token and agent logins go
   into the sandbox. Sprites credential forwarding itself is unchanged.
 
 ### Build and test jobs on a Sprite
