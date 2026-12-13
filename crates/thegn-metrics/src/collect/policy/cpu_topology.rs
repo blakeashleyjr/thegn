@@ -84,37 +84,35 @@ pub fn classify_core_types(inputs: &[(u16, CpuClassInput)]) -> Vec<(u16, CoreTyp
             })
             .collect();
     }
-    let amd: BTreeSet<_> = inputs
+    // AMD hybrid parts (Zen5 + Zen5c): preferred-core ranking gives the big
+    // cores several distinct `highest_perf` values, so cluster on max frequency
+    // and split at the largest adjacent gap when it is at least 15%.
+    let freqs: BTreeSet<u64> = inputs
         .iter()
-        .filter_map(|(_, input)| input.amd_max_freq_khz.zip(input.amd_highest_perf))
+        .filter_map(|(_, input)| {
+            input
+                .amd_max_freq_khz
+                .filter(|freq| *freq > 0 && input.amd_highest_perf.is_some())
+        })
         .collect();
-    if amd.len() == 2 {
-        let min = amd.first().copied();
-        let max = amd.last().copied();
-        let has_gap = match (min, max) {
-            (Some((low_freq, _)), Some((high_freq, _))) if low_freq > 0 => {
-                high_freq as f64 / low_freq as f64 >= 1.15
-            }
-            _ => false,
-        };
-        if !has_gap {
-            return inputs
-                .iter()
-                .map(|(cpu, _)| (*cpu, CoreType::Uniform))
-                .collect();
-        }
+    let split = freqs
+        .iter()
+        .zip(freqs.iter().skip(1))
+        .map(|(low, high)| (*high as f64 / *low as f64, *high))
+        .max_by(|left, right| left.0.total_cmp(&right.0))
+        .filter(|(ratio, _)| *ratio >= 1.15)
+        .map(|(_, high)| high);
+    if let Some(threshold) = split {
         return inputs
             .iter()
             .map(|(cpu, input)| {
-                let pair = input.amd_max_freq_khz.zip(input.amd_highest_perf);
-                let kind = match (pair, min, max) {
-                    (Some(value), Some(low), Some(high)) if value == high && high != low => {
-                        CoreType::Performance
-                    }
-                    (Some(value), Some(low), Some(high)) if value == low && high != low => {
-                        CoreType::Efficiency
-                    }
-                    _ => CoreType::Uniform,
+                let freq = input
+                    .amd_max_freq_khz
+                    .filter(|freq| *freq > 0 && input.amd_highest_perf.is_some());
+                let kind = match freq {
+                    Some(freq) if freq >= threshold => CoreType::Performance,
+                    Some(_) => CoreType::Efficiency,
+                    None => CoreType::Uniform,
                 };
                 (*cpu, kind)
             })
@@ -261,6 +259,55 @@ mod tests {
         assert_eq!(
             classify_core_types(&[(0, CpuClassInput::default())]),
             vec![(0, CoreType::Uniform)]
+        );
+    }
+
+    fn amd_inputs(rows: &[(u16, u64, u32)]) -> Vec<(u16, CpuClassInput)> {
+        rows.iter()
+            .map(|(cpu, freq, perf)| {
+                (
+                    *cpu,
+                    CpuClassInput {
+                        amd_max_freq_khz: Some(*freq),
+                        amd_highest_perf: Some(*perf),
+                        ..CpuClassInput::default()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn amd_hybrid_with_preferred_core_ranking_splits_on_frequency_gap() {
+        // Zen5 cores carry several preferred-core `highest_perf` values (and
+        // slightly different max frequencies) next to uniform Zen5c cores.
+        let zen5_zen5c = amd_inputs(&[
+            (0, 5_100_000, 196),
+            (1, 5_150_000, 201),
+            (2, 5_200_000, 206),
+            (3, 3_300_000, 166),
+            (4, 3_300_000, 166),
+        ]);
+        assert_eq!(
+            classify_core_types(&zen5_zen5c),
+            vec![
+                (0, CoreType::Performance),
+                (1, CoreType::Performance),
+                (2, CoreType::Performance),
+                (3, CoreType::Efficiency),
+                (4, CoreType::Efficiency),
+            ]
+        );
+        // A core without AMD data stays Uniform; the rest still classify.
+        let mut partial = amd_inputs(&[(0, 5_100_000, 196), (1, 3_300_000, 166)]);
+        partial.push((2, CpuClassInput::default()));
+        assert_eq!(
+            classify_core_types(&partial),
+            vec![
+                (0, CoreType::Performance),
+                (1, CoreType::Efficiency),
+                (2, CoreType::Uniform),
+            ]
         );
     }
 

@@ -437,11 +437,13 @@ fn run_probe(spec: &HelperSpec, backend: Backend) -> Probe {
             if spec.try_ioreg {
                 // Accept the backend only if the counter actually parses.
                 return match ioreg_sample(spec, spec.discovery_deadline) {
-                    Probe::Failed(ExecFailure::Spawn { .. } | ExecFailure::Malformed) => {
-                        Probe::Absent {
-                            permanent: nvidia_missing,
-                        }
-                    }
+                    Probe::Failed(
+                        ExecFailure::Spawn { .. }
+                        | ExecFailure::Malformed
+                        | ExecFailure::ReapFailed,
+                    ) => Probe::Absent {
+                        permanent: nvidia_missing,
+                    },
                     other => other,
                 };
             }

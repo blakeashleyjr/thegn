@@ -2083,6 +2083,13 @@
       "changes": [
         "linux-metrics-recovery"
       ]
+    },
+    {
+      "issue": "THE-3316",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "the-3316-metrics-hunt-followups"
+      ]
     }
   ]
 }
