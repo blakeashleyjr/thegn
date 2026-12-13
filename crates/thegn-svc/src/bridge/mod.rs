@@ -61,6 +61,11 @@ const MAX_WATCHERS_PER_CONNECTION: usize = 16;
 #[cfg(test)]
 const MAX_WATCHERS_PER_CONNECTION: usize = 3;
 const MAX_PROCS_PER_CONNECTION: usize = 16;
+/// Total `exec.batch` budget when the client does not state one (the client's
+/// default read timeout: past it nobody is waiting for the response).
+const DEFAULT_BATCH_DEADLINE: Duration = Duration::from_secs(20);
+/// Upper bound on a client-stated `exec.batch` budget.
+const MAX_BATCH_DEADLINE: Duration = Duration::from_secs(120);
 
 type BridgeWork = Box<dyn FnOnce() + Send + 'static>;
 
@@ -285,11 +290,21 @@ struct BatchParams {
     cmds: Vec<Vec<String>>,
     #[serde(default)]
     env: Vec<(String, String)>,
+    /// Total wall-clock budget for the whole batch: how long the client will
+    /// wait for the response. Absent from older clients, which always waited
+    /// the default read timeout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deadline_ms: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct WatchParams {
     path: String,
+    watch_id: u64,
+}
+/// Params for `fs.unwatch`: stop the watcher registered under `watch_id`.
+#[derive(Serialize, Deserialize)]
+struct UnwatchParams {
     watch_id: u64,
 }
 #[derive(Serialize, Deserialize)]
@@ -509,6 +524,47 @@ type Pending = Arc<Mutex<HashMap<u64, Sender<std::result::Result<serde_json::Val
 type Subs = Arc<Mutex<HashMap<u64, Sender<FsEvent>>>>;
 /// Active streaming-process channels: chan → the channel delivering its events.
 type Procs = Arc<Mutex<HashMap<u64, SyncSender<ProcEvent>>>>;
+type DroppedWatches = Arc<Mutex<Vec<u64>>>;
+
+/// A live `fs.watch` subscription ([`BridgeClient::watch`]). Derefs to the
+/// event [`Receiver`]. Dropping it unsubscribes locally at once and frees the
+/// agent's watcher slot (`fs.unwatch`) before the client's next `watch`, so
+/// re-watching never exhausts the per-connection cap.
+pub struct FsWatch {
+    rx: Receiver<FsEvent>,
+    watch_id: u64,
+    subs: Subs,
+    dropped: DroppedWatches,
+}
+
+impl std::fmt::Debug for FsWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FsWatch")
+            .field("watch_id", &self.watch_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::ops::Deref for FsWatch {
+    type Target = Receiver<FsEvent>;
+
+    fn deref(&self) -> &Receiver<FsEvent> {
+        &self.rx
+    }
+}
+
+impl Drop for FsWatch {
+    fn drop(&mut self) {
+        self.subs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.watch_id);
+        self.dropped
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(self.watch_id);
+    }
+}
 
 /// The host side of the bridge: spawn-over-transport happens by the caller (it
 /// hands us the connected stream's reader+writer), then `exec()` issues blocking
@@ -533,6 +589,10 @@ pub struct BridgeClient {
     reader: Mutex<Option<std::thread::JoinHandle<()>>>,
     subs: Subs,
     next_watch: AtomicU64,
+    /// watch_ids whose [`FsWatch`] was dropped; released on the agent with
+    /// `fs.unwatch` before the next `fs.watch` (a Drop must never block on the
+    /// transport).
+    dropped_watches: DroppedWatches,
     procs: Procs,
     next_chan: AtomicU64,
     /// The spawned agent process, owned so it's killed when the client drops
@@ -627,6 +687,7 @@ impl BridgeClient {
             reader: Mutex::new(Some(handle)),
             subs,
             next_watch: AtomicU64::new(1),
+            dropped_watches: Arc::default(),
             procs,
             next_chan: AtomicU64::new(1),
             child: Mutex::new(child),
@@ -827,6 +888,7 @@ impl BridgeClient {
         let params = serde_json::to_value(BatchParams {
             cmds: cmds.to_vec(),
             env: env.to_vec(),
+            deadline_ms: Some(u64::try_from(self.read_timeout.as_millis()).unwrap_or(u64::MAX)),
         })?;
         // Read-only glyph fan-out — bound by the shorter interactive deadline.
         let mut results: Vec<ExecResult> =
@@ -867,9 +929,10 @@ impl BridgeClient {
     }
 
     /// Subscribe to filesystem changes under `path` in the env. The agent streams
-    /// `fs.event` notifications; they arrive on the returned receiver until the
-    /// client (and thus the connection) drops.
-    pub fn watch(&self, path: &str) -> Result<Receiver<FsEvent>> {
+    /// `fs.event` notifications; they arrive on the returned watch until it is
+    /// dropped or the client (and thus the connection) drops.
+    pub fn watch(&self, path: &str) -> Result<FsWatch> {
+        self.release_dropped_watches();
         let (tx, rx) = channel();
         let watch_id = self.next_watch.fetch_add(1, Ordering::SeqCst);
         // Register before the request so an immediate event can't race the insert.
@@ -879,7 +942,30 @@ impl BridgeClient {
             self.subs.lock().unwrap().remove(&watch_id);
             return Err(e);
         }
-        Ok(rx)
+        Ok(FsWatch {
+            rx,
+            watch_id,
+            subs: self.subs.clone(),
+            dropped: self.dropped_watches.clone(),
+        })
+    }
+
+    /// Send `fs.unwatch` for every watch dropped since the last call, freeing
+    /// the agent's per-connection watcher slots. Best-effort: an agent without
+    /// `fs.unwatch` keeps the watcher until the connection ends, as before.
+    fn release_dropped_watches(&self) {
+        let dropped = std::mem::take(
+            &mut *self
+                .dropped_watches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for watch_id in dropped {
+            let params = serde_json::json!({ "watch_id": watch_id });
+            if let Err(error) = self.call_within("fs.unwatch", params, self.read_timeout) {
+                tracing::debug!(target: "thegn::bridge", watch_id, %error, "fs.unwatch failed");
+            }
+        }
     }
 
     /// Read one byte range from the exact filesystem served by this bridge.
@@ -1060,13 +1146,41 @@ fn fail_all(pending: &Pending, subs: &Subs, procs: &Procs, closed: &AtomicBool) 
             let _ = tx.send(Err("bridge connection closed".into())); // best-effort: nobody may be listening
         }
     }
-    for (_, tx) in procs.lock().unwrap_or_else(PoisonError::into_inner).drain() {
-        if let Err(error) = tx.try_send(ProcEvent::Exit { code: -1 }) {
-            tracing::debug!(target: "thegn::bridge", %error, "could not deliver proc.exit during shutdown");
-        }
+    let drained: Vec<_> = procs
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .drain()
+        .collect();
+    for (chan, tx) in drained {
+        deliver_proc_exit(chan, tx, -1);
     }
     // Dropping the Senders disconnects each fs.watch receiver's `recv()`.
     subs.lock().unwrap_or_else(PoisonError::into_inner).clear();
+}
+
+/// Deliver a channel's terminal `Exit` without blocking the caller (the client
+/// reader thread). `Disconnected` without `Exit` is the documented overflow
+/// signal, so an exit must not be lost just because the subscriber's backlog is
+/// full of output it has not read yet: in that case a short-lived thread owns
+/// the last Sender and enqueues the `Exit` once the subscriber drains a slot
+/// (or gives up when the Receiver is dropped).
+fn deliver_proc_exit(chan: u64, tx: SyncSender<ProcEvent>, code: i32) {
+    match tx.try_send(ProcEvent::Exit { code }) {
+        Ok(()) => {}
+        Err(TrySendError::Disconnected(_)) => {
+            tracing::debug!(target: "thegn::bridge", chan, "proc.exit subscriber disconnected");
+        }
+        Err(TrySendError::Full(event)) => {
+            let spawned = thegn_core::thread_name::try_spawn_named("thegn-br-pexit", move || {
+                if tx.send(event).is_err() {
+                    tracing::debug!(target: "thegn::bridge", chan, "proc.exit subscriber dropped before draining");
+                }
+            });
+            if let Err(error) = spawned {
+                tracing::warn!(target: "thegn::bridge", chan, %error, "could not deliver proc.exit to a full backlog");
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1301,13 +1415,12 @@ fn reader_loop(
                         .and_then(|p| serde_json::from_value::<ProcExitNote>(p).ok())
                     {
                         // Final event, then drop the sub so the receiver ends.
-                        if let Some(tx) = procs
+                        let removed = procs
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .remove(&note.chan)
-                            && let Err(error) = tx.try_send(ProcEvent::Exit { code: note.code })
-                        {
-                            tracing::debug!(target: "thegn::bridge", chan = note.chan, %error, "could not deliver proc.exit");
+                            .remove(&note.chan);
+                        if let Some(tx) = removed {
+                            deliver_proc_exit(note.chan, tx, note.code);
                         }
                     }
                     continue;
@@ -1465,8 +1578,9 @@ type ProcRegistry = Arc<Mutex<HashMap<u64, ProcState>>>;
 
 pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
     let writer: SharedWriter = Arc::new(Mutex::new(Box::new(writer)));
-    // Live fs.watch watchers, kept alive for the connection's lifetime.
-    let mut watchers: Vec<RecommendedWatcher> = Vec::new();
+    // Live fs.watch watchers by watch_id, kept alive until fs.unwatch or the
+    // connection ends.
+    let mut watchers: HashMap<u64, RecommendedWatcher> = HashMap::new();
     // Live streaming processes (proc.spawn), keyed by channel id.
     let procs: ProcRegistry = Arc::new(Mutex::new(HashMap::new()));
     let git_owners = Arc::new(Mutex::new(git_owner::Owners::default()));
@@ -1615,6 +1729,7 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
                 _ => {
                     let resp = match req.method.as_str() {
                         "fs.watch" => watch_response(&req, &writer, &mut watchers),
+                        "fs.unwatch" => unwatch_response(&req, &mut watchers),
                         "proc.spawn" => proc_spawn_response(&req, &writer, &procs),
                         "proc.stdin" => proc_stdin_response(&req, &procs),
                         other => resp_err(req.id, format!("unknown method: {other}")),
@@ -2005,6 +2120,15 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
     {
         return resp_err(req.id, format!("bad exec.batch params: {error}"));
     }
+    // The client stops waiting after its own deadline and never cancels us,
+    // so the whole batch shares one budget: past it, remaining commands are
+    // not started and a running one is killed.
+    let budget = p
+        .deadline_ms
+        .map_or(DEFAULT_BATCH_DEADLINE, Duration::from_millis)
+        .min(MAX_BATCH_DEADLINE);
+    let batch_end = Instant::now() + budget;
+    let per_command = exec_deadline();
     // Each command runs independently; a spawn failure becomes a synthetic
     // exit=-1 result rather than failing the whole batch, so one bad subcommand
     // never masks its siblings' output.
@@ -2013,14 +2137,25 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
         if cancel.load(Ordering::Acquire) {
             break;
         }
+        let remaining = batch_end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return resp_err(
+                req.id,
+                format!(
+                    "exec.batch exceeded its {} ms total deadline",
+                    budget.as_millis()
+                ),
+            );
+        }
         results.push(
-            do_exec(
+            do_exec_within(
                 &ExecParams {
                     argv,
                     cwd: None,
                     env: p.env.clone(),
                 },
                 cancel,
+                per_command.min(remaining),
             )
             .unwrap_or_else(|_error| ExecResult {
                 stdout: String::new(),
@@ -2030,6 +2165,16 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
                 stdout_truncated: false,
                 stderr_truncated: false,
             }),
+        );
+    }
+    if Instant::now() >= batch_end {
+        // The last command ran into the budget (and was killed by it).
+        return resp_err(
+            req.id,
+            format!(
+                "exec.batch exceeded its {} ms total deadline",
+                budget.as_millis()
+            ),
         );
     }
     resp_ok(req.id, results)
@@ -2120,12 +2265,15 @@ fn check_proc_paths(paths: &[String]) -> Result<()> {
 fn watch_response(
     req: &Request,
     writer: &SharedWriter,
-    watchers: &mut Vec<RecommendedWatcher>,
+    watchers: &mut HashMap<u64, RecommendedWatcher>,
 ) -> Response {
     let p: WatchParams = match serde_json::from_value(req.params.clone()) {
         Ok(p) => p,
         Err(e) => return resp_err(req.id, format!("bad fs.watch params: {e}")),
     };
+    if watchers.contains_key(&p.watch_id) {
+        return resp_err(req.id, "fs.watch watch_id is already active".into());
+    }
     if watchers.len() >= MAX_WATCHERS_PER_CONNECTION {
         return resp_err(
             req.id,
@@ -2134,10 +2282,23 @@ fn watch_response(
     }
     match start_watch(&p.path, p.watch_id, writer.clone()) {
         Ok(w) => {
-            watchers.push(w);
+            watchers.insert(p.watch_id, w);
             resp_ok(req.id, serde_json::json!({}))
         }
         Err(e) => resp_err(req.id, format!("fs.watch failed: {e}")),
+    }
+}
+
+/// Stop one watcher and free its slot. Dropping the `RecommendedWatcher` ends
+/// the notify backend and disconnects its flusher thread. Idempotent: an
+/// unknown `watch_id` reports `removed: false`.
+fn unwatch_response(req: &Request, watchers: &mut HashMap<u64, RecommendedWatcher>) -> Response {
+    match serde_json::from_value::<UnwatchParams>(req.params.clone()) {
+        Ok(p) => resp_ok(
+            req.id,
+            serde_json::json!({ "removed": watchers.remove(&p.watch_id).is_some() }),
+        ),
+        Err(e) => resp_err(req.id, format!("bad fs.unwatch params: {e}")),
     }
 }
 
@@ -2283,7 +2444,25 @@ fn scrub_git_env(c: &mut Command) {
     }
 }
 
+/// Per-command `exec` deadline on the agent.
+fn exec_deadline() -> Duration {
+    // Bounded like the host's local `output_bounded`: a wedged git in the env (an
+    // index.lock held by a crashed process, a hung NFS/SSH mount) must not pin a
+    // `bridge-exec` thread + live process forever. The client abandons its RPC on
+    // timeout without cancelling us, so cap it here — deadline defaults above the
+    // client's read timeout so a legitimately-slow-but-live command still finishes.
+    env_timeout("THEGN_BRIDGE_EXEC_DEADLINE_SECS", 90)
+}
+
 fn do_exec(p: &ExecParams, cancel: &Arc<AtomicBool>) -> Result<ExecResult> {
+    do_exec_within(p, cancel, exec_deadline())
+}
+
+fn do_exec_within(
+    p: &ExecParams,
+    cancel: &Arc<AtomicBool>,
+    deadline: Duration,
+) -> Result<ExecResult> {
     check_command_shape(&p.argv, &p.env)?;
     let Some((cmd, args)) = p.argv.split_first() else {
         bail!("empty argv");
@@ -2302,12 +2481,6 @@ fn do_exec(p: &ExecParams, cancel: &Arc<AtomicBool>) -> Result<ExecResult> {
     for (k, v) in &p.env {
         c.env(k, v);
     }
-    // Bounded like the host's local `output_bounded`: a wedged git in the env (an
-    // index.lock held by a crashed process, a hung NFS/SSH mount) must not pin a
-    // `bridge-exec` thread + live process forever. The client abandons its RPC on
-    // timeout without cancelling us, so cap it here — deadline defaults above the
-    // client's read timeout so a legitimately-slow-but-live command still finishes.
-    let deadline = env_timeout("THEGN_BRIDGE_EXEC_DEADLINE_SECS", 90);
     let mut result = output_bounded(c, deadline, cancel).context("bridge exec failed")?;
     // Diagnostics cross the bridge into host logs and status lines: scrub
     // secret-shaped text (THE-312). stdout is data and is never rewritten.
@@ -2643,6 +2816,70 @@ mod tests {
         assert!(pending.lock().unwrap().is_empty());
         assert!(subs.lock().unwrap().is_empty());
         assert!(procs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn proc_exit_is_delivered_after_a_full_backlog_drains() {
+        // THE-3321: an Exit arriving while the subscriber's backlog is full
+        // must not be lost (Disconnected without Exit means "overflow").
+        let (proc_tx, proc_rx) = sync_channel(2);
+        for _ in 0..2 {
+            proc_tx
+                .try_send(ProcEvent::Out {
+                    stream: "stdout".into(),
+                    data: b"x".to_vec(),
+                })
+                .unwrap();
+        }
+        let procs: Procs = Arc::new(Mutex::new(HashMap::from([(1, proc_tx)])));
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let subs: Subs = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let body = serde_json::json!({
+            "method": "proc.exit",
+            "params": {"chan": 1, "code": 7}
+        })
+        .to_string();
+        reader_loop(
+            std::io::Cursor::new(framing::encode(&body)),
+            pending,
+            subs,
+            procs,
+            closed,
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                proc_rx.recv_timeout(Duration::from_secs(2)),
+                Ok(ProcEvent::Out { .. })
+            ));
+        }
+        assert_eq!(
+            proc_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(ProcEvent::Exit { code: 7 })
+        );
+    }
+
+    #[test]
+    fn shutdown_exit_is_delivered_after_a_full_backlog_drains() {
+        let (proc_tx, proc_rx) = sync_channel(1);
+        proc_tx
+            .try_send(ProcEvent::Out {
+                stream: "stdout".into(),
+                data: b"x".to_vec(),
+            })
+            .unwrap();
+        let procs: Procs = Arc::new(Mutex::new(HashMap::from([(1, proc_tx)])));
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let subs: Subs = Arc::new(Mutex::new(HashMap::new()));
+        fail_all(&pending, &subs, &procs, &AtomicBool::new(false));
+        assert!(matches!(
+            proc_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(ProcEvent::Out { .. })
+        ));
+        assert_eq!(
+            proc_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(ProcEvent::Exit { code: -1 })
+        );
     }
 
     #[test]
@@ -3183,6 +3420,43 @@ mod tests {
     }
 
     #[test]
+    fn dropped_watches_free_their_agent_slots() {
+        // THE-3321: re-watching must not exhaust the per-connection cap when
+        // the previous watches were dropped.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().to_str().unwrap().to_owned();
+        let client = connect();
+        for _ in 0..MAX_WATCHERS_PER_CONNECTION * 2 + 1 {
+            drop(client.watch(&path).expect("a dropped watch frees its slot"));
+        }
+        let live = client.watch(&path).unwrap();
+        std::fs::write(temp.path().join("observed"), b"change").unwrap();
+        assert!(live.recv_timeout(Duration::from_secs(3)).is_ok());
+    }
+
+    #[test]
+    fn fs_unwatch_is_idempotent_and_rejects_bad_params() {
+        let mut watchers = HashMap::new();
+        let req = Request {
+            id: 3,
+            method: "fs.unwatch".into(),
+            params: serde_json::json!({ "watch_id": 42 }),
+        };
+        let response = unwatch_response(&req, &mut watchers);
+        assert_eq!(response.ok, Some(serde_json::json!({ "removed": false })));
+        let bad = Request {
+            id: 4,
+            method: "fs.unwatch".into(),
+            params: serde_json::json!({}),
+        };
+        assert!(
+            unwatch_response(&bad, &mut watchers)
+                .err
+                .is_some_and(|e| e.starts_with("bad fs.unwatch params"))
+        );
+    }
+
+    #[test]
     fn per_connection_watch_limit_rejects_overflow_and_keeps_existing_watchers_live() {
         let dir = std::env::temp_dir().join(format!("tg-bridge-watch-cap-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3276,6 +3550,53 @@ mod tests {
         assert_eq!(results[0].stdout.trim(), "first");
         assert_eq!(results[1].exit, -1);
         assert_eq!(results[2].stdout.trim(), "third");
+    }
+
+    #[test]
+    fn exec_batch_stops_at_its_total_deadline() {
+        // THE-3321: the client gives up after its read timeout; the agent must
+        // not keep running up to 5 × 90 s of commands after that.
+        let req = Request {
+            id: 1,
+            method: "exec.batch".into(),
+            params: serde_json::json!({
+                "cmds": vec![vec!["sleep".to_string(), "5".to_string()]; 3],
+                "env": [],
+                "deadline_ms": 300,
+            }),
+        };
+        let started = Instant::now();
+        let response = exec_batch_response(&req, &Arc::new(AtomicBool::new(false)));
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "batch ran {:?} past a 300 ms budget",
+            started.elapsed()
+        );
+        assert!(
+            response
+                .err
+                .as_deref()
+                .is_some_and(|e| e.contains("total deadline")),
+            "unexpected response: {response:?}"
+        );
+    }
+
+    #[test]
+    fn exec_batch_within_its_deadline_returns_every_result() {
+        let req = Request {
+            id: 1,
+            method: "exec.batch".into(),
+            params: serde_json::json!({
+                "cmds": [["true"], ["false"]],
+                "deadline_ms": 10_000,
+            }),
+        };
+        let response = exec_batch_response(&req, &Arc::new(AtomicBool::new(false)));
+        let results: Vec<ExecResult> = serde_json::from_value(response.ok.unwrap()).unwrap();
+        assert_eq!(
+            results.iter().map(|r| r.exit).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
     }
 
     #[test]

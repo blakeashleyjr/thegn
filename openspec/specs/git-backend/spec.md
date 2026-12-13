@@ -29,6 +29,36 @@ payloads before parsing; they MUST NOT parse lossy replacement text.
 - **THEN** the read fails as unavailable and does not parse the display-text
   field as metadata
 
+### Requirement: Bounded persistent bridge work and subscriptions
+
+The persistent bridge SHALL bound agent-side work to what a client still
+waits for and SHALL release per-connection resources a client gives up.
+`exec.batch` SHALL run under one total deadline (the client's stated wait,
+capped, defaulting to the client's read timeout); past it the agent MUST NOT
+start further commands, MUST kill a running one, and SHALL answer with a
+deadline error. Dropping an `fs.watch` subscription SHALL free its agent
+watcher slot via `fs.unwatch` before the client's next `fs.watch`. A
+streaming process's `Exit` event MUST NOT be lost when its output backlog is
+full; a receiver that disconnects without `Exit` SHALL mean only that the
+backlog overflowed.
+
+#### Scenario: Client gives up on a slow batch
+
+- **WHEN** an `exec.batch` runs past its total deadline
+- **THEN** no further command in the batch starts, the running command is
+  killed, and the response is a deadline error
+
+#### Scenario: Re-watching after dropping watches
+
+- **WHEN** a client repeatedly watches and drops more subscriptions than the
+  per-connection watcher cap
+- **THEN** every new watch succeeds and the agent holds only live watchers
+
+#### Scenario: Process exits behind a full backlog
+
+- **WHEN** a streaming process exits while its subscriber's backlog is full
+- **THEN** the subscriber receives the queued output followed by `Exit`
+
 ### Requirement: GitBackend trait with native-first reads
 
 Git operations SHALL go through the `GitBackend` trait; the read engine SHALL be selected by `[git] backend` (`auto` = the gix-native provider with CLI fallback, `gix`, or `cli`), obtained by host code from one shared handle rather than constructed per call site; reads MUST prefer the gix-native provider for speed and MUST fall back to the git CLI when the native path is missing or errors. The sidebar glyph reads (dirty, ahead/behind, branch, numstat diffs) SHALL be a `GitBackend` method so the selection governs the hot path too, with the native engine batching them over a bridged connection. Both engines SHALL implement `Probe` and appear in `thegn doctor`.
