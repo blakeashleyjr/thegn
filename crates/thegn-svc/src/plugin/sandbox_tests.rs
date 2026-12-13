@@ -698,3 +698,63 @@ fn macos_plugin_sandbox_backend_is_sandbox_exec() {
         detect_backend()
     );
 }
+
+/// THE-3341: a plugin whose directory has gone (renamed, deleted) is never
+/// started in thegn's own cwd, where `./fetch.sh` could be a different,
+/// untrusted script. The sandbox refuses it while planning mounts; the
+/// trusted_native launch keeps the missing cwd and the one-shot runner refuses.
+#[test]
+fn a_launch_with_a_missing_plugin_dir_is_refused_not_run_in_the_host_cwd() {
+    let fx = fixture();
+    let gone = fx.home.join("renamed-plugin-dir");
+
+    let mut sandboxed = loaded(spec("p", &["./fetch.sh"], &[]));
+    sandboxed.dir = Some(gone.clone());
+    let bwrap = Backend::Bwrap(PathBuf::from("/usr/bin/bwrap"));
+    let why = resolve_launch_in(&sandboxed, &fx.state, &bwrap, &fx.host).unwrap_err();
+    assert!(why.problem.contains("does not exist"), "{}", why.problem);
+
+    let mut native = loaded(spec("p", &["./fetch.sh"], &[]));
+    native.dir = Some(gone.clone());
+    native.spec.trusted_native = true;
+    let launch = resolve_launch_in(&native, &fx.state, &missing(), &fx.host).unwrap();
+    assert_eq!(launch.cwd.as_deref(), Some(gone.as_path()));
+    let err = crate::plugin::spawn_ndjson(
+        &launch.argv,
+        &launch.env,
+        launch.cwd.as_deref(),
+        Duration::from_secs(5),
+    )
+    .unwrap_err();
+    match err {
+        crate::plugin::PluginError::Spawn(why) => {
+            assert!(why.contains("working directory"), "{why}");
+            assert!(why.contains("does not exist"), "{why}");
+        }
+        other => panic!("expected a Spawn refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn sandbox_exec_refuses_a_missing_explicit_cwd_and_defaults_an_unspecified_cwd_to_state() {
+    let fx = fixture();
+    let backend = Backend::SandboxExec(PathBuf::from("/usr/bin/sandbox-exec"));
+    let executable = std::env::current_exe().unwrap();
+    let executable = executable.to_string_lossy();
+    let root_name = fx._root.path().file_name().unwrap().to_string_lossy();
+    let missing_cwd = format!("missing-configured-cwd-{root_name}");
+    let mut configured = spec("p", &[executable.as_ref()], &[]);
+    configured.cwd = missing_cwd;
+    let configured = loaded(configured);
+    let error = resolve_launch_in(&configured, &fx.state, &backend, &fx.host).unwrap_err();
+    assert!(error.problem.contains("working directory"), "{}", error.problem);
+    assert!(error.problem.contains("does not exist"), "{}", error.problem);
+
+    let unspecified = loaded(spec("p", &[executable.as_ref()], &[]));
+    let launch = resolve_launch_in(&unspecified, &fx.state, &backend, &fx.host).unwrap();
+    let expected_state_dir = fx.state.join("plugins/p");
+    assert_eq!(
+        launch.cwd.as_deref(),
+        Some(expected_state_dir.as_path())
+    );
+}
