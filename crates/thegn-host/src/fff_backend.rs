@@ -560,7 +560,10 @@ mod tests {
 
         let walked = walk_paths(root);
         assert_eq!(
-            walked.iter().map(|p| p.display.as_str()).collect::<Vec<_>>(),
+            walked
+                .iter()
+                .map(|p| p.display.as_str())
+                .collect::<Vec<_>>(),
             vec![".hidden"]
         );
     }
