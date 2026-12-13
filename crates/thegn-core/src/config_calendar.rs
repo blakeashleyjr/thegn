@@ -639,9 +639,15 @@ pub fn validate_calendar(cfg: &CalendarConfig) -> Vec<String> {
                     out.push(format!("calendar.accounts[{i}].url: {reason}"));
                 }
             }
-            CalendarProviderKind::Command if a.command.is_empty() => out.push(format!(
-                "calendar.accounts[{i}].command: required for provider \"command\""
-            )),
+            // A blank program name would only fail later, at spawn time, with
+            // an opaque OS error — treat it as missing.
+            CalendarProviderKind::Command
+                if a.command.first().is_none_or(|p| p.trim().is_empty()) =>
+            {
+                out.push(format!(
+                    "calendar.accounts[{i}].command: required for provider \"command\""
+                ))
+            }
             _ => {}
         }
         for c in &a.capabilities {
