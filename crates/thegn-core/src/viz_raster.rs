@@ -436,15 +436,18 @@ pub fn band(lo: &[f32], hi: &[f32], table: &RasterTable, buf: &mut CellBuf) {
     } else {
         buf.reset(buf.w, buf.h);
         for c in 0..buf.w {
+            let sampled = aligned_sample(lo, c, buf.w).is_some()
+                || aligned_sample(hi, c, buf.w).is_some();
+            if !sampled {
+                continue;
+            }
             let low = clamp01(aligned_sample(lo, c, buf.w).unwrap_or(0.0));
             let high = clamp01(aligned_sample(hi, c, buf.w).unwrap_or(0.0));
             let lower =
                 ((low.min(high) * buf.h as f32).floor() as usize).min(buf.h.saturating_sub(1));
             let mut upper = (high.max(low) * buf.h as f32).ceil() as usize;
-            if high.max(low) > 0.0 {
-                // A flat band on a cell edge still covers one cell, as in braille.
-                upper = upper.max(lower + 1);
-            }
+            // A sampled flat band, including zero at the floor, covers one cell.
+            upper = upper.max(lower + 1);
             for r in 0..buf.h {
                 let d = buf.h - 1 - r;
                 if d >= lower && d < upper {
@@ -1057,10 +1060,10 @@ mod tests {
             band(&[v, v], &[v, v], &RasterTable::FULL, &mut b);
             assert_ne!(chars(&b), ["\u{2800}", "\u{2800}"]);
         }
-        // An all-zero band and a missing sample stay blank.
+        // A zero sample is visible, while an unsampled column stays blank.
         b.reset(2, 2);
         band(&[0.0], &[0.0], &RasterTable::ASCII, &mut b);
-        assert_eq!(chars(&b), ["  ", "  "]);
+        assert_eq!(chars(&b), ["  ", " :"]);
     }
 
     #[test]

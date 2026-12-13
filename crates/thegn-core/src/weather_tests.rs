@@ -156,7 +156,7 @@ fn j1_non_finite_numbers_decode_as_zero_and_the_snapshot_still_caches() {
     // are not finite. serde_json writes a non-finite float as `null`, which
     // then fails to load back into the `f32` field, losing the cached row.
     let body = r#"{"current_condition":[{"temp_C":"inf","FeelsLikeC":"NaN",
-        "windspeedKmph":"1e40","humidity":"nan","weatherCode":"113"}],
+        "windspeedKmph":1e40,"humidity":"nan","weatherCode":"113"}],
         "weather":[{"date":"2024-05-01","maxtempC":"-inf","mintempC":"3"}]}"#;
     let s = decode_wttr_j1(body, Units::Metric, 7).expect("tolerant decode");
     assert_eq!(s.temp, 0.0);
