@@ -2327,7 +2327,7 @@ fn lock_prompt_shared(file: std::fs::File) -> std::io::Result<std::fs::File> {
 #[cfg(unix)]
 fn lock_prompt_exclusive(
     file: &std::fs::File,
-) -> Result<(), std::fs::TryLockError<std::io::Error>> {
+) -> Result<(), std::fs::TryLockError> {
     #[cfg(all(test, unix))]
     if take_prompt_lock_fault(PromptLockFault::Exclusive) {
         return Err(std::fs::TryLockError::Error(std::io::Error::other(
