@@ -113,6 +113,36 @@ Blocking I/O — git, DB, or subprocess calls — SHALL NOT run on the event loo
   condition
 - **AND** a late report cannot replace a newer provider recovery report
 
+### Requirement: Diff watcher delivery preserves kicks and registration order
+
+The diff watcher SHALL retain throttled HEAD and remote-ref refresh requests
+and deliver them when their class windows reopen, even if no further filesystem
+event arrives. A watcher withdrawn before its initial publication SHALL remain
+available for refresh-only operation while a replacement is built. Watcher
+adoption SHALL be ordered by registration so a late result from an older
+registration cannot replace a newer watcher. A coverage claim SHALL be
+published only when the accounted watch plan covers the Git state paths
+required for change detection.
+
+#### Scenario: Throttled Git state changes are followed by silence
+
+- **WHEN** HEAD or remote refs change again inside that class's throttle window
+  and no more filesystem events arrive
+- **THEN** the corresponding PR, CI, and PR queue requests remain pending and
+  are delivered when their throttle windows reopen
+
+#### Scenario: A newer watcher arrives before a withdrawn initial result
+
+- **WHEN** a newer watcher is submitted after the initial registration was
+  withdrawn, and the initial refresh-only result arrives later
+- **THEN** the loop keeps the newer watcher and its coverage claim
+
+#### Scenario: The watch plan omits Git state paths
+
+- **WHEN** ignore rules prune required Git paths from the worktree watch plan
+- **THEN** the watcher does not publish a coverage claim that would skip
+  periodic Git reads
+
 ### Requirement: The poll-timeout decision is pure and gated
 
 The loop's `poll_input` timeout SHALL be computed by a pure function `idle_poll::poll_timeout(defer, dirty, pending_input, budget_exhausted)` with unit tests pinning `None` for an idle loop and the short batching timeout only while work is in hand, and `just lint` SHALL assert the loop has exactly one `poll_input` call site that consumes it (besides the sanctioned zero-timeout drains).

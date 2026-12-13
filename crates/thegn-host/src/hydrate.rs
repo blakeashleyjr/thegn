@@ -6655,7 +6655,7 @@ pub(crate) fn retarget_diff_watcher(
     session: &crate::session::Session,
     watched: &mut Option<std::path::PathBuf>,
     watcher: &mut Option<notify::RecommendedWatcher>,
-    watcher_tx: &tokio_mpsc::UnboundedSender<(std::path::PathBuf, notify::RecommendedWatcher)>,
+    watcher_tx: &tokio_mpsc::UnboundedSender<crate::diff_watch::WatcherDelivery>,
     refresh_tx: &tokio_mpsc::UnboundedSender<RefreshKind>,
     waker: &TerminalWaker,
 ) {
@@ -6705,14 +6705,14 @@ pub(crate) fn retarget_diff_watcher(
         };
         // Registration, event filtering and the change generation live in
         // `diff_watch` (moved out of this file, THE-718).
-        if let Some(nw) = crate::diff_watch::build_diff_watcher(
+        if let Some((registration, nw)) = crate::diff_watch::build_diff_watcher_ordered(
             &cwd,
             crate::diff_watch::RefreshSink {
                 tx,
                 wake,
                 revive: Some(revive),
             },
-        ) && wtx.send((cwd, nw)).is_ok()
+        ) && wtx.send((cwd, registration, nw)).is_ok()
         {
             let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
