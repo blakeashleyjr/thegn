@@ -18,24 +18,25 @@ fn list_sync(db: &Db, req: &NotificationsListRequest) -> anyhow::Result<serde_js
 }
 
 /// Apply an ack; returns the number of rows that were unread beforehand
-/// (best effort). Approval-request rows are never acked here: only
-/// `approvals.resolve` / `approvals.redeem` retire one, so neither the Lead
-/// nor an "ack all" can hide a request from the owner (THE-3421).
+/// (best effort). Approval-request rows are never acked through this capability,
+/// so neither the Lead nor an "ack all" can hide a request from the owner (THE-3421).
 fn ack_sync(db: &Db, target: &AckTarget) -> anyhow::Result<usize> {
-    let ackable: Vec<_> = db
-        .get_unread_notifications()?
-        .into_iter()
-        .filter(|n| !is_request_row(n))
-        .filter(|n| match target {
-            AckTarget::One(id) => n.id == *id,
-            AckTarget::All => true,
-            AckTarget::Worktree(w) => n.worktree_path == *w,
-        })
-        .collect();
-    for n in &ackable {
-        db.mark_notification_read(n.id)?;
-    }
-    Ok(ackable.len())
+    db.transaction_immediate(|db| {
+        let ackable: Vec<_> = db
+            .get_unread_notifications()?
+            .into_iter()
+            .filter(|n| !is_request_row(n))
+            .filter(|n| match target {
+                AckTarget::One(id) => n.id == *id,
+                AckTarget::All => true,
+                AckTarget::Worktree(w) => n.worktree_path == *w,
+            })
+            .collect();
+        for n in &ackable {
+            db.mark_notification_read(n.id)?;
+        }
+        Ok(ackable.len())
+    })
 }
 
 /// Answer `notifications.list`.
@@ -106,6 +107,31 @@ mod tests {
             .unwrap();
         assert_eq!(ack_sync(&db, &AckTarget::One(forged)).unwrap(), 1);
         assert!(unread_ids(&db).is_empty());
+    }
+
+    #[test]
+    fn ack_rolls_back_the_batch_when_a_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.sqlite");
+        let db = Db::open_at(&path).unwrap();
+        let failing = db.put_notification("agent_done", "first", "x", "/a").unwrap();
+        let first_written = db
+            .put_notification("agent_done", "second", "x", "/a")
+            .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_notification_ack BEFORE UPDATE OF read ON notifications \
+                 WHEN OLD.id = {failing} AND NEW.read = 1 BEGIN \
+                 SELECT RAISE(ABORT, 'injected notification ack failure'); END;"
+            ))
+            .unwrap();
+
+        assert!(ack_sync(&db, &AckTarget::All).is_err());
+        let unread = unread_ids(&db);
+        assert_eq!(unread.len(), 2);
+        assert!(unread.contains(&first_written));
+        assert!(unread.contains(&failing));
     }
 
     #[test]

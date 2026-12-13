@@ -205,14 +205,12 @@ SHALL be `POST` with a JSON body.
 - **WHEN** a Write-scoped caller invokes `approvals.resolve`
 - **THEN** the call is refused for insufficient scope
 
-### Requirement: Only a decision retires an approval request
+### Requirement: notifications.ack preserves approval requests
 
 `notifications.ack` SHALL NOT mark an approval-request row (an
 `agent_attention` row with a well-formed `approval:` source ref) read, whether
-it names the row's `id`, its `worktree` or `all`; only `approvals.resolve` and
-`approvals.redeem` SHALL retire one. Every approval key (the request's source
-ref, the recorded grant and the push nonce) SHALL be built from the lower-case
-commit sha, so a request and its decision match whatever hex case either used.
+it names the row's `id`, its `worktree` or `all`. This requirement applies to
+`notifications.ack`; the human inbox clear has its own attention handling.
 
 #### Scenario: The Lead acks a pending request
 
@@ -220,7 +218,13 @@ commit sha, so a request and its decision match whatever hex case either used.
   while an approval request is pending
 - **THEN** the request stays unread and listed by `approvals.list`
 
-#### Scenario: A request and its decision differ in sha case
+### Requirement: Approval keys canonicalize commit SHA case
+
+Every approval key (the request's source ref, the recorded grant and the push
+nonce) SHALL be built from the lower-case commit sha, so a request and its
+decision match whatever hex case either used.
+
+#### Scenario: A request and its decision differ in SHA case
 
 - **WHEN** a request names an upper-case commit sha and `approvals.resolve`
   names the same sha in lower case

@@ -301,8 +301,7 @@ fn canonical_sha(sha: &str) -> String {
     sha.to_ascii_lowercase()
 }
 
-/// True for a well-formed approval-request row. Only `approvals.resolve` and
-/// `approvals.redeem` may retire one; `notifications.ack` skips it.
+/// True for a well-formed approval-request row; `notifications.ack` skips it.
 pub(super) fn is_request_row(n: &Notification) -> bool {
     n.kind == NotificationKind::AgentAttention
         && approval_request::parse_source_ref(&n.source_ref).is_some()
@@ -328,7 +327,13 @@ fn request_in(db: &Db, request: &ApprovalRequest) -> anyhow::Result<(bool, i64)>
     let source = approval_request::source_ref(&request.issue_id, &request.stage, &sha);
     if let Some(existing) = unread_requests(db)?
         .into_iter()
-        .find(|n| n.source_ref == source)
+        .find(|n| {
+            approval_request::parse_source_ref(&n.source_ref).is_some_and(|(issue, stage, commit)| {
+                issue == request.issue_id
+                    && stage == request.stage
+                    && commit.eq_ignore_ascii_case(&sha)
+            })
+        })
     {
         return Ok((false, existing.id));
     }
@@ -406,10 +411,15 @@ pub(crate) fn pending_with_ttl(
         else {
             continue;
         };
-        // Rows are newest first: a duplicate source is an older copy.
+        // Rows are newest first: a duplicate source is an older copy. Legacy
+        // rows may have stored upper-case hex before request refs were canonical.
         if out
             .iter()
-            .any(|p| p.issue_id == issue_id && p.stage == stage && p.commit_sha == commit_sha)
+            .any(|p| {
+                p.issue_id == issue_id
+                    && p.stage == stage
+                    && p.commit_sha.eq_ignore_ascii_case(&commit_sha)
+            })
         {
             continue;
         }
@@ -588,9 +598,19 @@ mod tests {
     fn resolve_retires_a_row_stored_with_an_upper_case_sha() {
         // A row written before refs were canonical still retires.
         let db = Db::open_memory().unwrap();
+        let now = thegn_core::util::now_ms();
         let legacy =
             approval_request::source_ref("linear:THE-1", "code", &SHA.to_ascii_uppercase());
         let id = db.put_notification(KIND, &legacy, "old", "/wt").unwrap();
+        db.put_push_nonce(
+            "legacy-mixed-case",
+            "linear:THE-1",
+            "code",
+            &SHA.to_ascii_uppercase(),
+            now,
+            now + 60_000,
+        )
+        .unwrap();
         decide(&db, SHA, Decision::Reject);
         assert!(
             db.get_unread_notifications()
@@ -598,6 +618,10 @@ mod tests {
                 .iter()
                 .all(|n| n.id != id)
         );
+        assert!(db
+            .consume_push_nonce("legacy-mixed-case", now + 1)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -609,6 +633,45 @@ mod tests {
         assert!(!second);
         assert_eq!(id, again);
         assert_eq!(pending_now(&db)[0].commit_sha, SHA);
+    }
+
+    #[test]
+    fn retry_reuses_a_legacy_request_with_an_upper_case_sha() {
+        let db = Db::open_memory().unwrap();
+        let legacy = approval_request::source_ref(
+            "linear:THE-1",
+            "code",
+            &SHA.to_ascii_uppercase(),
+        );
+        let id = db.put_notification(KIND, &legacy, "legacy request", "/wt").unwrap();
+
+        let (inserted, retried_id) = ask(&db, SHA);
+
+        assert!(!inserted);
+        assert_eq!(retried_id, id);
+        assert_eq!(pending_now(&db).len(), 1);
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pending_deduplicates_legacy_and_canonical_sha_rows() {
+        let db = Db::open_memory().unwrap();
+        let legacy = approval_request::source_ref(
+            "linear:THE-1",
+            "code",
+            &SHA.to_ascii_uppercase(),
+        );
+        db.put_notification(KIND, &legacy, "legacy request", "/old")
+            .unwrap();
+        let canonical = approval_request::source_ref("linear:THE-1", "code", SHA);
+        let newest = db
+            .put_notification(KIND, &canonical, "canonical request", "/new")
+            .unwrap();
+
+        let pending = pending_now(&db);
+
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].notification_id, newest);
     }
 
     #[test]
