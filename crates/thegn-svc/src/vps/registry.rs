@@ -87,7 +87,13 @@ impl IntentGuard {
 impl Drop for IntentGuard {
     fn drop(&mut self) {
         if self.armed {
-            remove_at(&self.directory, &self.name);
+            let directory = self.directory.clone();
+            let name = self.name.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                drop(runtime.spawn_blocking(move || remove_at(&directory, &name)));
+            } else {
+                remove_at(&directory, &name);
+            }
         }
     }
 }
