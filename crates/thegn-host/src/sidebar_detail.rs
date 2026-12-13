@@ -169,7 +169,7 @@ fn detail_fields(
         return Vec::new();
     }
     let branch = detail_branch(row);
-    if disp.detail_fields.is_empty() {
+    if disp.detail_fields.is_empty() && !disp.detail_fields_configured {
         // The legacy `sidebar_detail_branch` toggle is an AND gate on the
         // branch, including this fallback: `detail_entries_resolved` drops a
         // gated `branch` entry, so a list of just `["branch"]` with the gate
@@ -952,6 +952,36 @@ mod tests {
             ..d
         };
         assert_eq!(ids_of(&r, &on, TitleEcho::default()), vec![FieldId::Branch]);
+    }
+
+    #[test]
+    fn from_ui_only_uses_branch_fallback_for_an_explicitly_empty_list() {
+        let row = row();
+        let gated_fields: thegn_core::config::UiConfig = toml::from_str(
+            "sidebar_detail_fields = [\"branch_stat\"]\nsidebar_detail_branch_stat = false",
+        )
+        .unwrap();
+        let gated = SidebarDisplay::from_ui(&gated_fields);
+        assert!(gated.detail_fields.is_empty());
+        assert!(gated.detail_fields_configured);
+        assert!(ids_of(&row, &gated, TitleEcho::default()).is_empty());
+
+        let gated_pr: thegn_core::config::UiConfig = toml::from_str(
+            "sidebar_detail_fields = [\"pr\"]\nsidebar_detail_pr = false",
+        )
+        .unwrap();
+        let gated = SidebarDisplay::from_ui(&gated_pr);
+        assert!(gated.detail_fields.is_empty());
+        assert!(ids_of(&row, &gated, TitleEcho::default()).is_empty());
+
+        let empty: thegn_core::config::UiConfig =
+            toml::from_str("sidebar_detail_fields = []\nsidebar_detail_branch = true").unwrap();
+        let fallback = SidebarDisplay::from_ui(&empty);
+        assert!(!fallback.detail_fields_configured);
+        assert_eq!(
+            ids_of(&row, &fallback, TitleEcho::default()),
+            vec![FieldId::Branch]
+        );
     }
 
     #[test]

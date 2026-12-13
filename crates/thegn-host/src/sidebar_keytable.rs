@@ -449,8 +449,10 @@ pub fn footer_hints(
             if ctrl_digits_reportable == Some(false) && needs_modified_key_reporting(&chord) {
                 continue;
             }
-            // "Alt-1" describes a family of nine bindings; render the range.
-            out.push((digit_range(&chord), label.to_string()));
+            // A range is honest only when all nine effective bindings still
+            // share the same modifier chord. Individual slot overrides must
+            // remain concrete hints.
+            out.push((digit_family_hint(cfg, id, &chord), label.to_string()));
         }
     }
     out.extend(hints(HintTier::Common));
@@ -463,6 +465,27 @@ pub fn footer_hints(
         }
     }
     out
+}
+
+fn digit_family_hint(cfg: &thegn_core::config::Config, first_id: &str, chord: &str) -> String {
+    let Some(prefix) = chord.strip_suffix('1') else {
+        return chord.to_string();
+    };
+    if !prefix.is_empty() && !prefix.ends_with('-') {
+        return chord.to_string();
+    }
+    let Some((family, _)) = first_id.rsplit_once('1') else {
+        return chord.to_string();
+    };
+    let complete = (2..=9).all(|digit| {
+        crate::keymap::chord_hint_for(cfg, &format!("{family}{digit}"))
+            .is_some_and(|slot| slot == format!("{prefix}{digit}"))
+    });
+    if complete {
+        digit_range(chord)
+    } else {
+        chord.to_string()
+    }
 }
 
 /// Whether `chord` can only be delivered by a terminal that reports modified
@@ -648,13 +671,16 @@ mod tests {
         assert_eq!(digit_range("F1"), "F1");
     }
 
-    /// The footer's jump rows track a rebind instead of showing a stale literal.
+    /// The footer advertises a range only while all effective slot bindings
+    /// match. A per-slot override or an unrelated function key remains concrete.
     #[test]
-    fn footer_jump_hints_follow_rebinds() {
+    fn footer_jump_hints_only_expand_complete_digit_families() {
         let mut cfg = thegn_core::config::Config::default();
         let default = footer_hints(&cfg, None, crate::sidebar::SortMode::default());
         assert!(
-            default.iter().any(|(_, l)| l == "jump worktree"),
+            default
+                .iter()
+                .any(|(c, l)| c == "Alt-1-9" && l == "jump worktree"),
             "{default:?}"
         );
 
@@ -666,7 +692,17 @@ mod tests {
             .find(|(_, l)| l == "jump worktree")
             .map(|(c, _)| c.clone())
             .expect("jump worktree row");
-        assert_eq!(chord, "Super-1-9", "hint must follow the rebind");
+        assert_eq!(chord, "Super-1", "one rebound slot is not a family");
+
+        cfg.keybinds
+            .insert("summon-worktree-1".to_string(), "F11".to_string());
+        let rebound = footer_hints(&cfg, None, crate::sidebar::SortMode::default());
+        let chord = rebound
+            .iter()
+            .find(|(_, l)| l == "jump worktree")
+            .map(|(c, _)| c.as_str())
+            .expect("jump worktree row");
+        assert_eq!(chord, "F11");
     }
 
     /// THE-70. The sidebar stops painting the `Ctrl+<digit>` row digits when
