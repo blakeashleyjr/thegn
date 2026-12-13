@@ -57,8 +57,10 @@ pub(crate) enum PendingDbResult {
     },
     Template {
         tab: String,
+        worktree: String,
         fallback_commands: Vec<String>,
         spec: Option<crate::layout_spec::LayoutSpec>,
+        remember_agent: Option<String>,
     },
     Dropped {
         seq: u64,
@@ -215,6 +217,17 @@ pub(crate) fn template_spec(
         (!fallback_commands.is_empty())
             .then(|| crate::layout_spec::LayoutSpec::even_split(fallback_commands))
     })
+}
+
+pub(crate) fn template_agent_claim(
+    template_agent: Option<&str>,
+    saved_layout: Option<&crate::layout_spec::LayoutSpec>,
+    preset_agent: Option<String>,
+) -> Option<String> {
+    let explicit_agent = template_agent.is_some_and(|agent| !agent.trim().is_empty());
+    (!explicit_agent && saved_layout.is_none())
+        .then_some(preset_agent)
+        .flatten()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -505,8 +518,11 @@ pub(crate) fn queue_preset_layout(
 
 pub(crate) fn queue_template(
     tab: String,
+    worktree: String,
     layout_name: Option<String>,
     fallback_commands: Vec<String>,
+    template_agent: Option<String>,
+    preset_agent: Option<String>,
     tx: &tokio::sync::mpsc::UnboundedSender<PendingDbResult>,
     waker: &termwiz::terminal::TerminalWaker,
 ) {
@@ -516,16 +532,25 @@ pub(crate) fn queue_template(
         let fallback_tx = tx.clone();
         let fallback_wake = waker.clone();
         let job_tab = tab.clone();
+        let job_worktree = worktree.clone();
         let job_commands = fallback_commands.clone();
+        let fallback_worktree = worktree.clone();
+        let fallback_template_agent = template_agent.clone();
+        let fallback_agent = preset_agent.clone();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         crate::db_task::persist(move |db| {
+            let spec = spec_from_db(db, &name);
+            let remember_agent =
+                template_agent_claim(template_agent.as_deref(), spec.as_ref(), preset_agent);
             send_result(
                 &job_tx,
                 &job_wake,
                 PendingDbResult::Template {
                     tab: job_tab,
+                    worktree: job_worktree,
                     fallback_commands: job_commands,
-                    spec: spec_from_db(db, &name),
+                    spec,
+                    remember_agent,
                 },
             );
             if done_tx.send(()).is_err() {
@@ -539,8 +564,14 @@ pub(crate) fn queue_template(
                     &fallback_wake,
                     PendingDbResult::Template {
                         tab,
+                        worktree: fallback_worktree,
                         fallback_commands,
                         spec: None,
+                        remember_agent: template_agent_claim(
+                            fallback_template_agent.as_deref(),
+                            None,
+                            fallback_agent,
+                        ),
                     },
                 );
             }
@@ -551,8 +582,10 @@ pub(crate) fn queue_template(
             waker,
             PendingDbResult::Template {
                 tab,
+                worktree,
                 fallback_commands,
                 spec: None,
+                remember_agent: None,
             },
         );
     }
@@ -837,6 +870,26 @@ mod tests {
         let commands = vec!["one".to_string(), "two".to_string()];
         assert!(template_spec(None, &commands).is_some());
         assert!(template_spec(None, &[]).is_none());
+    }
+
+    #[test]
+    fn template_preset_agent_claim_depends_on_saved_layout_resolution() {
+        let saved_layout = sample_spec();
+        assert_eq!(
+            template_agent_claim(None, Some(&saved_layout), Some("claude".into())),
+            None,
+            "a resolved saved layout decides what runs"
+        );
+        assert_eq!(
+            template_agent_claim(None, None, Some("claude".into())),
+            Some("claude".into()),
+            "missing saved layout uses the preset fallback commands"
+        );
+        assert_eq!(
+            template_agent_claim(Some("codex"), None, Some("claude".into())),
+            None,
+            "an explicit template agent remains authoritative"
+        );
     }
 
     #[test]

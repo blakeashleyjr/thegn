@@ -343,19 +343,12 @@ pub fn validate_repo_overlay(body: &str, format: OverlayFormat) -> Vec<RepoOverl
         }
     };
 
-    crate::config_validate::validate_schema_value::<RepoConfigFile>(&value)
+    crate::config_validate::validate_schema_value_structured::<RepoConfigFile>(&value)
         .into_iter()
-        .map(|message| {
-            let (path, message) = message
-                .split_once(": ")
-                .map_or((String::new(), message.clone()), |(path, message)| {
-                    (path.to_string(), message.to_string())
-                });
-            RepoOverlayDiagnostic {
-                format,
-                path,
-                message,
-            }
+        .map(|diagnostic| RepoOverlayDiagnostic {
+            format,
+            path: diagnostic.path,
+            message: diagnostic.message,
         })
         .collect()
 }
@@ -521,6 +514,33 @@ mod tests {
                     .any(|e| e.path == "mystery" && e.message == "unknown key"),
                 "{format}: {errors:?}"
             );
+        }
+    }
+
+    #[test]
+    fn diagnostic_paths_are_not_resplit_on_colon_space() {
+        // A quoted key containing ": " used to be split at its first ": ",
+        // yielding path "odd" and message "key: unknown key".
+        for (format, body) in [
+            (OverlayFormat::Toml, "\"odd: key\" = true\n"),
+            (OverlayFormat::Yaml, "\"odd: key\": true\n"),
+            (OverlayFormat::Json, r#"{"odd: key":true}"#),
+        ] {
+            let errors = validate_repo_overlay(body, format);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.path == "odd: key" && e.message == "unknown key"),
+                "{format}: {errors:?}"
+            );
+        }
+        // A document-level diagnostic carries an empty path and its complete
+        // type error message.
+        let errors = validate_repo_overlay("[1]", OverlayFormat::Json);
+        assert!(!errors.is_empty(), "{errors:?}");
+        for e in &errors {
+            assert!(e.path.is_empty(), "{e:?}");
+            assert_eq!(e.message, "expected table/object, got array", "{e:?}");
         }
     }
 

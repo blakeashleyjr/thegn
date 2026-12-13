@@ -44,8 +44,8 @@ It is deliberately narrow and defense-in-depth:
 
 - **Off by default, and refuses to half-enable.** Turning it on requires a
   SecretRef `inbox_secret` and a non-empty `allow` list; a raw token, a
-  missing secret, or an empty allow list is a startup configuration error,
-  not a silent no-op.
+  missing secret, a bare `env:`/`file:` that names nothing, or an empty
+  allow list is a startup configuration error, not a silent no-op.
 - **Every message is a signed envelope.** A command runs only if its
   HMAC-SHA256 verifies against `inbox_secret`, its timestamp is fresh, and
   its id has not been seen (replay protection). The topic is guessable by

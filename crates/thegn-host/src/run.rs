@@ -12028,8 +12028,10 @@ async fn event_loop<T: Terminal>(
                 }
                 run_pending_db::PendingDbResult::Template {
                     tab,
+                    worktree,
                     fallback_commands,
                     spec,
+                    remember_agent,
                 } => {
                     if let Some(target) =
                         session.worktrees.iter().position(|group| group.name == tab)
@@ -12051,6 +12053,13 @@ async fn event_loop<T: Terminal>(
                                 chrome.center,
                             );
                             need_relayout = true;
+                        }
+                        if let Some(agent) = remember_agent {
+                            crate::db_task::persist(move |db| {
+                                if let Err(error) = db.set_worktree_agent(&worktree, &agent) {
+                                    tracing::debug!(target: "thegn::db", %error, "worktree agent cache persist failed");
+                                }
+                            });
                         }
                         if let Some(restore) = plan.restore
                             && restore < session.worktrees.len()
@@ -14957,7 +14966,7 @@ async fn event_loop<T: Terminal>(
                         // the runtime launch menu. If the template also sets no
                         // explicit `agent`, the preset's first agent-resolving
                         // command claims the worktree's remembered agent.
-                        let (eff_layout, eff_commands) = match tmpl
+                        let (eff_layout, eff_commands, preset_agent) = match tmpl
                             .preset
                             .as_deref()
                             .map(str::trim)
@@ -14965,28 +14974,16 @@ async fn event_loop<T: Terminal>(
                         {
                             Some(pname) => match keymap.config().preset(pname).cloned() {
                                 Some(preset) => {
-                                    if tmpl
-                                        .agent
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .unwrap_or("")
-                                        .is_empty()
-                                        && let Some(agent) =
-                                            crate::handlers::launch::first_agent_of_preset(
-                                                keymap.config(),
-                                                &preset,
-                                            )
-                                    {
-                                        let worktree = payload.path.clone();
-                                        crate::db_task::persist(move |db| {
-                                            if let Err(error) =
-                                                db.set_worktree_agent(&worktree, &agent)
-                                            {
-                                                tracing::debug!(target: "thegn::db", %error, "worktree agent cache persist failed");
-                                            }
-                                        });
-                                    }
-                                    (preset.layout.clone(), preset.commands.clone())
+                                    let preset_agent =
+                                        crate::handlers::launch::first_agent_of_preset(
+                                            keymap.config(),
+                                            &preset,
+                                        );
+                                    (
+                                        preset.layout.clone(),
+                                        preset.commands.clone(),
+                                        preset_agent,
+                                    )
                                 }
                                 None => {
                                     let message = format!(
@@ -15002,10 +14999,10 @@ async fn event_loop<T: Terminal>(
                                         std::time::Instant::now(),
                                         crate::toast::DEFAULT_TTL,
                                     );
-                                    (tmpl.layout.clone(), tmpl.commands.clone())
+                                    (tmpl.layout.clone(), tmpl.commands.clone(), None)
                                 }
                             },
-                            None => (tmpl.layout.clone(), tmpl.commands.clone()),
+                            None => (tmpl.layout.clone(), tmpl.commands.clone(), None),
                         };
                         let named_layout = eff_layout.filter(|name| !name.trim().is_empty());
                         let has_named_layout = named_layout.is_some();
@@ -15014,21 +15011,38 @@ async fn event_loop<T: Terminal>(
                             // pending-DB drain.
                             run_pending_db::queue_template(
                                 payload.tab.clone(),
+                                payload.path.clone(),
                                 named_layout,
                                 eff_commands.clone(),
+                                tmpl.agent.clone(),
+                                preset_agent,
                                 &pending_db_tx,
                                 &waker,
                             );
-                        } else if !eff_commands.is_empty() {
-                            let spec = crate::layout_spec::LayoutSpec::even_split(&eff_commands);
-                            apply_layout_to_active_tab(
-                                &spec,
-                                &mut session,
-                                &mut panes,
-                                keymap.config(),
-                                chrome.center,
-                            );
-                            need_relayout = true;
+                        } else {
+                            if !eff_commands.is_empty() {
+                                let spec = crate::layout_spec::LayoutSpec::even_split(&eff_commands);
+                                apply_layout_to_active_tab(
+                                    &spec,
+                                    &mut session,
+                                    &mut panes,
+                                    keymap.config(),
+                                    chrome.center,
+                                );
+                                need_relayout = true;
+                            }
+                            if let Some(agent) = run_pending_db::template_agent_claim(
+                                tmpl.agent.as_deref(),
+                                None,
+                                preset_agent,
+                            ) {
+                                let worktree = payload.path.clone();
+                                crate::db_task::persist(move |db| {
+                                    if let Err(error) = db.set_worktree_agent(&worktree, &agent) {
+                                        tracing::debug!(target: "thegn::db", %error, "worktree agent cache persist failed");
+                                    }
+                                });
+                            }
                         }
                         // Start the template's pins by name.
                         let ws = (!session.id.is_empty()).then_some(session.id.as_str());

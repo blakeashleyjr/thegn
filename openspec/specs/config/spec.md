@@ -162,6 +162,13 @@ deserialize the remaining configuration MUST still be reported as an error.
 - **THEN** the report names the `.thegn.toml` path alongside
   `sandbox.enabeld: unknown key` and the command exits non-zero
 
+#### Scenario: Repo overlay diagnostics preserve structured paths
+
+- **WHEN** `validate_repo_overlay` checks a document with the unknown quoted
+  key `"odd: key"` or a document-level type error from a root array
+- **THEN** the quoted key's diagnostic has `path = "odd: key"`, while the
+  document-level diagnostic has an empty `path` and retains its full message
+
 #### Scenario: Profile overlay is covered
 
 - **WHEN** the active profile's `config.toml` overlay contains an unknown key
