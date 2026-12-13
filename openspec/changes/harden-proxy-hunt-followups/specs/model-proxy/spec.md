@@ -9,11 +9,12 @@ on any buffered dispatch path. A successful body that exceeds the bound SHALL
 fail that attempt as a network error so the router falls through to the next
 lane; a non-2xx body SHALL be truncated for classification rather than failed.
 
-#### Scenario: An endless success body falls through
+#### Scenario: A success body over the cap falls through
 
-- **WHEN** a lane answers HTTP 200 with a body that never ends
-- **THEN** the attempt fails as a network error once 64 MiB is buffered, rather
-  than holding the body until the total deadline
+- **WHEN** a lane answers HTTP 200 with a body larger than 64 MiB
+- **THEN** the attempt fails as a network error after reading beyond 64 MiB,
+  subject to the configured read deadlines
+- **AND** a body exactly 64 MiB long is accepted only after its end is confirmed
 
 ## MODIFIED Requirements
 

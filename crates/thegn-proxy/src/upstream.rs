@@ -93,6 +93,9 @@ async fn read_buffered_body(
                     break;
                 }
                 bytes.extend_from_slice(&chunk);
+                if !success && bytes.len() == cap {
+                    break;
+                }
             }
         }
     }
@@ -661,8 +664,36 @@ mod tests {
         }
     }
 
-    /// Serves one response with `status` whose chunked body never ends.
-    async fn endless_body_server(status: &'static str) -> String {
+    /// Serves a finite body with the declared length, in bounded chunks.
+    async fn finite_body_server(status: &'static str, body_len: usize) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut scratch = [0_u8; 4096];
+            assert!(socket.read(&mut scratch).await.unwrap() > 0);
+            let head = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {body_len}\r\n\r\n"
+            );
+            if socket.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk = vec![b' '; 1024 * 1024];
+            let mut remaining = body_len;
+            while remaining > 0 {
+                let length = remaining.min(chunk.len());
+                if socket.write_all(&chunk[..length]).await.is_err() {
+                    return;
+                }
+                remaining -= length;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// Sends exactly one capped error body and keeps the connection open.
+    async fn exact_cap_error_body_server(status: &'static str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -676,14 +707,16 @@ mod tests {
             if socket.write_all(head.as_bytes()).await.is_err() {
                 return;
             }
-            let chunk = vec![b' '; 1024 * 1024];
+            let body = vec![b' '; ERROR_BODY_CAP];
             let frame = [
-                format!("{:x}\r\n", chunk.len()).into_bytes(),
-                chunk,
+                format!("{:x}\r\n", body.len()).into_bytes(),
+                body,
                 b"\r\n".to_vec(),
             ]
             .concat();
-            while socket.write_all(&frame).await.is_ok() {}
+            if socket.write_all(&frame).await.is_ok() {
+                std::future::pending::<()>().await;
+            }
         });
         format!("http://{addr}")
     }
@@ -696,25 +729,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn endless_success_body_is_capped_and_fails_as_a_network_error() {
+    async fn finite_success_body_over_cap_fails_as_a_network_error() {
         for wire in [Wire::OpenAi, Wire::Anthropic] {
-            let backend = test_backend(endless_body_server("200 OK").await, wire);
+            let backend = test_backend(
+                finite_body_server("200 OK", SUCCESS_BODY_CAP + 1).await,
+                wire,
+            );
             let upstreams = Upstreams::new();
-            let error = tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                upstreams.for_backend(&backend).dispatch(
+            let error = upstreams
+                .for_backend(&backend)
+                .dispatch(
                     &reqwest::Client::new(),
                     &backend,
                     br#"{"model":"m","messages":[]}"#,
                     quick_deadlines(),
-                ),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                panic!("{wire:?}: an endless 2xx body must not be buffered forever")
-            })
-            .err()
-            .unwrap_or_else(|| panic!("{wire:?}: an oversized 2xx body must fail"));
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{wire:?}: an oversized 2xx body must fail"));
             assert_eq!(
                 error.downcast_ref::<BodyTooLarge>(),
                 Some(&BodyTooLarge {
@@ -727,9 +759,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn endless_error_body_is_truncated_not_failed() {
+    async fn finite_oversized_error_body_is_truncated_not_failed() {
         let backend = test_backend(
-            endless_body_server("500 Internal Server Error").await,
+            finite_body_server("500 Internal Server Error", ERROR_BODY_CAP + 1).await,
             Wire::OpenAi,
         );
         let response = OpenAiCompatUpstream
@@ -737,6 +769,52 @@ mod tests {
             .await
             .expect("an oversized error body is truncated for classification");
         assert_eq!(response.status, 500);
+        assert_eq!(response.body.len(), ERROR_BODY_CAP);
+    }
+
+    #[tokio::test]
+    async fn exact_cap_success_body_waits_for_eof_and_succeeds() {
+        let backend = test_backend(
+            finite_body_server("200 OK", SUCCESS_BODY_CAP).await,
+            Wire::OpenAi,
+        );
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            OpenAiCompatUpstream.dispatch(
+                &reqwest::Client::new(),
+                &backend,
+                b"{}",
+                quick_deadlines(),
+            ),
+        )
+        .await
+        .expect("an exact-cap success body must be allowed to reach EOF")
+        .expect("an exact-cap success response is complete");
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body.len(), SUCCESS_BODY_CAP);
+    }
+
+    #[tokio::test]
+    async fn exact_cap_error_body_returns_without_waiting_for_eof() {
+        let backend = test_backend(
+            exact_cap_error_body_server("429 Too Many Requests").await,
+            Wire::OpenAi,
+        );
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            OpenAiCompatUpstream.dispatch(
+                &reqwest::Client::new(),
+                &backend,
+                b"{}",
+                quick_deadlines(),
+            ),
+        )
+        .await
+        .expect("an exact-cap error body must not wait for EOF")
+        .expect("the capped error response remains classifiable");
+
+        assert_eq!(response.status, 429);
         assert_eq!(response.body.len(), ERROR_BODY_CAP);
     }
 

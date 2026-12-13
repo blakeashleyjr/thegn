@@ -1585,6 +1585,13 @@
       "changes": [
         "the-3072-tab-strip-overflow"
       ]
+    },
+    {
+      "issue": "THE-3320",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "harden-proxy-hunt-followups"
+      ]
     }
   ]
 }
