@@ -309,6 +309,18 @@ gestures MUST use the same rects the renderer drew.
 - **WHEN** the user drag-selects inside a zoomed pane
 - **THEN** the selection starts at the cell under the pointer in that pane
 
+### Requirement: Layout file paths preserve native paths
+
+Layout export and import prompts SHALL trim surrounding whitespace and expand
+a leading `~/` against the user's home directory without converting the path
+through UTF-8. An extra slash after `~` SHALL NOT discard the home directory.
+
+#### Scenario: Import or export a home-relative layout
+
+- **WHEN** the user enters `~/layouts/dev.json` or `~//layouts/dev.json`
+- **THEN** the path resolves beneath the user's home directory and retains its
+  native path representation
+
 ### Requirement: Host-side drag selection freezes the visible pane grid
 
 A pane press SHALL NOT move its viewport. A press and release within one cell

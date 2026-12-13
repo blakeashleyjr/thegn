@@ -2901,7 +2901,8 @@ fn drain_drag_keeps_only_the_latest_position() {
 
 #[test]
 fn drain_drag_empty_queue_returns_first() {
-    let (last, leftover, crossed_slop) = drain_drag_events(first_drag(3, 4), Some((2, 3)), || None);
+    let (last, leftover, crossed_slop) =
+        drain_drag_events(first_drag(3, 4), Some((2, 3)), || None);
     assert_eq!((last.x, last.y), (3, 4));
     assert!(leftover.is_none());
     assert!(!crossed_slop, "the press position stays within slop");
@@ -4973,7 +4974,6 @@ fn quit_key_opens_prompt_when_confirm_quit_is_on_and_runs_at_once_when_off() {
     assert!(body_ran && off.is_none());
 }
 
-#[cfg(unix)]
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -4983,7 +4983,10 @@ fn custom_shell_action_never_writes_to_the_host_terminal() {
     // `output()` captures stdout/stderr only when they were left at their
     // default; a detached action must have them pinned to /dev/null, otherwise
     // it inherits (and paints over) the TUI's raw-mode controlling terminal.
-    let mut cmd = custom_shell_action_command("echo out; echo err >&2", None);
+    let Some(shell) = crate::platform::known_test_shell() else {
+        return;
+    };
+    let mut cmd = custom_shell_action_command_with_shell(shell, "echo out; echo err >&2", None);
     let output = cmd.output().expect("run the custom action shell");
     assert!(output.status.success());
     assert!(
@@ -4998,7 +5001,6 @@ fn custom_shell_action_never_writes_to_the_host_terminal() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -5007,32 +5009,132 @@ fn custom_shell_action_never_writes_to_the_host_terminal() {
 fn custom_shell_action_runs_in_the_active_worktree() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("ran");
-    let mut cmd = custom_shell_action_command("touch ran", Some(dir.path().to_path_buf()));
+    let Some(shell) = crate::platform::known_test_shell() else {
+        return;
+    };
+    let mut cmd = custom_shell_action_command_with_shell(
+        shell,
+        "touch ran",
+        Some(dir.path().to_path_buf()),
+    );
     assert!(cmd.status().expect("run the custom action shell").success());
     assert!(marker.exists());
 }
 
 #[test]
-fn container_logs_command_quotes_free_form_oci_host() {
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: a nested test process checks detached child stdin"
+)]
+fn custom_shell_action_detaches_stdin_from_the_parent() {
+    let Some(shell) = crate::platform::known_test_shell() else {
+        return;
+    };
+    if let Some(marker) = std::env::var_os("THEGN_TEST_DETACH_MARKER") {
+        let path = PathBuf::from(marker);
+        let script = format!("cat > {}", test_shell_quote(&path.display().to_string()));
+        let mut cmd = custom_shell_action_command_with_shell(shell, &script, None);
+        assert!(cmd.status().expect("run detached action").success());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("stdin");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("custom_shell_action_detaches_stdin_from_the_parent")
+        .env("THEGN_TEST_DETACH_MARKER", &marker)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn nested test process");
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(b"parent input\n").unwrap();
+    assert!(child.wait().expect("wait for nested test process").success());
+    assert_eq!(std::fs::read(marker).unwrap(), b"");
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: a nested test process checks detached profile stdin"
+)]
+fn profile_window_launch_detaches_stdio() {
+    let Some(shell) = crate::platform::known_test_shell() else {
+        return;
+    };
+    if let Some(marker) = std::env::var_os("THEGN_TEST_PROFILE_MARKER") {
+        let script = format!(
+            "cat > {}; printf PROFILE_STDOUT_SENTINEL; printf PROFILE_STDERR_SENTINEL >&2",
+            test_shell_quote(&PathBuf::from(marker).display().to_string())
+        );
+        let argv = vec![shell.to_string(), "-c".into(), script];
+        let profile = thegn_core::profile::active();
+        let mut cmd = profile_window_command(&argv, &profile);
+        assert!(cmd.status().expect("run detached profile launch").success());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("stdin");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("profile_window_launch_detaches_stdio")
+        .env("THEGN_TEST_PROFILE_MARKER", &marker)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn nested test process");
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(b"parent input\n").unwrap();
+    let output = child.wait_with_output().expect("wait for nested test process");
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("PROFILE_STDOUT_SENTINEL"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("PROFILE_STDERR_SENTINEL"));
+    assert_eq!(std::fs::read(marker).unwrap(), b"");
+}
+
+#[test]
+fn container_logs_argv_keeps_free_form_oci_host_as_one_argument() {
     let cfg = thegn_core::config::SandboxConfig {
         oci_host: "ssh://core@build-host-1/run/podman.sock?secure=true&x=1".into(),
         ..Default::default()
     };
-    let cmd = container_logs_command(&cfg, thegn_core::sandbox::Backend::Podman, "thegn-wt");
-    assert_eq!(
-        cmd,
-        "podman --url 'ssh://core@build-host-1/run/podman.sock?secure=true&x=1' \
-         logs --tail 200 -f thegn-wt"
-    );
+    let argv = container_logs_argv(&cfg, thegn_core::sandbox::Backend::Podman, "thegn-wt");
+    assert_eq!(argv[0], "podman");
+    assert_eq!(argv[1], "--url");
+    assert_eq!(argv[2], "ssh://core@build-host-1/run/podman.sock?secure=true&x=1");
+    let expected_tail = vec![
+        "logs".to_string(),
+        "--tail".to_string(),
+        "200".to_string(),
+        "-f".to_string(),
+        "thegn-wt".to_string(),
+    ];
+    assert_eq!(&argv[3..], expected_tail.as_slice());
 }
 
 #[test]
 fn layout_file_path_expands_a_leading_tilde() {
     let home = thegn_core::util::home();
     assert_eq!(
-        layout_file_path("  ~/layouts/dev.json \n"),
-        home.join("layouts/dev.json").to_string_lossy()
+        layout_file_path("  ~/layouts/dev.json \n", &home),
+        home.join("layouts/dev.json")
     );
-    assert_eq!(layout_file_path("/tmp/a.json"), "/tmp/a.json");
-    assert_eq!(layout_file_path("rel/a.json"), "rel/a.json");
+    assert_eq!(
+        layout_file_path("~//layouts/dev.json", &home),
+        home.join("layouts/dev.json")
+    );
+    assert_eq!(
+        layout_file_path("/tmp/a.json", &home),
+        PathBuf::from("/tmp/a.json")
+    );
+    assert_eq!(layout_file_path("rel/a.json", &home), PathBuf::from("rel/a.json"));
+
+    if let Some(component) = crate::platform::non_utf8_path_component_for_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let native_home = dir.path().join(component);
+        assert_eq!(
+            layout_file_path("~/layouts/dev.json", &native_home),
+            native_home.join("layouts/dev.json")
+        );
+    }
 }

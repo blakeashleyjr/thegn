@@ -22,7 +22,9 @@ use termwiz::terminal::buffered::BufferedTerminal;
 use termwiz::terminal::{Terminal, TerminalWaker, new_terminal};
 use tokio::task;
 
-use crate::actions::{CiActionCtx, open_command_pane, open_command_tab, open_url_detached};
+use crate::actions::{
+    CiActionCtx, open_argv_pane, open_command_pane, open_command_tab, open_url_detached,
+};
 use crate::chrome::{BarBadge, BarItemId, FrameModel, render_tab};
 use crate::compositor::Rect;
 use crate::detail::apply_ci_detail;
@@ -4116,11 +4118,11 @@ pub(crate) enum HostInputKind {
 
 enum LayoutFileResult {
     Export {
-        path: String,
+        path: PathBuf,
         result: std::result::Result<(), String>,
     },
     Import {
-        path: String,
+        path: PathBuf,
         spec: Option<crate::layout_spec::LayoutSpec>,
         group_epoch: Option<u64>,
         group_name: Option<String>,
@@ -4132,22 +4134,22 @@ enum LayoutFileResult {
 
 static NEXT_LAYOUT_EXPORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static LAYOUT_EXPORTS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>,
 > = std::sync::OnceLock::new();
 
-fn register_layout_export(path: &str) -> u64 {
+fn register_layout_export(path: &Path) -> u64 {
     let sequence = NEXT_LAYOUT_EXPORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let exports = LAYOUT_EXPORTS.get_or_init(Default::default);
     exports
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(path.to_string(), sequence);
+        .insert(path.to_path_buf(), sequence);
     sequence
 }
 
-fn write_layout_export(path: &str, json: &[u8], sequence: u64) -> std::io::Result<()> {
+fn write_layout_export(path: &Path, json: &[u8], sequence: u64) -> std::io::Result<()> {
     use std::io::Write;
-    let destination = std::path::Path::new(path);
+    let destination = path;
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -6332,12 +6334,37 @@ fn detach_helper_stdio(cmd: &mut std::process::Command) {
         .stderr(std::process::Stdio::null());
 }
 
+fn profile_window_command(
+    argv: &[String],
+    active_profile: &thegn_core::profile::ProfilePaths,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(&argv[0]);
+    command.args(&argv[1..]);
+    command.env("THEGN_DIR", thegn_core::profile::base_for(active_profile));
+    command.env("XDG_STATE_HOME", thegn_core::profile::default_state_home());
+    let inherited_names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
+    let clear_names = thegn_core::profile::switch_env_vars_to_clear(inherited_names);
+    for name in clear_names {
+        command.env_remove(name);
+    }
+    detach_helper_stdio(&mut command);
+    command
+}
+
 /// The detached command for a `[[actions]] run = "…"` keybind, in `cwd`.
 fn custom_shell_action_command(
     run: &str,
     cwd: Option<std::path::PathBuf>,
 ) -> std::process::Command {
-    let argv = thegn_core::shellinv::run_argv(&thegn_core::util::shell(), run);
+    custom_shell_action_command_with_shell(&thegn_core::util::shell(), run, cwd)
+}
+
+fn custom_shell_action_command_with_shell(
+    shell: &str,
+    run: &str,
+    cwd: Option<std::path::PathBuf>,
+) -> std::process::Command {
+    let argv = thegn_core::shellinv::run_argv(shell, run);
     let mut cmd = std::process::Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     if let Some(dir) = cwd {
@@ -6347,23 +6374,27 @@ fn custom_shell_action_command(
     cmd
 }
 
-/// The shell line that follows a sandbox container's logs in a pane. Every
-/// argv element is shell-quoted: `[sandbox] oci_host` is free-form config (a
-/// podman URL can carry `?`/`&`), and a bare join hands it to `sh -c` raw.
-fn container_logs_command(
+/// Arguments for the command pane that follows a sandbox container's logs.
+/// `[sandbox] oci_host` is free-form config and may contain shell metacharacters.
+fn container_logs_argv(
     cfg: &thegn_core::config::SandboxConfig,
     backend: thegn_core::sandbox::Backend,
     name: &str,
-) -> String {
-    thegn_core::util::sh_join(&thegn_core::sandbox::container_logs_argv(
-        cfg, backend, name,
-    ))
+) -> Vec<String> {
+    thegn_core::sandbox::container_logs_argv(cfg, backend, name)
 }
 
 /// A layout export/import path typed at the prompt: trimmed, with a leading
-/// `~` expanded like every other user-supplied path.
-fn layout_file_path(text: &str) -> String {
-    thegn_core::util::expand_tilde(text.trim())
+/// `~` expanded without converting the native home path to UTF-8.
+fn layout_file_path(text: &str, home: &Path) -> PathBuf {
+    let text = text.trim();
+    if text == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = text.strip_prefix("~/") {
+        home.join(rest.trim_start_matches('/'))
+    } else {
+        PathBuf::from(text)
+    }
 }
 
 /// Resolve a (possibly worktree-relative) failure path to an absolute path the
@@ -12475,7 +12506,7 @@ async fn event_loop<T: Terminal>(
             match result {
                 LayoutFileResult::Export { path, result } => {
                     model.status = match result {
-                        Ok(()) => format!("Exported layout to {path}"),
+                        Ok(()) => format!("Exported layout to {}", path.display()),
                         Err(error) => format!("Export failed: {error}"),
                     };
                 }
@@ -12514,12 +12545,15 @@ async fn event_loop<T: Terminal>(
                             {
                                 persist_session_layout(&mut session, &panes);
                                 need_relayout = true;
-                                model.status = format!("Imported layout from {path}");
+                                model.status = format!("Imported layout from {}", path.display());
                             } else {
                                 model.status = "Import layout: nothing spawned".into();
                             }
                         }
-                        None => model.status = format!("Could not read a layout from {path}"),
+                        None => {
+                            model.status =
+                                format!("Could not read a layout from {}", path.display())
+                        }
                     }
                 }
             }
@@ -22396,11 +22430,14 @@ async fn event_loop<T: Terminal>(
                                         }
                                     }
                                     HostInputKind::ExportLayout => {
-                                        let path = layout_file_path(&text);
+                                        let path = layout_file_path(
+                                            &text,
+                                            &thegn_core::util::home(),
+                                        );
                                         match (
                                             active_tab_layout_spec(&session, &panes)
                                                 .and_then(|s| s.to_json().ok()),
-                                            path.is_empty(),
+                                            path.as_os_str().is_empty(),
                                         ) {
                                             (Some(json), false) => {
                                                 let tx = layout_file_tx.clone();
@@ -22408,7 +22445,7 @@ async fn event_loop<T: Terminal>(
                                                 let result_path = path.clone();
                                                 let export_sequence = register_layout_export(&path);
                                                 model.status =
-                                                    format!("Exporting layout to {path}…");
+                                                    format!("Exporting layout to {}…", path.display());
                                                 tokio::task::spawn_blocking(move || {
                                                     let result = write_layout_export(
                                                         &result_path,
@@ -22441,7 +22478,10 @@ async fn event_loop<T: Terminal>(
                                         }
                                     }
                                     HostInputKind::ImportLayout => {
-                                        let path = layout_file_path(&text);
+                                        let path = layout_file_path(
+                                            &text,
+                                            &thegn_core::util::home(),
+                                        );
                                         let tx = layout_file_tx.clone();
                                         let wake = waker.clone();
                                         let result_path = path.clone();
@@ -22460,7 +22500,8 @@ async fn event_loop<T: Terminal>(
                                             .map(|tab| tab.center.pane_ids())
                                             .unwrap_or_default();
                                         let generation = layout_request_generation;
-                                        model.status = format!("Reading layout from {path}…");
+                                        model.status =
+                                            format!("Reading layout from {}…", path.display());
                                         tokio::task::spawn_blocking(move || {
                                             let spec = std::fs::read_to_string(&result_path)
                                                 .ok()
@@ -24401,29 +24442,8 @@ async fn event_loop<T: Terminal>(
                                             None, &exe, name,
                                         ) {
                                             Some(argv) => {
-                                                let mut c = std::process::Command::new(&argv[0]);
-                                                c.args(&argv[1..]);
                                                 let active_profile = thegn_core::profile::active();
-                                                c.env(
-                                                    "THEGN_DIR",
-                                                    thegn_core::profile::base_for(&active_profile),
-                                                );
-                                                c.env(
-                                                    "XDG_STATE_HOME",
-                                                    thegn_core::profile::default_state_home(),
-                                                );
-                                                let inherited_names = std::env::vars_os()
-                                                    .filter_map(|(name, _)| {
-                                                        name.into_string().ok()
-                                                    });
-                                                let clear_names =
-                                                    thegn_core::profile::switch_env_vars_to_clear(
-                                                        inherited_names,
-                                                    );
-                                                for name in clear_names {
-                                                    c.env_remove(name);
-                                                }
-                                                detach_helper_stdio(&mut c);
+                                                let c = profile_window_command(&argv, &active_profile);
                                                 let spawned =
                                                     crate::actions::spawn_detached_reaped(c);
                                                 model.status = if spawned {
@@ -27694,17 +27714,17 @@ async fn event_loop<T: Terminal>(
                                     let backend =
                                         thegn_core::sandbox::Backend::parse(&cont.backend)
                                             .unwrap_or(thegn_core::sandbox::Backend::Podman);
-                                    let cmd = container_logs_command(
+                                    let argv = container_logs_argv(
                                         &keymap.config().sandbox,
                                         backend,
                                         &cont.name,
                                     );
                                     let cwd_o = active_cwd(&session);
-                                    open_command_pane(
+                                    open_argv_pane(
                                         &mut session,
                                         &mut panes,
                                         focused,
-                                        &cmd,
+                                        &argv,
                                         cwd_o.as_deref(),
                                         chrome.center,
                                     );
@@ -32614,12 +32634,11 @@ mod layout_file_tests {
     fn layout_exports_publish_the_latest_complete_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("layout.json");
-        let path = path.to_string_lossy().into_owned();
         let older = register_layout_export(&path);
         let newer = register_layout_export(&path);
 
         write_layout_export(&path, b"older", older).unwrap();
-        assert!(!std::path::Path::new(&path).exists());
+        assert!(!path.exists());
         write_layout_export(&path, b"newer-complete", newer).unwrap();
 
         assert_eq!(std::fs::read(&path).unwrap(), b"newer-complete");
