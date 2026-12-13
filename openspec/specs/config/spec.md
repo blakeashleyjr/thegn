@@ -73,6 +73,26 @@ Diagnostics SHALL preserve source locations without echoing config values.
 - **WHEN** a config source is a final symlink, even when its target is an ordinary file
 - **THEN** startup, reload and health validation report a source refusal without following the link
 
+### Requirement: Runtime configuration warnings omit supplied values
+
+An environment or `--set` value that fails to parse SHALL be reported with a
+warning built only from the key and the expected value kind, recorded through
+the typed supplied-value signal rather than detected from warning prose. A
+selected repo overlay that fails to parse SHALL be warned about with its path,
+the line and column when the parser provides them, and a fixed error class
+(syntax or schema); the parser's message and rendered source snippet MUST NOT
+appear in the warning.
+
+#### Scenario: Malformed repo overlay holds a token
+
+- **WHEN** a repository's `.thegn.toml` contains a malformed line holding an unquoted token
+- **THEN** the runtime warning names the file, line and column and does not contain the token
+
+#### Scenario: Invalid environment value
+
+- **WHEN** `THEGN_SKILLS_ENABLED` holds a value that is not a boolean
+- **THEN** the warning reads `THEGN_SKILLS_ENABLED: invalid boolean value (ignored)` and does not contain the value
+
 ### Requirement: Every key is documented
 
 `config/config.toml.example` SHALL document every section and key the schema defines (wildcard segments for map tables, array-of-tables for `Vec<struct>`), MUST parse as a `Config`, MUST validate clean, and is the source of the runtime-generated config-reference help page.

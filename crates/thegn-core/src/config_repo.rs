@@ -349,16 +349,73 @@ pub(crate) fn load_repo_overlay(repo_root: &Path) -> Option<RepoConfigFile> {
     let discovery = discover_repo_overlay(repo_root);
     warn_about_shadowed(&discovery);
     let candidate = discovery.selected()?;
-    match parse_repo_config(&candidate.body, candidate.format) {
+    match parse_repo_config_located(&candidate.body, candidate.format) {
         Ok(config) => Some(config),
-        Err(error) => {
+        Err(failure) => {
             crate::config::config_warn(&format!(
-                "{}: parse error: {error}; ignoring",
+                "{}: parse error ({failure}); ignoring",
                 candidate.path.display()
             ));
             None
         }
     }
+}
+
+/// A value-free description of a repo overlay that failed to parse: only the
+/// position and a fixed error class.  Parser messages and rendered source
+/// snippets are deliberately dropped because a malformed line can hold a
+/// credential in a shape the log redactor does not recognise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RepoParseFailure {
+    position: Option<(u64, u64)>,
+    kind: &'static str,
+}
+
+impl std::fmt::Display for RepoParseFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.kind)?;
+        if let Some((line, column)) = self.position {
+            write!(f, " at line {line}, column {column}")?;
+        }
+        Ok(())
+    }
+}
+
+fn parse_repo_config_located(
+    body: &str,
+    format: OverlayFormat,
+) -> Result<RepoConfigFile, RepoParseFailure> {
+    let position = match format {
+        OverlayFormat::Toml => match toml::from_str(body) {
+            Ok(config) => return Ok(config),
+            Err(error) => error.span().and_then(|span| line_column(body, span.start)),
+        },
+        OverlayFormat::Yaml => match serde_saphyr::from_str(body) {
+            Ok(config) => return Ok(config),
+            Err(error) => error
+                .location()
+                .map(|location| (location.line(), location.column())),
+        },
+        OverlayFormat::Json => match serde_json::from_str(body) {
+            Ok(config) => return Ok(config),
+            Err(error) => (error.line() > 0).then(|| (error.line() as u64, error.column() as u64)),
+        },
+    };
+    // A document that parses as plain data failed only against the schema.
+    let kind = if parse_overlay_value(body, format).is_ok() {
+        "schema error"
+    } else {
+        "syntax error"
+    };
+    Err(RepoParseFailure { position, kind })
+}
+
+/// 1-based line and character column of a byte offset into `body`.
+fn line_column(body: &str, offset: usize) -> Option<(u64, u64)> {
+    let before = body.get(..offset)?;
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    Some((line as u64, column as u64))
 }
 
 fn warn_about_shadowed(discovery: &RepoOverlayDiscovery) {
@@ -550,6 +607,49 @@ mod tests {
                 validate_repo_overlay(body, format).is_empty(),
                 "{format}: {body:?}"
             );
+        }
+    }
+
+    #[test]
+    fn malformed_overlay_warning_carries_position_but_no_source_text() {
+        let dir = tempfile::tempdir().unwrap();
+        // A bare token in a shape the log redactor does not recognise.
+        std::fs::write(
+            dir.path().join(".thegn.toml"),
+            "[sandbox]\nlabel = zq7Xk2LmNp9QrS4tUvWx\n",
+        )
+        .unwrap();
+        let (loaded, warnings, supplied) =
+            crate::config_diagnostics::capture_quiet(|| load_repo_overlay(dir.path()));
+        assert!(loaded.is_none());
+        assert!(supplied.is_empty());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let warning = &warnings[0];
+        assert!(!warning.contains("zq7Xk2"), "{warning}");
+        assert!(
+            warning.contains("syntax error at line 2, column 9"),
+            "{warning}"
+        );
+        assert!(warning.contains(&dir.path().join(".thegn.toml").display().to_string()));
+    }
+
+    #[test]
+    fn overlay_parse_failures_are_classified_without_parser_text() {
+        let schema = parse_repo_config_located(
+            "[sandbox]\nenabled = \"zq7Xk2LmNp9QrS4tUvWx\"\n",
+            OverlayFormat::Toml,
+        )
+        .unwrap_err();
+        assert_eq!(schema.kind, "schema error");
+        assert_eq!(schema.position.map(|(line, _)| line), Some(2));
+        for (format, body) in [
+            (OverlayFormat::Yaml, "sandbox: [zq7Xk2LmNp9QrS4tUvWx\n"),
+            (OverlayFormat::Json, "{\"sandbox\": zq7Xk2LmNp9QrS4tUvWx}"),
+        ] {
+            let failure = parse_repo_config_located(body, format).unwrap_err();
+            assert_eq!(failure.kind, "syntax error", "{format}");
+            assert!(failure.position.is_some(), "{format}");
+            assert!(!failure.to_string().contains("zq7Xk2"), "{format}");
         }
     }
 
