@@ -1167,6 +1167,23 @@ fn plan_member_probes(
     (plan, unreadable)
 }
 
+/// Parse `--repos a,b`. An explicit filter that names no member (`--repos ""`,
+/// `--repos ,`) is a usage error: it would otherwise select nothing and exit 0.
+fn parse_repos_filter(repos: Option<&str>) -> Result<Option<Vec<String>>> {
+    let Some(raw) = repos else {
+        return Ok(None);
+    };
+    let names: Vec<String> = raw
+        .split(',')
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .collect();
+    if names.is_empty() {
+        anyhow::bail!("--repos needs at least one member name");
+    }
+    Ok(Some(names))
+}
+
 /// `wt new --program <p>` — batched cross-repo feature creation. Resolves ONE
 /// linked branch name (prefix + slug, applied once — per-repo prefix overrides
 /// are NOT re-applied, so identity is literal) and creates that exact branch +
@@ -1251,12 +1268,7 @@ fn new_batched(
         .map_err(|e| anyhow::anyhow!(e))?;
     let probes = member_branch_states(&members, &branch);
 
-    let repos_filter: Option<Vec<String>> = repos.map(|s| {
-        s.split(',')
-            .map(|r| r.trim().to_string())
-            .filter(|r| !r.is_empty())
-            .collect()
-    });
+    let repos_filter = parse_repos_filter(repos.as_deref())?;
     let (plan, unreadable) = plan_member_probes(&branch, &probes, repos_filter.as_deref());
 
     if let Some(name) = folder.as_deref() {
@@ -1679,6 +1691,21 @@ fn should_observe_remote_rows(force: bool, local_hit: bool) -> bool {
     !force && !local_hit
 }
 
+/// Whether local rows already resolve `wt rm <target>`, so remote rows need no
+/// live read. A local live branch equal to `target` or to its prefixed short
+/// form (`fix-one` → `tg/fix-one`) both count: either is a match the user can
+/// see, and reading every remote row instead would stall on a dead host.
+fn local_rm_hit<'a>(
+    path_matched: bool,
+    mut local_live_branches: impl Iterator<Item = Option<&'a str>>,
+    target: &str,
+    prefixed_target: &str,
+) -> bool {
+    path_matched
+        || local_live_branches
+            .any(|branch| branch == Some(target) || branch == Some(prefixed_target))
+}
+
 fn recorded_remote_branch_matches(
     row: &thegn_core::models::WorktreeRow,
     target: &str,
@@ -1768,12 +1795,18 @@ pub(super) fn rm_with(
     // weighed against the local match; that is acceptable because removal needs
     // an unambiguous match and a local one the user can see is still unique
     // among local rows (the ambiguity check below stays exact for those), while
-    // the remote row stays addressable by path.
-    let local_hit = path_match.is_some()
-        || candidates.iter().any(|row| {
-            !is_remote(row)
-                && observations.get(&row.worktree).and_then(|o| o.branch()) == Some(target)
-        });
+    // the remote row stays addressable by path. A local short-name match
+    // (`{branch_prefix}{target}`) counts too, so it beats a remote row whose
+    // live branch is literally `target`; among local rows exact still wins.
+    let local_hit = local_rm_hit(
+        path_match.is_some(),
+        candidates
+            .iter()
+            .filter(|row| !is_remote(row))
+            .map(|row| observations.get(&row.worktree).and_then(|o| o.branch())),
+        target,
+        &worktree::human_base(target, cfg),
+    );
     if should_observe_remote_rows(legacy_force, local_hit) && !remote_rows.is_empty() {
         observations.extend(crate::worktree_snapshot::observe_rows(
             &*crate::git_handle::get(),
@@ -1812,6 +1845,9 @@ pub(super) fn rm_with(
             .collect()
     });
     // (path, live branch, repo root, the matched row's own tab, recorded branch)
+    // Set when `--delete-branch` was dropped because the remote row's branch is
+    // unknown; the teardown outcome is reported only once it has succeeded.
+    let mut branch_kept_unknown = false;
     let (path, branch, repo_root, row_tab, recorded_branch) = match matches.as_slice() {
         [w] => {
             let mut branch = live_branch(w);
@@ -1830,10 +1866,9 @@ pub(super) fn rm_with(
                     BranchChoice::Live(b) => branch = Some(b),
                     BranchChoice::Skip => {
                         if remote {
-                            msg::warn(&format!(
-                                "branch unknown for {target_path}; sandbox torn down, branch kept"
-                            ));
+                            msg::warn(&rm_unknown_branch_warning(&target_path));
                             delete_branch = false;
+                            branch_kept_unknown = true;
                         } else {
                             anyhow::bail!(
                                 "cannot delete branch for {target_path}: Git did not provide a live branch"
@@ -2014,10 +2049,23 @@ pub(super) fn rm_with(
     // path so a renamed display group can't leave a resurrecting row behind.
     let _ = db.delete_tab_groups_for_worktree(&root_s, &path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
 
+    if branch_kept_unknown {
+        msg::warn(&rm_unknown_branch_kept_note(&path));
+    }
     if announce {
         outln!("{}", rm_success_line(&path, &message));
     }
     Ok(())
+}
+
+/// Printed before confirmation and teardown, so it must not claim either ran.
+fn rm_unknown_branch_warning(path: &str) -> String {
+    format!("branch unknown for {path}; the branch will be kept")
+}
+
+/// Printed only after teardown succeeded.
+fn rm_unknown_branch_kept_note(path: &str) -> String {
+    format!("sandbox torn down for {path}; branch kept (unknown)")
 }
 
 fn require_rm_confirmation_tty(has_tty: bool, prompt: &str) -> Result<()> {
@@ -2248,6 +2296,64 @@ mod rm_tests {
             Some("tg/feature"),
             false
         ));
+    }
+
+    #[test]
+    fn local_short_name_match_skips_remote_reads() {
+        // `wt rm fix-one` matches local `tg/fix-one` via the branch_prefix
+        // fallback; that must short-circuit the live remote reads.
+        let local = [Some("main"), Some("tg/fix-one"), None];
+        assert!(local_rm_hit(
+            false,
+            local.iter().copied(),
+            "fix-one",
+            "tg/fix-one"
+        ));
+        assert!(!should_observe_remote_rows(
+            false,
+            local_rm_hit(false, local.iter().copied(), "fix-one", "tg/fix-one")
+        ));
+        assert!(local_rm_hit(
+            false,
+            [Some("fix-one")].into_iter(),
+            "fix-one",
+            "tg/fix-one"
+        ));
+        assert!(!local_rm_hit(
+            false,
+            [Some("main"), None].into_iter(),
+            "fix-one",
+            "tg/fix-one"
+        ));
+        assert!(local_rm_hit(true, std::iter::empty(), "x", "tg/x"));
+    }
+
+    #[test]
+    fn unknown_branch_warning_does_not_claim_teardown_before_it_runs() {
+        let before = rm_unknown_branch_warning("/srv/work/feature");
+        assert!(!before.contains("torn down"), "{before}");
+        assert!(before.contains("the branch will be kept"), "{before}");
+        let after = rm_unknown_branch_kept_note("/srv/work/feature");
+        assert!(
+            after.contains("torn down") && after.contains("branch kept"),
+            "{after}"
+        );
+    }
+
+    #[test]
+    fn empty_repos_filter_is_a_usage_error() {
+        for raw in ["", ",", " , ,"] {
+            let err = parse_repos_filter(Some(raw)).unwrap_err().to_string();
+            assert!(
+                err.contains("--repos needs at least one member name"),
+                "{raw:?}: {err}"
+            );
+        }
+        assert_eq!(parse_repos_filter(None).unwrap(), None);
+        assert_eq!(
+            parse_repos_filter(Some(" api, ,web ")).unwrap(),
+            Some(vec!["api".to_string(), "web".to_string()])
+        );
     }
 
     #[test]
