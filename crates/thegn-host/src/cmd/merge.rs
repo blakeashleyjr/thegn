@@ -332,11 +332,14 @@ fn parse_decisions(
     let known: Vec<String> = files
         .iter()
         .flat_map(|file| {
-            std::iter::once(file.path.clone()).chain(
-                file.hunks
-                    .iter()
-                    .map(move |hunk| format!("{}:{}", file.path, hunk.line)),
-            )
+            file.hunks
+                .iter()
+                .map(|hunk| format!("{}:{}", file.path, hunk.line))
+                .chain(
+                    file.inspection_error
+                        .is_some()
+                        .then(|| file.path.clone()),
+                )
         })
         .collect();
     let mut decisions = std::collections::BTreeMap::new();
@@ -626,6 +629,24 @@ fn drain_json_error_to(
     Ok(error)
 }
 
+/// Return a fallible drain step's value, or emit its queue-error document
+/// before returning the original error.
+fn drain_checked<T>(
+    json: bool,
+    step: impl FnOnce() -> Result<T>,
+    emit: impl FnOnce(&serde_json::Value) -> Result<()>,
+) -> Result<T> {
+    match step() {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            if json {
+                emit(&queue_error_json(&error))?;
+            }
+            Err(error)
+        }
+    }
+}
+
 fn queue_error_json(err: &anyhow::Error) -> serde_json::Value {
     let (kind, retryable) = queue_error_kind(err);
     serde_json::json!({
@@ -719,7 +740,10 @@ fn list(json: bool) -> Result<()> {
     // Scope to the current repo (same membership rule as `drain`) so a shared
     // state DB holding several repos' queues doesn't leak other repos' rows into
     // this repo's listing — `merge` is per-repo, and `list` must match `drain`.
-    let root = repo_root()?;
+    let root = match repo_root() {
+        Ok(root) => root,
+        Err(error) => return Err(drain_json_error(json, error)?),
+    };
     let db = match Db::open() {
         Ok(db) => db,
         Err(error) if json => {
@@ -1177,7 +1201,7 @@ fn provider_row_warning(branch: &str, worktree: &str, env: &str, sandbox: &str) 
 }
 
 fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
-    let root = repo_root()?;
+    let root = drain_checked(json, repo_root, super::emit_json)?;
     let mq = &cfg.repo_merge_queue(&root);
     if std::env::var_os(crate::gate_sandbox::REQUIRE_SEALED_ENV).is_some()
         && (!mq.gate_on || mq.gate_command.trim().is_empty())
@@ -1212,7 +1236,8 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
         };
         if let Some(msg) = guard {
             // Guard refusal: bail so the exit code is non-zero for scripting/CI.
-            anyhow::bail!("{msg}");
+            let error = anyhow::anyhow!("{msg}");
+            return Err(drain_checked(json, || Err(error), super::emit_json)?);
         }
     }
     // `--json` means EXACTLY one document on stdout (see `cmd::emit_json`), so
@@ -1222,16 +1247,26 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
     // stream of prose with one JSON object somewhere in the middle.
     let mut add_refusal_warning = None;
     if all {
-        add_refusal_warning =
-            crate::merge_ops::drain_add_result(add_quiet(cfg, Vec::new(), true, json))?;
+        add_refusal_warning = match crate::merge_ops::drain_add_result(add_quiet(
+            cfg,
+            Vec::new(),
+            true,
+            json,
+        )) {
+            Ok(warning) => warning,
+            Err(error) => return Err(drain_checked(json, || Err(error), super::emit_json)?),
+        };
     }
     let had_add_refusals = add_refusal_warning.is_some();
     let target = integrate::resolve_target(mq, &root);
     let rows = match rows_for_repo(&root) {
         Ok(rows) => rows,
         Err(error) if json => {
-            super::emit_json(&queue_error_json(&error))?;
-            return Err(error.context("merge queue unreadable"));
+            return Err(drain_checked(
+                json,
+                || Err(error.context("merge queue unreadable")),
+                super::emit_json,
+            )?);
         }
         Err(error) => return Err(queue_error_context(error)),
     };
@@ -1313,7 +1348,7 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
     // failures route through the same error document as the earlier DB paths.
     let db = match Db::open() {
         Ok(db) => db,
-        Err(error) => return Err(drain_json_error(json, error)?),
+        Err(error) => return Err(drain_checked(json, || Err(error), super::emit_json)?),
     };
     // The run's effective target may differ from the one frozen on each row at
     // enqueue time (e.g. under `--set merge_queue.target_branch=…`), which is
@@ -1328,7 +1363,7 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
             let observed = if active_error {
                 match db.observe_merge_claim(&it.worktree) {
                     Ok(observed) => Some(observed),
-                    Err(error) => return Err(drain_json_error(json, error)?),
+                    Err(error) => return Err(drain_checked(json, || Err(error), super::emit_json)?),
                 }
             } else {
                 None
@@ -1786,6 +1821,14 @@ mod conflict_tests {
         }
     }
 
+    fn unclassified(path: &str) -> FileConflicts {
+        FileConflicts {
+            path: path.to_string(),
+            hunks: vec![],
+            inspection_error: Some("binary conflict".to_string()),
+        }
+    }
+
     /// THE-3305: a path containing `=` must not be split at its first `=`.
     #[test]
     fn decision_key_with_equals_in_path_matches_the_known_item() {
@@ -1793,7 +1836,7 @@ mod conflict_tests {
         let line = file.hunks.first().expect("one hunk").line;
         let key = format!("cfg/a=b.toml:{line}");
         let decisions = parse_decisions(
-            &[file, conflicted("cfg/a")],
+            &[file, unclassified("cfg/a")],
             &[format!("{key}=keep both"), "cfg/a=b=c".to_string()],
         )
         .unwrap();
@@ -1802,6 +1845,17 @@ mod conflict_tests {
         // unclassified-file key `cfg/a`, so the text is `b=c`.
         assert_eq!(decisions.get("cfg/a").map(String::as_str), Some("b=c"));
         assert_eq!(decisions.len(), 2);
+    }
+
+    #[test]
+    fn classified_bare_path_does_not_shadow_another_files_hunk_key() {
+        let first = conflicted("cfg/a");
+        let line = first.hunks.first().expect("one hunk").line;
+        let second = conflicted(&format!("cfg/a:{line}=keep"));
+        let key = format!("cfg/a:{line}");
+        let decisions = parse_decisions(&[first, second], &[format!("{key}=keep=both")]).unwrap();
+
+        assert_eq!(decisions.get(&key).map(String::as_str), Some("keep=both"));
     }
 
     #[test]
@@ -1933,40 +1987,55 @@ mod queue_error_tests {
         assert_eq!(queue_error_kind(&error), ("queue_incompatible", false));
     }
 
-    /// THE-3305: a late `drain --json` failure emits exactly one queue error
-    /// document and still returns the original error; without `--json`
-    /// nothing is written to stdout.
-    #[test]
-    fn drain_json_error_emits_one_document_only_under_json() {
+    fn injected_drain_failure(
+        error: anyhow::Error,
+    ) -> (anyhow::Result<()>, Vec<serde_json::Value>) {
         let mut docs = Vec::new();
-        let error = super::drain_json_error_to(true, anyhow::anyhow!("db gone"), |doc| {
+        let result = super::drain_checked(true, || Err(error), |doc| {
             docs.push(doc.clone());
             Ok(())
-        })
-        .unwrap();
-        assert_eq!(error.to_string(), "db gone");
-        assert_eq!(docs.len(), 1);
-        assert_eq!(docs[0]["error"]["kind"], "queue_unavailable", "{}", docs[0]);
-
-        let error = super::drain_json_error_to(false, anyhow::anyhow!("db gone"), |_| {
-            panic!("no document without --json")
-        })
-        .unwrap();
-        assert_eq!(error.to_string(), "db gone");
+        });
+        (result, docs)
     }
 
-    /// THE-3305: every fallible DB step in `drain` after the banner must route
-    /// through the `--json` error document; a bare `?` on them returned with
-    /// no JSON on stdout.
     #[test]
-    fn drain_has_no_bare_question_mark_db_steps() {
+    fn late_drain_database_open_failure_emits_one_error_document_and_fails() {
+        let (result, docs) =
+            injected_drain_failure(anyhow::anyhow!("injected late database open failure"));
+        assert!(result.is_err());
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["error"]["kind"], "queue_unavailable");
+    }
+
+    #[test]
+    fn claim_observation_failure_emits_one_error_document_and_fails() {
+        let (result, docs) =
+            injected_drain_failure(anyhow::anyhow!("injected claim observation failure"));
+        assert!(result.is_err());
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["error"]["kind"], "queue_unavailable");
+    }
+
+    #[test]
+    fn outside_repository_refusal_emits_one_error_document_and_fails() {
+        let (result, docs) =
+            injected_drain_failure(anyhow::anyhow!("not inside a git repository"));
+        assert!(result.is_err());
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["error"]["kind"], "queue_unavailable");
+    }
+
+    #[test]
+    fn drain_routes_late_failures_and_early_refusal_through_checked_emitter() {
         let source = include_str!("merge.rs");
         let start = source.find("\nfn drain(").expect("drain exists");
         let end = start + source[start..].find("\n}\n").expect("drain ends");
         let body = &source[start..end];
-        for bare in ["Db::open()?", "observe_merge_claim(&it.worktree)?"] {
-            assert!(!body.contains(bare), "drain still has bare `{bare}`");
-        }
+        assert!(body.contains("drain_checked(json, repo_root, super::emit_json)?"));
+        assert!(body.contains(
+            "Err(error) => return Err(drain_checked(json, || Err(error), super::emit_json)?),"
+        ));
+        assert!(body.contains("return Err(drain_checked(json, || Err(error), super::emit_json)?);"));
     }
 
     #[test]

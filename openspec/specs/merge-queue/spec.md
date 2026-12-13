@@ -321,11 +321,21 @@ thegn SHALL expose a `merge` command namespace (`add`, `list`, `rm`, `clear`,
 `--json` output convention. The batch fold-everything path SHALL remain available
 as the `integrate` command.
 
+`merge conflicts --decision KEY=TEXT` SHALL match `KEY` against the longest
+valid conflicted item key followed by `=`, so paths containing `=` and file
+paths that prefix another item's hunk key are reconciled without shadowing.
+
 #### Scenario: Draining from the CLI reports outcomes
 
 - **WHEN** a user runs `merge drain`
 - **THEN** each branch's outcome (landed / ready / deferred / needs a human) is
   reported, and `--json` emits a machine-readable summary
+
+#### Scenario: Decision keys use the longest valid item prefix
+
+- **WHEN** a conflict path contains `=` or prefixes another item's hunk key
+- **THEN** the decision text is assigned to the longest valid `path[:line]`
+  key followed by `=`, and `merge drain --json` emits one document on errors
 
 #### Scenario: Landing a ready branch
 

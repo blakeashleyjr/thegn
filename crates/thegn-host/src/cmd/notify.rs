@@ -116,7 +116,8 @@ fn run_with(db: &thegn_core::db::Db, action: Action) -> anyhow::Result<()> {
 }
 
 fn not_found(id: i64) -> anyhow::Error {
-    anyhow::Error::new(super::NotFound(format!("no notification with id {id}")))
+    let message = format!("no notification with id {id}");
+    crate::public_refusal(message.clone()).context(super::NotFound(message))
 }
 
 /// The `--kind` long help, generated from `NotificationKind::ALL` so the CLI
@@ -180,5 +181,30 @@ mod tests {
         run_with(&db, Action::DismissAll).unwrap();
         assert!(db.get_all_notifications(10).unwrap().is_empty());
         run_with(&db, Action::DismissAll).unwrap();
+    }
+
+    #[test]
+    fn dismiss_all_rolls_back_when_one_delete_is_rejected() {
+        let state = tempfile::tempdir().unwrap();
+        let _env = crate::testenv::EnvVarGuard::set(&[(
+            "XDG_STATE_HOME",
+            state.path().to_str().unwrap(),
+        )]);
+        let db = Db::open().unwrap();
+        push(&db, "linear:THE-1");
+        push(&db, "linear:THE-2");
+
+        let conn = rusqlite::Connection::open(thegn_core::db::state_db_path()).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_oldest_notification_delete
+             BEFORE DELETE ON notifications
+             WHEN OLD.id = (SELECT MIN(id) FROM notifications)
+             BEGIN SELECT RAISE(ABORT, 'injected oldest-row failure'); END;",
+        )
+        .unwrap();
+
+        assert!(run_with(&db, Action::DismissAll).is_err());
+        let rows = db.get_all_notifications(10).unwrap();
+        assert_eq!(rows.len(), 2, "a failed single-statement delete rolls back all rows");
     }
 }

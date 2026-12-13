@@ -1295,6 +1295,27 @@ mod user_error_tests {
     }
 
     #[test]
+    fn typed_not_found_is_displayed_at_the_cli_boundary() {
+        let message = "no notification with id 999999";
+        let error = super::public_refusal(message).context(crate::cmd::NotFound(message.to_string()));
+        assert_eq!(user_error_message(&error), "no notification with id 999999");
+        assert_eq!(
+            error.downcast_ref::<crate::cmd::NotFound>().map(|_| crate::cmd::EXIT_NOT_FOUND),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn unrelated_not_found_details_remain_generic() {
+        let error = anyhow::Error::new(crate::cmd::NotFound(
+            "internal path /private/worktree".to_string(),
+        ));
+        let message = user_error_message(&error);
+        assert!(message.contains("Check the command options"));
+        assert!(!message.contains("/private/worktree"));
+    }
+
+    #[test]
     fn missing_open_worktree_keeps_its_typed_safe_cli_wording() {
         let error = crate::cmd::session::missing_open_worktree_error();
         assert_eq!(
