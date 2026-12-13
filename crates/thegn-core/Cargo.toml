@@ -37,7 +37,7 @@ thegn-media.workspace = true
 clap.workspace = true
 anyhow.workspace = true
 schemars = "1.2"
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true

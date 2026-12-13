@@ -2208,11 +2208,11 @@ impl Db {
         // next to it first (the schema is forward-only). A failed backup warns but
         // never blocks startup.
         if ver > 0
-            && let Some(file) = conn.path().filter(|p| !p.is_empty())
+            && let Some(file) = filesystem_path.filter(|path| !path.as_os_str().is_empty())
         {
             match crate::db_backup::backup_before_migration(
                 &conn,
-                Path::new(file),
+                file,
                 ver,
                 chrono::Utc::now(),
             ) {

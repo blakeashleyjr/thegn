@@ -290,6 +290,58 @@ fn seed_stale_database(path: &std::path::Path) {
     std::fs::rename(staging, path).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn file_backed_migration_backs_up_through_a_non_utf8_path() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"state-\xff\xfe"));
+    std::fs::create_dir(&dir).unwrap();
+    assert!(dir.to_str().is_none(), "fixture must be non-UTF-8");
+    let path = dir.join("thegn.db");
+    seed_stale_database(&path);
+    let seed = Connection::open(&path).unwrap();
+    seed.execute_batch(
+        "CREATE TABLE backup_probe(value TEXT);
+         INSERT INTO backup_probe VALUES ('before-migration');",
+    )
+    .unwrap();
+    seed.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+        .unwrap();
+    seed.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    drop(seed);
+
+    drop(Db::open_at(&path).unwrap());
+
+    assert_eq!(stored_user_version(&path), SCHEMA_VERSION);
+    let backup = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|candidate| {
+            candidate
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(crate::db_backup::is_backup_name)
+        })
+        .expect("production migration must publish its pre-migration backup");
+    let copy = Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    assert_eq!(
+        copy.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        SCHEMA_VERSION - 1
+    );
+    assert_eq!(
+        copy.query_row("SELECT value FROM backup_probe", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "before-migration"
+    );
+}
+
 fn assert_uninstalled_policy_refusal(path: &std::path::Path) {
     let before = std::fs::read(path).unwrap();
     let error = match Db::open_at(path) {
@@ -2601,6 +2653,43 @@ fn undo_mark_prune_keeps_the_new_mark_when_the_newest_second_is_crowded() {
         "the mark just recorded must survive its own prune"
     );
     assert_eq!(marks[0], "zzz-new", "newest mark reads first");
+}
+
+#[test]
+fn refreshing_an_old_undo_mark_in_a_crowded_second_keeps_it_after_pruning() {
+    let db = db();
+    let ts = util::now() + 3600;
+    db.conn()
+        .execute(
+            "INSERT INTO undo_marks(worktree,sha,ts) VALUES('/refresh-crowd','refresh-me',?1)",
+            [ts - 1],
+        )
+        .unwrap();
+    for i in 0..120 {
+        db.conn()
+            .execute(
+                "INSERT INTO undo_marks(worktree,sha,ts) VALUES('/refresh-crowd',?1,?2)",
+                params![format!("crowd{i:03}"), ts],
+            )
+            .unwrap();
+    }
+    db.conn()
+        .execute_batch(&format!(
+            "CREATE TEMP TRIGGER pin_undo_ts_after_insert AFTER INSERT ON undo_marks \
+             BEGIN UPDATE undo_marks SET ts={ts} WHERE rowid=NEW.rowid; END;
+             CREATE TEMP TRIGGER pin_undo_ts_after_update AFTER UPDATE OF ts ON undo_marks \
+             BEGIN UPDATE undo_marks SET ts={ts} WHERE rowid=NEW.rowid; END;"
+        ))
+        .unwrap();
+
+    db.add_undo_mark("/refresh-crowd", "refresh-me").unwrap();
+
+    let marks = db.undo_marks("/refresh-crowd").unwrap();
+    assert_eq!(marks.len(), 100);
+    assert!(
+        marks.contains(&"refresh-me".to_string()),
+        "refreshing an old mark must give it a fresh rowid before pruning"
+    );
 }
 
 #[test]
