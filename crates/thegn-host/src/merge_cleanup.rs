@@ -512,14 +512,24 @@ fn configured_filter_drivers(path: &Path) -> Result<BTreeSet<String>, Refusal> {
     let mut names = BTreeSet::new();
     for entry in config.split(|b| *b == 0) {
         let key = entry.split(|b| *b == b'\n').next().unwrap_or_default();
-        let key = String::from_utf8_lossy(key).to_ascii_lowercase();
-        let Some(rest) = key.strip_prefix("filter.") else {
+        let key = String::from_utf8_lossy(key);
+        // Section and variable names are case-insensitive, but the subsection
+        // — the driver name a `filter=<name>` attribute selects — is
+        // case-sensitive. Lowercasing it made `filter.MyDriver.clean` look up
+        // `:(attr:filter=mydriver)`, find nothing, and let `status` run the
+        // real driver.
+        let Some(rest) = key
+            .get(.."filter.".len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case("filter."))
+            .map(|_| &key["filter.".len()..])
+        else {
             continue;
         };
-        let Some(name) = rest
-            .strip_suffix(".clean")
-            .or_else(|| rest.strip_suffix(".process"))
-        else {
+        let Some(name) = [".clean", ".process"].iter().find_map(|suffix| {
+            let split = rest.len().checked_sub(suffix.len())?;
+            let tail = rest.get(split..)?;
+            tail.eq_ignore_ascii_case(suffix).then(|| &rest[..split])
+        }) else {
             continue;
         };
         if !name.is_empty() {
