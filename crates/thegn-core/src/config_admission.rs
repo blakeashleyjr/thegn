@@ -731,17 +731,32 @@ pub fn rejection_detail(inputs: &LayerInputs<'_>) -> Option<String> {
         let (result, _, _) = crate::config_diagnostics::capture_quiet(|| {
             Config::apply_override_str(&mut cli_candidate, key, value)
         });
-        if result.is_err()
-            || !config_validate::typed_semantic_errors(
-                &cli_candidate,
-                config_validate::SemanticMode::StopOnError,
-            )
-            .is_empty()
-        {
+        if result.is_err() {
             return Some(safe_message(&format!(
                 "--set {key_name}: invalid value or key"
             )));
         }
+    }
+    if let Some(error) = config_validate::typed_semantic_errors(
+        &cli_candidate,
+        config_validate::SemanticMode::StopOnError,
+    )
+    .first()
+    {
+        let error_key = error.split_once(':').map(|(key, _)| key.trim());
+        if let Some(key_name) = inputs.overrides.iter().rev().find_map(|override_value| {
+            let (key, _) = override_value.split_once('=')?;
+            let candidate_key = crate::config_compat::canonical_key(key);
+            (Some(candidate_key.as_str()) == error_key).then_some(candidate_key)
+        }) {
+            return Some(safe_message(&format!(
+                "--set {key_name}: invalid value or key"
+            )));
+        }
+        return Some(safe_message(&format!(
+            "configuration: invalid semantic value for {}",
+            error_key.unwrap_or("candidate")
+        )));
     }
     None
 }

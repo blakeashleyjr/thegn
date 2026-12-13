@@ -1231,6 +1231,37 @@ fn rejection_detail_names_semantically_invalid_client_scope_override() {
     assert!(!detail.contains("=both"), "{detail}");
 }
 
+#[test]
+fn rejection_detail_checks_semantics_after_all_cli_overrides() {
+    let env = TestEnv::default();
+    let overrides = [
+        "observe.enabled=false".to_string(),
+        "apps.default_tab=work".to_string(),
+        "picker=sideways".to_string(),
+    ];
+    let paths = path_context();
+    let inputs = || LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes(
+            "base",
+            false,
+            b"[observe]\nenabled = true\n[apps]\ndefault_tab = \"observe\"\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &overrides,
+        paths: &paths,
+    };
+
+    assert!(matches!(
+        admit_layers(inputs()),
+        Err(ConfigAdmissionError::CliInvalid)
+    ));
+    let detail = rejection_detail(&inputs()).expect("invalid picker override detail");
+    assert!(detail.contains("picker"), "{detail}");
+    assert!(!detail.contains("observe.enabled"), "{detail}");
+}
+
 /// THE-3340: a `--set` into a map entry declared by config.toml (or the
 /// profile overlay), e.g. `[env.dev.sandbox]`, is valid — `admit_layers` checks it against the composed
 /// candidate — so `rejection_detail` must not blame it just because the bare
