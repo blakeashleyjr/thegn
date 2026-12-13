@@ -199,14 +199,36 @@ impl Db {
                 crate::util::now()
             ],
         )?;
-        tx.execute(
-            "DELETE FROM workspace_clone_provenance
-             WHERE dest NOT IN (
-                 SELECT dest FROM workspace_clone_provenance
-                 ORDER BY started_at DESC, dest ASC LIMIT ?1
-             )",
-            [MAX_CLONE_PROVENANCE_ROWS],
-        )?;
+        // Prune to the newest MAX rows, but never the row just written (it can
+        // sort oldest when other rows carry future `started_at` stamps — clock
+        // stepped back, or a fast-clocked host) nor another live clone's
+        // 'cloning' row. Stale 'cloning' rows of dead owners stay prunable.
+        let victims: Vec<(String, String, Option<i64>)> = {
+            let mut statement = tx.prepare(
+                "SELECT dest, state, clone_pid FROM workspace_clone_provenance
+                 WHERE dest <> ?2 AND dest NOT IN (
+                     SELECT dest FROM workspace_clone_provenance
+                     ORDER BY started_at DESC, dest ASC LIMIT ?1
+                 )",
+            )?;
+            let rows = statement
+                .query_map(params![MAX_CLONE_PROVENANCE_ROWS, new.dest], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for (dest, state, pid) in victims {
+            let live_clone = state == CloneProvenanceState::Cloning.as_str()
+                && pid
+                    .and_then(|pid| u32::try_from(pid).ok())
+                    .is_some_and(owner_alive);
+            if !live_clone {
+                tx.execute(
+                    "DELETE FROM workspace_clone_provenance WHERE dest=?1",
+                    [&dest],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -608,6 +630,62 @@ mod tests {
             .unwrap();
         assert!(db.clone_provenance("/ws/r0").unwrap().is_none());
         assert_ne!(oldest.as_deref(), Some("/ws/r0"));
+    }
+
+    #[test]
+    fn prune_never_evicts_the_fresh_row_or_live_clones_under_clock_skew() {
+        // THE-3453: with MAX rows stamped in the future (clock stepped back,
+        // or a fast-clocked host wrote them), the just-inserted row sorts
+        // oldest. The prune must not evict it — nor another live process's
+        // 'cloning' row — inside the same transaction. A dead owner's stale
+        // 'cloning' row stays prunable so crashes cannot grow the table.
+        let db = Db::open_memory().unwrap();
+        let alive = |pid: u32| pid == 5;
+        for (dest, pid) in [("/ws/live", 5), ("/ws/stale", 6)] {
+            assert!(db.begin_clone_provenance(&new(dest, pid), &alive).unwrap());
+        }
+        db.conn()
+            .execute("UPDATE workspace_clone_provenance SET started_at = 1", [])
+            .unwrap();
+        for index in 0..MAX_CLONE_PROVENANCE_ROWS {
+            let dest = format!("/ws/f{index}");
+            assert!(db.begin_clone_provenance(&new(&dest, 7), &alive).unwrap());
+            assert!(
+                db.finish_clone_provenance(&dest, 7, CloneProvenanceState::Complete)
+                    .unwrap()
+            );
+        }
+        db.conn()
+            .execute(
+                "UPDATE workspace_clone_provenance
+                 SET started_at = 4102444800 + rowid WHERE dest LIKE '/ws/f%'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            db.begin_clone_provenance(&new("/ws/new", 8), &alive)
+                .unwrap()
+        );
+        assert!(
+            db.clone_provenance("/ws/new").unwrap().is_some(),
+            "the freshly begun row survives its own prune"
+        );
+        assert!(
+            db.clone_provenance("/ws/live").unwrap().is_some(),
+            "another live process's clone is not evicted"
+        );
+        assert!(
+            db.clone_provenance("/ws/stale").unwrap().is_none(),
+            "a dead owner's stale 'cloning' row is still pruned"
+        );
+        assert!(
+            db.finish_clone_provenance("/ws/new", 8, CloneProvenanceState::Complete)
+                .unwrap()
+        );
+        assert!(
+            db.finish_clone_provenance("/ws/live", 5, CloneProvenanceState::Complete)
+                .unwrap()
+        );
     }
 
     #[test]

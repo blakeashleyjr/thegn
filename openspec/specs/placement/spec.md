@@ -327,6 +327,13 @@ onto already-paid hosts keeps serving.
 - **THEN** autoscale and spillover creates are refused (or queued per
   `on_exhaustion`) while new sandboxes still pack onto existing hosts
 
+#### Scenario: An unreadable ledger fails closed
+
+- **WHEN** reading a compute budget row errors (database busy past its
+  timeout, missing or corrupt table)
+- **THEN** paid creates are refused (or queued per `on_exhaustion`) exactly as
+  on a cap breach, never allowed as if no budget existed
+
 #### Scenario: Accrual is idempotent across gaps
 
 - **WHEN** thegn is closed for a week while a managed host lives
