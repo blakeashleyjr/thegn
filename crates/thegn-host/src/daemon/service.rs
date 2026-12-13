@@ -2276,6 +2276,12 @@ impl DaemonService {
                     None,
                 ),
             };
+            // The `{prompt_file}` (if any) rides to the session, which holds it
+            // for its whole life (THE-3302).
+            let (resolved, prompt_file) = match resolved {
+                Some(r) => (Some(r.spec), r.prompt_file),
+                None => (None, None),
+            };
             // A Lead worker must actually have entered a sandbox: judged on
             // the resolved launch (its argv-reconciled backend), never on the
             // configured intent. Nothing has been spawned yet.
@@ -2407,6 +2413,7 @@ impl DaemonService {
                     recipe,
                     forked_from: None,
                     handoff: None,
+                    prompt_file,
                 },
             )
             .await
@@ -6336,6 +6343,7 @@ mod tests {
                 recipe: None,
                 forked_from: None,
                 handoff: None,
+                prompt_file: None,
             },
         )
         .await
@@ -12515,6 +12523,104 @@ mod tests {
         svc.kill(&source_id).await.expect("kill source");
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sessions_open_holds_prompt_file_through_prepare_until_actor_teardown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let worktree = tempfile::Builder::new()
+            .prefix("thegn-prompt-session-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private worktree");
+        let state = crate::testenv::IsolatedState::new();
+        let config_dir = state.config_home().join("thegn");
+        std::fs::create_dir_all(&config_dir).expect("config directory");
+        std::fs::write(
+            config_dir.join("config.toml"),
+            "[sandbox]\nenabled = false\n\n[[agents]]\nname = \"filer\"\ncommand = \"sh -c 'cat {prompt_file} >/dev/null; sleep 30'\"\n",
+        )
+        .expect("fresh config");
+        crate::config_source::install(Vec::new(), None);
+        let status = thegn_core::util::git_cmd(worktree.path())
+            .args(["init", "-q"])
+            .status()
+            .expect("initialize worktree repository");
+        assert!(status.success(), "git init succeeds");
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.sandbox.enabled = false;
+        cfg.agents.push(thegn_core::config::NamedCommand {
+            backends: Vec::new(),
+            drawer_scope: Default::default(),
+            drawer_cwd: Default::default(),
+            name: "filer".into(),
+            command: "sh -c 'cat {prompt_file} >/dev/null; sleep 30'".into(),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            resume: false,
+            route_via_proxy: false,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+        });
+        let (svc, _events) = service_with_config(0, cfg);
+        let open = || OpenSpec {
+            rows: 24,
+            cols: 80,
+            worktree: Some(worktree.path().to_string_lossy().into_owned()),
+            agent: Some(thegn_svc::control::AgentLaunch {
+                agent: "filer".into(),
+                backend: None,
+                prompt: "service-held-prompt".into(),
+                headless: Some(true),
+                bind_worktree: false,
+                resume: None,
+                continue_last: false,
+                stage: None,
+                permissions: Vec::new(),
+                widen_permissions: false,
+                fork: false,
+                native_session_id: None,
+            }),
+            ..OpenSpec::default()
+        };
+
+        let first = svc.open(open()).await.expect("open first session");
+        let prompt_dir = worktree.path().join(".git/thegn-task");
+        let first_prompt = std::fs::read_dir(&prompt_dir)
+            .expect("prompt directory")
+            .map(|entry| entry.expect("prompt entry").path())
+            .next()
+            .expect("first prompt file");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&first_prompt)
+            .expect("open prompt metadata handle")
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60))
+            .expect("age prompt file");
+
+        let second = svc.open(open()).await.expect("second prepare session");
+        assert!(
+            first_prompt.exists(),
+            "the live session prompt survives sweep"
+        );
+
+        svc.kill(&first.id).await.expect("kill first session");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while first_prompt.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "teardown removes prompt file"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        svc.kill(&second.id).await.expect("kill second session");
+        svc.shutdown_sessions().await;
+        drop(state);
+    }
+
     /// THE-121: `session open --stage` is headless, so it never reaches the
     /// compositor's PTY drain. The daemon event observer must stamp both a clean
     /// and a failed headless process exit, with duplicate observers remaining
@@ -13098,6 +13204,7 @@ mod tests {
                 recipe: None,
                 forked_from: None,
                 handoff: None,
+                prompt_file: None,
             },
         );
         let child_pid_file = temp.path().join("c.pid");

@@ -37,6 +37,9 @@ pub(crate) struct SpawnRequest {
     pub recipe: Option<DaemonRecipe>,
     pub forked_from: Option<String>,
     pub handoff: Option<PathBuf>,
+    /// The launch's `{prompt_file}`: the session holds it for its whole life
+    /// and removes it when it ends; a refused spawn drops (removes) it here.
+    pub prompt_file: Option<crate::agent_run::PromptFile>,
 }
 
 pub(crate) async fn spawn_session(
@@ -103,7 +106,8 @@ pub(crate) async fn spawn_session(
         service.config.clone(),
         request.handoff,
         service.daemon_id.clone(),
-    );
+    )
+    .with_prompt_file(request.prompt_file);
     let info = {
         let live = live.lock().expect("live meta lock");
         meta.info(&live, None)
@@ -366,6 +370,7 @@ pub(crate) fn run<'a>(
                 recipe: Some(recipe),
                 forked_from: Some(plan.lineage().to_string()),
                 handoff,
+                prompt_file: None,
             },
         )
         .await?;

@@ -303,6 +303,10 @@ pub(crate) struct SessionActor {
     /// Admission is closed, but the matching worker has not completed yet.
     record_stopping: bool,
     fork_handoff: Option<std::path::PathBuf>,
+    /// The launch's `{prompt_file}`, held for the session's whole life: its
+    /// shared lock keeps the age sweep off it, and teardown removes it
+    /// (THE-3302).
+    prompt_file: Option<crate::agent_run::PromptFile>,
 
     // ── harness-failure classification (THE-89) ─────────────────────────────
     /// The session's current harness-failure state. Set when a completed
@@ -381,6 +385,7 @@ impl SessionActor {
             record_generation: 0,
             record_stopping: false,
             fork_handoff,
+            prompt_file: None,
             error_state: AgentErrorState::default(),
             error_signatures,
             last_published_error_active: false,
@@ -390,6 +395,13 @@ impl SessionActor {
             pty,
         }
     }
+
+    /// Hand the session its launch's `{prompt_file}` to hold until teardown.
+    pub(crate) fn with_prompt_file(mut self, file: Option<crate::agent_run::PromptFile>) -> Self {
+        self.prompt_file = file;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn set_sub_cap(&mut self, cap: usize) {
         self.sub_cap = cap;
@@ -640,6 +652,8 @@ impl SessionActor {
         // false-positive pass until the next session-list refresh drops it.
         super::agent_error_cache::clear(&self.meta.id);
         super::fork::cleanup_handoff(self.fork_handoff.as_deref());
+        // The agent that read it is gone: drop (and so remove) its prompt file.
+        drop(self.prompt_file.take());
         super::pty_diagnostics::record(
             &self.daemon_id,
             &self.meta.id,

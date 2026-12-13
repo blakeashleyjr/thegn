@@ -470,7 +470,9 @@ are kept out of the rendered command and `$THEGN_TASK_PROMPT`; the file path
 itself is visible in the command line. thegn deletes the file when the run
 ends; a remote sandbox placement refuses the run. A prompt file left by an
 interrupted run is removed when a later local agent run prepares that
-directory, if the regular `prompt-*` file is over 30 days old. Without
+directory, if the regular `prompt-*` file is over 30 days old. A prompt file
+that a running daemon session still holds is kept, however old; the daemon
+removes it when the session ends. Without
 `{prompt_file}`, an oversized prompt is shortened to fit (about 100 KiB) with
 a `... task data omitted ...` marker. The `$THEGN_TASK_PROMPT` and
 `$THEGN_MERGE_PROMPT` copies have the same limit, so a large prompt does not
