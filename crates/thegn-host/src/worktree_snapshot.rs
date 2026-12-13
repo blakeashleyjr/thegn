@@ -188,32 +188,55 @@ const HEAD_READ_CAP: usize = 4096;
 
 /// Path-keyed memo of local `current_branch` answers, including failures and
 /// detached/unborn results so a broken row does not re-read every tick.
+///
+/// `clear` bumps a generation; a read started before a clear is not stored
+/// after it, so a ref move racing an in-flight hydration read cannot leave the
+/// pre-move answer memoised for a whole TTL.
 #[derive(Default)]
 pub(crate) struct HeadReadCache {
-    map: Mutex<HashMap<String, (BranchObservation, Instant)>>,
+    map: Mutex<HeadReadMap>,
+}
+
+#[derive(Default)]
+struct HeadReadMap {
+    entries: HashMap<String, (BranchObservation, Instant)>,
+    generation: u64,
 }
 
 impl HeadReadCache {
     fn get(&self, path: &str, ttl: Duration) -> Option<BranchObservation> {
         let map = self.map.lock().unwrap();
-        map.get(path)
+        map.entries
+            .get(path)
             .filter(|(_, at)| at.elapsed() < ttl)
             .map(|(obs, _)| obs.clone())
     }
 
-    fn put(&self, path: &str, obs: BranchObservation, ttl: Duration) {
+    /// The generation a read must quote to [`Self::put`]; take it before the read.
+    fn generation(&self) -> u64 {
+        self.map.lock().unwrap().generation
+    }
+
+    fn put(&self, path: &str, obs: BranchObservation, ttl: Duration, read_generation: u64) {
         let mut map = self.map.lock().unwrap();
-        if map.len() >= HEAD_READ_CAP {
-            map.clear();
-        } else if map.len() >= 64 {
-            // Amortised prune of expired entries, only once the map is non-tiny.
-            map.retain(|_, (_, at)| at.elapsed() < ttl);
+        if map.generation != read_generation {
+            // Invalidated while this read was in flight: the answer may predate it.
+            return;
         }
-        map.insert(path.to_string(), (obs, Instant::now()));
+        let entries = &mut map.entries;
+        if entries.len() >= HEAD_READ_CAP {
+            entries.clear();
+        } else if entries.len() >= 64 {
+            // Amortised prune of expired entries, only once the map is non-tiny.
+            entries.retain(|_, (_, at)| at.elapsed() < ttl);
+        }
+        entries.insert(path.to_string(), (obs, Instant::now()));
     }
 
     pub(crate) fn clear(&self) {
-        self.map.lock().unwrap().clear();
+        let mut map = self.map.lock().unwrap();
+        map.entries.clear();
+        map.generation = map.generation.wrapping_add(1);
     }
 }
 
@@ -245,11 +268,12 @@ fn observe_rows_cheap_in(
             } else if let Some(hit) = memo.get(&row.worktree, ttl) {
                 hit
             } else {
+                let generation = memo.generation();
                 let obs = read_local(&loc)
                     .ok()
                     .map(|branch| from_branch_name(&branch))
                     .unwrap_or(BranchObservation::Unavailable);
-                memo.put(&row.worktree, obs.clone(), ttl);
+                memo.put(&row.worktree, obs.clone(), ttl, generation);
                 obs
             };
             (row.worktree.clone(), observed)
@@ -585,6 +609,33 @@ mod tests {
         memo.clear();
         observe_rows_cheap_in(&memo, ttl, &rows, |_| None, &*gix, read);
         assert_eq!(reads.get(), 3);
+    }
+
+    #[test]
+    fn head_read_racing_an_invalidation_is_not_memoised() {
+        use std::cell::Cell;
+        let memo = HeadReadCache::default();
+        let gix = crate::git_handle::get();
+        let rows = [row("/not/on/disk", "registry")];
+        let reads = Cell::new(0);
+        // The ref moves (invalidation) while the first read is in flight.
+        let read = |_: &thegn_core::remote::GitLoc| {
+            reads.set(reads.get() + 1);
+            if reads.get() == 1 {
+                memo.clear();
+                return Ok("before-move".to_string());
+            }
+            Ok("after-move".to_string())
+        };
+        let ttl = Duration::from_secs(60);
+        observe_rows_cheap_in(&memo, ttl, &rows, |_| None, &*gix, read);
+        let next = observe_rows_cheap_in(&memo, ttl, &rows, |_| None, &*gix, read);
+        assert_eq!(
+            next["/not/on/disk"],
+            BranchObservation::Branch("after-move".into()),
+            "a pre-invalidation read must not survive the invalidation"
+        );
+        assert_eq!(reads.get(), 2);
     }
 
     fn provider_location() -> String {
