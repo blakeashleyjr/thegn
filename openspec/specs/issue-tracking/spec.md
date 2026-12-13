@@ -52,8 +52,8 @@ argument error on the HTTP and gRPC control surfaces.
 
 Linear issue reads SHALL map blocking relations to the shared `blocked_by`
 field. A Linear issue that is blocked by another issue SHALL include the
-blocker's `linear:<identifier>` ID in both list and detail results. Relations
-of other types SHALL NOT appear as blockers. The provider SHALL follow
+blocker's `linear:<identifier>` ID in list, detail and update results.
+Relations of other types SHALL NOT appear as blockers. The provider SHALL follow
 relation cursors and SHALL fail a read when it cannot establish that the
 blocker connection is complete.
 
@@ -74,3 +74,31 @@ blocker connection is complete.
   page cannot be read
 - **THEN** the provider returns an error instead of presenting the issue as
   unblocked
+
+#### Scenario: An update result keeps the issue's blockers
+
+- **WHEN** a Linear issue update is verified and the issue has a `blocks`
+  relation
+- **THEN** the returned issue includes that blocker in `blocked_by`
+- **AND** when the blocker read-back fails after the write, the provider
+  reports a partial update with every requested field applied
+
+### Requirement: Linear issue connections and workflow states are read completely
+
+Linear issue reads SHALL follow attachment cursors so `integration_urls`
+includes links past the first attachment page, and SHALL fail a read when
+attachment pagination metadata is missing or a follow-up page cannot be read.
+A status update SHALL request the issue's team workflow states at Linear's page
+maximum and SHALL fail with a clear error, without writing, when Linear reports
+more states than one page holds or omits the pagination metadata.
+
+#### Scenario: A PR link appears on a later attachment page
+
+- **WHEN** a Linear issue has more attachments than the first page holds
+- **THEN** the issue's `integration_urls` include the links from every page
+
+#### Scenario: The team workflow-state catalog is incomplete
+
+- **WHEN** Linear reports another page of the issue's team workflow states
+- **THEN** the status update fails before the write instead of choosing a
+  state from the partial catalog
