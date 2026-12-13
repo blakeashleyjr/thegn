@@ -257,15 +257,22 @@ fn latest_version<S: ReleaseSource>(
                 &Cache {
                     checked_at: now,
                     latest: previous.clone(),
+                    // The release list is shared by both channels: a fetch
+                    // that found nothing for this channel still carries the
+                    // other channel's answer, which must survive the TTL.
                     stable_latest: if result.check == CheckResult::NoReleaseFound {
-                        None
+                        result.stable_latest
                     } else {
-                        cached.as_ref().and_then(|c| c.stable_latest.clone())
+                        result
+                            .stable_latest
+                            .or_else(|| cached.as_ref().and_then(|c| c.stable_latest.clone()))
                     },
                     prerelease_latest: if result.check == CheckResult::NoReleaseFound {
-                        None
+                        result.prerelease_latest
                     } else {
-                        cached.as_ref().and_then(|c| c.prerelease_latest.clone())
+                        result
+                            .prerelease_latest
+                            .or_else(|| cached.as_ref().and_then(|c| c.prerelease_latest.clone()))
                     },
                     etag: result.etag,
                     include_prereleases,
@@ -402,7 +409,14 @@ fn selection(cache: &Cache, include_prereleases: bool) -> Option<String> {
             .clone()
             .or_else(|| cache.latest.clone())
     } else {
-        cache.stable_latest.clone().or_else(|| cache.latest.clone())
+        // `latest` records whichever channel last wrote the cache; a stable
+        // build may only fall back to it when it names a stable release.
+        cache.stable_latest.clone().or_else(|| {
+            cache
+                .latest
+                .clone()
+                .filter(|latest| parse_version(latest).is_some_and(|v| v.3 == u64::MAX))
+        })
     }
 }
 
@@ -568,6 +582,71 @@ mod tests {
                 check: CheckResult::ReleaseFound,
             })
         }
+    }
+
+    struct Fixed(AtomicUsize, ReleaseResult);
+    impl ReleaseSource for Fixed {
+        fn latest(
+            &self,
+            _etag: Option<&str>,
+            _include_prereleases: bool,
+        ) -> Result<ReleaseResult, ()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ReleaseResult {
+                latest: self.1.latest.clone(),
+                stable_latest: self.1.stable_latest.clone(),
+                prerelease_latest: self.1.prerelease_latest.clone(),
+                etag: self.1.etag.clone(),
+                check: self.1.check,
+            })
+        }
+    }
+
+    #[test]
+    fn stable_build_never_selects_a_prerelease_cached_by_a_prerelease_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.json");
+        write_cache(
+            &path,
+            &Cache {
+                checked_at: 100,
+                latest: Some("0.3.0-rc.1".into()),
+                stable_latest: None,
+                prerelease_latest: Some("0.3.0-rc.1".into()),
+                etag: None,
+                include_prereleases: true,
+                last_check: Some(CheckResult::ReleaseFound),
+            },
+        );
+        let source = Fake(AtomicUsize::new(0), Ok("9.9.9".into()));
+        assert_eq!(latest_version(&source, &path, 101, false), None);
+        assert_eq!(source.0.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            latest_version(&source, &path, 101, true).as_deref(),
+            Some("0.3.0-rc.1")
+        );
+    }
+
+    #[test]
+    fn stable_no_release_result_keeps_the_prerelease_selection_for_the_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.json");
+        let source = Fixed(
+            AtomicUsize::new(0),
+            ReleaseResult {
+                latest: None,
+                stable_latest: None,
+                prerelease_latest: Some("0.3.0-rc.1".into()),
+                etag: None,
+                check: CheckResult::NoReleaseFound,
+            },
+        );
+        assert_eq!(latest_version(&source, &path, 100, false), None);
+        assert_eq!(
+            latest_version(&source, &path, 101, true).as_deref(),
+            Some("0.3.0-rc.1")
+        );
+        assert_eq!(source.0.load(Ordering::SeqCst), 1);
     }
 
     #[test]
