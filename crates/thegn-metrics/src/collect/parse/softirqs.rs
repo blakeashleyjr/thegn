@@ -17,7 +17,7 @@ pub const TYPES: [&[u8]; 10] = [
 pub struct SoftirqTable {
     pub cpu_count: usize,
     pub cpu_ids: [u16; MAX_CPUS],
-    pub counts: [[u32; MAX_CPUS]; 10],
+    pub counts: [[u64; MAX_CPUS]; 10],
 }
 impl Default for SoftirqTable {
     fn default() -> Self {
@@ -58,7 +58,7 @@ pub fn parse(bytes: &[u8], out: &mut SoftirqTable) -> bool {
         };
         let mut count = 0;
         for value in fields(&line[colon + 1..]) {
-            let Some(value) = parse_u64(value).and_then(|v| u32::try_from(v).ok()) else {
+            let Some(value) = parse_u64(value) else {
                 return false;
             };
             if count >= out.cpu_count || count >= MAX_CPUS {
@@ -101,5 +101,13 @@ mod tests {
         assert_eq!(table.counts[1][0], 15_461_207);
         assert_eq!(table.counts[3][23], 895_249);
         assert!(!parse(b" CPU0 CPU1\n TIMER: 1\n", &mut table));
+    }
+
+    #[test]
+    fn accepts_counts_above_u32() {
+        let mut table = SoftirqTable::default();
+        assert!(parse(b" CPU0 CPU1\nTIMER: 4294967296 2\n", &mut table));
+        assert_eq!(table.counts[1][0], 4_294_967_296);
+        assert_eq!(table.counts[1][1], 2);
     }
 }
