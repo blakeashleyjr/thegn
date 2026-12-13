@@ -154,45 +154,43 @@ fn is_under_ssh_agent_dir(path: &Path) -> bool {
 /// (symlinks are not followed). The walk stops after `SOCKET_WALK_DEPTH`
 /// levels or `SOCKET_WALK_ENTRIES` entries; well-known socket trees are
 /// refused by `reaches_host_services` regardless of the bound.
+#[cfg(unix)]
 fn contains_socket(root: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileTypeExt;
-        let mut budget = SOCKET_WALK_ENTRIES;
-        let mut stack = vec![(root.to_path_buf(), 0usize)];
-        while let Some((dir, depth)) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+    use std::os::unix::fs::FileTypeExt;
+    /// Directory levels the walk descends into a mount.
+    const SOCKET_WALK_DEPTH: usize = 4;
+    /// Directory entries the walk inspects before giving up.
+    const SOCKET_WALK_ENTRIES: usize = 10_000;
+    let mut budget = SOCKET_WALK_ENTRIES;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if budget == 0 {
+                return false;
+            }
+            budget -= 1;
+            let Ok(kind) = entry.file_type() else {
                 continue;
             };
-            for entry in entries.flatten() {
-                if budget == 0 {
-                    return false;
-                }
-                budget -= 1;
-                let Ok(kind) = entry.file_type() else {
-                    continue;
-                };
-                if kind.is_socket() {
-                    return true;
-                }
-                if kind.is_dir() && depth + 1 < SOCKET_WALK_DEPTH {
-                    stack.push((entry.path(), depth + 1));
-                }
+            if kind.is_socket() {
+                return true;
+            }
+            if kind.is_dir() && depth + 1 < SOCKET_WALK_DEPTH {
+                stack.push((entry.path(), depth + 1));
             }
         }
-        false
     }
-    #[cfg(not(unix))]
-    {
-        let _ = root;
-        false
-    }
+    false
 }
 
-/// Directory levels `contains_socket` descends into a mount.
-const SOCKET_WALK_DEPTH: usize = 4;
-/// Directory entries `contains_socket` inspects before giving up.
-const SOCKET_WALK_ENTRIES: usize = 10_000;
+/// No unix sockets to find off unix.
+#[cfg(not(unix))]
+fn contains_socket(_root: &Path) -> bool {
+    false
+}
 
 /// Why `spec` cannot carry the sealed gate, or `None`. Bwrap receives the
 /// gate's re-rooted mounts and worktree at launch. OCI mounts are fixed when
