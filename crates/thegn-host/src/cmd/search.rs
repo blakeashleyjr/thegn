@@ -124,8 +124,12 @@ fn run_textual(
     if !args.apply {
         // Dry run: print the plan with before/after previews.
         print_plan_textual(&matches, tpl, mode, truncated);
+        if truncated {
+            outln!("{}", truncation_hint(max));
+        }
         return Ok(());
     }
+    refuse_truncated_apply(truncated, max)?;
 
     let files: Vec<(String, FileEdits)> = by_file
         .into_iter()
@@ -170,10 +174,7 @@ fn run_structural(
             .search(root, &spec)
             .map_err(|e| anyhow::anyhow!(e.to_string()))?
     };
-    let matches: Vec<_> = matches
-        .into_iter()
-        .take(if max == 0 { usize::MAX } else { max })
-        .collect();
+    let (matches, truncated) = cap_matches(matches, max);
 
     let Some(_tpl) = &args.replace else {
         // Query mode.
@@ -183,10 +184,21 @@ fn run_structural(
             for m in &matches {
                 outln!("{}:{}: {}", m.path, m.line, m.text.replace('\n', "⏎"));
             }
-            outln!("{} match(es)", matches.len());
+            outln!(
+                "{} match(es){}",
+                matches.len(),
+                if truncated { " (truncated)" } else { "" }
+            );
+            if truncated {
+                outln!("{}", truncation_hint(max));
+            }
         }
         return Ok(());
     };
+
+    if args.apply {
+        refuse_truncated_apply(truncated, max)?;
+    }
 
     // Replace: fold ast-grep's computed replacements into SpanEdits via the file
     // content (snapshot for drift), grouped by file.
@@ -214,9 +226,13 @@ fn run_structural(
             }
         }
         outln!(
-            "{} rewrite(s) planned (dry run — pass --apply to write)",
-            matches.iter().filter(|m| m.replacement.is_some()).count()
+            "{} rewrite(s) planned{} (dry run — pass --apply to write)",
+            matches.iter().filter(|m| m.replacement.is_some()).count(),
+            if truncated { " (truncated)" } else { "" }
         );
+        if truncated {
+            outln!("{}", truncation_hint(max));
+        }
         return Ok(());
     }
 
@@ -230,6 +246,36 @@ fn run_structural(
         if let Some(err) = &f.error {
             outln!("  ! {}: {err}", f.path);
         }
+    }
+    Ok(())
+}
+
+// ── Truncation ──────────────────────────────────────────────────────────────
+
+/// Keep the first `max` matches (`0` = unlimited) and say whether any were cut.
+fn cap_matches<T>(mut matches: Vec<T>, max: usize) -> (Vec<T>, bool) {
+    let truncated = max != 0 && matches.len() > max;
+    if truncated {
+        matches.truncate(max);
+    }
+    (matches, truncated)
+}
+
+fn truncation_hint(max: usize) -> String {
+    format!(
+        "note: results capped at {max} (`--max` / `[search] max_results`); pass `--max 0` to see every match"
+    )
+}
+
+/// `--apply` on a capped result would rewrite only the first `max` matches and
+/// silently leave the rest, so it is refused rather than half-applied.
+fn refuse_truncated_apply(truncated: bool, max: usize) -> anyhow::Result<()> {
+    if truncated {
+        bail!(
+            "refusing to --apply: more than {max} match(es) and the result was capped at {max} \
+             (`--max` / `[search] max_results`), so only part of them would be replaced; \
+             re-run with `--max 0` (or a larger `--max`) to replace every match"
+        );
     }
     Ok(())
 }
@@ -298,4 +344,64 @@ fn print_plan_textual(
         files.len(),
         if truncated { " (truncated)" } else { "" }
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(pattern: &str, replace: &str, apply: bool, max: usize) -> Args {
+        Args {
+            pattern: pattern.into(),
+            regex: false,
+            case: true,
+            word: false,
+            glob: Vec::new(),
+            exclude: Vec::new(),
+            hidden: false,
+            no_ignore: true,
+            structural: false,
+            lang: String::new(),
+            replace: Some(replace.into()),
+            apply,
+            json: false,
+            max: Some(max),
+            path: None,
+        }
+    }
+
+    fn filter() -> WalkFilter {
+        WalkFilter {
+            include_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            respect_gitignore: false,
+            include_hidden: false,
+        }
+    }
+
+    #[test]
+    fn cap_matches_reports_truncation_only_when_something_was_cut() {
+        assert_eq!(cap_matches(vec![1, 2, 3], 2), (vec![1, 2], true));
+        assert_eq!(cap_matches(vec![1, 2], 2), (vec![1, 2], false));
+        assert_eq!(cap_matches(vec![1, 2, 3], 0), (vec![1, 2, 3], false));
+    }
+
+    #[test]
+    fn textual_apply_refuses_a_truncated_result_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "foo\nfoo\nfoo\n").unwrap();
+        let err = run_textual(dir.path(), &args("foo", "bar", true, 1), &filter(), 1).unwrap_err();
+        assert!(err.to_string().contains("--max 0"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "foo\nfoo\nfoo\n");
+    }
+
+    #[test]
+    fn textual_apply_with_no_cap_replaces_every_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "foo\nfoo\nfoo\n").unwrap();
+        run_textual(dir.path(), &args("foo", "bar", true, 0), &filter(), 0).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "bar\nbar\nbar\n");
+    }
 }
