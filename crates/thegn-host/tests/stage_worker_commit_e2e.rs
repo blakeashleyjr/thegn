@@ -675,6 +675,16 @@ fn assert_read_only_mcp_exchange(
         "read scope omitted worktrees_list"
     );
     assert!(
+        listed.iter().any(|tool| tool["name"] == "semantic.map"),
+        "read scope omitted semantic.map"
+    );
+    assert!(
+        listed
+            .iter()
+            .any(|tool| tool["name"] == "semantic.blast_radius"),
+        "read scope omitted semantic.blast_radius"
+    );
+    assert!(
         !listed.iter().any(|tool| tool["name"] == "sessions_kill"),
         "read scope listed a write tool"
     );
@@ -692,9 +702,63 @@ fn assert_read_only_mcp_exchange(
         "MCP omitted the seeded worktree: {inventory}"
     );
     assert_eq!(response(4)["error"]["code"], -32001);
-    assert!(response(4)["error"]["message"]
-        .as_str()
-        .is_some_and(|message| message.contains("scope `write`")));
+    assert!(
+        response(4)["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("scope `write`"))
+    );
+}
+
+fn mcp_tool_payload(responses: &[serde_json::Value], id: u64) -> serde_json::Value {
+    let response = responses
+        .iter()
+        .find(|value| value["id"] == id)
+        .unwrap_or_else(|| panic!("missing MCP response {id}: {responses:?}"));
+    serde_json::from_str(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("MCP tool {id} returned no text: {response}")),
+    )
+    .unwrap_or_else(|error| panic!("MCP tool {id} returned invalid JSON: {error}"))
+}
+
+fn assert_read_only_semantic_exchange(responses: &[serde_json::Value]) {
+    let warm_map = mcp_tool_payload(responses, 5);
+    assert_eq!(warm_map["shown"], 2);
+    assert_eq!(warm_map["rows"][0]["name"], "callee");
+    assert_eq!(warm_map["rows"][0]["degree"], 1);
+    assert_eq!(warm_map["has_indexable_files"], true);
+
+    let warm_blast = mcp_tool_payload(responses, 6);
+    assert_eq!(warm_blast["available"], true);
+    assert!(warm_blast["changed"].as_array().is_some_and(|changed| {
+        changed.iter().any(|entity| {
+            entity["name"] == "callee"
+                && entity["callers"].as_array().is_some_and(|callers| {
+                    callers
+                        .iter()
+                        .any(|caller| caller["name"] == "expected_caller")
+                })
+        })
+    }));
+
+    let cold_map = mcp_tool_payload(responses, 7);
+    assert_eq!(cold_map["partial"], true, "cold fixture exceeds file cap 2");
+    assert_eq!(
+        cold_map["total"], 2,
+        "cold crawl indexes only the configured cap"
+    );
+    assert_eq!(cold_map["shown"], 1, "configured map budget is 3 lines");
+    assert_eq!(cold_map["rows"][0]["name"], "cold_alpha");
+    assert_eq!(cold_map["rows"][0]["file"], "a.rs");
+
+    let cold_blast = mcp_tool_payload(responses, 8);
+    assert_eq!(cold_blast["available"], false);
+    assert!(
+        cold_blast["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("graph unavailable"))
+    );
 }
 
 fn wait_exit_code(waited: &Captured) -> i64 {
@@ -762,7 +826,9 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
     if !required_prerequisites() {
         return;
     }
-    use thegn_core::store::WorkspaceStore;
+    use thegn_core::semantic::EntityKind;
+    use thegn_core::semantic_graph::entity_id;
+    use thegn_core::store::{SemEdgeRow, SemEntityRow, SemanticStore, WorkspaceStore};
 
     let state = IsolatedState::new();
     let captures = tempfile::tempdir().expect("private command captures");
@@ -781,8 +847,13 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
     );
     assert_git_success(&init, "git init");
     fs::write(repo.join("README"), b"fixture\n").expect("write fixture file");
+    fs::write(
+        repo.join("lib.rs"),
+        "pub fn callee() -> u8 { 1 }\npub fn expected_caller() -> u8 { callee() }\n",
+    )
+    .expect("write semantic fixture");
     let add = run_bounded(
-        thegn_core::util::git_cmd(&repo).args(["add", "README"]),
+        thegn_core::util::git_cmd(&repo).args(["add", "README", "lib.rs"]),
         captures.path(),
         "readonly-git-add",
         PROCESS_TIMEOUT,
@@ -823,13 +894,59 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
         PROCESS_TIMEOUT,
     );
     assert_git_success(&worktree_add, "git worktree add");
+    fs::write(
+        worktree.join("lib.rs"),
+        "pub fn callee() -> u8 { 2 }\npub fn expected_caller() -> u8 { callee() }\n",
+    )
+    .expect("edit semantic callee");
+
+    let cold_repo = captures.path().join("cold-semantic-repo");
+    fs::create_dir_all(&cold_repo).expect("create cold semantic repository");
+    let cold_init = run_bounded(
+        thegn_core::util::git_cmd(&cold_repo).args(["init", "--quiet", "--initial-branch=main"]),
+        captures.path(),
+        "readonly-semantic-cold-init",
+        PROCESS_TIMEOUT,
+    );
+    assert_git_success(&cold_init, "cold semantic git init");
+    for (name, source) in [
+        ("a.rs", "pub fn cold_alpha() {}\n"),
+        ("b.rs", "pub fn cold_beta() {}\n"),
+        ("c.rs", "pub fn cold_gamma() {}\n"),
+    ] {
+        fs::write(cold_repo.join(name), source).expect("write cold semantic source");
+    }
+    let cold_add = run_bounded(
+        thegn_core::util::git_cmd(&cold_repo).args(["add", "a.rs", "b.rs", "c.rs"]),
+        captures.path(),
+        "readonly-semantic-cold-add",
+        PROCESS_TIMEOUT,
+    );
+    assert_git_success(&cold_add, "cold semantic git add");
+    let cold_commit = run_bounded(
+        thegn_core::util::git_cmd(&cold_repo).args([
+            "-c",
+            "user.name=stage-worker-e2e",
+            "-c",
+            "user.email=stage-worker-e2e@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "cold semantic fixture",
+        ]),
+        captures.path(),
+        "readonly-semantic-cold-commit",
+        PROCESS_TIMEOUT,
+    );
+    assert_git_success(&cold_commit, "cold semantic git commit");
 
     let config_dir = state.config_home().join("thegn");
     fs::create_dir_all(&config_dir).expect("create isolated config directory");
     fs::write(
         config_dir.join("config.toml"),
         format!(
-            "worktrees_dir = {:?}\nbranch_prefix = \"tg/\"\n\n[env.saved]\nplacement = \"local\"\n",
+            "worktrees_dir = {:?}\nbranch_prefix = \"tg/\"\n\n[env.saved]\nplacement = \"local\"\n\n[semantic]\nindex_max_files = 2\nmap_budget_lines = 3\n",
             state.root().join("worktrees")
         ),
     )
@@ -849,6 +966,52 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
     .expect("seed worktree");
     db.set_worktree_env(worktree_text, "saved")
         .expect("seed saved environment selection");
+    let semantic_file = worktree.join("lib.rs").to_string_lossy().into_owned();
+    let callee_id = entity_id(
+        worktree_text,
+        &semantic_file,
+        "callee",
+        EntityKind::Function,
+    );
+    let caller_id = entity_id(
+        worktree_text,
+        &semantic_file,
+        "expected_caller",
+        EntityKind::Function,
+    );
+    db.replace_file_entities(
+        &semantic_file,
+        &[
+            SemEntityRow {
+                id: callee_id.clone(),
+                file: semantic_file.clone(),
+                name: "callee".to_string(),
+                kind: EntityKind::Function,
+                start_line: 1,
+                end_line: 1,
+                source_hash: "seeded-warm-index".to_string(),
+            },
+            SemEntityRow {
+                id: caller_id.clone(),
+                file: semantic_file.clone(),
+                name: "expected_caller".to_string(),
+                kind: EntityKind::Function,
+                start_line: 2,
+                end_line: 2,
+                source_hash: "seeded-warm-index".to_string(),
+            },
+        ],
+    )
+    .expect("seed semantic entities");
+    db.replace_edges_for_dsts(
+        std::slice::from_ref(&callee_id),
+        &[SemEdgeRow {
+            src_id: caller_id,
+            dst_id: callee_id,
+            kind: "call".to_string(),
+        }],
+    )
+    .expect("seed semantic caller edge");
     let db_path = state.state_home().join("thegn/thegn.db");
     assert!(
         fs::metadata(db_path.with_file_name("thegn.db-wal"))
@@ -930,6 +1093,30 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
             "jsonrpc": "2.0", "id": 4, "method": "tools/call",
             "params": {"name": "sessions_kill", "arguments": {"session": "fixture"}}
         }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "semantic.map", "arguments": {
+                "worktree": worktree_text, "file": "lib.rs"
+            }}
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {"name": "semantic.blast_radius", "arguments": {
+                "worktree": worktree_text
+            }}
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "semantic.map", "arguments": {
+                "worktree": cold_repo.to_string_lossy()
+            }}
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {"name": "semantic.blast_radius", "arguments": {
+                "worktree": cold_repo.to_string_lossy()
+            }}
+        }),
     ];
     let mcp_input = mcp_requests
         .iter()
@@ -957,6 +1144,7 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
         .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("MCP response JSON"))
         .collect::<Vec<_>>();
     assert_read_only_mcp_exchange(&responses, worktree_text, "db-cache");
+    assert_read_only_semantic_exchange(&responses);
     assert_eq!(
         tree_snapshot(&state_dir),
         before,
@@ -1007,6 +1195,7 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
         .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("MCP response JSON"))
         .collect::<Vec<_>>();
     assert_read_only_mcp_exchange(&daemon_responses, worktree_text, "daemon");
+    assert_read_only_semantic_exchange(&daemon_responses);
     drop(daemon);
     drop(db);
 
