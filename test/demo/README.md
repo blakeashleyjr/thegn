@@ -109,5 +109,46 @@ row is `zoom<TAB>factor<TAB>pan-x<TAB>pan-y`. Use `--font-file` when the
 capture must use a specific installed font. `--dry-run` prints the exact
 external commands without requiring either binary.
 
-This slice intentionally keeps camera movement global to the clip. Timed zoom
-cuts, narration/audio mixing, and VHS import remain follow-ups.
+This recipe keeps camera movement global to the clip; the hero renderer below
+adds timed, eased camera moves. Narration/audio mixing and VHS import remain
+follow-ups.
+
+## Hero clip
+
+The 15-20 s hero clip shows the core loop in six beats: open a repo, a
+worktree as a tab, split panes, launch a sandboxed agent, review its diff, and
+merge through the local queue. Three checked-in files drive it:
+
+- `hero-capture.sh` is the clean-room capture driver. It clones a popular OSS
+  repository at a pinned tag (`--repo`, `--rev`; default ripgrep 14.1.1) into a
+  throwaway HOME with private XDG, git, runtime and muse directories, a neutral
+  `$ ` prompt, and no tokens or SSH agent in the environment. A scripted,
+  offline `demo-agent` makes and commits one documentation edit so the
+  review and merge beats have a real diff. `--sandbox-backend NAME` pins the
+  sandbox backend; otherwise thegn's default applies.
+- `hero-steps.tsv` is the shot list. It uses the same step kinds as
+  `steps.tsv`; its `cleanup` step saves the cast before it closes the session.
+- `hero-timeline.tsv` is the overlay timeline in output seconds: one `length`
+  row, one `caption` per beat, `key` press overlays, eased `camera` zoom/pan
+  keyframes, `highlight` boxes and `cursor` emphasis halos. Coordinates are
+  fractions of the frame.
+
+Capture, then render:
+
+```sh
+just demo-hero --out ./hero-out
+just demo-hero-render --input hero-out/trace/output.cast --out-dir hero-out
+```
+
+The renderer writes `thegn-hero.mp4`, `thegn-hero.webm` and a 960-pixel-wide
+`thegn-hero.gif`, then checks each with `ffprobe` for the 15-20 s length and the
+requested size. A take runs longer than the clip: use `--start` and `--speed`
+(passed to `agg`) to fit the take to the timeline, and adjust the camera,
+highlight and cursor rows to the UI positions in that take. `--dry-run` prints
+the `agg` and `ffmpeg` commands. Review every exported frame for personal data
+before publishing.
+
+`just demo-script-check` runs `hero.py --selftest`: it validates both files,
+and runs the capture driver against stub `muse` and `thegn` binaries to check
+the muse call order (open, steps, trace, close) and that the clean room is
+removed afterwards.

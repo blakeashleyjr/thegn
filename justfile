@@ -1389,11 +1389,20 @@ demo-script *args:
 demo-postprocess *args:
     python3 test/demo/postprocess.py {{args}}
 
+# Opt-in: capture the hero clip in a clean room (muse, git, network for the OSS clone; see test/demo/README.md).
+demo-hero *args:
+    bash test/demo/hero-capture.sh {{args}}
+
+# Render a hero capture to captioned MP4 + WebM + GIF (ffmpeg/ffprobe; agg for .cast input).
+demo-hero-render *args:
+    python3 test/demo/hero.py {{args}}
+
 # Hermetic: validate the demo steps file and driver WITHOUT launching thegn or muse.
 demo-script-check:
     python3 -B test/demo/check_demo.py --selftest
     python3 -B test/demo/check_demo.py
     python3 -B test/demo/postprocess.py --selftest
+    python3 -B test/demo/hero.py --selftest
 
 # Hermetic: validate the checked-in launch stills and social preview.
 demo-media-check:

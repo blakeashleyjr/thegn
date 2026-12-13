@@ -1,0 +1,50 @@
+# kind<TAB>arg<TAB>note (wait note is timeout milliseconds)
+# Hero shot list: open repo -> worktree tab -> split panes -> sandboxed agent -> review diff -> merge.
+# Beat 1: open a repository (thegn starts in the cloned OSS repo).
+wait	NORMAL	20000
+pause	1200	-
+snap	hero-01-open-repo	-
+# Beat 2: a worktree is a tab.
+key	alt+w	-
+pause	900	-
+manual	Choose the plain shell entry in the picker and name the worktree 'hero-tabs' if asked	-
+pause	1200	-
+snap	hero-02-worktree-tab	-
+# Beat 3: split panes.
+key	alt+p	-
+pause	900	-
+key	alt+n	-
+pause	900	-
+text	cargo metadata --no-deps --format-version 1 | head -c 120	-
+pause	1200	-
+snap	hero-03-split-panes	-
+# Beat 4: launch the sandboxed agent in its own worktree.
+key	alt+w	-
+pause	900	-
+manual	Choose the demo-agent entry with the sandbox option and name the worktree 'hero-agent' if asked	-
+wait	ready for review	20000
+pause	1200	-
+snap	hero-04-sandboxed-agent	-
+# Beat 5: review the agent's diff.
+key	alt+/	-
+pause	2200	-
+snap	hero-05-review-diff	-
+key	escape	-
+pause	600	-
+# Beat 6: merge through the local queue.
+key	ctrl+space	-
+pause	600	-
+key	m	-
+pause	120	-
+key	e	-
+pause	120	-
+key	r	-
+pause	120	-
+key	g	-
+pause	120	-
+key	e	-
+pause	900	-
+manual	Pick the merge-queue add action for hero-agent and confirm; the queue lands it on main with gate_command = "true"	-
+pause	2500	-
+snap	hero-06-merge	-
+cleanup	-	-
