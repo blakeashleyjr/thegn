@@ -29,6 +29,8 @@ pub(crate) enum ExecFailure {
     Status(Option<i32>),
     /// Output arrived but did not have the expected shape.
     Malformed,
+    /// The runner could not supervise or reap the helper process.
+    ReapFailed,
     /// The probe thread panicked.
     Panicked,
 }
@@ -42,7 +44,8 @@ impl std::fmt::Display for ExecFailure {
             Self::OutputTooLarge => write!(f, "output too large"),
             Self::Status(Some(c)) => write!(f, "exit status {c}"),
             Self::Status(None) => write!(f, "exit by signal"),
-            Self::Malformed => write!(f, "reap failed"),
+            Self::Malformed => write!(f, "malformed output"),
+            Self::ReapFailed => write!(f, "reap failed"),
             Self::Panicked => write!(f, "panicked"),
         }
     }
@@ -79,13 +82,13 @@ fn classify(run: Run) -> Result<Vec<u8>, ExecFailure> {
         End::TimedOut => Err(ExecFailure::Timeout),
         // The GPU runner never sets its cancellation flag.
         End::Cancelled => Err(ExecFailure::Timeout),
-        End::Supervise(_) => Err(ExecFailure::Malformed),
+        End::Supervise(_) => Err(ExecFailure::ReapFailed),
         End::LeaderExited if !stdout_eof => Err(ExecFailure::Timeout),
         End::LeaderExited => match run.leader {
             Leader::Reaped(status) if status.success() => Ok(run.stdout.bytes),
             Leader::Reaped(status) => Err(ExecFailure::Status(status.code())),
             Leader::ReapFailed(_) | Leader::Detached | Leader::NotSpawned => {
-                Err(ExecFailure::Malformed)
+                Err(ExecFailure::ReapFailed)
             }
         },
     }
@@ -162,24 +165,31 @@ mod tests {
     }
 
     #[test]
-    fn classify_unreapable_leader_is_malformed() {
+    fn classify_unreapable_leader_is_reap_failed() {
         for leader in [
             Leader::Detached,
+            Leader::NotSpawned,
             Leader::ReapFailed(io::Error::other("wait failed")),
         ] {
             let run = synthetic_run(End::LeaderExited, leader, stdout(b"", true));
-            assert_eq!(classify(run), Err(ExecFailure::Malformed));
+            assert_eq!(classify(run), Err(ExecFailure::ReapFailed));
         }
     }
 
     #[test]
-    fn classify_supervise_error_is_malformed() {
+    fn classify_supervise_error_is_reap_failed() {
         let run = synthetic_run(
             End::Supervise(io::Error::other("waitid failed")),
             Leader::Detached,
             stdout(b"", false),
         );
-        assert_eq!(classify(run), Err(ExecFailure::Malformed));
+        assert_eq!(classify(run), Err(ExecFailure::ReapFailed));
+    }
+
+    #[test]
+    fn malformed_and_reap_failed_display_their_own_cause() {
+        assert_eq!(ExecFailure::Malformed.to_string(), "malformed output");
+        assert_eq!(ExecFailure::ReapFailed.to_string(), "reap failed");
     }
 
     #[test]

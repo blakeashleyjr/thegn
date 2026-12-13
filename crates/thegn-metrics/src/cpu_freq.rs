@@ -32,47 +32,102 @@ pub(crate) fn cpu_refresh_kind() -> CpuRefreshKind {
 /// A slow-tier CPU frequency reader.
 pub(crate) struct CpuFreqProbe {
     #[cfg(target_os = "linux")]
+    root: std::path::PathBuf,
+    #[cfg(target_os = "linux")]
     files: Vec<std::fs::File>,
     #[cfg(target_os = "linux")]
     buffer: [u8; 64],
+    /// `<root>/online`, held so a hotplugged CPU triggers rediscovery.
+    #[cfg(target_os = "linux")]
+    online: Option<std::fs::File>,
+    #[cfg(target_os = "linux")]
+    online_raw: Vec<u8>,
+}
+
+/// Open each CPU's preferred frequency file, in CPU index order.
+#[cfg(target_os = "linux")]
+fn open_frequency_files(root: &Path) -> Vec<std::fs::File> {
+    let mut cpus = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let suffix = name.strip_prefix("cpu")?;
+            if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let index = suffix.parse::<u32>().ok()?;
+            let path = entry.path().join("cpufreq");
+            let file = std::fs::File::open(path.join("cpuinfo_avg_freq"))
+                .or_else(|_| std::fs::File::open(path.join("scaling_cur_freq")))
+                .ok()?;
+            Some((index, file))
+        })
+        .collect::<Vec<_>>();
+    cpus.sort_by_key(|(index, _)| *index);
+    cpus.into_iter().map(|(_, file)| file).collect()
+}
+
+/// Read the whole online cpulist from a held descriptor.
+#[cfg(target_os = "linux")]
+fn read_online(file: &std::fs::File) -> Option<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+
+    let mut raw = Vec::new();
+    let mut chunk = [0_u8; 256];
+    loop {
+        let count = file.read_at(&mut chunk, raw.len() as u64).ok()?;
+        if count == 0 {
+            return Some(raw);
+        }
+        raw.extend_from_slice(&chunk[..count]);
+        if raw.len() > 64 * 1024 {
+            return None;
+        }
+    }
 }
 
 impl CpuFreqProbe {
-    /// Discover each CPU's preferred frequency file once, in CPU index order.
+    /// Discover each CPU's preferred frequency file, in CPU index order. The
+    /// set is rediscovered whenever `<root>/online` changes (CPU hotplug).
     pub(crate) fn discover(
         #[cfg(target_os = "linux")] root: &Path,
         #[cfg(not(target_os = "linux"))] _root: &Path,
     ) -> Self {
         #[cfg(target_os = "linux")]
         {
-            let mut cpus = std::fs::read_dir(root)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|entry| {
-                    let name = entry.file_name();
-                    let name = name.to_str()?;
-                    let suffix = name.strip_prefix("cpu")?;
-                    if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
-                        return None;
-                    }
-                    let index = suffix.parse::<u32>().ok()?;
-                    let path = entry.path().join("cpufreq");
-                    let file = std::fs::File::open(path.join("cpuinfo_avg_freq"))
-                        .or_else(|_| std::fs::File::open(path.join("scaling_cur_freq")))
-                        .ok()?;
-                    Some((index, file))
-                })
-                .collect::<Vec<_>>();
-            cpus.sort_by_key(|(index, _)| *index);
-            Self {
-                files: cpus.into_iter().map(|(_, file)| file).collect(),
+            // Without an online list (non-hotplug kernels, fixtures) the file
+            // set stays as discovered.
+            let mut probe = Self {
+                root: root.to_path_buf(),
+                files: open_frequency_files(root),
                 buffer: [0; 64],
+                online: std::fs::File::open(root.join("online")).ok(),
+                online_raw: Vec::new(),
+            };
+            if let Some(raw) = probe.online.as_ref().and_then(read_online) {
+                probe.online_raw = raw;
             }
+            probe
         }
         #[cfg(not(target_os = "linux"))]
         {
             Self {}
+        }
+    }
+
+    /// Reopen the per-CPU files when the online CPU set changed since the
+    /// last discovery, so CPUs onlined after construction join the mean.
+    #[cfg(target_os = "linux")]
+    fn refresh_online(&mut self) {
+        let Some(raw) = self.online.as_ref().and_then(read_online) else {
+            return;
+        };
+        if raw != self.online_raw {
+            self.online_raw = raw;
+            self.files = open_frequency_files(&self.root);
         }
     }
 
@@ -87,6 +142,7 @@ impl CpuFreqProbe {
         {
             use std::os::unix::fs::FileExt;
 
+            self.refresh_online();
             let mut readings = Vec::with_capacity(self.files.len());
             for file in &self.files {
                 self.buffer.fill(0);
@@ -207,6 +263,22 @@ mod tests {
             cpu(root.path(), 0, Some("2200000\n"), Some("900000\n"));
             cpu(root.path(), 1, None, Some("1800000\n"));
             assert_eq!(read(root.path()), Some(2000));
+        }
+
+        #[test]
+        fn cpu_onlined_after_discovery_joins_the_mean() {
+            let root = tempdir().unwrap();
+            fs::write(root.path().join("online"), "0\n").unwrap();
+            cpu(root.path(), 0, Some("1000000\n"), None);
+            // cpu1 is offline: its directory exists but cpufreq is absent.
+            fs::create_dir(root.path().join("cpu1")).unwrap();
+            let mut probe = CpuFreqProbe::discover(root.path());
+            let mut sys = sysinfo::System::new().expect("initialize frequency test system");
+            assert_eq!(probe.read_mhz(&mut sys), Some(1000));
+
+            cpu(root.path(), 1, Some("3000000\n"), None);
+            fs::write(root.path().join("online"), "0-1\n").unwrap();
+            assert_eq!(probe.read_mhz(&mut sys), Some(2000));
         }
 
         #[test]
