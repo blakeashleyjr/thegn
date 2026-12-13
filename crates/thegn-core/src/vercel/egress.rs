@@ -78,8 +78,22 @@ pub(crate) fn expand_entry(raw: &str) -> Result<Vec<String>, AdmitError> {
     }
     let name = pattern.name.as_str();
     Ok(match pattern.kind {
-        PatternKind::Subtree => vec![name.to_string(), format!("*.{name}")],
-        PatternKind::Subdomains => vec![format!("*.{name}")],
+        PatternKind::Subtree => {
+            let mut expanded = vec![name.to_string()];
+            let wildcard = format!("*.{name}");
+            if wildcard.len() <= 253 {
+                expanded.push(wildcard);
+            }
+            expanded
+        }
+        PatternKind::Subdomains => {
+            let wildcard = format!("*.{name}");
+            if wildcard.len() <= 253 {
+                vec![wildcard]
+            } else {
+                Vec::new()
+            }
+        }
         PatternKind::Exact | PatternKind::Any => vec![name.to_string()],
     })
 }

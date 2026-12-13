@@ -22,12 +22,12 @@ doctor, fleet or any read.
 
 #### Scenario: Allowed domains are host patterns
 
-- **WHEN** the env's `[sandbox] network_allow` holds `x.com`, `=y.com`, `*.z.com`, `w.com:443` or `*`
+- **WHEN** `[env.<name>.sandbox] network_allow` (falling back to `[sandbox] network_allow`) holds `x.com`, `=y.com`, `*.z.com`, `w.com:443` or `*`
 - **THEN** the narrowed list carries `x.com` and `*.x.com`, `y.com` and `*.z.com`, and drops the port-suffixed and catch-all entries
 
 #### Scenario: Egress narrowing fails
 
-- **WHEN** the egress policy cannot be applied
+- **WHEN** the egress policy cannot be applied, including when an explicit block is covered by a widened allow pattern
 - **THEN** nothing is uploaded
 
 #### Scenario: Not a tmpfs

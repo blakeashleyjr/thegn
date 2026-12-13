@@ -9589,6 +9589,22 @@ mod tests {
     }
 
     #[test]
+    fn vercel_login_egress_omits_unrepresentable_long_wildcard() {
+        let hostname = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(60),
+        );
+        assert_eq!(hostname.len(), 252);
+
+        let allow = thegn_core::vercel::creds::narrowed_egress(&[], &[hostname.clone()], false);
+        assert_eq!(allow, vec![hostname.clone()]);
+        assert!(rules_from(&allow, &[]).is_ok());
+    }
+
+    #[test]
     fn parse_policy_rules_refuses_missing_rules_and_malformed_elements() {
         for body in [
             serde_json::json!({}),

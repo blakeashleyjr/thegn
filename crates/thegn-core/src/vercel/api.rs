@@ -991,6 +991,9 @@ mod tests {
             assert!(sandbox_url(base, &scope(), "a").is_err(), "{base}");
             assert!(session_url(base, &scope(), "s", "/cmd").is_err(), "{base}");
         }
+        let backslash_without_userinfo = "https://api.vercel.com\\evil.example";
+        assert!(sandbox_url(backslash_without_userinfo, &scope(), "a").is_err());
+        assert!(session_url(backslash_without_userinfo, &scope(), "s", "/cmd").is_err());
         let b = "https://api.vercel.com";
         for t in ["/%2e%2e/sandboxes", "/a/%2E%2E/b", "/cmd%2fx"] {
             assert!(session_url(b, &scope(), "s", t).is_err(), "{t}");
