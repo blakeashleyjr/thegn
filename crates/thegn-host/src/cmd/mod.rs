@@ -187,7 +187,7 @@ pub fn resolve_worktree(arg: Option<String>) -> PathBuf {
 /// sprite's host path) is skipped in favor of the cwd's git toplevel.
 fn resolve_worktree_from(arg: Option<String>, env_wt: Option<String>, cwd: &Path) -> PathBuf {
     if let Some(arg) = arg {
-        return PathBuf::from(arg);
+        return absolute_worktree_arg(&arg, cwd);
     }
     let env_wt = env_wt.map(PathBuf::from).filter(|p| p.exists());
     let top = thegn_core::repo::toplevel(cwd);
@@ -207,6 +207,20 @@ fn resolve_worktree_from(arg: Option<String>, env_wt: Option<String>, cwd: &Path
         (None, Some(env)) => env,
         (None, None) => cwd.to_path_buf(),
     }
+}
+
+/// An explicit `--worktree` value in the form recorders key rows by: an
+/// absolute path is kept verbatim (it may name a remote host path that does not
+/// exist here); a relative one (`--worktree .`) is joined to `cwd` and
+/// canonicalized, the real path `git rev-parse --show-toplevel` reports, or
+/// left lexically joined when it does not exist (THE-3306).
+pub(crate) fn absolute_worktree_arg(arg: &str, cwd: &Path) -> PathBuf {
+    let path = PathBuf::from(arg);
+    if path.is_absolute() {
+        return path;
+    }
+    let joined = cwd.join(&path);
+    joined.canonicalize().unwrap_or(joined)
 }
 
 /// Yes/no confirmation (gum if present, else a y/N stdin prompt).
@@ -233,7 +247,7 @@ pub fn confirm(message: &str) -> bool {
 
 #[cfg(test)]
 mod resolve_worktree_tests {
-    use super::{resolve_worktree_from, serialize_terminal_json};
+    use super::{absolute_worktree_arg, resolve_worktree_from, serialize_terminal_json};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -262,6 +276,23 @@ mod resolve_worktree_tests {
             Path::new("/cwd"),
         );
         assert_eq!(got, PathBuf::from("/some/arg"));
+    }
+
+    #[test]
+    fn explicit_relative_arg_is_made_absolute_against_the_cwd() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("r");
+        git_repo(&repo);
+        let canon = repo.canonicalize().unwrap();
+        let got = resolve_worktree_from(Some(".".into()), None, &repo);
+        assert_eq!(got, canon);
+        let got = resolve_worktree_from(Some("r".into()), Some("/env".into()), t.path());
+        assert_eq!(got, canon);
+        // A relative path that does not exist is still anchored to the cwd.
+        assert_eq!(
+            absolute_worktree_arg("missing/wt", Path::new("/cwd")),
+            PathBuf::from("/cwd/missing/wt")
+        );
     }
 
     fn git_repo(dir: &Path) {

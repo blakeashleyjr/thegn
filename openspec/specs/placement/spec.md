@@ -332,6 +332,13 @@ onto already-paid hosts keeps serving.
 - **WHEN** thegn is closed for a week while a managed host lives
 - **THEN** the next accrual tick adds exactly the gap's cost, once
 
+#### Scenario: Budget CLI refuses a scope nothing charges
+
+- **WHEN** `thegn placement budget --scope zone:typo --set-limit 10` (or
+  `--kill`/`--unkill`) names a scope that is not `global`, a configured zone,
+  a configured provider, or already in the ledger
+- **THEN** the command fails without writing a cap, unless `--force` is given
+
 ### Requirement: Presets set preferences, never constraints
 
 thegn SHALL expand a named placement preset into only the preference keys

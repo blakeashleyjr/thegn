@@ -61,6 +61,10 @@ pub enum Action {
         /// Release the kill-switch.
         #[arg(long)]
         unkill: bool,
+        /// Change a scope that is neither `global`, a configured zone or
+        /// provider, nor already in the ledger (nothing would charge it).
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -72,15 +76,54 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             worktree,
             worktree_pos,
             json,
-        } => explain(worktree.or(worktree_pos), json),
+        } => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            explain(explain_filter(worktree.or(worktree_pos), &cwd), json)
+        }
         Action::Events { limit } => events(limit),
         Action::Budget {
             scope,
             set_limit,
             kill,
             unkill,
-        } => budget(cfg, &scope, set_limit, kill, unkill),
+            force,
+        } => budget(cfg, &scope, set_limit, kill, unkill, force),
     }
+}
+
+/// `placement explain`'s worktree filter in the form `placement_events` rows
+/// are keyed by, so `--worktree .` matches the recorded absolute path.
+fn explain_filter(worktree: Option<String>, cwd: &std::path::Path) -> Option<String> {
+    worktree.map(|w| {
+        super::absolute_worktree_arg(&w, cwd)
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
+/// Whether anything can charge `scope`: `global`, `zone:<configured zone>`, or
+/// `provider:<provider>` of an autoscale lane or a cloud host.
+fn budget_scope_configured(cfg: &Config, scope: &str) -> bool {
+    if scope == "global" {
+        return true;
+    }
+    if let Some(zone) = scope.strip_prefix("zone:") {
+        return cfg.zone.contains_key(zone);
+    }
+    if let Some(provider) = scope.strip_prefix("provider:") {
+        return !provider.trim().is_empty()
+            && (cfg
+                .placement
+                .autoscale
+                .managed
+                .iter()
+                .any(|t| t.provider.trim() == provider)
+                || cfg
+                    .host
+                    .values()
+                    .any(|h| h.cloud.provider.trim() == provider));
+    }
+    false
 }
 
 fn budget(
@@ -89,11 +132,23 @@ fn budget(
     set_limit: Option<f64>,
     kill: bool,
     unkill: bool,
+    force: bool,
 ) -> Result<()> {
     use thegn_core::store::ComputeLedgerStore;
     let db = Db::open()?;
     // Config-declared caps land first (the zone-CLI idiom), so `show` is live.
     thegn_core::zone::sync_compute_budget_caps(cfg, &db);
+    let mutating = set_limit.is_some() || kill || unkill;
+    if mutating
+        && !force
+        && !budget_scope_configured(cfg, scope)
+        && db.compute_budget(scope)?.is_none()
+    {
+        anyhow::bail!(
+            "unknown budget scope {scope:?}: nothing charges it (expected `global`, \
+             `zone:<configured zone>` or `provider:<configured provider>`); pass --force to set it anyway"
+        );
+    }
     if let Some(limit) = set_limit {
         let cap = (limit > 0.0).then_some(limit);
         db.set_compute_budget_limits(scope, "monthly", cap, 0)?;
@@ -361,4 +416,45 @@ fn events(limit: usize) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{budget_scope_configured, explain_filter};
+    use thegn_core::config::Config;
+
+    #[test]
+    fn explain_filter_makes_a_relative_worktree_absolute() {
+        let t = tempfile::tempdir().unwrap();
+        let canon = t.path().canonicalize().unwrap();
+        assert_eq!(
+            explain_filter(Some(".".into()), t.path()),
+            Some(canon.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            explain_filter(Some("/wt/a".into()), t.path()),
+            Some("/wt/a".into())
+        );
+        assert_eq!(explain_filter(None, t.path()), None);
+    }
+
+    #[test]
+    fn budget_scope_must_name_something_that_is_charged() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [zone.clientA]
+            [[placement.autoscale.managed]]
+            provider = "hetzner"
+            size = "cx32"
+            "#,
+        )
+        .unwrap();
+        assert!(budget_scope_configured(&cfg, "global"));
+        assert!(budget_scope_configured(&cfg, "zone:clientA"));
+        assert!(budget_scope_configured(&cfg, "provider:hetzner"));
+        assert!(!budget_scope_configured(&cfg, "zone:typo"));
+        assert!(!budget_scope_configured(&cfg, "provider:typo"));
+        assert!(!budget_scope_configured(&cfg, "provider:"));
+        assert!(!budget_scope_configured(&cfg, "globl"));
+    }
 }

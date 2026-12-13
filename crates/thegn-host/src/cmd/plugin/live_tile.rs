@@ -19,6 +19,9 @@ pub(super) struct Inbox {
     latest_view: Option<AppView>,
     rejected_views: u64,
     events: VecDeque<Incoming>,
+    /// Plugin requests awaiting a "denied" reply, queued apart from `events` so
+    /// a junk or response flood can never crowd one out (THE-3306).
+    requests: VecDeque<u64>,
     dropped: u64,
     exited: Option<Option<i32>>,
     signalled: bool,
@@ -43,7 +46,11 @@ pub(super) struct LiveTile {
     dirty: bool,
     area: Rect,
     pending: BTreeMap<u64, Pending>,
+    /// Transient note (rejected views, dropped events); cleared when a valid
+    /// view arrives so later UI diagnostics surface again.
     status_note: Option<String>,
+    /// Sticky note: the plugin exited.
+    exit_note: Option<String>,
     request_timeout: Duration,
 }
 
@@ -63,6 +70,7 @@ impl LiveTile {
             area: Rect::default(),
             pending: BTreeMap::new(),
             status_note: None,
+            exit_note: None,
             request_timeout,
         }
     }
@@ -229,6 +237,7 @@ pub(super) fn on_session_event(
         }
         let changed = inbox.latest_view.is_some()
             || !inbox.events.is_empty()
+            || !inbox.requests.is_empty()
             || inbox.rejected_views > 0
             || inbox.exited.is_some();
         let signal = changed && !inbox.signalled;
@@ -243,10 +252,17 @@ pub(super) fn on_session_event(
 }
 
 fn push_event(inbox: &mut Inbox, event: Incoming) {
-    if inbox.events.len() >= MAX_PENDING_EVENTS {
+    let queued = match &event {
+        Incoming::Request { .. } => inbox.requests.len(),
+        Incoming::Response(_) | Incoming::Junk => inbox.events.len(),
+    };
+    if queued >= MAX_PENDING_EVENTS {
         inbox.dropped = inbox.dropped.saturating_add(1);
-    } else {
-        inbox.events.push_back(event);
+        return;
+    }
+    match event {
+        Incoming::Request { id } => inbox.requests.push_back(id),
+        other => inbox.events.push_back(other),
     }
 }
 
@@ -260,12 +276,13 @@ impl AppTile for LiveTile {
     }
 
     fn pump(&mut self) -> bool {
-        let (latest_view, events, rejected, dropped, exited) = {
+        let (latest_view, events, requests, rejected, dropped, exited) = {
             let mut inbox = self.inbox.lock().unwrap_or_else(|error| error.into_inner());
             inbox.signalled = false;
             (
                 inbox.latest_view.take(),
                 std::mem::take(&mut inbox.events),
+                std::mem::take(&mut inbox.requests),
                 std::mem::take(&mut inbox.rejected_views),
                 std::mem::take(&mut inbox.dropped),
                 inbox.exited.take(),
@@ -273,25 +290,27 @@ impl AppTile for LiveTile {
         };
         let mut changed = false;
         if let Some(view) = latest_view {
-            if let Err(error) = self.ui.replace_view(view) {
-                self.ui.delivery_failed(error);
+            match self.ui.replace_view(view) {
+                Ok(()) => self.status_note = None,
+                Err(error) => self.ui.delivery_failed(error),
+            }
+            changed = true;
+        }
+        for id in requests {
+            let response = RpcResponse::err(
+                id,
+                RpcError::new(RpcErrorCode::Denied, "plugin preview grants no host calls"),
+            );
+            if let Err(error) = self.writer.respond(&response) {
+                tracing::debug!(target: "thegn::plugin::preview", %error, "denial not delivered");
             }
             changed = true;
         }
         for event in events {
             match event {
                 Incoming::Response(response) => self.handle_response(response),
-                Incoming::Request { id } => {
-                    let response = RpcResponse::err(
-                        id,
-                        RpcError::new(RpcErrorCode::Denied, "plugin preview grants no host calls"),
-                    );
-                    if let Err(error) = self.writer.respond(&response) {
-                        tracing::debug!(target: "thegn::plugin::preview", %error, "denial not delivered");
-                    }
-                    changed = true;
-                }
-                Incoming::Junk => changed = true,
+                // Requests are routed to `Inbox::requests` by `push_event`.
+                Incoming::Junk | Incoming::Request { .. } => changed = true,
             }
         }
         if rejected > 0 {
@@ -303,7 +322,7 @@ impl AppTile for LiveTile {
             changed = true;
         }
         if let Some(code) = exited {
-            self.status_note = Some(format!("plugin exited (code {code:?}); Ctrl+Q closes"));
+            self.exit_note = Some(format!("plugin exited (code {code:?}); Ctrl+Q closes"));
             changed = true;
         }
         let now = Instant::now();
@@ -361,8 +380,9 @@ impl AppTile for LiveTile {
     }
 
     fn status_line(&self) -> Option<String> {
-        self.status_note
+        self.exit_note
             .clone()
+            .or_else(|| self.status_note.clone())
             .or_else(|| {
                 self.ui
                     .view()
@@ -432,6 +452,28 @@ mod tests {
                 std::fs::write(
                     &script,
                     r#"import json, sys
+print(json.dumps({"id":7,"method":"host.call","params":{"capability":"sessions.list","params":{}}}), flush=True)
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("id") == 7:
+        denied = message.get("error", {}).get("code") == "denied"
+        app = {"state_scope":"fixture","revision":1,"status":"Synthetic","root":{"kind":"text","id":"text","title":"Fixture","text":"denied" if denied else "allowed"}}
+        print(json.dumps({"method":"update","params":{"surface":"fixture.workspace","app":app}}), flush=True)
+    if message.get("method") == "deactivate":
+        break
+"#,
+                )
+                .unwrap();
+                vec!["python3".to_string(), script.display().to_string()]
+            } else if mode == "junk-then-request" {
+                // More junk than the inbox holds, then a host call: the call must
+                // still be answered (THE-3306).
+                let script = temp.path().join("junk_then_request.py");
+                std::fs::write(
+                    &script,
+                    r#"import json, sys
+for n in range(300):
+    print("junk line %d" % n, flush=True)
 print(json.dumps({"id":7,"method":"host.call","params":{"capability":"sessions.list","params":{}}}), flush=True)
 for line in sys.stdin:
     message = json.loads(line)
@@ -753,6 +795,112 @@ raise SystemExit(3)
                 },
             }),
             InputResult::Exit
+        );
+        harness.close();
+    }
+
+    fn shows_denied(tile: &LiveTile) -> bool {
+        tile.ui.view().is_some_and(|view| {
+            matches!(&view.root, thegn_core::plugin_app::Widget::Text { text, .. } if text == "denied")
+        })
+    }
+
+    #[test]
+    fn live_tile_queue_keeps_requests_behind_a_junk_flood() {
+        let mut inbox = Inbox::default();
+        for _ in 0..300 {
+            push_event(&mut inbox, Incoming::Junk);
+        }
+        push_event(&mut inbox, Incoming::Request { id: 7 });
+        assert_eq!(inbox.events.len(), MAX_PENDING_EVENTS);
+        assert_eq!(inbox.requests, VecDeque::from([7]));
+        assert_eq!(inbox.dropped, (300 - MAX_PENDING_EVENTS) as u64);
+    }
+
+    #[test]
+    fn live_tile_answers_a_request_sent_after_a_junk_flood() {
+        if !python_available() {
+            return;
+        }
+        let mut harness = Harness::new("junk-then-request");
+        // Let the whole burst land before the first pump: 44 junk lines overflow
+        // the inbox, then the request arrives (queued, or dropped before the fix).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let inbox = harness.tile.inbox.lock().unwrap();
+            if !inbox.requests.is_empty() || inbox.dropped > (300 - MAX_PENDING_EVENTS) as u64 {
+                break;
+            }
+            drop(inbox);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !shows_denied(&harness.tile) {
+            harness.tile.pump();
+            harness
+                .updates
+                .recv_timeout(Duration::from_millis(20))
+                .unwrap_or_default();
+        }
+        assert!(
+            shows_denied(&harness.tile),
+            "the host call behind the junk flood must get its denied reply"
+        );
+        harness.close();
+    }
+
+    #[test]
+    fn live_tile_valid_view_clears_a_transient_status_note() {
+        if !python_available() {
+            return;
+        }
+        let mut harness = Harness::new("no-read");
+        let hook: ChangeHook = Arc::new(|| {});
+        let inbox = harness.tile.inbox.clone();
+        let mut invalid = view(1);
+        invalid.root = thegn_core::plugin_app::Widget::Text {
+            id: String::new(),
+            title: "Fixture".into(),
+            text: "bad".into(),
+        };
+        on_session_event(&inbox, "fixture.workspace", &hook, update_message(invalid));
+        harness.tile.pump();
+        assert!(
+            harness
+                .tile
+                .status_line()
+                .unwrap()
+                .contains("invalid plugin view(s) rejected")
+        );
+
+        on_session_event(&inbox, "fixture.workspace", &hook, update_message(view(2)));
+        harness.tile.pump();
+        harness.tile.ui.delivery_failed("later delivery failure");
+        assert!(
+            harness
+                .tile
+                .status_line()
+                .unwrap()
+                .contains("later delivery failure"),
+            "a valid view must clear the rejected-view note so later diagnostics show"
+        );
+
+        on_session_event(
+            &inbox,
+            "fixture.workspace",
+            &hook,
+            thegn_svc::plugin::SessionEvent::Exit { code: Some(3) },
+        );
+        harness.tile.pump();
+        on_session_event(&inbox, "fixture.workspace", &hook, update_message(view(3)));
+        harness.tile.pump();
+        assert!(
+            harness
+                .tile
+                .status_line()
+                .unwrap()
+                .contains("plugin exited"),
+            "the exit note stays sticky"
         );
         harness.close();
     }
