@@ -5,6 +5,21 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
 
 ## Cutting a release
 
+**The release train.** `thegn release train --bump alpha [--merge REF]...`
+runs steps 1–3 and 6 below as one command you can resume: cut, bump,
+changelog, gate, land, push, tag (then build-admission, notes, publish, verify
+and tap). It stops at the gate and prints the tree hash to gate. Run the gate
+on the build host, then `thegn release train --resume <tag> --gate-passed
+<tree>` lands `main` by fast-forward (refused if `main` or the branch moved, or
+the tree differs), pushes with `THEGN_*` removed from the environment and an
+SSH keepalive, and pushes the annotated tag (refused if the tag exists at
+another commit). `thegn release status [<tag>] [--json]` shows where a train is.
+`thegn release cut` runs only the first three stages. Admission, publish,
+verify and the Homebrew tap are not automated yet. Do them by hand as described
+below. See `docs/help/release-channels.md`.
+
+The manual steps:
+
 1. **Bump the version.** Edit `[workspace.package] version` in the root
    `Cargo.toml`, run `cargo build --workspace` to refresh `Cargo.lock`, and
    commit (`chore(release): v<version>`).

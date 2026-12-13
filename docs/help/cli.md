@@ -544,6 +544,11 @@ best effort and a warning cannot undo a confirmed move.
 - `thegn release prepare --bump <alpha|beta|rc|patch> [--from REF] [--branch B]
 [--date YYYY-MM-DD] [--lock-from PATH] [--dry-run] [--json]` bumps the version
   files without committing (see [[release-channels]]).
+- `thegn release cut --bump <alpha|beta|rc|patch> [--from REF] [--merge REF]...
+  [--notes FILE]` cuts and commits a release branch; `thegn release train
+  --bump <...> | --resume [TAG]` runs the resumable release train; `thegn
+  release status [TAG] [--json]` prints its stage and next action (see
+  [[release-channels]]).
 
 None of these check the target out, which is what makes them safe against
 a running instance. See [[merge-queue]] for the whole flow.

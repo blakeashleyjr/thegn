@@ -1,4 +1,5 @@
-//! `thegn release prepare` — the release bump as a verb.
+//! `thegn release prepare` — the release bump as a verb (the train verbs
+//! live in `release_train`).
 //!
 //! A thin shell over [`thegn_core::release_bump`]: it reads `Cargo.toml`,
 //! `Cargo.lock`, `README.md` and `CHANGELOG.md` in the current worktree, applies
@@ -65,10 +66,29 @@ pub enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Cut an integration branch, bump it and commit the release (no tag or
+    /// push).
+    ///
+    /// Creates the branch from `--from`, merges each `--merge` line, applies
+    /// the `prepare` rewrites, splices `--notes` into the new changelog
+    /// section when it is empty, and commits `chore(release): <version>`.
+    Cut(super::release_train::CutArgs),
+    /// Take a release from cut to landed, pushed and tagged as one resumable
+    /// command.
+    ///
+    /// Stages: cut, bump, changelog, gate, land, push, tag, build-admission,
+    /// notes, publish, verify, tap. Progress is recorded per release; rerun
+    /// with `--resume [TAG]` to continue at the first unfinished stage.
+    Train(super::release_train::TrainArgs),
+    /// Show a recorded release train's stage and next action.
+    Status(super::release_train::StatusArgs),
 }
 
 pub fn run(action: Action) -> Result<()> {
     match action {
+        Action::Cut(args) => super::release_train::cut(args),
+        Action::Train(args) => super::release_train::train(args),
+        Action::Status(args) => super::release_train::status(args),
         Action::Prepare {
             bump,
             from,

@@ -1142,6 +1142,67 @@ pub const CATALOG: &[Slot] = &[
         SourceKind::Reserved(Reserved::Freeform),
     ),
     slot("release prepare", "lock_from", SourceKind::Structural),
+    slot("release cut", "bump", SourceKind::Structural),
+    slot(
+        "release cut",
+        "from",
+        SourceKind::Reserved(Reserved::Branch),
+    ),
+    slot(
+        "release cut",
+        "merges",
+        SourceKind::Reserved(Reserved::Branch),
+    ),
+    slot(
+        "release cut",
+        "date",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot("release cut", "notes", SourceKind::Structural),
+    slot("release train", "bump", SourceKind::Structural),
+    slot(
+        "release train",
+        "from",
+        SourceKind::Reserved(Reserved::Branch),
+    ),
+    slot(
+        "release train",
+        "merges",
+        SourceKind::Reserved(Reserved::Branch),
+    ),
+    slot(
+        "release train",
+        "date",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot("release train", "notes", SourceKind::Structural),
+    slot(
+        "release cut",
+        "branch",
+        SourceKind::Reserved(Reserved::Branch),
+    ),
+    slot(
+        "release train",
+        "resume",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot("release train", "gate", SourceKind::Host),
+    slot(
+        "release train",
+        "gate_passed",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "release train",
+        "tag_pattern",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot("release train", "push_hooks_path", SourceKind::Structural),
+    slot(
+        "release status",
+        "tag",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
 ];
 
 /// The row for `(command_path, arg_id)`, if any.
