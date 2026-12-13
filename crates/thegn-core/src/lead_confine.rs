@@ -499,19 +499,29 @@ pub const REDACTED_CREDENTIAL: &str = "[redacted credential]";
 /// [`crate::control::parse_token`] accepts, with [`REDACTED_CREDENTIAL`].
 /// Defense in depth for a Lead-confined `sessions.snapshot`; borrowed when
 /// nothing matched.
+///
+/// The snapshot is a repaint frame, so a token soft-wrapped across rows has
+/// the encoder's SGR reset and cursor move between its halves, and a coloured
+/// token holds SGR runs (THE-3389). Terminal sequences that print nothing
+/// (CSI, OSC, CR, LF) are therefore skipped between token characters; the
+/// skipped sequences are kept after the marker so the frame's layout and
+/// styling survive.
 pub fn redact_credentials(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
-    let token_len = 5 + TOKEN_ID_HEX + 1 + TOKEN_SECRET_HEX;
     let mut out: Option<String> = None;
     let mut last = 0;
     let mut i = 0;
-    while i + token_len <= bytes.len() {
-        if credential_at(bytes, i) {
+    while i < bytes.len() {
+        if let Some((end, kept)) = credential_at(bytes, i) {
             let o = out.get_or_insert_with(|| String::with_capacity(text.len()));
-            // `i` and `last` sit on ASCII bytes, so both are char boundaries.
+            // `i`, `last`, `end` and every kept range sit on ASCII bytes, so
+            // all are char boundaries.
             o.push_str(&text[last..i]);
             o.push_str(REDACTED_CREDENTIAL);
-            i += token_len;
+            for (from, to) in kept {
+                o.push_str(&text[from..to]);
+            }
+            i = end;
             last = i;
         } else {
             i += 1;
@@ -526,17 +536,76 @@ pub fn redact_credentials(text: &str) -> Cow<'_, str> {
     }
 }
 
-fn credential_at(b: &[u8], i: usize) -> bool {
-    let lower_hex = |s: &[u8]| {
-        s.iter()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
-    };
-    let rest = &b[i..];
+/// The end of a non-printing terminal sequence starting at `i` (CR, LF, a
+/// CSI `ESC [ … final`, or an OSC `ESC ] … BEL|ESC \`), or `None`.
+fn invisible_seq_end(b: &[u8], i: usize) -> Option<usize> {
+    match b.get(i)? {
+        b'\r' | b'\n' => Some(i + 1),
+        0x1b => match b.get(i + 1)? {
+            b'[' => {
+                let mut j = i + 2;
+                while let Some(&c) = b.get(j) {
+                    match c {
+                        0x20..=0x3f => j += 1,
+                        0x40..=0x7e => return Some(j + 1),
+                        _ => return None,
+                    }
+                }
+                None
+            }
+            b']' => {
+                let mut j = i + 2;
+                while let Some(&c) = b.get(j) {
+                    match c {
+                        0x07 => return Some(j + 1),
+                        0x1b if b.get(j + 1) == Some(&b'\\') => return Some(j + 2),
+                        0x1b => return None,
+                        _ => j += 1,
+                    }
+                }
+                None
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Match a credential starting exactly at `i`, tolerating invisible terminal
+/// sequences between (never before or after) its characters. Returns the end
+/// of the match and the skipped sequences' byte ranges.
+fn credential_at(b: &[u8], i: usize) -> Option<(usize, Vec<(usize, usize)>)> {
+    let lower_hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+    let token_len = 5 + TOKEN_ID_HEX + 1 + TOKEN_SECRET_HEX;
     let id_end = 5 + TOKEN_ID_HEX;
-    (rest.starts_with(b"tgc1_") || rest.starts_with(b"tgp1_"))
-        && lower_hex(&rest[5..id_end])
-        && rest[id_end] == b'_'
-        && lower_hex(&rest[id_end + 1..id_end + 1 + TOKEN_SECRET_HEX])
+    if b.get(i) != Some(&b't') {
+        return None;
+    }
+    let mut kept = Vec::new();
+    let mut j = i;
+    for k in 0..token_len {
+        if k > 0 {
+            while let Some(end) = invisible_seq_end(b, j) {
+                kept.push((j, end));
+                j = end;
+            }
+        }
+        let c = *b.get(j)?;
+        let ok = match k {
+            0 => c == b't',
+            1 => c == b'g',
+            2 => c == b'c' || c == b'p',
+            3 => c == b'1',
+            4 => c == b'_',
+            k if k == id_end => c == b'_',
+            _ => lower_hex(c),
+        };
+        if !ok {
+            return None;
+        }
+        j += 1;
+    }
+    Some((j, kept))
 }
 
 #[cfg(test)]
@@ -805,6 +874,75 @@ mod tests {
             assert!(matches!(got, std::borrow::Cow::Borrowed(_)), "{clean}");
             assert_eq!(got, clean);
         }
+    }
+
+    /// THE-3389: a Lead snapshot is a repaint frame, not plain text. A token
+    /// soft-wrapped across rows carries the encoder's reset + cursor move
+    /// between its halves, and a coloured token carries SGR runs; both must
+    /// still be redacted, keeping the interleaved sequences so the frame's
+    /// layout survives.
+    #[test]
+    fn redact_credentials_sees_through_wraps_and_sgr() {
+        use crate::term_snapshot::{ScreenSnapshot, SnapCell, encode_ansi};
+        let id = "0123abcd";
+        let secret = "e".repeat(64);
+        let token = format!("tgc1_{id}_{secret}");
+
+        // The real encoder: `token=` at column 0 of an 80-column pane puts
+        // the 78-byte token across the row boundary.
+        let line = format!("token={token}");
+        let cols = 80u16;
+        let rows = 3u16;
+        let mut cells = vec![SnapCell::default(); cols as usize * rows as usize];
+        for (cell, ch) in cells.iter_mut().zip(line.chars()) {
+            cell.text = ch.to_string();
+        }
+        let snap = ScreenSnapshot {
+            rows,
+            cols,
+            cursor: (0, 0),
+            cursor_visible: true,
+            alt_screen: false,
+            app_cursor: false,
+            bracketed_paste: false,
+            mouse: 0,
+            sgr_mouse: false,
+            title: String::new(),
+            history_tail: String::new(),
+            cells,
+            seq: 0,
+        };
+        let frame = String::from_utf8(encode_ansi(&snap)).unwrap();
+        assert!(!frame.contains(&token), "the frame splits the token");
+        let got = redact_credentials(&frame);
+        assert!(!got.contains(&secret[..8]), "{got:?}");
+        assert!(got.contains(REDACTED_CREDENTIAL), "{got:?}");
+        // The second row's cursor move survives.
+        assert!(got.contains("\x1b[2;1H"), "{got:?}");
+
+        // Hand-built shapes: CR/LF wrap, SGR colouring, OSC title mid-token.
+        let (head, tail) = token.split_at(40);
+        for (text, keep) in [
+            (format!("x{head}\r\n{tail}y"), "\r\n"),
+            (
+                format!("x\x1b[31m{head}\x1b[0;1m{tail}\x1b[0my"),
+                "\x1b[0;1m",
+            ),
+            (format!("x{head}\x1b]0;t\x07{tail}y"), "\x1b]0;t\x07"),
+        ] {
+            let got = redact_credentials(&text);
+            assert!(!got.contains(&secret[..8]), "{text:?} -> {got:?}");
+            assert!(got.starts_with('x') && got.ends_with('y'), "{got:?}");
+            assert!(got.contains(REDACTED_CREDENTIAL), "{got:?}");
+            assert!(got.contains(keep), "{got:?}");
+        }
+
+        // A broken token stays untouched even with sequences in between.
+        let clean = format!("{head}\x1b[0m{}", &tail[1..]);
+        assert!(matches!(
+            redact_credentials(&clean),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 
     #[test]

@@ -31,17 +31,70 @@ impl ImportedLayout {
     /// Offer this import as a new-worktree template: each window's command
     /// becomes one pane of the `commands` even-split (an empty command is a
     /// plain shell), riding the existing `[[worktree_templates]]` apply path.
+    ///
+    /// The new worktree stands in for the project `root`, and template
+    /// commands are typed into a shell already in the worktree, so a window
+    /// cwd becomes a leading `cd` (THE-3389): a cwd at or under `root`, or a
+    /// relative one (tmuxinator resolves those against `root`), is entered
+    /// relative to the worktree; any other cwd is entered as written.
     pub fn to_worktree_template(&self) -> crate::config::WorktreeTemplate {
         crate::config::WorktreeTemplate {
             name: self.name.clone(),
             commands: self
                 .windows
                 .iter()
-                .map(|w| w.command.clone().unwrap_or_default())
+                .map(|w| {
+                    let command = w.command.clone().unwrap_or_default();
+                    match w.cwd.as_deref().and_then(|cwd| cd_for(&self.root, cwd)) {
+                        Some(cd) if command.trim().is_empty() => cd,
+                        Some(cd) => format!("{cd} && {command}"),
+                        None => command,
+                    }
+                })
                 .collect(),
             ..Default::default()
         }
     }
+}
+
+/// The `cd` that moves a worktree shell to window `cwd` of a project rooted at
+/// `root`, or `None` when the window runs in the root itself.
+fn cd_for(root: &str, cwd: &str) -> Option<String> {
+    let trim = |p: &str| -> String {
+        let t = p.trim().trim_end_matches('/');
+        if t.is_empty() && p.trim().starts_with('/') {
+            "/".to_string()
+        } else {
+            t.to_string()
+        }
+    };
+    let (root, cwd) = (trim(root), trim(cwd));
+    if cwd.is_empty() || cwd == "." || (!root.is_empty() && cwd == root) {
+        return None;
+    }
+    let absolute = cwd.starts_with('/') || cwd == "~" || cwd.starts_with("~/");
+    if !absolute {
+        return Some(format!("cd {}", sh_quote(cwd.trim_start_matches("./"))));
+    }
+    if !root.is_empty()
+        && let Some(rel) = cwd
+            .strip_prefix(root.as_str())
+            .and_then(|rest| rest.strip_prefix('/'))
+            .filter(|rel| !rel.is_empty())
+    {
+        return Some(format!("cd {}", sh_quote(rel)));
+    }
+    // Outside the project: as written, leaving a leading `~` to the shell.
+    Some(match cwd.strip_prefix("~/") {
+        Some(rest) => format!("cd ~/{}", sh_quote(rest)),
+        None if cwd == "~" => "cd ~".to_string(),
+        None => format!("cd {}", sh_quote(&cwd)),
+    })
+}
+
+/// POSIX single-quote `s` for a shell command line.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Parse a tmuxinator project file (YAML): `name`, `root`, and a `windows`
@@ -312,11 +365,60 @@ name = "scratch"
         let l = parse_tmuxinator(TMUXINATOR).unwrap();
         let t = l.to_worktree_template();
         assert_eq!(t.name, "widget");
-        assert_eq!(t.commands, vec!["nvim", "cargo run", ""]);
+        // THE-3389: the server window's cwd is carried (relative to the
+        // project root, which the new worktree stands in for).
+        assert_eq!(t.commands, vec!["nvim", "cd 'api' && cargo run", ""]);
         assert!(
             t.layout.is_none(),
             "imports use commands, not named layouts"
         );
+    }
+
+    /// THE-3389: every window cwd shape becomes a `cd` the worktree shell
+    /// runs before the command (or alone, for a plain shell).
+    #[test]
+    fn to_worktree_template_carries_window_cwd() {
+        let win = |cwd: Option<&str>, command: Option<&str>| ImportedWindow {
+            name: "w".into(),
+            cwd: cwd.map(Into::into),
+            command: command.map(Into::into),
+        };
+        let layout = ImportedLayout {
+            name: "p".into(),
+            root: "~/code/widget/".into(),
+            windows: vec![
+                // The project root itself: the worktree root, no `cd`.
+                win(Some("~/code/widget"), Some("make")),
+                // Under the root: relative to the worktree.
+                win(Some("~/code/widget/api/v2"), Some("cargo run")),
+                // Relative: tmuxinator resolves it against the project root.
+                win(Some("web"), None),
+                // Outside the root: kept as written, `~` left to the shell.
+                win(Some("~/notes dir"), Some("nvim")),
+                win(Some("/srv/it's"), Some("ls")),
+                // A sibling that merely shares the root's prefix.
+                win(Some("~/code/widgets"), None),
+                win(None, Some("htop")),
+            ],
+        };
+        assert_eq!(
+            layout.to_worktree_template().commands,
+            vec![
+                "make",
+                "cd 'api/v2' && cargo run",
+                "cd 'web'",
+                "cd ~/'notes dir' && nvim",
+                "cd '/srv/it'\\''s' && ls",
+                "cd ~/'code/widgets'",
+                "htop",
+            ]
+        );
+        // sesh: the session path is the root, so no `cd`.
+        let sesh = parse_sesh(
+            "[[session]]\nname = \"d\"\npath = \"~/dotfiles\"\nstartup_command = \"nvim\"\n",
+        )
+        .unwrap();
+        assert_eq!(sesh[0].to_worktree_template().commands, vec!["nvim"]);
     }
 
     #[test]

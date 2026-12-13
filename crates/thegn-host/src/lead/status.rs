@@ -6,6 +6,8 @@ use thegn_core::lead_bar::{LeadBar, LeadInputs};
 use thegn_core::store::AutomationStore;
 
 const PENDING_FETCH: usize = 99;
+/// Lead runs only (THE-3389): other rules' runs must not push an in-flight
+/// `lead.wake` or the last Lead action out of the window.
 const RUNS_FETCH: usize = 20;
 
 fn failure_cell() -> &'static Mutex<Option<String>> {
@@ -58,7 +60,7 @@ pub(crate) fn gather(
     )
     .map_err(|e| format!("{e:#}"));
     let runs = db
-        .automation_runs(None, RUNS_FETCH)
+        .lead_automation_runs(RUNS_FETCH)
         .map_err(|e| format!("{e:#}"));
 
     Some(thegn_core::lead_bar::summarize(LeadInputs {
@@ -141,6 +143,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bar.state, thegn_core::lead_bar::LeadState::Paused);
+    }
+
+    /// THE-3389: a headless `lead.wake` still in flight stays "working" (and
+    /// keeps the last-action line) after more than `RUNS_FETCH` newer
+    /// non-Lead runs.
+    #[test]
+    fn gather_keeps_in_flight_lead_wake_behind_other_runs() {
+        let _guard = test_guard();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let now_secs = 10_000;
+        let run = |rule_id: &str, cap: &str, started_at: i64| thegn_core::store::NewAutomationRun {
+            rule_id: rule_id.into(),
+            event_id: format!("ev-{started_at}"),
+            event_key: format!("key-{started_at}"),
+            trigger_kind: "event".into(),
+            event_summary: String::new(),
+            action_cap: cap.into(),
+            action_summary: String::new(),
+            started_at,
+            autonomy: None,
+        };
+        db.start_automation_run(&run("wake-lead", "lead.wake", now_secs - 3_600))
+            .unwrap();
+        for i in 0..(RUNS_FETCH as i64 + 5) {
+            let id = db
+                .start_automation_run(&run("spawner", "agents.run", now_secs - 1_000 + i))
+                .unwrap();
+            db.finish_automation_run(id, "succeeded", None, None, now_secs - 900 + i)
+                .unwrap();
+        }
+        let bar = gather(
+            &configured(),
+            &db,
+            &crate::session::Session::default(),
+            now_secs * 1000,
+        )
+        .unwrap();
+        assert_eq!(bar.state, thegn_core::lead_bar::LeadState::Working);
+        let last = bar.last.expect("last action survives");
+        assert!(last.contains("lead.wake"), "{last}");
     }
 
     #[test]

@@ -68,7 +68,9 @@ does not infer removals.
   `post_create` hooks run after registration and existing provisioning.
 - Saved `[[worktree_templates]]` presets (and existing tmuxinator/sesh
   project files) appear in the "what to run" picker and the
-  [[command-palette]].
+  [[command-palette]]. An imported window that sets its own `root` starts
+  in the matching directory of the new worktree (or the path as written,
+  when it is outside the project).
 
 With `[git] submodules = "auto"` (the default), a clone or newly-added
 worktree that has a root `.gitmodules` initializes its submodules recursively

@@ -138,6 +138,14 @@ than a panic. The import is read-only and MUST NOT modify the source file.
 - **THEN** its windows (name, cwd, command) are available as a layout source for a
   worktree
 
+#### Scenario: An imported window keeps its working directory
+
+- **WHEN** an imported window declares a cwd other than the project root, for
+  example `root: ~/code/widget/api` in a project rooted at `~/code/widget`
+- **THEN** the template pane enters that directory before running the window's
+  command: a cwd under the project root (or a relative one) is entered relative
+  to the new worktree (`cd 'api' && cargo run`), any other cwd as written
+
 #### Scenario: A malformed project file is rejected
 
 - **WHEN** the user imports a malformed project file
