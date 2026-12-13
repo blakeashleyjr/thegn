@@ -121,8 +121,10 @@ fn chip_cells(chip: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{env_chips, env_cluster_width, runtime_sandbox_chips};
+    use super::{chip_cells, draw_env_chips, env_chips, env_cluster_width, runtime_sandbox_chips};
     use crate::chrome::FrameModel;
+    use crate::compositor::Rect;
+    use termwiz::surface::Surface;
 
     #[test]
     fn repo_devcontainer_status_never_labels_a_host_pane_as_contained() {
@@ -218,5 +220,24 @@ mod tests {
         assert_eq!(cells, status.chars().count() + 2 + 5);
         // Leading gap + the two chips + one joining space.
         assert_eq!(env_cluster_width(&model), 1 + cells + 1);
+
+        let pins_start = 90;
+        let mut surface = Surface::new(100, 1);
+        let cluster_start = draw_env_chips(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 100,
+                rows: 1,
+            },
+            pins_start,
+            &model,
+        );
+        let ssh_start = cluster_start + 1 + chip_cells(status) + 1;
+        let cells = surface.screen_cells();
+        assert!(cells[0][ssh_start - 1].str().trim().is_empty());
+        assert_eq!(cells[0][ssh_start].str(), "[");
+        assert_eq!(cells[0][ssh_start + 1].str(), "s");
     }
 }

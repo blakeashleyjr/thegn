@@ -5,13 +5,13 @@
 //! `ast-grep`/`sg` **argv-only** (never a shell), with `--json` output parsed
 //! by the defensive core parser, and — critically — **never** with a write flag
 //! (`--update-all`): ast-grep only *computes* matches and replacement text; the
-//! guarded apply path in [`crate::search_apply`] is the sole writer.
+//! guarded apply path in `crate::search_apply` is the sole writer.
 //!
 //! The subprocess is memory-capped via [`thegn_core::sandbox_cpucap::wrap_background_argv`]
 //! (the shared `thegn.slice` ceiling) and must run off the event loop — the
 //! search worker calls it from `spawn_blocking`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use thegn_core::config::StructuralKind;
@@ -34,13 +34,8 @@ impl AstGrep {
     /// A `sg` that is shadow-utils' `newgrp` (the stock `/usr/bin/sg` on most
     /// Linux distributions) is not ast-grep and never counts.
     fn binary() -> Option<String> {
-        thegn_core::util::which_path("ast-grep")
-            .map(|_| "ast-grep".to_string())
-            .or_else(|| {
-                thegn_core::util::which_path("sg")
-                    .filter(|path| !is_shadow_sg(Path::new(path)))
-                    .map(|_| "sg".to_string())
-            })
+        let path = std::env::var_os("PATH")?;
+        resolve_binary(std::env::split_paths(&path))
     }
 
     /// Build the argv for a search/rewrite. `--json` (never `--update-all`), the
@@ -152,6 +147,31 @@ fn is_shadow_sg(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Resolve the preferred executable from PATH, continuing past shadow-utils'
+/// `sg`. Return the canonical path so a relative PATH entry is not reinterpreted
+/// after the caller changes the child process working directory.
+fn resolve_binary(paths: impl IntoIterator<Item = PathBuf>) -> Option<String> {
+    let paths: Vec<PathBuf> = paths.into_iter().collect();
+    for name in ["ast-grep", "sg"] {
+        for dir in &paths {
+            let candidate = dir.join(name);
+            if !candidate.is_file() {
+                continue;
+            }
+            let Ok(resolved) = std::fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if name == "sg" && is_shadow_sg(&resolved) {
+                continue;
+            }
+            if let Some(path) = resolved.to_str() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Resolve the configured structural provider, or `None` when the tier is
 /// disabled (`none`) or selects a reserved kind. The returned box is ready to
 /// call; whether the binary is present is discovered on first use (degrading to
@@ -241,6 +261,36 @@ mod tests {
         crate::platform::symlink_file_for_test(&real, &alias_sg).unwrap();
         assert!(!is_shadow_sg(&alias_sg));
         assert!(!is_shadow_sg(&dir.path().join("missing")));
+    }
+
+    #[test]
+    fn binary_resolver_skips_shadow_sg_and_returns_the_later_alias_path() {
+        let cwd = std::env::current_dir().unwrap();
+        let dir = tempfile::tempdir_in(&cwd).unwrap();
+        let relative_dir = dir.path().strip_prefix(&cwd).unwrap();
+        let shadow_dir = relative_dir.join("shadow");
+        let alias_dir = relative_dir.join("alias");
+        std::fs::create_dir(&shadow_dir).unwrap();
+        std::fs::create_dir(&alias_dir).unwrap();
+        let newgrp = shadow_dir.join("newgrp");
+        std::fs::write(&newgrp, b"").unwrap();
+        crate::platform::symlink_file_for_test(
+            &cwd.join(&newgrp),
+            &shadow_dir.join("sg"),
+        )
+        .unwrap();
+
+        assert_eq!(resolve_binary([shadow_dir.clone()]), None);
+
+        let ast_grep = alias_dir.join("ast-grep-bin");
+        std::fs::write(&ast_grep, b"").unwrap();
+        crate::platform::symlink_file_for_test(
+            &cwd.join(&ast_grep),
+            &alias_dir.join("sg"),
+        )
+        .unwrap();
+        let expected = std::fs::canonicalize(cwd.join(&alias_dir).join("sg")).unwrap();
+        assert_eq!(resolve_binary([shadow_dir, alias_dir]), expected.to_str().map(str::to_owned));
     }
 
     #[test]

@@ -8440,6 +8440,9 @@ async fn event_loop<T: Terminal>(
     let mut drawer_focus_pending = false;
     // The workspace-wide Search & Replace surface (THE-5), a focusable layer.
     let mut search_replace: Option<crate::search_overlay::SearchReplaceOverlay> = None;
+    let (structural_probe_tx, mut structural_probe_rx) =
+        tokio_mpsc::unbounded_channel::<(u64, bool)>();
+    let mut structural_probe_gen = 0_u64;
     // The Alt+W new-workspace fuzzy picker (fuzzy repo list ⇄ manual entry).
     let mut workspace_picker: Option<crate::workspace_picker::WorkspacePicker> = None;
     // Per-worktree file index for the `>` search mode. Invalidated by the
@@ -11349,6 +11352,14 @@ async fn event_loop<T: Terminal>(
         // dropped — a fresh hydration is always in flight for the current one.
         // Discovery results: seed newly-found tests as Unknown (merge, not
         // replace). Stale generations / other worktrees are dropped.
+        while let Ok((generation, available)) = structural_probe_rx.try_recv() {
+            if generation == structural_probe_gen
+                && let Some(overlay) = search_replace.as_mut()
+            {
+                overlay.set_structural_available(available);
+                dirty = true;
+            }
+        }
         while let Ok(outcome) = ide_handoff_rx.try_recv() {
             loop_perf.tick(crate::perf::WakeSource::Other);
             if crate::ide_handoff::apply(
@@ -31545,13 +31556,22 @@ async fn event_loop<T: Terminal>(
                                 // search is spawned by the loop-top pump.
                                 let seed = search_replace_seed.take().unwrap_or_default();
                                 let cfg = keymap.config();
+                                structural_probe_gen = structural_probe_gen.wrapping_add(1);
+                                let generation = structural_probe_gen;
+                                let probe_tx = structural_probe_tx.clone();
+                                let probe_waker = waker.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let available = crate::structural::ast_grep_available();
+                                    let _ = probe_tx.send((generation, available));
+                                    let _ = probe_waker.wake();
+                                });
                                 search_replace =
                                     Some(crate::search_overlay::SearchReplaceOverlay::new(
                                         &seed,
                                         cfg.search.respect_gitignore,
                                         cfg.search.include_hidden,
                                         cfg.search.max_results,
-                                        crate::structural::ast_grep_available(),
+                                        false,
                                     ));
                             }
                             Action::Lazygit | Action::Editor => {
