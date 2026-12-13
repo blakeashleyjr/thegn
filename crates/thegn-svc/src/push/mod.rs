@@ -329,7 +329,17 @@ pub(crate) fn transport_error(error: &reqwest::Error) -> PushError {
     }
 }
 
-pub(crate) fn legacy_rendered(msg: &PushMessage, _flavor: MarkdownFlavor) -> RenderedNotification {
+/// Adapt a legacy [`PushMessage`] to the rendered shape. Slack and Discord
+/// use the title when the body is empty; other providers keep the original
+/// body as their versioned or provider-specific message field.
+pub(crate) fn legacy_rendered(msg: &PushMessage, flavor: MarkdownFlavor) -> RenderedNotification {
+    let message = if msg.body.is_empty()
+        && matches!(flavor, MarkdownFlavor::Slack | MarkdownFlavor::Discord)
+    {
+        msg.title.clone()
+    } else {
+        msg.body.clone()
+    };
     RenderedNotification {
         kind: thegn_core::notification::NotificationKind::Assigned,
         priority: msg.priority,
@@ -337,7 +347,7 @@ pub(crate) fn legacy_rendered(msg: &PushMessage, _flavor: MarkdownFlavor) -> Ren
         worktree: String::new(),
         timestamp: 0,
         title: msg.title.clone(),
-        message: msg.body.clone(),
+        message,
     }
 }
 

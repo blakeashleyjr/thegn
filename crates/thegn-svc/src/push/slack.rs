@@ -117,7 +117,10 @@ impl PushProvider for SlackPublisher {
     }
 
     fn publish<'a>(&'a self, msg: &'a PushMessage) -> BoxFuture<'a, Result<(), PushError>> {
-        let notification = legacy_rendered(msg, MarkdownFlavor::Slack);
+        let notification = match legacy_notification(msg) {
+            Ok(notification) => notification,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
         Box::pin(async move { self.publish_inner(&notification).await })
     }
 
@@ -141,6 +144,15 @@ impl PushProvider for SlackPublisher {
     }
 }
 
+fn legacy_notification(msg: &PushMessage) -> Result<RenderedNotification, PushError> {
+    if msg.title.is_empty() && msg.body.is_empty() {
+        return Err(PushError::Other(
+            "Slack message requires non-empty text".into(),
+        ));
+    }
+    Ok(legacy_rendered(msg, MarkdownFlavor::Slack))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,6 +173,39 @@ mod tests {
         assert_eq!(v["text"], "failure\nnext");
         assert_eq!(v["blocks"][0]["text"]["type"], "mrkdwn");
         assert_eq!(v["attachments"][0]["color"], "#ED4245");
+    }
+
+    #[test]
+    fn legacy_publish_empty_body_never_sends_empty_section() {
+        let msg = PushMessage {
+            title: "thegn".into(),
+            body: String::new(),
+            priority: Priority::Notice,
+            tags: Vec::new(),
+        };
+        let value = payload(&legacy_notification(&msg).unwrap());
+        assert_eq!(value["blocks"][0]["text"]["text"], "thegn");
+        assert_eq!(value["text"], "thegn");
+        let msg = PushMessage {
+            body: "real body".into(),
+            ..msg
+        };
+        let value = payload(&legacy_notification(&msg).unwrap());
+        assert_eq!(value["blocks"][0]["text"]["text"], "real body");
+    }
+
+    #[test]
+    fn legacy_publish_rejects_empty_title_and_body_locally() {
+        let msg = PushMessage {
+            title: String::new(),
+            body: String::new(),
+            priority: Priority::Notice,
+            tags: Vec::new(),
+        };
+        assert!(matches!(
+            legacy_notification(&msg),
+            Err(PushError::Other(message)) if message == "Slack message requires non-empty text"
+        ));
     }
 
     #[test]
