@@ -472,7 +472,8 @@ impl ReplayOverlay {
     }
 
     /// Draw the scratch grid over `rect`, with a scrub/status bar on the bottom
-    /// row (and a search prompt row when typing a query).
+    /// row (and a search prompt row when typing a query). If the rect has only
+    /// one row, the prompt takes that row while search owns the keyboard.
     pub fn render(&self, surface: &mut Surface, rect: Rect, rec: &Recording) {
         if rect.rows == 0 || rect.cols == 0 {
             return;
@@ -482,9 +483,11 @@ impl ReplayOverlay {
         // focused pane's caret must not show through the replay.
         crate::caret::cover(rect);
 
-        // A one-row rect has room for the scrub bar only; the prompt row must
-        // never be painted below the rect, over whatever chrome lives there.
+        // Search owns the keyboard, so keep its prompt visible even when the
+        // replay rect has one row. In that case the prompt takes the scrub bar's
+        // row; it must never be painted below the rect over neighboring chrome.
         let show_prompt = self.searching && rect.rows >= 2;
+        let prompt_only = self.searching && rect.rows == 1;
         let bar_rows = if show_prompt { 2 } else { 1 };
         let content = Rect {
             x: rect.x,
@@ -556,22 +559,26 @@ impl ReplayOverlay {
             "space ⏯  ←→ seek  j/k step  [ ] speed  r rev  / find  e export  q quit",
         )];
         let min_left = seg::seg_width(&left).min(rect.cols);
-        seg::draw_line(
-            surface,
-            rect.x,
-            by,
-            rect.cols,
-            &Line::SplitMinLeft {
-                l: left,
-                r: right,
-                min_l: min_left,
-            },
-            panel,
-        );
+        if !prompt_only {
+            seg::draw_line(
+                surface,
+                rect.x,
+                by,
+                rect.cols,
+                &Line::SplitMinLeft {
+                    l: left,
+                    r: right,
+                    min_l: min_left,
+                },
+                panel,
+            );
+        }
 
         // ── Search prompt row ─────────────────────────────────────────────────
-        if show_prompt {
-            by += 1;
+        if show_prompt || prompt_only {
+            if !prompt_only {
+                by += 1;
+            }
             let prompt = vec![
                 seg(Tok::Slot(S::Accent), "/ ").bold(),
                 seg(Tok::Slot(S::Text), self.query.clone()),
@@ -1028,6 +1035,14 @@ mod tests {
         ov.handle_key(&KeyCode::Char('/'), Modifiers::NONE, &rec);
         ov.handle_key(&KeyCode::Char('z'), Modifiers::NONE, &rec);
         let mut surface = Surface::new(40, 3);
+        seg::draw_line(
+            &mut surface,
+            0,
+            1,
+            40,
+            &Line::segs(vec![seg(Tok::Slot(S::Text), "neighbor")]),
+            Tok::Slot(S::Panel),
+        );
         ov.render(
             &mut surface,
             Rect {
@@ -1038,14 +1053,17 @@ mod tests {
             },
             &rec,
         );
-        let below: String = surface.screen_cells()[1]
+        let rows = surface.screen_cells();
+        let prompt: String = rows[0].iter().map(|cell| cell.str()).collect();
+        assert!(prompt.contains("/ z█"), "search prompt missing: {prompt:?}");
+        let below: String = rows[1]
             .iter()
             .map(|cell| cell.str().to_string())
             .collect();
         assert_eq!(
             below.trim(),
-            "",
-            "row below the rect was painted: {below:?}"
+            "neighbor",
+            "neighboring row was overwritten: {below:?}"
         );
     }
 
