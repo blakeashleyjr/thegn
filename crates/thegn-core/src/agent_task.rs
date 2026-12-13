@@ -2334,7 +2334,11 @@ mod tests {
             Some(" -c 'sandbox_mode=\"danger-full-access\"'")
         );
         for harness in ["claude", "aider", "pi", "hermes", "antigravity", "nope"] {
-            assert_eq!(provider_nested_sandbox_off_suffix(harness), None, "{harness}");
+            assert_eq!(
+                provider_nested_sandbox_off_suffix(harness),
+                None,
+                "{harness}"
+            );
         }
     }
 

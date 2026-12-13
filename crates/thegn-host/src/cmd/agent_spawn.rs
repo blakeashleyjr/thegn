@@ -741,6 +741,9 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             .map_err(|e| anyhow::anyhow!("agent run env pin task failed: {e}"))??
     };
     let target = crate::provision_gate::provider_target(cfg, &wt)?;
+    // For the launch summary (THE-3100); `agent` moves into a quota retry.
+    let provider_env = target.as_ref().map(|(env, _)| env.clone());
+    let agent_name = agent.clone();
     if let Some((env_name, _)) = target
         && let Some(env_cfg) = cfg.env.get(&env_name)
         && let Some(error) = model_credentials_required(&env_name, &agent, &env_cfg.provider)
@@ -991,9 +994,9 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     let nested_note = if fallback_notice.is_none() {
         nested_sandbox_note(
             cfg,
-            &agent,
+            &agent_name,
             backend.as_deref(),
-            target.as_ref().map(|(env, _)| env.as_str()),
+            provider_env.as_deref(),
         )
     } else {
         None
@@ -1820,9 +1823,9 @@ mod tests {
         TAIL_LINES, TailRing, TrackedClose, WaitStatus, agent_program, cli_check_argv,
         cli_check_outcome, cli_missing_warning, close_result, close_tracked_row, env_choice,
         exit_hint, fallback_json, local_fallback_env, model_credentials_required,
-        other_live_sessions, output_tail, pin_env_for_run, process_exit_code, progress_line,
-        pull_result, should_stop_after_run, stop_result, strip_ansi, tail_lines,
-        tracked_exit_status,
+        nested_sandbox_note, other_live_sessions, output_tail, pin_env_for_run, process_exit_code,
+        progress_line, pull_result, sandbox_launch_warning, should_stop_after_run, stop_result,
+        strip_ansi, tail_lines, tracked_exit_status,
     };
     use std::time::Duration;
     use thegn_core::config::Config;
@@ -2244,12 +2247,16 @@ mod tests {
         let tail = r#"{"type":"item.completed","item":{"aggregated_output":"bwrap: Unexpected capabilities but not setuid, old file caps config?\n","exit_code":1}}"#;
         let warning = sandbox_launch_warning(tail).expect("bwrap failure must warn");
         assert!(
-            warning.contains("bwrap: Unexpected capabilities but not setuid, old file caps config?"),
+            warning
+                .contains("bwrap: Unexpected capabilities but not setuid, old file caps config?"),
             "{warning}"
         );
         assert!(!warning.contains("exit_code"), "{warning}");
         assert!(warning.contains("even if it exited 0"), "{warning}");
-        assert_eq!(sandbox_launch_warning("all good\nwrote .lane/report.md"), None);
+        assert_eq!(
+            sandbox_launch_warning("all good\nwrote .lane/report.md"),
+            None
+        );
         assert_eq!(sandbox_launch_warning(""), None);
     }
 
