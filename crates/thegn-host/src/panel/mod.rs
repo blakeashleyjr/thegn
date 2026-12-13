@@ -541,6 +541,9 @@ pub struct ChangeRow {
     /// Display status ("M", "A", "D", "!U", "?").
     pub status: String,
     pub stage: Stage,
+    /// Git reports the staged side as `A`: this path has no HEAD version, so
+    /// rollback removes it even when the display status is projected to `M`.
+    pub staged_new: bool,
     /// Directory prefix (possibly shortened), "" for repo-root files.
     pub dir: String,
     /// File name (the bright part).
@@ -567,6 +570,7 @@ impl Default for ChangeRow {
         Self {
             status: String::new(),
             stage: Stage::default(),
+            staged_new: false,
             dir: String::new(),
             name: String::new(),
             path: String::new(),
@@ -1758,6 +1762,7 @@ pub fn build_change_rows(
             ChangeRow {
                 status: status_str,
                 stage,
+                staged_new: f.staged == 'A',
                 dir,
                 name,
                 incoming: incoming.contains(&f.path),
@@ -2255,6 +2260,22 @@ mod tests {
         let root = rows.iter().find(|r| r.name == "Cargo.toml").unwrap();
         assert_eq!(root.dir, "");
         assert!(build_change_rows(&[], &[], &std::collections::HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn rollback_marks_am_staged_new_file_as_delete_without_changing_glyph() {
+        let rows = build_change_rows(
+            &[fstat('A', 'M', "fresh.rs")],
+            &[],
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(rows[0].status, "M", "the Changes display glyph stays projected");
+
+        let modal = rollback::RollbackModal::from_changes(&rows);
+        assert!(modal.rows[0].deletes);
+        assert!(!modal.rows[0].untracked);
+        assert_eq!(modal.deletes_in_selection(), 1);
+        assert_eq!(modal.badge(), " 1 selected · 1 delete ");
     }
 
     #[test]

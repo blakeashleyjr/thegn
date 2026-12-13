@@ -65,7 +65,7 @@ impl RollbackModal {
                     path: c.path.clone(),
                     status: c.status.clone(),
                     untracked,
-                    deletes: untracked || c.status == "A",
+                    deletes: untracked || c.staged_new || c.status == "A",
                 }
             })
             .collect();
@@ -326,6 +326,7 @@ mod tests {
         ChangeRow {
             status: "M".into(),
             stage,
+            staged_new: false,
             dir: String::new(),
             name: path.into(),
             path: path.into(),
@@ -492,6 +493,7 @@ mod tests {
             .find(|l| l.contains("`rollback` (palette)"))
             .expect("quick-reference row");
         assert!(!row.contains("snapshot") && row.contains("deleted"));
+        assert!(row.contains("cursor file when nothing is marked"));
     }
 
     #[test]
