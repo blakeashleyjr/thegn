@@ -62,6 +62,30 @@ fn update_environment_opt_out_overrides_cli_enablement() {
     assert_eq!(admitted.config().update.check, Some(false));
 }
 
+#[test]
+fn trusted_deny_ref_admits_wildcard_after_terminal_dot_component() {
+    let env = TestEnv::default();
+    let host_snapshot = hosts();
+    let admitted = admit(AdmissionInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes(
+            "base",
+            false,
+            b"[sandbox.git]\ndeny_refs = [\"refs/heads/release./*\"]\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        hosts: &host_snapshot,
+        paths: &path_context(),
+    })
+    .expect("a wildcard may have a dot-ending fixed component");
+    assert_eq!(
+        admitted.config().sandbox.git.deny_refs[0],
+        "refs/heads/release./*"
+    );
+}
+
 fn path_context() -> PathExpansionContext {
     PathExpansionContext::from_home(std::path::PathBuf::from("/captured/home"))
 }

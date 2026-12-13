@@ -65,8 +65,13 @@ Diagnostics SHALL preserve source locations without echoing config values.
 
 #### Scenario: Invalid sandbox deny ref
 
-- **WHEN** a trusted config contains an unsupported `sandbox.git.deny_refs` glob
+- **WHEN** a trusted config contains an unsupported `sandbox.git.deny_refs` glob, such as an exact ref ending in `.`
 - **THEN** admission fails at the source location instead of accepting a deny rule that can never match
+
+#### Scenario: Dot-ending component before a wildcard
+
+- **WHEN** a trusted config contains either `refs/heads/release./*` or `refs/heads/release./**` in `sandbox.git.deny_refs`
+- **THEN** admission accepts the glob because it can match valid refs such as `refs/heads/release./candidate`
 
 #### Scenario: Final config symlink
 

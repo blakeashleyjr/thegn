@@ -3575,6 +3575,33 @@ fn env_sandbox_overlay_survives_override_roundtrip() {
     );
 }
 
+/// HUNT-core-23: `on_dormant` was missing from `SandboxOverlay::is_empty`, so
+/// an env overlay setting only `[env.<n>.sandbox] on_dormant` was
+/// skip-serialized and silently dropped by any `--set` round-trip.
+#[test]
+fn env_sandbox_on_dormant_survives_override_roundtrip() {
+    let only = SandboxOverlay {
+        on_dormant: Some(crate::config_placement::OnDormant::Cancel),
+        ..Default::default()
+    };
+    assert!(!only.is_empty(), "on_dormant set must not be empty");
+
+    let mut cfg = Config::default();
+    cfg.env.insert(
+        "dev".into(),
+        EnvConfig {
+            sandbox: only,
+            ..Default::default()
+        },
+    );
+    Config::apply_override_str(&mut cfg, "picker", "fzf").unwrap();
+    assert_eq!(
+        cfg.env["dev"].sandbox.on_dormant,
+        Some(crate::config_placement::OnDormant::Cancel),
+        "env sandbox on_dormant must survive the round-trip"
+    );
+}
+
 /// try_load_layered must not treat an *existing* but unreadable/invalid-UTF-8
 /// config file as absent: an invalid byte sequence should surface as a parse
 /// error (via load_layered's warn path) rather than silently loading defaults.
