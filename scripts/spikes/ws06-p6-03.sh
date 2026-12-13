@@ -70,7 +70,7 @@ sp_cap g-wsl-check 240 "$here/../windows-vm.sh" wsl-check
 wsl_check_rc=$SP_RC
 list_encoded=$(ps_encoded 'wsl -l -v')
 sp_cap g-wsl-list 60 g powershell -NoProfile -NonInteractive -EncodedCommand "$list_encoded"
-pscap g-wsl-uname 120 "`$u = wsl -d '$distro' -e uname -r; `$rc = `$LASTEXITCODE; `$u; if (`$rc -ne 0) { exit `$rc }"
+pscap g-wsl-uname 120 "\$u = wsl -d '$distro' -e uname -r; \$rc = \$LASTEXITCODE; \$u; if (\$rc -ne 0) { exit \$rc }"
 uname_rc=$SP_RC
 pscap g-wsl-uptime 60 "wsl -d $distro -e sh -c 'cat /proc/uptime; free -m | head -n2'"
 
