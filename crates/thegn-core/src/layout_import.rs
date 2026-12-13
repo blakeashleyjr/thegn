@@ -47,7 +47,9 @@ impl ImportedLayout {
                     let command = w.command.clone().unwrap_or_default();
                     match w.cwd.as_deref().and_then(|cwd| cd_for(&self.root, cwd)) {
                         Some(cd) if command.trim().is_empty() => cd,
-                        Some(cd) => format!("{cd} && {command}"),
+                        // Group the full command list so a failed `cd` gates
+                        // every startup command, including semicolon lists.
+                        Some(cd) => format!("{cd} && {{ {command}; }}"),
                         None => command,
                     }
                 })
@@ -60,35 +62,36 @@ impl ImportedLayout {
 /// The `cd` that moves a worktree shell to window `cwd` of a project rooted at
 /// `root`, or `None` when the window runs in the root itself.
 fn cd_for(root: &str, cwd: &str) -> Option<String> {
-    let trim = |p: &str| -> String {
-        let t = p.trim().trim_end_matches('/');
-        if t.is_empty() && p.trim().starts_with('/') {
-            "/".to_string()
-        } else {
-            t.to_string()
-        }
-    };
-    let (root, cwd) = (trim(root), trim(cwd));
-    if cwd.is_empty() || cwd == "." || (!root.is_empty() && cwd == root) {
+    if cwd.chars().any(|c| c.is_control()) {
+        // Template commands are sent as PTY keystrokes. Never put terminal
+        // controls from a path into that input stream.
+        return Some("false".to_string());
+    }
+    let root_path = Path::new(root);
+    let cwd_path = Path::new(cwd);
+    let absolute = cwd_path.is_absolute() || cwd == "~" || cwd.starts_with("~/");
+    if cwd.is_empty() || cwd == "." || cwd_path == root_path {
         return None;
     }
-    let absolute = cwd.starts_with('/') || cwd == "~" || cwd.starts_with("~/");
     if !absolute {
-        return Some(format!("cd {}", sh_quote(cwd.trim_start_matches("./"))));
+        return Some(format!("cd {}", sh_quote(&format!("./{cwd}"))));
     }
     if !root.is_empty()
-        && let Some(rel) = cwd
-            .strip_prefix(root.as_str())
-            .and_then(|rest| rest.strip_prefix('/'))
-            .filter(|rel| !rel.is_empty())
+        && let Ok(relative) = cwd_path.strip_prefix(root_path)
     {
-        return Some(format!("cd {}", sh_quote(rel)));
+        if relative.as_os_str().is_empty() {
+            return None;
+        }
+        if let Some(relative) = relative.to_str() {
+            return Some(format!("cd {}", sh_quote(&format!("./{relative}"))));
+        }
     }
-    // Outside the project: as written, leaving a leading `~` to the shell.
+    // Outside the project: preserve an absolute path, or leave a leading `~`
+    // unquoted so the interactive shell expands it.
     Some(match cwd.strip_prefix("~/") {
         Some(rest) => format!("cd ~/{}", sh_quote(rest)),
         None if cwd == "~" => "cd ~".to_string(),
-        None => format!("cd {}", sh_quote(&cwd)),
+        None => format!("cd {}", sh_quote(cwd)),
     })
 }
 
@@ -367,7 +370,7 @@ name = "scratch"
         assert_eq!(t.name, "widget");
         // THE-3389: the server window's cwd is carried (relative to the
         // project root, which the new worktree stands in for).
-        assert_eq!(t.commands, vec!["nvim", "cd 'api' && cargo run", ""]);
+        assert_eq!(t.commands, vec!["nvim", "cd './api' && { cargo run; }", ""]);
         assert!(
             t.layout.is_none(),
             "imports use commands, not named layouts"
@@ -405,20 +408,76 @@ name = "scratch"
             layout.to_worktree_template().commands,
             vec![
                 "make",
-                "cd 'api/v2' && cargo run",
-                "cd 'web'",
-                "cd ~/'notes dir' && nvim",
-                "cd '/srv/it'\\''s' && ls",
+                "cd './api/v2' && { cargo run; }",
+                "cd './web'",
+                "cd ~/'notes dir' && { nvim; }",
+                "cd '/srv/it'\\''s' && { ls; }",
                 "cd ~/'code/widgets'",
                 "htop",
             ]
         );
-        // sesh: the session path is the root, so no `cd`.
+        // sesh's configured path is the imported project root. A template
+        // uses the selected worktree as that root, even when its path differs.
         let sesh = parse_sesh(
             "[[session]]\nname = \"d\"\npath = \"~/dotfiles\"\nstartup_command = \"nvim\"\n",
         )
         .unwrap();
+        assert_eq!(sesh[0].root, "~/dotfiles");
         assert_eq!(sesh[0].to_worktree_template().commands, vec!["nvim"]);
+    }
+
+    #[test]
+    fn to_worktree_template_normalizes_paths_and_gates_startup_commands() {
+        let layout = ImportedLayout {
+            name: "p".into(),
+            root: "/repo".into(),
+            windows: vec![
+                ImportedWindow {
+                    name: "repeated".into(),
+                    cwd: Some("/repo//api".into()),
+                    command: Some("prepare; start".into()),
+                },
+                ImportedWindow {
+                    name: "root".into(),
+                    cwd: Some("/".into()),
+                    command: Some("make".into()),
+                },
+                ImportedWindow {
+                    name: "relative".into(),
+                    cwd: Some("api dir".into()),
+                    command: Some("run".into()),
+                },
+                ImportedWindow {
+                    name: "control".into(),
+                    cwd: Some("api\u{1b}[31m".into()),
+                    command: Some("start".into()),
+                },
+            ],
+        };
+        assert_eq!(
+            layout.to_worktree_template().commands,
+            vec![
+                "cd './api' && { prepare; start; }",
+                "cd '/' && { make; }",
+                "cd './api dir' && { run; }",
+                "false && { start; }",
+            ]
+        );
+
+        // A project rooted at `/` still rebases an absolute child directory.
+        let root = ImportedLayout {
+            name: "rooted".into(),
+            root: "/".into(),
+            windows: vec![ImportedWindow {
+                name: "api".into(),
+                cwd: Some("/api".into()),
+                command: Some("cargo run".into()),
+            }],
+        };
+        assert_eq!(
+            root.to_worktree_template().commands,
+            vec!["cd './api' && { cargo run; }"]
+        );
     }
 
     #[test]

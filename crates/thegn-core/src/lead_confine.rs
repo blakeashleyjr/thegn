@@ -503,9 +503,8 @@ pub const REDACTED_CREDENTIAL: &str = "[redacted credential]";
 /// The snapshot is a repaint frame, so a token soft-wrapped across rows has
 /// the encoder's SGR reset and cursor move between its halves, and a coloured
 /// token holds SGR runs (THE-3389). Terminal sequences that print nothing
-/// (CSI, OSC, CR, LF) are therefore skipped between token characters; the
-/// skipped sequences are kept after the marker so the frame's layout and
-/// styling survive.
+/// (CSI, OSC, CR, LF) are skipped between token characters; OSC payloads are
+/// sanitized independently before the sequences are kept after the marker.
 pub fn redact_credentials(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
     let mut out: Option<String> = None;
@@ -519,7 +518,11 @@ pub fn redact_credentials(text: &str) -> Cow<'_, str> {
             o.push_str(&text[last..i]);
             o.push_str(REDACTED_CREDENTIAL);
             for (from, to) in kept {
-                o.push_str(&text[from..to]);
+                // An OSC may carry printable payload text, including a second
+                // credential. Redact that payload independently before
+                // preserving its terminal sequence.
+                let sequence = &text[from..to];
+                o.push_str(&redact_credentials(sequence));
             }
             i = end;
             last = i;
@@ -920,7 +923,7 @@ mod tests {
         // The second row's cursor move survives.
         assert!(got.contains("\x1b[2;1H"), "{got:?}");
 
-        // Hand-built shapes: CR/LF wrap, SGR colouring, OSC title mid-token.
+        // Hand-built shapes: CR/LF wrap and SGR colouring.
         let (head, tail) = token.split_at(40);
         for (text, keep) in [
             (format!("x{head}\r\n{tail}y"), "\r\n"),
@@ -928,7 +931,6 @@ mod tests {
                 format!("x\x1b[31m{head}\x1b[0;1m{tail}\x1b[0my"),
                 "\x1b[0;1m",
             ),
-            (format!("x{head}\x1b]0;t\x07{tail}y"), "\x1b]0;t\x07"),
         ] {
             let got = redact_credentials(&text);
             assert!(!got.contains(&secret[..8]), "{text:?} -> {got:?}");
@@ -936,6 +938,15 @@ mod tests {
             assert!(got.contains(REDACTED_CREDENTIAL), "{got:?}");
             assert!(got.contains(keep), "{got:?}");
         }
+
+        // An OSC payload can carry a second complete credential. Sanitizing
+        // the wrapped token must not pass the skipped payload through raw.
+        let second = format!("tgc1_0123abcd_{}", "f".repeat(64));
+        let nested = format!("x{head}\x1b]0;{second}\x07{tail}y");
+        let got = redact_credentials(&nested);
+        assert_eq!(got.matches(REDACTED_CREDENTIAL).count(), 2, "{got:?}");
+        assert!(!got.contains(&secret[..8]), "{got:?}");
+        assert!(!got.contains(&"f".repeat(8)), "{got:?}");
 
         // A broken token stays untouched even with sequences in between.
         let clean = format!("{head}\x1b[0m{}", &tail[1..]);

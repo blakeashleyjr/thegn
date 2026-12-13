@@ -60,7 +60,7 @@ pub(crate) fn gather(
     )
     .map_err(|e| format!("{e:#}"));
     let runs = db
-        .lead_automation_runs(RUNS_FETCH)
+        .lead_automation_runs(RUNS_FETCH, now_ms / 1000)
         .map_err(|e| format!("{e:#}"));
 
     Some(thegn_core::lead_bar::summarize(LeadInputs {
@@ -183,6 +183,50 @@ mod tests {
         assert_eq!(bar.state, thegn_core::lead_bar::LeadState::Working);
         let last = bar.last.expect("last action survives");
         assert!(last.contains("lead.wake"), "{last}");
+    }
+
+    /// Newer skipped Lead rows do not consume the history window or hide the
+    /// last action, and the independent unfinished-wake lookup keeps state
+    /// working.
+    #[test]
+    fn gather_filters_newer_skipped_lead_rows_before_limit() {
+        let _guard = test_guard();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let now_secs = 10_000;
+        let run = |rule_id: &str, cap: &str, started_at: i64| thegn_core::store::NewAutomationRun {
+            rule_id: rule_id.into(),
+            event_id: format!("ev-{started_at}"),
+            event_key: format!("key-{started_at}"),
+            trigger_kind: "event".into(),
+            event_summary: String::new(),
+            action_cap: cap.into(),
+            action_summary: String::new(),
+            started_at,
+            autonomy: None,
+        };
+        db.start_automation_run(&run("wake-lead", "lead.wake", now_secs - 3_600))
+            .unwrap();
+        let last = db
+            .start_automation_run(&run("lead:older", "sessions.open", now_secs - 4_000))
+            .unwrap();
+        db.finish_automation_run(last, "succeeded", None, None, now_secs - 3_900)
+            .unwrap();
+        for i in 0..(RUNS_FETCH as i64 + 5) {
+            let id = db
+                .start_automation_run(&run("lead:skip", "sessions.open", now_secs - 1_000 + i))
+                .unwrap();
+            db.finish_automation_run(id, "skipped", None, None, now_secs - 900 + i)
+                .unwrap();
+        }
+        let bar = gather(
+            &configured(),
+            &db,
+            &crate::session::Session::default(),
+            now_secs * 1000,
+        )
+        .unwrap();
+        assert_eq!(bar.state, thegn_core::lead_bar::LeadState::Working);
+        assert_eq!(bar.last.as_deref(), Some("older sessions.open succeeded"));
     }
 
     #[test]
