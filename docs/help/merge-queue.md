@@ -555,8 +555,10 @@ Pressing Ctrl-C or sending SIGTERM during `thegn integrate`, `thegn land`, or
 `thegn merge drain` cancels the fold without blaming a branch. If cancellation
 stops a gate already running for a row, that row is recorded as `gate_error`;
 rows not yet started remain queued. A row whose fold still reports a conflict or
-red gate as the cancel arrives is held `agent_blocked` without starting a fixing
-agent or spending an attempt.
+red gate as cancellation arrives is held `agent_blocked` without starting a
+fixing agent or spending an attempt when agent handoff is enabled and an attempt
+remains. Conflicts with the default notify handoff remain `deferred`, and red
+gates after one or more fixer attempts exhaust the budget remain `needs_human`.
 The gate also returns `gate_error` if its command moves checkout `HEAD` or changes
 the index from the pinned candidate.
 
