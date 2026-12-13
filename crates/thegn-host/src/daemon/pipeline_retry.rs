@@ -1787,7 +1787,6 @@ mod tests {
             "an exit with no dispatch candidates should not retry"
         );
     }
-}
 
     #[tokio::test]
     async fn reconcile_trigger_during_a_running_pass_reruns_it() {
@@ -1823,3 +1822,4 @@ mod tests {
         .await;
         assert_eq!(passes.load(Ordering::SeqCst), 1);
     }
+}
