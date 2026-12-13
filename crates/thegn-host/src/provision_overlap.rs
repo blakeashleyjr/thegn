@@ -116,6 +116,29 @@ fn send(tx: &mpsc::Sender<LaneEvent>, index: usize, state: ProvisionState, detai
     }
 }
 
+/// Armed around one step's `exec`: if the step panics, stop the other lane
+/// before its next step (as a fatal failure would) and close the step's row,
+/// which would otherwise spin as `Active` until the window returns.
+struct AbortOnPanic<'a, 'l> {
+    lanes: &'a Lanes<'l>,
+    tx: &'a mpsc::Sender<LaneEvent>,
+    index: usize,
+}
+
+impl Drop for AbortOnPanic<'_, '_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.lanes.abort.store(true, Ordering::Release);
+            send(
+                self.tx,
+                self.index,
+                ProvisionState::Failed,
+                Some("provisioning step panicked".to_string()),
+            );
+        }
+    }
+}
+
 /// Run one lane's steps in order. Stops before the next step once either lane
 /// has hit a fatal failure; returns this lane's fatal error, if any.
 fn run_lane(
@@ -137,7 +160,10 @@ fn run_lane(
         );
         let step_t0 = Instant::now();
         tracing::info!(target: "thegn::startup", step = %step.id, lane, "provision step start");
-        let result = (lanes.exec)(step);
+        let result = {
+            let _panic_guard = AbortOnPanic { lanes, tx, index };
+            (lanes.exec)(step)
+        };
         let ms = elapsed_ms(step_t0);
         lanes.busy_ms.fetch_add(ms, Ordering::Relaxed);
         let Err(e) = result else {
@@ -295,6 +321,38 @@ mod tests {
         assert_eq!(finals[0], Some(ProvisionState::Failed));
         assert_eq!(finals[2], Some(ProvisionState::Done));
         assert_eq!(finals[3], None, "never started: {finals:?}");
+    }
+
+    #[test]
+    fn a_panicking_step_stops_the_other_lane_and_fails_its_row() {
+        let (steps, window) = window();
+        let ran = Mutex::new(Vec::new());
+        let both_started = std::sync::Barrier::new(2);
+        let exec = |s: &ProvisionStep| -> anyhow::Result<()> {
+            ran.lock().expect("ran").push(s.id.clone());
+            match s.id.as_str() {
+                "bundle_seed" => {
+                    let _started = both_started.wait();
+                    panic!("seed step panicked");
+                }
+                "nix" => {
+                    let _started = both_started.wait();
+                    std::thread::sleep(Duration::from_millis(300));
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        };
+        let mut finals = vec![None; steps.len()];
+        let err = run_window(&steps, &window, &exec, &|| {}, no_hint, |event| {
+            finals[event.index] = Some(event.state);
+        })
+        .expect_err("a panicking lane fails the window");
+        assert!(err.to_string().contains("panicked"), "{err}");
+        let ran = ran.into_inner().unwrap_or_else(|p| p.into_inner());
+        assert!(!ran.iter().any(|s| s == "nix_verify"), "{ran:?}");
+        assert!(!ran.iter().any(|s| s == "direnv"), "{ran:?}");
+        assert_eq!(finals[0], Some(ProvisionState::Failed), "{finals:?}");
     }
 
     #[test]
