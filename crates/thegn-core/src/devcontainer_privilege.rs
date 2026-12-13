@@ -160,6 +160,33 @@ pub fn requests_from_inspect(
             }
         }
     }
+    // Host namespace sharing is a container escape surface: express each as
+    // the `docker run` flag that would request it, so it needs the same
+    // explicit grant as a declared `runArgs` entry.
+    for (field, flag) in [
+        ("PidMode", "--pid"),
+        ("IpcMode", "--ipc"),
+        ("NetworkMode", "--network"),
+        ("UsernsMode", "--userns"),
+        ("UTSMode", "--uts"),
+    ] {
+        if host.get(field).and_then(Value::as_str) == Some("host") {
+            requests.push(PrivilegeRequest::RunArg(format!("{flag}=host")));
+        }
+    }
+    if let Some(device_requests) = host.get("DeviceRequests").and_then(Value::as_array) {
+        for device_request in device_requests {
+            requests.push(PrivilegeRequest::RunArg(format!(
+                "--gpus={}",
+                device_request_arg(device_request)
+            )));
+        }
+    }
+    push_strings(host.get("DeviceCgroupRules"), |rule| {
+        requests.push(PrivilegeRequest::RunArg(format!(
+            "--device-cgroup-rule={rule}"
+        )));
+    });
     if let Some(mounts) = inspect.get("Mounts").and_then(Value::as_array) {
         for mount in mounts {
             if let Some(source) = mount.get("Source").and_then(Value::as_str) {
@@ -184,6 +211,38 @@ pub fn compare(requests: &[PrivilegeRequest], approved: &[PrivilegeRequest]) -> 
     } else {
         PrivilegeVerdict::Refused
     }
+}
+
+/// The `--gpus` value for one inspected `DeviceRequests` entry: the CLI's
+/// shorthand (`all`, a count, or `device=<ids>`) for a plain GPU request, and
+/// the raw JSON otherwise, so an unusual request never matches a plain grant.
+fn device_request_arg(request: &Value) -> String {
+    let driver = request.get("Driver").and_then(Value::as_str).unwrap_or("");
+    let plain_gpu = matches!(driver, "" | "nvidia")
+        && request
+            .get("Capabilities")
+            .is_none_or(|caps| caps.is_null() || *caps == serde_json::json!([["gpu"]]))
+        && request.get("Options").is_none_or(|options| {
+            options.is_null() || options.as_object().is_some_and(|o| o.is_empty())
+        });
+    let ids: Vec<&str> = request
+        .get("DeviceIDs")
+        .and_then(Value::as_array)
+        .map(|ids| ids.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let count = request.get("Count").and_then(Value::as_i64).unwrap_or(0);
+    if plain_gpu {
+        if !ids.is_empty() && count == 0 {
+            return format!("device={}", ids.join(","));
+        }
+        if ids.is_empty() && count == -1 {
+            return "all".into();
+        }
+        if ids.is_empty() && count > 0 {
+            return count.to_string();
+        }
+    }
+    request.to_string()
 }
 
 fn declares(repo_value: Option<&Value>, item: Option<&str>) -> bool {
@@ -333,6 +392,57 @@ mod tests {
         assert!(requests.contains(&PrivilegeRequest::Privileged));
         assert!(requests.contains(&PrivilegeRequest::Device("/dev/kvm".into())));
         assert_eq!(compare(&requests, &[]), PrivilegeVerdict::Refused);
+    }
+
+    #[test]
+    fn inspect_host_namespaces_and_device_requests_are_refused() {
+        let inspect = json!({ "HostConfig": {
+            "PidMode": "host",
+            "IpcMode": "host",
+            "NetworkMode": "host",
+            "UsernsMode": "host",
+            "UTSMode": "host",
+            "DeviceRequests": [{ "Driver": "nvidia", "Count": -1, "Capabilities": [["gpu"]] }],
+            "DeviceCgroupRules": ["c 189:* rmw"]
+        }});
+        let requests = requests_from_inspect(&inspect, &[]).unwrap();
+        for arg in [
+            "--pid=host",
+            "--ipc=host",
+            "--network=host",
+            "--userns=host",
+            "--uts=host",
+            "--device-cgroup-rule=c 189:* rmw",
+        ] {
+            assert!(
+                requests.contains(&PrivilegeRequest::RunArg(arg.into())),
+                "{arg} missing from {requests:?}"
+            );
+        }
+        assert!(
+            requests
+                .iter()
+                .any(|r| matches!(r, PrivilegeRequest::RunArg(a) if a.starts_with("--gpus=")))
+        );
+        for request in &requests {
+            assert_eq!(
+                compare(std::slice::from_ref(request), &[]),
+                PrivilegeVerdict::Refused
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_default_namespace_modes_are_not_requests() {
+        let inspect = json!({ "HostConfig": {
+            "PidMode": "",
+            "IpcMode": "private",
+            "NetworkMode": "bridge",
+            "UsernsMode": "",
+            "DeviceRequests": null,
+            "DeviceCgroupRules": null
+        }});
+        assert_eq!(requests_from_inspect(&inspect, &[]), Ok(vec![]));
     }
 
     #[test]

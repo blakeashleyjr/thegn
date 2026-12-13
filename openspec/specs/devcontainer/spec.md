@@ -139,7 +139,11 @@ thegn SHALL create separate canonical trust requests for `image`, `build`,
 `compose`, `mounts`, `ports`, `lifecycle`, and `features`. A category without a
 matching persisted approval MUST remain pending and MUST NOT apply, while
 other independently approved categories may apply and the worktree may open.
-Changing the canonical request SHALL require a new approval. Literal
+Changing the canonical request SHALL require a new approval. The `features`
+request SHALL include each feature's options and `overrideFeatureInstallOrder`,
+not only the feature ids. The `lifecycle` request SHALL keep each command's
+form, so an argv array and a shell string never share an approval, and its
+summary SHALL show argv elements shell-quoted. Literal
 `containerEnv` and `remoteEnv` entries SHALL apply without a category approval,
 but invalid environment-variable names MUST be dropped.
 
@@ -154,6 +158,19 @@ but invalid environment-variable names MUST be dropped.
 - **WHEN** an approved devcontainer image value changes
 - **THEN** the new canonical `devcontainer.image` request is pending and the
   changed image is not used until approved
+
+#### Scenario: Changing feature options re-prompts
+
+- **WHEN** an approved feature's options or `overrideFeatureInstallOrder`
+  change
+- **THEN** `devcontainer.features` is pending and no feature install runs
+  until approved
+
+#### Scenario: Argv and shell lifecycle forms are distinct
+
+- **WHEN** a lifecycle command changes between `["sh","-c","a b"]`,
+  `["sh","-c","a","b"]` and the shell string `sh -c a b`
+- **THEN** each form is a distinct `devcontainer.lifecycle` request
 
 ### Requirement: Host environment substitution is allowlisted and non-secret
 

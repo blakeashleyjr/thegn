@@ -46,7 +46,9 @@ A repo JSON file is untrusted, just like any other cloned executable content.
 thegn records trust-on-first-use approval separately for its image, build,
 compose, mounts, ports, lifecycle, and features categories. An unapproved
 category stays pending and is not applied; the worktree still opens. Editing a
-request changes its canonical form and requires approval again.
+request changes its canonical form and requires approval again. The features
+approval covers each feature's options and `overrideFeatureInstallOrder`, so
+changing either asks again.
 
 Literal `containerEnv` and `remoteEnv` values do not prompt, but host-variable
 substitution is clamped: `${localEnv:NAME}` is available only when `NAME` is in
