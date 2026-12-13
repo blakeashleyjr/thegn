@@ -524,6 +524,12 @@ pub struct DetailOverlay {
     ci_autofix: Option<CiAutofixAvailability>,
     /// The grouped/foldable model when this is the unified notifications list.
     notif: Option<notif_tree::NotifTree>,
+    /// The tallest content height the layer can draw on the last screen this
+    /// overlay was sized or painted against (`screen.rows - 3`, mirroring
+    /// `layer::box_dims`). Popups whose content height changes after open —
+    /// the calendar and the CI drill — clamp `rows` to it, so `rows` never
+    /// exceeds what is actually drawn. `usize::MAX` until a screen is known.
+    max_rows: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -580,6 +586,29 @@ impl DetailOverlay {
             DetailContent::Table(t) => t.rows.len(),
             DetailContent::Log(lg) => lg.match_count(),
             _ => 0,
+        }
+    }
+
+    /// Record the screen this overlay is drawn on, and re-fit any popup whose
+    /// box height tracks its content (the calendar) to it.
+    ///
+    /// The loop calls this every frame before [`DetailOverlay::render`], so a
+    /// terminal resize re-clamps the box too.
+    pub fn note_screen(&mut self, screen: Rect) {
+        self.max_rows = screen.rows.saturating_sub(3).max(1);
+        self.refit_calendar();
+    }
+
+    /// Re-derive a calendar popup's box height from its current content.
+    ///
+    /// The calendar's content height moves after open — the agenda grows with
+    /// the selected day's events and the grid with the month's week count —
+    /// and the calendar never scrolls (every key and wheel notch navigates),
+    /// so a height frozen at open clips the weather and clock blocks off the
+    /// bottom, or leaves blank rows. No-op for any other content.
+    fn refit_calendar(&mut self) {
+        if let DetailContent::Calendar(c) = &self.content {
+            self.rows = calendar::content_height(&c.st).min(self.max_rows).max(1);
         }
     }
 
@@ -791,7 +820,9 @@ impl DetailOverlay {
         // `t` all mean navigation here, and the shared guards below would
         // otherwise read them as scroll or close.
         if let DetailContent::Calendar(c) = &mut self.content {
-            return calendar::keys::handle_calendar_key(&mut c.st, key, mods);
+            let out = calendar::keys::handle_calendar_key(&mut c.st, key, mods);
+            self.refit_calendar();
+            return out;
         }
         if key == &KeyCode::Char('f')
             && !mods.intersects(Modifiers::CTRL | Modifiers::ALT | Modifiers::SUPER)
@@ -1248,16 +1279,20 @@ impl DetailOverlay {
         let DetailContent::Calendar(c) = &mut self.content else {
             return DetailOutcome::Pending;
         };
-        match calendar::hit(inner, scroll, &c.st, x, y) {
+        let out = match calendar::hit(inner, scroll, &c.st, x, y) {
             Some(h) => calendar::keys::handle_calendar_click(&mut c.st, h),
             None => DetailOutcome::Pending,
-        }
+        };
+        self.note_screen(screen);
+        out
     }
 
     /// Handle a wheel notch: the calendar pages months, everything else scrolls.
     pub fn handle_wheel(&mut self, delta: i32) -> DetailOutcome {
         if let DetailContent::Calendar(c) = &mut self.content {
-            return calendar::keys::handle_calendar_wheel(&mut c.st, delta);
+            let out = calendar::keys::handle_calendar_wheel(&mut c.st, delta);
+            self.refit_calendar();
+            return out;
         }
         let max = self.scroll_max();
         self.scroll = if delta < 0 {
@@ -1703,6 +1738,7 @@ fn graph(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        max_rows: usize::MAX,
     }
 }
 
@@ -1727,6 +1763,7 @@ fn keyval(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        max_rows: usize::MAX,
     }
 }
 
@@ -1745,6 +1782,7 @@ fn table(title: &str, t: TableDetail, cols: usize, height: usize) -> DetailOverl
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        max_rows: usize::MAX,
     }
 }
 
@@ -1795,6 +1833,7 @@ fn sections_detail(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        max_rows: usize::MAX,
     };
     fit_to_screen(&mut ov, screen);
     ov.set_sections(detail);
@@ -1828,6 +1867,7 @@ fn list(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        max_rows: usize::MAX,
     }
 }
 
@@ -2747,6 +2787,7 @@ fn row_width(r: &DetailRow) -> usize {
 fn fit_to_screen(ov: &mut DetailOverlay, screen: Rect) {
     ov.cols = ov.cols.min(screen.cols.saturating_sub(6)).max(1);
     ov.rows = ov.rows.min(screen.rows.saturating_sub(3)).max(1);
+    ov.max_rows = screen.rows.saturating_sub(3).max(1);
 }
 
 /// One Merge-queue row for the unified surface. Marker glyph + hue come from the

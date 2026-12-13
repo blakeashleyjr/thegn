@@ -110,6 +110,7 @@ fn shell(content: DetailContent, cols: usize, rows: usize) -> DetailOverlay {
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        max_rows: usize::MAX,
     };
     ov.rows = ov
         .content_rows()

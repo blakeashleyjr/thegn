@@ -142,7 +142,7 @@ impl DetailOverlay {
         });
         self.title = ci_drill_title(run);
         self.cols = 76;
-        self.rows = self.content_rows().clamp(3, 22);
+        self.rows = self.content_rows().clamp(3, 22).min(self.max_rows).max(1);
         self.hint = None;
         self.scroll = 0;
         self.sel = 0;
@@ -299,7 +299,7 @@ impl DetailOverlay {
         }
         self.title = ci_drill_title(run);
         self.content = DetailContent::Sections(SectionsDetail::plain(secs));
-        self.rows = self.content_rows().clamp(3, 22);
+        self.rows = self.content_rows().clamp(3, 22).min(self.max_rows).max(1);
         // A live re-fill of the same in-flight run keeps the user's scroll
         // position; a fresh drill starts at the top.
         if self
@@ -617,6 +617,40 @@ mod tests {
         assert!(
             ov.live_ci_repoll().is_none(),
             "terminal run stops repolling"
+        );
+    }
+
+    /// THE-3441: the drill's box height was clamped to 22 regardless of the
+    /// screen, so on a short terminal the layer shrank the box while
+    /// `scroll_max` still measured against 22 — the end of a long log tail
+    /// was clipped and unreachable.
+    #[test]
+    fn drill_on_a_short_screen_scrolls_to_the_last_log_line() {
+        let run = thegn_core::ci::CiRun {
+            id: "9".into(),
+            state: thegn_core::ci::CiState::Fail,
+            ..Default::default()
+        };
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            cols: 120,
+            rows: 18,
+        };
+        let mut ov = overlay_for_run(&run);
+        // The loop records the screen every frame before the fill lands.
+        ov.note_screen(screen);
+        let tail: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
+        ov.set_ci_detail(&run, 0, tail, vec![], None, None);
+        let drawn = ov.inner_rect(screen).expect("box fits").rows;
+        assert_eq!(ov.rows, drawn, "rows must match what the layer draws");
+        for _ in 0..500 {
+            ov.handle_wheel(1);
+        }
+        assert_eq!(
+            ov.scroll,
+            ov.content_rows() - drawn,
+            "scrolling must reach the final row"
         );
     }
 
