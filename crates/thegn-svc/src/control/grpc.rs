@@ -404,10 +404,15 @@ impl Control for GrpcControl {
         } else {
             AttachKind::Interactive
         };
+        let client_id = if r.observer {
+            super::observer_subscription_id(&r.client_id)
+        } else {
+            r.client_id.clone()
+        };
         let reply = self
             .api
             .attach(
-                &r.client_id,
+                &client_id,
                 &r.session,
                 kind,
                 r.rows.min(u16::MAX as u32) as u16,
@@ -420,12 +425,31 @@ impl Control for GrpcControl {
             .map_err(Status::from)?;
         let snapshot = frame_to_proto(&reply.snapshot);
         let mut frames = reply.frames;
+        let api = Arc::clone(&self.api);
+        let session = r.session;
+        let observer = r.observer;
         let stream = async_stream(move |tx| async move {
-            let _ = tx.send(Ok(snapshot)).await; // best-effort: client may be gone
-            while let Some(f) = frames.recv().await {
-                if tx.send(Ok(frame_to_proto(&f))).await.is_err() {
-                    return;
+            if tx.send(Ok(snapshot)).await.is_err() {
+                if observer {
+                    let _ = api.detach(&client_id, &session).await;
                 }
+                return;
+            }
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    frame = frames.recv() => match frame {
+                        Some(f) => {
+                            if tx.send(Ok(frame_to_proto(&f))).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+            if observer {
+                let _ = api.detach(&client_id, &session).await;
             }
         });
         Ok(Response::new(stream))

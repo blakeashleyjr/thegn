@@ -15,7 +15,7 @@ use futures_util::future::BoxFuture;
 use http_body_util::BodyExt as _;
 use tower::ServiceExt;
 
-use thegn_core::control::{RouteToHostTokenBinding, ScopeSet, TokenKind};
+use thegn_core::control::{RouteToHostTokenBinding, Scope, ScopeSet, TokenKind};
 use thegn_core::control_wire::EventFrame;
 use thegn_core::db::Db;
 use thegn_core::store::LeaseRow;
@@ -55,10 +55,11 @@ struct FakeApi {
     issue_patches: Mutex<Vec<thegn_core::issue::IssuePatch>>,
     fail_issues_list_with_resource_exhausted: std::sync::atomic::AtomicBool,
     events: std::sync::OnceLock<tokio::sync::broadcast::Sender<Arc<EventFrame>>>,
-    /// The live-frame sender of the last `attach`, kept so the attach pump
-    /// stays in its loop (dropping it closes the stream right after the
-    /// snapshot, leaving no upstream to test).
-    attach_frames: Mutex<Option<tokio::sync::mpsc::Sender<EventFrame>>>,
+    /// Live-frame senders kept so each attach pump stays in its loop (dropping
+    /// one closes that stream right after its snapshot).
+    attach_frames: Mutex<Vec<tokio::sync::mpsc::Sender<EventFrame>>>,
+    attached_ids: Mutex<Vec<String>>,
+    detached_ids: Mutex<Vec<String>>,
 }
 
 impl FakeApi {
@@ -81,6 +82,26 @@ impl FakeApi {
 }
 
 impl ControlApi for FakeApi {
+    fn admit_layout<'a>(
+        &'a self,
+        ctx: &'a auth::AuthCtx,
+        client_id: &'a str,
+        _session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.record(&format!("admit_layout:{client_id}"));
+        Box::pin(async move { ctx.require(Scope::Write) })
+    }
+
+    fn release_layout<'a>(
+        &'a self,
+        _ctx: &'a auth::AuthCtx,
+        client_id: &'a str,
+        _session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.record(&format!("release_layout:{client_id}"));
+        Box::pin(async { Ok(()) })
+    }
+
     fn issues_list<'a>(
         &'a self,
         _filter: &'a thegn_core::issue::IssueFilter,
@@ -435,7 +456,7 @@ impl ControlApi for FakeApi {
     }
     fn attach<'a>(
         &'a self,
-        _client_id: &'a str,
+        client_id: &'a str,
         _session: &'a str,
         _kind: AttachKind,
         _rows: u16,
@@ -443,8 +464,9 @@ impl ControlApi for FakeApi {
         _history: bool,
     ) -> BoxFuture<'a, ControlResult<AttachReply>> {
         self.record("attach");
+        self.attached_ids.lock().unwrap().push(client_id.to_owned());
         let (tx, rx) = tokio::sync::mpsc::channel(1);
-        *self.attach_frames.lock().unwrap() = Some(tx);
+        self.attach_frames.lock().unwrap().push(tx);
         Box::pin(async {
             Ok(AttachReply {
                 snapshot: EventFrame::PaneSnapshot {
@@ -460,10 +482,11 @@ impl ControlApi for FakeApi {
     }
     fn detach<'a>(
         &'a self,
-        _client_id: &'a str,
+        client_id: &'a str,
         _session: &'a str,
     ) -> BoxFuture<'a, ControlResult<()>> {
         self.record("detach");
+        self.detached_ids.lock().unwrap().push(client_id.to_owned());
         Box::pin(async { Ok(()) })
     }
     fn send_input<'a>(
@@ -4604,6 +4627,11 @@ async fn observer_attach_with_read_token_receives_snapshot() {
         "{:?}",
         r.api.calls()
     );
+    assert!(
+        !r.api.calls().iter().any(|c| c.starts_with("admit_layout:")),
+        "observer attach must bypass the write-only layout guard: {:?}",
+        r.api.calls()
+    );
     server.abort();
 }
 
@@ -4627,9 +4655,9 @@ async fn observer_attach_refuses_input_paste_and_resize() {
     expect_hello_and_snapshot(&mut stream).await;
 
     for msg in [
+        Message::Text(r#"{"type":"paste","text":"x"}"#.into()),
         Message::Text(r#"{"type":"input","b64":"aGk="}"#.into()),
         Message::Binary(b"hi".to_vec().into()),
-        Message::Text(r#"{"type":"paste","text":"x"}"#.into()),
         Message::Text(r#"{"type":"resize","rows":50,"cols":200}"#.into()),
     ] {
         stream.send(msg).await.unwrap();
@@ -4637,8 +4665,8 @@ async fn observer_attach_refuses_input_paste_and_resize() {
     let texts = texts_until_pong(&mut stream).await;
     assert_eq!(
         texts.len(),
-        3,
-        "input, binary and resize are refused: {texts:?}"
+        4,
+        "input, paste, binary and resize are refused: {texts:?}"
     );
     for text in &texts {
         let body: serde_json::Value = serde_json::from_str(text).unwrap();
@@ -4664,6 +4692,12 @@ async fn observer_attach_refuses_input_paste_and_resize() {
     assert_eq!(
         refusals[0].get("capability").map(String::as_str),
         Some("sessions.input")
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("send_input") || c == "resize"),
+        "paste refusal must leave PTY input and geometry unchanged: {calls:?}"
     );
     server.abort();
 }
@@ -4734,6 +4768,56 @@ async fn interactive_attach_forwards_input_and_resize() {
         1,
         "{calls:?}"
     );
+    assert!(
+        calls.iter().any(|c| c == "admit_layout:c1"),
+        "interactive attach still uses layout admission: {calls:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn same_id_observer_detach_does_not_detach_interactive_subscription() {
+    use futures_util::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let r = rig(false);
+    let write = token(&r, "write");
+    let (base, server) = attach_server(&r).await;
+    let mut interactive = try_connect(
+        &format!("{base}/v1/sessions/s1/attach?client_id=same"),
+        &write,
+    )
+    .await
+    .unwrap();
+    expect_hello_and_snapshot(&mut interactive).await;
+    let mut observer = try_connect(
+        &format!("{base}/v1/sessions/s1/attach?client_id=same&observer=true"),
+        &write,
+    )
+    .await
+    .unwrap();
+    expect_hello_and_snapshot(&mut observer).await;
+    let ids = r.api.attached_ids.lock().unwrap().clone();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1], "observer gets an isolated subscription id");
+
+    drop(observer);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !r.api.detached_ids.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("observer cleanup completes");
+    assert_eq!(*r.api.detached_ids.lock().unwrap(), vec![ids[1].clone()]);
+    interactive
+        .send(Message::Ping(b"still-open".to_vec().into()))
+        .await
+        .unwrap();
+    assert!(matches!(next_msg(&mut interactive).await, Message::Pong(_)));
     server.abort();
 }
 
@@ -4779,6 +4863,19 @@ async fn grpc_observer_attach_needs_only_read_scope() {
         "{first:?}"
     );
     assert_eq!(r.api.calls(), ["attach"]);
+    let observer_id = r.api.attached_ids.lock().unwrap()[0].clone();
+
+    drop(stream);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if r.api.detached_ids.lock().unwrap().contains(&observer_id) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("quiet disconnected observer is detached without more PTY output");
 
     let error = grpc
         .attach(req("read", false))

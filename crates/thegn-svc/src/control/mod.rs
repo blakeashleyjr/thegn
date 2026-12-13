@@ -22,6 +22,14 @@ pub use thegn_core::plugin_status::PluginStatusRow;
 pub use thegn_core::shared_layout::{LayoutBinding, LayoutSeed, LayoutSnapshot, LayoutUpdate};
 use thegn_core::store::LeaseRow;
 
+/// Give each observer stream a private daemon subscription identity so it
+/// cannot replace or detach an interactive subscriber that chose the same id.
+pub(super) fn observer_subscription_id(client_id: &str) -> String {
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce).expect("CSPRNG for observer subscription identity");
+    format!("{client_id}:observer:{nonce:02x?}")
+}
+
 /// The `agent.sessions` response row — re-exported from the harness seam so the
 /// control-wire snapshot pins it alongside the other v1 wire types.
 pub use thegn_core::harness::SessionRecord;

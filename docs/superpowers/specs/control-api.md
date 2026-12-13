@@ -37,7 +37,7 @@ is `thegn_core::control::required_scope` — the single tested policy source.
 
 | Scope       | Grants                                                                                                                                      |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `read`      | list sessions/leases, snapshots, `/v1/me`, event feed, git status, bounded preview fetch, observer attach (read-only: input/resize refused) |
+| `read`      | list sessions/leases, snapshots, `/v1/me`, event feed, git status, bounded preview fetch, observer attach (read-only: input/paste/resize refused) |
 | `write`     | open/interactive attach/detach/kill sessions, terminal input, resize, open-worktree (implies read)                                          |
 | `git`       | stage + commit through the GitBackend seam (implies read, **not** write); also allows merge enqueue                                         |
 | `exec`      | run a trusted configured tool or the CLI-local launch preset (implies read, not write or git)                                               |
@@ -221,12 +221,14 @@ resyncs it.
 
 An `observer=true` attach needs only `read` scope
 (`thegn_core::control::required_attach_scope`); an interactive attach needs
-`write`. Every input, binary stdin or resize message an observer sends is
+`write`. Every input, paste, binary stdin or resize message an observer sends is
 refused with a `{"error": ..., "code": "no_scope"}` text frame on a stream
 that stays open, and only the first refusal per stream is audited. gRPC
 `Attach` applies the same scope rule (its input and resize are the separate
-write-scoped RPCs), and Iroh serves the same HTTP router. Read scope therefore
-includes live terminal contents, as `sessions.snapshot` already does.
+write-scoped RPCs), and Iroh serves the same HTTP router. WebSocket attach
+sends hello before the snapshot; gRPC attach begins with its snapshot and has
+no hello frame. Read scope therefore includes live terminal contents, as
+`sessions.snapshot` already does.
 
 ## Capability catalog and surface gaps
 

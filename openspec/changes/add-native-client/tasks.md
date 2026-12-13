@@ -35,7 +35,9 @@ unit.
 - [ ] A8 (THE-3212) complete desktop client transport integration.
 
 ### B — client and terminal foundation
-- [ ] B1 (THE-3213) bind connection ownership and observer authorization.
+- [ ] B1 (THE-3213) enforce read-only observer authorization, isolated observer
+      subscription identities, quiet gRPC cleanup, and unchanged session
+      activity; connection-owned detach remains open as a separate requirement.
 - [ ] B2 (THE-3214) enforce Hello-first decoding and protocol error handling.
 - [ ] B3 (THE-3215) add browser WebSocket tickets and scoped authentication.
 - [ ] B4 (THE-3216) move key chord and keymap logic into shared UI core.
@@ -136,9 +138,13 @@ workspace = true` is already enforced for every member. (done on parity `cf3435a
 - [ ] 1.7 Connection-owned detach: a closing socket detaches only its own
       subscription, so an older same-id connection cannot detach its
       replacement. Daemon session-actor test for the race. (done on parity `cf3435a3d2`; lands in B1).
-- [ ] 1.8 Read-only observer: an observer attach requires read scope and the
-      server rejects input and resize from it; an interactive attach still
-      requires write scope. Route tests for both. (done on parity `cf3435a3d2`; lands in B1).
+- [x] 1.8 Read-only observer: an observer attach requires read scope and the
+      server rejects input, paste and resize from it; an interactive attach
+      still requires write scope. Isolate observer subscription identity,
+      clean up quiet gRPC streams, and preserve activity/lease state. Route
+      regression tests cover both. (THE-3213 fix-pass evidence: observer
+      layout guard bypass, unique subscription cleanup, gRPC cancellation,
+      paste refusal/audit and activity/lease regressions).
 - [ ] 1.9 Browser WebSocket authentication: a read- or write-scoped HTTP call
       mints a single-use, short-lived ticket; the attach and event WebSocket
       routes accept it in the subprotocol. Add the catalog row, verb, scope,

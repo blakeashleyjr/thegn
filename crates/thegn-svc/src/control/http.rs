@@ -2749,15 +2749,16 @@ pub struct AttachQuery {
 #[serde(tag = "type", rename_all = "lowercase")]
 enum AttachClientMsg {
     Input { b64: String },
+    Paste { text: String },
     Resize { rows: u16, cols: u16 },
 }
 
-/// Warm-attach over WebSocket: the snapshot frame arrives first, then live
-/// deltas; input/resize ride back as JSON text frames (or raw binary stdin).
+/// Warm-attach over WebSocket: hello, snapshot, then live deltas; input/resize
+/// ride back as JSON text frames (or raw binary stdin).
 /// An interactive attach needs write scope (the client holds the session and
 /// can type into and resize it). An `observer=true` attach needs only read
-/// (`required_attach_scope`): its input and resize are refused in the pump
-/// with a `no_scope` error frame and the stream stays open. Read scope
+/// (`required_attach_scope`): its input, paste and resize are refused in the
+/// pump with a `no_scope` error frame and the stream stays open. Read scope
 /// therefore includes live terminal contents, as `sessions.snapshot` already
 /// does.
 pub(super) async fn attach_ws(
@@ -2787,18 +2788,25 @@ async fn pump_attach(
     } else {
         AttachKind::Interactive
     };
-    if let Err(error) = state.api.admit_layout(&ctx, &q.client_id, &session).await {
-        let _ = socket
-            .send(Message::Text(
-                json!({ "error": error.to_string() }).to_string().into(),
-            ))
-            .await;
-        return;
+    let client_id = if q.observer {
+        super::observer_subscription_id(&q.client_id)
+    } else {
+        q.client_id.clone()
+    };
+    if !q.observer {
+        if let Err(error) = state.api.admit_layout(&ctx, &client_id, &session).await {
+            let _ = socket
+                .send(Message::Text(
+                    json!({ "error": error.to_string() }).to_string().into(),
+                ))
+                .await;
+            return;
+        }
     }
     let reply = match state
         .api
         .attach(
-            &q.client_id,
+            &client_id,
             &session,
             kind,
             q.rows.unwrap_or(24),
@@ -2809,7 +2817,9 @@ async fn pump_attach(
     {
         Ok(r) => r,
         Err(e) => {
-            let _ = state.api.release_layout(&ctx, &q.client_id, &session).await;
+            if !q.observer {
+                let _ = state.api.release_layout(&ctx, &client_id, &session).await;
+            }
             let _ = socket // best-effort: best we can do is try to report; client may be gone
                 .send(Message::Text(
                     json!({ "error": e.to_string() }).to_string().into(),
@@ -2825,8 +2835,10 @@ async fn pump_attach(
         .await
         .is_err()
     {
-        let _ = state.api.detach(&q.client_id, &session).await; // best-effort: socket already broken
-        let _ = state.api.release_layout(&ctx, &q.client_id, &session).await;
+        let _ = state.api.detach(&client_id, &session).await; // best-effort: socket already broken
+        if !q.observer {
+            let _ = state.api.release_layout(&ctx, &client_id, &session).await;
+        }
         return;
     }
     let mut frames = reply.frames;
@@ -2850,6 +2862,11 @@ async fn pump_attach(
                                 break;
                             }
                         }
+                        Ok(AttachClientMsg::Paste { .. }) if observer => {
+                            if !refuse_observer_upstream(&mut socket, &ctx, &session, Verb::SendInput, &mut refused_once).await {
+                                break;
+                            }
+                        }
                         Ok(AttachClientMsg::Resize { .. }) if observer => {
                             if !refuse_observer_upstream(&mut socket, &ctx, &session, Verb::Resize, &mut refused_once).await {
                                 break;
@@ -2862,6 +2879,7 @@ async fn pump_attach(
                                 tracing::debug!(%error, session, "attach keystroke send failed");
                             }
                         }
+                        Ok(AttachClientMsg::Paste { .. }) => {} // paste is not an interactive attach message yet
                         Ok(AttachClientMsg::Resize { rows, cols }) => {
                             let _ = state.api.resize(&session, rows, cols).await; // best-effort: session may be gone; loop exits on next frame
                         }
@@ -2884,16 +2902,18 @@ async fn pump_attach(
             },
         }
     }
-    let _ = state.api.detach(&q.client_id, &session).await; // best-effort: detach on the way out; nothing to surface to a closing socket
-    let _ = state.api.release_layout(&ctx, &q.client_id, &session).await;
+    let _ = state.api.detach(&client_id, &session).await; // best-effort: detach on the way out; nothing to surface to a closing socket
+    if !q.observer {
+        let _ = state.api.release_layout(&ctx, &client_id, &session).await;
+    }
 }
 
-/// Error text an observer attach gets back for each input/resize it sends.
-const OBSERVER_REFUSAL: &str = "observer attach is read-only: input and resize are refused";
+/// Error text an observer attach gets back for each input/paste/resize it sends.
+const OBSERVER_REFUSAL: &str = "observer attach is read-only: input, paste and resize are refused";
 
-/// Refuse one upstream (input/resize) message on an observer attach. Only the
-/// first refusal is audited, so a chatty client cannot flood the audit target;
-/// every refusal gets a `no_scope` error frame and the stream stays open.
+/// Refuse one upstream (input/paste/resize) message on an observer attach. Only
+/// the first refusal is audited, so a chatty client cannot flood the audit
+/// target; every refusal gets a `no_scope` error frame and the stream stays open.
 /// Returns false when the socket is gone.
 async fn refuse_observer_upstream(
     socket: &mut WebSocket,
