@@ -588,6 +588,23 @@ fn claim_aware_del_worktree_keeps_a_claimed_row() {
 }
 
 #[test]
+fn del_worktree_for_tab_keeps_a_claimed_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(&dir.path().join("claims.sqlite"));
+    assert!(db.admit_merge_claim(&request()).unwrap().is_some());
+
+    db.del_worktree_for_tab("/private/repo", "feature").unwrap();
+
+    assert!(!db.worktrees().unwrap().iter().any(|row| row.worktree == WT));
+    assert!(
+        db.list_merge_queue()
+            .unwrap()
+            .iter()
+            .any(|row| row.worktree == WT)
+    );
+}
+
+#[test]
 fn claim_aware_del_worktree_still_removes_an_unclaimed_row() {
     let dir = tempfile::tempdir().unwrap();
     let db = fixture(&dir.path().join("claims.sqlite"));

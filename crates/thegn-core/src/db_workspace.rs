@@ -258,6 +258,75 @@ pub(crate) fn is_removed_root(registered: &std::collections::HashSet<String>, ke
         && !std::path::Path::new(key).exists()
 }
 
+/// Retire everything a removed worktree path owns besides its registry row:
+/// unread notifications, the per-worktree caches, and the merge-queue row with
+/// its audit events. Every registry delete (`del_worktree`,
+/// `del_worktree_for_tab`, `del_worktrees_for_repo`) funnels through here so no
+/// path leaves an unread badge or a queue row for a worktree that is gone.
+/// `orphan_events` decides what happens to audit events whose queue row was
+/// already gone before this call (see `OrphanEvents`).
+fn retire_worktree_rows(db: &Db, wt: &str, orphan_events: OrphanEvents) -> Result<()> {
+    db.conn().execute(
+        "UPDATE notifications SET read=1 WHERE worktree_path=?1 AND read=0",
+        params![wt],
+    )?;
+    delete_worktree_cache_rows(db, wt)?;
+    // The per-worktree status caches + queue row. Every delete path
+    // (interactive close, the registry reap for a dir removed outside
+    // thegn, the stale-group prune) funnels through here — before this,
+    // only the interactive path removed the merge-queue row, so `git
+    // worktree remove` in a shell left the MQ badge counting a branch
+    // that no longer exists, and a worktree recreated at the same path
+    // inherited the old one's CI failure (an instant ✋) and stale glyphs.
+    // A recognized cleanup hold is independent retained branch history,
+    // not a live-worktree cache. Generic hydration/reaping must not erase
+    // it; explicit queue dismissal still uses remove_merge_entry.
+    crate::db_aux::reap_expired_landed_claim(db.conn(), wt)?;
+    let deleted = db.conn().execute(
+        "DELETE FROM merge_queue WHERE worktree=?1 AND claim_owner IS NULL \
+         AND NOT(status='landed' AND error_detail IS ?2)",
+        params![wt, crate::merge_sweep::CleanupHold::BranchRetained.marker()],
+    )?;
+    let claimed = if deleted == 0 {
+        db.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM merge_queue WHERE worktree=?1 AND claim_owner IS NOT NULL)",
+            [wt],
+            |row| row.get::<_, bool>(0),
+        )?
+    } else {
+        false
+    };
+    if claimed {
+        tracing::warn!(
+            target: "thegn::db",
+            worktree = %wt,
+            "kept the merge-queue row of a removed worktree: claimed by an active drain"
+        );
+    }
+    // Audit events follow their queue row: a row kept above (claimed by a
+    // drain, or a retained cleanup hold) keeps its events; otherwise the
+    // path's events go with the worktree.
+    if deleted > 0 || orphan_events == OrphanEvents::Drop {
+        db.conn().execute(
+            "DELETE FROM merge_queue_events WHERE worktree=?1 \
+             AND NOT EXISTS (SELECT 1 FROM merge_queue WHERE worktree=?1)",
+            params![wt],
+        )?;
+    }
+    Ok(())
+}
+
+/// What `retire_worktree_rows` does with audit events whose queue row was
+/// removed before the call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OrphanEvents {
+    /// The events go with the worktree (single-worktree close/delete).
+    Drop,
+    /// The events stay as history: workspace forget removes queue rows through
+    /// `remove_merge_entry_as`, which records an event meant to outlive them.
+    Keep,
+}
+
 /// The recheck, uniqueness scan and insert behind a slug claim. The caller
 /// holds the write lock (an IMMEDIATE transaction).
 fn claim_repo_slug(db: &Db, repo_path: &str, base: &str) -> Result<String> {
@@ -269,7 +338,9 @@ fn claim_repo_slug(db: &Db, repo_path: &str, base: &str) -> Result<String> {
             .conn()
             .prepare("SELECT slug FROM repo_slugs WHERE repo_path != ?1")?;
         let rows = stmt.query_map(params![repo_path], |r| r.get::<_, String>(0))?;
-        rows.filter_map(|r| r.ok()).collect()
+        // A row that fails to decode must fail the claim: skipping it would
+        // leave its slug out of `taken` and let two repos share a prefix.
+        rows.collect::<rusqlite::Result<_>>()?
     };
     let mut cand = base.to_string();
     let mut n = 1;
@@ -629,52 +700,7 @@ impl WorkspaceStore for Db {
     fn del_worktree(&self, wt: &str) -> Result<()> {
         self.conn()
             .execute("DELETE FROM worktrees WHERE worktree=?1", params![wt])?;
-        self.conn().execute(
-            "UPDATE notifications SET read=1 WHERE worktree_path=?1 AND read=0",
-            params![wt],
-        )?;
-        delete_worktree_cache_rows(self, wt)?;
-        // And the per-worktree status caches + queue row. Every delete path
-        // (interactive close, the registry reap for a dir removed outside
-        // thegn, the stale-group prune) funnels through here — before this,
-        // only the interactive path removed the merge-queue row, so `git
-        // worktree remove` in a shell left the MQ badge counting a branch
-        // that no longer exists, and a worktree recreated at the same path
-        // inherited the old one's CI failure (an instant ✋) and stale glyphs.
-        // A recognized cleanup hold is independent retained branch history,
-        // not a live-worktree cache. Generic hydration/reaping must not erase
-        // it; explicit queue dismissal still uses remove_merge_entry.
-        crate::db_aux::reap_expired_landed_claim(self.conn(), wt)?;
-        let deleted = self.conn().execute(
-            "DELETE FROM merge_queue WHERE worktree=?1 AND claim_owner IS NULL \
-             AND NOT(status='landed' AND error_detail IS ?2)",
-            params![wt, crate::merge_sweep::CleanupHold::BranchRetained.marker()],
-        )?;
-        let claimed = if deleted == 0 {
-            self.conn().query_row(
-                "SELECT EXISTS(SELECT 1 FROM merge_queue WHERE worktree=?1 AND claim_owner IS NOT NULL)",
-                [wt],
-                |row| row.get::<_, bool>(0),
-            )?
-        } else {
-            false
-        };
-        if claimed {
-            tracing::warn!(
-                target: "thegn::db",
-                worktree = %wt,
-                "kept the merge-queue row of a removed worktree: claimed by an active drain"
-            );
-        }
-        // Audit events follow their queue row: a row kept above (claimed by a
-        // drain, or a retained cleanup hold) keeps its events; otherwise the
-        // path's events go with the worktree.
-        self.conn().execute(
-            "DELETE FROM merge_queue_events WHERE worktree=?1 \
-             AND NOT EXISTS (SELECT 1 FROM merge_queue WHERE worktree=?1)",
-            params![wt],
-        )?;
-        Ok(())
+        retire_worktree_rows(self, wt, OrphanEvents::Drop)
     }
 
     /// Forget every registry worktree row owned by a repo (no disk side
@@ -689,11 +715,7 @@ impl WorkspaceStore for Db {
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         for wt in &worktrees {
-            delete_worktree_cache_rows(self, wt)?;
-            self.conn().execute(
-                "UPDATE notifications SET read=1 WHERE worktree_path=?1 AND read=0",
-                params![wt],
-            )?;
+            retire_worktree_rows(self, wt, OrphanEvents::Keep)?;
         }
         self.conn().execute(
             "DELETE FROM worktrees WHERE repo_path=?1",
@@ -751,7 +773,7 @@ impl WorkspaceStore for Db {
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         for wt in &worktrees {
-            delete_worktree_cache_rows(self, wt)?;
+            retire_worktree_rows(self, wt, OrphanEvents::Drop)?;
         }
         self.conn().execute(
             "DELETE FROM worktrees WHERE repo_path=?1 AND tab_name=?2",
@@ -973,20 +995,29 @@ impl WorkspaceStore for Db {
     }
 
     fn del_folder(&self, folder_id: i64) -> Result<()> {
-        let tx = self.conn().unchecked_transaction()?;
-        tx.execute(
+        let base_conn = self.conn();
+        // Keep standalone deletes atomic, while joining a caller's transaction.
+        let tx = if base_conn.is_autocommit() {
+            Some(base_conn.unchecked_transaction()?)
+        } else {
+            None
+        };
+        let conn = tx.as_deref().unwrap_or(base_conn);
+        conn.execute(
             "UPDATE worktrees SET folder_id = NULL WHERE folder_id = ?1",
             params![folder_id],
         )?;
-        tx.execute(
+        conn.execute(
             "UPDATE terminals SET folder_id = NULL WHERE folder_id = ?1",
             params![folder_id],
         )?;
-        tx.execute(
+        conn.execute(
             "DELETE FROM folders WHERE folder_id = ?1",
             params![folder_id],
         )?;
-        tx.commit()?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -2975,6 +3006,75 @@ mod tests {
                 .unwrap()
                 .read
         );
+    }
+
+    /// THE-3294: closing a worktree by tab, or forgetting a whole repo, must
+    /// retire the same side rows `del_worktree` does: unread notifications and
+    /// the unclaimed merge-queue row with its audit events.
+    #[test]
+    fn tab_and_repo_deletes_retire_notifications_and_merge_queue() {
+        use crate::store::{NotificationStore, WorktreeAuxStore};
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("app/a", "/repo", "/wt/a", "a", None, None)
+            .unwrap();
+        db.put_worktree("app/b", "/repo2", "/wt/b", "b", None, None)
+            .unwrap();
+        let mut ids = Vec::new();
+        for wt in ["/wt/a", "/wt/b"] {
+            ids.push(
+                db.put_notification("process_failed", "make", "failed", wt)
+                    .unwrap(),
+            );
+            db.enqueue_merge(wt, "feat", "main").unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO merge_queue_events(worktree, operation, outcome, \
+                     old_status, row_updated_at, actor, at_ms) \
+                     VALUES(?1, 'enqueue', 'applied', 'queued', 1, 'test', 1)",
+                    params![wt],
+                )
+                .unwrap();
+        }
+
+        db.del_worktree_for_tab("/repo", "app/a").unwrap();
+        db.del_worktrees_for_repo("/repo2").unwrap();
+
+        let notes = db.get_all_notifications(10).unwrap();
+        for id in ids {
+            assert!(notes.iter().find(|n| n.id == id).unwrap().read);
+        }
+        assert!(db.list_merge_queue().unwrap().is_empty());
+        let events: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM merge_queue_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(events, 0);
+    }
+
+    #[test]
+    fn del_folder_works_inside_an_existing_transaction() {
+        let db = Db::open_memory().unwrap();
+        db.put_workspace("/repo", "app", "repo").unwrap();
+        let folder = db.create_folder("/repo", "f").unwrap();
+
+        db.transaction(|db| db.del_folder(folder)).unwrap();
+
+        assert!(db.folders_for_workspace("/repo").unwrap().is_empty());
+    }
+
+    /// THE-3294: a repo_slugs row whose slug fails to decode must fail the
+    /// claim, not drop out of the uniqueness scan and let a slug collide.
+    #[test]
+    fn claim_repo_slug_fails_on_an_undecodable_slug_row() {
+        let db = Db::open_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO repo_slugs(repo_path, slug) VALUES('/other', X'00ff')",
+                [],
+            )
+            .unwrap();
+
+        assert!(super::claim_repo_slug(&db, "/repo", "app").is_err());
     }
 
     /// The LOC cache had no cascade at all, which is how a live DB came to hold
