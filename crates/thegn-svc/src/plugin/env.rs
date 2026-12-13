@@ -5,6 +5,7 @@
 //! secret broker.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -15,11 +16,19 @@ use super::{LoadedPlugin, SpecProblem};
 /// Host-owned location for persistent plugin state.
 pub const PLUGIN_STATE_DIR_ENV: &str = "THEGN_PLUGIN_STATE_DIR";
 
+/// Map key that marks a resolved environment as a trusted-native launch.
+///
+/// It contains `=`, so it can never name a real environment variable and is
+/// never passed to the plugin. Its presence makes `apply_plugin_env` pass the
+/// full ambient environment as `OsString` pairs, so variables whose name or
+/// value is not UTF-8 (`LS_COLORS`, a Latin-1 project variable) survive.
+pub(crate) const INHERIT_AMBIENT_KEY: &str = "=thegn-trusted-native-ambient";
+
 /// Ambient names passed to plugins that are not trusted native code.
 ///
 /// This excludes credentials, agent sockets, XDG runtime paths, thegn control
 /// endpoints, and proxy settings. A trusted-native config entry receives the
-/// full ambient environment through [`resolve_env`].
+/// full ambient environment at spawn time instead.
 /// `LLVM_PROFILE_FILE` is a coverage-output path present only in instrumented builds, not a credential.
 pub(crate) const AMBIENT_ALLOWLIST: &[&str] = &[
     "PATH",
@@ -67,14 +76,34 @@ pub(crate) fn ambient_allowlisted() -> Vec<(String, String)> {
 }
 
 pub(crate) fn apply_plugin_env(cmd: &mut Command, env: &BTreeMap<String, String>) {
-    cmd.env_clear().envs(ambient_allowlisted()).envs(env);
+    apply_plugin_env_from(cmd, env, std::env::vars_os);
+}
+
+/// `apply_plugin_env` with the trusted-native ambient source injected.
+fn apply_plugin_env_from<I>(
+    cmd: &mut Command,
+    env: &BTreeMap<String, String>,
+    ambient: impl FnOnce() -> I,
+) where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    cmd.env_clear();
+    if env.contains_key(INHERIT_AMBIENT_KEY) {
+        cmd.envs(ambient());
+    } else {
+        cmd.envs(ambient_allowlisted());
+    }
+    cmd.envs(
+        env.iter()
+            .filter(|(key, _)| key.as_str() != INHERIT_AMBIENT_KEY),
+    );
 }
 
 /// Resolve the complete plugin environment beyond the fixed ambient allowlist.
-/// Trusted-native plugins receive a snapshot of the full ambient environment
-/// when this function runs (on plugin load or reload), rather than a live view
-/// at spawn time. In practice the two are equivalent because thegn does not
-/// mutate its own environment after startup.
+/// For a trusted-native plugin the map holds the configured entries plus an
+/// internal marker; the full ambient environment (including non-UTF-8
+/// variables) is added when the process is spawned, and the configured entries
+/// override it.
 pub fn resolve_env(plugin: &LoadedPlugin) -> Result<BTreeMap<String, String>, SpecProblem> {
     resolve_env_with(plugin, crate::secret::resolve_ref)
 }
@@ -140,19 +169,17 @@ fn resolve_env_with(
 ) -> Result<BTreeMap<String, String>, SpecProblem> {
     let id = plugin.spec.manifest.id.as_str();
     let consumer = format!("plugin:{id}");
-    let mut env = if plugin.spec.trusted_native {
-        std::env::vars_os()
-            .filter_map(
-                |(key, value)| match (key.into_string(), value.into_string()) {
-                    (Ok(key), Ok(value)) => Some((key, value)),
-                    _ => None,
-                },
-            )
-            .collect()
-    } else {
-        BTreeMap::new()
-    };
+    let mut env = BTreeMap::new();
+    if plugin.spec.trusted_native {
+        env.insert(INHERIT_AMBIENT_KEY.to_string(), String::new());
+    }
     for (key, raw) in &plugin.spec.env {
+        if key == INHERIT_AMBIENT_KEY {
+            return Err(SpecProblem {
+                plugin: id.to_string(),
+                problem: format!("refused: env key {key:?} is reserved by the host; plugin not started"),
+            });
+        }
         let reference = SecretRef::parse(raw, BareAs::Literal);
         if reference.is_literal() {
             env.insert(key.clone(), raw.clone());
@@ -308,6 +335,12 @@ mod tests {
         assert!(resolve_env(&keyring).is_err());
     }
 
+    fn applied_env(cmd: &Command) -> BTreeMap<OsString, Option<OsString>> {
+        cmd.get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(std::ffi::OsStr::to_os_string)))
+            .collect()
+    }
+
     #[test]
     fn trusted_native_plugin_inherits_the_ambient_environment() {
         let _env = thegn_core::testenv::EnvGuard::set(&[
@@ -318,8 +351,80 @@ mod tests {
         plugin.spec.trusted_native = true;
 
         let resolved = resolve_env(&plugin).unwrap();
-        assert_eq!(resolved["THEGN_B53_PLUGIN_SECRET"], "ambient");
         assert_eq!(resolved["THEGN_B53_PLUGIN_OVERRIDE"], "configured");
+        let mut cmd = Command::new("true");
+        apply_plugin_env(&mut cmd, &resolved);
+        let applied = applied_env(&cmd);
+        assert_eq!(
+            applied[&OsString::from("THEGN_B53_PLUGIN_SECRET")],
+            Some("ambient".into())
+        );
+        assert_eq!(
+            applied[&OsString::from("THEGN_B53_PLUGIN_OVERRIDE")],
+            Some("configured".into())
+        );
+        assert!(!applied.contains_key(&OsString::from(INHERIT_AMBIENT_KEY)));
+    }
+
+    /// THE-3329: a trusted-native launch used to snapshot the ambient
+    /// environment into `String` pairs, silently dropping every variable whose
+    /// name or value is not UTF-8.
+    #[test]
+    fn trusted_native_launch_keeps_non_utf8_ambient_variables() {
+        let non_utf8 = crate::plugin::platform::non_utf8_path_for_test(Path::new("/tmp"))
+            .and_then(|path| path.file_name().map(OsString::from));
+        let Some(non_utf8) = non_utf8 else {
+            return;
+        };
+        let latin1_value = non_utf8.clone();
+        let latin1_key = non_utf8;
+        let ambient = vec![
+            (OsString::from("LS_COLORS"), latin1_value.clone()),
+            (latin1_key.clone(), OsString::from("v")),
+            (OsString::from("CONFIGURED"), OsString::from("ambient")),
+        ];
+        let mut plugin = make_plugin(&[("CONFIGURED", "configured")], None);
+        plugin.spec.trusted_native = true;
+        let resolved = resolve_env_with(&plugin, |_, _| None).unwrap();
+
+        let mut cmd = Command::new("true");
+        apply_plugin_env_from(&mut cmd, &resolved, || ambient);
+        let applied = applied_env(&cmd);
+
+        assert_eq!(applied[&OsString::from("LS_COLORS")], Some(latin1_value));
+        assert_eq!(applied[&latin1_key], Some(OsString::from("v")));
+        assert_eq!(
+            applied[&OsString::from("CONFIGURED")],
+            Some(OsString::from("configured"))
+        );
+        assert!(!applied.contains_key(&OsString::from(INHERIT_AMBIENT_KEY)));
+    }
+
+    #[test]
+    fn directory_manifest_cannot_opt_into_ambient_environment() {
+        let mut plugin = make_plugin(&[(INHERIT_AMBIENT_KEY, "")], Some(PathBuf::from("plugin")));
+        plugin.spec.trusted_native = false;
+        let result = resolve_env_with(&plugin, |_, _| None);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn untrusted_launch_ignores_the_full_ambient_source() {
+        let plugin = make_plugin(&[("PLUGIN_SETTING", "configured")], None);
+        let resolved = resolve_env_with(&plugin, |_, _| None).unwrap();
+        let mut cmd = Command::new("true");
+        apply_plugin_env_from(&mut cmd, &resolved, || {
+            vec![(
+                OsString::from("THEGN_B53_PLUGIN_SECRET"),
+                OsString::from("x"),
+            )]
+        });
+        let applied = applied_env(&cmd);
+        assert!(!applied.contains_key(&OsString::from("THEGN_B53_PLUGIN_SECRET")));
+        assert_eq!(
+            applied[&OsString::from("PLUGIN_SETTING")],
+            Some(OsString::from("configured"))
+        );
     }
 
     #[test]
