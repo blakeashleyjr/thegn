@@ -56,8 +56,8 @@ fn clear_in(anchor: &Path, sandbox: &str) {
 fn is_marked_in(anchor: &Path, sandbox: &str) -> bool {
     valid_sandbox_name(sandbox)
         && existing_dir(anchor)
-            .and_then(|dir| dir.entry_exists_nofollow(sandbox).ok())
-            .unwrap_or(false)
+            .and_then(|dir| dir.metadata_nofollow(sandbox).ok().flatten())
+            .is_some_and(|metadata| metadata.is_file())
 }
 
 /// Record that `sandbox` may hold commits not yet pulled back.
@@ -89,7 +89,16 @@ fn count_in(anchor: &Path) -> usize {
         .map(|names| {
             names
                 .iter()
-                .filter(|name| name.to_str().is_some_and(valid_sandbox_name))
+                .filter(|name| {
+                    name.to_str().is_some_and(|name| {
+                        valid_sandbox_name(name)
+                            && dir
+                                .metadata_nofollow(name)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|metadata| metadata.is_file())
+                    })
+                })
                 .count()
         })
         .unwrap_or(0)
@@ -157,7 +166,8 @@ mod tests {
         let dir = thegn_core::util::xdg_state_home().join(rel());
         std::fs::write(dir.join(".DS_Store"), b"").unwrap();
         std::fs::write(dir.join("tg-abc~"), b"").unwrap();
-        std::fs::create_dir(dir.join("Sub")).unwrap();
+        std::fs::create_dir(dir.join("tg-stray")).unwrap();
         assert_eq!(count(), 1, "only the one real marker counts");
+        assert!(!is_marked("tg-stray"));
     }
 }

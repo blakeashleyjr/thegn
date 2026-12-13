@@ -319,6 +319,8 @@ work before `--apply`.
 When a terminal session ends, thegn writes a marker under
 `$XDG_STATE_HOME/thegn/vercel/unpulled/<name>`. The Environments panel row and `thegn doctor` (a count) show it. Press `p` on the row (or run
 `thegn env pull <worktree>`) to pull; a successful pull clears the marker.
+Only regular files with valid sandbox names count as markers; directories and
+symlinks in that directory are ignored.
 `p` is an explicit key, so it may resume the sandbox. There is no background
 resume and no timer.
 

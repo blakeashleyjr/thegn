@@ -84,19 +84,11 @@ pub fn run(cfg: &Config, id: &str, cmd: &[String]) -> Result<()> {
     if std::io::stdin().is_terminal() {
         // TTY only: resolve the env this sandbox belongs to (ledger owner ->
         // its bound env, else the only vercel env) for its provider and mode.
-        let (provider, upload) = match resolve_env(cfg, id) {
-            Some(name) => {
-                let envc = cfg.env.get(&name).ok_or_else(|| refusal(id, cfg))?;
-                let provider = crate::provider_factory::vercel_provider_for(&envc.provider, id)
-                    .ok_or_else(|| unavailable_env(&name))?;
-                (provider, upload_plan(cfg, envc))
-            }
-            None => {
-                let provider = first_vercel_provider(cfg, id)?;
-                let envc = only_vercel_env(cfg).ok_or_else(|| refusal(id, cfg))?;
-                (provider, upload_plan(cfg, envc))
-            }
-        };
+        let name = tty_env_name(cfg, id)?;
+        let envc = cfg.env.get(&name).ok_or_else(|| refusal(id, cfg))?;
+        let provider = crate::provider_factory::vercel_provider_for(&envc.provider, id)
+            .ok_or_else(|| unavailable_env(&name))?;
+        let upload = upload_plan(cfg, envc);
         let code = run_tty(Arc::new(provider), id, argv, env, upload)?;
         std::process::exit(host_exit_code(code));
     }
@@ -144,6 +136,14 @@ fn refusal(id: &str, cfg: &Config) -> anyhow::Error {
         names.len(),
         names.join(", ")
     )
+}
+
+/// Resolve the TTY provider environment before any upload attempt can emit a
+/// continuation diagnostic. Ambiguous ownership is a hard refusal.
+fn tty_env_name(cfg: &Config, id: &str) -> Result<String> {
+    resolve_env(cfg, id)
+        .or_else(|| only_vercel_env(cfg).and_then(|_| vercel_env_names(cfg).into_iter().next()))
+        .ok_or_else(|| refusal(id, cfg))
 }
 
 fn unavailable_env(name: &str) -> anyhow::Error {
@@ -1203,6 +1203,24 @@ mod tests {
         let help = include_str!("../../../docs/help/vercel-sandbox.md");
         assert!(!help.contains("upload is skipped with one warning"));
         assert!(help.contains("`vercel-exec` refuses to open the session"));
+    }
+
+    #[test]
+    fn ambiguous_tty_refusal_reports_binding_guidance_without_continuation_warning() {
+        let mut cfg = Config::default();
+        for name in ["vx-a", "vx-b"] {
+            let mut env = EnvConfig::default();
+            env.provider.provider = "vercel".into();
+            env.provider.model_credentials = ModelCredentials::Upload;
+            cfg.env.insert(name.into(), env);
+        }
+        let error = tty_env_name(&cfg, "sb-1").unwrap_err().to_string();
+        assert!(
+            error.contains("thegn env set <name> --worktree <path>"),
+            "{error}"
+        );
+        assert!(!error.contains("continuing without it"), "{error}");
+        assert!(!error.contains("model login not uploaded"), "{error}");
     }
 
     #[test]
