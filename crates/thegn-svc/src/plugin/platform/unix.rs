@@ -1335,12 +1335,20 @@ mod tests {
         process.leader.killed = true;
         process.leader.signal_override =
             Some(Box::new(|_| Err(io::Error::from_raw_os_error(libc::EPERM))));
-        let result = process.leader.terminate();
+        let terminated = process.leader.terminate().unwrap();
         if cfg!(target_os = "macos") {
-            result.unwrap();
+            assert!(terminated.group_error.is_none());
         } else {
-            // Only macOS reports an exiting process as EPERM; elsewhere it stays an error.
-            assert!(result.is_err());
+            // Only macOS reports an exiting process as EPERM; elsewhere the
+            // group failure is still reported, beside the leader's delivered
+            // kill, so cleanup goes on to reap the leader (THE-3330).
+            assert_eq!(
+                terminated
+                    .group_error
+                    .as_ref()
+                    .and_then(io::Error::raw_os_error),
+                Some(libc::EPERM)
+            );
         }
         runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(5), process.leader.wait_ready())

@@ -520,9 +520,21 @@ mod tests {
         drop(entered_runtime);
         // Park the stdout worker in a blocking read so it cannot finish, then
         // make every cancellation attempt fail with ERROR_ACCESS_DENIED.
+        // The barrier proves the worker dequeued the read before the close
+        // latch is set, so it cannot exit early and count as settled.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
         let (reply, _result) = oneshot::channel();
         let worker = &mut process.stdout.as_mut().unwrap().worker;
-        worker.send(Operation::Read(reply)).unwrap();
+        worker
+            .send(Operation::ReadPaused {
+                entered: entered_tx,
+                resume: resume_rx,
+                reply,
+            })
+            .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        resume_tx.send(()).unwrap();
         worker.cancel_error_override = Some(5);
         let settled =
             runtime.block_on(process.settle_pipes(Instant::now() + Duration::from_millis(200)));
