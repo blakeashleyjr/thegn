@@ -95,9 +95,9 @@ impl SpritesProvider {
     /// (OpenAPI "Kill Exec Session").
     ///
     /// A missing session is already in the requested state, so 404 is treated
-    /// as success. The NDJSON response body is drained without exposing its
-    /// contents and is capped at 64 KiB to prevent an unbounded control-plane
-    /// response.
+    /// as success without reading its body. A successful NDJSON response body
+    /// is drained without exposing its contents and is capped at 64 KiB to
+    /// prevent an unbounded control-plane response.
     pub async fn kill_exec_session(&self, id: &str, session: &str) -> Result<()> {
         let id = super::checked_sprite_name(id)?;
         let session = super::checked_exec_session(session)?;
@@ -110,7 +110,9 @@ impl SpritesProvider {
             .push("exec")
             .push(session)
             .push("kill");
-        url.query_pairs_mut().append_pair("signal", "SIGHUP");
+        url.query_pairs_mut()
+            .append_pair("signal", "SIGHUP")
+            .append_pair("timeout", "5s");
 
         let mut response = self
             .client
@@ -120,6 +122,15 @@ impl SpritesProvider {
             .send()
             .await
             .context("sprites: kill exec session")?;
+        // Status first: a "session already gone" 404 is success however large
+        // its body, and an error status needs no body to report.
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        if !status.is_success() {
+            bail!("sprites: kill exec session request failed ({status})");
+        }
         const MAX_KILL_BODY_BYTES: usize = 64 * 1024;
         let mut body_len = 0;
         while let Some(chunk) = response
@@ -131,14 +142,6 @@ impl SpritesProvider {
                 bail!("sprites: kill exec response exceeds size limit");
             }
             body_len += chunk.len();
-        }
-
-        let status = response.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Ok(());
-        }
-        if !status.is_success() {
-            bail!("sprites: kill exec session request failed ({status})");
         }
         Ok(())
     }
@@ -460,8 +463,41 @@ mod tests {
                 .into_owned()
                 .collect::<Vec<_>>();
             assert!(query.contains(&("signal".into(), "SIGHUP".into())));
+            assert!(query.contains(&("timeout".into(), "5s".into())));
             assert_eq!(authorization.as_deref(), Some("Bearer test-token"));
             drop(requests);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn kill_exec_session_404_with_oversized_body_is_idempotent_success() {
+        use axum::Router;
+        use axum::routing::any;
+
+        let big = "x".repeat(256 * 1024);
+        for (status, expected_ok) in [
+            (axum::http::StatusCode::NOT_FOUND, true),
+            (axum::http::StatusCode::OK, false),
+        ] {
+            let body = big.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    Router::new().fallback(any(move || {
+                        let body = body.clone();
+                        async move { (status, body) }
+                    })),
+                )
+                .await
+                .unwrap();
+            });
+            let provider =
+                SpritesProvider::new(&format!("http://{address}/v1"), "test-token", "test");
+            let result = provider.kill_exec_session("test", "gone").await;
+            assert_eq!(result.is_ok(), expected_ok, "status {status}: {result:?}");
             server.abort();
         }
     }

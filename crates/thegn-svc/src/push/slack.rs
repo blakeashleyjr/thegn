@@ -164,6 +164,25 @@ mod tests {
     }
 
     #[test]
+    fn legacy_publish_empty_body_never_sends_empty_section() {
+        let msg = PushMessage {
+            title: "thegn".into(),
+            body: String::new(),
+            priority: Priority::Notice,
+            tags: Vec::new(),
+        };
+        let value = payload(&legacy_rendered(&msg, MarkdownFlavor::Slack));
+        assert_eq!(value["blocks"][0]["text"]["text"], "thegn");
+        assert_eq!(value["text"], "thegn");
+        let msg = PushMessage {
+            body: "real body".into(),
+            ..msg
+        };
+        let value = payload(&legacy_rendered(&msg, MarkdownFlavor::Slack));
+        assert_eq!(value["blocks"][0]["text"]["text"], "real body");
+    }
+
+    #[test]
     fn colors_cover_all_priorities() {
         assert_ne!(
             priority_color(Priority::Info),
