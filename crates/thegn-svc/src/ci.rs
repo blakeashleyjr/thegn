@@ -154,10 +154,21 @@ pub struct CiRunDetail {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CiDetailIncomplete {
-    PageBudget { pages: usize },
-    RowBudget { rows: usize },
-    ByteBudget { bytes: usize },
-    Deadline { secs: u64 },
+    PageBudget {
+        pages: usize,
+    },
+    RowBudget {
+        rows: usize,
+    },
+    ByteBudget {
+        bytes: usize,
+    },
+    Deadline {
+        secs: u64,
+    },
+    /// A later page repeated jobs from an earlier one because the job list
+    /// changed while it was paged (GitLab pages by offset).
+    ShiftedPages,
 }
 
 impl CiDetailIncomplete {
@@ -175,6 +186,7 @@ impl CiDetailIncomplete {
             Self::Deadline { secs } => {
                 format!("job list stopped after {secs} seconds (time budget)")
             }
+            Self::ShiftedPages => "job list changed while it was paged (pages shifted)".to_owned(),
         }
     }
 }
@@ -2145,8 +2157,11 @@ impl CiProvider for GitlabCi {
                 run.id
             )));
         }
+        // The time budget the job pages actually get: the detail deadline, or
+        // the shorter operation deadline, reported if a page is cut by it.
+        let page_budget = deadline.saturating_duration_since(Instant::now());
         let (jobs, discarded_jobs, incomplete) =
-            collect_gitlab_jobs(GITLAB_JOBS_MAX_BYTES, |page, remaining| {
+            collect_gitlab_jobs(GITLAB_JOBS_MAX_BYTES, page_budget, |page, remaining| {
                 let Some((timeout, clipped)) =
                     gitlab_page_timeout(deadline.saturating_duration_since(Instant::now()))
                 else {
@@ -2155,17 +2170,17 @@ impl CiProvider for GitlabCi {
                 let endpoint =
                     format!("{jobs_endpoint}?per_page={GITLAB_JOBS_PAGE_SIZE}&page={page}");
                 let cmd = self.command(loc, &remote, &["api", &endpoint])?;
-                let secrets = command_secrets(&cmd);
-                let result = crate::issue::gh_run::run_blocking(
+                fetch_gitlab_jobs_page(
+                    crate::plugin::proc::bounded_group_termination_supported(),
                     cmd,
                     crate::issue::gh_run::Limits {
                         timeout,
                         max_stdout: remaining,
                         max_stderr: CI_CLI_MAX_STDERR,
                     },
+                    clipped,
                     &self.cancel,
-                );
-                gitlab_page_result(result, clipped, &secrets)
+                )
             })?;
         if discarded_jobs > 0 {
             tracing::warn!(target: "thegn::ci", discarded_rows = discarded_jobs, "discarded malformed GitLab job rows");
@@ -2306,6 +2321,29 @@ fn gitlab_page_timeout(left: Duration) -> Option<(Duration, bool)> {
     }
 }
 
+/// Run one GitLab job-page command. Like every CI subprocess it requires
+/// process-tree supervision, checked before anything is spawned.
+fn fetch_gitlab_jobs_page(
+    tree_supervision_supported: bool,
+    cmd: Command,
+    limits: crate::issue::gh_run::Limits,
+    clipped: bool,
+    cancel: &AtomicBool,
+) -> Result<GitlabJobPage, CiError> {
+    require_ci_process_tree_supervision_for(tree_supervision_supported)?;
+    let secrets = command_secrets(&cmd);
+    let result = crate::issue::gh_run::run_blocking(cmd, limits, cancel);
+    gitlab_page_result(result, clipped, &secrets)
+}
+
+/// Whole seconds for a deadline report, rounding a partial second up so a
+/// sub-second budget never reads as zero.
+fn deadline_report_secs(budget: Duration) -> u64 {
+    budget
+        .as_secs()
+        .saturating_add(u64::from(budget.subsec_nanos() > 0))
+}
+
 fn gitlab_page_result(
     result: Result<String, crate::issue::gh_run::RunError>,
     clipped: bool,
@@ -2320,8 +2358,15 @@ fn gitlab_page_result(
     }
 }
 
+/// Page through a GitLab pipeline's jobs. `deadline_budget` is the time the
+/// pages were given; it is what a deadline cut reports. GitLab pages by
+/// offset, so a job added or retried mid-listing shifts later pages: an id
+/// already seen on an earlier page is skipped and the detail marked
+/// incomplete (a job may also have shifted out of view). A duplicate within
+/// one page is a malformed response and fails the detail.
 fn collect_gitlab_jobs(
     max_bytes: usize,
+    deadline_budget: Duration,
     mut fetch: impl FnMut(usize, usize) -> Result<GitlabJobPage, CiError>,
 ) -> Result<(Vec<CiJob>, usize, Option<CiDetailIncomplete>), CiError> {
     let mut jobs = Vec::new();
@@ -2330,6 +2375,7 @@ fn collect_gitlab_jobs(
     let mut bytes = 0usize;
     let mut complete = false;
     let mut incomplete = None;
+    let mut shifted = false;
     for page in 1..=GITLAB_JOBS_MAX_PAGES {
         let remaining = max_bytes.saturating_sub(bytes);
         if page > 1 && remaining == 0 {
@@ -2352,7 +2398,7 @@ fn collect_gitlab_jobs(
             }
             GitlabJobPage::OverDeadline => {
                 incomplete = Some(CiDetailIncomplete::Deadline {
-                    secs: GITLAB_DETAIL_DEADLINE.as_secs(),
+                    secs: deadline_report_secs(deadline_budget),
                 });
                 break;
             }
@@ -2361,15 +2407,20 @@ fn collect_gitlab_jobs(
         let page_rows = decode_provider_json::<Vec<serde_json::Value>>(&jobs_json, "GitLab jobs")?;
         let page_length = page_rows.len();
         let (parsed, discarded) = parse_provider_row(&page_rows, gitlab_job_from_value);
-        for job in &parsed {
-            if !ids.insert(job.id.clone()) {
+        let mut page_ids = std::collections::HashSet::new();
+        for job in parsed {
+            if !page_ids.insert(job.id.clone()) {
                 return Err(CiError::Other(format!(
                     "duplicate GitLab job id {:?}",
                     job.id
                 )));
             }
+            if ids.insert(job.id.clone()) {
+                jobs.push(job);
+            } else {
+                shifted = true;
+            }
         }
-        jobs.extend(parsed);
         discarded_jobs = discarded_jobs.saturating_add(discarded);
         if jobs.len().saturating_add(discarded_jobs) > GITLAB_JOBS_MAX_ROWS {
             jobs.truncate(GITLAB_JOBS_MAX_ROWS.saturating_sub(discarded_jobs));
@@ -2387,6 +2438,9 @@ fn collect_gitlab_jobs(
         incomplete = Some(CiDetailIncomplete::PageBudget {
             pages: GITLAB_JOBS_MAX_PAGES,
         });
+    }
+    if shifted && incomplete.is_none() {
+        incomplete = Some(CiDetailIncomplete::ShiftedPages);
     }
     Ok((jobs, discarded_jobs, incomplete))
 }
@@ -3844,7 +3898,7 @@ mod tests {
     }
 
     #[test]
-    fn gitlab_detail_paginates_and_rejects_incomplete_or_duplicate_pages() {
+    fn gitlab_detail_paginates_and_marks_incomplete_or_shifted_pages() {
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
@@ -3918,13 +3972,11 @@ esac
         assert_eq!(detail.run.jobs.len(), 101);
         assert_eq!(detail.run.jobs[100].state, CiState::Fail);
         assert!(detail.is_complete());
-        assert!(
-            client
-                .run_detail(&loc, "124")
-                .unwrap_err()
-                .to_string()
-                .contains("duplicate GitLab job id")
-        );
+        // Page two repeats job 1 (the list shifted while paging): the jobs
+        // still show, marked incomplete, instead of failing the detail.
+        let shifted = client.run_detail(&loc, "124").unwrap();
+        assert_eq!(shifted.run.jobs.len(), 100);
+        assert_eq!(shifted.incomplete, Some(CiDetailIncomplete::ShiftedPages));
         let partial = client.run_detail(&loc, "125").unwrap();
         assert_eq!(partial.run.jobs.len(), 5_000);
         assert_eq!(
@@ -3983,12 +4035,13 @@ esac
 
     #[test]
     fn gitlab_detail_deadline_cut_after_page_one_returns_typed_partial() {
-        let (jobs, _, incomplete) = collect_gitlab_jobs(usize::MAX, |page, _| match page {
-            1 => Ok(GitlabJobPage::Body(gitlab_jobs_json(1..=100))),
-            2 => Ok(GitlabJobPage::OverDeadline),
-            _ => panic!("unexpected page {page}"),
-        })
-        .unwrap();
+        let (jobs, _, incomplete) =
+            collect_gitlab_jobs(usize::MAX, GITLAB_DETAIL_DEADLINE, |page, _| match page {
+                1 => Ok(GitlabJobPage::Body(gitlab_jobs_json(1..=100))),
+                2 => Ok(GitlabJobPage::OverDeadline),
+                _ => panic!("unexpected page {page}"),
+            })
+            .unwrap();
 
         assert_eq!(jobs.len(), 100);
         assert_eq!(incomplete, Some(CiDetailIncomplete::Deadline { secs: 60 }));
@@ -4004,7 +4057,9 @@ esac
 
     #[test]
     fn gitlab_detail_deadline_on_first_page_is_an_error() {
-        let result = collect_gitlab_jobs(usize::MAX, |_page, _| Ok(GitlabJobPage::OverDeadline));
+        let result = collect_gitlab_jobs(usize::MAX, GITLAB_DETAIL_DEADLINE, |_page, _| {
+            Ok(GitlabJobPage::OverDeadline)
+        });
 
         assert!(matches!(
             result,
@@ -4118,11 +4173,15 @@ esac
     fn gitlab_detail_byte_budget_returns_typed_partial_prefix() {
         let max_bytes = 4 * 1024 * 1024;
         let page_one = gitlab_jobs_json(1..=100);
-        let (jobs, _, incomplete) = collect_gitlab_jobs(max_bytes, |page, _remaining| match page {
-            1 => Ok(GitlabJobPage::Body(page_one.clone())),
-            2 => Ok(GitlabJobPage::OverBudget),
-            _ => panic!("unexpected page {page}"),
-        })
+        let (jobs, _, incomplete) = collect_gitlab_jobs(
+            max_bytes,
+            GITLAB_DETAIL_DEADLINE,
+            |page, _remaining| match page {
+                1 => Ok(GitlabJobPage::Body(page_one.clone())),
+                2 => Ok(GitlabJobPage::OverBudget),
+                _ => panic!("unexpected page {page}"),
+            },
+        )
         .unwrap();
 
         assert_eq!(jobs.len(), 100);
@@ -4145,13 +4204,14 @@ esac
         let page_one = gitlab_jobs_json(1..=100);
         let max_bytes = page_one.len();
         let mut calls = 0usize;
-        let (jobs, _, incomplete) = collect_gitlab_jobs(max_bytes, |page, remaining| {
-            calls += 1;
-            assert_eq!(page, 1);
-            assert_eq!(remaining, max_bytes);
-            Ok(GitlabJobPage::Body(page_one.clone()))
-        })
-        .unwrap();
+        let (jobs, _, incomplete) =
+            collect_gitlab_jobs(max_bytes, GITLAB_DETAIL_DEADLINE, |page, remaining| {
+                calls += 1;
+                assert_eq!(page, 1);
+                assert_eq!(remaining, max_bytes);
+                Ok(GitlabJobPage::Body(page_one.clone()))
+            })
+            .unwrap();
 
         assert_eq!(calls, 1);
         assert_eq!(jobs.len(), 100);
@@ -4163,7 +4223,9 @@ esac
 
     #[test]
     fn gitlab_detail_first_page_over_byte_budget_is_an_error() {
-        let result = collect_gitlab_jobs(1, |_page, _remaining| Ok(GitlabJobPage::OverBudget));
+        let result = collect_gitlab_jobs(1, GITLAB_DETAIL_DEADLINE, |_page, _remaining| {
+            Ok(GitlabJobPage::OverBudget)
+        });
         assert!(matches!(
             result,
             Err(CiError::TooLarge(message)) if message == "provider output byte budget exhausted"
@@ -4175,11 +4237,16 @@ esac
     #[test]
     fn gitlab_detail_page_two_fetch_error_fails_the_whole_detail() {
         let page_one = gitlab_jobs_json(1..=100);
-        let result = collect_gitlab_jobs(usize::MAX, |page, _remaining| match page {
-            1 => Ok(GitlabJobPage::Body(page_one.clone())),
-            2 => Err(CiError::Other("boom".into())),
-            _ => panic!("unexpected page {page}"),
-        });
+        let result =
+            collect_gitlab_jobs(
+                usize::MAX,
+                GITLAB_DETAIL_DEADLINE,
+                |page, _remaining| match page {
+                    1 => Ok(GitlabJobPage::Body(page_one.clone())),
+                    2 => Err(CiError::Other("boom".into())),
+                    _ => panic!("unexpected page {page}"),
+                },
+            );
 
         assert!(matches!(result, Err(CiError::Other(message)) if message == "boom"));
     }
@@ -4189,24 +4256,30 @@ esac
     #[test]
     fn gitlab_detail_page_two_decode_error_fails_the_whole_detail() {
         let page_one = gitlab_jobs_json(1..=100);
-        let result = collect_gitlab_jobs(usize::MAX, |page, _remaining| match page {
-            1 => Ok(GitlabJobPage::Body(page_one.clone())),
-            2 => Ok(GitlabJobPage::Body("{not json".into())),
-            _ => panic!("unexpected page {page}"),
-        });
+        let result =
+            collect_gitlab_jobs(
+                usize::MAX,
+                GITLAB_DETAIL_DEADLINE,
+                |page, _remaining| match page {
+                    1 => Ok(GitlabJobPage::Body(page_one.clone())),
+                    2 => Ok(GitlabJobPage::Body("{not json".into())),
+                    _ => panic!("unexpected page {page}"),
+                },
+            );
 
         assert!(matches!(result, Err(CiError::Malformed(_))));
     }
 
     #[test]
     fn gitlab_detail_collector_keeps_page_and_row_rules() {
-        let (jobs, _, page_incomplete) = collect_gitlab_jobs(usize::MAX, |page, _remaining| {
-            let first_id = ((page - 1) * GITLAB_JOBS_PAGE_SIZE + 1) as u64;
-            Ok(GitlabJobPage::Body(gitlab_jobs_json(
-                first_id..=first_id + (GITLAB_JOBS_PAGE_SIZE as u64 - 1),
-            )))
-        })
-        .unwrap();
+        let (jobs, _, page_incomplete) =
+            collect_gitlab_jobs(usize::MAX, GITLAB_DETAIL_DEADLINE, |page, _remaining| {
+                let first_id = ((page - 1) * GITLAB_JOBS_PAGE_SIZE + 1) as u64;
+                Ok(GitlabJobPage::Body(gitlab_jobs_json(
+                    first_id..=first_id + (GITLAB_JOBS_PAGE_SIZE as u64 - 1),
+                )))
+            })
+            .unwrap();
         assert_eq!(jobs.len(), GITLAB_JOBS_MAX_ROWS);
         assert_eq!(
             page_incomplete,
@@ -4216,7 +4289,7 @@ esac
         );
 
         let (row_jobs, discarded, row_incomplete) =
-            collect_gitlab_jobs(usize::MAX, |_page, _remaining| {
+            collect_gitlab_jobs(usize::MAX, GITLAB_DETAIL_DEADLINE, |_page, _remaining| {
                 Ok(GitlabJobPage::Body(gitlab_jobs_json(
                     1..=(GITLAB_JOBS_MAX_ROWS as u64 + 1),
                 )))
@@ -4229,19 +4302,90 @@ esac
                 rows: GITLAB_JOBS_MAX_ROWS
             })
         );
+    }
 
-        let duplicate = collect_gitlab_jobs(usize::MAX, |page, _remaining| {
-            let body = if page == 1 {
-                gitlab_jobs_json(1..=100)
-            } else {
-                gitlab_jobs_json(1..=1)
-            };
-            Ok(GitlabJobPage::Body(body))
+    // THE-3332: an offset-paged list that shifts mid-listing repeats an id on
+    // a later page; skip it and mark the detail incomplete instead of failing.
+    #[test]
+    fn gitlab_detail_later_page_duplicate_is_skipped_and_marked_shifted() {
+        let (jobs, discarded, incomplete) =
+            collect_gitlab_jobs(usize::MAX, GITLAB_DETAIL_DEADLINE, |page, _remaining| {
+                let body = match page {
+                    1 => gitlab_jobs_json(1..=100),
+                    2 => gitlab_jobs_json(100..=102),
+                    _ => panic!("unexpected page {page}"),
+                };
+                Ok(GitlabJobPage::Body(body))
+            })
+            .unwrap();
+        let ids: Vec<_> = jobs.iter().map(|job| job.id.as_str()).collect();
+        assert_eq!(jobs.len(), 102);
+        assert_eq!(ids.iter().filter(|id| **id == "100").count(), 1);
+        assert_eq!(ids[100..], ["101", "102"]);
+        assert_eq!(discarded, 0);
+        assert_eq!(incomplete, Some(CiDetailIncomplete::ShiftedPages));
+        assert!(
+            CiDetailIncomplete::ShiftedPages
+                .reason()
+                .contains("pages shifted")
+        );
+    }
+
+    #[test]
+    fn gitlab_detail_duplicate_within_one_page_is_malformed() {
+        let result = collect_gitlab_jobs(usize::MAX, GITLAB_DETAIL_DEADLINE, |_page, _| {
+            Ok(GitlabJobPage::Body(
+                r#"[{"id":1,"name":"a","status":"success"},{"id":1,"name":"b","status":"success"}]"#
+                    .into(),
+            ))
         });
         assert!(matches!(
-            duplicate,
+            result,
             Err(CiError::Other(message)) if message.contains("duplicate GitLab job id")
         ));
+    }
+
+    // THE-3332: a shorter operation deadline clips the job pages; the reason
+    // must name that budget, not the 60-second detail deadline.
+    #[test]
+    fn gitlab_detail_deadline_reports_the_effective_budget() {
+        for (budget, secs) in [
+            (Duration::from_secs(7), 7),
+            (Duration::from_millis(2_500), 3),
+            (Duration::from_millis(1), 1),
+        ] {
+            let (_, _, incomplete) =
+                collect_gitlab_jobs(usize::MAX, budget, |page, _| match page {
+                    1 => Ok(GitlabJobPage::Body(gitlab_jobs_json(1..=100))),
+                    _ => Ok(GitlabJobPage::OverDeadline),
+                })
+                .unwrap();
+            assert_eq!(incomplete, Some(CiDetailIncomplete::Deadline { secs }));
+        }
+    }
+
+    // THE-3332: job pages are CI subprocesses too; without process-tree
+    // supervision the page must be refused before anything is spawned.
+    #[test]
+    fn gitlab_job_page_requires_process_tree_supervision() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("spawned");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("touch '{}'; printf '[]'", marker.display()));
+        let result = fetch_gitlab_jobs_page(
+            false,
+            cmd,
+            crate::issue::gh_run::Limits {
+                timeout: Duration::from_secs(5),
+                max_stdout: 1024,
+                max_stderr: 1024,
+            },
+            false,
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(result, Err(CiError::Unsupported(_))));
+        assert!(!marker.exists());
     }
 
     #[test]

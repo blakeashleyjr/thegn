@@ -610,8 +610,9 @@ provider log fetches at once; a cache-missing request waits up to 30 seconds
 for a slot and is then refused as busy (`unavailable`).
 
 When a GitLab job list reaches its page, row, byte or time budget (one minute
-for the whole run detail), `thegn ci view` and `ci logs` warn that the list is
-incomplete and show the first jobs. Incomplete
+for the whole run detail, or less when the operation has a shorter deadline),
+or the list changes while it is paged, `thegn ci view` and `ci logs` warn that
+the list is incomplete and show the jobs fetched. Incomplete
 details are not used to ingest job logs, so their logs are not cached and CI
 autofix does not start from them. `thegn ci trigger -i KEY=VALUE` inputs are
 validated before any provider request; malformed or duplicate keys, control

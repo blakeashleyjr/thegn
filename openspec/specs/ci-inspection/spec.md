@@ -46,6 +46,28 @@ CI SHALL be modeled as a normalized `run → job → step → log` shape behind 
 - **THEN** the provider refuses the retry before sending the mutation request
 - **AND** a complete successful pipeline is not submitted as a retry
 
+### Requirement: GitLab job listing marks partial evidence incomplete
+
+GitLab run detail SHALL page the pipeline's jobs within page, row, byte and
+time budgets and SHALL mark the detail incomplete when any budget stops the
+listing. A time-budget cut MUST report the budget the pages actually had (the
+shorter of the detail deadline and the operation deadline). Because GitLab
+pages by offset, a job id already seen on an earlier page SHALL be skipped and
+the detail marked incomplete rather than failing; a duplicate id within one
+page is a malformed response.
+
+#### Scenario: The job list shifts while it is paged
+
+- **WHEN** a later job page repeats a job id from an earlier page
+- **THEN** the detail shows each job once and is marked incomplete
+- **AND** a retry that needs complete job evidence is refused
+
+#### Scenario: A shorter operation deadline cuts the job list
+
+- **WHEN** an operation deadline shorter than the detail deadline stops the
+  job pages after the first page
+- **THEN** the incomplete reason names the shorter budget in seconds
+
 ### Requirement: CI rollup in the panel and statusbar
 
 CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + summary chip) and a statusbar badge that is red on failure, amber while running, and silent when green.
