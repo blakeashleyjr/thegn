@@ -69,6 +69,31 @@ pub fn seatbelt_profile(
             .flatten()
             .collect::<Vec<_>>()
     };
+    // THE-3390: the temp dir is granted read+write after every mask rule, so
+    // it gets the overlap checks `validate_in` applies to writable paths. It
+    // may sit strictly beneath a state mask (the host passes
+    // `<state>/thegn/lead-net/<id>/tmp`), but must not equal or contain one
+    // (`$HOME` contains the `~/.claude` state mask), and must stay disjoint
+    // from every control mask and masked file. Lexical and canonical spellings
+    // are both checked, since both are emitted.
+    let temp_dirs = canonical_paths(std::slice::from_ref(&net.temp_dir));
+    let control: Vec<PathBuf> = plan
+        .masked
+        .iter()
+        .chain(&plan.masked_files)
+        .cloned()
+        .collect();
+    for temp in &temp_dirs {
+        if canonical_paths(&control)
+            .iter()
+            .any(|m| within(temp, m) || within(m, temp))
+            || canonical_paths(&plan.state_masked)
+                .iter()
+                .any(|m| within(m, temp))
+        {
+            return Err(SbplError::BadLiteral(temp.display().to_string()));
+        }
+    }
     let literals = |paths: &[PathBuf]| -> Result<Vec<Filter>, SbplError> {
         canonical_paths(paths)
             .iter()
@@ -532,8 +557,30 @@ pub fn normalize_masks(masked: &[PathBuf]) -> Vec<PathBuf> {
 ///
 /// bwrap binds each source from the original root, so a source beneath a
 /// mask (the notes dir, the harness home, the token file) still binds.
-pub fn bwrap_argv(plan: &LeadMountPlan, inner: &[String]) -> Vec<String> {
-    let s = |p: &Path| p.display().to_string();
+///
+/// Refuses a plan with a non-UTF-8 path (THE-3390): a lossy conversion would
+/// hand bwrap a path with U+FFFD replacements, so a mask could silently miss
+/// its target. Matches [`seatbelt_profile`]'s `SbplError::NotUtf8`.
+pub fn bwrap_argv(plan: &LeadMountPlan, inner: &[String]) -> Result<Vec<String>, String> {
+    let paths = plan
+        .masked
+        .iter()
+        .chain(&plan.state_masked)
+        .chain(&plan.masked_files)
+        .chain(&plan.readable)
+        .chain(plan.file_binds.iter().flat_map(|(src, dst)| [src, dst]))
+        .chain(&plan.writable)
+        .chain(std::iter::once(&plan.chdir));
+    for p in paths {
+        if p.to_str().is_none() {
+            return Err(format!(
+                "the sandbox cannot use {}: the path is not valid UTF-8",
+                p.display()
+            ));
+        }
+    }
+    // Every path was checked above, so this never takes the lossy branch.
+    let s = |p: &Path| p.to_string_lossy().into_owned();
     let mut v: Vec<String> = vec!["bwrap".into()];
     if plan.die_with_parent {
         v.push("--die-with-parent".into());
@@ -605,7 +652,7 @@ pub fn bwrap_argv(plan: &LeadMountPlan, inner: &[String]) -> Vec<String> {
     }
     v.extend(["--chdir".into(), s(&plan.chdir), "--".into()]);
     v.extend(inner.iter().cloned());
-    v
+    Ok(v)
 }
 
 /// Whether bwrap can run here: Linux, and the same memoized local backend
@@ -1005,7 +1052,7 @@ mod tests {
             "-lc".to_string(),
             "exec claude".to_string(),
         ];
-        let v = bwrap_argv(&pl, &inner);
+        let v = bwrap_argv(&pl, &inner).unwrap();
         assert_eq!(v[0], "bwrap");
         let unshare = pos(&v, &["--unshare-all", "--share-net"]);
         let root = pos(&v, &["--ro-bind", "/", "/"]);
@@ -1050,21 +1097,21 @@ mod tests {
     fn bwrap_argv_keeps_die_with_parent_when_asked() {
         let mut pl = plan();
         pl.die_with_parent = true;
-        let v = bwrap_argv(&pl, &[]);
+        let v = bwrap_argv(&pl, &[]).unwrap();
         assert_eq!(v[1], "--die-with-parent");
         assert_eq!(v.last().map(String::as_str), Some("--"));
     }
 
     #[test]
     fn bwrap_argv_shares_the_net_and_session_unless_the_plan_isolates_them() {
-        let v = bwrap_argv(&plan(), &[]);
+        let v = bwrap_argv(&plan(), &[]).unwrap();
         pos(&v, &["--unshare-all", "--share-net"]);
         assert!(!v.iter().any(|a| a == "--new-session"));
 
         let mut pl = plan();
         pl.isolate_net = true;
         pl.new_session = true;
-        let v = bwrap_argv(&pl, &["inner".into()]);
+        let v = bwrap_argv(&pl, &["inner".into()]).unwrap();
         assert!(!v.iter().any(|a| a == "--share-net"));
         assert!(v.iter().any(|a| a == "--unshare-all"));
         let session = v.iter().position(|a| a == "--new-session").unwrap();
@@ -1090,7 +1137,7 @@ mod tests {
 
     #[test]
     fn bwrap_argv_unsets_every_listed_var() {
-        let v = bwrap_argv(&LeadMountPlan::default(), &[]);
+        let v = bwrap_argv(&LeadMountPlan::default(), &[]).unwrap();
         for k in UNSET_ENV {
             pos(&v, &["--unsetenv", k]);
         }
@@ -1187,7 +1234,7 @@ mod tests {
 
     #[test]
     fn bwrap_argv_binds_resources_and_reexposures_after_the_state_masks() {
-        let v = bwrap_argv(&state_plan(), &["claude".to_string()]);
+        let v = bwrap_argv(&state_plan(), &["claude".to_string()]).unwrap();
         let mask_state = pos(&v, &["--tmpfs", "/home/u/.local/state/thegn"]);
         let mask_claude = pos(&v, &["--tmpfs", "/home/u/.claude"]);
         assert!(
@@ -1244,7 +1291,7 @@ mod tests {
         pl.masked = vec![p("/home/u/.thegn")];
         pl.readable = vec![p("/home/u/.thegn/repos/r")];
         pl.masked_files = vec![p("/home/u/.thegn/repos/r/secret.key")];
-        let v = bwrap_argv(&pl, &["claude".to_string()]);
+        let v = bwrap_argv(&pl, &["claude".to_string()]).unwrap();
         let rebind = pos(
             &v,
             &[
@@ -1271,13 +1318,13 @@ mod tests {
     fn bwrap_argv_sets_uid_and_gid_after_the_cap_drop() {
         let mut pl = plan();
         pl.sandbox_ids = Some((1000, 100));
-        let v = bwrap_argv(&pl, &[]);
+        let v = bwrap_argv(&pl, &[]).unwrap();
         let cap_drop = pos(&v, &["--cap-drop", "ALL"]);
         let ids = pos(&v, &["--uid", "1000", "--gid", "100"]);
         assert_eq!(ids, cap_drop + 2, "--uid/--gid follow --cap-drop");
         assert!(ids < pos(&v, &["--ro-bind", "/", "/"]));
         // Without ids (host network) the argv carries no --uid.
-        let v = bwrap_argv(&plan(), &[]);
+        let v = bwrap_argv(&plan(), &[]).unwrap();
         assert!(!v.iter().any(|a| a == "--uid" || a == "--gid"));
     }
 
@@ -1285,7 +1332,7 @@ mod tests {
     fn bwrap_argv_unsets_the_plan_env_after_the_fixed_list() {
         let mut pl = plan();
         pl.unset_env = vec!["THEGN_INBOX_SECRET".into(), "NTFY_TOKEN".into()];
-        let v = bwrap_argv(&pl, &[]);
+        let v = bwrap_argv(&pl, &[]).unwrap();
         let last_fixed = pos(&v, &["--unsetenv", UNSET_ENV[UNSET_ENV.len() - 1]]);
         let inbox = pos(&v, &["--unsetenv", "THEGN_INBOX_SECRET"]);
         let ntfy = pos(&v, &["--unsetenv", "NTFY_TOKEN"]);
@@ -1296,12 +1343,84 @@ mod tests {
     fn bwrap_argv_sets_the_plan_env_inside_the_sandbox() {
         let mut pl = plan();
         pl.set_env = vec![("HTTPS_PROXY".into(), "http://127.0.0.1:3128".into())];
-        let argv = bwrap_argv(&pl, &[]);
+        let argv = bwrap_argv(&pl, &[]).unwrap();
         assert!(argv.windows(3).any(|args| {
             args.iter()
                 .map(String::as_str)
                 .eq(["--setenv", "HTTPS_PROXY", "http://127.0.0.1:3128"])
         }));
+    }
+
+    #[test]
+    fn bwrap_argv_refuses_non_utf8_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let bad = PathBuf::from(OsStr::from_bytes(b"/home/u/.local/state/\xffmask"));
+        let cases: [fn(&mut LeadMountPlan, PathBuf); 6] = [
+            |pl, b| pl.masked.push(b),
+            |pl, b| pl.state_masked.push(b),
+            |pl, b| pl.masked_files.push(b),
+            |pl, b| pl.readable.push(b),
+            |pl, b| pl.file_binds.push((b, p("/run/thegn-lead"))),
+            |pl, b| pl.writable.push(b),
+        ];
+        for (i, add) in cases.into_iter().enumerate() {
+            let mut pl = plan();
+            add(&mut pl, bad.clone());
+            let err = bwrap_argv(&pl, &[]).unwrap_err();
+            assert!(err.contains("not valid UTF-8"), "case {i}: {err}");
+        }
+        let mut pl = plan();
+        pl.file_binds.push((p("/run/x"), bad.clone()));
+        assert!(bwrap_argv(&pl, &[]).is_err());
+        let mut pl = plan();
+        pl.chdir = bad;
+        assert!(bwrap_argv(&pl, &[]).is_err());
+    }
+
+    #[test]
+    fn seatbelt_profile_refuses_a_temp_dir_that_reexposes_a_mask() {
+        let plan = LeadMountPlan {
+            masked: vec![p("/var/run/thegn")],
+            state_masked: vec![p("/home/u/.local/state/thegn"), p("/home/u/.claude")],
+            masked_files: vec![p("/home/u/.claude.json")],
+            chdir: p("/home/u/notes"),
+            writable: vec![p("/home/u/notes")],
+            ..LeadMountPlan::default()
+        };
+        let net = |temp: &str| LeadSeatbeltNet {
+            proxy_port: 4567,
+            control_port: 4568,
+            temp_dir: p(temp),
+        };
+        let none = LeadSeatbeltAliases::default();
+        for bad in [
+            "/home/u",
+            "/home/u/.claude",
+            "/home/u/.local/state",
+            "/home/u/.local/state/thegn",
+            "/var/run/thegn",
+            "/var/run/thegn/tmp",
+            "/var",
+            "/home/u/.claude.json",
+        ] {
+            assert!(
+                seatbelt_profile(&plan, &net(bad), &none).is_err(),
+                "{bad} must be refused"
+            );
+        }
+        // A canonical spelling that lands on a mask is refused too.
+        let aliased = LeadSeatbeltAliases {
+            paths: vec![(p("/private/tmp/lead"), p("/home/u/.claude"))],
+        };
+        assert!(seatbelt_profile(&plan, &net("/private/tmp/lead"), &aliased).is_err());
+        // The host's private per-Lead dir beneath the state mask is allowed.
+        for ok in [
+            "/home/u/.local/state/thegn/lead-net/1-2-3/tmp",
+            "/private/var/tmp/lead-tmp",
+        ] {
+            seatbelt_profile(&plan, &net(ok), &none).unwrap();
+        }
     }
 
     #[test]

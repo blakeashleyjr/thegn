@@ -474,7 +474,8 @@ fn launch_spec_with(
             ];
             let mut sandbox_inner = relay;
             sandbox_inner.extend(inner);
-            let sandboxed = lead_sandbox::bwrap_argv(&plan, &sandbox_inner);
+            let sandboxed = lead_sandbox::bwrap_argv(&plan, &sandbox_inner)
+                .map_err(|why| anyhow::anyhow!("the Lead sandbox was refused: {why}"))?;
             let sandboxed = wrap_lead_cpu(mode, &notes, sandboxed);
             let mut argv = vec![
                 exe.to_string_lossy().into_owned(),
