@@ -10,7 +10,7 @@
 //! - local → sandbox backend
 //!
 //! Submit yields a [`cmd::env::CreateArgs`](crate::cmd::env::CreateArgs); the loop
-//! hands it to [`crate::cmd::env::create_env`], which stores any entered token via
+//! hands it to a blocking worker running [`crate::cmd::env::create_env`], which stores any entered token via
 //! the secret backend and writes the env with `config_write` — the same path as
 //! the `thegn env create` CLI. Pure over its inputs; renders + handles keys on
 //! the event loop (zero idle events).
@@ -135,12 +135,15 @@ pub enum Outcome {
 }
 
 /// Apply a wizard [`Outcome`] on the event loop: dismiss on cancel/submit, and
-/// on submit write the env via the shared `create_env` path (config_write +
-/// secret backend). Kept here so the loop's key block stays a one-liner.
+/// on submit hand the args to `submit`, which writes the env off the loop
+/// (THE-3295: `create_env` does a keyring write, a secrets-file fsync and a
+/// config read/write, any of which can block). Kept here so the loop's key
+/// block stays a one-liner.
 pub fn apply_outcome(
     outcome: Outcome,
     slot: &mut Option<EnvWizard>,
     model: &mut crate::chrome::FrameModel,
+    submit: impl FnOnce(Box<CreateArgs>),
 ) {
     match outcome {
         Outcome::Pending => {}
@@ -150,12 +153,39 @@ pub fn apply_outcome(
         }
         Outcome::Submit(args) => {
             *slot = None;
-            let name = args.name.clone();
-            model.status = match crate::cmd::env::create_env(*args) {
-                Ok(()) => format!("environment '{name}' created — bind it via env set"),
-                Err(e) => format!("env create failed: {e}"),
-            };
+            model.status = format!("creating environment '{}'…", args.name);
+            submit(args);
         }
+    }
+}
+
+/// Run the shared `create_env` write on a blocking worker and post its status
+/// line back to the event loop when it completes.
+pub fn spawn_create(
+    args: Box<CreateArgs>,
+    refresh_tx: tokio::sync::mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
+    waker: termwiz::terminal::TerminalWaker,
+) {
+    drop(tokio::task::spawn_blocking(move || {
+        let status = create_status(*args, crate::cmd::env::create_env);
+        if let Err(error) = refresh_tx.send(crate::hydrate::RefreshKind::PrActionStatus(status)) {
+            tracing::debug!(target: "thegn::env", %error, "env create status consumer is gone");
+        }
+        if let Err(error) = waker.wake() {
+            tracing::debug!(target: "thegn::env", %error, "env create wake failed");
+        }
+    }));
+}
+
+/// The status line for a finished wizard submit.
+fn create_status(
+    args: CreateArgs,
+    create: impl FnOnce(CreateArgs) -> anyhow::Result<()>,
+) -> String {
+    let name = args.name.clone();
+    match create(args) {
+        Ok(()) => format!("environment '{name}' created — bind it via env set"),
+        Err(e) => format!("env create failed: {e}"),
     }
 }
 
@@ -696,10 +726,53 @@ mod tests {
             .as_mut()
             .expect("wizard is present")
             .handle_key(&KeyCode::Escape, Modifiers::NONE);
-        apply_outcome(outcome, &mut slot, &mut model);
+        apply_outcome(outcome, &mut slot, &mut model, |_| {
+            panic!("a cancelled wizard submits nothing")
+        });
         assert!(slot.is_none());
         assert_eq!(model.status, "new environment cancelled");
         assert!(!config_path.exists());
+    }
+
+    #[test]
+    fn wizard_submit_hands_the_write_off_the_event_loop() {
+        let _state = crate::testenv::IsolatedState::new();
+        let config_path = Config::path();
+        let mut slot = Some(wiz());
+        let mut model = crate::chrome::FrameModel::default();
+        let args = CreateArgs {
+            name: "offloop".into(),
+            provider: "local".into(),
+            ..Default::default()
+        };
+        let mut submitted = None;
+        apply_outcome(
+            Outcome::Submit(Box::new(args.clone())),
+            &mut slot,
+            &mut model,
+            |args| submitted = Some(args),
+        );
+        assert!(slot.is_none());
+        assert_eq!(model.status, "creating environment 'offloop'…");
+        assert_eq!(submitted.as_deref(), Some(&args));
+        // apply_outcome itself (the event loop) wrote nothing.
+        assert!(!config_path.exists());
+    }
+
+    #[test]
+    fn wizard_create_status_reports_the_worker_result() {
+        let args = CreateArgs {
+            name: "w".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            create_status(args.clone(), |_| Ok(())),
+            "environment 'w' created — bind it via env set"
+        );
+        assert_eq!(
+            create_status(args, |_| Err(anyhow::anyhow!("keyring timed out"))),
+            "env create failed: keyring timed out"
+        );
     }
 
     #[test]

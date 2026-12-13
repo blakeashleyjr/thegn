@@ -22013,13 +22013,21 @@ async fn event_loop<T: Terminal>(
                     continue;
                 }
                 // Modal: the "Add environment" wizard. Submit writes the env via
-                // the shared create_env path (config_write + secret backend).
+                // the shared create_env path (config_write + secret backend) on
+                // a blocking worker, which posts the status line back.
                 if env_wizard_ui.is_some() {
                     let outcome = env_wizard_ui
                         .as_mut()
                         .unwrap()
                         .handle_key(&k.key, k.modifiers);
-                    crate::env_wizard::apply_outcome(outcome, &mut env_wizard_ui, &mut model);
+                    crate::env_wizard::apply_outcome(
+                        outcome,
+                        &mut env_wizard_ui,
+                        &mut model,
+                        |args| {
+                            crate::env_wizard::spawn_create(args, refresh_tx.clone(), waker.clone())
+                        },
+                    );
                     dirty = true;
                     continue;
                 }
