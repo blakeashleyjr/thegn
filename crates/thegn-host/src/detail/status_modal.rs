@@ -943,6 +943,23 @@ mod tests {
     }
 
     #[test]
+    fn over_budget_render_tone_uses_exact_flag_when_bucket_is_below_budget() {
+        let snapshot = PerfSnapshot {
+            frame_samples: 1,
+            render_p50_us: 16_384,
+            render_p50_over_budget: true,
+            ..Default::default()
+        };
+        let cells = loop_cells(&snapshot);
+        let render = cells
+            .iter()
+            .find(|(label, _, _)| label == "render")
+            .expect("render cell");
+        assert_eq!(render.2, Tok::Hue(Hue::Red));
+        assert_eq!(render.1, "p50 16.4ms · n=1 (sparse)");
+    }
+
+    #[test]
     fn loop_cells_report_counts_for_empty_and_sparse_windows() {
         let cells = loop_cells(&PerfSnapshot::default());
         let render = cells

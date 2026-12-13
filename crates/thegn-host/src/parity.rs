@@ -42,7 +42,7 @@ fn record_outcome_in(db: &Db, worktree: &str, result: &anyhow::Result<()>) {
         Err(error) => db.set_ui_state(
             DEGRADED_SCOPE,
             worktree,
-            &format!("{error:#}; {}", failure_note(error)),
+            &format!("{}; {}", failure_summary(error), failure_note(error)),
         ),
     };
     if let Err(error) = stored {
@@ -221,9 +221,8 @@ fn fingerprint(wt: &Path) -> anyhow::Result<WorktreeFingerprint> {
     })
 }
 
-/// Hashes one untracked path as tar captures it. `git ls-files --others` lists an
-/// untracked nested repository as its directory (`nested/`), which tar archives
-/// recursively, so a directory is hashed entry by entry in name order.
+/// Hashes one explicit untracked path. Git lists ordinary directory contents as
+/// separate paths, so each directory member is hashed without traversing it.
 fn hash_untracked_path(hasher: &mut Sha256, wt: &Path, path_bytes: &[u8]) -> anyhow::Result<()> {
     let relative_buf = crate::platform::path_from_git_bytes(path_bytes)
         .context("non-UTF-8 untracked path while fingerprinting worktree")?;
@@ -257,25 +256,25 @@ fn hash_untracked_path(hasher: &mut Sha256, wt: &Path, path_bytes: &[u8]) -> any
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(bytes);
     } else if metadata.is_dir() {
+        anyhow::ensure!(
+            !full_path.join(".git").exists(),
+            "untracked nested repositories are not supported by parity capture"
+        );
         hasher.update(b"dir\0");
-        let mut children = std::fs::read_dir(&full_path)
-            .and_then(|entries| {
-                entries
-                    .map(|entry| entry.map(|entry| entry.file_name()))
-                    .collect::<std::io::Result<Vec<_>>>()
-            })
-            .with_context(|| format!("could not list untracked directory {:?}", relative))?;
-        children.sort();
-        for name in children {
-            let mut child = path_bytes.to_vec();
-            if !child.ends_with(b"/") {
-                child.push(b'/');
-            }
-            child.extend_from_slice(&crate::platform::os_str_hash_bytes(&name));
-            hash_untracked_path(hasher, wt, &child)?;
-        }
     } else {
         anyhow::bail!("unsupported untracked file type at {relative:?}");
+    }
+    Ok(())
+}
+
+fn reject_nested_repositories(wt: &Path, paths: &[u8]) -> anyhow::Result<()> {
+    for path_bytes in paths.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
+        let relative = crate::platform::path_from_git_bytes(path_bytes)
+            .context("non-UTF-8 untracked path during parity capture")?;
+        let full_path = wt.join(relative);
+        if full_path.is_dir() && full_path.join(".git").exists() {
+            anyhow::bail!("untracked nested repositories are not supported by parity capture");
+        }
     }
     Ok(())
 }
@@ -372,6 +371,7 @@ fn capture(wt: &Path, tmp: &Path, mode: ParityMode) -> anyhow::Result<Capture> {
         untracked_output.status.success(),
         "git ls-files failed during parity capture"
     );
+    reject_nested_repositories(wt, &untracked_output.stdout)?;
     let untracked = (!untracked_output.stdout.is_empty()).then_some(untracked_output.stdout);
     let has_tar = if let Some(list) = &untracked {
         std::fs::write(list_file.path(), list)?;
@@ -379,6 +379,7 @@ fn capture(wt: &Path, tmp: &Path, mode: ParityMode) -> anyhow::Result<Capture> {
             .arg("-C")
             .arg(wt)
             .arg("--null")
+            .arg("--no-recursion")
             .arg("--files-from")
             .arg(list_file.path())
             .arg("-cf")
@@ -423,6 +424,23 @@ pub(crate) fn failure_note(error: &anyhow::Error) -> &'static str {
             "parity was applied but its staged artifacts were left in the sandbox"
         }
         Some(ReplayStage::Exec) => "the sandbox checkout state is unknown",
+    }
+}
+
+fn failure_summary(error: &anyhow::Error) -> &'static str {
+    match error
+        .downcast_ref::<ReplayFailure>()
+        .map(|failure| failure.stage)
+    {
+        Some(ReplayStage::ArtifactValidation) => "parity staging failed",
+        Some(ReplayStage::Checkout) => "parity checkout validation failed",
+        Some(ReplayStage::Fetch) => "parity artifact validation failed",
+        Some(ReplayStage::Reset) => "parity reset failed",
+        Some(ReplayStage::Patch) => "parity patch application failed",
+        Some(ReplayStage::Extraction) => "parity archive extraction failed",
+        Some(ReplayStage::Cleanup) => "parity artifact cleanup failed",
+        Some(ReplayStage::Exec) => "parity replay failed",
+        None => "parity capture or upload failed",
     }
 }
 
@@ -550,7 +568,7 @@ pub(crate) fn apply_local_parity_mode(
 mod tests {
     use super::{
         CaptureIncoherent, ReplayFailure, ReplayStage, WorktreeFingerprint, autonomous_refusal,
-        capture_coherent, degraded_note, failure_note, fingerprint, manifest_for_artifacts,
+        capture, capture_coherent, degraded_note, failure_note, fingerprint, manifest_for_artifacts,
         nonempty, random_staging_dir, record_outcome_in,
     };
     use anyhow::Context as _;
@@ -580,16 +598,22 @@ mod tests {
     }
 
     #[test]
-    fn degraded_marker_keeps_the_error_cause_chain() {
+    fn degraded_marker_redacts_transport_urls_and_remote_diagnostics() {
         let db = Db::open_memory().expect("in-memory db");
-        let failed: anyhow::Result<()> = Err(anyhow::anyhow!("connection reset by peer"))
-            .context("upload to staging directory /tmp/tg-parity-x failed");
+        let failed: anyhow::Result<()> = Err(anyhow::anyhow!(
+            "request to https://sprites.example.invalid/fs/write?token=secret failed; remote: .env contents"
+        ))
+        .context("upload to staging directory /tmp/tg-parity-x failed");
         record_outcome_in(&db, "/wt/c", &failed);
         let note = degraded_note(&db, "/wt/c")
             .expect("read marker")
             .expect("failed parity is marked");
-        assert!(note.contains("upload to staging directory"), "got {note}");
-        assert!(note.contains("connection reset by peer"), "got {note}");
+        assert!(note.contains("parity capture or upload failed"), "got {note}");
+        assert!(note.contains("origin checkout"), "got {note}");
+        assert!(!note.contains("sprites.example.invalid"), "got {note}");
+        assert!(!note.contains("token=secret"), "got {note}");
+        assert!(!note.contains(".env contents"), "got {note}");
+        assert!(note.len() < 200, "bounded note length {}, {note}", note.len());
     }
 
     #[test]
@@ -597,7 +621,7 @@ mod tests {
         clippy::disallowed_methods,
         reason = "test fixture invokes git to exercise worktree fingerprinting"
     )]
-    fn fingerprint_hashes_an_untracked_nested_repository() {
+    fn capture_refuses_an_untracked_nested_repository() {
         let repo = tempfile::tempdir().unwrap();
         let run_git = |dir: &std::path::Path, args: &[&str]| {
             thegn_core::util::git_cmd(dir)
@@ -640,11 +664,15 @@ mod tests {
         assert!(run_git(&nested, &["init", "-q"]).status.success());
         std::fs::write(nested.join("inner.txt"), "one\n").unwrap();
 
-        let before = fingerprint(repo.path()).expect("a nested repository is fingerprinted");
-        std::fs::write(nested.join("inner.txt"), "two\n").unwrap();
-        let after = fingerprint(repo.path()).unwrap();
-        assert_eq!(before.status_sha256, after.status_sha256);
-        assert_ne!(before.untracked_sha256, after.untracked_sha256);
+        let tmp = tempfile::tempdir().unwrap();
+        let error = match capture(repo.path(), tmp.path(), super::ParityMode::Full) {
+            Ok(_) => panic!("capture must reject an untracked nested repository"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("nested repositories are not supported"),
+            "got {error}"
+        );
     }
 
     #[test]
