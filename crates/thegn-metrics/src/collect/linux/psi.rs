@@ -90,10 +90,30 @@ impl Collector for PsiCollector {
         }
     }
     fn sample(&mut self, ctx: &TickCtx, frame: &mut MonitorFrame) -> Result<(), CollectError> {
-        let cpu = self.resource(0, ctx.now_ms)?;
-        let memory = self.resource(1, ctx.now_ms)?;
-        let io = self.resource(2, ctx.now_ms)?;
-        let irq = self.resource(3, ctx.now_ms)?;
+        // One unreadable or garbled resource must not discard the others (or
+        // skip their previous-total update): keep a default for the failing
+        // one and fail the sample only when every held file failed.
+        let mut resources: [PsiResource; 4] = Default::default();
+        let mut first_error = None;
+        let mut any_ok = false;
+        for (index, slot) in resources.iter_mut().enumerate() {
+            if self.files[index].is_none() {
+                continue;
+            }
+            match self.resource(index, ctx.now_ms) {
+                Ok(resource) => {
+                    *slot = resource;
+                    any_ok = true;
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if let (false, Some(error)) = (any_ok, first_error) {
+            return Err(error);
+        }
+        let [cpu, memory, io, irq] = resources;
         frame.parts.psi = crate::collect::model::psi::PsiPart {
             cpu,
             memory,
@@ -181,6 +201,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!(frame.parts.psi.cpu.some_stall_centi, Some(500));
+    }
+
+    #[test]
+    fn one_garbled_resource_keeps_the_others_and_their_baselines() {
+        let dir = tempfile::tempdir().unwrap();
+        let cpu = dir.path().join("cpu");
+        fs::write(&cpu, b"some avg10=0 avg60=0 avg300=0 total=100\n").unwrap();
+        fs::write(dir.path().join("memory"), b"not pressure data\n").unwrap();
+        let mut collector = PsiCollector::at(dir.path());
+        assert_eq!(collector.discover(&Env::default()), Health::Ok);
+        let mut frame = MonitorFrame::default();
+        collector
+            .sample(
+                &TickCtx {
+                    tick: 0,
+                    now_ms: 1000,
+                },
+                &mut frame,
+            )
+            .unwrap();
+        assert!(frame.parts.psi.cpu.present);
+        assert!(!frame.parts.psi.memory.present);
+
+        fs::write(&cpu, b"some avg10=0 avg60=0 avg300=0 total=50100\n").unwrap();
+        collector
+            .sample(
+                &TickCtx {
+                    tick: 1,
+                    now_ms: 2000,
+                },
+                &mut frame,
+            )
+            .unwrap();
+        assert_eq!(frame.parts.psi.cpu.some_stall_centi, Some(500));
+        assert!(!frame.parts.psi.memory.present);
     }
 
     #[test]

@@ -402,3 +402,28 @@ fn interface_rows_are_bounded_and_report_truncation() {
     assert_eq!(frame.parts.net_wifi.ifaces.len(), 16);
     assert!(frame.parts.net_wifi.truncated);
 }
+
+#[test]
+fn station_enodev_for_a_vanished_interface_skips_only_that_interface() {
+    let mut vanished = managed_interface();
+    vanished.name = Some(bytes::<IFNAME_LEN>(b"wlan1"));
+    let (mut collector, _, _, station_errno) = fixture(
+        vec![vanished, managed_interface()],
+        Some(connected_station()),
+        None,
+        None,
+        false,
+        false,
+    );
+    assert_eq!(collector.discover(&Env::default()), Health::Warming);
+    // The first station dump (for wlan1) races its removal.
+    station_errno.store(libc::ENODEV, Ordering::SeqCst);
+    let mut frame = MonitorFrame::default();
+    collector.sample(&TickCtx::default(), &mut frame).unwrap();
+    assert_eq!(frame.parts.net_wifi.ifaces.len(), 1);
+    assert_eq!(
+        frame.parts.net_wifi.ifaces[0].name,
+        bytes::<IFNAME_LEN>(b"wlan0")
+    );
+    assert!(frame.sampled.contains(CollectorId::NetWifi));
+}

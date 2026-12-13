@@ -517,3 +517,41 @@ fn native_summary_carries_slice_scopes_from_the_injected_slice() {
     );
     assert!(snapshot.summary.expect("summary").scopes.is_empty());
 }
+
+#[test]
+fn corrupt_rss_page_count_saturates_instead_of_overflowing() {
+    let mut fs = FakeProcFs::new();
+    fs.insert(
+        31,
+        summary_process(
+            SummaryRow {
+                pid: 31,
+                ppid: 1,
+                state: 'S',
+                threads: 1,
+                flags: 0,
+                rss_pages: i64::MAX as u64,
+            },
+            10,
+            250,
+        ),
+    );
+    let mut native = NativeBackend::with(fs, 8, None, Some(100), Some(4096));
+    let mut primed = false;
+    let (sample, successful) = sample_with(
+        &mut native,
+        request(&[], 20),
+        Instant::now(),
+        20,
+        &mut primed,
+    );
+    assert!(successful);
+    let row = sample
+        .procs
+        .iter()
+        .find(|row| row.pid == 31)
+        .expect("process row");
+    assert_eq!(row.rss_bytes, u64::MAX);
+    let summary = sample.summary.as_ref().expect("native summary");
+    assert_eq!(summary.owners.other.rss_bytes, None);
+}
