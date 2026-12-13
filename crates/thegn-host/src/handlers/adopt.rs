@@ -221,19 +221,28 @@ pub(crate) fn apply(
                 focus,
                 tab,
             } => {
-                // The intent names no tab (the CLI has no tab notion), so it
-                // lands in the group's ACTIVE tab; `graft` itself now takes
-                // `(gi, ti)` so the attach-on-open drain can target any tab.
+                // The intent has no tab index: it either requests a fresh tab
+                // or lands in the group's active tab. `graft` takes `(gi, ti)`
+                // so the attach-on-open drain can target any tab.
+                let previous_tab = session.worktrees[group].active_tab;
                 let tab_index = if tab {
                     session.worktrees[group].add_tab()
                 } else {
                     session.worktrees[group].active_tab
                 };
-                // Only a focus-requesting intent may take the keyboard: with
-                // `focus: false` the split lands beside the user's pane and
-                // their focused pane keeps every keystroke (THE-3462).
+                // A new tab must focus its only useful leaf even when the
+                // intent does not select that tab. In the active tab, only an
+                // explicit focus request may take the keyboard (THE-3462).
                 if graft(
-                    &sid, group, tab_index, session, panes, cfg, center, None, focus,
+                    &sid,
+                    group,
+                    tab_index,
+                    session,
+                    panes,
+                    cfg,
+                    center,
+                    None,
+                    focus || tab,
                 ) {
                     adopted += 1;
                     changed = true;
@@ -244,6 +253,9 @@ pub(crate) fn apply(
                 } else {
                     model.status = format!("adopt: could not attach session {sid}");
                     changed = true;
+                }
+                if tab && !focus {
+                    session.worktrees[group].active_tab = previous_tab;
                 }
             }
         }
@@ -553,6 +565,37 @@ mod tests {
                 .expect("daemon pane")
                 .session,
             "agent-1"
+        );
+    }
+
+    #[test]
+    fn a_no_focus_tab_adopt_preserves_the_active_tab_and_focuses_its_new_leaf() {
+        let (mut session, mut panes, typing) = adopt_fixture();
+        assert!(apply_one(
+            r#"{"session":"agent-tab","tab":true,"focus":false}"#,
+            &mut session,
+            &mut panes
+        ));
+
+        let group = &session.worktrees[0];
+        assert_eq!(
+            group.active_tab, 0,
+            "tab:true with focus:false preserves the selected tab"
+        );
+        assert_eq!(group.tabs[0].focused_pane, typing, "the original pane keeps focus");
+        let adopted_tab = &group.tabs[1];
+        assert_eq!(
+            adopted_tab.center.pane_ids().len(),
+            2,
+            "the agent pane split into the new tab"
+        );
+        assert_eq!(
+            panes.table[&adopted_tab.focused_pane]
+                .provider_session()
+                .expect("daemon pane")
+                .session,
+            "agent-tab",
+            "the new tab starts focused on the adopted session"
         );
     }
 
