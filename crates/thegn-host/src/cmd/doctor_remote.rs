@@ -109,6 +109,17 @@ fn channel_warning(clamped: bool, rows_empty: bool) -> Option<String> {
     })
 }
 
+/// A warning row naming journal files that could not be read; readable
+/// entries are still reported.
+fn unreadable_journal_warning(unreadable: &[String]) -> Option<serde_json::Value> {
+    (!unreadable.is_empty()).then(|| {
+        serde_json::json!({
+            "warning": "sync journal has unreadable entries",
+            "sync_journal_error": clean(&unreadable.join(", ")),
+        })
+    })
+}
+
 fn report_preamble(rows: &[serde_json::Value]) -> Vec<String> {
     let warnings = rows
         .iter()
@@ -204,9 +215,9 @@ fn bound_names(cfg: &Config, db: &thegn_core::db::Db, env_name: &str) -> BTreeSe
 
 pub(crate) fn json(cfg: &Config) -> serde_json::Value {
     let db = thegn_core::db::Db::open_read_only_current().ok().flatten();
-    let (journal, journal_error) = match sync_journal::list_at(&sync_journal::dir()) {
-        Ok(journal) => (journal, None),
-        Err(error) => (Vec::new(), Some(clean(&error.to_string()))),
+    let (journal, unreadable, journal_error) = match sync_journal::list_at(&sync_journal::dir()) {
+        Ok(view) => (view.entries, view.unreadable, None),
+        Err(error) => (Vec::new(), Vec::new(), Some(clean(&error.to_string()))),
     };
     let mut rows = json_with(
         cfg,
@@ -228,6 +239,11 @@ pub(crate) fn json(cfg: &Config) -> serde_json::Value {
             "warning": "sync journal unavailable",
             "sync_journal_error": error,
         }));
+    }
+    if let Some(warning) = unreadable_journal_warning(&unreadable)
+        && let Some(rows) = rows.as_array_mut()
+    {
+        rows.push(warning);
     }
     if let Some(warning) = channel_warning(
         crate::channel_state::clamped(thegn_core::channel::Feature::Providers),
@@ -884,6 +900,22 @@ mod tests {
         assert_eq!(out[0]["login_upload"], "none");
         assert_eq!(out[0]["credentials_warning"], "");
         assert!(!out.to_string().contains("sentinel-b167"));
+    }
+
+    #[test]
+    fn doctor_warns_about_unreadable_journal_entries() {
+        assert_eq!(unreadable_journal_warning(&[]), None);
+
+        let warning =
+            unreadable_journal_warning(&["aa.json".into(), "b\u{1b}b.json".into()]).unwrap();
+
+        assert_eq!(warning["warning"], "sync journal has unreadable entries");
+        let error = warning["sync_journal_error"].as_str().unwrap();
+        assert!(error.contains("aa.json"));
+        assert!(!error.chars().any(char::is_control));
+        let preamble = report_preamble(&[warning]);
+        assert_eq!(preamble.len(), 1);
+        assert!(preamble[0].contains("unreadable entries: aa.json"));
     }
 
     #[test]

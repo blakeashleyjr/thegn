@@ -12,6 +12,9 @@ pub const JOURNAL_VERSION: u32 = 1;
 
 const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
+/// Advisory lock serialising every journal write (and the read-modify-write in
+/// [`set_state_at`]) across thegn processes.
+const JOURNAL_LOCK: &str = ".journal.lock";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -37,6 +40,14 @@ pub struct SyncJournalEntry {
     pub updated_at_ms: i64,
 }
 
+/// Every readable journal entry plus the file names of entries that could not
+/// be read (malformed, oversized, unsupported or not regular files).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SyncJournalView {
+    pub entries: Vec<SyncJournalEntry>,
+    pub unreadable: Vec<String>,
+}
+
 /// The canonical journal location: `$XDG_STATE_HOME/thegn/provider-sync`.
 pub fn dir() -> PathBuf {
     thegn_core::util::xdg_state_home().join("thegn/provider-sync")
@@ -52,10 +63,25 @@ pub fn record_at(directory: &Path, entry: &SyncJournalEntry) -> Result<()> {
     let root = open_root(directory, true)?.ok_or_else(|| {
         anyhow::anyhow!("provider sync journal root was not opened after creation")
     })?;
+    let _lock = lock_journal(&root)?;
+    write_locked(&root, entry)
+}
+
+/// Publish one entry. The caller holds the journal lock.
+fn write_locked(root: &thegn_core::fsperm::PrivateDir, entry: &SyncJournalEntry) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(entry).context("serialize provider sync journal")?;
     root.write_owner_only_atomic(&file_name(&entry.worktree), &bytes)
         .context("publish provider sync journal entry")?;
     Ok(())
+}
+
+/// Take the journal's exclusive advisory lock (released when the file drops).
+fn lock_journal(root: &thegn_core::fsperm::PrivateDir) -> Result<std::fs::File> {
+    let lock = root
+        .open_or_create_regular_nofollow(JOURNAL_LOCK)
+        .context("open the provider sync journal lock")?;
+    lock.lock().context("take the provider sync journal lock")?;
+    Ok(lock)
 }
 
 /// Load one entry. Only an absent root or absent entry is reported as `None`;
@@ -64,6 +90,13 @@ pub fn load_at(directory: &Path, worktree: &str) -> Result<Option<SyncJournalEnt
     let Some(root) = open_root(directory, false)? else {
         return Ok(None);
     };
+    load_in(&root, worktree)
+}
+
+fn load_in(
+    root: &thegn_core::fsperm::PrivateDir,
+    worktree: &str,
+) -> Result<Option<SyncJournalEntry>> {
     let name = file_name(worktree);
     let mut file = match root.open_regular_nofollow(&name) {
         Ok(file) => file,
@@ -76,13 +109,28 @@ pub fn load_at(directory: &Path, worktree: &str) -> Result<Option<SyncJournalEnt
     Ok(Some(validate_entry(entry, worktree)?))
 }
 
-/// Update only the state and update timestamp of an existing entry.
+/// Update only the state and update timestamp of an existing entry. The read
+/// and the write happen under the journal lock, so a concurrent [`record_at`]
+/// (a new upload baseline) is never overwritten with the entry read before it.
 pub fn set_state_at(directory: &Path, worktree: &str, state: SyncState, now_ms: i64) -> Result<()> {
-    let mut entry = load_at(directory, worktree)?
-        .ok_or_else(|| anyhow::anyhow!("provider sync journal entry is absent"))?;
+    set_state_with(directory, worktree, state, now_ms, || {})
+}
+
+fn set_state_with(
+    directory: &Path,
+    worktree: &str,
+    state: SyncState,
+    now_ms: i64,
+    after_read: impl FnOnce(),
+) -> Result<()> {
+    let absent = || anyhow::anyhow!("provider sync journal entry is absent");
+    let root = open_root(directory, false)?.ok_or_else(absent)?;
+    let _lock = lock_journal(&root)?;
+    let mut entry = load_in(&root, worktree)?.ok_or_else(absent)?;
+    after_read();
     entry.state = state;
     entry.updated_at_ms = now_ms;
-    record_at(directory, &entry)
+    write_locked(&root, &entry)
 }
 
 /// Remove one entry. Removing an absent root or entry is successful and returns
@@ -91,21 +139,21 @@ pub fn remove_at(directory: &Path, worktree: &str) -> Result<bool> {
     let Some(root) = open_root(directory, false)? else {
         return Ok(false);
     };
+    let _lock = lock_journal(&root)?;
     root.remove_file(&file_name(worktree))
         .context("remove provider sync journal entry")
 }
 
-/// Load every journal entry, refusing an unexpectedly large store.
-pub fn list_at(directory: &Path) -> Result<Vec<SyncJournalEntry>> {
+/// Load every readable journal entry and name the unreadable ones, refusing an
+/// unexpectedly large store. Only a root or directory traversal failure (or
+/// too many entries) fails the whole listing.
+pub fn list_at(directory: &Path) -> Result<SyncJournalView> {
     let Some(root) = open_root(directory, false)? else {
-        return Ok(Vec::new());
+        return Ok(SyncJournalView::default());
     };
-    let all_names = root.file_names().context("list provider sync journal")?;
-    anyhow::ensure!(
-        all_names.len() <= MAX_ENTRIES,
-        "provider sync journal contains more than {MAX_ENTRIES} entries"
-    );
-    let mut names = all_names
+    let mut names = root
+        .file_names()
+        .context("list provider sync journal")?
         .into_iter()
         .filter_map(|name| {
             let name = name.to_str()?;
@@ -115,17 +163,24 @@ pub fn list_at(directory: &Path) -> Result<Vec<SyncJournalEntry>> {
                 .then_some(name.to_owned())
         })
         .collect::<Vec<_>>();
+    anyhow::ensure!(
+        names.len() <= MAX_ENTRIES,
+        "provider sync journal contains more than {MAX_ENTRIES} entries"
+    );
     names.sort_unstable();
 
-    names
-        .into_iter()
-        .map(|name| {
-            let mut file = root
-                .open_regular_nofollow(&name)
-                .with_context(|| format!("open provider sync journal entry {name}"))?;
-            read_entry(&mut file, &name)
-        })
-        .collect()
+    let mut view = SyncJournalView::default();
+    for name in names {
+        let entry = root
+            .open_regular_nofollow(&name)
+            .with_context(|| format!("open provider sync journal entry {name}"))
+            .and_then(|mut file| read_entry(&mut file, &name));
+        match entry {
+            Ok(entry) if file_name(&entry.worktree) == name => view.entries.push(entry),
+            Ok(_) | Err(_) => view.unreadable.push(name),
+        }
+    }
+    Ok(view)
 }
 
 pub fn baseline_to_hex(baseline: &crate::provider::SyncBaseline) -> BTreeMap<String, String> {
@@ -405,6 +460,109 @@ mod tests {
         }
 
         assert!(list_at(temp.path()).is_err());
+    }
+
+    #[test]
+    fn sync_journal_set_state_keeps_a_baseline_recorded_while_it_runs() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        let original = entry("/worktrees/a");
+        record_at(temp.path(), &original).unwrap();
+        let mut newer = original.clone();
+        newer.baseline = BTreeMap::from([("src/new.rs".to_owned(), "11".repeat(32))]);
+        newer.uploaded_at_ms = 150;
+        newer.updated_at_ms = 150;
+
+        let directory = temp.path().to_path_buf();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut writer = None;
+        let mut writer_finished_during_update = false;
+        set_state_with(
+            temp.path(),
+            &original.worktree,
+            SyncState::Pulling,
+            200,
+            || {
+                // Another process publishes a new upload between our read and write.
+                let published = newer.clone();
+                writer = Some(std::thread::spawn(move || {
+                    record_at(&directory, &published).unwrap();
+                    done_tx.send(()).expect("the test keeps the receiver alive");
+                }));
+                // Without the journal lock the writer finishes here; with it, it waits.
+                writer_finished_during_update = done_rx
+                    .recv_timeout(std::time::Duration::from_millis(500))
+                    .is_ok();
+            },
+        )
+        .unwrap();
+        writer.unwrap().join().unwrap();
+
+        assert!(
+            !writer_finished_during_update,
+            "record_at must wait for the journal lock held by set_state_at"
+        );
+
+        let stored = load_at(temp.path(), &original.worktree).unwrap().unwrap();
+        assert_eq!(stored, newer, "the newer upload baseline must survive");
+    }
+
+    #[test]
+    fn sync_journal_list_names_unreadable_entries_and_keeps_readable_ones() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        let good = entry("/worktrees/good");
+        record_at(temp.path(), &good).unwrap();
+        write_raw(temp.path(), "/worktrees/corrupt", b"{");
+        let mut unsupported = entry("/worktrees/unsupported");
+        unsupported.version = JOURNAL_VERSION + 1;
+        write_raw(
+            temp.path(),
+            &unsupported.worktree,
+            &serde_json::to_vec(&unsupported).unwrap(),
+        );
+        write_raw(
+            temp.path(),
+            "/worktrees/mismatched",
+            &serde_json::to_vec(&entry("/worktrees/other")).unwrap(),
+        );
+
+        let view = list_at(temp.path()).unwrap();
+
+        assert_eq!(view.entries, vec![good]);
+        let mut expected = vec![
+            file_name("/worktrees/corrupt"),
+            file_name("/worktrees/unsupported"),
+            file_name("/worktrees/mismatched"),
+        ];
+        expected.sort_unstable();
+        assert_eq!(view.unreadable, expected);
+    }
+
+    #[test]
+    fn sync_journal_list_cap_counts_only_entry_files() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        let root = thegn_core::fsperm::open_private_dir(temp.path()).unwrap();
+        for index in 0..MAX_ENTRIES {
+            let mut current = entry(&format!("/worktrees/{index}"));
+            current.baseline.clear();
+            root.write_owner_only_atomic(
+                &file_name(&current.worktree),
+                &serde_json::to_vec(&current).unwrap(),
+            )
+            .unwrap();
+        }
+        // Leftovers from interrupted atomic writes and the lock file are not entries.
+        root.write_owner_only_atomic(".leftover.tmp", b"partial")
+            .unwrap();
+        root.write_owner_only_atomic(JOURNAL_LOCK, b"").unwrap();
+
+        let view = list_at(temp.path()).unwrap();
+
+        assert_eq!(view.entries.len(), MAX_ENTRIES);
+        assert!(view.unreadable.is_empty());
     }
 
     #[test]

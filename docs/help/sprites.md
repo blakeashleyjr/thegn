@@ -80,6 +80,9 @@ thegn env sync-retry
 ```
 
 The command retries each failed pull-back once and never destroys a sandbox.
+A journal file that cannot be read is named and left in place; the other
+entries are still retried, and the command exits non-zero until you inspect or
+remove that file.
 Use `thegn env sync-retry --json` for machine-readable output.
 The Environments panel also has **Retry failed pull-backs**. Check the result
 in its summary; failures remain available for another retry.
