@@ -45,6 +45,78 @@ fn strip_hash(line: &str) -> &str {
     t.strip_prefix(' ').unwrap_or(t)
 }
 
+/// The header text when `line` is a TOML table header: an unindented
+/// `[name]` / `[[name]]` with an optional trailing comment, where `name` is a
+/// dotted key (bare or quoted parts). Indented lines and array values such as
+/// `["a", "b"],` are not headers.
+fn table_header(line: &str) -> Option<&str> {
+    let (open, close) = if line.starts_with("[[") {
+        ("[[", "]]")
+    } else if line.starts_with('[') {
+        ("[", "]")
+    } else {
+        return None;
+    };
+    let inner_start = open.len();
+    // Find the closing bracket outside quotes.
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut end = None;
+    for (i, &b) in bytes.iter().enumerate().skip(inner_start) {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b']' => {
+                end = Some(i);
+                break;
+            }
+            None => {}
+        }
+    }
+    let end = end?;
+    if !line[end..].starts_with(close) {
+        return None;
+    }
+    let rest = line[end + close.len()..].trim_start();
+    if !(rest.is_empty() || rest.starts_with('#')) {
+        return None;
+    }
+    let name = line[inner_start..end].trim();
+    dotted_key(name).then_some(line)
+}
+
+/// Whether `name` is a dotted TOML key with at least one bare part
+/// (`a`, `a.b`, `a."b c"`); a lone quoted string (`"c"`) is rejected
+/// because it is far likelier an array element than a table name.
+fn dotted_key(name: &str) -> bool {
+    let mut has_bare = false;
+    let mut rest = name;
+    loop {
+        rest = rest.trim_start();
+        if let Some(q @ ('"' | '\'')) = rest.chars().next() {
+            let Some(close) = rest[1..].find(q) else {
+                return false;
+            };
+            rest = &rest[close + 2..];
+        } else {
+            let len = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+                .unwrap_or(rest.len());
+            if len == 0 {
+                return false;
+            }
+            has_bare = true;
+            rest = &rest[len..];
+        }
+        rest = rest.trim_start();
+        match rest.strip_prefix('.') {
+            Some(r) => rest = r,
+            None => return rest.is_empty() && has_bare,
+        }
+    }
+}
+
 fn push_body_blank(body: &mut Vec<String>) {
     if body.last().is_some_and(|l| !l.is_empty()) {
         body.push(String::new());
@@ -81,7 +153,7 @@ pub fn page(example: &str) -> String {
             pending.push(line.to_string());
             continue;
         }
-        if t.starts_with('[') {
+        if table_header(line).is_some() {
             // A comment block directly above a table header is its prose.
             let prose = pending
                 .drain(..)
@@ -258,6 +330,61 @@ name = \"x\"
         assert!(general.contains("worktrees_dir"));
         assert!(general.contains("# Where worktrees live."));
         assert!(general.contains("picker = \"auto\""));
+    }
+
+    #[test]
+    fn nested_array_lines_are_not_table_headers() {
+        let example = "\
+[agents]
+# Argument pairs, one per line.
+pairs = [
+  [\"a\", \"b\"],
+[\"c\"]
+]
+after = 1
+
+[ui] # trailing comment
+language = \"auto\"
+";
+        let src = page(example);
+        let headers: Vec<&str> = src.lines().filter(|l| l.starts_with("## ")).collect();
+        assert_eq!(
+            headers,
+            vec!["## `[agents]`", "## `[ui] # trailing comment`"],
+            "{src}"
+        );
+        let agents_fence = src
+            .split("## `[agents]`")
+            .nth(1)
+            .unwrap()
+            .split("```toml\n")
+            .nth(1)
+            .unwrap()
+            .split("```")
+            .next()
+            .unwrap();
+        // The whole multi-line value, and its comment, stay in one fence.
+        assert!(agents_fence.contains("# Argument pairs, one per line."));
+        assert!(agents_fence.contains("pairs = ["));
+        assert!(agents_fence.contains("  [\"a\", \"b\"],"));
+        assert!(agents_fence.contains("[\"c\"]"));
+        assert!(agents_fence.contains("after = 1"));
+    }
+
+    #[test]
+    fn table_header_shapes() {
+        assert_eq!(table_header("[theme]"), Some("[theme]"));
+        assert_eq!(table_header("[[actions]]"), Some("[[actions]]"));
+        assert_eq!(
+            table_header("[a.\"b c\"] # note"),
+            Some("[a.\"b c\"] # note")
+        );
+        assert_eq!(table_header("  [theme]"), None, "indented");
+        assert_eq!(table_header("[\"a\", \"b\"],"), None, "array value");
+        assert_eq!(table_header("[\"c\"]"), None, "quoted-only element");
+        assert_eq!(table_header("[1, 2]"), None);
+        assert_eq!(table_header("[]"), None);
+        assert_eq!(table_header("[theme] x"), None, "trailing junk");
     }
 
     #[test]

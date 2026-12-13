@@ -260,7 +260,7 @@ mod tests {
         let day = home.join("sessions").join("2026").join("08");
         std::fs::create_dir_all(&day).unwrap();
         std::fs::write(
-            day.join("rollout-2026-08-25T10-00-00-abc.jsonl"),
+            day.join("rollout-2026-08-25T10-00-00-0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b.jsonl"),
             concat!(
                 r#"{"type":"session_meta","payload":{"cwd":"/srv/app"}}"#,
                 "\n",
@@ -275,7 +275,8 @@ mod tests {
         let recs = discover(&cfg, &SessionFilter::default(), &HashSet::new());
         assert_eq!(recs.len(), 1, "only the rollout is a session: {recs:?}");
         assert_eq!(recs[0].harness, "codex");
-        assert_eq!(recs[0].id, "rollout-2026-08-25T10-00-00-abc");
+        // The id is the thread UUID `codex resume` accepts, not the stem.
+        assert_eq!(recs[0].id, "0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b");
         assert_eq!(recs[0].worktree.as_deref(), Some("/srv/app"));
         assert_eq!(recs[0].summary, "Add a flag");
 
