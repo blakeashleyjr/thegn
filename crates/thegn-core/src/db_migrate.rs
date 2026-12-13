@@ -1478,23 +1478,84 @@ pub(crate) fn migrate_v82(conn: &Connection) -> Result<()> {
                 Some(&identity),
                 number.max(0) as u64,
             );
-            let collides = new_key != old_key
-                && tx
-                    .query_row(
-                        "SELECT 1 FROM pr_queue WHERE key=?1",
-                        params![new_key],
-                        |_| Ok(()),
-                    )
-                    .optional()?
-                    .is_some();
-            if collides {
-                // An identity-key row already tracks this PR (an older build
-                // wrote the legacy row under the allow-old-build override).
-                // The identity row is the one current code reads and writes;
-                // re-keying onto it would hit the PRIMARY KEY and fail every
-                // init, so drop the stale legacy duplicate instead.
-                tracing::warn!(target: "thegn::db", legacy_key = %old_key, key = %new_key, "v82: dropping legacy pr_queue row that duplicates an identity-keyed row");
-                tx.execute("DELETE FROM pr_queue WHERE key=?1", params![old_key])?;
+            let occupying_row = if new_key != old_key {
+                tx.query_row(
+                    "SELECT repo_root,number,forge,forge_host,project,pr_url
+                       FROM pr_queue WHERE key=?1",
+                    params![new_key],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                        ))
+                    },
+                )
+                .optional()?
+            } else {
+                None
+            };
+            if let Some((
+                occupied_root,
+                occupied_number,
+                occupied_forge,
+                occupied_host,
+                occupied_project,
+                occupied_url,
+            )) = occupying_row
+            {
+                let occupied_identity_matches = occupied_url.as_deref().map_or_else(
+                    || {
+                        occupied_host
+                            .as_deref()
+                            .is_some_and(|stored_host| stored_host.eq_ignore_ascii_case(&host))
+                            && occupied_project
+                                .as_deref()
+                                .is_some_and(|path| path.eq_ignore_ascii_case(&project))
+                    },
+                    |url| {
+                        crate::pr_queue::pr_url_number_matches(url, number.max(0) as u64)
+                            && crate::forge::model::repo_identity_from_pr_url(url)
+                                .is_some_and(|occupied| occupied.matches(&identity))
+                    },
+                );
+                let is_same_pr = occupied_root == root
+                    && occupied_number == number
+                    && occupied_forge.eq_ignore_ascii_case(&forge)
+                    && occupied_identity_matches;
+                if is_same_pr {
+                    // The identity-key row already tracks this verified PR;
+                    // discard only the verified legacy duplicate.
+                    tracing::warn!(
+                        target: "thegn::db",
+                        legacy_key = %old_key,
+                        key = %new_key,
+                        "v82: dropping legacy pr_queue row that duplicates an identity-keyed row"
+                    );
+                    tx.execute("DELETE FROM pr_queue WHERE key=?1", params![old_key])?;
+                    continue;
+                }
+
+                // The primary-key occupant belongs to another checkout or PR.
+                // Preserve the source row under its legacy key for explicit
+                // human review rather than deleting data or failing init.
+                let detail = format!(
+                    "legacy PR key collides with a different repository or pull request; run `thegn pr queue rebind --pr {}`",
+                    number.max(0)
+                );
+                tracing::warn!(
+                    target: "thegn::db",
+                    legacy_key = %old_key,
+                    key = %new_key,
+                    "v82: preserving legacy pr_queue row after an unrelated key collision"
+                );
+                tx.execute(
+                    "UPDATE pr_queue SET status='needs_human',blocker='needs_human',detail=?2 WHERE key=?1",
+                    params![old_key, detail],
+                )?;
                 continue;
             }
             tx.execute(

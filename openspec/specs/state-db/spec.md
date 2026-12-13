@@ -19,6 +19,12 @@ Persistent state SHALL live in a single SQLite database at `$XDG_STATE_HOME/theg
   schema
 - **THEN** the migrations run in order to bring the schema up to date before use
 
+#### Scenario: Malformed legacy tab layout is preserved during migration
+
+- **WHEN** a legacy `tab_layout` row cannot be decoded during the v6 migration
+- **THEN** the migration warns, preserves the entire legacy table, and database
+  initialization continues with a fresh layout
+
 ### Requirement: State database open failures are recoverable
 
 When the state database cannot be opened or migrated because it is locked,

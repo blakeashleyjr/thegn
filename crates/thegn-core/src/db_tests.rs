@@ -4499,11 +4499,8 @@ fn migrate_v6_keeps_legacy_table_when_a_row_fails_to_decode() {
     // THE-3457: a legacy row whose focused_pane is non-numeric TEXT used to be
     // silently skipped, after which `DROP TABLE tab_layout` lost it for good.
     // A decode error must abort the migration and keep the legacy table.
-    let dir = std::env::temp_dir().join(format!("tg-db-mig6d-{}", std::process::id()));
-    // best-effort: test cleanup: scratch removal must never fail the test
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("db.sqlite");
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("db.sqlite");
     {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
@@ -4529,8 +4526,63 @@ fn migrate_v6_keeps_legacy_table_when_a_row_fails_to_decode() {
         .query_row("SELECT COUNT(*) FROM tab_layout", [], |r| r.get(0))
         .unwrap();
     assert_eq!(legacy, 2, "legacy tab_layout must survive a decode failure");
-    // best-effort: test cleanup: scratch removal must never fail the test
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v82_preserves_legacy_pr_row_when_identity_key_belongs_to_another_checkout() {
+    // THE-3457: the new key can already belong to a different checkout's
+    // legacy PR row, even when that row has no PR URL to disambiguate it.
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("db.sqlite");
+    drop(Db::open_at(&path).unwrap());
+
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version=81;
+             INSERT INTO pr_queue
+               (key,repo_root,number,branch,forge,status,queued_at,updated_at,
+                pr_url,forge_host,project,checkout_gen)
+             VALUES
+               ('/src/r#github:github.com/acme/repo#7',
+                '/src/r#github:github.com/acme/repo',7,'other','github','watching',1,1,
+                NULL,NULL,NULL,0),
+               ('/src/r#7','/src/r',7,'feature','github','watching',2,2,
+                'https://github.com/acme/repo/pull/7',NULL,NULL,0);",
+        )
+        .unwrap();
+    }
+
+    // Opening from v81 runs the full migration ladder, including v82.
+    let db = Db::open_at(&path).unwrap();
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = {
+        let mut stmt = db
+            .conn()
+            .prepare(
+                "SELECT key,status,detail,pr_url FROM pr_queue WHERE number=7 ORDER BY repo_root",
+            )
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
+    assert_eq!(rows.len(), 2, "both unrelated PR queue rows must survive");
+    assert_eq!(rows[0].0, "/src/r#7");
+    assert_eq!(rows[0].1, "needs_human");
+    assert!(rows[0]
+        .2
+        .as_deref()
+        .is_some_and(|detail| detail.contains("collides")));
+    assert_eq!(
+        rows[0].3.as_deref(),
+        Some("https://github.com/acme/repo/pull/7")
+    );
+    assert_eq!(rows[1].0, "/src/r#github:github.com/acme/repo#7");
+    assert_eq!(rows[1].1, "watching");
+    assert_eq!(rows[1].3, None);
 }
 
 #[test]
