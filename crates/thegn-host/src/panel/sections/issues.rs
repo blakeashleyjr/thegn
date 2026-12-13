@@ -351,7 +351,6 @@ fn normal_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     ]));
     rows.push(hint_row(&[
         ("↵", "details"),
-        ("s", "start"),
         ("l", "link"),
         ("o", "browser"),
         ("a", "assign me"),
