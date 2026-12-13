@@ -130,6 +130,27 @@ Deleting a workspace SHALL require confirmation and MUST remove the database reg
 - **WHEN** the user deletes the only remaining workspace
 - **THEN** the session falls back to an empty home rather than leaving no context
 
+#### Scenario: Destructive workspace removal keeps failed worktrees visible
+
+- **WHEN** the user confirms destructive removal of a workspace whose worktree
+  removals have mixed outcomes
+- **THEN** the workspace and failed worktree rows remain visible
+- **AND** each successfully removed worktree row disappears as its completion
+  arrives
+
+### Requirement: Keep-files worktree deletion reports detach failures
+
+When the user chooses to keep a worktree's files, the host SHALL remove the
+worktree's `.git` marker and prune its Git registration. If either operation
+fails, the deletion MUST remain failed and the diagnostic MUST include the
+underlying OS or Git error in the status message and worker warning.
+
+#### Scenario: A non-removable marker reports its OS error
+
+- **WHEN** the `.git` marker cannot be removed during keep-files deletion
+- **THEN** the worktree remains registered and its files stay in place
+- **AND** the failure status and worker warning include the OS error text
+
 ### Requirement: Forgetting a registered workspace by path is deliberate
 
 The offline `thegn repo forget` command SHALL resolve a nested path to a

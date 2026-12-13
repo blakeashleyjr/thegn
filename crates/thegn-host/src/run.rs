@@ -11670,7 +11670,9 @@ async fn event_loop<T: Terminal>(
                     if crate::workspace_switch_prep::adopted_snapshot_may_replace(
                         sb.optimistic_db_edit_at,
                     ) {
-                        model.sidebar_db_worktrees = registry.clone();
+                        let mut adopted_registry = registry.clone();
+                        sb.filter_recently_deleted(&mut adopted_registry);
+                        model.sidebar_db_worktrees = adopted_registry;
                     }
                     session.apply_registered_adoption(rows.clone());
                     crate::workspace_switch_prep::drop_removed_placeholders(

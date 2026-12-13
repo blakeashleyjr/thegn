@@ -226,6 +226,10 @@ to 5 seconds for any other process using the folder to exit. Only then is the
 folder deleted. If another process is still there, the delete goes ahead and
 the status line names its pid.
 
+Choosing “keep files” removes the worktree's `.git` marker and prunes its Git
+registration. If detaching fails, the worktree stays registered and the status
+line and warning include the operating system's error.
+
 The repository's main checkout and a worktree locked with `git worktree lock`
 are refused before anything is stopped or closed. The status line gives the
 reason and, for a locked worktree, the `git worktree unlock` command to run.

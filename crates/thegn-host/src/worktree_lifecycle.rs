@@ -1134,28 +1134,29 @@ fn destroy_one_checked_with_loss(
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                // The caller's status line is the only place a UI delete
-                // reports; carry the cause there instead of a generic
-                // "could not remove" for a delete that keeps the files.
+                let reason = format!("could not detach kept worktree: {error}");
+                // Keep this warning even when the status widget is hidden or
+                // clips the path. The cause also leads the status message.
+                thegn_core::msg::warn(&format!(
+                    "{reason} at {} ({})",
+                    worktree.display(),
+                    marker.display()
+                ));
                 return (
                     false,
-                    format!(
-                        "could not detach kept worktree at {}: {}: {error}",
-                        worktree.display(),
-                        marker.display()
-                    ),
+                    format!("{reason} at {}", worktree.display()),
                 );
             }
         }
         match thegn_core::worktree::prune_registrations(repo_root) {
             Ok(()) => true,
             Err(why) => {
+                let reason =
+                    format!("could not detach kept worktree: git worktree prune failed: {why}");
+                thegn_core::msg::warn(&format!("{reason} at {}", worktree.display()));
                 return (
                     false,
-                    format!(
-                        "could not detach kept worktree at {}: git worktree prune failed: {why}",
-                        worktree.display()
-                    ),
+                    format!("{reason} at {}", worktree.display()),
                 );
             }
         }
@@ -3236,7 +3237,7 @@ mod tests {
         assert!(!success, "a failed detach must not report success");
         assert!(
             message.contains("could not detach kept worktree")
-                && message.contains(&marker.display().to_string()),
+                && message.contains("Is a directory"),
             "the status must name the detach failure and its cause: {message}"
         );
         assert!(worktree.exists() && marker.join("keep").exists());
@@ -3678,12 +3679,15 @@ mod tests {
                     slug: "repo".into(),
                     path: "/tmp/repo-stuck".into(),
                     success: false,
-                    message: "pre_destroy vetoed".into(),
+                    message: "worktree is locked; run `git worktree unlock` first".into(),
                 },
                 LifecycleCompletion::WorkspaceDeleteFinished {
                     repo_path: "/tmp/repo".into(),
                     slug: "repo".into(),
-                    failed_paths: vec!["/tmp/repo-stuck: pre_destroy vetoed".into()],
+                    failed_paths: vec![
+                        "/tmp/repo-stuck: worktree is locked; run `git worktree unlock` first"
+                            .into(),
+                    ],
                 },
             ],
             &mut session,
@@ -3709,6 +3713,22 @@ mod tests {
             model.status.contains("Workspace 'repo' kept"),
             "{}",
             model.status
+        );
+
+        // A delayed adoption worker can still return the registry snapshot it
+        // read before the successful removal. The completion tombstone must
+        // keep that row out while preserving the failed sibling.
+        let mut stale_registry_snapshot = vec![
+            row("/tmp/repo-feature", "feature"),
+            row("/tmp/repo-stuck", "stuck"),
+        ];
+        sb.filter_recently_deleted(&mut stale_registry_snapshot);
+        assert_eq!(
+            stale_registry_snapshot
+                .iter()
+                .map(|worktree| worktree.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/tmp/repo-stuck"]
         );
     }
 
