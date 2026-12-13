@@ -29,9 +29,12 @@ Every external door projects `thegn_core::capability::CATALOG`
      file grows a line, burning one means deleting its line, and an empty table
      is pinned empty. Every gap also needs a row in `GAP_DISPOSITIONS` (a typed
      `GapDisposition`: `Deferred { review }` names the issue that owns it), and
-     `just ratchet-update` regenerates docs/api/surface-gaps.md;
-     `gap_dispositions_cover_every_gap_exactly` and
-     `surface_gaps_doc_matches_the_table` fail otherwise. A surface a
+     `just ratchet-update` regenerates docs/api/surface-gaps.md and
+     docs/api/mcp-tools.md; `gap_dispositions_cover_every_gap_exactly`,
+     `surface_gaps_doc_matches_the_table` and
+     `mcp_tools_doc_matches_the_catalog` fail otherwise. A new MCP write tool
+     is advertised `destructive` until it is deliberately listed in
+     `NON_DESTRUCTIVE_WRITE_CAPS`. A surface a
      capability is _deliberately never_ exposed on (e.g. admin verbs off
      MCP/plugin) is expressed by narrowing the row's surface set, never by an
      excuse. A routed-but-inert row marks itself with `stub: Some(reason)` so
