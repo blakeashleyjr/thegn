@@ -111,20 +111,23 @@ pub(crate) async fn on_approved(
     let row = row.context("proposal vanished")?;
     let cfg = Arc::clone(&svc.config);
 
-    let pre_row = row.clone();
-    let pre_cfg = Arc::clone(&cfg);
-    let revalidated = tokio::task::spawn_blocking(move || revalidate(&pre_cfg, &pre_row))
-        .await
-        .context("joining the proposal re-validation")??;
-
     let id = row.id;
-    let claimed = svc
-        .with_db(move |db| db.set_proposal_state(id, PENDING, STARTED))
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    if !claimed {
+    let claim_row = row.clone();
+    let pre_cfg = Arc::clone(&cfg);
+    let (revalidated, claimed) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let _admission = crate::automation_runtime::budget_admission_guard();
+        let db = Db::open()?;
+        db.transaction_immediate(|db| {
+            let revalidated = revalidate(db, &pre_cfg, &claim_row)?;
+            let claimed = claim_and_record(db, &claim_row, thegn_core::util::now())?;
+            Ok((revalidated, claimed))
+        })
+    })
+    .await
+    .context("joining the proposal admission")??;
+    let Some(run_id) = claimed else {
         bail!("the proposal was already settled by another answer");
-    }
+    };
 
     let origin = thegn_svc::control::AutomationOrigin {
         root_event_id: format!("proposal:{id}"),
@@ -141,6 +144,29 @@ pub(crate) async fn on_approved(
         revalidated.target,
     )
     .await;
+    let (outcome, run_error) = match &started {
+        Ok(()) => ("succeeded", None),
+        Err(error) => ("failed", Some(format!("{error:#}"))),
+    };
+    let finished = svc
+        .with_db(move |db| {
+            use thegn_core::store::AutomationStore;
+            db.finish_automation_run(
+                run_id,
+                outcome,
+                None,
+                run_error.as_deref(),
+                thegn_core::util::now(),
+            )
+        })
+        .await;
+    if let Err(e) = finished {
+        tracing::warn!(
+            target: "thegn::automation",
+            error = %e,
+            "failed to finish an approved proposal's spawn row"
+        );
+    }
     if let Err(error) = started {
         let message: String = format!(
             "Approved proposal for {} ({}) failed to start: {error:#}",
@@ -172,32 +198,69 @@ pub(crate) async fn on_approved(
     Ok(())
 }
 
+/// Claim the proposal (`pending -> started`) and, in the same call, record
+/// its start as a `pipeline.start` spawn row (autonomy `review`, the
+/// proposal's rule). The original `propose` run was exempt from the spawn
+/// budget, so without this row approving proposals would never count toward
+/// `max_spawns_per_day`. `None` when another answer already settled it.
+fn claim_and_record(db: &Db, row: &ProposalRow, now: i64) -> anyhow::Result<Option<i64>> {
+    use thegn_core::store::{AutomationStore, NewAutomationRun};
+    claim_and_record_with(db, row, now, |db, run| db.start_automation_run(run))
+}
+
+fn claim_and_record_with(
+    db: &Db,
+    row: &ProposalRow,
+    now: i64,
+    record: impl FnOnce(&Db, &thegn_core::store::NewAutomationRun) -> anyhow::Result<i64>,
+) -> anyhow::Result<Option<i64>> {
+    use thegn_core::store::NewAutomationRun;
+    db.transaction_immediate(|db| {
+        if !db.set_proposal_state(row.id, PENDING, STARTED)? {
+            return Ok(None);
+        }
+        let event_id = format!("proposal:{}", row.id);
+        let audit = NewAutomationRun {
+            rule_id: row.rule_id.clone(),
+            event_id: event_id.clone(),
+            event_key: event_id,
+            trigger_kind: "approval".into(),
+            event_summary: format!("approved proposal for {}", row.issue_id),
+            action_cap: PIPELINE_START.into(),
+            action_summary: format!("start {} for {}", row.stage, row.issue_id),
+            started_at: now,
+            autonomy: Some(Autonomy::Review.as_str().into()),
+        };
+        let run = record(db, &audit)?;
+        Ok(Some(run))
+    })
+}
+
 /// Re-check every start-time fact against the current config and DB. Runs
 /// on a blocking thread (fresh DB handle; the autopilot and repo checks may
 /// touch the filesystem).
-fn revalidate(cfg: &Config, row: &ProposalRow) -> anyhow::Result<Revalidated> {
-    let db = Db::open()?;
-    if thegn_core::automation_control::paused_fail_closed(&db) {
+fn revalidate(db: &Db, cfg: &Config, row: &ProposalRow) -> anyhow::Result<Revalidated> {
+    if thegn_core::automation_control::paused_fail_closed(db) {
         bail!("automations are paused");
     }
-    crate::automation_budget::admit(&db, cfg, SpawnKind::NewLane)
+    crate::automation_budget::admit(db, cfg, SpawnKind::NewLane)
         .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
-    let repo_root = crate::automation_pipeline::registered_repo_root(&db, &row.repo_root)?;
+    let repo_root = crate::automation_pipeline::registered_repo_root(db, &row.repo_root)?;
     let issue_id = crate::automation_pipeline::validate_issue_id(&row.issue_id)?;
     if issue_id != row.issue_id {
         bail!("the proposal's issue id is not canonical");
     }
     let stage = crate::automation_pipeline::stage_for(cfg, Some(&row.stage))?;
-    rule_still_starts(cfg, &db, &row.rule_id)?;
+    rule_still_starts(cfg, db, &row.rule_id)?;
     let key = thegn_core::autopilot::AutopilotIssueKey::new(
         row.provider.clone(),
         row.account.clone(),
         issue_id.clone(),
     );
-    if crate::automation_pipeline::autopilot_owns(&db, &key)? {
+    if crate::automation_pipeline::autopilot_owns(db, &key)? {
         bail!("issue is owned by [autopilot]; the proposal will not start a second worker");
     }
-    let linked = crate::automation_pipeline::linked_worktree(&db, &repo_root, &issue_id)?;
+    let linked = crate::automation_pipeline::linked_worktree(db, &repo_root, &issue_id)?;
     Ok(Revalidated {
         target: StartTarget {
             repo_root,
@@ -371,6 +434,91 @@ mod tests {
             check_proposal(None, "linear:THE-7", "start.plan", &r.approval_sha, NOW),
             ProposalCheck::Unknown
         );
+    }
+
+    #[test]
+    fn an_approved_start_counts_as_a_spawn() {
+        use thegn_core::store::AutomationStore;
+        let db = Db::open_memory().unwrap();
+        let r = row();
+        assert!(db.put_proposal(&r).unwrap());
+        let stored = db
+            .proposal_for(&r.approval_issue, &r.approval_stage, &r.approval_sha)
+            .unwrap()
+            .unwrap();
+        let now_ms = thegn_core::util::now_ms();
+        let before = db.automation_budget_usage(now_ms).unwrap();
+        let run = claim_and_record(&db, &stored, now_ms / 1000)
+            .unwrap()
+            .expect("first answer claims");
+        let after = db.automation_budget_usage(now_ms).unwrap();
+        assert_eq!(after.spawns_24h, before.spawns_24h + 1);
+        let runs = db.automation_runs(Some("triage"), 10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, run);
+        assert_eq!(runs[0].action_cap, PIPELINE_START);
+        assert_eq!(runs[0].autonomy.as_deref(), Some("review"));
+        // A second answer neither claims nor records another spawn.
+        assert_eq!(claim_and_record(&db, &stored, now_ms / 1000).unwrap(), None);
+        assert_eq!(db.automation_runs(Some("triage"), 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn distinct_approvals_serialize_one_remaining_spawn_slot() {
+        use thegn_core::automation_budget::{Budgets, SpawnKind};
+        use thegn_core::store::AutomationStore;
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open().unwrap();
+        let first = row();
+        let mut second = row();
+        second.approval_issue = "linear:THE-8".into();
+        second.issue_id = "linear:THE-8".into();
+        second.approval_sha = "b".repeat(40);
+        assert!(db.put_proposal(&first).unwrap());
+        assert!(db.put_proposal(&second).unwrap());
+        drop(db);
+
+        let attempt = |proposal: ProposalRow| {
+            std::thread::spawn(move || -> anyhow::Result<bool> {
+                let _admission = crate::automation_runtime::budget_admission_guard();
+                let db = Db::open()?;
+                db.transaction_immediate(|db| {
+                    let usage = db.automation_budget_usage(thegn_core::util::now_ms())?;
+                    thegn_core::automation_budget::check(
+                        &Budgets {
+                            max_concurrent_lanes: 1,
+                            max_spawns_per_day: 1,
+                        },
+                        &usage,
+                        SpawnKind::NewLane,
+                    )
+                    .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+                    Ok(claim_and_record(db, &proposal, thegn_core::util::now())?.is_some())
+                })
+            })
+        };
+        let a = attempt(first);
+        let b = attempt(second);
+        let a = a.join().unwrap();
+        let b = b.join().unwrap();
+        assert!(matches!((&a, &b), (Ok(true), Err(_)) | (Err(_), Ok(true))));
+    }
+
+    #[test]
+    fn failed_audit_write_rolls_back_the_proposal_claim() {
+        let db = Db::open_memory().unwrap();
+        let r = row();
+        assert!(db.put_proposal(&r).unwrap());
+        let failed = claim_and_record_with(&db, &r, NOW, |_db, _run| {
+            anyhow::bail!("injected audit insert failure")
+        });
+        assert!(failed.is_err());
+        let stored = db
+            .proposal_for(&r.approval_issue, &r.approval_stage, &r.approval_sha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, PENDING);
+        assert!(db.automation_runs(Some("triage"), 10).unwrap().is_empty());
     }
 
     #[test]

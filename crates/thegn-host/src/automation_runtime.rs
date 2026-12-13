@@ -14,6 +14,14 @@ static PENDING: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
 /// Serialises the budget check with admission across concurrently processed
 /// events (see `process_event`).
 static BUDGET_ADMISSION: Mutex<()> = Mutex::new(());
+
+/// Serialize budget checks and durable spawn claims across event admission and
+/// approved-proposal starts.
+pub(crate) fn budget_admission_guard() -> std::sync::MutexGuard<'static, ()> {
+    BUDGET_ADMISSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 static SESSION_ORIGINS: OnceLock<
     Mutex<BTreeMap<String, thegn_core::automation::AutomationOrigin>>,
 > = OnceLock::new();
@@ -289,9 +297,7 @@ async fn process_event(
         // lock held through admission: admission writes each planned run's
         // `started` row, which the next event's usage read counts, so two
         // events processed concurrently cannot both see the same free slot.
-        let _admission = BUDGET_ADMISSION
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _admission = budget_admission_guard();
         let rules = refuse_over_budget(&db, rules, &event, now, &|kind, pending| {
             crate::automation_budget::admit_with_pending(&db, &cfg_for_budget, kind, pending)
         })?;

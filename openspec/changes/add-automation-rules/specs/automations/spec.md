@@ -99,6 +99,15 @@ origin-tagged `automation_failed` notification.
   remain protected as possibly starting sessions, including through the grace
   re-check, until a later exit record or launch failure resolves them
 
+#### Scenario: Approved proposals consume spawn capacity atomically
+
+- **WHEN** an owner approves a stored `propose` pipeline start
+- **THEN** the approval consumes one `pipeline.start` spawn slot at `review`
+  autonomy in the same transaction that claims the proposal and inserts its
+  audit row
+- **AND** competing approvals and runtime admissions share one serialized
+  budget boundary, so they cannot reserve the same final slot
+
 ### Requirement: Current inspection and pure-test surfaces are cataloged
 
 `automations.list` SHALL report trusted rules, active/inert state, action, and

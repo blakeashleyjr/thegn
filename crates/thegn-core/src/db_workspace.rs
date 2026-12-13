@@ -1563,6 +1563,15 @@ impl WorkspaceStore for Db {
         Ok(())
     }
 
+    /// Delete a persisted UI-state value only if it still equals `expected`.
+    fn del_ui_state_if(&self, scope: &str, key: &str, expected: &str) -> Result<bool> {
+        let changed = self.conn().execute(
+            "DELETE FROM ui_state WHERE scope=?1 AND key=?2 AND value=?3",
+            params![scope, key, expected],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// Delete every persisted UI-state key in `scope` starting with `prefix`.
     /// `ESCAPE` guards the LIKE pattern so a prefix containing `%`/`_` (both
     /// legal in slugs/branch names) matches literally.
