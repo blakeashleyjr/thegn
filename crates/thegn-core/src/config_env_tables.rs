@@ -989,7 +989,8 @@ pub struct SnapshotStoreConfig {
     pub backend: SnapshotBackend,
     /// Local backend: root directory override. Empty ⇒
     /// `$XDG_STATE_HOME/thegn/snapshots`. A relative path resolves against
-    /// `$XDG_STATE_HOME/thegn`, not the working directory.
+    /// the absolute state home plus `thegn`, not the working directory. A
+    /// malformed relative XDG state home falls back to `$HOME/.local/state`.
     pub dir: String,
     /// Snapshots retained per (repo, worktree, env); older ones are pruned
     /// after each capture. Clamped to ≥ 1.

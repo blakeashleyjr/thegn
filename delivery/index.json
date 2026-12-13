@@ -3313,6 +3313,18 @@
       "summary": "Make crowded tab strips fully reachable through aligned overflow controls, wheel navigation and full-title hover; centralized compile and test evidence remain."
     },
     {
+      "change": "the-3348-snapshot-store",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3348",
+          "project": "Host Lifecycle & Reliability"
+        }
+      ],
+      "summary": "Resolve relative local snapshot paths from stable absolute state and skip stray files when listing snapshots."
+    },
+    {
       "change": "the-536d-macos-sandbox-exec",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",

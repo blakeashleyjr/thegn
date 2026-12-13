@@ -2,7 +2,9 @@
 
 #![cfg(unix)]
 
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -114,4 +116,18 @@ fn list_still_refuses_symlinked_snapshot_entries() {
     std::os::unix::fs::symlink(outside.path(), tmp.path().join(k.prefix()).join("linked")).unwrap();
     let error = s.list(&k).unwrap_err();
     assert!(format!("{error:#}").contains("symlinked snapshot entry"));
+}
+
+#[test]
+fn list_skips_stray_files_before_validating_their_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store(tmp.path());
+    let k = key();
+    let m = manifest();
+    s.put_manifest(&k, &m).unwrap();
+    let prefix = tmp.path().join(k.prefix());
+    fs::write(prefix.join("stray\\file"), b"junk").unwrap();
+    fs::write(prefix.join(OsStr::from_bytes(b"stray-\xff")), b"junk").unwrap();
+
+    assert_eq!(s.list(&k).unwrap(), vec![m]);
 }
