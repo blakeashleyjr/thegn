@@ -34,6 +34,10 @@ pub trait BranchOps: GitBackend {
             .map(|_| after_ref_mutation(loc))
     }
 
+    /// Create branch `name` at revision `base`. `git branch` refuses a base
+    /// short name shared by a tag and a branch ("ambiguous object name"), so
+    /// a caller whose base is a local branch passes it fully qualified
+    /// (`refs/heads/<b>`).
     fn create_branch(&self, loc: &GitLoc, name: &str, base: &str) -> Result<()> {
         let (name, base) = (op::branch_name(name)?, op::revision(base)?);
         run_w(loc, &[], &["branch", name, base]).map(|_| after_ref_mutation(loc))
@@ -50,11 +54,18 @@ pub trait BranchOps: GitBackend {
         run_w_network(loc, &[], &["push", remote, "--delete", name]).map(|_| ())
     }
 
-    /// Merge `branch` into the current branch (`--no-edit`); a conflict
-    /// surfaces as MERGE_HEAD via `merge_state`.
+    /// Merge the LOCAL branch `branch` into the current branch (`--no-edit`);
+    /// a conflict surfaces as MERGE_HEAD via `merge_state`. The operand is
+    /// passed as `refs/heads/<branch>`: git's DWIM order checks `refs/tags/`
+    /// first, so a short name shared with a tag would merge the tag.
     fn merge(&self, loc: &GitLoc, branch: &str) -> Result<()> {
-        let branch = op::revision(branch)?;
-        run_w(loc, &[("GIT_EDITOR", ":")], &["merge", "--no-edit", branch]).map(|_| ())
+        let branch = format!("refs/heads/{}", op::branch_name(branch)?);
+        run_w(
+            loc,
+            &[("GIT_EDITOR", ":")],
+            &["merge", "--no-edit", &branch],
+        )
+        .map(|_| ())
     }
 
     fn merge_continue(&self, loc: &GitLoc) -> Result<()> {
@@ -544,6 +555,63 @@ mod tests {
             "main2\n",
             "abort restored the worktree"
         );
+    }
+
+    /// THE-3430: a branch and a tag both named `v1`. Git's DWIM resolves the
+    /// short name to `refs/tags/v1` (it only warns "refname is ambiguous"),
+    /// so `merge("v1")` must name `refs/heads/v1` or it merges the stale tag.
+    #[test]
+    fn merge_resolves_a_name_shared_with_a_tag_to_the_branch() {
+        let repo = TestRepo::new("br-merge-tag-shadow");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "base\n", "c0");
+        git_in(&repo.dir, &["checkout", "-q", "-b", "v1"]);
+        repo.commit_file("tagged.txt", "old\n", "tagged");
+        git_in(&repo.dir, &["tag", "v1"]);
+        repo.commit_file("branch.txt", "new\n", "branch tip");
+        let branch_tip = repo.head();
+        git_in(&repo.dir, &["checkout", "-q", "main"]);
+        repo.commit_file("main.txt", "main\n", "main add");
+        let loc = repo.loc();
+
+        CliGit.merge(&loc, "v1").unwrap();
+        assert!(
+            repo.dir.join("branch.txt").exists(),
+            "the branch tip, not the stale tag, was merged"
+        );
+        let parents = out_in(&repo.dir, &["rev-parse", "HEAD^2"]);
+        assert_eq!(parents.trim(), branch_tip);
+        let subject = out_in(&repo.dir, &["log", "-1", "--format=%s"]);
+        assert_eq!(subject.trim(), "Merge branch 'refs/heads/v1'");
+        assert!(
+            CliGit.merge(&loc, "-v1").is_err(),
+            "option-shaped names are refused"
+        );
+    }
+
+    /// THE-3430: `create_branch` keeps a revision base; a caller whose base
+    /// is a local branch qualifies it so a same-named tag cannot win.
+    #[test]
+    fn create_branch_from_a_qualified_branch_base_ignores_a_same_named_tag() {
+        let repo = TestRepo::new("br-create-tag-shadow");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "base\n", "c0");
+        git_in(&repo.dir, &["tag", "main"]);
+        repo.commit_file("g.txt", "next\n", "c1");
+        let tip = repo.head();
+        let loc = repo.loc();
+
+        CliGit
+            .create_branch(&loc, "from-branch", "refs/heads/main")
+            .unwrap();
+        let at = out_in(&repo.dir, &["rev-parse", "refs/heads/from-branch"]);
+        assert_eq!(at.trim(), tip);
+        // `git branch` itself refuses the ambiguous short name rather than
+        // silently picking the tag, so only the qualified form is usable.
+        let e = CliGit
+            .create_branch(&loc, "from-short", "main")
+            .unwrap_err();
+        assert!(e.to_string().contains("ambiguous"), "{e}");
     }
 
     /// THE-718: `merge_state` answers from `stat`s of the per-worktree git dir

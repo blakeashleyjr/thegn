@@ -1,0 +1,4 @@
+- [x] Qualify the local-branch merge operand as `refs/heads/<branch>`; document the `create_branch` base contract.
+- [x] Spawn filter-process children in their own process group and kill the group on timeout/shutdown.
+- [x] Refuse over-long filter pathnames as `InvalidPath` before writing.
+- [x] Correct the `cherry_pick` mainline doc and pin the mixed-selection behaviour.
