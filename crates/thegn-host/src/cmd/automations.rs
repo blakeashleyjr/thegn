@@ -18,6 +18,8 @@ use thegn_core::store::AutomationStore;
 
 /// Largest rule file `add --file` reads.
 const MAX_RULE_BYTES: u64 = 64 * 1024;
+/// `automations test --fixture` cap; one event is far smaller than this.
+const MAX_FIXTURE_BYTES: u64 = 64 * 1024;
 
 #[derive(Subcommand, Clone)]
 pub enum Action {
@@ -147,19 +149,29 @@ fn decode_rule(raw: &str, json: bool) -> Result<serde_json::Value> {
 
 /// Read at most [`MAX_RULE_BYTES`]; a larger file is refused, not truncated.
 fn read_rule_file(path: &Path) -> Result<String> {
+    read_capped(path, "rule file", MAX_RULE_BYTES)
+}
+
+/// Read at most [`MAX_FIXTURE_BYTES`] of an event fixture; a larger file (or
+/// an endless one such as `/dev/zero`) is refused, not truncated.
+fn read_fixture_file(path: &Path) -> Result<String> {
+    read_capped(path, "automation fixture", MAX_FIXTURE_BYTES)
+}
+
+fn read_capped(path: &Path, what: &str, cap: u64) -> Result<String> {
     let file =
-        std::fs::File::open(path).with_context(|| format!("read rule file {}", path.display()))?;
+        std::fs::File::open(path).with_context(|| format!("read {what} {}", path.display()))?;
     let mut buf = Vec::new();
-    file.take(MAX_RULE_BYTES + 1)
+    file.take(cap + 1)
         .read_to_end(&mut buf)
-        .with_context(|| format!("read rule file {}", path.display()))?;
+        .with_context(|| format!("read {what} {}", path.display()))?;
     anyhow::ensure!(
-        buf.len() as u64 <= MAX_RULE_BYTES,
-        "rule file {} exceeds {} bytes",
+        buf.len() as u64 <= cap,
+        "{what} {} exceeds {} bytes",
         path.display(),
-        MAX_RULE_BYTES
+        cap
     );
-    String::from_utf8(buf).context("rule file is not UTF-8")
+    String::from_utf8(buf).with_context(|| format!("{what} is not UTF-8"))
 }
 
 fn call_daemon(path: &'static str, body: serde_json::Value) -> Result<serde_json::Value> {
@@ -486,8 +498,7 @@ fn test(
 ) -> Result<()> {
     let raw = match (inline, fixture) {
         (Some(raw), None) => raw,
-        (None, Some(path)) => std::fs::read_to_string(&path)
-            .with_context(|| format!("read automation fixture {}", path.display()))?,
+        (None, Some(path)) => read_fixture_file(&path)?,
         _ => unreachable!("clap enforces exactly one fixture source"),
     };
     let event: AutomationEvent =
@@ -569,6 +580,16 @@ mod tests {
         let ok = dir.path().join("ok.toml");
         std::fs::write(&ok, "a = 1").unwrap();
         assert_eq!(read_rule_file(&ok).unwrap(), "a = 1");
+    }
+
+    #[test]
+    fn fixture_file_over_64k_is_refused_before_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.json");
+        std::fs::write(&big, vec![b' '; 64 * 1024 + 1]).unwrap();
+        let err = test(&Config::default(), "any", None, Some(big), None, true)
+            .expect_err("oversized fixture must be refused");
+        assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
     }
 
     #[test]

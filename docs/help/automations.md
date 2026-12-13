@@ -21,7 +21,8 @@ Use `thegn automations test <rule> --fixture event.json` (or `--event '<json>'`)
 to evaluate one rule against a normalized event. This is a pure dry run: it does
 not execute an action and does not open or write the live state database. The
 optional `--at <unix-seconds>` supplies the evaluation clock; otherwise the
-fixture's `occurred_at` is used.
+fixture's `occurred_at` is used. A fixture file is read with a 64 KB limit;
+a larger file is refused.
 
 Rules can react to notifications, agent attention/completion/failure, PR facts,
 landed merges, worktree idleness, disk pressure, inbox items and matched issues.
@@ -77,7 +78,9 @@ rules after the config rules with the trusted layer `lead`, and the reply to
 - the rule is disabled.
 
 `thegn api call automations.test` dry-runs a Lead rule by name. `thegn
-automations test` and `thegn automations list` read config only.
+automations test` reads config only. `thegn automations list` also reads
+stored Lead rules, rules awaiting arming, the pause state and recent audited
+outcomes from the state database (read-only).
 `automations.runs` returns the newest audited runs, up to 200.
 
 ## Managing stored rules from the CLI

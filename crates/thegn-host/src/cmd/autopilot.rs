@@ -3,7 +3,7 @@
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-use thegn_core::config::Config;
+use thegn_core::config::{AutopilotConfig, Config};
 use thegn_core::store::AutopilotStore;
 
 #[derive(clap::Subcommand, Clone)]
@@ -25,6 +25,17 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
     }
 }
 
+/// The policy and journal key `status` reports for `root`, derived exactly as
+/// the autopilot writer derives them: the policy from the real path (a lossy
+/// spelling of a non-UTF-8 root could select another repository's trusted
+/// overlay), the journal key through the writer's shared encoding.
+fn status_target(cfg: &Config, root: &Path) -> (AutopilotConfig, String) {
+    (
+        cfg.repo_autopilot(root),
+        crate::autopilot_driver::autopilot_repo_key(root),
+    )
+}
+
 fn status(cfg: &Config, repo: Option<&str>, json: bool) -> Result<()> {
     let start = repo
         .map(PathBuf::from)
@@ -35,8 +46,7 @@ fn status(cfg: &Config, repo: Option<&str>, json: bool) -> Result<()> {
             start.display()
         )))
     })?;
-    let root_s = root.to_string_lossy().into_owned();
-    let policy = cfg.repo_autopilot(Path::new(&root_s));
+    let (policy, root_s) = status_target(cfg, &root);
     let runs = thegn_core::db::Db::open()?.list_autopilot_runs(&root_s, 100)?;
     if json {
         return super::emit_json(&serde_json::json!({
@@ -79,6 +89,30 @@ fn status(cfg: &Config, repo: Option<&str>, json: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_root_uses_the_writers_policy_and_journal_key() {
+        use std::os::unix::ffi::OsStrExt;
+        use thegn_core::config::{Config, WorkspaceConfig};
+
+        // `caf\xff` has no legacy overlay key; its lossy spelling `caf\u{fffd}`
+        // slugifies to `caf` and would wrongly select `[workspace.caf]`.
+        let root = std::path::Path::new("/nonexistent/thegn-3397")
+            .join(std::ffi::OsStr::from_bytes(b"caf\xff"));
+        let mut cfg = Config::default();
+        let mut overlay = WorkspaceConfig::default();
+        overlay.autopilot.enabled = Some(true);
+        cfg.workspace.insert("caf".into(), overlay);
+
+        let (policy, key) = super::status_target(&cfg, &root);
+        assert_eq!(policy.enabled, cfg.repo_autopilot(&root).enabled);
+        assert!(
+            !policy.enabled,
+            "a non-UTF-8 root must not alias [workspace.caf]"
+        );
+        assert_eq!(key, crate::autopilot_driver::autopilot_repo_key(&root));
+    }
+
     #[test]
     fn status_output_is_bounded_by_the_store_limit() {
         // The command's 100-row bound is intentionally a literal contract;

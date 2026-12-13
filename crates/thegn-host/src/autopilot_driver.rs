@@ -136,6 +136,16 @@ fn repo_name(repo_root: &Path) -> String {
         .unwrap_or_else(|| repo_root.to_string_lossy().into_owned())
 }
 
+/// The `autopilot_runs.repo_root` journal key for a main checkout. The claim
+/// writer and every reader (`autopilot status`, pickup admission) go through
+/// this one function so their encodings cannot drift. Repository paths are
+/// stored as UTF-8 text throughout the state database, so a non-UTF-8 root is
+/// stored lossily here as everywhere else; the policy lookup must use the real
+/// [`Path`] instead (`Config::repo_autopilot`), never this key.
+pub(crate) fn autopilot_repo_key(repo_root: &Path) -> String {
+    repo_root.to_string_lossy().into_owned()
+}
+
 /// The read-only rule id autopilot's pickups are audited under
 /// (`automations.list` synthesizes the matching row).
 pub(crate) fn autopilot_rule_id(repo_root: &Path) -> String {
@@ -214,7 +224,7 @@ fn admit_pickup_at(
     // Best effort: a row this listing misses still reaches the claim, which
     // loses and finishes the run row `skipped`.
     if db
-        .list_autopilot_runs(&repo_root.to_string_lossy(), 1_000)
+        .list_autopilot_runs(&autopilot_repo_key(repo_root), 1_000)
         .is_ok_and(|runs| runs.iter().any(|run| &run.key == issue_key))
     {
         return Err(PickupRefusal::AlreadyClaimed);
@@ -444,7 +454,7 @@ fn pickup_inner(
         let cwd = cwd.to_path_buf();
         let account = account.to_owned();
         let issue = issue.clone();
-        let repo_root_s = repo_root.to_string_lossy().into_owned();
+        let repo_root_s = autopilot_repo_key(&repo_root);
         let admission = crate::sched::spawn_bg_reserved(permit, move || {
             let db = match Db::open() {
                 Ok(db) => db,

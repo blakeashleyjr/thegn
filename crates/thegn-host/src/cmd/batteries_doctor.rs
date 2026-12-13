@@ -117,7 +117,10 @@ fn inspect_with(env: &BatteriesEnv) -> BatteriesReport {
     }
 
     let marker_path = env.data_home.join("thegn/batteries/marker");
-    let marker_exists = marker_path.is_file();
+    // Any existing marker path counts as installed: a marker that is a
+    // directory or otherwise unreadable is a broken install (MISSING), not an
+    // absent one.
+    let marker_exists = marker_path.exists();
     let (marker, marker_error) = read_marker(&marker_path);
     let remediation = Some(REMEDIATION.to_string());
 
@@ -329,14 +332,33 @@ fn inspect_bundled(env: &BatteriesEnv) -> BatteriesReport {
 }
 
 fn ttf_in_package(package: &Path) -> Option<PathBuf> {
+    ttf_in_package_with(package, |dir| {
+        fs::read_dir(dir).map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .collect()
+        })
+    })
+}
+
+/// Walk `share/fonts` for the first regular `.ttf`. A directory that cannot be
+/// listed (permissions, or removed mid-walk) is skipped, not fatal: a sibling
+/// may still hold the font.
+fn ttf_in_package_with(
+    package: &Path,
+    mut read_dir: impl FnMut(&Path) -> io::Result<Vec<PathBuf>>,
+) -> Option<PathBuf> {
     let fonts = package.join("share/fonts");
     let mut pending = vec![(fonts, 0u8)];
     while let Some((dir, depth)) = pending.pop() {
         if depth > 8 {
             continue;
         }
-        for entry in fs::read_dir(dir).ok()?.filter_map(Result::ok) {
-            let path = entry.path();
+        let Ok(entries) = read_dir(&dir) else {
+            continue;
+        };
+        for path in entries {
             if path.extension().is_some_and(|extension| extension == "ttf")
                 && path.is_file()
                 && !path.is_symlink()
@@ -352,6 +374,16 @@ fn ttf_in_package(package: &Path) -> Option<PathBuf> {
 }
 
 fn read_marker(path: &Path) -> (BTreeMap<String, String>, Option<String>) {
+    match fs::metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return (BTreeMap::new(), None),
+        Ok(metadata) if !metadata.is_file() => {
+            return (
+                BTreeMap::new(),
+                Some("batteries marker is not a regular file".to_string()),
+            );
+        }
+        _ => {}
+    }
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return (BTreeMap::new(), None),
@@ -719,6 +751,52 @@ mod tests {
         let report = inspect_with(&fixture);
         assert!(report.terminal.detail.contains("malformed"));
         assert_eq!(report.font.state, ComponentState::Missing);
+    }
+
+    #[test]
+    fn marker_path_that_is_a_directory_reports_missing_not_a_regular_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let fixture = env(root.path());
+        fs::create_dir_all(fixture.data_home.join("thegn/batteries/marker"))
+            .expect("create marker directory");
+        let report = inspect_with(&fixture);
+        for item in [
+            &report.terminal,
+            &report.font,
+            &report.alacritty_config,
+            &report.launcher,
+        ] {
+            assert_eq!(item.state, ComponentState::Missing, "{}", item.name);
+            assert_eq!(item.detail, "batteries marker is not a regular file");
+        }
+    }
+
+    #[test]
+    fn unreadable_font_subdirectory_does_not_hide_a_sibling_ttf() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let package = root.path().join("store/font");
+        let blocked = package.join("share/fonts/a-blocked");
+        let fonts = package.join("share/fonts/b-fonts");
+        fs::create_dir_all(&blocked).expect("create blocked dir");
+        fs::create_dir_all(&fonts).expect("create fonts dir");
+        let ttf = fonts.join("FiraCodeNerdFont-Regular.ttf");
+        fs::write(&ttf, "font").expect("write font fixture");
+        // Running as root cannot make a directory unreadable, so inject the
+        // failure. Entries are sorted descending so the blocked directory is
+        // pushed last and therefore visited before its sibling.
+        let found = super::ttf_in_package_with(&package, |dir| {
+            if dir == blocked {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            let mut entries: Vec<_> = fs::read_dir(dir)?
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .collect();
+            entries.sort();
+            entries.reverse();
+            Ok(entries)
+        });
+        assert_eq!(found, Some(ttf));
     }
 
     #[test]
