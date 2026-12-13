@@ -109,6 +109,21 @@ impl GridSnapshot {
     pub fn get(&self, row: usize, col: usize) -> Option<SnapCell> {
         (row < self.rows && col < self.cols).then(|| self.cells[row * self.cols + col])
     }
+
+    /// How many cells a damage snapshot packs into `cells` for the damaged row
+    /// `(row, left, right)`: none for a row or `left` outside this snapshot's
+    /// `rows × cols`, or for an empty span (`right < left`); the whole span
+    /// otherwise. The emulator packs with this and the compositor walks `cells`
+    /// with it, so a row skipped on either side can never shift the rows after
+    /// it.
+    #[inline]
+    pub fn damaged_row_width(&self, (row, left, right): (usize, usize, usize)) -> usize {
+        if row >= self.rows || left >= self.cols || right < left {
+            0
+        } else {
+            right - left + 1
+        }
+    }
 }
 
 /// A sink that can feed a pane's grid from OFF the event loop (the pane's
@@ -693,7 +708,7 @@ impl PaneEmulator for AlacrittyEmulator {
         self.snap_cursor_shape
             .store(pack_cursor_shape(term.cursor_style()), Ordering::Relaxed);
         for &(row, left, right) in &out.damaged_rows {
-            if row >= rows || left >= cols || right < left {
+            if out.damaged_row_width((row, left, right)) == 0 {
                 continue;
             }
             for col in left..=right {

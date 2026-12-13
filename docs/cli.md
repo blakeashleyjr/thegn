@@ -796,7 +796,9 @@ nothing — your shell loads it lazily, on the first `<TAB>` for the command.
 command names, it asks the binary at completion time, so new verbs and flags
 appear the moment you upgrade. A package regenerates it with the binary anyway.
 For a hand-installed file, `thegn doctor` reports `fresh` / `stale` / `absent`
-per shell and prints the command that fixes it.
+per shell and prints the command that fixes it. For a missing zsh file it
+suggests `~/.zfunc`, the directory above, and names the `fpath` line that makes
+zsh load it.
 
 **What completes:** verbs and flags always; and, with the shim installed, live
 values — worktrees (`wt rm`, `--worktree`, `land`, `merge add`), repos

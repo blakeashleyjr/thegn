@@ -709,6 +709,13 @@ never treated as a doctor failure.
 - **THEN** every entry is reported `absent` with its fix command and the command
   exits 0
 
+#### Scenario: An absent zsh entry names a directory zsh will load
+
+- **WHEN** `thegn doctor` reports a zsh entry `absent`
+- **THEN** its fix writes to `~/.zfunc`, the directory the CLI guide gives
+  hand-installers, and names the `fpath=(… $fpath)` line that must precede
+  `compinit`, since no user-writable directory is on zsh's default `fpath`
+
 ### Requirement: Doctor explains active-network classification
 
 `thegn doctor` SHALL report provider support, the selected interface/medium,

@@ -119,6 +119,23 @@ impl Target {
             self.path().display()
         )
     }
+
+    /// The command an `absent` row prints: [`Self::fix_command`], plus — for
+    /// zsh — the `fpath` line the directory needs. No user-writable directory
+    /// is on zsh's default `fpath`, so writing the file alone yields one that
+    /// doctor then reports `fresh` but zsh never loads (`docs/cli.md` gives the
+    /// same line to hand-installers). A shell comment, so the whole hint still
+    /// pastes as a command.
+    pub fn absent_fix(&self) -> String {
+        let fix = self.fix_command();
+        match self.shell {
+            Shell::Zsh => format!(
+                "{fix}  # and put fpath=({} $fpath) before compinit in ~/.zshrc",
+                self.dir.display()
+            ),
+            Shell::Bash | Shell::Fish => fix,
+        }
+    }
 }
 
 /// What an installed file is.
@@ -215,10 +232,13 @@ pub fn search_paths(env: &Env, exe: &Path) -> Vec<Target> {
     for shell in Shell::ALL {
         let dirs: Vec<PathBuf> = match shell {
             Shell::Zsh => [
+                // The location `docs/cli.md` tells a hand-installer to use, so
+                // it is also the one an `absent` row suggests. Nothing a user
+                // can write is on zsh's default `fpath`; `Target::absent_fix`
+                // carries the `fpath` line.
+                env.home_join(".zfunc"),
                 env.data_home().map(|d| d.join("zsh/site-functions")),
                 env.home_join(".zsh/completions"),
-                // The location `docs/cli.md` tells a hand-installer to use.
-                env.home_join(".zfunc"),
                 prefix.as_ref().map(|p| p.join("share/zsh/site-functions")),
                 Some(PathBuf::from("/usr/local/share/zsh/site-functions")),
                 Some(PathBuf::from("/usr/share/zsh/site-functions")),
@@ -386,7 +406,7 @@ pub fn report_with(
             }
             rows.push(row.unwrap_or_else(|| {
                 let (path, fix) = first
-                    .map(|t| (t.path(), t.fix_command()))
+                    .map(|t| (t.path(), t.absent_fix()))
                     .unwrap_or_default();
                 Row {
                     shell,
@@ -437,9 +457,14 @@ mod tests {
             xdg_config_home: Some("/xdg/config".into()),
         };
         let t = search_paths(&e, Path::new("/opt/thegn/bin/thegn"));
+        // zsh leads with `~/.zfunc` (the `docs/cli.md` location); the XDG
+        // directory is still searched, right after it.
         assert_eq!(
-            dirs_for(&t, Shell::Zsh, "thegn")[0],
-            "/xdg/data/zsh/site-functions/_thegn"
+            dirs_for(&t, Shell::Zsh, "thegn")[..2],
+            [
+                "/home/u/.zfunc/_thegn",
+                "/xdg/data/zsh/site-functions/_thegn"
+            ]
         );
         assert_eq!(
             dirs_for(&t, Shell::Bash, "thegn")[0],
@@ -455,8 +480,11 @@ mod tests {
     fn search_paths_fall_back_to_home_when_xdg_unset() {
         let t = search_paths(&env("/home/u"), Path::new("/opt/thegn/bin/thegn"));
         assert_eq!(
-            dirs_for(&t, Shell::Zsh, "thegn")[0],
-            "/home/u/.local/share/zsh/site-functions/_thegn"
+            dirs_for(&t, Shell::Zsh, "thegn")[..2],
+            [
+                "/home/u/.zfunc/_thegn",
+                "/home/u/.local/share/zsh/site-functions/_thegn"
+            ]
         );
         assert_eq!(
             dirs_for(&t, Shell::Bash, "thegn")[0],
@@ -576,7 +604,7 @@ mod tests {
         let t = search_paths(&env("/home/u"), dev);
         assert_eq!(
             dirs_for(&t, Shell::Zsh, "thegn-dev")[0],
-            "/home/u/.local/share/zsh/site-functions/_thegn-dev"
+            "/home/u/.zfunc/_thegn-dev"
         );
         assert!(dirs_for(&t, Shell::Zsh, "thegn").is_empty());
         // And the fix command names the binary the user actually has.
@@ -587,6 +615,55 @@ mod tests {
                 .all(|r| r.command == "thegn-dev" || r.command == "tg-dev")
         );
         assert!(row.rows[0].fix.starts_with("thegn-dev completions "));
+    }
+
+    /// HUNT-host-42: an `absent` zsh row told the user to write
+    /// `~/.local/share/zsh/site-functions/_thegn` — not on zsh's default
+    /// `fpath` and not where `docs/cli.md` points — so following doctor's fix
+    /// produced a file doctor called `fresh` and zsh never loaded. The row now
+    /// names `~/.zfunc` and carries the `fpath` line that makes zsh load it.
+    #[test]
+    fn an_absent_zsh_row_suggests_the_documented_fpath_directory() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let h = home.path().display().to_string();
+        let r = report_with(&env(&h), &home.path().join("bin/thegn"), &mut |_, _| {
+            b"unused".to_vec()
+        });
+        let zsh = r
+            .rows
+            .iter()
+            .find(|row| row.shell == Shell::Zsh && row.command == "thegn")
+            .expect("row");
+        assert_eq!(zsh.state, State::Absent);
+        assert_eq!(zsh.path, home.path().join(".zfunc/_thegn"));
+        assert_eq!(
+            zsh.fix,
+            format!(
+                "thegn completions zsh > {h}/.zfunc/_thegn  \
+                 # and put fpath=({h}/.zfunc $fpath) before compinit in ~/.zshrc"
+            )
+        );
+        // Bash and fish load their user directories by default: no extra hint.
+        let bash = r
+            .rows
+            .iter()
+            .find(|row| row.shell == Shell::Bash && row.command == "thegn")
+            .expect("row");
+        assert!(!bash.fix.contains('#'), "{}", bash.fix);
+
+        // Following the fix is then found where it was written.
+        std::fs::create_dir_all(home.path().join(".zfunc")).expect("mkdir");
+        std::fs::write(home.path().join(".zfunc/_thegn"), b"unused").expect("write");
+        let r = report_with(&env(&h), &home.path().join("bin/thegn"), &mut |_, _| {
+            b"unused".to_vec()
+        });
+        let zsh = r
+            .rows
+            .iter()
+            .find(|row| row.shell == Shell::Zsh && row.command == "thegn")
+            .expect("row");
+        assert_eq!(zsh.state, State::Fresh);
+        assert_eq!(zsh.path, home.path().join(".zfunc/_thegn"));
     }
 
     #[test]
