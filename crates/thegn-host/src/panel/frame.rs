@@ -762,7 +762,10 @@ pub fn build_panel(
             out.push(PanelRow::blank());
             let granted = plan.content_rows;
             let (shown, more) = match plan.overflow {
-                Some(hidden) => (granted.saturating_sub(1), Some(hidden)),
+                // A one-row body must remain useful: keep the selected item
+                // visible instead of spending its only row on an overflow note.
+                Some(hidden) if granted > 1 => (granted - 1, Some(hidden)),
+                Some(_) => (granted, None),
                 None => (granted, None),
             };
             // Cursor-following window: when the section overflows the budget,
@@ -774,12 +777,26 @@ pub fn build_panel(
             let cursor_pos = content_raw
                 .iter()
                 .position(|r| r.hit == Some(PanelHit::Row(ui.open, ui.cursor)));
-            let (start, shown, above) = cursor_window(cursor_pos, shown);
+            let (start, shown, window_above) = cursor_window(cursor_pos, shown);
+            let above = window_above || start > 0;
+            let below = content_raw.len().saturating_sub(start + shown);
             if above {
-                out.push(PanelRow::plain(Line::segs(vec![
+                let indicator = PanelRow::plain(Line::segs(vec![
                     sp(4),
-                    seg(Tok::Slot(S::Ghost2), format!("… ↑{start} above")),
-                ])));
+                    seg(
+                        Tok::Slot(S::Ghost2),
+                        if more.is_some() && below == 0 {
+                            format!("… ↑{start} above · e expand")
+                        } else {
+                            format!("… ↑{start} above")
+                        },
+                    ),
+                ]));
+                out.push(if more.is_some() && below == 0 {
+                    indicator.with_hit(PanelHit::Expand)
+                } else {
+                    indicator
+                });
             }
             for row in content_raw.iter().skip(start).take(shown) {
                 let mut r = row.clone();
@@ -793,7 +810,6 @@ pub fn build_panel(
                 }
                 out.push(r);
             }
-            let below = content_raw.len().saturating_sub(start + shown);
             if more.is_some() && below > 0 {
                 out.push(
                     PanelRow::plain(Line::segs(vec![
@@ -964,7 +980,12 @@ fn build_full(
         let cursor_pos = content
             .iter()
             .position(|r| r.hit == Some(PanelHit::Row(ui.open, ui.cursor)));
-        let (start, shown, above) = cursor_window(cursor_pos, plan.body_rows.saturating_sub(1));
+        let window_rows = if plan.body_rows == 1 {
+            1
+        } else {
+            plan.body_rows.saturating_sub(1)
+        };
+        let (start, shown, above) = cursor_window(cursor_pos, window_rows);
         if above {
             out.push(PanelRow::plain(Line::segs(vec![
                 sp(1),
@@ -1727,6 +1748,35 @@ mod tests {
     }
 
     #[test]
+    fn full_environments_cursor_count_includes_rows_beyond_the_window() {
+        let environments = (0..10)
+            .map(|i| crate::env_ui::EnvSnapshot {
+                name: format!("env-{i}"),
+                kind: "local".into(),
+                placement: "local".into(),
+                region: String::new(),
+                size: String::new(),
+                bound: false,
+                token: None,
+                unpulled: false,
+                detail: Vec::new(),
+            })
+            .collect();
+        let model = model_with(PanelData {
+            environments,
+            ..Default::default()
+        });
+        let ui = PanelUi {
+            width: crate::layout::PanelWidth::Full,
+            tab: crate::panel::PanelTab::System,
+            open: Section::Environments,
+            order: vec![Section::Environments],
+            ..Default::default()
+        };
+        assert_eq!(section_rows(Section::Environments, &model, &ui, 100, 16), 10);
+    }
+
+    #[test]
     fn files_empty_body_distinguishes_pending_from_empty() {
         let body = |load| {
             let model = model_with(PanelData {
@@ -2202,9 +2252,9 @@ mod tests {
             order: vec![crate::panel::Section::Problems],
             ..Default::default()
         };
-        // tab(1) + header(2) + section(1) + padding(2) leaves a 2-row grant:
-        // one list row plus the "+N more" row.
-        let frame = build_panel(&model, &ui, 44, 8, true);
+        // Seven frame rows leave a one-row grant after the tab, header,
+        // section, and padding, so the selected item must use that row.
+        let frame = build_panel(&model, &ui, 44, 7, true);
         let rendered = frame
             .rows
             .iter()
@@ -2218,7 +2268,113 @@ mod tests {
                 .any(|r| r.hit == Some(PanelHit::Row(Section::Problems, 35))),
             "{rendered}"
         );
-        assert!(rendered.contains("more"), "{rendered}");
+        assert!(frame.rows.len() <= 7, "{rendered}");
+    }
+
+    #[test]
+    fn one_row_accordion_overflow_keeps_selected_file_and_expand_hit() {
+        let paths = vec!["a.rs".to_string(), "b.rs".to_string(), "c.rs".to_string()];
+        let model = model_with(PanelData {
+            file_tree: crate::panel::build_file_tree(&paths),
+            ..Default::default()
+        });
+        let ui = PanelUi {
+            width: crate::layout::PanelWidth::Normal,
+            tab: crate::panel::PanelTab::Git,
+            open: Section::Files,
+            cursor: 2,
+            row_mode: true,
+            order: vec![Section::Files],
+            ..Default::default()
+        };
+        let frame = build_panel(&model, &ui, 44, 8, true);
+        let rendered = frame
+            .rows
+            .iter()
+            .map(|row| text_of(&row.line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            frame
+                .rows
+                .iter()
+                .any(|r| r.hit == Some(PanelHit::Row(Section::Files, 2))),
+            "{rendered}"
+        );
+        assert!(
+            frame
+                .rows
+                .iter()
+                .any(|r| r.hit == Some(PanelHit::Expand)),
+            "{rendered}"
+        );
+        assert!(rendered.contains("↑2 above"), "{rendered}");
         assert!(frame.rows.len() <= 8, "{rendered}");
+    }
+
+    #[test]
+    fn one_row_accordion_window_keeps_selected_file_visible() {
+        let paths = vec!["a.rs".to_string(), "b.rs".to_string(), "c.rs".to_string()];
+        let model = model_with(PanelData {
+            file_tree: crate::panel::build_file_tree(&paths),
+            ..Default::default()
+        });
+        let ui = PanelUi {
+            width: crate::layout::PanelWidth::Normal,
+            tab: crate::panel::PanelTab::Git,
+            open: Section::Files,
+            cursor: 2,
+            row_mode: true,
+            order: vec![Section::Files],
+            ..Default::default()
+        };
+        let frame = build_panel(&model, &ui, 44, 7, true);
+        let rendered = frame
+            .rows
+            .iter()
+            .map(|row| text_of(&row.line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            frame
+                .rows
+                .iter()
+                .any(|r| r.hit == Some(PanelHit::Row(Section::Files, 2))),
+            "{rendered}"
+        );
+        assert!(frame.rows.len() <= 7, "{rendered}");
+    }
+
+    #[test]
+    fn one_row_full_window_keeps_selected_file_visible() {
+        let paths = vec!["a.rs".to_string(), "b.rs".to_string(), "c.rs".to_string()];
+        let model = model_with(PanelData {
+            file_tree: crate::panel::build_file_tree(&paths),
+            ..Default::default()
+        });
+        let ui = PanelUi {
+            width: crate::layout::PanelWidth::Full,
+            tab: crate::panel::PanelTab::Git,
+            open: Section::Files,
+            cursor: 2,
+            row_mode: true,
+            order: vec![Section::Files],
+            ..Default::default()
+        };
+        let frame = build_panel(&model, &ui, 44, 7, true);
+        let rendered = frame
+            .rows
+            .iter()
+            .map(|row| text_of(&row.line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            frame
+                .rows
+                .iter()
+                .any(|r| r.hit == Some(PanelHit::Row(Section::Files, 2))),
+            "{rendered}"
+        );
+        assert!(frame.rows.len() <= 7, "{rendered}");
     }
 }

@@ -53,6 +53,32 @@ The right panel SHALL present switchable tabs (e.g. Git / Work / System) each co
 - **THEN** the panel renders that tab's sections without resizing the panel or
   other chrome
 
+### Requirement: Panel summaries and list windows preserve actionable state
+
+Change summaries SHALL identify binary-only changes as `bin` instead of
+reporting zero added and deleted lines. When panel height limits an overflowing
+list, the selected actionable row SHALL remain visible whenever a body row is
+available, and spare rows SHALL identify hidden rows above or below; an
+expandable accordion overflow indicator SHALL retain its expand hit target.
+
+#### Scenario: Binary-only change summary
+
+- **WHEN** a change contains binary content and has no text line counts
+- **THEN** its summary shows `bin` and does not show `+0` or `−0`
+
+#### Scenario: Selected row remains visible in a one-row window
+
+- **WHEN** an overflowing panel list has one body row and the cursor selects a
+  row outside the initially visible range
+- **THEN** that selected row remains visible within the panel height limit
+
+#### Scenario: Accordion overflow is above the selected final row
+
+- **WHEN** an overflowing accordion list has a spare body row and its final
+  item is selected
+- **THEN** the spare row identifies hidden rows above and carries the expand
+  action
+
 ### Requirement: Plain terminal contexts omit Git noise
 
 Hydration SHALL classify a local cwd outside a Git work tree as NotARepo on a

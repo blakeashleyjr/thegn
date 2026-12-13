@@ -313,6 +313,7 @@ pub(super) fn list_len(section: Section, ctx: &SectionCtx) -> Option<usize> {
             )
             .len(),
         ),
+        Section::Environments => Some(ctx.model.panel.environments.len()),
         _ => None,
     }
 }

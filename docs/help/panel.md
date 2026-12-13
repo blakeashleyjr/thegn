@@ -89,8 +89,11 @@ when the Help tab is active, so they do not take space from section content.
   one keypress away.
 - `F1` — open the full help overlay; git-family sections also show their
   own gitui cheatsheet on `?`
-- Long lists show `↑N above` and `+N more` at every width. At Full width,
-  the list sits beside a detail column pinned to the cursor row.
+- Long lists show `↑N above` and `+N more` at every width; when height is
+  limited, the selected row stays visible whenever a body row is available.
+  Accordion overflow indicators keep the `e` expand action. At Full width,
+  the list sits beside a detail column pinned to the cursor row. Binary-only
+  changes show `bin` in their summary instead of zero line counts.
 
 The status bar shows each section's keys. [[keybindings]] lists the complete
 keymap, including section tables under `Panel · <section>` headings.
