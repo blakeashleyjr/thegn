@@ -454,6 +454,10 @@ impl Leader {
     }
 }
 
+/// Windows has no cheap descendant walk here; the caller's direct kill is the
+/// whole tree stop (see the unix twin).
+pub(crate) fn kill_descendants_of_child(_pid: u32) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

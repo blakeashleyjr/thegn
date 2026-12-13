@@ -22,7 +22,7 @@ thread_local! {
     static PROC_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROC_DIR_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static GLOBAL_PROC_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Test-only `/proc` root for [`linux_descendants_subtree_only`], so a run
+    /// Test-only `/proc` root for `linux_descendants_subtree_only`, so a run
     /// can simulate a failed root walk or a helper orphaned between walks.
     static SUBTREE_PROC_ROOT: std::cell::RefCell<Option<std::path::PathBuf>> =
         const { std::cell::RefCell::new(None) };
@@ -145,7 +145,7 @@ fn linux_descendants_subtree(
 }
 
 /// Walk `/proc/<pid>/task/*/children` from `root`. The flag reports whether
-/// the walk stopped at [`MAX_TRACKED_DESCENDANTS`]; callers decide whether
+/// the walk stopped at `MAX_TRACKED_DESCENDANTS`; callers decide whether
 /// (and how often) that deserves a warning.
 #[cfg(target_os = "linux")]
 fn linux_descendants_subtree_walk(
@@ -224,11 +224,11 @@ pub(crate) fn linux_descendants(_root: libc::pid_t) -> Vec<(libc::pid_t, u64)> {
 /// Cheap periodic descendant refresh for a live one-shot plugin run: the
 /// `/proc/<pid>/task/*/children` subtree walk from `root` ONLY.
 ///
-/// Unlike [`linux_descendants`], a failed root walk returns an empty list and
+/// Unlike `linux_descendants`, a failed root walk returns an empty list and
 /// NEVER falls back to the full `/proc` scan: this runs every few tens of
 /// milliseconds while a plugin is alive, and a full `/proc` walk per poll is
 /// exactly the cost THE-1996 removed. The walk's own cap is silent here;
-/// [`merge_tracked`] warns once when the tracked set fills.
+/// `merge_tracked` warns once when the tracked set fills.
 #[cfg(target_os = "linux")]
 pub(crate) fn linux_descendants_subtree_only(root: libc::pid_t) -> Vec<(libc::pid_t, u64)> {
     #[cfg(test)]
@@ -255,7 +255,7 @@ pub(crate) fn linux_descendants_subtree_only(_root: libc::pid_t) -> Vec<(libc::p
     Vec::new()
 }
 
-/// Run `f` with [`linux_descendants_subtree_only`] reading `proc_root`
+/// Run `f` with `linux_descendants_subtree_only` reading `proc_root`
 /// instead of `/proc` on this thread (the supervising thread of a plugin run).
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn with_subtree_proc_root_for_test<R>(proc_root: &Path, f: impl FnOnce() -> R) -> R {
@@ -286,8 +286,32 @@ pub(crate) fn global_proc_scans_for_test() -> usize {
     GLOBAL_PROC_SCANS.with(std::cell::Cell::get)
 }
 
+/// SIGKILL every live descendant of the still-unreaped direct child `pid`,
+/// leaving `pid` itself for the caller to kill and reap. The leader is
+/// SIGSTOPped first so it cannot fork past the snapshot, and the walk runs
+/// twice to catch a descendant that forked mid-walk. For callers that keep the
+/// child in the caller's process group (so a terminal Ctrl-C still reaches
+/// it) and therefore cannot use a group kill. Linux walks `/proc`; other unix
+/// platforms have no cheap descendant walk, so only the leader is stopped.
+pub(crate) fn kill_descendants_of_child(pid: u32) {
+    // SAFETY: plain signal syscall on our own unreaped child (its zombie pins
+    // the pid, so it cannot name an unrelated process).
+    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) } < 0 {
+        let error = io::Error::last_os_error();
+        tracing::debug!(target: "thegn::host", pid, %error, "could not pause child before tree kill");
+    }
+    #[cfg(target_os = "linux")]
+    for _ in 0..2 {
+        let descendants = linux_descendants(pid as libc::pid_t);
+        if descendants.is_empty() {
+            break;
+        }
+        kill_tracked(&descendants);
+    }
+}
+
 /// Merge a fresh descendant snapshot into the run's tracked set, deduplicated
-/// by `(pid, start_time)` and capped at [`MAX_TRACKED_DESCENDANTS`]. The set
+/// by `(pid, start_time)` and capped at `MAX_TRACKED_DESCENDANTS`. The set
 /// only grows during a run, so the cap warning fires once: on the merge that
 /// fills it.
 pub(crate) fn merge_tracked(into: &mut Vec<(libc::pid_t, u64)>, fresh: Vec<(libc::pid_t, u64)>) {
