@@ -288,7 +288,7 @@ widens to every repo. A `◈` marks a row already linked to a worktree.
 Enter opens the linked worktree when present, otherwise the PR view in-app
 for a PR in this repo, otherwise the browser. `b` branches only from issue
 rows and refuses when there is no local checkout, including in all-repos
-scope.
+scope. `s` starts an issue row the same way the issues section does (below).
 
 Tracker issues use this repo's effective `[issues]` overlay when configured.
 Otherwise, the section infers exact issue references from linked issues, local
@@ -494,6 +494,23 @@ account. The main worktree is identified in the prompt. Issue detail shows the
 stored link account and time, including legacy unscoped links. Press `l` on a
 link from a different account to confirm replacement; `l` on the matching link
 removes it (`◈` marks linked rows). `o` opens the issue in the browser.
+
+`s` starts work on the selected issue (also from My Work issue rows). When the
+issue already has a linked worktree that is open or registered, `s` focuses it.
+Otherwise it creates a worktree in the background, opens and focuses its tab,
+and links the issue to it (the link survives a restart). The branch comes from
+`[issues.start] session_name_template` (default `{identifier}-{slug}`, tokens
+`{identifier}`, `{slug}` and `{provider}`): it is lowercased, reduced to
+letters, digits and dashes, capped at 48 characters, given the usual
+`branch_prefix`, and suffixed `-1`, `-2`, … when the name is taken. No agent is
+launched by default. With `[issues.start] auto_launch_agent = true` the first
+configured `[[agents]]` entry runs as the new tab's pane with the issue's
+title, body and URL in `THEGN_ISSUE_*` and its task in `THEGN_PROMPT`, each
+bounded in size; with no agent configured the tab opens with a shell and the
+status line says so. With `auto_create_worktree = false`, `s` only focuses a
+linked worktree and otherwise says to branch one with `b`. A failed creation is
+reported like any other worktree creation. `b` (branch, no agent) and agent
+dispatch keep working as before.
 
 {{keys:issues}}
 

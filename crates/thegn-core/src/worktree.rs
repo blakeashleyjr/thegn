@@ -558,6 +558,59 @@ pub fn human_base(human: &str, cfg: &Config) -> String {
     format!("{}{}", cfg.branch_prefix, util::slugify(human))
 }
 
+/// The default `[issues.start] session_name_template`: the issue key then a
+/// slug of its title, e.g. `eng-42-fix-the-login-race`.
+pub const DEFAULT_ISSUE_BRANCH_TEMPLATE: &str = "{identifier}-{slug}";
+
+/// Longest branch tail [`issue_branch_name`] produces (before the configured
+/// prefix and any collision suffix).
+pub const ISSUE_BRANCH_MAX_CHARS: usize = 48;
+
+/// Expand a session-name template into a sanitized branch tail for an issue.
+///
+/// Tokens: `{identifier}` (the tracker key, e.g. `ENG-42` or `#42`),
+/// `{slug}` (the title) and `{provider}` (e.g. `linear`). A blank template
+/// uses [`DEFAULT_ISSUE_BRANCH_TEMPLATE`]. Missing fields are defaulted: an
+/// empty identifier becomes `issue`, an empty provider `tracker`, and an
+/// empty title simply drops out. The expansion is lowercased, every run of
+/// characters outside `[a-z0-9]` (including `/`, braces and non-ASCII)
+/// collapses to one `-`, leading and trailing dashes are trimmed, and the
+/// result is capped at [`ISSUE_BRANCH_MAX_CHARS`]; a name that sanitizes to
+/// nothing becomes `issue`. Pure: collision avoidance is the caller's
+/// [`dedupe`] against the live [`BranchSet`] (the worktree worker does this
+/// for every human-named creation via [`human_base`]).
+pub fn issue_branch_name(template: &str, provider: &str, identifier: &str, title: &str) -> String {
+    let template = if template.trim().is_empty() {
+        DEFAULT_ISSUE_BRANCH_TEMPLATE
+    } else {
+        template
+    };
+    let identifier = if identifier.trim().is_empty() {
+        "issue"
+    } else {
+        identifier
+    };
+    let provider = if provider.trim().is_empty() {
+        "tracker"
+    } else {
+        provider
+    };
+    let expanded = template
+        .replace("{identifier}", identifier)
+        .replace("{slug}", title)
+        .replace("{provider}", provider);
+    let slug: String = util::slugify(&expanded)
+        .chars()
+        .take(ISSUE_BRANCH_MAX_CHARS)
+        .collect();
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() {
+        "issue".to_string()
+    } else {
+        slug.to_string()
+    }
+}
+
 /// Suffix `base` with `-1`, `-2`, … until it avoids every taken name.
 pub fn dedupe(base: &str, taken: &BranchSet) -> String {
     let mut candidate = base.to_string();
@@ -2216,6 +2269,81 @@ mod tests {
             human_base("My Fix!", &cfg),
             format!("{}my-fix", cfg.branch_prefix)
         );
+    }
+
+    #[test]
+    fn issue_branch_name_expands_every_token() {
+        assert_eq!(
+            issue_branch_name(
+                DEFAULT_ISSUE_BRANCH_TEMPLATE,
+                "linear",
+                "ENG-42",
+                "Fix the login race"
+            ),
+            "eng-42-fix-the-login-race"
+        );
+        assert_eq!(
+            issue_branch_name("{provider}/{identifier}", "github", "#7", "ignored"),
+            "github-7"
+        );
+        // A blank template falls back to the default.
+        assert_eq!(issue_branch_name("  ", "linear", "ENG-1", "Hi"), "eng-1-hi");
+        // Literal text and unknown tokens are kept, sanitized.
+        assert_eq!(
+            issue_branch_name("wip {identifier} {owner}", "jira", "OPS-3", "x"),
+            "wip-ops-3-owner"
+        );
+    }
+
+    #[test]
+    fn issue_branch_name_defaults_missing_fields() {
+        assert_eq!(
+            issue_branch_name("{identifier}-{slug}", "", "", ""),
+            "issue"
+        );
+        assert_eq!(
+            issue_branch_name("{provider}-{identifier}", "", "", "t"),
+            "tracker-issue"
+        );
+        // An empty title drops out instead of leaving a dangling dash.
+        assert_eq!(
+            issue_branch_name(DEFAULT_ISSUE_BRANCH_TEMPLATE, "linear", "ENG-9", ""),
+            "eng-9"
+        );
+        // A template that sanitizes to nothing still yields a usable name.
+        assert_eq!(issue_branch_name("!!!", "linear", "ENG-9", "t"), "issue");
+    }
+
+    #[test]
+    fn issue_branch_name_sanitizes_hostile_and_long_titles() {
+        let name = issue_branch_name(
+            DEFAULT_ISSUE_BRANCH_TEMPLATE,
+            "linear",
+            "ENG-5",
+            "../../etc/passwd; rm -rf ~ `x` café: ~^:?*[\\",
+        );
+        assert_eq!(name, "eng-5-etc-passwd-rm-rf-x-caf");
+        assert!(crate::git_operand::branch_name(&name).is_ok());
+
+        let long = issue_branch_name(
+            DEFAULT_ISSUE_BRANCH_TEMPLATE,
+            "linear",
+            "ENG-5",
+            &"word ".repeat(40),
+        );
+        assert!(long.chars().count() <= ISSUE_BRANCH_MAX_CHARS);
+        assert!(!long.ends_with('-'), "{long}");
+    }
+
+    #[test]
+    fn issue_branch_name_collisions_are_suffixed_by_dedupe() {
+        let cfg = Config::default();
+        let tail = issue_branch_name(DEFAULT_ISSUE_BRANCH_TEMPLATE, "linear", "ENG-42", "Fix");
+        let base = human_base(&tail, &cfg);
+        let taken = BranchSet::from_names([base.clone(), format!("{base}-1")]);
+        assert_eq!(dedupe(&base, &taken), format!("{base}-2"));
+        // A free name is used as-is.
+        assert_eq!(dedupe(&base, &BranchSet::from_names([])), base);
     }
 
     #[test]

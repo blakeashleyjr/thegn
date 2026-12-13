@@ -3725,7 +3725,8 @@ pub use crate::config_forge::{ForgeConfig, ForgeKind};
 // keep this god-file flat; re-exported so `config::{Preset, PresetMode}` paths
 // keep working.
 pub use crate::config_issues::{
-    GitHubIssuesConfig, IssueAccount, IssueProviderKind, IssuesConfig, JiraConfig, LinearConfig,
+    GitHubIssuesConfig, IssueAccount, IssueProviderKind, IssueStartConfig, IssuesConfig,
+    JiraConfig, LinearConfig,
 };
 pub use crate::config_loc::LocConfig;
 // The `[pipeline]` / `[[pipeline.stages]]` family lives in `config_pipeline`

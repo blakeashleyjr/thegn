@@ -7748,9 +7748,9 @@ async fn event_loop<T: Terminal>(
     // its layout + starts its pins.
     let mut pending_template: std::collections::HashMap<u64, thegn_core::config::WorktreeTemplate> =
         std::collections::HashMap::new();
-    // Branch-from-issue: `(creation generation, issue_id)`. When the matching
-    // `CreateEvent::Done` arrives, the new worktree is linked to this issue.
-    let mut pending_issue_link: Option<(u64, String)> = None;
+    // Branch/start-from-issue: `(creation generation, pending link)`. When the
+    // matching `CreateEvent::Done` arrives, the new worktree is linked to it.
+    let mut pending_issue_link: Option<(u64, crate::handlers::tracker::PendingIssueStart)> = None;
     let mut create_gen: u64 = 0;
     // Top-level app tabs (chat/agent) hosted as tiles above the worktree
     // IDE. A tile's ChangeHook posts its slot index here and pulses the waker,
@@ -14772,7 +14772,7 @@ async fn event_loop<T: Terminal>(
                     // `Done` afterwards, so a stale `Done` can't reach here. (The
                     // agent-dispatch path sends `Done` with no `progress` entry;
                     // `adopt` opens its tab fresh.)
-                    let payload = *payload;
+                    let mut payload = *payload;
                     if let Some(cp) = inflight.progress.get_mut(&generation) {
                         cp.apply(
                             wizard::CreateStep::LaunchAgent,
@@ -14792,12 +14792,15 @@ async fn event_loop<T: Terminal>(
                         &payload.tab,
                         &payload.path,
                     );
-                    // Branch-from-issue: link the freshly created worktree to the
-                    // issue it was branched from, so its tab carries the issue badge.
+                    // Branch/start-from-issue: link the new worktree to its issue
+                    // (tab badge) and seed a started agent before its pane spawns.
                     crate::handlers::tracker::on_worktree_created(
                         &mut pending_issue_link,
                         generation,
                         &payload.path,
+                        &payload.branch,
+                        &payload.agent,
+                        &mut payload.spec,
                         refresh_tx.clone(),
                         waker.clone(),
                     );
@@ -27463,6 +27466,38 @@ async fn event_loop<T: Terminal>(
                                     active_menu: &mut active_menu,
                                 },
                             );
+                            true
+                        }
+                        // Start-from-issue: focus the linked worktree, or create one
+                        // (optionally with a seeded agent) and link it on `Done`.
+                        (Section::Mine | Section::Issues, KeyCode::Char('s')) => {
+                            let target = crate::handlers::tracker::start_issue(
+                                &mut crate::handlers::tracker::TrackerCtx {
+                                    model: &mut model,
+                                    panel_ui: &mut panel_ui,
+                                    session: &session,
+                                    cfg: keymap.config(),
+                                    live_cfg: &current_config,
+                                    waker: &waker,
+                                    refresh_tx: &refresh_tx,
+                                    create_gen: &mut create_gen,
+                                    create_tx: &create_tx,
+                                    inflight: &mut inflight,
+                                    wizard_ui: &mut wizard_ui,
+                                    pending_issue_link: &mut pending_issue_link,
+                                    host_input: &mut host_input,
+                                    active_menu: &mut active_menu,
+                                },
+                            );
+                            if let Some(target) = target {
+                                let status = model.status.clone();
+                                let (hydrate, pending) = activate_row!(target);
+                                sb.focus_active_row(&mut model);
+                                set_jump_status!(pending, status);
+                                if hydrate {
+                                    kick_model_hydration!();
+                                }
+                            }
                             true
                         }
                         // -- issues: open URL, refresh, self-assign, dispatch --

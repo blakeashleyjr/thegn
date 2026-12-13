@@ -69,9 +69,11 @@ const fn nav(chord: &'static str, label: &'static str) -> SectionKey {
     }
 }
 
+// The strip fits six: `s` (start) took the `j/k` row hint, which every
+// list section shares and the body never needed spelled out.
 const MINE: &[SectionKey] = &[
-    nav("j/k", "row"),
     nav("↵", "go"),
+    k('s', "s", "start"),
     k('b', "b", "branch"),
     k('o', "o", "browser"),
     k('a', "a", "all repos"),
@@ -132,13 +134,14 @@ const FILES: &[SectionKey] = &[
     k('O', "O", "editor"),
     k('y', "y", "yazi"),
 ];
-// The strip fits six. Keep board selection and all task mutations visible;
-// the Issues body's hint row also lists the existing navigation actions.
+// The strip fits six. Keep `s` (start), board selection, details and the
+// common task mutations visible; the Issues body's hint row also lists `L`
+// (label) and the navigation actions (`l` link, `b` branch, …).
 const ISSUES: &[SectionKey] = &[
+    k('s', "s", "start"),
     k('p', "p", "project/board"),
     k('n', "n", "new task"),
     k('c', "c", "comment"),
-    k('L', "L", "label"),
     k('m', "m", "move"),
     nav("↵", "details"),
 ];
