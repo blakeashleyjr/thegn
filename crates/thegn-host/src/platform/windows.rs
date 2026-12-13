@@ -1223,6 +1223,13 @@ impl DesktopChild {
         Ok(())
     }
 
+    /// Whether the direct child's wait status has been consumed. After a
+    /// [`Self::terminate_and_wait`] error this separates a termination failure
+    /// on an already-reaped child from uncertain wait ownership.
+    pub fn is_reaped(&self) -> bool {
+        self.state == DesktopChildState::Reaped
+    }
+
     /// Reap only through the still-owned direct child. Used by quarantine and
     /// never attempts a PID or Job Object signal after ownership is uncertain.
     #[expect(

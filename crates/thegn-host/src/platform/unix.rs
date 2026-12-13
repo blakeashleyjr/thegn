@@ -1393,6 +1393,13 @@ impl DesktopChild {
         Ok(())
     }
 
+    /// Whether the direct child's wait status has been consumed. After a
+    /// [`Self::terminate_and_wait`] error this separates a cleanup-signal
+    /// failure on an already-reaped child from uncertain wait ownership.
+    pub fn is_reaped(&self) -> bool {
+        self.state == DesktopChildState::Reaped
+    }
+
     /// Reap only through the still-owned direct child. Used by quarantine;
     /// this method never signals a process group after ownership is uncertain.
     #[expect(
@@ -1415,6 +1422,13 @@ impl DesktopChild {
         }
     }
 
+    /// Point group cleanup at an invalid process group so `killpg` fails with
+    /// `EINVAL` (no signal is sent) while the direct-child wait still succeeds.
+    #[cfg(test)]
+    pub(crate) fn poison_group_for_test(&mut self) {
+        self.pgid = -1;
+    }
+
     #[cfg(test)]
     fn mark_wait_uncertain_for_test(&mut self) {
         self.state = DesktopChildState::Uncertain;
@@ -1425,6 +1439,20 @@ impl DesktopChild {
 mod desktop_child_tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn group_signal_failure_after_reap_is_reported_as_reaped() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let mut child = DesktopChild::spawn(&mut command).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !child.poll_exit().unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.poison_group_for_test();
+        assert!(child.terminate_and_wait().is_err());
+        assert!(child.is_reaped());
+    }
 
     #[test]
     fn observed_exit_keeps_group_owned_until_cleanup_and_reap() {
@@ -1484,6 +1512,7 @@ mod desktop_child_tests {
         let mut child = DesktopChild::spawn(&mut command).unwrap();
         child.mark_wait_uncertain_for_test();
         assert!(child.terminate_and_wait().is_err());
+        assert!(!child.is_reaped());
         child.child.kill().unwrap();
         child.child.wait().unwrap();
     }
