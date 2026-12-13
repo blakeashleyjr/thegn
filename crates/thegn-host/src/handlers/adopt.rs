@@ -229,7 +229,12 @@ pub(crate) fn apply(
                 } else {
                     session.worktrees[group].active_tab
                 };
-                if graft(&sid, group, tab_index, session, panes, cfg, center, None) {
+                // Only a focus-requesting intent may take the keyboard: with
+                // `focus: false` the split lands beside the user's pane and
+                // their focused pane keeps every keystroke (THE-3462).
+                if graft(
+                    &sid, group, tab_index, session, panes, cfg, center, None, focus,
+                ) {
                     adopted += 1;
                     changed = true;
                     *need_relayout = true;
@@ -267,7 +272,10 @@ pub(crate) fn apply(
 /// surplus path (`handlers::worktree_attach`) — the one split-a-session-in
 /// primitive. `label` overrides the fallback argv's program name for the pane
 /// label (the surplus path passes the daemon-recorded agent program; the
-/// adopt drain has none and keeps the argv-derived label).
+/// adopt drain has none and keeps the argv-derived label). `focus` moves the
+/// tab's focused pane to the new leaf; when `false` the tab keeps its
+/// `focused_pane`, so grafting into the tab the user is typing in never steals
+/// their keystrokes.
 #[allow(clippy::too_many_arguments)] // the split primitive's full context; grouped structs would obscure it
 pub(crate) fn graft(
     sid: &str,
@@ -278,6 +286,7 @@ pub(crate) fn graft(
     cfg: &thegn_core::config::Config,
     center: Rect,
     label: Option<&str>,
+    focus: bool,
 ) -> bool {
     let Some(g) = session.worktrees.get_mut(gi) else {
         return false;
@@ -320,7 +329,9 @@ pub(crate) fn graft(
         panes.table.remove(&id);
         return false;
     }
-    tab.focus_pane(id);
+    if focus {
+        tab.focus_pane(id);
+    }
     true
 }
 
@@ -452,6 +463,97 @@ mod tests {
                 "payload {bad:?}"
             );
         }
+    }
+
+    /// A session with one group whose active tab is a single focused leaf,
+    /// and a daemon-enabled `Panes` whose attach is a test double.
+    fn adopt_fixture() -> (Session, Panes, u32) {
+        use crate::session::{GroupKind, WorktreeGroup};
+        let mut session = Session {
+            id: "s1".into(),
+            worktrees: vec![WorktreeGroup::new("app/home", GroupKind::Home, "")],
+            active: 0,
+        };
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel::<crate::pane::PaneEvent>(16);
+        let mut panes = Panes::new(pane_tx);
+        let mut daemon_cfg = thegn_core::config::Config::default().daemon;
+        daemon_cfg.enabled = true;
+        panes.set_daemon_config(daemon_cfg);
+        panes.set_test_daemon_spawn(|panes, sid| {
+            let sid = sid.ok_or_else(|| anyhow::anyhow!("attach target missing"))?;
+            Ok(panes.insert_test_daemon_pane(sid.to_string()))
+        });
+        // The user's own pane, which holds the keyboard.
+        let typing = panes.insert_test_daemon_pane("user-shell".into());
+        let tab = &mut session.worktrees[0].tabs[0];
+        tab.center = crate::center::CenterTree::Leaf(typing);
+        tab.focused_pane = typing;
+        (session, panes, typing)
+    }
+
+    fn apply_one(payload: &str, session: &mut Session, panes: &mut Panes) -> bool {
+        let mut model = FrameModel::default();
+        let mut sb = crate::run::SidebarState::default();
+        let mut need_relayout = false;
+        let changed = apply(
+            vec![row(payload, 100)],
+            100,
+            session,
+            panes,
+            &mut model,
+            &mut sb,
+            &thegn_core::config::Config::default(),
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+            &mut need_relayout,
+        );
+        assert!(need_relayout, "a landed graft relayouts");
+        changed
+    }
+
+    /// THE-3462: a `focus:false` intent for the group the user is in split the
+    /// active tab and then called `focus_pane` on the new leaf, so the user's
+    /// typing moved to the agent pane mid-keystroke. The split must land and
+    /// the user's pane must keep focus; reverting `graft`'s focus gate fails
+    /// the focus assertion.
+    #[test]
+    fn a_no_focus_adopt_into_the_active_tab_keeps_the_users_focus() {
+        let (mut session, mut panes, typing) = adopt_fixture();
+        assert!(apply_one(
+            r#"{"session":"agent-1"}"#,
+            &mut session,
+            &mut panes
+        ));
+        let tab = &session.worktrees[0].tabs[0];
+        assert_eq!(tab.center.pane_ids().len(), 2, "the agent pane split in");
+        assert_eq!(
+            tab.focused_pane, typing,
+            "focus:false must not move the keyboard to the adopted pane"
+        );
+    }
+
+    /// The other side of the gate: an intent that asks for focus still gets it.
+    #[test]
+    fn a_focus_adopt_moves_focus_to_the_adopted_pane() {
+        let (mut session, mut panes, typing) = adopt_fixture();
+        assert!(apply_one(
+            r#"{"session":"agent-1","focus":true}"#,
+            &mut session,
+            &mut panes
+        ));
+        let tab = &session.worktrees[0].tabs[0];
+        assert_ne!(tab.focused_pane, typing);
+        assert_eq!(
+            panes.table[&tab.focused_pane]
+                .provider_session()
+                .expect("daemon pane")
+                .session,
+            "agent-1"
+        );
     }
 
     #[test]
