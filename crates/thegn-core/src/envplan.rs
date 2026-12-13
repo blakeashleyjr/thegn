@@ -417,10 +417,12 @@ fn referenced_tools(contents: &str) -> Vec<String> {
             while let Some(i) = hay.find(marker) {
                 let rest = &hay[i + marker.len()..];
                 if let Some(first) = rest.split_whitespace().next() {
-                    // Cut at the substitution's close (and any quote/separator
-                    // glued to it): `"$(zoxide)"` → `zoxide`, not `zoxide)"`.
+                    // Cut at the substitution's close (and any separator glued
+                    // to it): `"$(zoxide)"` → `zoxide`. Keep quotes and
+                    // backticks inside a command word so the charset check
+                    // rejects forms such as `python"3"` instead of guessing.
                     let end = first
-                        .find([')', '"', '\'', '`', ';', '|', '&'])
+                        .find([')', ';', '|', '&'])
                         .unwrap_or(first.len());
                     push(&first[..end]);
                 }
@@ -1099,7 +1101,7 @@ pub fn plan(req: &EnvRequirements, opts: &PlanOpts) -> EnvPlan {
         // Host-parity needs `nix` (to substitute the closure / run home-manager /
         // receive the p2p push). The Nix tier already installed it; on any other
         // tier, install it now.
-        if !nix_installed && opts.allow_nix {
+        if !nix_installed {
             steps.push(ProvisionStep {
                 id: "nix".into(),
                 label: "Install Nix".into(),
@@ -4116,6 +4118,15 @@ mod tests {
                 .any(|p| p.kind == PitfallKind::MissingTool && p.detail == "starship"),
             "{p:?}"
         );
+
+        // Quoting inside the command word can form a different command name:
+        // `python"3"` invokes `python3`, so don't report `python` as missing.
+        let p = scan_dotfile(".zshrc", "eval \"$(python\"3\" --version)\"\n", &[]);
+        assert!(
+            !p.iter()
+                .any(|p| p.kind == PitfallKind::MissingTool && p.detail == "python"),
+            "{p:?}"
+        );
     }
 
     #[test]
@@ -4149,6 +4160,19 @@ mod tests {
         let p = plan(&EnvRequirements::default(), &opts);
         assert!(
             !p.steps.iter().any(|s| s.id == "home_closure"),
+            "{:?}",
+            p.steps.iter().map(|s| &s.id).collect::<Vec<_>>()
+        );
+        // The flake fallback is also skipped when it is the only configured
+        // host-parity input and Nix is disallowed.
+        let opts = PlanOpts {
+            home_store_roots: vec![],
+            home_profile_installs: vec![],
+            ..opts
+        };
+        let p = plan(&EnvRequirements::default(), &opts);
+        assert!(
+            !p.steps.iter().any(|s| s.id == "home_switch"),
             "{:?}",
             p.steps.iter().map(|s| &s.id).collect::<Vec<_>>()
         );

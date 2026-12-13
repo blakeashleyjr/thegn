@@ -1176,6 +1176,13 @@ blocking the pane).
   agent has no scoped control endpoint; the host remains responsible for
   dispatch and reporting, and user-owned MCP entries are preserved
 
+#### Scenario: Host parity without Nix skips Nix-dependent personal-layer steps
+
+- **WHEN** a host-backed sandbox uses the host-parity shell strategy with
+  `allow_nix = false`
+- **THEN** its plan omits closure transfer, profile installation, substitution,
+  and home-manager activation steps that require Nix
+
 ### Requirement: Sprite checkpoints are captured and spares recycle in place
 
 thegn SHALL persist the checkpoint id created at the end of sprite
