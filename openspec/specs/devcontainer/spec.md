@@ -250,7 +250,9 @@ report recognized reserved repo fields, including `hostRequirements`, port
 attributes, `waitFor`, `userEnvProbe`, `shutdownAction`, remote-UID settings,
 `secrets`, `workspaceMount`, `overrideCommand`, compose override, and user
 settings beyond feature-user seeding. It SHALL ignore editor-only
-`customizations` without warning and SHALL report any other unknown top-level
+`customizations` and the descriptive metadata keys `name` and `$schema`
+without warning, and those keys MUST NOT by themselves make a config
+ineligible for the CLI provider. It SHALL report any other unknown top-level
 key as unknown and reserved. This inventory SHALL describe the fields known to
 this thegn version and MUST NOT promise automatic parity with the complete or
 future containers.dev reference.
@@ -275,6 +277,11 @@ claim to detect that label.
 
 - **WHEN** a selected file contains `customizations.vscode`
 - **THEN** it is ignored without a warning
+
+#### Scenario: Name and schema metadata stay silent
+
+- **WHEN** a selected file contains only `name`, `$schema`, and `image`
+- **THEN** no field is reported as unknown, reserved, or refused
 
 ### Requirement: Auto mode uses a safe CLI provider with native OCI fallback
 
