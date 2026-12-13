@@ -2829,8 +2829,9 @@ async fn automation_and_tool_verbs_have_catalog_routes_and_exact_scopes() {
             .status(),
         StatusCode::FORBIDDEN
     );
-    // THE-3419: "exact" means Write (and Git) do not imply Exec either; a
-    // write-capable token must be refused before the handler runs.
+    // THE-3419: the Exec-only success above already fails if the route is
+    // loosened to Write, since Exec does not satisfy Write. This assertion
+    // directly proves that a write-capable token is refused before the handler.
     let write = token(&r, "read,write,git");
     assert_eq!(
         router(r.state.clone())
