@@ -54,6 +54,56 @@ pub(crate) fn b64_decode(s: &str) -> Result<Vec<u8>> {
         .map_err(Into::into)
 }
 
+/// Test hook: which thread ran each ledger/custody operation, keyed by sandbox.
+#[cfg(test)]
+static LEDGER_IO_THREADS: Mutex<Vec<(String, &'static str, std::thread::ThreadId)>> =
+    Mutex::new(Vec::new());
+
+#[cfg(test)]
+static CUSTODY_RECORD_PAUSE: Mutex<
+    Option<(
+        String,
+        std::sync::Arc<std::sync::Barrier>,
+        std::sync::Arc<std::sync::Barrier>,
+        std::sync::Arc<std::sync::Barrier>,
+    )>,
+> = Mutex::new(None);
+
+#[cfg(test)]
+fn note_ledger_io(name: &str, op: &'static str) {
+    LEDGER_IO_THREADS
+        .lock()
+        .unwrap()
+        .push((name.to_string(), op, std::thread::current().id()));
+    let pause = CUSTODY_RECORD_PAUSE.lock().unwrap().clone();
+    if let Some((target, started, resume, finished)) = pause
+        && target == name
+    {
+        match op {
+            "record_authorized" => {
+                started.wait();
+                resume.wait();
+            }
+            "record_authorized_complete" => finished.wait(),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn note_ledger_io(_name: &str, _op: &'static str) {}
+
+/// Ledger and custody writes take file locks and fsync: run them on the
+/// blocking pool, never on a runtime worker.
+async fn off_runtime<T: Send + 'static>(
+    what: &'static str,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .with_context(|| format!("fly: {what} worker failed"))?
+}
+
 /// The Fly app that hosts one sandbox's machine: one app **per sandbox** so its
 /// dedicated IPv4 unambiguously addresses that machine (and destroy = delete the
 /// app, releasing the IP). Globally unique (Fly app names are), host- + name-
@@ -385,10 +435,11 @@ impl FlyProvider {
     }
 
     /// Idempotently ensure the app exists (create on 404, tolerate a concurrent
-    /// 409/422 uniqueness win).
+    /// 409/422 uniqueness win once a follow-up GET confirms the app exists).
     async fn ensure_app(&self, app: &str, org_slug: &str) -> Result<()> {
         let base = self.spec.api_base()?;
-        match self.get_json(&machines::app_url(&base, app)).await {
+        let app_url = machines::app_url(&base, app);
+        match self.get_json(&app_url).await {
             Ok(_) => return Ok(()),
             Err(error) if crate::provider::is_provider_auth_expired(&error) => return Err(error),
             Err(_) => {}
@@ -400,7 +451,15 @@ impl FlyProvider {
                 if e.to_string().contains("failed (409")
                     || e.to_string().contains("failed (422") =>
             {
-                Ok(())
+                // A 422 also covers real rejections (an invalid org slug):
+                // only an app that now exists means a concurrent create won.
+                match self.get_json(&app_url).await {
+                    Ok(_) => Ok(()),
+                    Err(error) if error.to_string().contains("failed (404") => {
+                        Err(anyhow::Error::new(ConfirmedAppRejection(e)))
+                    }
+                    Err(error) => Err(error),
+                }
             }
             Err(e) => Err(e),
         }
@@ -509,8 +568,13 @@ impl FlyProvider {
         {
             return Ok(ip);
         }
-        let record = registry::read_checked(name)
-            .with_context(|| format!("fly: the ledger record for {name} is unreadable"))?;
+        let owned = name.to_string();
+        let record = off_runtime("ledger read", move || {
+            note_ledger_io(&owned, "read_checked");
+            registry::read_checked(&owned)
+        })
+        .await
+        .with_context(|| format!("fly: the ledger record for {name} is unreadable"))?;
         if let Some(rec) = record
             .filter(|r| r.provider == LEDGER_PROVIDER && r.state == "ready" && !r.ip.is_empty())
         {
@@ -754,7 +818,12 @@ impl FlyProvider {
     pub async fn destroy_remote_only(&self, id: &str) -> Result<()> {
         registry::checked_name(id)?;
         let custody_account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
-        thegn_core::managed_ssh::read("fly", &custody_account, id)
+        let custody_name = id.to_string();
+        off_runtime("custody read", move || {
+            note_ledger_io(&custody_name, "read_custody");
+            thegn_core::managed_ssh::read("fly", &custody_account, &custody_name)
+        })
+        .await
             .context("fly: validate managed SSH custody before destroy")?;
         let base = self.spec.api_base()?;
         let url = machines::app_url(&base, &app_name(id));
@@ -857,11 +926,49 @@ impl FlyProvider {
     pub fn retire_destroyed(&self, id: &str) -> Result<()> {
         registry::checked_name(id)?;
         let custody_account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
+        note_ledger_io(id, "record_revoked");
         thegn_core::managed_ssh::record_revoked("fly", &custody_account, id)
             .context("fly: retire managed SSH custody")?;
         self.ips.lock().unwrap().remove(id);
+        note_ledger_io(id, "registry_remove");
         registry::remove(id);
         Ok(())
+    }
+
+    /// Retire local create state after remote teardown, keeping disk I/O on the
+    /// blocking pool used by the create path.
+    async fn retire_destroyed_off_runtime(&self, id: &str) -> Result<()> {
+        registry::checked_name(id)?;
+        let name = id.to_string();
+        let account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
+        off_runtime("custody and ledger retirement", move || {
+            note_ledger_io(&name, "record_revoked");
+            thegn_core::managed_ssh::record_revoked("fly", &account, &name)
+                .context("fly: retire managed SSH custody")?;
+            note_ledger_io(&name, "registry_remove");
+            registry::remove(&name);
+            Ok(())
+        })
+        .await?;
+        self.ips.lock().unwrap().remove(id);
+        Ok(())
+    }
+}
+
+/// Marks an app-create conflict as safe to retire locally only after a GET
+/// explicitly confirms that the app is absent.
+#[derive(Debug)]
+struct ConfirmedAppRejection(anyhow::Error);
+
+impl std::fmt::Display for ConfirmedAppRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+impl std::error::Error for ConfirmedAppRejection {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
     }
 }
 
@@ -903,18 +1010,51 @@ impl RemoteProvider for FlyProvider {
             };
             let cap = self.spec.max_instances();
             let reservation_name = name.clone();
+            let (custody_account, custody_name) = (account.clone(), name.clone());
+            let key_path = self.spec.key_path.clone();
+            let pubkey = self.spec.pubkey.clone();
             let reserve_result = tokio::task::spawn_blocking(move || {
                 registry::reserve_new(
                     &intent,
                     cap,
                     registry::ReserveScope::Provider(LEDGER_PROVIDER),
                 )
-                .map(|()| registry::IntentGuard::new(&reservation_name))
+                .and_then(|()| {
+                    note_ledger_io(&custody_name, "record_authorized");
+                    thegn_core::managed_ssh::record_authorized(
+                        "fly",
+                        &custody_account,
+                        &custody_name,
+                        &key_path,
+                        &pubkey,
+                    )
+                    .map_err(|error| {
+                        note_ledger_io(&reservation_name, "record_revoked");
+                        let error = match thegn_core::managed_ssh::record_revoked(
+                            "fly",
+                            &custody_account,
+                            &custody_name,
+                        ) {
+                            Ok(()) => {
+                                note_ledger_io(&reservation_name, "registry_remove");
+                                registry::remove(&reservation_name);
+                                error
+                            }
+                            Err(cleanup_error) => error.context(format!(
+                                "fly: custody rollback also failed: {cleanup_error:#}"
+                            )),
+                        };
+                        registry::ReserveError::Store(error)
+                    })
+                    .map(|()| {
+                        note_ledger_io(&custody_name, "record_authorized_complete");
+                    })
+                })
             })
             .await
             .context("fly: reservation worker failed")?;
-            let mut intent_guard = match reserve_result {
-                Ok(guard) => guard,
+            match reserve_result {
+                Ok(()) => {}
                 Err(registry::ReserveError::AtCap { occupied, cap }) => {
                     return Err(anyhow!(
                         "fly: {occupied} managed machines already exist (max_instances = {cap}); \
@@ -933,16 +1073,7 @@ impl RemoteProvider for FlyProvider {
                     );
                 }
             };
-            // Persist the identity needed to reconcile a create that crashes
-            // before its response ID reaches the ready record.
-            thegn_core::managed_ssh::record_authorized(
-                "fly",
-                &thegn_core::managed_ssh::account_label(&self.spec.key_path),
-                &name,
-                &self.spec.key_path,
-                &self.spec.pubkey,
-            )
-            .context("fly: record managed SSH custody before create")?;
+            let custody_account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
             let app = app_name(&name);
 
             // `ensure_app` is the FIRST resource-creating call: until it succeeds no
@@ -955,18 +1086,17 @@ impl RemoteProvider for FlyProvider {
             // best-effort delete the app (cascading machine + IP) and only clear the
             // record if that delete succeeds; otherwise the record stays so destroy/
             // the reaper can reconcile the leak.
-            intent_guard.preserve();
             if let Err(e) = self.ensure_app(&app, &admitted.org_slug).await {
-                if crate::provider::is_provider_auth_expired(&e)
-                    || e.to_string().contains("failed (4")
-                {
-                    thegn_core::managed_ssh::record_revoked(
-                        "fly",
-                        &thegn_core::managed_ssh::account_label(&self.spec.key_path),
-                        &name,
-                    )
-                    .context("fly: retire SSH custody after app creation was rejected")?;
-                    registry::remove(&name);
+                if e.downcast_ref::<ConfirmedAppRejection>().is_some() {
+                    let (account, name) = (custody_account, name.clone());
+                    off_runtime("custody retire", move || {
+                        note_ledger_io(&name, "retire_rejected");
+                        thegn_core::managed_ssh::record_revoked("fly", &account, &name)
+                            .context("fly: retire SSH custody after app creation was rejected")?;
+                        registry::remove(&name);
+                        Ok(())
+                    })
+                    .await?;
                 }
                 return Err(e);
             }
@@ -994,17 +1124,22 @@ impl RemoteProvider for FlyProvider {
                     // possibly created+running). Don't strand it: tear the app down
                     // best-effort and only clear the intent if the teardown landed.
                     // A failed teardown keeps the record so the leak stays visible.
-                    if self.destroy(&name).await.is_err() {
+                    let teardown = async {
+                        self.destroy_remote_only(&name).await?;
+                        self.retire_destroyed_off_runtime(&name).await
+                    }
+                    .await;
+                    if teardown.is_err() {
                         tracing::warn!(
                             sandbox = %name,
-                            "fly: create failed after app existed and cleanup DELETE failed; \
+                            "fly: create failed after app existed and cleanup did not retire local ownership; \
                              intent record kept for reconciliation"
                         );
                     }
                     return Err(e);
                 }
             };
-            registry::write(&registry::VpsRecord {
+            let ready = registry::VpsRecord {
                 name: name.clone(),
                 provider: LEDGER_PROVIDER.into(),
                 state: "ready".into(),
@@ -1014,7 +1149,12 @@ impl RemoteProvider for FlyProvider {
                 owner: self.owner.clone().unwrap_or_default(),
                 account,
                 worktree: String::new(),
-            })?;
+            };
+            off_runtime("ledger write", move || {
+                note_ledger_io(&ready.name, "write_ready");
+                registry::write(&ready)
+            })
+            .await?;
             self.ips.lock().unwrap().insert(name.clone(), ip.clone());
             Ok(SandboxHandle {
                 id: name,
@@ -1865,12 +2005,346 @@ mod tests {
         (base, handle)
     }
 
+    /// A fake Fly API whose responses come from `route(method, path, request)`.
+    /// Every request line is recorded in `hits`.
+    async fn routed_fly_server<F>(
+        hits: std::sync::Arc<Mutex<Vec<String>>>,
+        route: F,
+    ) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&str, &str, &str) -> (u16, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let route = std::sync::Arc::new(route);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let hits = hits.clone();
+                let route = route.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = req.lines().next().unwrap_or_default().to_string();
+                    let method = first.split(' ').next().unwrap_or("").to_string();
+                    let path = first.split(' ').nth(1).unwrap_or("").to_string();
+                    hits.lock().unwrap().push(first);
+                    let (code, body) = route(&method, &path, &req);
+                    let resp = format!(
+                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await; // best-effort: client may be gone
+                    let _ = sock.flush().await; // best-effort: client may be gone
+                });
+            }
+        });
+        (base, handle)
+    }
+
+    /// Ledger/custody operations recorded for `name` that ran on `thread`.
+    fn ledger_io_on(name: &str, thread: std::thread::ThreadId) -> Vec<&'static str> {
+        LEDGER_IO_THREADS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, _, t)| n == name && *t == thread)
+            .map(|(_, op, _)| *op)
+            .collect()
+    }
+
+    fn ledger_io_ops(name: &str) -> Vec<&'static str> {
+        LEDGER_IO_THREADS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, _, _)| n == name)
+            .map(|(_, op, _)| *op)
+            .collect()
+    }
+
+    /// Regression (THE-3420): a successful create kept the custody record and
+    /// the final ledger write on the runtime thread. A current-thread runtime
+    /// runs every async step on the test thread, so any ledger I/O seen there
+    /// ran on the runtime.
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_ledger_and_custody_io_runs_off_the_runtime_thread() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _srv) = routed_fly_server(hits.clone(), |method, path, _| {
+            match (method, path) {
+                ("GET", p) if p.contains("/apps/") => (404, r#"{"error":"not found"}"#.into()),
+                ("POST", p) if p.contains("/machines") => (
+                    200,
+                    r#"{"id":"m_1","name":"tg-fly-offrt","state":"started"}"#.into(),
+                ),
+                ("POST", "/") => (
+                    200,
+                    r#"{"data":{"app":{"ipAddresses":{"nodes":[{"address":"137.66.60.73","type":"v4"}]}}}}"#
+                        .into(),
+                ),
+                ("POST", p) if p.contains("/apps") => (200, r#"{"name":"tg-app"}"#.into()),
+                _ => (404, "{}".into()),
+            }
+        })
+        .await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-fly-offrt".into(),
+            skip_ready_wait: true,
+            ..spec()
+        });
+        let handle = provider.create().await.expect("create succeeds");
+        assert_eq!(handle.id, "tg-fly-offrt");
+        let record = registry::read("tg-fly-offrt").expect("ready record written");
+        assert_eq!(record.state, "ready");
+        let ops = ledger_io_ops("tg-fly-offrt");
+        assert!(ops.contains(&"record_authorized"), "{ops:?}");
+        assert!(ops.contains(&"write_ready"), "{ops:?}");
+        let on_runtime = ledger_io_on("tg-fly-offrt", std::thread::current().id());
+        assert!(
+            on_runtime.is_empty(),
+            "ran on the runtime thread: {on_runtime:?}"
+        );
+
+        // A cold `resolve_ip` reads the ledger record off the runtime too.
+        provider.ips.lock().unwrap().clear();
+        assert_eq!(
+            provider.resolve_ip("tg-fly-offrt").await.unwrap(),
+            "137.66.60.73"
+        );
+        assert!(ledger_io_ops("tg-fly-offrt").contains(&"read_checked"));
+        let on_runtime = ledger_io_on("tg-fly-offrt", std::thread::current().id());
+        assert!(
+            on_runtime.is_empty(),
+            "ran on the runtime thread: {on_runtime:?}"
+        );
+    }
+
+    /// Regression (THE-3420): a 422 on app create that the follow-up GET does
+    /// not confirm is a real rejection. Create used to swallow it, go on to the
+    /// IPv4 GraphQL call and fail there. It now stops at the app step, retires
+    /// custody and clears the intent (off the runtime thread).
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_unconfirmed_app_422_fails_before_ipv4_and_clears_off_runtime() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _srv) =
+            routed_fly_server(hits.clone(), |method, path, _| match (method, path) {
+                ("GET", p) if p.contains("/apps/") => (404, r#"{"error":"not found"}"#.into()),
+                ("POST", p) if p.contains("/apps") && !p.contains("/machines") => {
+                    (422, r#"{"error":"invalid org slug"}"#.into())
+                }
+                _ => (200, "{}".into()),
+            })
+            .await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-fly-bad-org".into(),
+            skip_ready_wait: true,
+            ..spec()
+        });
+        let error = provider.create().await.unwrap_err();
+        assert!(error.to_string().contains("failed (422"), "{error:#}");
+        let seen = hits.lock().unwrap().clone();
+        assert!(
+            !seen.iter().any(|h| h.starts_with("POST / ")),
+            "an unconfirmed 422 must not reach the IPv4 call; saw {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|h| h.starts_with("DELETE")),
+            "nothing was created, so no teardown; saw {seen:?}"
+        );
+        assert!(registry::read("tg-fly-bad-org").is_none());
+        assert!(ledger_io_ops("tg-fly-bad-org").contains(&"retire_rejected"));
+        let on_runtime = ledger_io_on("tg-fly-bad-org", std::thread::current().id());
+        assert!(
+            on_runtime.is_empty(),
+            "ran on the runtime thread: {on_runtime:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_conflict_with_inconclusive_confirmation_preserves_ownership() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let get_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let get_counter = get_count.clone();
+        let (base, _srv) = routed_fly_server(hits.clone(), move |method, path, _| {
+            match (method, path) {
+                ("GET", p) if p.contains("/apps/") => {
+                    if get_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        (404, r#"{"error":"not found"}"#.into())
+                    } else {
+                        (503, r#"{"error":"unavailable"}"#.into())
+                    }
+                }
+                ("POST", p) if p.contains("/apps") && !p.contains("/machines") => {
+                    (409, r#"{"error":"conflict"}"#.into())
+                }
+                _ => (200, "{}".into()),
+            }
+        })
+        .await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-fly-inconclusive".into(),
+            skip_ready_wait: true,
+            ..spec()
+        });
+
+        let error = provider.create().await.unwrap_err();
+        assert!(error.to_string().contains("failed (503"), "{error:#}");
+        let seen = hits.lock().unwrap().clone();
+        assert_eq!(seen.iter().filter(|hit| hit.starts_with("GET ")).count(), 2);
+        assert!(!seen.iter().any(|hit| hit.starts_with("POST / ")), "{seen:?}");
+        assert!(registry::read("tg-fly-inconclusive").is_some());
+        let account = thegn_core::managed_ssh::account_label(&provider.spec.key_path);
+        assert!(thegn_core::managed_ssh::read("fly", &account, "tg-fly-inconclusive")
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_conflict_with_auth_refusal_on_confirmation_preserves_ownership() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let get_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let get_counter = get_count.clone();
+        let (base, _srv) = routed_fly_server(hits.clone(), move |method, path, _| {
+            match (method, path) {
+                ("GET", p) if p.contains("/apps/") => {
+                    if get_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        (404, r#"{"error":"not found"}"#.into())
+                    } else {
+                        (401, r#"{"error":"unauthorized"}"#.into())
+                    }
+                }
+                ("POST", p) if p.contains("/apps") && !p.contains("/machines") => {
+                    (409, r#"{"error":"conflict"}"#.into())
+                }
+                _ => (200, "{}".into()),
+            }
+        })
+        .await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-fly-auth-confirm".into(),
+            skip_ready_wait: true,
+            ..spec()
+        });
+
+        let error = provider.create().await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::provider::ProviderAuthExpired>()
+                .is_some()
+        );
+        assert!(!hits.lock().unwrap().iter().any(|hit| hit.starts_with("POST / ")));
+        assert!(registry::read("tg-fly-auth-confirm").is_some());
+        let account = thegn_core::managed_ssh::account_label(&provider.spec.key_path);
+        assert!(thegn_core::managed_ssh::read("fly", &account, "tg-fly-auth-confirm")
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancellation_during_custody_record_keeps_reservation_paired() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-fly-cancel-custody";
+        let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let resume = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let finished = std::sync::Arc::new(std::sync::Barrier::new(2));
+        *CUSTODY_RECORD_PAUSE.lock().unwrap() = Some((
+            name.into(),
+            started.clone(),
+            resume.clone(),
+            finished.clone(),
+        ));
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _srv) = routed_fly_server(hits.clone(), |_, _, _| (404, "{}".into())).await;
+        let provider = std::sync::Arc::new(FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: name.into(),
+            skip_ready_wait: true,
+            ..spec()
+        }));
+        let create_provider = provider.clone();
+        let create = tokio::spawn(async move { create_provider.create().await });
+
+        tokio::task::spawn_blocking(move || started.wait())
+            .await
+            .unwrap();
+        create.abort();
+        assert!(create.await.unwrap_err().is_cancelled());
+        assert!(provider.create().await.is_err(), "same-name retry must be held by the reservation");
+        assert!(hits.lock().unwrap().is_empty(), "retry must not reach Fly before custody completes");
+
+        resume.wait();
+        tokio::task::spawn_blocking(move || finished.wait())
+            .await
+            .unwrap();
+        *CUSTODY_RECORD_PAUSE.lock().unwrap() = None;
+
+        let intent = registry::read(name).expect("cancelled create remains reconcilable");
+        assert_eq!(intent.state, "creating");
+        let account = thegn_core::managed_ssh::account_label(&provider.spec.key_path);
+        assert!(thegn_core::managed_ssh::read("fly", &account, name)
+            .unwrap()
+            .is_some());
+    }
+
+    /// A 409/422 counts as "already exists" only once a follow-up GET sees the
+    /// app (a concurrent create won the race).
+    #[tokio::test]
+    async fn ensure_app_conflict_is_success_only_when_the_app_is_confirmed() {
+        for (confirmed, expect_ok) in [(true, true), (false, false)] {
+            let gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let counter = gets.clone();
+            let (base, _srv) = routed_fly_server(hits.clone(), move |method, _, _| match method {
+                "GET" => {
+                    let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n > 0 && confirmed {
+                        (200, r#"{"name":"tg-test-app"}"#.into())
+                    } else {
+                        (404, r#"{"error":"not found"}"#.into())
+                    }
+                }
+                _ => (409, r#"{"error":"conflict"}"#.into()),
+            })
+            .await;
+            let mut fly_spec = spec();
+            fly_spec.api_base = base;
+            let provider = FlyProvider::new(fly_spec);
+            let result = provider.ensure_app("tg-test-app", "org").await;
+            assert_eq!(
+                result.is_ok(),
+                expect_ok,
+                "confirmed={confirmed}: {result:?}"
+            );
+            if let Err(error) = result {
+                assert!(error.to_string().contains("failed (409"), "{error:#}");
+            }
+            assert_eq!(gets.load(std::sync::atomic::Ordering::SeqCst), 2);
+        }
+    }
+
     /// Regression: a 4xx on machine-create (after the app + dedicated IPv4 have
     /// been created) must NOT orphan the billable resources. The old code just
     /// dropped the ledger record on any "failed (4…" — leaving an invisible
     /// billing app/IP. The fix best-effort-DELETEs the app (cascading IP +
     /// machine) and only clears the record when that teardown succeeds.
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn create_4xx_after_app_exists_tears_down_not_orphans() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
@@ -1899,10 +2373,16 @@ mod tests {
             registry::read("tg-fly-leak").is_none(),
             "record must be gone after a successful teardown, not orphaned"
         );
+        let ops = ledger_io_ops("tg-fly-leak");
+        assert!(ops.contains(&"read_custody"), "{ops:?}");
+        assert!(ops.contains(&"record_revoked"), "{ops:?}");
+        assert!(ops.contains(&"registry_remove"), "{ops:?}");
+        let on_runtime = ledger_io_on("tg-fly-leak", std::thread::current().id());
+        assert!(on_runtime.is_empty(), "rollback local I/O ran on runtime: {on_runtime:?}");
     }
 
     #[tokio::test]
-    async fn create_auth_refusal_on_initial_app_lookup_clears_reservation() {
+    async fn create_auth_refusal_on_initial_app_lookup_preserves_ownership() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let _state = thegn_core::testenv::IsolatedState::new();
@@ -1933,7 +2413,14 @@ mod tests {
                 .downcast_ref::<crate::provider::ProviderAuthExpired>()
                 .is_some()
         );
-        assert!(registry::read("tg-fly-auth-refusal").is_none());
+        assert_eq!(
+            registry::read("tg-fly-auth-refusal").unwrap().state,
+            "creating"
+        );
+        let account = thegn_core::managed_ssh::account_label(&provider.spec.key_path);
+        assert!(thegn_core::managed_ssh::read("fly", &account, "tg-fly-auth-refusal")
+            .unwrap()
+            .is_some());
         assert!(server.await.unwrap().starts_with("GET "));
     }
 
