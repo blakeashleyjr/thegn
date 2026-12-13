@@ -628,6 +628,8 @@ impl SessionActor {
             .await
             .insert(self.meta.id.clone(), tomb, now_ms());
 
+        self.drain_mailbox_after_exit(&mut msg_rx);
+
         // Any waiter still holding a matcher will never be satisfied now; drop
         // the senders so their `wait` resolves as exited rather than hanging
         // until its timeout.
