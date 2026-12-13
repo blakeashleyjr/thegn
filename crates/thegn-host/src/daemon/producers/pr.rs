@@ -27,7 +27,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use thegn_core::connectivity::Connectivity;
 use thegn_core::store::{CacheStore, WorkspaceStore};
@@ -44,8 +44,10 @@ pub(crate) const PR_POLL_CAP: usize = 8;
 /// Most repo roots one mentions tick polls.
 pub(crate) const MENTIONS_CAP: usize = crate::hydrate::DAEMON_MENTION_ROOTS;
 
-/// Rotation cursor into the eligible worktree list (sorted by path).
-static PR_CURSOR: AtomicUsize = AtomicUsize::new(0);
+/// Rotation cursor: the last worktree path a tick picked. The next tick
+/// starts strictly after it in path order, so worktrees leaving the list do
+/// not shift who goes next (THE-3425).
+static PR_CURSOR: Mutex<Option<String>> = Mutex::new(None);
 
 /// One `pr_cache` row as the PR poll's selector sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,13 +62,14 @@ pub(crate) struct PrCandidate {
 }
 
 /// Pick this tick's worktrees: eligible ones only (a local checkout with an
-/// OPEN cached PR), sorted by path, at most `cap`, starting at `cursor` and
-/// wrapping. Returns the picks and the next cursor. Pure.
+/// OPEN cached PR), sorted by path, at most `cap`, starting strictly after
+/// the path `after` (the previous tick's last pick) and wrapping. The next
+/// cursor is the last pick. Pure.
 pub(crate) fn select_pr_worktrees(
     candidates: &[PrCandidate],
-    cursor: usize,
+    after: Option<&str>,
     cap: usize,
-) -> (Vec<String>, usize) {
+) -> Vec<String> {
     let mut eligible: Vec<&str> = candidates
         .iter()
         .filter(|c| crate::hydrate::daemon_polls_pr(c.cached_state.as_deref(), c.local))
@@ -76,14 +79,14 @@ pub(crate) fn select_pr_worktrees(
     eligible.dedup();
     let len = eligible.len();
     if len == 0 || cap == 0 {
-        return (Vec::new(), 0);
+        return Vec::new();
     }
-    let start = cursor % len;
-    let take = cap.min(len);
-    let picks = (0..take)
+    let start = after.map_or(0, |after| {
+        eligible.iter().position(|wt| *wt > after).unwrap_or(0)
+    });
+    (0..cap.min(len))
         .map(|i| eligible[(start + i) % len].to_owned())
-        .collect();
-    (picks, (start + take) % len)
+        .collect()
 }
 
 /// The cached PR state in one `pr_cache` JSON row (a serialized `PrPanel`).
@@ -139,9 +142,14 @@ pub(crate) fn tick_pr(ctx: &TickCtx) -> TickOutcome {
     drop(db);
 
     let cap = pr_cap(thegn_core::connectivity::current());
-    let cursor = PR_CURSOR.load(Ordering::Relaxed);
-    let (picks, next) = select_pr_worktrees(&candidates, cursor, cap);
-    PR_CURSOR.store(next, Ordering::Relaxed);
+    let picks = {
+        let mut cursor = PR_CURSOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let picks = select_pr_worktrees(&candidates, cursor.as_deref(), cap);
+        *cursor = picks.last().cloned();
+        picks
+    };
     if picks.is_empty() {
         return TickOutcome::Skipped("no open PRs on local worktrees");
     }
@@ -197,47 +205,72 @@ mod tests {
             cand("/wt/remote-open", false, Some("OPEN")),
             cand("/wt/lower", true, Some("open")),
         ];
-        let (picks, _) = select_pr_worktrees(&cands, 0, PR_POLL_CAP);
+        let picks = select_pr_worktrees(&cands, None, PR_POLL_CAP);
         assert_eq!(picks, ["/wt/lower", "/wt/open"]);
+    }
+
+    fn open_worktrees(range: std::ops::Range<usize>) -> Vec<PrCandidate> {
+        range
+            .map(|i| cand(&format!("/wt/{i:03}"), true, Some("OPEN")))
+            .collect()
     }
 
     #[test]
     fn selection_is_bounded_and_rotates_through_every_worktree() {
-        let cands: Vec<PrCandidate> = (0..20)
-            .map(|i| cand(&format!("/wt/{i:03}"), true, Some("OPEN")))
-            .collect();
-        let (first, c1) = select_pr_worktrees(&cands, 0, PR_POLL_CAP);
+        let cands = open_worktrees(0..20);
+        let first = select_pr_worktrees(&cands, None, PR_POLL_CAP);
         assert_eq!(first.len(), PR_POLL_CAP);
         assert_eq!(first[0], "/wt/000");
-        assert_eq!(c1, 8);
-        let (second, c2) = select_pr_worktrees(&cands, c1, PR_POLL_CAP);
+        let second = select_pr_worktrees(&cands, first.last().map(String::as_str), PR_POLL_CAP);
         assert_eq!(second.len(), PR_POLL_CAP);
         assert_eq!(second[0], "/wt/008");
-        assert_eq!(c2, 16);
-        let (third, c3) = select_pr_worktrees(&cands, c2, PR_POLL_CAP);
+        let third = select_pr_worktrees(&cands, second.last().map(String::as_str), PR_POLL_CAP);
         assert_eq!(third.len(), PR_POLL_CAP);
         assert_eq!(third[0], "/wt/016");
         assert_eq!(third[3], "/wt/019");
         assert_eq!(third[4], "/wt/000", "wraps to the start");
-        assert_eq!(c3, (16 + 8) % 20);
         let mut seen: std::collections::HashSet<String> = first.into_iter().collect();
         seen.extend(second);
         seen.extend(third);
         assert_eq!(seen.len(), 20, "three ticks cover every worktree");
     }
 
+    /// THE-3425: worktrees ahead of the cursor leaving the list (their PRs
+    /// merged) must not push back the ones still waiting for their turn.
     #[test]
-    fn selection_survives_a_shrunken_list_and_empty_input() {
+    fn selection_resumes_after_the_last_pick_when_earlier_worktrees_leave() {
+        let cands = open_worktrees(0..20);
+        let first = select_pr_worktrees(&cands, None, PR_POLL_CAP);
+        let second = select_pr_worktrees(&cands, first.last().map(String::as_str), PR_POLL_CAP);
+        assert_eq!(second.last().map(String::as_str), Some("/wt/015"));
+        // Five worktrees before the cursor merge: 15 remain.
+        let shrunk = open_worktrees(5..20);
+        let third = select_pr_worktrees(&shrunk, second.last().map(String::as_str), PR_POLL_CAP);
+        assert_eq!(
+            third,
+            [
+                "/wt/016", "/wt/017", "/wt/018", "/wt/019", "/wt/005", "/wt/006", "/wt/007",
+                "/wt/008"
+            ]
+        );
+    }
+
+    #[test]
+    fn selection_survives_a_vanished_cursor_and_empty_input() {
         let cands = [
             cand("/wt/a", true, Some("OPEN")),
-            cand("/wt/b", true, Some("OPEN")),
+            cand("/wt/c", true, Some("OPEN")),
         ];
-        // A cursor left over from a longer list wraps instead of panicking.
-        let (picks, next) = select_pr_worktrees(&cands, 97, PR_POLL_CAP);
-        assert_eq!(picks.len(), 2);
-        assert_eq!(next, 1);
-        assert_eq!(select_pr_worktrees(&[], 5, PR_POLL_CAP), (Vec::new(), 0));
-        assert_eq!(select_pr_worktrees(&cands, 0, 0), (Vec::new(), 0));
+        // A cursor that left the list resumes at its successor.
+        assert_eq!(select_pr_worktrees(&cands, Some("/wt/b"), 1), ["/wt/c"]);
+        // A cursor past every path wraps to the start.
+        assert_eq!(select_pr_worktrees(&cands, Some("/wt/z"), 1), ["/wt/a"]);
+        assert_eq!(
+            select_pr_worktrees(&cands, Some("/wt/z"), PR_POLL_CAP),
+            ["/wt/a", "/wt/c"]
+        );
+        assert!(select_pr_worktrees(&[], Some("/wt/a"), PR_POLL_CAP).is_empty());
+        assert!(select_pr_worktrees(&cands, None, 0).is_empty());
     }
 
     #[test]
