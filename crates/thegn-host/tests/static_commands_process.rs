@@ -227,6 +227,36 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
 }
 
 #[test]
+fn session_fork_rejects_relative_cwd_before_contacting_a_daemon() {
+    let mut fixture = Fixture::new();
+    for args in [
+        &["session", "fork", "s1", "--cwd", "src"][..],
+        &[
+            "session",
+            "fork",
+            "s1",
+            "--cwd",
+            "src",
+            "--fork-worktree",
+        ][..],
+    ] {
+        let output = fixture.run(args, None, false);
+        assert!(!output.status.success(), "unexpected success: {args:?}");
+        assert!(
+            output.stderr.contains("--cwd must be an absolute path"),
+            "expected the pre-connect public refusal for {args:?}: {}",
+            output.stderr
+        );
+        assert!(
+            !output.stderr.contains("no daemon")
+                && !output.stderr.contains("could not complete"),
+            "the CLI reached daemon connection or hid the refusal for {args:?}: {}",
+            output.stderr
+        );
+    }
+}
+
+#[test]
 fn static_output_ignores_missing_malformed_config_and_invalid_overrides() {
     for malformed in [false, true] {
         let mut fixture = Fixture::new();

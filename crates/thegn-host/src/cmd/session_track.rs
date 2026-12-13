@@ -15,7 +15,7 @@ pub(crate) enum IntegrationOutcome {
 
 /// Build the plain roster row for an already-open daemon session.
 ///
-/// `issue_id` and `worktree_path` are canonicalized by [`insert_and_start`]
+/// `issue_id` and `worktree_path` are canonicalized by `insert_and_start`
 /// before this mapping is used. Keeping this pure makes the session binding
 /// and the non-pipeline shape explicit and directly testable.
 pub(crate) fn track_row<'a>(
@@ -125,13 +125,13 @@ pub(crate) fn track_integration(
 /// The roster issue id for an integration of the worktree labelled `label`
 /// (its basename). Canonical issue ids refuse whitespace and control
 /// characters, which a directory name may legitimately contain, so each such
-/// character becomes `-` (THE-3310): a worktree named `fix login` tracks as
-/// `local:fix-login` instead of making every land/integrate untrackable.
+/// character and colon becomes `-` (THE-3310). For example, `fix login:` tracks
+/// as `local:fix-login-` instead of making every land/integrate untrackable.
 fn integration_issue_id(label: &str) -> String {
     let key: String = label
         .chars()
         .map(|c| {
-            if c.is_whitespace() || c.is_control() {
+            if c.is_whitespace() || c.is_control() || c == ':' {
                 '-'
             } else {
                 c
@@ -171,7 +171,7 @@ fn refuse_active_issue(db: &Db, issue_id: &str, limit: usize) -> Result<()> {
 
 /// Fail closed before any session exists when canonicalizing the tracked
 /// identity duplicates an issue that already has an active dispatch row
-/// (THE-2681). [`insert_and_start`] re-runs the same gate after the open, so a
+/// (THE-2681). `insert_and_start` re-runs the same gate after the open, so a
 /// row admitted in the gap between this check and the session open is still
 /// caught and the opened session torn down; the point of the early gate is
 /// that the common case — a plain duplicate — is refused without launching
@@ -249,6 +249,13 @@ pub(crate) async fn track_opened(
         Ok(row_id) => Ok(row_id),
         Err(error) => {
             let kill = client.kill(session_id).await;
+            if error.downcast_ref::<crate::PublicRefusal>().is_some() {
+                return Err(public_tracking_cleanup_refusal(
+                    &error.to_string(),
+                    session_id,
+                    kill.as_ref(),
+                ));
+            }
             match kill {
                 Ok(()) => Err(error.context("tracked session opened but dispatch tracking failed; session was killed")),
                 Err(kill_error) => Err(error.context(format!(
@@ -257,6 +264,20 @@ pub(crate) async fn track_opened(
             }
         }
     }
+}
+
+fn public_tracking_cleanup_refusal(
+    refusal: &str,
+    session_id: &str,
+    kill: Result<&(), &anyhow::Error>,
+) -> anyhow::Error {
+    let message = match kill {
+        Ok(()) => format!("{refusal}; newly opened session was killed during cleanup"),
+        Err(_kill_error) => format!(
+            "{refusal}; cleanup failed, session {session_id:?} may still be running untracked"
+        ),
+    };
+    crate::public_refusal(message)
 }
 
 #[cfg(test)]
@@ -272,9 +293,9 @@ mod tests {
     use thegn_core::store::NotificationStore;
     use thegn_core::util::git_ok;
 
-    fn git_repo() -> (TempDir, PathBuf) {
+    fn git_repo_named(name: &str) -> (TempDir, PathBuf) {
         let dir = tempfile::tempdir().expect("temporary git repo");
-        let root = dir.path().join("tracked");
+        let root = dir.path().join(name);
         std::fs::create_dir_all(&root).expect("create git repo root");
         assert!(git_ok(&root, &["init", "-q"]));
         assert!(git_ok(&root, &["config", "user.email", "t@t"]));
@@ -292,6 +313,10 @@ mod tests {
             ]
         ));
         (dir, root)
+    }
+
+    fn git_repo() -> (TempDir, PathBuf) {
+        git_repo_named("tracked")
     }
 
     fn db(state: &crate::testenv::IsolatedState) -> Db {
@@ -667,7 +692,7 @@ mod tests {
         let (_repo_dir, worktree) = git_repo();
         let db = db(&state);
         let path = worktree.to_str().expect("utf8 worktree");
-        insert_and_start(&db, "linear:THE-1976", path, "coder", "session-1")
+        let row_id = insert_and_start(&db, "linear:THE-1976", path, "coder", "session-1")
             .expect("first tracked row");
         let error = super::refuse_duplicate_track(&db, "LINEAR:THE-1976", path)
             .expect_err("a duplicate tracked open must be refused before launch");
@@ -679,6 +704,7 @@ mod tests {
             shown.contains("issue linear:THE-1976 already has an active dispatch row"),
             "{shown}"
         );
+        assert!(shown.contains(&format!("row {row_id}")), "{shown}");
     }
 
     #[test]
@@ -700,19 +726,67 @@ mod tests {
             .expect("a terminal row no longer blocks a tracked open");
     }
 
+    #[cfg(unix)]
     #[test]
     fn track_integration_records_a_worktree_whose_basename_has_whitespace() {
         let state = crate::testenv::IsolatedState::new();
-        let (_repo_dir, worktree) = git_repo();
+        let (_repo_dir, worktree) = git_repo_named("fix login");
         let db = db(&state);
         let path = worktree.to_str().expect("utf8 worktree");
-        track_integration(&db, path, "fix login", "land", IntegrationOutcome::Landed)
+        let label = worktree
+            .file_name()
+            .expect("worktree basename")
+            .to_str()
+            .expect("utf8 basename");
+        track_integration(&db, path, label, "land", IntegrationOutcome::Landed)
             .expect("a whitespace basename must still be trackable");
         let rows = db.list_dispatches().expect("roster list");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].issue_id, "local:fix-login");
         assert_eq!(rows[0].status, AgentDispatchStatus::Landed);
         assert_eq!(super::integration_issue_id("a\tb\nc"), "local:a-b-c");
+
+        let (_colon_repo_dir, colon_worktree) = git_repo_named("fix login:");
+        let colon_path = colon_worktree.to_str().expect("utf8 worktree");
+        let colon_label = colon_worktree
+            .file_name()
+            .expect("worktree basename")
+            .to_str()
+            .expect("utf8 basename");
+        track_integration(
+            &db,
+            colon_path,
+            colon_label,
+            "land",
+            IntegrationOutcome::RefusedGate,
+        )
+        .expect("a whitespace basename ending in a colon must still be trackable");
+        let rows = db.list_dispatches().expect("roster list");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].issue_id, "local:fix-login-");
+        assert_eq!(rows[1].status, AgentDispatchStatus::Failed);
+    }
+
+    #[test]
+    fn public_duplicate_refusal_preserves_both_cleanup_outcomes_without_diagnostics() {
+        let refusal = "issue linear:THE-1 already has an active dispatch row 7";
+        let killed = crate::user_error_message(&super::public_tracking_cleanup_refusal(
+            refusal,
+            "session-1",
+            Ok(&()),
+        ));
+        assert!(killed.contains("session was killed"), "{killed}");
+
+        let kill_error = anyhow::anyhow!("private kill diagnostic");
+        let failed = crate::user_error_message(&super::public_tracking_cleanup_refusal(
+            refusal,
+            "session-1",
+            Err(&kill_error),
+        ));
+        assert!(failed.contains("cleanup failed"), "{failed}");
+        assert!(failed.contains("session-1"), "{failed}");
+        assert!(failed.contains("untracked"), "{failed}");
+        assert!(!failed.contains("private kill diagnostic"), "{failed}");
     }
 
     #[test]

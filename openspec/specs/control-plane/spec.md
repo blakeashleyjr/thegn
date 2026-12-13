@@ -978,8 +978,8 @@ intent — a running compositor grafts it as a split beside the source pane, or
 a new tab on request; with no compositor attached the fork simply exists in
 the daemon. A worktree fork SHALL first create a new worktree branched from
 the source session's worktree via the existing worktree-creation path, then
-fork the session with cwd and worktree remapped into it (relative cwd
-preserved); a worktree-creation failure MUST leave the source session and
+fork the session with an absolute cwd inside the source worktree remapped
+into it; a worktree-creation failure MUST leave the source session and
 layout untouched, and a fork failure after worktree creation MUST report the
 surviving worktree rather than deleting it. With the daemon disabled, fork
 MUST degrade with a clear message that it requires the daemon. The CLI MUST
@@ -1002,9 +1002,16 @@ dropping one.
 - **THEN** a new worktree is branched from `feat-x`, and the fork starts in
   the new worktree's `src/api`
 
-#### Scenario: Ambiguous fork placement is refused
+#### Scenario: Relative cwd is refused before daemon contact
 
-- **WHEN** the user runs `thegn session fork s1 --cwd src`, or
+- **WHEN** the user runs `thegn session fork s1 --cwd src` or
+  `thegn session fork s1 --fork-worktree --cwd src`
+- **THEN** the command names `--cwd` in its refusal before contacting the
+  daemon, and creates or spawns nothing
+
+#### Scenario: Explicit worktree conflicts with worktree fork
+
+- **WHEN** the user runs
   `thegn session fork s1 --fork-worktree --worktree /x`
 - **THEN** the command is refused with a message naming the offending option,
   and nothing is created or spawned

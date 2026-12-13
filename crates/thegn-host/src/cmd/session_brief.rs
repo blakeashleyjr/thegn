@@ -34,9 +34,13 @@ pub(crate) fn resolve_brief(
     // text, and a plain anyhow error would be replaced by the generic
     // "could not complete" message (THE-3310).
     let path = Path::new(path);
-    let display_path = path.display().to_string();
-    let read_refusal = |error: std::io::Error| {
-        crate::public_refusal(format!("cannot read brief file `{display_path}`: {error}"))
+    // Debug formatting escapes newlines and terminal controls so a path stays
+    // on one diagnostic line.
+    let display_path = format!("{:?}", path.display().to_string());
+    let read_refusal = |_error: std::io::Error| {
+        crate::public_refusal(format!(
+            "cannot read brief file {display_path}; check that it exists and is readable"
+        ))
     };
     let file = std::fs::File::open(path).map_err(read_refusal)?;
     let mut bytes = Vec::new();
@@ -60,13 +64,19 @@ pub(crate) fn resolve_brief(
     let vars = raw_vars
         .iter()
         .map(|binding| {
-            thegn_core::brief_render::parse_var(binding).map_err(|error| {
-                crate::public_refusal(format!("invalid --vars `{binding}`: {error}"))
+            thegn_core::brief_render::parse_var(binding).map_err(|_| {
+                crate::public_refusal(format!(
+                    "invalid --vars binding for brief file {display_path}; use a valid lowercase KEY=VALUE pair"
+                ))
             })
         })
         .collect::<Result<Vec<_>>>()?;
     let rendered = thegn_core::brief_render::render_brief(&template, &vars)
-        .map_err(|error| crate::public_refusal(format!("brief file `{display_path}`: {error}")))?;
+        .map_err(|_error| {
+            crate::public_refusal(format!(
+                "brief file {display_path} could not be rendered; check placeholder names and balanced braces"
+            ))
+        })?;
     if rendered.truncated {
         eprintln!(
             "{}",
@@ -221,7 +231,7 @@ mod tests {
             ),
             (
                 resolve_brief("", template.to_str(), &["novalue".to_string()]).unwrap_err(),
-                "invalid --vars `novalue`",
+                "invalid --vars binding",
             ),
             (
                 resolve_brief("p", None, &["name=x".to_string()]).unwrap_err(),
@@ -236,6 +246,37 @@ mod tests {
             );
             assert!(!shown.contains("could not complete"), "{shown}");
         }
+    }
+
+    #[test]
+    fn public_brief_errors_do_not_disclose_binding_values_or_placeholder_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let invalid_binding = dir.path().join("brief.md");
+        fs::write(&invalid_binding, "Hello {name}").unwrap();
+        let error = resolve_brief(
+            "",
+            invalid_binding.to_str(),
+            &["Bad=sentinel-binding-value".to_string()],
+        )
+        .unwrap_err();
+        let shown = crate::user_error_message(&error);
+        assert!(shown.contains("--vars"), "{shown}");
+        assert!(shown.contains("KEY=VALUE"), "{shown}");
+        assert!(shown.contains("brief.md"), "{shown}");
+        assert!(!shown.contains("sentinel-binding-value"), "{shown}");
+
+        let invalid_placeholder = dir.path().join("placeholder.md");
+        fs::write(&invalid_placeholder, "Hello {arbitrary sentinel text}").unwrap();
+        let error = resolve_brief(
+            "",
+            invalid_placeholder.to_str(),
+            &["name=lane".to_string()],
+        )
+        .unwrap_err();
+        let shown = crate::user_error_message(&error);
+        assert!(shown.contains("placeholder"), "{shown}");
+        assert!(shown.contains("placeholder.md"), "{shown}");
+        assert!(!shown.contains("arbitrary sentinel text"), "{shown}");
     }
 
     #[test]

@@ -141,7 +141,9 @@ mod tests {
         let shown = crate::user_error_message(&error);
         assert!(shown.contains("--cwd must be an absolute path"), "{shown}");
         assert!(shown.contains("`src`"), "{shown}");
-        refuse_relative_cwd("/old/src").expect("absolute --cwd is accepted");
+        let absolute = std::env::current_dir().unwrap().join("old/src");
+        refuse_relative_cwd(absolute.to_str().expect("native absolute path"))
+            .expect("absolute --cwd is accepted");
     }
 
     #[test]
