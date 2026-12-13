@@ -129,8 +129,9 @@ config_enum! {
 /// Deserialize a placement-mode CONSTRAINT floor (`[placement]
 /// strictest_allowed_mode`, `[zone.<n>] placement_floor`). Unlike a preference,
 /// a typo here must not fall back to the enum default `auto` — that means "no
-/// floor" and would silently let every env pack onto shared hosts. An unknown
-/// value warns and fails closed to the strictest class, `dedicated`.
+/// floor" and would silently let every env pack onto shared hosts. Production
+/// admission rejects unknown values before Serde; a tolerant direct load warns
+/// and fails closed to the strictest class, `dedicated`.
 pub(crate) fn de_mode_floor<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<PlacementModePref, D::Error> {
@@ -145,7 +146,7 @@ pub(crate) fn de_mode_floor<'de, D: serde::Deserializer<'de>>(
     )
 }
 
-/// The `Option` form of [`de_mode_floor`] for the per-zone floor: only invoked
+/// The `Option` form of `de_mode_floor` for the per-zone floor: only invoked
 /// when the key is present (absence ⇒ `None` via `#[serde(default)]`).
 pub(crate) fn de_mode_floor_opt<'de, D: serde::Deserializer<'de>>(
     d: D,
@@ -422,8 +423,9 @@ pub struct PlacementConfig {
     /// overrides per env).
     pub mode: PlacementModePref,
     /// Constraint floor on the mode (trusted layers only): requests may be
-    /// stricter, never looser. `auto` = no floor. An unknown value fails
-    /// closed to `dedicated` (see `de_mode_floor`).
+    /// stricter, never looser. `auto` = no floor. Production admission rejects
+    /// unknown values; tolerant direct loads fail closed to `dedicated` (see
+    /// `de_mode_floor`).
     #[serde(deserialize_with = "de_mode_floor")]
     pub strictest_allowed_mode: PlacementModePref,
     pub pack_strategy: PackStrategy,

@@ -289,12 +289,18 @@ SHALL never merge when configured to stop at ready.
 - **WHEN** the same pull request becomes ready and `merge_mode` is `thegn`
 - **THEN** thegn merges it with the configured method
 
-#### Scenario: An unknown merge mode never merges
+#### Scenario: Production admission refuses an unknown merge mode
 
-- **WHEN** `merge_mode` holds a value thegn does not recognise (for example
-  `"readyy"`)
-- **THEN** thegn warns and treats it as `ready`, so it makes no merge write to
-  the forge
+- **WHEN** admitted config sets `merge_mode` to a value thegn does not recognise
+  (for example `"readyy"`)
+- **THEN** config admission refuses the value before PR queue behavior runs
+
+#### Scenario: A tolerant load never enables a merge for an unknown mode
+
+- **WHEN** a tolerant deserialization sets `merge_mode` to a value thegn does
+  not recognise (for example `"readyy"`)
+- **THEN** it warns and treats the value as `ready`, so it makes no merge write
+  to the forge
 
 #### Scenario: A draft is never merged
 

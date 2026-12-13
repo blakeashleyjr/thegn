@@ -1584,10 +1584,14 @@ fn sandbox_profile_env_halt_marks_a_sealed_provider_refusal_as_sealed_home() {
 
 #[test]
 fn env_halt_reason_halts_a_failed_provider_env_under_failover_auto() {
-    // THE-3352: `failover = "auto"` is documented to halt like `halt` (THE-418),
-    // but `FailoverMode::blocks()` reported it non-blocking, so a RESOLVED
-    // provider env whose bring-up is known to fail (token unset) got no halt.
-    with_temp_state("halt-auto-provider", || {
+    // THE-3352: production config admission refuses invalid enum strings, while
+    // tolerant loads retain the fail-closed fallback. A resolved provider with
+    // a recent connect failure must halt through the shell launch path under auto.
+    {
+        let _state = crate::testenv::IsolatedState::with_env_unset(
+            &[],
+            &["TG_TEST_M0A_TOKEN"],
+        );
         let cfg: Config = toml::from_str(
             "[sandbox]\nprofile = \"standard\"\nnetwork = \"nat\"\n[env.m0a]\nplacement = \"provider\"\nfailover = \"auto\"\n[env.m0a.provider]\nprovider = \"machine0\"\napi_key_env = \"TG_TEST_M0A_TOKEN\"\n",
         )
@@ -1600,9 +1604,6 @@ fn env_halt_reason_halts_a_failed_provider_env_under_failover_auto() {
         db.put_worktree("app/m0a", "/x/app", &wt, "tg/m0a", None, None)
             .unwrap();
         db.set_worktree_env(&wt, "m0a").unwrap();
-        // SAFETY: guarded by ENV_LOCK inside with_temp_state.
-        unsafe { std::env::remove_var("TG_TEST_M0A_TOKEN") };
-        native_exec_report("machine0", true);
         let halt =
             env_halt_reason(&cfg, &wt).expect("a failed provider env halts under failover = auto");
         assert_eq!(halt.env_name, "m0a");
@@ -1612,18 +1613,59 @@ fn env_halt_reason_halts_a_failed_provider_env_under_failover_auto() {
             "reason names the missing token: {}",
             halt.reason
         );
-        // A connect failure with the token present halts too.
-        // SAFETY: guarded by ENV_LOCK inside with_temp_state.
-        unsafe { std::env::set_var("TG_TEST_M0A_TOKEN", "present") };
+    }
+
+    {
+        let _state = crate::testenv::IsolatedState::with_env(&[("TG_TEST_M0A_TOKEN", "present")]);
+        struct RestoreProviderHealth {
+            provider: &'static str,
+            was_healthy: bool,
+        }
+        impl Drop for RestoreProviderHealth {
+            fn drop(&mut self) {
+                native_exec_report(self.provider, self.was_healthy);
+            }
+        }
+        let health = RestoreProviderHealth {
+            provider: "machine0",
+            was_healthy: native_exec_healthy("machine0"),
+        };
+        let cfg: Config = toml::from_str(
+            "[sandbox]\nprofile = \"standard\"\nnetwork = \"nat\"\n[env.m0a]\nplacement = \"provider\"\nfailover = \"auto\"\n[env.m0a.provider]\nprovider = \"machine0\"\napi_key_env = \"TG_TEST_M0A_TOKEN\"\n",
+        )
+        .unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let wt = worktree.path().to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open().unwrap();
+        db.put_worktree("app/m0a", "/x/app", &wt, "tg/m0a", None, None)
+            .unwrap();
+        db.set_worktree_env(&wt, "m0a").unwrap();
         native_exec_report("machine0", false);
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel::<crate::pane::PaneEvent>(8);
+        let mut panes = crate::panes::Panes::new(pane_tx);
+        let error = crate::run::spawn_worktree_shell_pane(
+            &mut panes,
+            &cfg,
+            Some(worktree.path()),
+            crate::compositor::Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .expect_err("resolved provider connection failure halts shell launch under auto");
+        let halt = error
+            .downcast_ref::<SandboxHalt>()
+            .expect("launch returns the typed sandbox halt");
+        assert!(!halt.ask, "auto has no host choice: {halt:?}");
         assert!(
-            env_halt_reason(&cfg, &wt).is_some(),
-            "an unhealthy provider halts under failover = auto"
+            halt.reason.contains("recent connection failure"),
+            "the halt reports the provider connection failure: {}",
+            halt.reason
         );
-        native_exec_report("machine0", true);
-        // SAFETY: guarded by ENV_LOCK inside with_temp_state.
-        unsafe { std::env::remove_var("TG_TEST_M0A_TOKEN") };
-    });
+        drop(health);
+    }
 }
 
 #[test]

@@ -42,8 +42,8 @@ pub struct ZoneConfig {
     pub budget: Option<ZoneBudget>,
     /// Placement-mode floor for member worktrees: a member's requested mode
     /// may only be equal-or-stricter (auto < packed < dedicated). The
-    /// placement analog of `sandbox_floor`. An unknown value fails closed to
-    /// `dedicated`.
+    /// placement analog of `sandbox_floor`. Production admission rejects
+    /// unknown values; tolerant direct loads fail closed to `dedicated`.
     #[serde(
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::config_placement::de_mode_floor_opt"

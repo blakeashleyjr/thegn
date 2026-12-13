@@ -14,16 +14,16 @@ use thegn_core::store::WorkspaceStore;
 
 use crate::agent::{SandboxHalt, force_host_requested, native_exec_healthy};
 
-/// Cheap, **loop-safe** (no network/subprocess) check made right before a
-/// worktree pane spawns: should this worktree HALT with a warning instead of
+/// Cheap, **loop-safe** (no network, subprocess, or secret backend I/O) check
+/// made right before a worktree pane spawns: should this worktree HALT with a warning instead of
 /// opening a (host-degraded) pane? Returns `Some` for unreadable worktree
 /// isolation, or for a NON-LOCAL env (every failover mode blocks — `auto`
 /// halts like `halt`, THE-418) whose bring-up is already known to be
-/// impossible — its API token is unset, or its native exec is in the
+/// impossible — its API token is known to be unset, or its native exec is in the
 /// post-failure cooldown (the live signal a recent connect/auth attempt failed,
 /// e.g. the sprites 401). `None` (proceed normally) for local envs, when the
-/// worktree was pinned to the host, or when there's no cheap
-/// evidence of failure yet — in which case a later bring-up failure is caught in
+/// worktree was pinned to the host, or when there's no cheap evidence of failure
+/// yet — in which case a later bring-up failure is caught in
 /// `prepare_sandbox_env` / the native relay, which flip the health flag so the
 /// next spawn halts here. An unreadable selection always halts rather than
 /// resolving a default environment.
@@ -153,12 +153,16 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
     let placement = environment.placement.label();
     if let thegn_core::placement::Placement::Provider(_) = &environment.placement {
         let pc = &cfg.env.get(&environment.name)?.provider;
-        // Token check: explicit `api_key_env`, else the provider's built-in default
-        // (machine0 ⇒ MACHINE0_API_KEY). Resolve it exactly as the provider does
-        // (`secret::resolve` — keyring:/file:/env:/bare env var), NOT a raw
-        // `std::env::var` (which would read a `file:` ref as a bogus env-var name).
+        // Token check: explicit `api_key_env`, else the provider's built-in
+        // default (machine0 ⇒ MACHINE0_API_KEY). `effective_token_env` preserves
+        // the SecretRef scheme; this pre-spawn check must not resolve backends.
         let var = crate::env_ui::effective_token_env(pc);
-        let token_present = crate::secret::resolve(&var).is_some();
+        // Never resolve `file:` or `keyring:` refs on the event loop. Those
+        // backends may block, so only use direct env/literal values and an
+        // already-warm presence memo here. An unknown memo does not make this
+        // pre-spawn check claim the token is missing; the launch path continues
+        // with its existing provider resolution behavior.
+        let token_present = crate::secret::resolve_present_nonblocking(&var);
         let healthy = native_exec_healthy(&pc.provider);
         tracing::debug!(
             target: "thegn::sandbox",
@@ -167,7 +171,7 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
             exec = ?pc.exec,
             "env_halt_reason: evaluating provider env"
         );
-        if !token_present {
+        if token_present == Some(false) {
             tracing::warn!(target: "thegn::sandbox", env = %environment.name, token_var = %var, "HALT: API token not set");
             return Some(SandboxHalt {
                 env_name: environment.name.clone(),

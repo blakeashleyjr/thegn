@@ -33,8 +33,9 @@ config_enum! {
 
 /// Deserialize `[pr_queue] merge_mode`. A typo must not fall back to the enum
 /// default `auto_merge` — that is a forge WRITE the operator may have meant to
-/// forbid (`"readyy"`). An unknown value warns and fails closed to `ready`, the
-/// mode that never merges.
+/// forbid (`"readyy"`). Production admission rejects unknown values before
+/// Serde; a tolerant direct load warns and fails closed to `ready`, the mode
+/// that never merges.
 fn de_merge_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PrMergeMode, D::Error> {
     let s = String::deserialize(d)?;
     Ok(PrMergeMode::from_str_validated(&s).unwrap_or_else(|e| {
@@ -45,7 +46,7 @@ fn de_merge_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PrMergeMode, 
     }))
 }
 
-/// The `Option` form of [`de_merge_mode`] for the repo overlay: only invoked
+/// The `Option` form of `de_merge_mode` for the repo overlay: only invoked
 /// when the key is present (absence ⇒ `None` via `#[serde(default)]`).
 fn de_merge_mode_opt<'de, D: serde::Deserializer<'de>>(
     d: D,
@@ -142,8 +143,9 @@ pub struct PrQueueConfig {
     /// Never let the agent write to a pull request you did not author. Watching
     /// and displaying someone else's PR is still fine.
     pub own_prs_only: bool,
-    /// What to do with a PR that is finally green. An unknown value fails
-    /// closed to `ready` (never merge) — see `de_merge_mode`.
+    /// What to do with a PR that is finally green. Production admission rejects
+    /// unknown values; tolerant direct loads fail closed to `ready` (never
+    /// merge), through `de_merge_mode`.
     #[serde(deserialize_with = "de_merge_mode")]
     pub merge_mode: PrMergeMode,
     /// Merge strategy requested of the forge.

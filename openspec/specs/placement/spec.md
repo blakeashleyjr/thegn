@@ -346,18 +346,24 @@ still flows through the zone floor and mode clamp.
 - **THEN** the effective strategy is spread, with the preset supplying the
   remaining preferences (packed mode, queue on exhaustion)
 
-### Requirement: An unreadable mode floor fails closed
+### Requirement: Unknown mode floors are refused or fail closed
 
-thegn SHALL treat a placement-mode constraint floor (`[placement]
-strictest_allowed_mode`, `[zone.<name>] placement_floor`) whose value it does
-not recognise as `dedicated`, the strictest class, and warn. It MUST NOT fall
-back to `auto`, which means "no floor".
+thegn SHALL reject an unknown placement-mode constraint floor
+(`[placement] strictest_allowed_mode`, `[zone.<name>] placement_floor`) at
+configuration admission, before normal deserialization. Tolerant internal loads
+that bypass admission SHALL warn and map the unknown value to `dedicated`, the
+strictest class. They MUST NOT map it to `auto`, which means "no floor".
 
-#### Scenario: A typo in the floor keeps envs off shared hosts
+#### Scenario: Production admission refuses a typo in the floor
 
-- **WHEN** config sets `strictest_allowed_mode = "dedicate"`
-- **THEN** a warning names the unknown value and every placement request is
-  clamped to `dedicated`, so no env is packed onto a shared host
+- **WHEN** admitted config sets `strictest_allowed_mode = "dedicate"`
+- **THEN** config admission refuses the value before placement can run
+
+#### Scenario: A tolerant load fails closed on an unknown floor
+
+- **WHEN** a tolerant deserialization sets `strictest_allowed_mode = "dedicate"`
+- **THEN** it warns and maps the floor to `dedicated`, so a packed request is
+  clamped to the strictest class
 
 ### Requirement: An ssh host with systemd lingering off is flagged once
 
