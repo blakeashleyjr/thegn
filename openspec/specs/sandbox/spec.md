@@ -1052,7 +1052,11 @@ or locally dirty checkout SHALL be retained in a scratch ref and reported
 without moving the lane branch. `thegn env down` SHALL use the same pull gates,
 retain the remote directory when the pull cannot safely advance the local
 branch, and otherwise remove the remote directory and clear its recorded
-location so a later `env up` can seed it again.
+location so a later `env up` can seed it again. SSH pull results, including
+staging failures, SHALL be appended to the Git audit JSONL file as `pull`
+events; eligible lane push attempts SHALL also be appended as `push-lane`
+events with their result, including failures, following the existing Git audit
+contract.
 
 #### Scenario: Pull commits from an SSH worktree
 

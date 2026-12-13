@@ -1012,10 +1012,18 @@ pub(crate) fn pull_back_ssh(
     let wt = Path::new(worktree);
     // `symbolic-ref -q` exits 1 on a detached HEAD: that is "not on a
     // branch", not a git failure (same as the provider path).
-    let branch = git_read(wt, &["symbolic-ref", "--short", "-q", "HEAD"])
-        .ok()
-        .filter(|b| !b.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("{worktree} is not on a branch; nothing to pull into"))?;
+    let branch =
+        match thegn_core::util::git_out_result(wt, &["symbolic-ref", "--short", "-q", "HEAD"]) {
+            Ok(branch) if !branch.is_empty() => branch,
+            Ok(_) | Err(thegn_core::git_run::GitOutcome::Exit { code: Some(1), .. }) => {
+                anyhow::bail!("{worktree} is not on a branch; nothing to pull into")
+            }
+            Err(error) => {
+                return Err(
+                    anyhow::Error::new(error).context("read the local branch for SSH pull-back")
+                );
+            }
+        };
     let default_branch = thegn_core::worktree::default_branch_checked(wt);
     let merge_target = crate::integrate::main_checkout(wt)
         .map(|root| cfg.repo_merge_queue(&root).target_branch)
@@ -1034,10 +1042,12 @@ pub(crate) fn pull_back_ssh(
     check_pull_policy(&git, &branch, known_default, &merge_target).map_err(anyhow::Error::msg)?;
     let local_tip = branch_tip(wt, &branch)?;
     let transport = crate::ssh_seed::SshSeed::new(ssh.clone());
-    let dir = stage_dir_with(&transport)?;
-    let out_path = syncstate::staged_artifact_path(&dir, "pull.bundle");
-    let script = syncstate::pull_back_script(workdir, &local_tip, &out_path);
+    let mut staged_dir = None;
     let result = (|| {
+        let dir = stage_dir_with(&transport)?;
+        staged_dir = Some(dir.clone());
+        let out_path = syncstate::staged_artifact_path(&dir, "pull.bundle");
+        let script = syncstate::pull_back_script(workdir, &local_tip, &out_path);
         let (code, output) = transport
             .sh(&script)
             .context("bundle the SSH worktree commits")?;
@@ -1078,7 +1088,9 @@ pub(crate) fn pull_back_ssh(
             }
         }
     })();
-    remove_stage_dir_with(&transport, &dir);
+    if let Some(dir) = staged_dir.as_deref() {
+        remove_stage_dir_with(&transport, dir);
+    }
     record_pull_audit(worktree, &branch, &local_tip, &result);
     let (outcome, dirty) = result?;
     let push = match (
@@ -1751,9 +1763,9 @@ mod tests {
         pull_ref_for, push_decision, seed_cap_message, seed_from_bundle_with, should_pull_on_exit,
         try_begin_pull,
     };
+    use crate::testenv::IsolatedState;
     use std::path::Path;
     use thegn_core::config::{SandboxGitConfig, SandboxGitMode};
-    use thegn_core::testenv::IsolatedState;
 
     const A: &str = "1111111111111111111111111111111111111111";
 
@@ -2077,6 +2089,7 @@ mod tests {
     struct FailingUploadTransport {
         scripts: std::cell::RefCell<Vec<String>>,
         writes: std::cell::RefCell<Vec<String>>,
+        fail_at: usize,
     }
 
     impl SeedTransport for FailingUploadTransport {
@@ -2086,8 +2099,12 @@ mod tests {
         }
 
         fn write(&self, path: &str, _bytes: &[u8]) -> anyhow::Result<()> {
-            self.writes.borrow_mut().push(path.to_string());
-            anyhow::bail!("upload interrupted")
+            let mut writes = self.writes.borrow_mut();
+            writes.push(path.to_string());
+            if writes.len() == self.fail_at {
+                anyhow::bail!("upload interrupted at {}", writes.len())
+            }
+            Ok(())
         }
 
         fn label(&self) -> String {
@@ -2096,35 +2113,61 @@ mod tests {
     }
 
     #[test]
-    fn seed_upload_failure_removes_the_staging_dir() {
+    fn shallow_seed_upload_failure_removes_the_staging_dir() {
         let _state = IsolatedState::new();
-        let root = tempfile::tempdir().unwrap();
-        let worktree = root.path().join("worktree");
-        std::fs::create_dir_all(&worktree).unwrap();
-        git(&worktree, &["init", "-q", "-b", "lane"]);
-        git(&worktree, &["config", "user.name", "Seed Test"]);
-        git(&worktree, &["config", "user.email", "seed@example.invalid"]);
-        std::fs::write(worktree.join("seed.txt"), "seed\n").unwrap();
-        git(&worktree, &["add", "seed.txt"]);
-        git(&worktree, &["commit", "-q", "-m", "seed"]);
+        for fail_at in [1, 2] {
+            let root = tempfile::tempdir().unwrap();
+            let origin = root.path().join("origin");
+            std::fs::create_dir_all(&origin).unwrap();
+            git(&origin, &["init", "-q", "-b", "lane"]);
+            git(&origin, &["config", "user.name", "Seed Test"]);
+            git(&origin, &["config", "user.email", "seed@example.invalid"]);
+            for content in ["first\n", "second\n"] {
+                std::fs::write(origin.join("seed.txt"), content).unwrap();
+                git(&origin, &["add", "seed.txt"]);
+                git(&origin, &["commit", "-q", "-m", content.trim()]);
+            }
+            let shallow = root.path().join("shallow");
+            let mut clone = thegn_core::util::git_cmd(&origin);
+            clone.args([
+                "clone",
+                "--depth",
+                "1",
+                "--branch",
+                "lane",
+                &format!("file://{}", origin.display()),
+                shallow.to_str().unwrap(),
+            ]);
+            run(&mut clone);
 
-        let transport = FailingUploadTransport::default();
-        let error =
-            seed_from_bundle_with(&transport, worktree.to_str().unwrap(), "/workspace", "lane")
-                .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("upload interrupted"),
-            "{error:#}"
-        );
-        let writes = transport.writes.borrow();
-        let staged = Path::new(writes.first().expect("an upload was attempted"));
-        let dir = staged.parent().unwrap().to_str().unwrap();
-        let cleanup = format!("rm -rf -- {}", thegn_core::util::sh_quote(dir));
-        assert!(
-            transport.scripts.borrow().iter().any(|s| s == &cleanup),
-            "the staging dir {dir} is removed after a failed upload: {:?}",
-            transport.scripts.borrow()
-        );
+            let transport = FailingUploadTransport {
+                fail_at,
+                ..FailingUploadTransport::default()
+            };
+            let error =
+                seed_from_bundle_with(&transport, shallow.to_str().unwrap(), "/workspace", "lane")
+                    .unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("upload interrupted"), "{message}");
+            assert_eq!(transport.writes.borrow().len(), fail_at);
+            assert!(transport.writes.borrow()[0].ends_with("/seed.pack"));
+            if fail_at == 2 {
+                assert!(transport.writes.borrow()[1].ends_with("/seed.shallow"));
+            }
+            let staged = Path::new(&transport.writes.borrow()[0]).to_path_buf();
+            let dir = staged.parent().unwrap().to_str().unwrap();
+            let cleanup = format!("rm -rf -- {}", thegn_core::util::sh_quote(dir));
+            assert_eq!(transport.scripts.borrow().len(), 2);
+            assert_eq!(transport.scripts.borrow()[1], cleanup);
+            assert!(
+                !transport
+                    .scripts
+                    .borrow()
+                    .iter()
+                    .any(|script| script.contains("TG-SEED-OK")),
+                "seed script must not run after upload failure"
+            );
+        }
     }
 
     #[test]
@@ -2296,7 +2339,7 @@ mod tests {
     fn ssh_pull_back_fast_forwards_a_remote_commit() {
         let root = tempfile::tempdir().unwrap();
         let path = fake_ssh(root.path());
-        let _state = IsolatedState::with_env(&[("PATH", &path)]);
+        let _state = IsolatedState::with_env_unset(&[("PATH", &path)], &["XDG_RUNTIME_DIR"]);
         let (local, remote) = ssh_pull_repos(root.path());
         git(&remote, &["config", "user.name", "SSH Pull Test"]);
         git(
@@ -2328,7 +2371,7 @@ mod tests {
     fn ssh_pull_back_records_a_pull_audit_event() {
         let root = tempfile::tempdir().unwrap();
         let path = fake_ssh(root.path());
-        let state = IsolatedState::with_env(&[("PATH", &path)]);
+        let state = IsolatedState::with_env_unset(&[("PATH", &path)], &["XDG_RUNTIME_DIR"]);
         let (local, remote) = ssh_pull_repos(root.path());
         let local_tip = git(&local, &["rev-parse", "HEAD"]);
         git(&remote, &["config", "user.name", "SSH Pull Test"]);
@@ -2351,7 +2394,14 @@ mod tests {
 
         let audit = state.state_home().join("thegn/provider/git-audit.jsonl");
         let text = std::fs::read_to_string(&audit).expect("the SSH pull is audited");
-        let value: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        let values: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let value = values
+            .iter()
+            .find(|value| value["action"] == "pull")
+            .unwrap();
         assert_eq!(value["action"], "pull");
         assert_eq!(value["branch"], "lane");
         assert_eq!(value["from"], local_tip);
@@ -2361,10 +2411,112 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn ssh_pull_back_records_staging_failure() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ssh = bin.join("ssh");
+        std::fs::write(&ssh, "#!/bin/sh\nexit 23\n").unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let state = IsolatedState::with_env_unset(&[("PATH", &path)], &["XDG_RUNTIME_DIR"]);
+        let (local, remote) = ssh_pull_repos(root.path());
+        let error = pull_back_ssh(
+            &thegn_core::config::Config::default(),
+            local.to_str().unwrap(),
+            "ssh-test",
+            &thegn_core::remote::SshTarget::plain("127.0.0.1".into(), 22, false),
+            remote.to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("ssh"), "{error:#}");
+
+        let audit = state.state_home().join("thegn/provider/git-audit.jsonl");
+        let text = std::fs::read_to_string(audit).expect("staging failure is audited");
+        let events: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let event = events
+            .iter()
+            .find(|event| event["action"] == "pull")
+            .unwrap();
+        assert_eq!(event["outcome"], "error");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ssh_push_lane_records_the_pushed_ref_and_audit_event() {
+        let root = tempfile::tempdir().unwrap();
+        let path = fake_ssh(root.path());
+        let state = IsolatedState::with_env_unset(&[("PATH", &path)], &["XDG_RUNTIME_DIR"]);
+        let (local, remote) = ssh_pull_repos(root.path());
+        git(&local, &["branch", "-m", "tg/lane"]);
+        git(&remote, &["branch", "-m", "tg/lane"]);
+        let origin = root.path().join("origin.git");
+        let mut init_bare = thegn_core::util::git_cmd(root.path());
+        init_bare.args(["init", "--bare", "-q", origin.to_str().unwrap()]);
+        run(&mut init_bare);
+        git(
+            &local,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&local, &["push", "-q", "origin", "tg/lane"]);
+        git(&remote, &["config", "user.name", "SSH Pull Test"]);
+        git(
+            &remote,
+            &["config", "user.email", "ssh-pull@example.invalid"],
+        );
+        std::fs::write(remote.join("remote.txt"), "remote commit\n").unwrap();
+        git(&remote, &["add", "remote.txt"]);
+        git(&remote, &["commit", "-q", "-m", "remote commit"]);
+        let remote_head = git(&remote, &["rev-parse", "HEAD"]);
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.sandbox.git = SandboxGitConfig {
+            mode: SandboxGitMode::PushLane,
+            push_refs: vec!["refs/heads/tg/*".into()],
+            ..SandboxGitConfig::default()
+        };
+        let (report, _) = pull_back_ssh(
+            &cfg,
+            local.to_str().unwrap(),
+            "ssh-test",
+            &thegn_core::remote::SshTarget::plain("127.0.0.1".into(), 22, false),
+            remote.to_str().unwrap(),
+        )
+        .expect("SSH worktree pull and lane push succeed");
+        assert_eq!(report.push.as_deref(), Some("pushed tg/lane to origin"));
+        assert_eq!(
+            git(&origin, &["rev-parse", "refs/heads/tg/lane"]),
+            remote_head
+        );
+
+        let audit = state.state_home().join("thegn/provider/git-audit.jsonl");
+        let text = std::fs::read_to_string(audit).expect("push-lane event is audited");
+        let events: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let event = events
+            .iter()
+            .find(|event| event["action"] == "push-lane")
+            .unwrap();
+        assert_eq!(event["branch"], "tg/lane");
+        assert_eq!(event["outcome"], "ok");
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn ssh_pull_back_on_a_detached_head_says_not_on_a_branch() {
         let root = tempfile::tempdir().unwrap();
         let path = fake_ssh(root.path());
-        let _state = IsolatedState::with_env(&[("PATH", &path)]);
+        let _state = IsolatedState::with_env_unset(&[("PATH", &path)], &["XDG_RUNTIME_DIR"]);
         let (local, remote) = ssh_pull_repos(root.path());
         git(&local, &["checkout", "-q", "--detach"]);
         let error = pull_back_ssh(
@@ -2379,6 +2531,23 @@ mod tests {
             format!("{error:#}").contains("is not on a branch; nothing to pull into"),
             "{error:#}"
         );
+
+        let not_a_repo = root.path().join("not-a-repository");
+        std::fs::create_dir(&not_a_repo).unwrap();
+        let error = pull_back_ssh(
+            &thegn_core::config::Config::default(),
+            not_a_repo.to_str().unwrap(),
+            "ssh-test",
+            &thegn_core::remote::SshTarget::plain("127.0.0.1".into(), 22, false),
+            remote.to_str().unwrap(),
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("read the local branch for SSH pull-back"),
+            "{message}"
+        );
+        assert!(message.contains("not a git repository"), "{message}");
     }
 
     #[test]
@@ -2386,7 +2555,7 @@ mod tests {
     fn ssh_pull_back_keeps_a_diverged_remote_head_out_of_the_branch() {
         let root = tempfile::tempdir().unwrap();
         let path = fake_ssh(root.path());
-        let _state = IsolatedState::with_env(&[("PATH", &path)]);
+        let _state = IsolatedState::with_env_unset(&[("PATH", &path)], &["XDG_RUNTIME_DIR"]);
         let (local, remote) = ssh_pull_repos(root.path());
         for repo in [&local, &remote] {
             git(repo, &["config", "user.name", "SSH Pull Test"]);
@@ -2418,7 +2587,7 @@ mod tests {
     fn ssh_worktree_removal_reports_removed_and_absent_directories() {
         let root = tempfile::tempdir().unwrap();
         let path = fake_ssh(root.path());
-        let _state = IsolatedState::with_env(&[("PATH", &path)]);
+        let _state = IsolatedState::with_env_unset(&[("PATH", &path)], &["XDG_RUNTIME_DIR"]);
         let remote = root.path().join("remote");
         std::fs::create_dir_all(&remote).unwrap();
         std::fs::write(remote.join("work.txt"), "preserve until pull\n").unwrap();
