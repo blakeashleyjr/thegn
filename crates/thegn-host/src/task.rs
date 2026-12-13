@@ -1537,12 +1537,14 @@ pub fn discover_tests(
                 )),
             };
         }
+        let nodes = parse_scan_output(&out.text);
+        let error = scan_failure(&out, nodes.is_empty());
         return DiscoveryOutcome {
             worktree: wt,
             generation,
             task,
-            nodes: parse_scan_output(&out.text),
-            error: None,
+            nodes,
+            error,
         };
     }
 
@@ -1611,6 +1613,26 @@ pub fn discover_tests(
             error: Some(out.text.trim().chars().take(200).collect()),
         }
     }
+}
+
+/// The discovery error for a remote rg/grep source scan that found nothing.
+/// Exit 0 (matches) and 1 (no matches) are both clean for rg and grep; no exit
+/// code (the scan never spawned, or was signalled) or 2+ (a real error, such
+/// as a missing tool on the remote) is a failure the panel must show instead of
+/// an empty tree. A scan that still produced nodes keeps them.
+fn scan_failure(out: &CapOutput, no_nodes: bool) -> Option<String> {
+    let clean = matches!(out.exit_code, Some(0 | 1));
+    (!clean && no_nodes).then(|| {
+        let detail: String = out.text.trim().chars().take(200).collect();
+        if detail.is_empty() {
+            match out.exit_code {
+                Some(code) => format!("test source scan failed (exit {code})"),
+                None => "test source scan did not complete".to_string(),
+            }
+        } else {
+            detail
+        }
+    })
 }
 
 /// Parse `cargo metadata --no-deps` JSON into one placeholder node per testable
@@ -3682,10 +3704,21 @@ fn discover_justfile(worktree: &Path) -> Vec<Task> {
         };
         let mut tasks = Vec::new();
         for line in text.lines() {
-            let trimmed = line.trim();
+            // Recipe headers start in column 0; indented lines are recipe
+            // bodies (`    echo "a: b"` is not a recipe named `echo`).
+            if line.starts_with([' ', '\t']) {
+                continue;
+            }
+            // `@name:` is a quiet recipe, still a recipe.
+            let trimmed = line.trim().trim_start_matches('@');
             // Recipe header: starts with an identifier immediately followed by ':' or ' '
-            // (not indented, not a comment, not a setting).
-            if trimmed.starts_with('#') || trimmed.starts_with('@') || !trimmed.contains(':') {
+            // (not a comment, not an attribute, not an assignment, alias,
+            // export or setting, all of which use `:=`).
+            if trimmed.starts_with('#')
+                || trimmed.starts_with('[')
+                || trimmed.contains(":=")
+                || !trimmed.contains(':')
+            {
                 continue;
             }
             let recipe = trimmed.split([':', ' ', '(']).next().unwrap_or("");
@@ -3759,47 +3792,23 @@ fn discover_package_json(worktree: &Path) -> Vec<Task> {
     let Ok(text) = std::fs::read_to_string(worktree.join("package.json")) else {
         return Vec::new();
     };
-    // Minimal JSON parser: find "scripts": { "name": "cmd", ... }
-    let Some(scripts_start) = text.find("\"scripts\"") else {
+    // A real JSON parse: the top-level "scripts" object only (not a "scripts"
+    // string elsewhere), with escaped quotes and braces inside commands intact.
+    // serde_json's `preserve_order` keeps the manifest's script order.
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) else {
         return Vec::new();
     };
-    let after_scripts = &text[scripts_start..];
-    let Some(brace_open) = after_scripts.find('{') else {
+    let Some(scripts) = root.get("scripts").and_then(|s| s.as_object()) else {
         return Vec::new();
     };
-    let inner = &after_scripts[brace_open + 1..];
-    let Some(brace_close) = inner.find('}') else {
-        return Vec::new();
-    };
-    let scripts_block = &inner[..brace_close];
-
     let mut tasks = Vec::new();
-    // Each entry looks like: "name": "command"
-    let mut rest = scripts_block;
-    while let Some(q1) = rest.find('"') {
-        rest = &rest[q1 + 1..];
-        let Some(q2) = rest.find('"') else { break };
-        let name = &rest[..q2];
-        rest = &rest[q2 + 1..];
-        let Some(colon) = rest.find(':') else { break };
-        rest = &rest[colon + 1..];
-        let rest_trim = rest.trim_start();
-        if !rest_trim.starts_with('"') {
-            continue;
-        }
-        rest = &rest_trim[1..];
-        let Some(q3) = rest.find('"') else { break };
-        let cmd_value = &rest[..q3];
-        rest = &rest[q3 + 1..];
-
-        if name.is_empty() || name.starts_with('_') {
+    for (name, command) in scripts {
+        if !command.is_string() || name.is_empty() || name.starts_with('_') {
             continue;
         }
         let cmd = format!("npm run {name}");
         let kind = infer_kind(name);
-        tasks.push(make_task(name.to_string(), cmd, kind));
-        // best-effort: drain: bounded read of auxiliary output; failure loses the buffer, not the outcome
-        let _ = cmd_value; // available if we need it later
+        tasks.push(make_task(name.clone(), cmd, kind));
     }
     tasks
 }
@@ -3852,16 +3861,15 @@ fn discover_go_mod(worktree: &Path) -> Vec<Task> {
 }
 
 fn discover_pyproject(worktree: &Path) -> Vec<Task> {
-    let text = std::fs::read_to_string(worktree.join("pyproject.toml"))
-        .or_else(|_| std::fs::read_to_string(worktree.join("tox.ini")))
-        .unwrap_or_default();
-    if text.is_empty() {
+    let pyproject = std::fs::read_to_string(worktree.join("pyproject.toml")).unwrap_or_default();
+    let tox_ini = std::fs::read_to_string(worktree.join("tox.ini")).unwrap_or_default();
+    if pyproject.is_empty() && tox_ini.is_empty() {
         return Vec::new();
     }
     let mut tasks = Vec::new();
     // taskipy tasks: [tool.taskipy.tasks] or just [tasks]
     let mut in_taskipy = false;
-    for line in text.lines() {
+    for line in pyproject.lines() {
         let trimmed = line.trim();
         if trimmed == "[tool.taskipy.tasks]" || trimmed == "[tasks]" {
             in_taskipy = true;
@@ -3879,11 +3887,13 @@ fn discover_pyproject(worktree: &Path) -> Vec<Task> {
             }
         }
     }
-    // tox envs: [testenv:name]
-    for line in text.lines() {
+    // tox envs: [testenv:name], from tox.ini and from pyproject's
+    // `legacy_tox_ini` (both may exist; one does not hide the other).
+    let mut tox_envs = HashSet::new();
+    for line in pyproject.lines().chain(tox_ini.lines()) {
         if let Some(rest) = line.strip_prefix("[testenv:") {
             let env_name = rest.trim_end_matches(']');
-            if !env_name.is_empty() {
+            if !env_name.is_empty() && tox_envs.insert(env_name.to_string()) {
                 tasks.push(make_task(
                     format!("tox:{env_name}"),
                     format!("tox -e {env_name}"),
@@ -4110,14 +4120,16 @@ fn parse_pytest_line(line: &str, source: &str) -> Option<ExtractedDiag> {
         });
     }
     // "ERROR tests/test_foo.py::TestClass::test_name"
+    // "ERROR tests/test_foo.py - ModuleNotFoundError: ..." (collection error)
     if let Some(rest) = line.strip_prefix("ERROR ") {
-        let file = rest.split("::").next().unwrap_or(rest).trim();
+        let (path_part, msg) = rest.split_once(" - ").unwrap_or((rest, "test error"));
+        let file = path_part.split("::").next().unwrap_or(path_part).trim();
         return Some(ExtractedDiag {
             file: file.to_string(),
             line: 1,
             col: None,
             severity: DiagSeverity::Error,
-            message: "test error".to_string(),
+            message: msg.to_string(),
             source: source.to_string(),
             code: None,
         });
@@ -4166,6 +4178,106 @@ mod discovery_tests {
             "hidden recipes excluded: {names:?}"
         );
         let _ = std::fs::remove_dir_all(dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn discover_justfile_ignores_bodies_and_assignments() {
+        let dir = temp_dir2("just-bodies");
+        std::fs::write(
+            dir.join("justfile"),
+            "set shell := [\"bash\", \"-c\"]\n\
+             alias t := test\n\
+             export FOO := \"x\"\n\
+             target_dir := \"target\"\n\
+             [group('dev')]\n\
+             build:\n    echo \"step: one\"\n    curl http://build-host-1:8080/x\n\n\
+             @quiet arg=\"a\":\n    echo quiet\n\n\
+             test *args:\n\tcargo test {{args}}\n",
+        )
+        .unwrap();
+        let names: Vec<String> = discover_justfile(&dir)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, ["build", "quiet", "test"], "{names:?}");
+        let _ = std::fs::remove_dir_all(dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn discover_package_json_escaped_quotes_and_braces() {
+        let dir = temp_dir2("npm-escaped");
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"files":["scripts"],"config":{"a":"b"},"scripts":{"lint":"eslint \"src/**\"","env":"echo ${HOME}","test":"jest","weird":1}}"#,
+        )
+        .unwrap();
+        let names: Vec<String> = discover_package_json(&dir)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, ["lint", "env", "test"], "{names:?}");
+        let _ = std::fs::remove_dir_all(dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn discover_pyproject_reads_tox_ini_alongside_pyproject() {
+        let dir = temp_dir2("py-tox");
+        std::fs::write(
+            dir.join("pyproject.toml"),
+            "[project]\nname = \"demo\"\n\n[tool.taskipy.tasks]\nfmt = \"black .\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tox.ini"),
+            "[tox]\nenvlist = py311\n\n[testenv:lint]\ncommands = ruff .\n",
+        )
+        .unwrap();
+        let names: Vec<String> = discover_pyproject(&dir)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, ["fmt", "tox:lint"], "{names:?}");
+        let _ = std::fs::remove_dir_all(dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn extract_diagnostics_pytest_collection_error_file() {
+        let output = "ERROR tests/test_baz.py - ModuleNotFoundError: No module named 'x'\n";
+        let diags = extract_diagnostics(output, "pytest");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].file, "tests/test_baz.py");
+        assert_eq!(diags[0].message, "ModuleNotFoundError: No module named 'x'");
+    }
+
+    fn scan_out(exit_code: Option<i32>, text: &str) -> CapOutput {
+        CapOutput {
+            exit_code,
+            truncated: false,
+            timed_out: false,
+            stopped: false,
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn remote_scan_failure_is_reported() {
+        // Clean: matches, or rg/grep's "no matches" exit 1.
+        assert_eq!(scan_failure(&scan_out(Some(0), ""), true), None);
+        assert_eq!(scan_failure(&scan_out(Some(1), ""), true), None);
+        // A spawn failure or a missing remote tool is not an empty tree.
+        assert_eq!(
+            scan_failure(&scan_out(None, "failed to spawn task: No such file"), true).as_deref(),
+            Some("failed to spawn task: No such file")
+        );
+        assert_eq!(
+            scan_failure(&scan_out(Some(127), ""), true).as_deref(),
+            Some("test source scan failed (exit 127)")
+        );
+        // Partial errors that still found tests keep the tests.
+        assert_eq!(
+            scan_failure(&scan_out(Some(2), "a.go:1:func TestA"), false),
+            None
+        );
     }
 
     #[test]
