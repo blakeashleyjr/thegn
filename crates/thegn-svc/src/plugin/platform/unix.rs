@@ -286,30 +286,6 @@ pub(crate) fn global_proc_scans_for_test() -> usize {
     GLOBAL_PROC_SCANS.with(std::cell::Cell::get)
 }
 
-/// SIGKILL every live descendant of the still-unreaped direct child `pid`,
-/// leaving `pid` itself for the caller to kill and reap. The leader is
-/// SIGSTOPped first so it cannot fork past the snapshot, and the walk runs
-/// twice to catch a descendant that forked mid-walk. For callers that keep the
-/// child in the caller's process group (so a terminal Ctrl-C still reaches
-/// it) and therefore cannot use a group kill. Linux walks `/proc`; other unix
-/// platforms have no cheap descendant walk, so only the leader is stopped.
-pub(crate) fn kill_descendants_of_child(pid: u32) {
-    // SAFETY: plain signal syscall on our own unreaped child (its zombie pins
-    // the pid, so it cannot name an unrelated process).
-    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) } < 0 {
-        let error = io::Error::last_os_error();
-        tracing::debug!(target: "thegn::host", pid, %error, "could not pause child before tree kill");
-    }
-    #[cfg(target_os = "linux")]
-    for _ in 0..2 {
-        let descendants = linux_descendants(pid as libc::pid_t);
-        if descendants.is_empty() {
-            break;
-        }
-        kill_tracked(&descendants);
-    }
-}
-
 /// Merge a fresh descendant snapshot into the run's tracked set, deduplicated
 /// by `(pid, start_time)` and capped at `MAX_TRACKED_DESCENDANTS`. The set
 /// only grows during a run, so the cap warning fires once: on the merge that
@@ -350,8 +326,8 @@ pub(crate) fn kill_tracked(pids: &[(libc::pid_t, u64)]) -> usize {
         let Ok(stat) = proc_read_to_string(Path::new(&stat_path)) else {
             continue;
         };
-        if !proc_stat_ppid_start(&stat)
-            .is_some_and(|(_, current_start)| current_start == start_time)
+        if proc_stat_ppid_start(&stat)
+            .is_none_or(|(_, current_start)| current_start != start_time)
         {
             continue;
         }

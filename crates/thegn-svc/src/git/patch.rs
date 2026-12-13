@@ -570,7 +570,6 @@ mod tests {
     #[test]
     fn removing_text_from_a_mixed_gitlink_commit_preserves_the_gitlink() {
         let r = fixture("patch-mixed-gitlink");
-        let c2 = r.sha_of("c2");
         let nested = TestRepo::new("patch-gitlink-target");
         nested.commit_file("nested.txt", "nested\n", "nested");
         let gitlink = nested.head();
@@ -690,7 +689,7 @@ mod tests {
         assert!(error.to_string().contains("recover the patch with `z`"));
         assert!(matches!(
             CliGit.rebase_status(&r.loc()).unwrap(),
-            super::rebase::RebaseState::Running(_)
+            crate::git::RebaseState::Running(_)
         ));
 
         // Resolve c3's replay by keeping the line removed, then continue.

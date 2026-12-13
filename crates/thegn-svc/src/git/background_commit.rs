@@ -865,7 +865,7 @@ mod unix_tests {
         let cleanup_file = repo.dir.join("escaped-holder-cleanup");
         let exited_file = repo.dir.join("escaped-holder-exited");
         let executable = std::env::current_exe().unwrap();
-        let executable = executable.to_str().unwrap();
+        let executable = executable.to_str().unwrap().to_owned();
         // The fixture calls setsid itself and reports readiness only after the
         // syscall succeeds. Environment variables keep temp paths out of shell
         // syntax, including paths containing apostrophes.
@@ -878,15 +878,15 @@ mod unix_tests {
             ("THEGN_TEST_STDIN_HOLDER_EXE", executable),
             (
                 "THEGN_TEST_STDIN_HOLDER_READY",
-                ready_file.to_str().unwrap(),
+                ready_file.to_str().unwrap().to_owned(),
             ),
             (
                 "THEGN_TEST_STDIN_HOLDER_CLEANUP",
-                cleanup_file.to_str().unwrap(),
+                cleanup_file.to_str().unwrap().to_owned(),
             ),
             (
                 "THEGN_TEST_STDIN_HOLDER_EXITED",
-                exited_file.to_str().unwrap(),
+                exited_file.to_str().unwrap().to_owned(),
             ),
         ];
         let message = vec![b'm'; 512 * 1024];
@@ -894,6 +894,7 @@ mod unix_tests {
         let worker_loc = loc.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
+            let fixture_env = fixture_env.each_ref().map(|(key, value)| (*key, value.as_str()));
             let result = run_with_timeout(
                 &worker_loc,
                 &fixture_env,

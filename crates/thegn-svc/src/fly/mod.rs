@@ -84,7 +84,9 @@ fn note_ledger_io(name: &str, op: &'static str) {
                 started.wait();
                 resume.wait();
             }
-            "record_authorized_complete" => finished.wait(),
+            "record_authorized_complete" => {
+                finished.wait();
+            }
             _ => {}
         }
     }

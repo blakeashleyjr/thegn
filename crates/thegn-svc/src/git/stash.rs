@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn stash_push_success_result_does_not_depend_on_stash_oid_change() {
         let output = "Saved working directory and index state WIP on main: abc1234 base\n";
-        assert!(ensure_stash_push_saved(output).is_ok());
+        assert!(super::ensure_stash_push_saved(output).is_ok());
     }
 
     #[test]

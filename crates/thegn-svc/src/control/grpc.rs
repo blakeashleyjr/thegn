@@ -1257,7 +1257,7 @@ impl Control for GrpcControl {
         } else {
             ""
         };
-        self.authed_target(&req, Verb::RecordSession, &target)?;
+        self.authed_target(&req, Verb::RecordSession, target)?;
         let request = req.into_inner();
         let session = bounded_string(request.session, "session")?;
         let spec = match bounded_string(request.op, "op")?.as_str() {

@@ -1167,11 +1167,11 @@ fn prune_idle_control_dirs(
         if !dir_meta.file_type().is_dir()
             || dir_meta.uid() != uid
             || dir_meta.mode() & 0o777 != 0o700
-            || !dir_meta
+            || dir_meta
                 .modified()
                 .ok()
                 .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age >= min_idle)
+                .is_none_or(|age| age < min_idle)
         {
             continue;
         }
