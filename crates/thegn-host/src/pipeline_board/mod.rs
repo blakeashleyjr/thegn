@@ -103,6 +103,12 @@ pub struct PipelineBoard {
     frozen: bool,
     /// Frozen "now", so a frozen board's ages and stall cues don't creep.
     frozen_now_ms: Option<i64>,
+    /// The roster the view was last built from. While frozen, every rebuild
+    /// (a navigation key, `x`, a resize) reads THIS rather than the live
+    /// roster the loop passes in: the loop's roster still moves under a frozen
+    /// board (dirty-signal samples), and rebuilding from it would let a
+    /// keystroke silently unfreeze the rows.
+    shown: DispatchRoster,
     last_now_ms: i64,
     /// Set when the roster shown is the last known-good one because the latest
     /// sample failed (THE-271). Surfaced in the footer with its age.
@@ -142,6 +148,7 @@ impl PipelineBoard {
             scroll: 0,
             frozen: false,
             frozen_now_ms: None,
+            shown: DispatchRoster::default(),
             stale: None,
             history_truncated: false,
             last_now_ms: ctx.now_ms,
@@ -222,6 +229,10 @@ impl PipelineBoard {
     fn rebuild(&mut self, roster: &DispatchRoster, cfg: &Config, ctx: &StatusCtx) {
         self.resize(ctx.screen);
         self.last_now_ms = ctx.now_ms;
+        if !self.frozen {
+            self.shown = roster.clone();
+        }
+        let roster = &self.shown;
         self.stale = roster.stale.clone();
         self.history_truncated = roster.truncated;
         let now = self.frozen_now_ms.unwrap_or(ctx.now_ms);
@@ -441,14 +452,17 @@ impl PipelineBoard {
         };
         let top = inner.y + view::RAIL_ROWS;
         let bottom = inner.y + inner.rows.saturating_sub(1);
-        if y < top || y >= bottom || x < inner.x {
+        // The pad and border cells right of the body are frame, not a row.
+        if y < top || y >= bottom || x < inner.x || x >= inner.x + inner.cols {
             return BoardOutcome::Pending;
         }
         let line = (y - top) + self.scroll;
         let hit = match self.board.mode {
             layout::Mode::Columns => {
                 let cw = self.board.col_w.max(1);
-                let ci = ((x - inner.x) / cw).min(self.board.columns.len().saturating_sub(1));
+                // Past the last column (the remainder gutter `width / n`
+                // leaves) is not the last column.
+                let ci = (x - inner.x) / cw;
                 self.board
                     .columns
                     .get(ci)
@@ -563,10 +577,13 @@ impl PipelineBoard {
     /// Staleness, when present, wins over the finished-history truncation label.
     fn stale_label(&self) -> Option<String> {
         if let Some(st) = &self.stale {
+            // Measured against the frozen clock while frozen, like every
+            // other age on the board, or the label creeps on each keystroke.
+            let now = self.frozen_now_ms.unwrap_or(self.last_now_ms);
             Some(match st.last_good_ms {
                 Some(t) => format!(
                     "stale {}",
-                    crate::monitor_pipeline::fmt_age_ms((self.last_now_ms - t).max(0))
+                    crate::monitor_pipeline::fmt_age_ms((now - t).max(0))
                 ),
                 None => "stale".to_string(),
             })
