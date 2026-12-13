@@ -2274,7 +2274,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = fake_ssh(root.path());
         let _state = IsolatedState::with_env(&[("PATH", &path)]);
-        let remote = root.path().join("remote");
+        let remote = root.path().join("thegn-worktrees/repo/lane");
         std::fs::create_dir_all(&remote).unwrap();
         std::fs::write(remote.join("work.txt"), "preserve until pull\n").unwrap();
         let ssh = thegn_core::remote::SshTarget::plain("127.0.0.1".into(), 22, false);
@@ -2284,6 +2284,27 @@ mod tests {
         assert!(!remote.exists());
         assert!(!transport.remove_worktree(remote.to_str().unwrap()).unwrap());
         assert!(transport.remove_worktree("/").is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ssh_worktree_removal_refuses_a_checkout_thegn_did_not_seed() {
+        // THE-3477: a location row naming a hand-registered checkout or a
+        // repository root must not be `rm -rf`ed by `env down`.
+        let root = tempfile::tempdir().unwrap();
+        let path = fake_ssh(root.path());
+        let _state = IsolatedState::with_env(&[("PATH", &path)]);
+        let ssh = thegn_core::remote::SshTarget::plain("127.0.0.1".into(), 22, false);
+        let transport = crate::ssh_seed::SshSeed::new(ssh);
+        for remote in [
+            root.path().join("srv/repo"),
+            root.path().join("thegn-worktrees/sync-slug"),
+        ] {
+            std::fs::create_dir_all(&remote).unwrap();
+            std::fs::write(remote.join("ignored.env"), "keep\n").unwrap();
+            assert!(transport.remove_worktree(remote.to_str().unwrap()).is_err());
+            assert!(remote.join("ignored.env").exists());
+        }
     }
 
     #[test]

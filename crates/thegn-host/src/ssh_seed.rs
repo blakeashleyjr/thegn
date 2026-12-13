@@ -98,18 +98,14 @@ impl SshSeed {
 
     /// Remove a recorded remote worktree directory after its commits were
     /// pulled back. Returns `false` when the directory was already absent.
+    /// Refuses any path that is not a checkout this seeder lays out (see
+    /// [`is_seeded_workdir`]): a location row can name a hand-registered or
+    /// sync-mode checkout, or a repository root, which `rm -rf` must not touch.
     pub(crate) fn remove_worktree(&self, path: &str) -> anyhow::Result<bool> {
-        let remote_path = Path::new(path);
         anyhow::ensure!(
-            remote_path.is_absolute()
-                && remote_path.components().all(|component| {
-                    matches!(
-                        component,
-                        std::path::Component::RootDir | std::path::Component::Normal(_)
-                    )
-                })
-                && remote_path.components().count() > 1,
-            "refusing to remove unsafe SSH worktree path {path:?}"
+            is_seeded_workdir(path),
+            "refusing to remove SSH worktree path {path:?}: it is not a checkout thegn seeded \
+             (`<home>/thegn-worktrees/<repo>/<worktree>`)"
         );
         let quoted = sh_quote(path);
         let script = format!(
@@ -233,6 +229,33 @@ pub(crate) fn seed_needed(placement: &Placement, data: DataMode, row: Option<&st
         .map(str::trim)
         .is_none_or(|r| r.is_empty() || r == "local");
     matches!(placement, Placement::Ssh(_)) && data == DataMode::InEnv && row_is_local
+}
+
+/// Whether `path` has the layout [`remote_workdir`] produces: absolute, only
+/// plain components, ending `thegn-worktrees/<repo>/<worktree>` where both
+/// names are already sanitized. Only such a path is removed by `env down`.
+pub(crate) fn is_seeded_workdir(path: &str) -> bool {
+    use std::path::Component;
+    let path = Path::new(path);
+    if !path.is_absolute()
+        || !path
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return false;
+    }
+    let names: Vec<&str> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect();
+    let [.., parent, repo, leaf] = names.as_slice() else {
+        return false;
+    };
+    let sanitized = |name: &str| sanitize_component(name).as_deref() == Some(name);
+    *parent == "thegn-worktrees" && sanitized(repo) && sanitized(leaf)
 }
 
 /// The same rule as `provider_workdir::is_valid_home`: absolute, and no
@@ -399,7 +422,10 @@ pub(crate) fn seed_if_needed(cfg: &Config, worktree: &str) -> anyhow::Result<boo
 
 #[cfg(test)]
 mod tests {
-    use super::{remote_workdir, sanitize_component, seed_if_needed, seed_needed, seed_ok};
+    use super::{
+        is_seeded_workdir, remote_workdir, sanitize_component, seed_if_needed, seed_needed,
+        seed_ok,
+    };
     use crate::provider_git::{SeedTransport, seed_from_bundle_with};
     use std::cell::RefCell;
     use std::path::Path;
@@ -481,6 +507,29 @@ mod tests {
         assert_eq!(sanitize_component("."), None);
         assert_eq!(sanitize_component(""), None);
         assert_eq!(sanitize_component("a b").as_deref(), Some("a-b"));
+    }
+
+    #[test]
+    fn only_a_seeded_layout_counts_as_a_seeded_workdir() {
+        let seeded = remote_workdir("/home/u", Path::new("/src/app"), Path::new("/wt/feat")).unwrap();
+        assert!(is_seeded_workdir(&seeded));
+        assert!(is_seeded_workdir("/home/u/thegn-worktrees/r/w"));
+        for path in [
+            "/",
+            "/home",
+            "/srv/repo",
+            "/home/u/thegn-worktrees",
+            // A sync-mode checkout: one level under thegn-worktrees.
+            "/home/u/thegn-worktrees/slug",
+            "/home/u/thegn-worktrees/r/w/..",
+            "/home/u/thegn-worktrees/../w",
+            "home/u/thegn-worktrees/r/w",
+            "/home/u/other/r/w",
+            "/home/u/thegn-worktrees/r/a b",
+            "/home/u/thegn-worktrees/r/..",
+        ] {
+            assert!(!is_seeded_workdir(path), "{path} must not be removable");
+        }
     }
 
     #[test]

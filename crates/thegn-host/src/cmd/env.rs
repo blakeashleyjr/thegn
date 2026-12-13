@@ -1238,8 +1238,18 @@ fn down_ssh(
             "could not reap remote SSH sessions for {path}: {error}"
         ));
     }
-    let transport = crate::ssh_seed::SshSeed::new(ssh.clone());
-    let removed = transport.remove_worktree(path)?;
+    // Only a checkout the seeder laid out is deleted; any other recorded
+    // location (hand-registered, sync mode, a repository root) is left on the
+    // host and only the row is cleared.
+    let removed = if crate::ssh_seed::is_seeded_workdir(path) {
+        Some(crate::ssh_seed::SshSeed::new(ssh.clone()).remove_worktree(path)?)
+    } else {
+        msg::warn(&format!(
+            "env down: {path} on {} is not a checkout thegn seeded; it was left in place",
+            ssh.host
+        ));
+        None
+    };
     let db = Db::open().context("open the state DB to clear the removed SSH worktree location")?;
     db.set_worktree_location(wt, "local")
         .with_context(|| format!("clear the removed SSH worktree location for {wt}"))?;
@@ -1251,7 +1261,11 @@ fn down_ssh(
     outln!(
         "env {} is down; remote worktree directory {}",
         env.name,
-        if removed { "removed" } else { "already absent" }
+        match removed {
+            Some(true) => "removed",
+            Some(false) => "already absent",
+            None => "kept",
+        }
     );
     Ok(())
 }
