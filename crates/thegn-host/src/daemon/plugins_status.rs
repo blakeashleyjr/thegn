@@ -29,10 +29,25 @@ pub(crate) fn read_status(state_dir: &Path) -> PluginsStatusReply {
     };
     PluginsStatusReply {
         published: true,
-        live: crate::platform::pid_alive(i64::from(snapshot.pid)),
+        live: publisher_live(snapshot.pid, snapshot.pid_start),
         pid: Some(snapshot.pid),
         published_at_ms: Some(snapshot.published_at_ms),
         rows: snapshot.rows,
+    }
+}
+
+/// Whether the snapshot's publisher is still running. A pid alone is not
+/// enough: after the UI exits its pid can be reused by an unrelated process,
+/// so when the snapshot recorded a start identity the live process must still
+/// carry it. An unreadable identity fails closed. Snapshots without one
+/// (older writers, platforms without a start identity) fall back to the pid.
+fn publisher_live(pid: u32, recorded_start: Option<u64>) -> bool {
+    if !crate::platform::pid_alive(i64::from(pid)) {
+        return false;
+    }
+    match recorded_start {
+        Some(start) => crate::platform::proxy_process_start_time(pid) == Some(start),
+        None => true,
     }
 }
 
@@ -61,6 +76,7 @@ mod tests {
         PluginStatusSnapshot {
             schema: STATUS_SCHEMA,
             pid,
+            pid_start: None,
             published_at_ms: 1234,
             rows: vec![PluginStatusRow {
                 plugin: "example".into(),
@@ -99,6 +115,35 @@ mod tests {
         let encoded = thegn_core::plugin_status::encode(&snapshot(std::process::id())).unwrap();
         publish(current.path(), &encoded);
         assert!(read_status(current.path()).live);
+    }
+
+    #[test]
+    fn read_status_does_not_trust_a_recycled_pid() {
+        let pid = std::process::id();
+        let Some(start) = crate::platform::proxy_process_start_time(pid) else {
+            return; // no start identity on this platform: pid-only by design
+        };
+        // Same live pid, different start identity: the publisher exited and
+        // its pid now belongs to an unrelated process.
+        let recycled = tempfile::tempdir().unwrap();
+        let mut stale = snapshot(pid);
+        stale.pid_start = Some(start.wrapping_add(1));
+        publish(
+            recycled.path(),
+            &thegn_core::plugin_status::encode(&stale).unwrap(),
+        );
+        let status = read_status(recycled.path());
+        assert!(status.published);
+        assert!(!status.live, "a recycled pid must not read as live");
+
+        let same = tempfile::tempdir().unwrap();
+        let mut current = snapshot(pid);
+        current.pid_start = Some(start);
+        publish(
+            same.path(),
+            &thegn_core::plugin_status::encode(&current).unwrap(),
+        );
+        assert!(read_status(same.path()).live);
     }
 
     #[test]

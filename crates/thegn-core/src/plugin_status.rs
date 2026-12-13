@@ -44,6 +44,13 @@ pub struct PluginStatusRow {
 pub struct PluginStatusSnapshot {
     pub schema: u32,
     pub pid: u32,
+    /// Platform process-start identity of `pid` when the snapshot was written
+    /// (Linux: `/proc/<pid>/stat` field 22). A reader compares it with the
+    /// live process so a recycled pid is not reported as the publishing UI.
+    /// Absent in snapshots written before the field existed, and on platforms
+    /// without a start identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_start: Option<u64>,
     pub published_at_ms: i64,
     pub rows: Vec<PluginStatusRow>,
 }
@@ -56,6 +63,7 @@ pub fn encode(snapshot: &PluginStatusSnapshot) -> Result<Vec<u8>, String> {
     let bounded = PluginStatusSnapshot {
         schema: STATUS_SCHEMA,
         pid: snapshot.pid,
+        pid_start: snapshot.pid_start,
         published_at_ms: snapshot.published_at_ms,
         rows: snapshot
             .rows
@@ -140,6 +148,7 @@ mod tests {
         PluginStatusSnapshot {
             schema: STATUS_SCHEMA,
             pid: 42,
+            pid_start: Some(99),
             published_at_ms: 1234,
             rows: vec![PluginStatusRow {
                 plugin: "example".to_owned(),
@@ -316,6 +325,14 @@ mod tests {
         assert_eq!(decoded.rows[0].rejected, 1);
         assert_eq!(decoded.rows[0].sched_skipped, 0);
         assert_eq!(decoded.rows[0].sched_overloaded, 0);
+        assert_eq!(decoded.pid_start, None);
+    }
+
+    #[test]
+    fn round_trip_keeps_the_pid_start_identity() {
+        let decoded =
+            decode(&encode(&sample_snapshot()).expect("encode snapshot")).expect("decode bytes");
+        assert_eq!(decoded.pid_start, Some(99));
     }
 
     #[test]
@@ -323,6 +340,7 @@ mod tests {
         let maximal = PluginStatusSnapshot {
             schema: STATUS_SCHEMA,
             pid: u32::MAX,
+            pid_start: Some(u64::MAX),
             published_at_ms: i64::MIN,
             rows: (0..MAX_STATUS_ROWS)
                 .map(|index| PluginStatusRow {

@@ -296,6 +296,7 @@ fn write_status_file(
     let snapshot = thegn_core::plugin_status::PluginStatusSnapshot {
         schema: thegn_core::plugin_status::STATUS_SCHEMA,
         pid,
+        pid_start: crate::platform::proxy_process_start_time(pid),
         published_at_ms: now_ms,
         rows: rows.iter().map(Into::into).collect(),
     };
@@ -562,6 +563,18 @@ mod tests {
         assert_eq!(decoded.pid, 8);
         assert_eq!(decoded.published_at_ms, 20);
         assert_eq!(decoded.rows, vec![PluginStatusRow::from(&second)]);
+
+        // The writer records its own start identity so the daemon can tell a
+        // recycled pid from the publishing UI.
+        let own = std::process::id();
+        write_status_file(dir.path(), &[], own, 30).expect("write own snapshot");
+        let bytes =
+            std::fs::read(dir.path().join("run").join(STATUS_FILE)).expect("status snapshot file");
+        let decoded = decode(&bytes).expect("decode status snapshot");
+        assert_eq!(
+            decoded.pid_start,
+            crate::platform::proxy_process_start_time(own)
+        );
     }
 
     #[test]
