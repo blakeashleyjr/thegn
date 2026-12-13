@@ -1702,6 +1702,25 @@ fn accounts_crud_roundtrips() {
 }
 
 #[test]
+fn list_accounts_errors_on_an_undecodable_row_instead_of_dropping_it() {
+    let db = db();
+    db.put_account("codex", "work", "/creds/work", true, 10)
+        .unwrap();
+    db.put_account("codex", "bad", "/creds/bad", true, 10)
+        .unwrap();
+    // A hand edit stores `dir` as a BLOB: `account_dir` errors on it, so the
+    // list must too rather than silently hiding the account.
+    db.conn()
+        .execute(
+            "UPDATE accounts SET dir=X'FF00' WHERE provider='codex' AND name='bad'",
+            [],
+        )
+        .unwrap();
+    assert!(db.account_dir("codex", "bad").is_err());
+    assert!(db.list_accounts("codex").is_err());
+}
+
+#[test]
 fn commit_cache_roundtrips_json_and_timestamp() {
     let db = db();
     assert!(db.get_commit_cache("/wt").unwrap().is_none());

@@ -611,7 +611,15 @@ fn resolved_entries(cfg: &Config, db: &Db, provider_id: &str) -> Vec<(String, Pa
         seen.insert(account.name.clone());
         entries.push((account.name.clone(), dir, account.dir.is_none()));
     }
-    for (name, dir, managed) in db.list_accounts(provider_id).unwrap_or_default() {
+    let stored = db.list_accounts(provider_id).unwrap_or_else(|error| {
+        tracing::warn!(
+            provider = provider_id,
+            error = %format!("{error:#}"),
+            "stored accounts unreadable; listing configured accounts only"
+        );
+        Vec::new()
+    });
+    for (name, dir, managed) in stored {
         if seen.insert(name.clone()) {
             entries.push((name, PathBuf::from(dir), managed));
         }

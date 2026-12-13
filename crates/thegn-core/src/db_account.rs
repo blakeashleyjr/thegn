@@ -23,7 +23,8 @@ impl AccountStore for Db {
         Ok(r)
     }
 
-    /// Every managed account for a provider, as `(name, dir, managed)`.
+    /// Every managed account for a provider, as `(name, dir, managed)`. A row
+    /// that fails to decode is an error (as in `account_dir`), never dropped.
     fn list_accounts(&self, provider: &str) -> Result<Vec<(String, String, bool)>> {
         let mut stmt = self.conn().prepare(
             "SELECT name, dir, managed FROM accounts WHERE provider=?1 \
@@ -37,8 +38,7 @@ impl AccountStore for Db {
                     r.get::<_, i64>(2)? != 0,
                 ))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
