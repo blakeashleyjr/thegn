@@ -159,8 +159,19 @@ pub(crate) fn adopt(
     // A record held by another controller, account or provider (or an
     // unreadable one) makes `ledger::adopt` refuse: refuse here, before the
     // typed confirmation, rather than after it.
-    let already = ledger::check_adoptable(&scope, name)
-        .with_context(|| format!("env adopt: cannot adopt {}", cell(name)))?;
+    let already = ledger::check_adoptable(&scope, name).map_err(|error| {
+        let detail = format!("{error:#}");
+        if detail.contains("another controller/account")
+            || detail.contains("another provider")
+        {
+            crate::public_refusal(format!(
+                "env adopt: {} is recorded under another controller, account, or provider; refusing to adopt it",
+                cell(name)
+            ))
+        } else {
+            error.context(format!("env adopt: cannot adopt {}", cell(name)))
+        }
+    })?;
     let recorded = ledger::owned(&scope)
         .map(|view| view.recorded.len().to_string())
         .unwrap_or_else(|_| "?".into());
@@ -367,8 +378,11 @@ mod tests {
         };
         ledger::adopt(&other, "sx-dash", 0).unwrap();
         let (result, shown, asked) = run_with(&fake(), &args(false), 0, Some("sx-dash\n"));
-        let text = format!("{:#}", result.unwrap_err());
-        assert!(text.contains("another controller/account"), "{text}");
+        let text = crate::user_error_message(&result.unwrap_err());
+        assert_eq!(
+            text,
+            "env adopt: sx-dash is recorded under another controller, account, or provider; refusing to adopt it"
+        );
         assert_eq!(asked, 0, "a guaranteed refusal never asks for the name");
         assert!(shown.is_empty(), "nothing to confirm: {shown:?}");
         assert_eq!(records(), 1, "the foreign record is untouched");

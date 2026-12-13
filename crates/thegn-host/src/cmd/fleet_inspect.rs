@@ -123,20 +123,16 @@ pub fn run(cfg: &Config, args: InspectArgs) -> Result<()> {
         None
     };
     let health = args.probe.then(|| {
-        // An adopted sprite's lifetime counts from adoption (the record's
-        // `created_at`), as `env reap` and the lifetime reaper count it.
-        let recorded_secs = sprites
-            .scope()
-            .and_then(|scope| thegn_svc::sprites::ledger::scoped_record(scope, &args.name).ok())
-            .flatten()
-            .map(|record| record.created_at);
-        let lifetime_left_secs = lifetime_left_secs(
+        sprites_health_report(
+            &args.name,
             info.created_at.as_deref(),
-            recorded_secs,
+            sprites.scope(),
             pc.max_lifetime_secs,
             thegn_core::util::now_ms(),
-        );
-        probe_provider(&provider, &args.name, lifetime_left_secs, "sprite")
+            |lifetime_left_secs| {
+                probe_provider(&provider, &args.name, lifetime_left_secs, "sprite")
+            },
+        )
     });
     let configured_mb = pc.min_ram_gb.saturating_mul(1024);
     if args.json {
@@ -270,6 +266,31 @@ fn lifetime_left_secs(
     i64::try_from(max_lifetime_secs)
         .ok()
         .map(|max| max.saturating_sub(age_secs))
+}
+
+/// Build the Sprites health report using the lifetime start that `run` uses
+/// for its production probe path.
+fn sprites_health_report(
+    name: &str,
+    api_created_at: Option<&str>,
+    scope: Option<&thegn_svc::sprites::ledger::OwnerScope>,
+    max_lifetime_secs: u64,
+    now_ms: i64,
+    probe: impl FnOnce(Option<i64>) -> HealthReport,
+) -> HealthReport {
+    // An adopted sprite's lifetime counts from adoption (the record's
+    // `created_at`), as `env reap` and the lifetime reaper count it.
+    let recorded_secs = scope
+        .and_then(|scope| thegn_svc::sprites::ledger::scoped_record(scope, name).ok())
+        .flatten()
+        .map(|record| record.created_at);
+    let lifetime_left_secs = lifetime_left_secs(
+        api_created_at,
+        recorded_secs,
+        max_lifetime_secs,
+        now_ms,
+    );
+    probe(lifetime_left_secs)
 }
 
 /// Turn the probe exec's result into the report: a non-zero exit or an
@@ -616,11 +637,16 @@ mod tests {
             account: "acct-inspect".into(),
         };
         thegn_svc::sprites::ledger::adopt(&scope, "sx-old", 0).unwrap();
-        let recorded = thegn_svc::sprites::ledger::scoped_record(&scope, "sx-old")
-            .unwrap()
-            .map(|r| r.created_at);
         let now = thegn_core::util::now_ms();
-        let left = lifetime_left_secs(Some("2026-01-01T00:00:00Z"), recorded, 3600, now).unwrap();
+        let report = sprites_health_report(
+            "sx-old",
+            Some("2026-01-01T00:00:00Z"),
+            Some(&scope),
+            3600,
+            now,
+            |lifetime_left_secs| unprobed_report("probe fixture".into(), lifetime_left_secs),
+        );
+        let left = report.lifetime_left_secs.unwrap();
         assert!((3500..=3600).contains(&left), "aged from adoption: {left}");
     }
 
