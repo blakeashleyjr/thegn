@@ -98,7 +98,12 @@ pub fn apply_zone_ceilings(
                 if zc
                     .network_allow
                     .iter()
-                    .any(|z| z == &entry || crate::egress::pattern::name_matches(&entry, z))
+                    .any(|z| {
+                        crate::egress::pattern::HostPattern::parse(z)
+                            .ok()
+                            .zip(crate::egress::pattern::HostPattern::parse(&entry).ok())
+                            .is_some_and(|(ceiling, member)| ceiling.covers(&member))
+                    })
                 {
                     kept.push(entry);
                 } else {
@@ -214,6 +219,39 @@ mod tests {
         s2.network_block = vec!["*".into()];
         apply_zone_ceilings(&mut s2, "clientA", &zc);
         assert_eq!(s2.network_block, vec!["*".to_string()]);
+    }
+
+    #[test]
+    fn zone_ceiling_covers_member_port_pattern() {
+        let mut s = sb();
+        s.network_allow = vec!["example.com:443".into()];
+        let zc = ZoneConfig {
+            network_allow: vec!["example.com:*".into()],
+            ..Default::default()
+        };
+
+        let dropped = apply_zone_ceilings(&mut s, "z", &zc);
+
+        assert!(dropped.is_empty());
+        assert_eq!(s.network_allow, vec!["example.com:443".to_string()]);
+        assert!(s.network_block.is_empty());
+    }
+
+    #[test]
+    fn exact_zone_ceiling_does_not_cover_member_subtree() {
+        let mut s = sb();
+        s.network_allow = vec!["example.com".into()];
+        let zc = ZoneConfig {
+            network_allow: vec!["=example.com".into()],
+            ..Default::default()
+        };
+
+        let dropped = apply_zone_ceilings(&mut s, "z", &zc);
+
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].entry, "example.com");
+        assert!(s.network_allow.is_empty());
+        assert_eq!(s.network_block, vec!["*".to_string()]);
     }
 
     #[test]
