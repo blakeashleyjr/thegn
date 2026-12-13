@@ -7,6 +7,37 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.162] — 2026-12-13
+
+A hardening release. Most of it comes from a sweep of automated bug hunts across the core crates: overflow-safe
+capacity and size arithmetic, stricter config validation, and read-only state reports. It also adds private
+previews for remote worktrees and the first pieces of the mobile and self-hosted relay work.
+
+### Added
+
+- Remote app previews and hot reload go through a private ssh forward bound to the selected worktree.
+- Session listings include each session's live agent state.
+- Per-device allowlist checks, with exhaustive verb rules and denied paths hidden from the device.
+- Deployment files for a self-hosted iroh relay, and documentation of the default n0 relays and how to override
+  them.
+- An Android mobile dev shell.
+
+### Changed
+
+- `info` and worktree reports are strictly read-only and never write state.
+- The MCP semantic readers stay read-only, serve an explicit read scope from read-only state, and fall back
+  cleanly for older semantic state.
+
+### Fixed
+
+- Placement capacity, snapshot artifact byte caps and fit sums saturate instead of overflowing.
+- Config validation catches bad `[[inbox.accounts]]` env keys and values, and sandbox overlay, ref-glob and
+  skills-dir mistakes, with single-line diagnostics. Literal paths and valid ref globs are preserved.
+- The live session agent roster reports correctly.
+- Flat ASCII bands in raster charts stay visible on a cell edge, and the weather widget decodes non-finite
+  numbers as zero.
+- The Windows (WSL) uname probe escapes PowerShell variables correctly.
+
 ## [0.1.0-alpha.161] — 2026-12-12
 
 A groundwork release. It tightens how thegn treats untrusted agent output and provider credentials, makes the
