@@ -164,6 +164,46 @@ fn index_of(list: &[String], v: &str) -> usize {
     list.iter().position(|x| x == v).unwrap_or(0)
 }
 
+fn render_backend_status(r: &BackendSupport) -> Vec<Line> {
+    let (g, hue, word) = match r.state {
+        BackendState::Ready => (Glyph::Check, Hue::Green, "ready"),
+        BackendState::NotRunning => (Glyph::HalfDot, Hue::Amber, "not running"),
+        BackendState::NotInstalled => (Glyph::Cross, Hue::Red, "not installed"),
+        BackendState::Unsupported => (Glyph::Cross, Hue::Red, "not on this OS"),
+        BackendState::Unreachable => (Glyph::Cross, Hue::Red, "unreachable"),
+    };
+    let mut segs = vec![
+        sp(2),
+        seg(Tok::Hue(hue), format!("{} ", glyph(g))),
+        seg(Tok::Slot(S::Text), format!("{}  ", r.name)),
+        seg(Tok::Slot(S::Dim), word.to_string()),
+    ];
+    if r.state.usable()
+        && let Some(caveat) = &r.caveat
+    {
+        segs.push(seg(Tok::Slot(S::Faint), format!(" — {caveat}")));
+    }
+    let mut lines = vec![Line::segs(segs)];
+    if r.state == BackendState::NotRunning
+        && let Some(remedy) = &r.remedy
+    {
+        lines.extend(wrap_remedy(remedy));
+    }
+    lines
+}
+
+fn wrap_remedy(remedy: &str) -> Vec<Line> {
+    const WIDTH: usize = 76;
+    const PREFIX: &str = "    remedy: ";
+    wrap(remedy, WIDTH - UnicodeWidthStr::width(PREFIX))
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| {
+            faint(&format!("{}{line}", if i == 0 { PREFIX } else { "            " }))
+        })
+        .collect()
+}
+
 /// The practice workspace: what the diagram draws and the drill mutates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Mini {
@@ -298,6 +338,7 @@ pub struct WelcomeTour {
     backends: Vec<String>,
     init_backend: String,
     backend_sel: usize,
+    auto_chain: Vec<String>,
     sandbox: Probe<Vec<BackendSupport>>,
     // Agents
     agents: Probe<Vec<AgentInfo>>,
@@ -344,6 +385,7 @@ impl WelcomeTour {
             tiers.push(init_tier.clone());
         }
         let init_backend = cfg.sandbox.backend.as_str().to_string();
+        let auto_chain = cfg.sandbox.backend_chain.clone();
         // `auto` walks `backend_chain`, so the chain comes first, in its own
         // order: the status rows under "in this order" are probed from this
         // list. A configured backend outside the chain is kept as an extra.
@@ -387,6 +429,7 @@ impl WelcomeTour {
             init_tier,
             backend_sel: index_of(&backends, &init_backend),
             backends,
+            auto_chain,
             init_backend,
             sandbox: Probe::Idle,
             agents: Probe::Idle,
@@ -413,11 +456,11 @@ impl WelcomeTour {
     // ---- probes ------------------------------------------------------------
 
     fn sandbox_chain(&self) -> Vec<String> {
-        self.backends
-            .iter()
-            .filter(|b| *b != "auto")
-            .cloned()
-            .collect()
+        let mut chain = self.auto_chain.clone();
+        if self.init_backend != "auto" && !chain.contains(&self.init_backend) {
+            chain.push(self.init_backend.clone());
+        }
+        chain
     }
 
     /// Deliver an off-thread probe answer.
@@ -1251,47 +1294,35 @@ impl WelcomeTour {
             }
             Probe::Done(rows) => rows,
         };
-        let mut lines: Vec<Line> = rows
+        let chain_rows: Vec<_> = rows
+            .iter()
+            .filter(|r| self.auto_chain.contains(&r.name))
+            .collect();
+        let pinned = (self.init_backend != "auto"
+            && !self.auto_chain.contains(&self.init_backend))
+        .then(|| rows.iter().find(|r| r.name == self.init_backend))
+        .flatten();
+        let mut lines: Vec<Line> = chain_rows
             .iter()
             .take(SHOWN)
-            .map(|r| {
-                let (g, hue, word) = match r.state {
-                    BackendState::Ready => (Glyph::Check, Hue::Green, "ready"),
-                    BackendState::NotRunning => (Glyph::HalfDot, Hue::Amber, "not running"),
-                    BackendState::NotInstalled => (Glyph::Cross, Hue::Red, "not installed"),
-                    BackendState::Unsupported => (Glyph::Cross, Hue::Red, "not on this OS"),
-                    BackendState::Unreachable => (Glyph::Cross, Hue::Red, "unreachable"),
-                };
-                let mut segs = vec![
-                    sp(2),
-                    seg(Tok::Hue(hue), format!("{} ", glyph(g))),
-                    seg(Tok::Slot(S::Text), format!("{:<10}", r.name)),
-                    seg(Tok::Slot(S::Dim), word.to_string()),
-                ];
-                if r.state == BackendState::NotRunning
-                    && let Some(remedy) = &r.remedy
-                {
-                    segs.push(seg(Tok::Slot(S::Faint), format!(" — {remedy}")));
-                } else if r.state.usable()
-                    && let Some(caveat) = &r.caveat
-                {
-                    segs.push(seg(Tok::Slot(S::Faint), format!(" — {caveat}")));
-                }
-                Line::segs(segs)
-            })
+            .flat_map(|r| render_backend_status(r))
             .collect();
-        if rows.len() > SHOWN {
+        if chain_rows.len() > SHOWN {
             lines.push(faint(&format!(
                 "  +{} more: thegn doctor lists them all",
-                rows.len() - SHOWN
+                chain_rows.len() - SHOWN
             )));
         }
-        if !rows.iter().any(|r| r.state.usable()) {
+        if let Some(pinned) = pinned {
+            lines.push(faint("  configured backend (outside Auto chain):"));
+            lines.extend(render_backend_status(pinned));
+        }
+        if !chain_rows.iter().any(|r| r.state.usable()) {
             lines.push(Line::segs(vec![
                 seg(Tok::Hue(Hue::Amber), format!("{} ", glyph(Glyph::Warn))),
                 seg(
                     Tok::Slot(S::Text),
-                    "Nothing here can sandbox a pane yet: sandboxed launches are refused"
+                    "No Auto backend can sandbox a pane yet: sandboxed launches are refused"
                         .to_string(),
                 ),
             ]));
@@ -1823,7 +1854,9 @@ mod tests {
     }
 
     fn tour() -> WelcomeTour {
-        WelcomeTour::new(&cfg())
+        let mut tour = WelcomeTour::new(&cfg());
+        tour.config_path = "/tmp/thegn-config/config.toml".into();
+        tour
     }
 
     fn press(t: &mut WelcomeTour, k: KeyCode) -> TourOutcome {
@@ -2197,13 +2230,43 @@ mod tests {
         );
     }
 
-    /// The status rows sit under "auto = the first ready one, in this
-    /// order", so the probe must walk `backend_chain` in its own order even
-    /// when an explicit backend is configured.
     #[test]
-    fn backend_status_follows_the_auto_chain_order() {
+    fn stopped_runtime_remedy_fits_and_is_fully_visible() {
+        let mut t = tour();
+        t.auto_chain = vec!["podman-rootful".into()];
+        t.apply_probe(ProbeResult::Sandbox(vec![BackendSupport {
+            backend: thegn_core::sandbox::Backend::PodmanRootful,
+            name: "podman-rootful".into(),
+            state: BackendState::NotRunning,
+            isolation: None,
+            remedy: Some("needs passwordless `sudo podman` (`sudo -n podman version`)".into()),
+            caveat: None,
+        }]));
+        t.chapter = Chapter::Sandbox;
+        let lines = t.body_lines(76);
+        let rendered: Vec<String> = lines
+            .iter()
+            .filter_map(|line| match line {
+                Line::Segs(segs) => Some(segs.iter().map(|s| s.text.as_str()).collect()),
+                _ => None,
+            })
+            .collect();
+        assert!(rendered.iter().any(|line| line.contains("podman-rootful  not running")));
+        let remedy = "needs passwordless `sudo podman` (`sudo -n podman version`)";
+        assert!(rendered.join(" ").contains(remedy));
+        assert!(lines.len() <= 20, "sandbox chapter has {} body rows", lines.len());
+        assert!(lines.iter().all(|line| match line {
+            Line::Segs(segs) => segs_width(segs) <= 76,
+            _ => true,
+        }));
+    }
+
+    /// Auto status follows `backend_chain`; an out-of-chain configured backend
+    /// is probed after it and shown separately.
+    #[test]
+    fn backend_status_separates_pinned_backend_from_auto_chain() {
         let cfg: Config = toml::from_str(
-            "[sandbox]\nbackend = \"docker\"\nbackend_chain = [\"bwrap\", \"docker\"]\n",
+            "[sandbox]\nbackend = \"docker\"\nbackend_chain = [\"bwrap\"]\n",
         )
         .unwrap();
         let mut t = WelcomeTour::new(&cfg);
@@ -2218,9 +2281,114 @@ mod tests {
             ])),
             "{probes:?}"
         );
-        // The configured backend is still the starting pick, and unchanged.
+        t.apply_probe(ProbeResult::Sandbox(vec![
+            BackendSupport {
+                backend: thegn_core::sandbox::Backend::Bwrap,
+                name: "bwrap".into(),
+                state: BackendState::NotInstalled,
+                isolation: None,
+                remedy: None,
+                caveat: None,
+            },
+            BackendSupport {
+                backend: thegn_core::sandbox::Backend::Docker,
+                name: "docker".into(),
+                state: BackendState::Ready,
+                isolation: None,
+                remedy: None,
+                caveat: None,
+            },
+        ]));
+        t.chapter = Chapter::Sandbox;
+        let body: String = t
+            .body_lines(76)
+            .iter()
+            .filter_map(|line| match line {
+                Line::Segs(segs) => Some(segs.iter().map(|s| s.text.as_str()).collect::<String>()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(body.contains("configured backend (outside Auto chain)"));
+        assert!(body.contains("docker  ready"));
+        assert!(body.contains("No Auto backend can sandbox a pane yet"));
         assert_eq!(t.backends[t.backend_sel], "docker");
         assert!(t.changes().is_empty());
+        press(&mut t, KeyCode::LeftArrow);
+        press(&mut t, KeyCode::LeftArrow);
+        assert_eq!(t.backends[t.backend_sel], "auto");
+        let body: String = t
+            .body_lines(76)
+            .iter()
+            .filter_map(|line| match line {
+                Line::Segs(segs) => Some(segs.iter().map(|s| s.text.as_str()).collect::<String>()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(body.contains("configured backend (outside Auto chain)"));
+        // The configured status stays visible after selecting Auto.
+        assert!(!t.changes().is_empty());
+
+        let filled: Config = toml::from_str(
+            "[sandbox]\nbackend = \"docker\"\n\
+             backend_chain = [\"bwrap\", \"podman-rootless\", \"apple\", \"smol\"]\n",
+        )
+        .unwrap();
+        let mut t = WelcomeTour::new(&filled);
+        t.apply_probe(ProbeResult::Sandbox(
+            [
+                (
+                    thegn_core::sandbox::Backend::Bwrap,
+                    "bwrap",
+                    BackendState::NotInstalled,
+                ),
+                (
+                    thegn_core::sandbox::Backend::Podman,
+                    "podman-rootless",
+                    BackendState::NotInstalled,
+                ),
+                (
+                    thegn_core::sandbox::Backend::Apple,
+                    "apple",
+                    BackendState::Unsupported,
+                ),
+                (
+                    thegn_core::sandbox::Backend::Smol,
+                    "smol",
+                    BackendState::Unsupported,
+                ),
+                (
+                    thegn_core::sandbox::Backend::Docker,
+                    "docker",
+                    BackendState::Ready,
+                ),
+            ]
+            .into_iter()
+            .map(|(backend, name, state)| BackendSupport {
+                backend,
+                name: name.into(),
+                state,
+                isolation: None,
+                remedy: None,
+                caveat: None,
+            })
+            .collect(),
+        ));
+        t.chapter = Chapter::Sandbox;
+        let body: String = t
+            .body_lines(76)
+            .iter()
+            .filter_map(|line| match line {
+                Line::Segs(segs) => Some(segs.iter().map(|s| s.text.as_str()).collect::<String>()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(body.contains("configured backend (outside Auto chain)"));
+        assert!(body.contains("docker  ready"));
+        assert!(body.contains("smol  not on this OS"));
+        assert!(body.contains("No Auto backend can sandbox a pane yet"));
     }
 
     /// A keymap preset spelled as an alias or in another case loads the same

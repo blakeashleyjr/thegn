@@ -52,13 +52,21 @@ The sandbox chapter SHALL show what the `open`, `standard` and `sealed` tiers
 allow and deny, SHALL state what no tier protects, and SHALL show each backend
 in the chain with the same support state `thegn doctor` reports (ready, not
 running with its remedy, not installed, unsupported), probed off the event
-loop. When no backend is ready it SHALL say that sandboxed launches will be
-refused.
+loop. The Auto status rows and readiness warning SHALL use only
+`backend_chain`. If the configured backend is outside that chain, the chapter
+SHALL show its status separately without treating it as an Auto candidate.
+When no backend in the chain is ready it SHALL say that sandboxed launches
+will be refused.
 
 #### Scenario: Stopped runtime
 
 - **WHEN** docker is installed but its daemon is not running
 - **THEN** the chapter shows docker as not running with the remedy, and `r` re-probes
+
+#### Scenario: Configured backend outside the Auto chain
+
+- **WHEN** Docker is configured explicitly, but `backend_chain` contains only bwrap
+- **THEN** the chapter shows Docker's status separately and bases Auto readiness only on bwrap
 
 ### Requirement: The key drill uses the live keymap
 
