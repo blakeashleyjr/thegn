@@ -31,9 +31,10 @@ pub enum Action {
     //
     // Bespoke `--worktree` (not the shared `super::target::WorktreeTarget`):
     // its no-arg default is "the most recent decision overall", NOT the
-    // current worktree, so it must never be resolved against the cwd.
+    // current worktree, so only an explicit filter is resolved against cwd.
     Explain {
-        /// Worktree path (defaults to the most recent decision overall).
+        /// Worktree path (defaults to the newest decision overall). An explicit relative path is
+        /// resolved from cwd.
         #[arg(long)]
         worktree: Option<String>,
         /// Hidden legacy spelling: the trailing positional worktree.
@@ -61,6 +62,10 @@ pub enum Action {
         /// Release the kill-switch.
         #[arg(long)]
         unkill: bool,
+        /// Change a scope that is neither `global`, a configured zone nor
+        /// provider. Every unknown scope mutation requires this flag.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -72,15 +77,54 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             worktree,
             worktree_pos,
             json,
-        } => explain(worktree.or(worktree_pos), json),
+        } => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            explain(explain_filter(worktree.or(worktree_pos), &cwd), json)
+        }
         Action::Events { limit } => events(limit),
         Action::Budget {
             scope,
             set_limit,
             kill,
             unkill,
-        } => budget(cfg, &scope, set_limit, kill, unkill),
+            force,
+        } => budget(cfg, &scope, set_limit, kill, unkill, force),
     }
+}
+
+/// `placement explain`'s worktree filter in the form `placement_events` rows
+/// are keyed by, so `--worktree .` matches the recorded absolute path.
+fn explain_filter(worktree: Option<String>, cwd: &std::path::Path) -> Option<String> {
+    worktree.map(|w| {
+        super::absolute_worktree_arg(&w, cwd)
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
+/// Whether anything can charge `scope`: `global`, `zone:<configured zone>`, or
+/// `provider:<provider>` of an autoscale lane or a cloud host.
+fn budget_scope_configured(cfg: &Config, scope: &str) -> bool {
+    if scope == "global" {
+        return true;
+    }
+    if let Some(zone) = scope.strip_prefix("zone:") {
+        return cfg.zone.contains_key(zone);
+    }
+    if let Some(provider) = scope.strip_prefix("provider:") {
+        return !provider.trim().is_empty()
+            && (cfg
+                .placement
+                .autoscale
+                .managed
+                .iter()
+                .any(|t| t.provider.trim() == provider)
+                || cfg
+                    .host
+                    .values()
+                    .any(|h| h.cloud.provider.trim() == provider));
+    }
+    false
 }
 
 fn budget(
@@ -89,8 +133,16 @@ fn budget(
     set_limit: Option<f64>,
     kill: bool,
     unkill: bool,
+    force: bool,
 ) -> Result<()> {
     use thegn_core::store::ComputeLedgerStore;
+    let mutating = set_limit.is_some() || kill || unkill;
+    if mutating && !force && !budget_scope_configured(cfg, scope) {
+        let safe_scope = thegn_svc::lsp::sanitize_for_terminal(&format!("{scope:?}"));
+        return Err(crate::public_refusal(format!(
+            "placement: unknown budget scope {safe_scope}; expected `global`, `zone:<configured zone>` or `provider:<configured provider>`; pass --force to change it"
+        )));
+    }
     let db = Db::open()?;
     // Config-declared caps land first (the zone-CLI idiom), so `show` is live.
     thegn_core::zone::sync_compute_budget_caps(cfg, &db);
@@ -361,4 +413,55 @@ fn events(limit: usize) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{budget_scope_configured, explain_filter};
+    use thegn_core::config::Config;
+
+    #[test]
+    fn explain_filter_makes_a_relative_worktree_absolute() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        #[expect(clippy::disallowed_methods)]
+        let output = thegn_core::util::git_cmd(&repo)
+            .args(["-c", "commit.gpgsign=false", "init", "-q"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let sub = repo.join("src");
+        std::fs::create_dir(&sub).unwrap();
+        let canon = repo.canonicalize().unwrap();
+        assert_eq!(
+            explain_filter(Some(".".into()), &sub),
+            Some(canon.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            explain_filter(Some("/wt/a".into()), t.path()),
+            Some("/wt/a".into())
+        );
+        assert_eq!(explain_filter(None, t.path()), None);
+    }
+
+    #[test]
+    fn budget_scope_must_name_something_that_is_charged() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [zone.clientA]
+            [[placement.autoscale.managed]]
+            provider = "hetzner"
+            size = "cx32"
+            "#,
+        )
+        .unwrap();
+        assert!(budget_scope_configured(&cfg, "global"));
+        assert!(budget_scope_configured(&cfg, "zone:clientA"));
+        assert!(budget_scope_configured(&cfg, "provider:hetzner"));
+        assert!(!budget_scope_configured(&cfg, "zone:typo"));
+        assert!(!budget_scope_configured(&cfg, "provider:typo"));
+        assert!(!budget_scope_configured(&cfg, "provider:"));
+        assert!(!budget_scope_configured(&cfg, "globl"));
+    }
 }

@@ -99,6 +99,22 @@ construction (no admin row lists the plugin surface).
 - **THEN** a plugin with the required scope can `host.call` it immediately,
   with no new dispatch arm
 
+#### Scenario: Preview denies host calls under inbox and writer pressure
+
+- **WHEN** a live preview receives host-call requests behind an inbox flood or
+  while denial replies cannot yet be admitted by the resident writer
+- **THEN** it retains each bounded pending request until its denial is admitted
+  and resumes when writer capacity returns
+- **AND** exhaustion of the bounded request queue closes the session with a
+  visible failure instead of silently dropping a request
+
+#### Scenario: Preview transient notes follow arrival order
+
+- **WHEN** a rejected view or dropped event is followed by a valid view before
+  the same preview pump
+- **THEN** the valid view clears the earlier transient note
+- **AND** a later delivery diagnostic remains visible
+
 #### Scenario: A granted git call performs the verb
 
 - **WHEN** a plugin with the `git` scope calls `merge.add` for a worktree
