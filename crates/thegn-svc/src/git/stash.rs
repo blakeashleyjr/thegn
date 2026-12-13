@@ -148,7 +148,15 @@ fn stash_unstaged_within(loc: &GitLoc, message: &str, wait: std::time::Duration)
             "[thegn] temp index",
         ],
     )?;
-    let stashed = run_w(loc, &[], &["stash", "push", "-u", "-m", message]);
+    // `git stash push` exits 0 with "No local changes to save" when there is
+    // nothing to stash, so success is judged by whether `refs/stash` moved.
+    let stashed = stash_tip(loc).and_then(|before| {
+        run_w(loc, &[], &["stash", "push", "-u", "-m", message])?;
+        if stash_tip(loc)? == before {
+            bail!("no unstaged changes to stash; nothing was saved");
+        }
+        Ok(())
+    });
     // Always restore the index, even when the stash failed (e.g. nothing
     // unstaged to stash).
     #[cfg(test)]
@@ -167,6 +175,16 @@ fn stash_unstaged_within(loc: &GitLoc, message: &str, wait: std::time::Duration)
         (Err(stash), Err(restore)) => Err(stash.context(format!(
             "restoring the index after a failed stash also failed ({restore}); the temp commit \"[thegn] temp index\" is still on HEAD"
         ))),
+    }
+}
+
+/// The object id `refs/stash` points at, or `None` when there is no stash.
+fn stash_tip(loc: &GitLoc) -> Result<Option<String>> {
+    let (exit, out) = super::run_status(loc, &["rev-parse", "-q", "--verify", "refs/stash"])?;
+    match exit {
+        0 => Ok(Some(out.trim().to_owned())),
+        1 => Ok(None),
+        other => bail!("read refs/stash: git rev-parse exited {other}"),
     }
 }
 
@@ -323,6 +341,32 @@ mod tests {
         let patch = repo.out(&["stash", "show", "-p", "stash@{0}"]);
         assert!(patch.contains("b.txt"), "{patch}");
         assert!(!patch.contains("a.txt"), "{patch}");
+    }
+
+    /// Regression (THE-3434): with only staged changes, `git stash push -u`
+    /// after the temp commit has nothing to save and exits 0; the op must
+    /// report that rather than claim a stash that does not exist.
+    #[test]
+    fn stash_unstaged_reports_when_nothing_was_saved() {
+        let repo = TestRepo::new("st-unstaged-nothing");
+        ident(&repo.dir);
+        repo.commit_file("a.txt", "a1\n", "c0");
+        let head = repo.head();
+        let loc = repo.loc();
+        std::fs::write(repo.dir.join("a.txt"), "a2\n").unwrap();
+        git_in(&repo.dir, &["add", "a.txt"]);
+        let staged_before = repo.out(&["diff", "--cached"]);
+
+        let error = stash_unstaged_within(&loc, "unstaged only", std::time::Duration::from_secs(5))
+            .unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("nothing was saved"),
+            "{error:#}"
+        );
+        assert!(CliGit.stash_list(&loc).unwrap().is_empty());
+        assert_eq!(repo.head(), head, "temp commit was soft-reset away");
+        assert_eq!(repo.out(&["diff", "--cached"]), staged_before);
     }
 
     #[test]
