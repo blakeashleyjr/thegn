@@ -369,7 +369,14 @@ async fn cleanup(
         true
     } else {
         match process.leader.terminate() {
-            Ok(()) => true,
+            Ok(terminated) => {
+                // The leader was signalled even if its group was not; it must
+                // still be waited for and reaped below.
+                if let Some(error) = terminated.group_error {
+                    process.errors.push(format!("group termination: {error}"));
+                }
+                true
+            }
             Err(error) => {
                 process.errors.push(format!("termination: {error}"));
                 false
@@ -448,6 +455,20 @@ async fn cleanup(
         stderr_dropped_lines,
         stderr_truncated_lines,
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn cleanup_for_test(process: &mut Process) -> SessionOutcome {
+    let shared = Shared::new();
+    cleanup(
+        process,
+        &shared,
+        &mut Lines::new(),
+        &mut StderrCapture::new(),
+        &|_| {},
+        CloseReason::Shutdown,
+    )
+    .await
 }
 
 /// Constructed before handing the future to Tokio. Even an abort before first

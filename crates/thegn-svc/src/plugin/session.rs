@@ -11,6 +11,8 @@ use tokio::time::Instant;
 
 pub(super) mod admission;
 mod owner;
+#[cfg(test)]
+pub(crate) use owner::cleanup_for_test;
 pub use admission::SessionWriter;
 use admission::Shared;
 
