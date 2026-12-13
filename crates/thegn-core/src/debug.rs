@@ -55,12 +55,44 @@ pub fn unsupported_reason() -> Option<&'static str> {
 }
 
 /// argv to launch `program` (with `args`) under the debugger: `bs <program>
-/// [args…]` — the debugee is a positional argument and the rest are passed
-/// through to it.
+/// [-- args…]`. BugStalker takes the debugee as a positional argument and its
+/// arguments only after `--`, so an option-looking debugee argument is never
+/// parsed as a `bs` flag. Callers refuse an option-looking `program` first
+/// ([`program_refusal`]): `bs` would parse it as its own flag, and a `--` in
+/// front of it would make it a debugee argument instead.
 pub fn launch_argv(bin: &str, program: &str, args: &[String]) -> Vec<String> {
     let mut argv = vec![bin.to_string(), program.to_string()];
-    argv.extend(args.iter().cloned());
+    if !args.is_empty() {
+        argv.push("--".to_string());
+        argv.extend(args.iter().cloned());
+    }
     argv
+}
+
+/// Why `program` cannot be launched under BugStalker, or `None` when it can. A
+/// program name starting with `-` would be parsed as a `bs` option, so it is
+/// refused with the `./`-prefixed spelling that names the same file.
+pub fn program_refusal(program: &str) -> Option<String> {
+    if program.is_empty() {
+        return Some("debug program name is empty".to_string());
+    }
+    program.starts_with('-').then(|| {
+        format!(
+            "debug program '{program}' looks like an option and BugStalker would parse it as its own flag; use './{program}' to name the file"
+        )
+    })
+}
+
+/// Why `pid` cannot be attached to, or `None` when it can. BugStalker takes a
+/// positive 32-bit pid; `0` and negative values name process groups, not a
+/// process, and are refused.
+pub fn pid_refusal(pid: i64) -> Option<String> {
+    (pid <= 0 || pid > i64::from(i32::MAX)).then(|| {
+        format!(
+            "debug attach needs a positive process id (1..={}), got {pid}",
+            i32::MAX
+        )
+    })
 }
 
 /// argv to attach the debugger to a running process: `bs -p <pid>`.
@@ -106,6 +138,9 @@ pub struct DebugAdapterCaps {
 pub enum DebugAdapterError {
     Unsupported(&'static str),
     Platform(&'static str),
+    /// The session target itself is invalid (an option-looking program name or
+    /// a non-positive pid); the payload names what was wrong.
+    InvalidTarget(&'static str),
 }
 
 impl std::fmt::Display for DebugAdapterError {
@@ -113,6 +148,7 @@ impl std::fmt::Display for DebugAdapterError {
         match self {
             Self::Unsupported(op) => write!(f, "debug adapter does not support {op}"),
             Self::Platform(reason) => f.write_str(reason),
+            Self::InvalidTarget(what) => write!(f, "invalid debug target: {what}"),
         }
     }
 }
@@ -124,6 +160,7 @@ impl SeamError for DebugAdapterError {
         match self {
             Self::Unsupported(_) => ErrorClass::Unsupported,
             Self::Platform(_) => ErrorClass::NotInstalled,
+            Self::InvalidTarget(_) => ErrorClass::Other,
         }
     }
 
@@ -180,12 +217,22 @@ impl DebugAdapter for BugStalkerAdapter {
         if let Some(reason) = unsupported_reason() {
             return Err(DebugAdapterError::Platform(reason));
         }
+        if program_refusal(program).is_some() {
+            return Err(DebugAdapterError::InvalidTarget(
+                "program name must not be empty or start with '-'",
+            ));
+        }
         Ok(launch_argv(bin, program, args))
     }
 
     fn attach_argv(&self, bin: &str, pid: i64) -> Result<Vec<String>, DebugAdapterError> {
         if let Some(reason) = unsupported_reason() {
             return Err(DebugAdapterError::Platform(reason));
+        }
+        if pid_refusal(pid).is_some() {
+            return Err(DebugAdapterError::InvalidTarget(
+                "pid must be a positive 32-bit process id",
+            ));
         }
         Ok(attach_argv(bin, pid))
     }
@@ -213,12 +260,12 @@ fn bugstalker_report(
         Availability::Degraded(format!(
             "managed BugStalker {BS_PIN} not installed; run `thegn debug setup`"
         ))
-    } else if let Some(
-        Resolution::Override { path, .. } | Resolution::OnPath { path },
-    ) = resolution
+    } else if let Some(Resolution::Override { path, .. } | Resolution::OnPath { path }) = resolution
         && !is_resolved_file(path)
     {
-        Availability::Unavailable(format!("BugStalker executable was not found as a file: {path}"))
+        Availability::Unavailable(format!(
+            "BugStalker executable was not found as a file: {path}"
+        ))
     } else {
         Availability::Ready
     };
@@ -250,7 +297,11 @@ pub fn select_adapter(id: Option<&str>) -> Result<DebugAdapterKind, String> {
     let Some(id) = id else {
         return Ok(DebugAdapterKind::BugStalker);
     };
-    let Some(kind) = DebugAdapterKind::ALL.iter().copied().find(|kind| kind.as_str() == id) else {
+    let Some(kind) = DebugAdapterKind::ALL
+        .iter()
+        .copied()
+        .find(|kind| kind.as_str() == id)
+    else {
         return Err(format!(
             "unknown debug adapter '{id}'; available: {}",
             DebugAdapterKind::implemented()
@@ -313,6 +364,7 @@ mod tests {
             vec![
                 "bs".to_string(),
                 "./target/debug/app".into(),
+                "--".into(),
                 "--flag".into(),
                 "x".into()
             ]
@@ -322,6 +374,38 @@ mod tests {
             launch_argv("/opt/bs", "prog", &[]),
             vec!["/opt/bs".to_string(), "prog".into()]
         );
+    }
+
+    #[test]
+    fn option_looking_programs_are_refused_with_a_path_hint() {
+        // `thegn debug run -- --version` must not become `bs --version`.
+        let refusal = program_refusal("--version").expect("refused");
+        assert!(refusal.contains("'./--version'"), "{refusal}");
+        assert!(program_refusal("-x").is_some());
+        assert!(program_refusal("").is_some());
+        assert_eq!(program_refusal("./--version"), None);
+        assert_eq!(program_refusal("prog"), None);
+        if platform_supported() {
+            assert!(matches!(
+                BugStalkerAdapter::new(None).launch_argv("bs", "--version", &[]),
+                Err(DebugAdapterError::InvalidTarget(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn non_positive_pids_are_refused() {
+        for pid in [0, -1, i64::from(i32::MAX) + 1] {
+            assert!(pid_refusal(pid).is_some(), "pid {pid} accepted");
+        }
+        assert_eq!(pid_refusal(1), None);
+        assert_eq!(pid_refusal(i64::from(i32::MAX)), None);
+        if platform_supported() {
+            assert!(matches!(
+                BugStalkerAdapter::new(None).attach_argv("bs", 0),
+                Err(DebugAdapterError::InvalidTarget(_))
+            ));
+        }
     }
 
     #[test]
@@ -439,8 +523,16 @@ mod tests {
             select_adapter(Some("bugstalker")),
             Ok(DebugAdapterKind::BugStalker)
         );
-        assert!(select_adapter(Some("dap")).unwrap_err().contains("reserved"));
-        assert!(select_adapter(Some("custom")).unwrap_err().contains("unknown"));
+        assert!(
+            select_adapter(Some("dap"))
+                .unwrap_err()
+                .contains("reserved")
+        );
+        assert!(
+            select_adapter(Some("custom"))
+                .unwrap_err()
+                .contains("unknown")
+        );
     }
 
     #[test]

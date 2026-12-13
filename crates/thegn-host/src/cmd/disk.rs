@@ -95,8 +95,9 @@ struct LaneRemoval {
 }
 
 /// One lane left untouched, with the evidence that kept it. `eligibility` is the
-/// report's class, or `retained` when the apply's own re-check kept a lane the
-/// report had called eligible.
+/// report's class or, when the apply's own re-check kept a lane the report had
+/// called eligible, the fresh class from that re-check (`held` or `unknown`).
+/// A removal that failed part way is `retained`.
 #[derive(Debug, Serialize)]
 struct LaneSkip {
     lane: String,
@@ -518,8 +519,9 @@ fn lane_holds_sources(lane: &std::path::Path) -> bool {
 
 /// Re-prove one reported lane immediately before removing its build output.
 ///
-/// Returns the directory to remove and the apparent bytes in it, or the reason
-/// the lane must be left alone. Everything is read again here rather than
+/// Returns the directory to remove and the apparent bytes in it, or the fresh
+/// eligibility class (`held` or `unknown`) and the reason the lane must be left
+/// alone. Everything is read again here rather than
 /// trusted from the report, so a lane that became active, changed hands, or
 /// changed shape between the dry run and the apply is retained.
 fn verified_reclaim_target(
@@ -527,29 +529,39 @@ fn verified_reclaim_target(
     root: &std::path::Path,
     now: u64,
     live_worktrees: &std::collections::HashSet<String>,
-) -> std::result::Result<(std::path::PathBuf, u64, Vec<std::fs::File>), String> {
+) -> std::result::Result<(std::path::PathBuf, u64, Vec<std::fs::File>), (&'static str, String)> {
+    // Changed or ambiguous evidence is `unknown`; a lane that may be building
+    // is `held`, matching the classes the dry run uses.
+    let unknown = |reason: String| ("unknown", reason);
     let lane = std::path::Path::new(&row.path);
     if lane.parent() != Some(root) {
-        return Err("lane is no longer a direct child of this target/lanes".into());
+        return Err(unknown(
+            "lane is no longer a direct child of this target/lanes".into(),
+        ));
     }
-    let identity = lane_identity(lane).map_err(|error| format!("lane is unreadable: {error}"))?;
+    let identity =
+        lane_identity(lane).map_err(|error| unknown(format!("lane is unreadable: {error}")))?;
     let Some(reported) = row.identity.as_ref() else {
-        return Err("lane identity was unavailable at report time".into());
+        return Err(unknown(
+            "lane identity was unavailable at report time".into(),
+        ));
     };
     if reported != &identity {
-        return Err("lane directory identity changed after the report".into());
+        return Err(unknown(
+            "lane directory identity changed after the report".into(),
+        ));
     }
     let kind = lane_kind(lane);
     if kind.label() != row.kind {
-        return Err(format!(
+        return Err(unknown(format!(
             "lane kind changed after the report ({} -> {})",
             row.kind,
             kind.label()
-        ));
+        )));
     }
     let (owner, branch) = lane_checkout(lane);
     if owner != row.owner || branch != row.branch {
-        return Err("lane ownership changed after the report".into());
+        return Err(unknown("lane ownership changed after the report".into()));
     }
     // Activity last of the evidence checks, and immediately before the removal:
     // the Cargo lock probe is the only guard that can see a build starting.
@@ -566,22 +578,25 @@ fn verified_reclaim_target(
         now,
     );
     if eligibility != "eligible" {
-        return Err(format!("lane is now {eligibility}: {reason}"));
+        return Err((eligibility, format!("lane is now {eligibility}: {reason}")));
     }
     let bare_proven = matches!(bare, Some(Ok(_)));
     let Some(target) = lane_reclaim_target(kind, lane, bare_proven) else {
-        return Err("not a build lane: no build output to reclaim".into());
+        return Err(unknown(
+            "not a build lane: no build output to reclaim".into(),
+        ));
     };
     let build_bytes = lane_build_bytes(kind, &usage);
-    if usage.total_bytes != row.bytes || build_bytes != row.build_bytes {
-        return Err("lane contents changed after the report".into());
-    }
     if usage.newest_mtime != row.newest_mtime {
-        return Err("lane was written after the report".into());
+        // A write since the report is fresh activity: a build may own the lane.
+        return Err(("held", "lane was written after the report".into()));
+    }
+    if usage.total_bytes != row.bytes || build_bytes != row.build_bytes {
+        return Err(unknown("lane contents changed after the report".into()));
     }
     // Hold every Cargo lock across the removal, so a build that starts now
     // blocks on the lock instead of building into a half-deleted tree.
-    let guards = lock_all_cargo_locks(&target)?;
+    let guards = lock_all_cargo_locks(&target).map_err(|reason| ("held", reason))?;
     Ok((target, build_bytes, guards))
 }
 
@@ -601,16 +616,19 @@ fn apply_lane_plan(
     let started = std::time::Instant::now();
     let mut reclaimed_bytes = 0u64;
     let mut removed: Vec<LaneRemoval> = Vec::new();
-    let mut skip_details: std::collections::BTreeMap<String, LaneSkip> =
+    // Accounting is keyed by the row's index in the report, never by its
+    // display name: two non-UTF-8 lane names can share one lossy spelling.
+    let mut removed_rows: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut skip_details: std::collections::BTreeMap<usize, LaneSkip> =
         std::collections::BTreeMap::new();
 
-    for row in &report.lanes {
+    for (index, row) in report.lanes.iter().enumerate() {
         if row.eligibility != "eligible" {
             continue; // reported held/unknown: never a candidate
         }
         if row.build_bytes == 0 {
             skip_details.insert(
-                row.lane.clone(),
+                index,
                 LaneSkip {
                     lane: row.lane.clone(),
                     eligibility: row.eligibility.to_string(),
@@ -622,14 +640,14 @@ fn apply_lane_plan(
         let (target, bytes, guards) = match verified_reclaim_target(row, root, now, live_worktrees)
         {
             Ok(verified) => verified,
-            Err(reason) => {
+            Err((eligibility, reason)) => {
                 skip_details.insert(
-                    row.lane.clone(),
+                    index,
                     LaneSkip {
                         lane: row.lane.clone(),
                         // The lane was eligible at report time but the apply's
-                        // own re-check kept it, so it is no longer a candidate.
-                        eligibility: "retained".to_string(),
+                        // own re-check kept it: report the fresh class.
+                        eligibility: eligibility.to_string(),
                         reason,
                     },
                 );
@@ -641,6 +659,7 @@ fn apply_lane_plan(
         match outcome {
             Ok(()) => {
                 reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                removed_rows.insert(index);
                 removed.push(LaneRemoval {
                     lane: row.lane.clone(),
                     path: target.to_string_lossy().into_owned(),
@@ -655,7 +674,7 @@ fn apply_lane_plan(
                 let reclaimed = bytes.saturating_sub(remaining);
                 reclaimed_bytes = reclaimed_bytes.saturating_add(reclaimed);
                 skip_details.insert(
-                    row.lane.clone(),
+                    index,
                     LaneSkip {
                         lane: row.lane.clone(),
                         eligibility: "retained".to_string(),
@@ -672,11 +691,11 @@ fn apply_lane_plan(
     // Every lane not removed is accounted for, including the ones the dry run
     // already reported as held or unknown.
     let mut skipped: Vec<LaneSkip> = Vec::new();
-    for row in &report.lanes {
-        if removed.iter().any(|done| done.lane == row.lane) {
+    for (index, row) in report.lanes.iter().enumerate() {
+        if removed_rows.contains(&index) {
             continue;
         }
-        if let Some(detail) = skip_details.remove(&row.lane) {
+        if let Some(detail) = skip_details.remove(&index) {
             skipped.push(detail);
         } else {
             skipped.push(LaneSkip {
@@ -1311,6 +1330,8 @@ mod lane_tests {
             .iter()
             .find(|skip| skip.lane == "first")
             .expect("first is reported as skipped");
+        // The spec's class for a lane that activated since the dry run.
+        assert_eq!(skipped.eligibility, "held");
         assert!(skipped.reason.contains("held"), "{}", skipped.reason);
         assert!(
             skipped.reason.contains("build may be running"),
@@ -1347,6 +1368,7 @@ mod lane_tests {
             "{}",
             skipped.reason
         );
+        assert_eq!(skipped.eligibility, "held");
     }
 
     #[test]
@@ -1372,6 +1394,56 @@ mod lane_tests {
             "{}",
             skipped.reason
         );
+        // Changed evidence is ambiguous, not a running build.
+        assert_eq!(skipped.eligibility, "unknown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_lane_names_sharing_a_lossy_spelling_are_accounted_separately() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target").join("lanes");
+        fs::create_dir_all(&root).unwrap();
+        let names = [b"a\xff".as_slice(), b"a\xfe".as_slice()];
+        for name in names {
+            let lane = root.join(std::ffi::OsStr::from_bytes(name));
+            if fs::create_dir(&lane).is_err() {
+                return; // The filesystem refuses non-UTF-8 names: not testable.
+            }
+            checkout_lane(&lane, "branch");
+        }
+        backdate(
+            &root,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400),
+        );
+        let now = u64::try_from(thegn_core::util::now()).unwrap();
+        let report = report_for(&root, now);
+        assert_eq!(report.lanes.len(), 2);
+        assert!(report.lanes.iter().all(|lane| lane.lane == "a\u{FFFD}"));
+        assert!(
+            report
+                .lanes
+                .iter()
+                .all(|lane| lane.eligibility == "eligible"),
+            "{:?}",
+            report.lanes
+        );
+
+        let applied = apply_lane_plan(&root, &report, now, &std::collections::HashSet::new());
+        // Removal fails closed on the lossy path; each lane keeps its own
+        // re-check record instead of one overwriting the other and the second
+        // falling back to its stale dry-run `eligible` class.
+        assert!(applied.removed.is_empty(), "{:?}", applied.removed);
+        assert_eq!(applied.skipped.len(), 2);
+        for skipped in &applied.skipped {
+            assert_eq!(skipped.eligibility, "unknown", "{skipped:?}");
+            assert!(skipped.reason.contains("unreadable"), "{}", skipped.reason);
+        }
+        for name in names {
+            let lane = root.join(std::ffi::OsStr::from_bytes(name));
+            assert!(lane.join("target/debug/artifact.bin").is_file());
+        }
     }
 
     #[test]

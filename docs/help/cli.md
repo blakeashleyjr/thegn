@@ -404,7 +404,8 @@ worktree.
 `thegn wt disk --lanes --apply` reclaims the build output of the lanes marked
 `eligible`, re-checking each lane's identity, owner, activity and lock
 immediately before removal. A lane that started building or changed hands in the
-meantime is kept and its reason printed. Only build output is removed: a
+meantime is kept and its reason printed; `--json` reports it `held` when a
+build may own it, otherwise `unknown`. Only build output is removed: a
 checkout lane keeps its `.git`, `Cargo.toml` and sources.
 
 A bare Cargo target lane (no `Cargo.toml`, no `.git`) is removed whole only when

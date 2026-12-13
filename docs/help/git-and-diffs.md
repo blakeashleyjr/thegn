@@ -188,7 +188,10 @@ environment override. This is trusted user/workspace configuration, not a key
 a repository may set through `.thegn.toml`.
 
 `Alt-/` opens a plain `git diff` in a pane; `thegn wt diff` prints one
-from any shell.
+from any shell. Without `--base`, it diffs against the branch point with the
+default branch that `origin/HEAD` names: the local branch when it is current,
+or the remote-tracking `origin/<branch>` when the local branch is missing or
+strictly behind it.
 
 ## Structural diffs (difftastic)
 
