@@ -12,12 +12,14 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    `## [<version>] — <date>` heading in `CHANGELOG.md`; add the compare/tag
    links at the bottom.
 3. **Land on `main`** (via `thegn land` / the merge queue) and pull.
-4. **Verify the full Nix install:** `just nix-build-full` (or dispatch `ci.yml`,
-   which builds `.#default` on `workflow_dispatch`). The routine gate only
-   builds `.#thegn-nobridge` — the shipped binary without the static-musl
-   provider bridge — because building the bridge doubles the job. `nix profile
-install github:blakeashleyjr/thegn` gives users `.#default`, bridge included,
-   so it must be proven before a tag even though no release asset comes from it.
+4. **Verify the x86_64 Nix bridge before tagging.** On an x86_64-linux-capable
+   Nix builder, run `nix build .#packages.x86_64-linux.thegn-musl` (or dispatch
+   `ci.yml`, whose x86_64 job builds this package and `.#default`). This check is
+   required even when `just nix-build-full` passes locally on a different
+   architecture: that build may not evaluate or build the x86_64 bridge.
+   `nix profile install github:blakeashleyjr/thegn` gives users `.#default`,
+   bridge included, so the bridge derivation must be proven before a tag even
+   though no release asset comes from it.
 5. **Rehearse the build locally** before tagging. Every archive must carry the
    resident bridge `thegn-musl`: the workflow's `bridge` job builds it once and
    each target archive includes it; `just release-artifacts` takes it from

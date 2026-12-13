@@ -322,7 +322,11 @@
         # Nix's pkg-config setup can request system SQLite even though the
         # workspace enables rusqlite's bundled feature. Force libsqlite3-sys
         # to compile its bundled copy for both host and musl build scripts.
-        LIBSQLITE3_SYS_USE_PKG_CONFIG = "0";
+        # cargoUseSystemLibs resets this in preConfigureHooks, so set it again
+        # in preBuild, which the Cargo hook runs immediately before Cargo.
+        preBuild = ''
+          export LIBSQLITE3_SYS_USE_PKG_CONFIG=0
+        '';
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = muslCc;
         CC_x86_64_unknown_linux_musl = muslCc;
         nativeBuildInputs = [muslCross.stdenv.cc];
