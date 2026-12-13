@@ -71,8 +71,9 @@ struct Facts<'a> {
 /// should take. Never opens the microphone, so it cannot prove device access.
 fn readiness(cfg: &VoiceConfig, facts: &Facts) -> Option<String> {
     if !facts.channel_allowed {
+        // Voice is stable today, so this only fires if a future channel gates it.
         return Some(
-            "voice is experimental and off on the stable channel; relaunch with THEGN_CHANNEL=dev"
+            "voice is not available on the current release channel; see `thegn help release-channels`"
                 .into(),
         );
     }
@@ -181,6 +182,31 @@ fn validate_credential_reference(reference: &str) -> Result<()> {
     Ok(())
 }
 
+/// Model used when `voice setup` gets no `--model`; `None` means prompt.
+/// Non-embedded providers keep the configured server model, since an
+/// OpenAI-compatible server may reject a local Whisper name like `base.en`.
+fn default_model(kind: &str, yes: bool, current: &str, recommended: &str) -> Option<String> {
+    if kind != "embedded" {
+        let keep = if current.is_empty() {
+            recommended
+        } else {
+            current
+        };
+        return Some(keep.into());
+    }
+    yes.then(|| recommended.into())
+}
+
+/// Store `--endpoint` after validating it for every provider kind, so a later
+/// switch to `kind = "http"` cannot fail config load on a value setup accepted.
+fn set_endpoint(voice: &mut VoiceConfig, endpoint: Option<String>) -> Result<()> {
+    if let Some(endpoint) = endpoint {
+        thegn_svc::voice_http::validate_endpoint(&endpoint)?;
+        voice.endpoint = endpoint;
+    }
+    Ok(())
+}
+
 fn remove_model(dir: &std::path::Path, name: &str) -> Result<()> {
     models::remove(dir, name)
 }
@@ -264,11 +290,13 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
             let recommended = if language == "en" { "base.en" } else { "base" };
             let selected = match model {
                 Some(v) => v,
-                None if yes || kind != "embedded" => recommended.into(),
-                None => prompt(
-                    "Whisper model (tiny/base/small; .en for English)",
-                    recommended,
-                )?,
+                None => match default_model(&kind, yes, &cfg.voice.model, recommended) {
+                    Some(v) => v,
+                    None => prompt(
+                        "Whisper model (tiny/base/small; .en for English)",
+                        recommended,
+                    )?,
+                },
             };
             let provider = match kind.as_str() {
                 "embedded" => VoiceKind::Embedded,
@@ -284,9 +312,7 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
             voice.model = selected;
             voice.model_path = model_path.map(|p| p.to_string_lossy().into_owned());
             voice.live_preview = !final_only;
-            if let Some(endpoint) = endpoint {
-                voice.endpoint = endpoint;
-            }
+            set_endpoint(&mut voice, endpoint)?;
             if let Some(reference) = credential {
                 validate_credential_reference(&reference)?;
                 voice.credential = Some(reference);
@@ -468,13 +494,65 @@ mod tests {
     }
 
     #[test]
+    fn setup_without_model_keeps_the_configured_server_model() {
+        // HUNT-host-39: rerunning HTTP setup without --model replaced the
+        // server model with the local Whisper recommendation.
+        assert_eq!(
+            default_model("http", false, "Systran/faster-whisper-small", "base.en").as_deref(),
+            Some("Systran/faster-whisper-small")
+        );
+        assert_eq!(
+            default_model("command", true, "custom", "base").as_deref(),
+            Some("custom")
+        );
+        assert_eq!(
+            default_model("http", false, "", "base.en").as_deref(),
+            Some("base.en")
+        );
+        assert_eq!(
+            default_model("embedded", true, "small", "base.en").as_deref(),
+            Some("base.en")
+        );
+        assert_eq!(default_model("embedded", false, "small", "base.en"), None);
+    }
+
+    #[test]
+    fn setup_validates_endpoint_for_every_kind() {
+        // HUNT-host-39: `--kind command --endpoint 'not a url'` was saved
+        // unvalidated and broke config load after a switch to kind = "http".
+        let mut voice = VoiceConfig {
+            kind: VoiceKind::Command,
+            ..VoiceConfig::default()
+        };
+        let before = voice.endpoint.clone();
+        assert!(set_endpoint(&mut voice, Some("not a url".into())).is_err());
+        assert_eq!(voice.endpoint, before);
+        set_endpoint(&mut voice, Some("https://build-host-1/stt".into())).unwrap();
+        assert_eq!(voice.endpoint, "https://build-host-1/stt");
+        set_endpoint(&mut voice, None).unwrap();
+        assert_eq!(voice.endpoint, "https://build-host-1/stt");
+    }
+
+    #[test]
+    fn readiness_channel_message_does_not_claim_voice_is_experimental() {
+        // HUNT-host-39: Feature::Voice is stable; the gate text said otherwise.
+        assert!(
+            thegn_core::channel::Feature::Voice.allowed_in(thegn_core::channel::Channel::Stable)
+        );
+        let cfg = VoiceConfig::default();
+        let msg = readiness(&cfg, &facts(false, true, true)).unwrap();
+        assert!(!msg.contains("experimental"), "{msg}");
+        assert!(!msg.contains("THEGN_CHANNEL=dev"), "{msg}");
+    }
+
+    #[test]
     fn readiness_names_the_next_step_in_order() {
         let mut cfg = VoiceConfig {
             kind: VoiceKind::Embedded,
             ..VoiceConfig::default()
         };
-        let stable = readiness(&cfg, &facts(false, true, true)).unwrap();
-        assert!(stable.contains("THEGN_CHANNEL=dev"));
+        let gated = readiness(&cfg, &facts(false, true, true)).unwrap();
+        assert!(gated.contains("release channel"));
         assert!(
             readiness(&cfg, &facts(true, true, true))
                 .unwrap()
