@@ -506,9 +506,8 @@ pub(crate) fn report(cfg: &Config) {
         let unbound = names("unbound");
         if !s("unbound_error").is_empty() {
             outln!(
-                "               unbound sandboxes: unknown ({}; thegn env reap --provider {} lists them)",
-                s("unbound_error"),
-                s("provider")
+                "               unbound sandboxes: unknown ({})",
+                s("unbound_error")
             );
         } else if !unbound.is_empty() {
             outln!(
