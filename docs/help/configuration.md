@@ -202,6 +202,14 @@ missing or unavailable; presence checks do not cache that result as absent.
   `conditional_create = false` only for a compatible store that rejects that
   request header. Each hibernation capture uses its own immutable id with a
   128-bit random generation suffix, even when captures share a HEAD and second.
+  A relative local `dir` resolves against `$XDG_STATE_HOME/thegn`, never the
+  working directory; if `XDG_STATE_HOME` is not absolute, the host falls back
+  to `$HOME/.local/state`. Stray non-directory entries in a snapshot prefix
+  (including names that are not valid snapshot IDs) are skipped with a warning;
+  symlinked entries are refused. Before upgrading with an existing relative
+  `dir`, set it to the absolute path of the old store or move that store to the
+  new state-relative location before restarting the host. Otherwise restore
+  looks for saved IDs under the newly resolved root.
 - `[placement.fleet_budget.<provider>]` — hourly burn budgets per provider
   (`fly`, `sprites`, `daytona`, `hetzner`, `digitalocean`, `machine0`),
   checked against the `thegn fleet cost` estimate. `warn_hourly` turns the

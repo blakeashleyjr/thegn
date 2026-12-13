@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use sha2::{Digest, Sha256};
 use thegn_core::config::Config;
-use thegn_core::config_env_tables::SnapshotStoreConfig;
+use thegn_core::config_env_tables::{SnapshotBackend, SnapshotStoreConfig};
 use thegn_core::lifecycle::{HibernateCandidate, decide_hibernate};
 use thegn_core::remote::GitLoc;
 use thegn_core::snapshot_meta::{
@@ -270,14 +270,20 @@ enum Cycle {
     FinishDestroy(HibernationRow),
 }
 
-fn note_cycle_failure(worktree: &str, error: &anyhow::Error) -> String {
+fn note_cycle_failure(worktree: &str, backend: SnapshotBackend, error: &anyhow::Error) -> String {
     let collision = error.downcast_ref::<SnapshotAlreadyExists>().is_some();
-    let warning = if collision {
-        format!(
+    let warning = match (collision, backend) {
+        // `conditional_create` only exists for S3: a store that rejects
+        // `If-None-Match` can surface as a spurious conflict.
+        (true, SnapshotBackend::S3) => format!(
             "hibernate {worktree}: {error}; the sandbox is kept (snapshot object already exists; if this store rejects conditional writes set [lifecycle.snapshot] conditional_create = false)"
-        )
-    } else {
-        format!("hibernate {worktree}: {error}; the sandbox is kept (will retry later)")
+        ),
+        (true, SnapshotBackend::Local) => format!(
+            "hibernate {worktree}: {error}; the sandbox is kept (snapshot object already exists in the local snapshot directory; will retry later with a new generation)"
+        ),
+        (false, _) => {
+            format!("hibernate {worktree}: {error}; the sandbox is kept (will retry later)")
+        }
     };
     if let Ok(mut f) = failures().lock() {
         f.insert(worktree.to_string(), Instant::now());
@@ -295,7 +301,11 @@ fn spawn_cycle(cfg: Config, cycle: Cycle) {
         match cycle {
             Cycle::Hibernate { worktree, env_name } => {
                 if let Err(e) = hibernate_one(&cfg, &worktree, &env_name) {
-                    thegn_core::msg::warn(&note_cycle_failure(&worktree, &e));
+                    thegn_core::msg::warn(&note_cycle_failure(
+                        &worktree,
+                        cfg.lifecycle.snapshot.backend,
+                        &e,
+                    ));
                     // The intent row must not outlive a failed capture: the VM
                     // is alive and the snapshot is not trustworthy.
                     if let Ok(db) = thegn_core::db::Db::open()
@@ -1217,15 +1227,22 @@ mod tests {
         let collision = anyhow::Error::new(SnapshotAlreadyExists {
             object: "repo/gen/manifest.json".into(),
         });
-        let warning = note_cycle_failure(&collision_worktree, &collision);
+        let warning = note_cycle_failure(&collision_worktree, SnapshotBackend::S3, &collision);
         assert!(warning.contains("snapshot object already exists"));
         assert!(warning.contains("conditional_create = false"));
         assert!(failures().lock().unwrap().contains_key(&collision_worktree));
         failures().lock().unwrap().remove(&collision_worktree);
 
+        // The S3-only knob is never suggested for a local-store collision.
+        let warning = note_cycle_failure(&collision_worktree, SnapshotBackend::Local, &collision);
+        assert!(warning.contains("snapshot object already exists"));
+        assert!(!warning.contains("conditional_create"));
+        assert!(failures().lock().unwrap().contains_key(&collision_worktree));
+        failures().lock().unwrap().remove(&collision_worktree);
+
         let ordinary_worktree = format!("/wt/hibernator-ordinary-{}", std::process::id());
         let ordinary = anyhow::anyhow!("network failure");
-        let warning = note_cycle_failure(&ordinary_worktree, &ordinary);
+        let warning = note_cycle_failure(&ordinary_worktree, SnapshotBackend::Local, &ordinary);
         assert!(warning.contains("will retry later"));
         assert!(failures().lock().unwrap().contains_key(&ordinary_worktree));
         failures().lock().unwrap().remove(&ordinary_worktree);

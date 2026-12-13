@@ -2111,6 +2111,13 @@
       "changes": [
         "fix-revtunnel-connection-admission"
       ]
+    },
+    {
+      "issue": "THE-3348",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "the-3348-snapshot-store"
+      ]
     }
   ]
 }
