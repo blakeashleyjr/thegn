@@ -2876,7 +2876,10 @@ mod tests {
         fn report_health(&self, ok: bool) {
             self.health.lock().unwrap().push(ok);
         }
-        fn session_pid<'a>(&'a self, session: &'a str) -> futures::future::BoxFuture<'a, Option<u32>> {
+        fn session_pid<'a>(
+            &'a self,
+            session: &'a str,
+        ) -> futures::future::BoxFuture<'a, Option<u32>> {
             let pid = self
                 .pids
                 .iter()
@@ -2888,7 +2891,11 @@ mod tests {
 
     fn scripted_session(
         sid: &str,
-    ) -> (ExecSession, tokio_mpsc::Sender<ExecFrame>, tokio_mpsc::Receiver<ExecControl>) {
+    ) -> (
+        ExecSession,
+        tokio_mpsc::Sender<ExecFrame>,
+        tokio_mpsc::Receiver<ExecControl>,
+    ) {
         let (frames_tx, frames) = tokio_mpsc::channel::<ExecFrame>(8);
         let (control, control_rx) = tokio_mpsc::channel::<ExecControl>(8);
         let (_sid_tx, session_id) = tokio::sync::watch::channel(Some(sid.to_string()));
