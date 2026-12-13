@@ -485,6 +485,34 @@ it; a missing trusted attestation SHALL name that requirement.
 - **THEN** `set-status done` is not gated and behaves exactly as it did before
   this change
 
+#### Scenario: Reap does not auto-close a row the done gate would refuse
+
+- **WHEN** `dispatch reap --apply` (or the daemon's periodic reaper) plans a
+  row whose artifact, report, and trusted attestation all look complete, but
+  the row's typed dispatch kind refuses a gated close or its report is bound to
+  an older or changed artifact commit
+- **THEN** the row is not closed `done`: it is reported as needing a decision
+  (or as unknown when the binding or kind cannot be read), matching the
+  refusal `set-status done` would give
+
+### Requirement: Dispatch put and row identity reject ambiguous input
+
+`thegn dispatch put` SHALL refuse `--force-reason` when no `--chunk` is given,
+since only a chunk put has a gate to override. Every verb that records a
+worktree path on a roster row SHALL refuse a worktree whose canonical path is
+not valid UTF-8 instead of storing a lossy copy.
+
+#### Scenario: A put without a chunk refuses a force reason
+
+- **WHEN** `dispatch put` is given `--force-reason` without `--chunk`
+- **THEN** it exits non-zero naming the flag and writes no row
+
+#### Scenario: A non-UTF-8 worktree path is refused
+
+- **WHEN** a dispatch verb is given a worktree whose canonical path is not
+  valid UTF-8
+- **THEN** it exits non-zero naming the worktree and writes no row
+
 ### Requirement: Dispatch verification is a read-only CLI verb
 
 `thegn dispatch verify <id>` SHALL report the run-completion verdict for one
