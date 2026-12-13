@@ -517,8 +517,10 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let error = load_repo_map_read_only(temp.path(), 32, Some(&malformed), None)
-            .expect_err("an unrelated semantic schema error must propagate");
+        let error = match load_repo_map_read_only(temp.path(), 32, Some(&malformed), None) {
+            Err(error) => error,
+            Ok(_) => panic!("an unrelated semantic schema error must propagate"),
+        };
         assert!(!missing_sem_entity_table(&error));
     }
 }

@@ -1007,7 +1007,7 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
         std::slice::from_ref(&callee_id),
         &[SemEdgeRow {
             src_id: caller_id,
-            dst_id: callee_id,
+            dst_id: callee_id.clone(),
             kind: "call".to_string(),
         }],
     )
