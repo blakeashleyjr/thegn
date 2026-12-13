@@ -542,7 +542,7 @@ mod tests {
                     start_time: 0,
                     start_ticks: None,
                     name: "node".into(),
-                    cpu_pct: 30.0,
+                    cpu_pct: Some(30.0),
                     rss_bytes: 1 << 20,
                     run_secs: 0,
                     owner: thegn_metrics::ProcOwner::Pane(1),

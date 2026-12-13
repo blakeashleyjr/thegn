@@ -41,7 +41,7 @@ fn make_overlay() -> MonitorOverlay {
         start_ticks: Some(170),
         name: "worker".into(),
         owner: thegn_metrics::ProcOwner::Other,
-        cpu_pct: 0.0,
+        cpu_pct: Some(0.0),
         rss_bytes: 0,
         depth: 0,
         elided_parent: false,

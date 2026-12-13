@@ -637,13 +637,13 @@ fn process_cells(
                         Cell::Text(procs_view::owner_label(row.owner), Tok::Slot(S::Ghost))
                     }
                     ColId::Cpu => Cell::Text(
-                        format_cpu(primed.then_some(f64::from(row.cpu_pct))),
+                        format_cpu(primed.then_some(row.cpu_pct).flatten().map(f64::from)),
                         Tok::Hue(Hue::Teal),
                     ),
-                    ColId::CpuBar if primed => Cell::Bar(
+                    ColId::CpuBar if primed && row.cpu_pct.is_some() => Cell::Bar(
                         // This currently visualizes total CPU clamped to one core;
                         // user/system split and multi-core scaling are deferred.
-                        (row.cpu_pct / 100.0).clamp(0.0, 1.0),
+                        (row.cpu_pct.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
                         *width,
                         Tok::Hue(Hue::Teal),
                     ),
@@ -978,7 +978,7 @@ mod tests {
             start_ticks: None,
             name: "worker".into(),
             owner: thegn_metrics::ProcOwner::Other,
-            cpu_pct: 0.0,
+            cpu_pct: Some(0.0),
             rss_bytes: 0,
             depth: 0,
             elided_parent: false,
@@ -987,6 +987,42 @@ mod tests {
         assert!(matches!(
             &cells[0][0],
             Cell::Text(value, Tok::Slot(S::Ghost)) if value.trim() == "—"
+        ));
+    }
+
+    #[test]
+    fn unavailable_process_cpu_renders_dash_while_measured_zero_renders_numeric() {
+        let mut row = ProcRow {
+            pid: 41,
+            start_time: 1,
+            start_ticks: None,
+            name: "worker".into(),
+            owner: thegn_metrics::ProcOwner::Other,
+            cpu_pct: None,
+            rss_bytes: 0,
+            depth: 0,
+            elided_parent: false,
+        };
+        let fitted = [(ColId::Cpu, 6), (ColId::CpuBar, 5)];
+        let absent = process_cells(std::slice::from_ref(&row), &fitted, false, true);
+        assert!(matches!(
+            &absent[0][0],
+            Cell::Text(value, Tok::Hue(Hue::Teal)) if value.trim() == "—"
+        ));
+        assert!(matches!(
+            &absent[0][1],
+            Cell::Text(value, Tok::Hue(Hue::Teal)) if value.trim() == "—"
+        ));
+
+        row.cpu_pct = Some(0.0);
+        let zero = process_cells(&[row], &fitted, false, true);
+        assert!(matches!(
+            &zero[0][0],
+            Cell::Text(value, Tok::Hue(Hue::Teal)) if value.contains("0.0")
+        ));
+        assert!(matches!(
+            &zero[0][1],
+            Cell::Bar(frac, 5, Tok::Hue(Hue::Teal)) if *frac == 0.0
         ));
     }
 
@@ -1060,7 +1096,7 @@ mod tests {
             start_ticks: None,
             name: "worker".into(),
             owner: thegn_metrics::ProcOwner::Other,
-            cpu_pct: 1.0,
+            cpu_pct: Some(1.0),
             rss_bytes: 4096,
             depth: 0,
             elided_parent: false,
@@ -1073,7 +1109,7 @@ mod tests {
                     start_time: 1,
                     start_ticks: None,
                     name: "worker".into(),
-                    cpu_pct: 1.0,
+                    cpu_pct: Some(1.0),
                     rss_bytes: 4096,
                     run_secs: 1,
                     owner: thegn_metrics::ProcOwner::Other,
