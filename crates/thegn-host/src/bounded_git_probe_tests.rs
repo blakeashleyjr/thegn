@@ -312,3 +312,27 @@ fn budget_is_released_only_when_nothing_can_outlive_the_capture() {
 
 #[path = "platform/bounded_capability_tests.rs"]
 mod capability_process_tests;
+
+#[test]
+fn capability_lane_test_lock_is_reentrant_per_thread_and_exclusive_across_threads() {
+    let outer = capability_lane_test_lock();
+    // A timed test holding the lane must not deadlock its own capture.
+    let inner = capability_lane_test_lock();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
+        let _held = capability_lane_test_lock();
+        entered_tx.send(()).unwrap();
+    });
+    drop(inner);
+    assert!(
+        entered_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err(),
+        "another thread entered while this thread still held the lane"
+    );
+    drop(outer);
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("lane released after the last token dropped");
+    other.join().unwrap();
+}

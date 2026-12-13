@@ -1561,9 +1561,18 @@ mod tests {
 
     #[test]
     fn normalize_hidden_path_keeps_root_and_leading_parent() {
-        assert_eq!(normalize_hidden_path(Path::new("/../a/./b/")), PathBuf::from("/a/b"));
-        assert_eq!(normalize_hidden_path(Path::new("../a/..")), PathBuf::from(".."));
-        assert_eq!(normalize_hidden_path(Path::new("a/b/../../..")), PathBuf::from(".."));
+        assert_eq!(
+            normalize_hidden_path(Path::new("/../a/./b/")),
+            PathBuf::from("/a/b")
+        );
+        assert_eq!(
+            normalize_hidden_path(Path::new("../a/..")),
+            PathBuf::from("..")
+        );
+        assert_eq!(
+            normalize_hidden_path(Path::new("a/b/../../..")),
+            PathBuf::from("..")
+        );
     }
 
     fn last_good(label: &str, home: &str, pct: f32) -> AccountUsage {

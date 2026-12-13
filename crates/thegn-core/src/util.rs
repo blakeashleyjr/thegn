@@ -832,7 +832,11 @@ pub fn executable_file_names(
         .and_then(|value| value.to_str())
         .filter(|value| !value.trim().is_empty())
         .unwrap_or(DEFAULT_PATHEXT);
-    for ext in pathext.split(';').map(str::trim).filter(|ext| !ext.is_empty()) {
+    for ext in pathext
+        .split(';')
+        .map(str::trim)
+        .filter(|ext| !ext.is_empty())
+    {
         let mut name = OsString::from(cmd);
         name.push(ext);
         if !names.contains(&name) {
@@ -2322,7 +2326,8 @@ mod tests {
         std::fs::write(first.path().join("devcontainer"), b"#!/bin/sh\n").unwrap();
         std::fs::write(second.path().join("devcontainer.cmd"), b"@echo off\n").unwrap();
         let paths = std::env::join_paths([first.path(), second.path()]).unwrap();
-        let names = executable_file_names("devcontainer", true, Some(".EXE;.CMD".as_ref()));
+        // Spelled to match the file: Linux test filesystems are case-sensitive.
+        let names = executable_file_names("devcontainer", true, Some(".EXE;.cmd".as_ref()));
         assert_eq!(
             which_in(&paths, &names),
             Some(second.path().join("devcontainer.cmd"))
