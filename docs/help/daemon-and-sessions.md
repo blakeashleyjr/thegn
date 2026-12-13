@@ -85,6 +85,10 @@ Scripts that use `api call sessions.open` should confirm the returned id with `t
 `thegn session list` shows what the daemon is holding. Each row has an id
 the other verbs take:
 
+In JSON rows, live agent panes include `agent: true` and their current
+`state` (`blocked`, `working`, `done`, or `idle`). Shell panes omit both
+fields; finished rows use `final_state` instead of `state`.
+
 | Command                                         | What it does                                                                                        |
 | ----------------------------------------------- | --------------------------------------------------------------------------------------------------- |
 | `thegn session list`                            | every live session (`--json` for scripts)                                                           |

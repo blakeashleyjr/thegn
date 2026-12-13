@@ -62,6 +62,33 @@ partial copy.
 - **THEN** opening refuses before legacy migrations and leaves the source file
   unchanged
 
+### Requirement: Read-only state commands do not initialize the store
+
+`info`, `env show`, and worktree listing SHALL read an existing state database
+without taking a writable schema lease, migrating, pruning, creating sidecars,
+or otherwise mutating state. A genuinely absent database SHALL retain each
+command's first-run behavior; an existing database that cannot be read SHALL
+remain distinguishable from absence and SHALL not be treated as an empty local
+store. Static CLI help SHALL complete before state startup.
+
+#### Scenario: Read-only reports use state mounted read-only
+
+- **WHEN** `info`, `env show`, or `wt list` runs with an initialized state
+  directory mounted read-only
+- **THEN** each command reports its stored values without changing the state
+  directory
+
+#### Scenario: Read-only commands handle absent state
+
+- **WHEN** one of those commands runs before a state database exists
+- **THEN** it follows its first-run behavior and does not create the database
+
+#### Scenario: Unreadable state is not absence
+
+- **WHEN** a state database exists but cannot be read
+- **THEN** checked location and selection lookups report the read failure rather
+  than falling back to local placement or the default environment
+
 ### Requirement: DB is a cache, not the source of truth
 
 The database SHALL function as a cache and resurrection layer, and git MUST remain authoritative for worktrees such that the DB never contradicts git's view.

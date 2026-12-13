@@ -7,6 +7,43 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.161] — 2026-12-12
+
+A groundwork release. It tightens how thegn treats untrusted agent output and provider credentials, makes the
+Git panels cancellable, and lays down the macOS Seatbelt and builder-image foundations for the next releases.
+
+### Added
+
+- A `[client]` config section sets split-host consent and scope: which surfaces talk to the local host, the
+  remote host, or both. Scope changes apply on config reload without rebuilding workers.
+- Agent runs classify failed attempts from structured harness output (quota, limits, deadlines, tool errors)
+  instead of guessing from text. Built-in headless harnesses now request machine-readable output.
+- Builders track image lifecycle and drift per builder, workspace and platform, with a drift policy that warns
+  by default.
+- A five-minute idle CPU, memory, thread and descriptor gate for release builds, including native macOS
+  sampling.
+
+### Changed
+
+- When a provider rejects a request with HTTP 401, thegn reports one clear "authentication expired" error that
+  names the provider and operation, and still cleans up half-created resources.
+- Unknown or refused client scope settings on the CLI are reported with the config key that caused them.
+
+### Fixed
+
+- Git panel reads (hunks, submodule previews, scans) can be cancelled, report timeouts and truncation instead of
+  hiding them, and always reap their Git processes.
+- The macOS sandbox daemon shares one bounded Seatbelt denial log stream across sandboxes and reaps it reliably
+  on shutdown.
+
+### Security
+
+- Worker output is redacted before it is excerpted, and envelope tags in it are escaped, so untrusted output
+  cannot pose as thegn's own instructions. Worker file credentials are validated on the open file handle.
+- Seatbelt sandbox admission now requires every probe canary to be observed and denied. Missing, timed-out or
+  contradictory evidence fails closed, and cached results are bound to the thegn, macOS and `sandbox-exec`
+  versions.
+
 ## [0.1.0-alpha.160] — 2026-12-12
 
 Copying from a busy pane works: a selection holds still while output streams, and a rebound copy key copies the

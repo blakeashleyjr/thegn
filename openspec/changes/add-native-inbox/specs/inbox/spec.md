@@ -67,6 +67,18 @@ literal `token` or `password` SHALL fail validation.
 - **WHEN** an account sets `token = "abc"`
 - **THEN** `config validate` refuses it
 
+### Requirement: Command environment entries are valid
+
+For a `command` account, each environment key SHALL be non-empty and contain
+neither `=` nor NUL, and each environment value SHALL contain no NUL. Config
+validation SHALL refuse an account that violates any of these rules.
+
+#### Scenario: Invalid command environment entry
+
+- **WHEN** a command account has an empty environment key, a key containing
+  `=`, a key containing NUL, or a value containing NUL
+- **THEN** `config validate` refuses the account
+
 ### Requirement: Panel reports failed account refreshes
 
 The native Notifications panel SHALL display the stored refresh error beside

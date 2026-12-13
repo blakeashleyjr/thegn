@@ -56,6 +56,14 @@ whose driver dies MUST be swept after a TTL.
 - **THEN** exactly one reservation succeeds and the other walks its ranked
   alternates (or provisions/queues per policy)
 
+For the in-memory capacity check, each scaled ceiling is calculated as
+`spec × overcommit_pct / 100` with integer division. The result is exact when
+representable as `u64` and saturates at `u64::MAX` when the scaled value is
+larger. The sum of reserved floors and the requested floor is checked per
+axis; a sum above `u64::MAX` is ineligible. These arithmetic guarantees
+describe the in-memory check. The SQLite reservation statement is a separate
+numeric boundary and is not covered by this in-memory guarantee.
+
 ### Requirement: Hosts with unknown specs never pack
 
 thegn SHALL treat a host without an authoritative resource spec as

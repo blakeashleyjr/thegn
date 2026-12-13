@@ -179,7 +179,7 @@ Anything that compiles runs on the Mac (see the guard note below).
 | `test-apply-backend`       |              | Backend overlay preservation regression.                                                                                    | light        | OK      |
 | `test-nix-metadata`        |              | Nix package identity and licence drift.                                                                                     | light        | OK      |
 | `test-nextest-setup`       |              | nextest isolate-state setup script tolerates /tmp churn.                                                                    | light        | OK      |
-| `test-packaging`           |              | `packaging/release.py` admission and archive-limit tests.                                                                   | light        | OK      |
+| `test-packaging`           |              | `packaging/release.py` admission and archive-limit tests; iroh-relay template, version pin and `check.sh` selftest.         | light        | OK      |
 | `test-third-party-notices` |              | Notices generator test.                                                                                                     | light        | OK      |
 | `test-changelog-lint`      |              | Self-test of the changelog heading lint.                                                                                    | light        | OK      |
 | `test-net-trace`           |              | Net-trace summariser test with canned strace text.                                                                          | light        | OK      |

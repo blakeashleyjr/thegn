@@ -139,4 +139,8 @@ the command-inbox status (off / on with its allowlist size and scope
 ceiling / a named config error), and whether `mosh-server` is installed.
 The push provider also appears in the doctor **Providers** list.
 
-See [[configuration]] for every key, and [[cli]] for `thegn api list`.
+## See also
+
+- [[configuration]] for every key, and [[cli]] for `thegn api list`.
+- [Iroh relay hosting](https://github.com/blakeashleyjr/thegn/blob/main/docs/dev/iroh-relay-hosting.md):
+  which relays the iroh paths use and how to self-host one.

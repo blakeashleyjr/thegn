@@ -565,6 +565,60 @@ pub(crate) async fn connect(cfg: &Config) -> Result<ControlClient> {
     crate::daemon::client::verify_local_daemon(ControlClient::new(addr), &scopes).await
 }
 
+/// MCP uses the same daemon discovery contract without opening the state DB
+/// for writing. In a read-only sandbox, failed read-only discovery still falls
+/// back to the configured daemon socket.
+pub(crate) async fn connect_read_only(cfg: &Config) -> Result<ControlClient> {
+    let scopes = crate::daemon::scope_aliases();
+    let (addr, explicit_control_addr) = match env_control_addr(&|k| std::env::var(k).ok()) {
+        Some(addr) => (addr, true),
+        None => {
+            let addr = Db::open_read_only_current()
+                .ok()
+                .flatten()
+                .and_then(|db| {
+                    scopes.iter().find_map(|scope| {
+                        thegn_svc::control::client::discover(&db, scope, now_ms())
+                    })
+                })
+                .unwrap_or_else(|| ControlAddr::Unix(crate::daemon::socket_path(&cfg.daemon)));
+            (addr, false)
+        }
+    };
+    connect_routed(addr, scopes, explicit_control_addr).await
+}
+
+/// Resolve daemon routing on the caller's thread before dispatching async work.
+/// This keeps the SQLite handle out of `Send` worker closures.
+pub(crate) fn route_in(cfg: &Config, db: &Db) -> (ControlAddr, Vec<String>, bool) {
+    if let Some(addr) = env_control_addr(&|k| std::env::var(k).ok()) {
+        return (addr, Vec::new(), true);
+    }
+    let scopes = crate::daemon::scope_aliases();
+    let addr = scopes
+        .iter()
+        .find_map(|scope| thegn_svc::control::client::discover(db, scope, now_ms()))
+        .unwrap_or_else(|| ControlAddr::Unix(crate::daemon::socket_path(&cfg.daemon)));
+    (addr, scopes, false)
+}
+
+pub(crate) async fn connect_routed(
+    addr: ControlAddr,
+    scopes: Vec<String>,
+    explicit_control_addr: bool,
+) -> Result<ControlClient> {
+    let client = ControlClient::new(addr);
+    if explicit_control_addr {
+        if client.health().await.is_err() {
+            anyhow::bail!(
+                "THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable (restart the daemon, then reopen the Lead)"
+            );
+        }
+        return Ok(client);
+    }
+    crate::daemon::client::verify_local_daemon(client, &scopes).await
+}
+
 /// `THEGN_CONTROL_ADDR` + `THEGN_CONTROL_TOKEN`, both set and non-empty, name a
 /// bearer-token TCP control address that takes precedence over discovery.
 /// Either one alone is ignored (a lone `THEGN_CONTROL_TOKEN` is the sprite

@@ -366,6 +366,7 @@ impl SandboxOverlay {
         // sandbox_overlay_is_empty_covers_every_field.
         self.enabled.is_none()
             && self.backend.is_none()
+            && self.on_dormant.is_none()
             && self.default_backend.is_none()
             && self.default_env.is_none()
             && self.main_env.is_none()

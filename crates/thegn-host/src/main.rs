@@ -242,6 +242,7 @@ mod pr_view;
 mod predict;
 mod preview;
 mod preview_fetch;
+mod preview_forward;
 mod preview_gfx;
 mod preview_jobs;
 mod preview_pane;
@@ -1110,6 +1111,30 @@ fn report_migration(migration: &thegn_core::migrate_brand::MigrationReport) {
     }
 }
 
+struct CliProfileEnv<'a> {
+    cli_profile: Option<&'a str>,
+}
+
+impl thegn_core::config::EnvSource for CliProfileEnv<'_> {
+    fn get(&self, key: &str) -> Option<String> {
+        if key == "THEGN_PROFILE" {
+            self.cli_profile
+                .map(str::to_owned)
+                .or_else(|| {
+                    <thegn_core::config::ProcessEnv as thegn_core::config::EnvSource>::get(
+                        &thegn_core::config::ProcessEnv,
+                        key,
+                    )
+                })
+        } else {
+            <thegn_core::config::ProcessEnv as thegn_core::config::EnvSource>::get(
+                &thegn_core::config::ProcessEnv,
+                key,
+            )
+        }
+    }
+}
+
 /// True when the error chain bottoms out in a terminal hangup (`EIO` from a
 /// torn-down tty, or a broken pipe). That is the user closing the terminal
 /// that hosts thegn, not a failure to report.
@@ -1400,13 +1425,6 @@ fn run_main() -> anyhow::Result<()> {
         return command_intent::dispatch_static(intent, cli.config.as_deref());
     }
 
-    if std::env::var_os("THEGN_INSTANCE_SELECTED").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        cmd::instance::refuse_schema_mismatch(
-            thegn_core::db::on_disk_schema_version(),
-            thegn_core::db::SCHEMA_VERSION,
-        )?;
-    }
-
     // One-time superzej → thegn state migration (renames the old state/config/
     // app-home roots). MUST run before profile::reroot (profile roots live
     // under the app home being moved) and before the first Db::open (the WAL
@@ -1430,7 +1448,39 @@ fn run_main() -> anyhow::Result<()> {
                 | Command::VercelExec { .. }
         )
     );
-    if !is_stdio_bridge {
+    // Resolve MCP's scope ceiling before migration and profile rerooting so
+    // only an effective read grant takes the read-only startup path.
+    let startup_mcp_config = matches!(
+        cli.command.as_ref(),
+        Some(Command::Mcp {
+            action: cmd::mcp::Action::Serve { .. }
+        })
+    )
+    .then(|| {
+        thegn_core::config::Config::load_layered(
+            &CliProfileEnv {
+                cli_profile: cli.profile.as_deref(),
+            },
+            &cli.overrides,
+            cli.config.clone(),
+        )
+    });
+    let selected_profile = cli
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty())
+        .map(str::to_owned)
+        .or_else(|| std::env::var("THEGN_PROFILE").ok())
+        .unwrap_or_default();
+    let profile_name = thegn_core::profile::normalize_name(&selected_profile);
+    let read_only_state_command = match startup_mcp_config.as_ref() {
+        Some(cfg) => {
+            command_intent::classify_with_config(cli.command.as_ref(), cfg, &profile_name)
+        }
+        None => command_intent::classify(cli.command.as_ref()),
+    } == command_intent::CommandIntent::StateReadOnly;
+    if !is_stdio_bridge && !read_only_state_command {
         report_migration(&thegn_core::migrate_brand::run_startup_migration());
     }
 
@@ -1441,8 +1491,20 @@ fn run_main() -> anyhow::Result<()> {
     // profile (today's shared paths). Sequencing is load-bearing: a single
     // `Db::open()` before this would touch the wrong (shared) DB. Runs for
     // subcommands too, so `thegn --profile work pr …` uses the work DB.
-    thegn_core::profile::reroot(cli.profile.as_deref())
-        .map_err(|error| anyhow::anyhow!("profile selection refused: {error}"))?;
+    if read_only_state_command {
+        thegn_core::profile::reroot_read_only(cli.profile.as_deref())
+    } else {
+        thegn_core::profile::reroot(cli.profile.as_deref())
+    }
+    .map_err(|error| anyhow::anyhow!("profile selection refused: {error}"))?;
+
+    if std::env::var_os("THEGN_INSTANCE_SELECTED").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let observed = match thegn_core::db::Db::open_read_only_current()? {
+            Some(db) => Some(db.schema_version()?),
+            None => None,
+        };
+        cmd::instance::refuse_schema_mismatch(observed, thegn_core::db::SCHEMA_VERSION)?;
+    }
 
     // Test-only: a deliberate panic to exercise the crash-report writer end to
     // end (smoke). Gated behind an env var production never sets; placed after
@@ -1472,7 +1534,8 @@ fn run_main() -> anyhow::Result<()> {
             // so it admits as the controller; the interactive launch below
             // then reuses this same published generation.
             let admission_started = std::time::Instant::now();
-            let admitted = admit_configuration(&cli, thegn_core::db::MigrationActor::Controller)?;
+            let admitted =
+                admit_configuration(&cli, thegn_core::db::MigrationActor::Controller, false)?;
             config_admission_started = Some(admission_started);
             let mut cfg = admitted.config().clone();
             let channel = crate::channel_state::resolve_and_install();
@@ -1567,7 +1630,7 @@ fn run_main() -> anyhow::Result<()> {
     // terminal enters the alternate screen, so a refusal is a plain typed
     // error on the user's terminal and nothing authority-bearing has run.
     let admission_t0 = config_admission_started.unwrap_or_else(std::time::Instant::now);
-    let admitted = admit_configuration(&cli, thegn_core::db::MigrationActor::Controller)?;
+    let admitted = admit_configuration(&cli, thegn_core::db::MigrationActor::Controller, false)?;
     // `[sandbox.git]` protects an explicit merge target (see provider_git).
     crate::provider_git::install_merge_target_lookup(admitted.config());
     let result = rt.block_on(run::main(cli, admitted, admission_t0));
@@ -1623,12 +1686,14 @@ fn background_qos() {
 fn admit_configuration(
     cli: &Cli,
     actor: thegn_core::db::MigrationActor,
+    read_only_state: bool,
 ) -> anyhow::Result<std::sync::Arc<thegn_core::config_admission::AdmittedConfig>> {
     crate::config_startup::admit_process(crate::config_startup::ProcessInputs {
         config: cli.config.as_deref(),
         profile: cli.profile.as_deref(),
         overrides: &cli.overrides,
         actor,
+        read_only_state,
     })
     .map_err(|error| {
         anyhow::anyhow!(
@@ -1737,15 +1802,36 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     } else {
         thegn_core::db::MigrationActor::Client
     };
-    // Every configured verb runs on one strictly admitted generation (hosts
-    // composed from the migrated store) or refuses before any effect. Only
-    // source-inspection and recovery verbs (`config show/get/validate/explain`,
-    // `config edit/set`, `automations test`) — which must work precisely when
-    // the file is broken — keep the tolerant display projection, which is
-    // never published and grants no authority.
+    // Configured verbs run on one strictly admitted generation (hosts composed
+    // from the store) or refuse before any effect. Source-inspection and
+    // recovery verbs keep the tolerant display projection; explicitly
+    // read-only state commands use strict config admission without a writable
+    // state open.
+    let mcp_scope_config = matches!(
+        &command,
+        Command::Mcp {
+            action: cmd::mcp::Action::Serve { .. }
+        }
+    )
+    .then(|| {
+        thegn_core::config::Config::load_layered(
+            &thegn_core::config::ProcessEnv,
+            &cli.overrides,
+            cli.config.clone(),
+        )
+    });
+    let intent = match mcp_scope_config.as_ref() {
+        Some(cfg) => command_intent::classify_with_config(
+            Some(&command),
+            cfg,
+            &thegn_core::profile::name(),
+        ),
+        None => command_intent::classify(Some(&command)),
+    };
+    let read_only_state = matches!(&intent, command_intent::CommandIntent::StateReadOnly);
     let authority = matches!(
-        command_intent::classify(Some(&command)),
-        command_intent::CommandIntent::Configured
+        &intent,
+        command_intent::CommandIntent::Configured | command_intent::CommandIntent::StateReadOnly
     );
     // These two source-inspection commands intentionally keep the tolerant
     // parser so malformed regular TOML remains diagnosable. Refuse only a
@@ -1768,7 +1854,9 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         .map_err(|error| anyhow::anyhow!(error))?;
     }
     let mut cfg = if authority {
-        admit_configuration(cli, migration_actor)?.config().clone()
+        admit_configuration(cli, migration_actor, read_only_state)?
+            .config()
+            .clone()
     } else {
         let cfg = thegn_core::config::Config::load_layered(
             &thegn_core::config::ProcessEnv,
@@ -1778,6 +1866,9 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         thegn_core::db::install_migration_policy(&cfg.database, migration_actor)?;
         cfg
     };
+    if read_only_state {
+        let _clamped = crate::channel_state::clamp_and_record(&mut cfg, channel);
+    }
     // The dry-run is store-free by contract: dispatch it before host merging,
     // diagnostics, provider installation, and the automation runtime. Config
     // loading itself reads only the caller-selected files.
@@ -1792,6 +1883,36 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
                 _ => unreachable!(),
             },
         );
+    }
+    if read_only_state {
+        let db = match thegn_core::db::Db::open_read_only_current()? {
+            Some(db) => db,
+            None => thegn_core::db::Db::open_memory()?,
+        };
+        let observed = db.schema_version()?;
+        let allow_newer = matches!(
+            std::env::var(thegn_core::db::ALLOW_OLD_BUILD_ENV).as_deref(),
+            Ok("1") | Ok("true") | Ok("yes")
+        );
+        if let Some(refusal) =
+            thegn_core::db::schema_refusal(observed, thegn_core::db::SCHEMA_VERSION, allow_newer)
+        {
+            anyhow::bail!("{refusal}");
+        }
+        let config_path = cli
+            .config
+            .clone()
+            .unwrap_or_else(thegn_core::config::Config::path);
+        return match command {
+            Command::Info(args) => cmd::info::run_with_db(&cfg, args, config_path, &db),
+            Command::Env { action } => cmd::env::run_with_state(&cfg, action, &db),
+            Command::Wt {
+                action: cmd::wt::Action::List(args),
+            }
+            | Command::List { args } => cmd::list::run_with_db(&cfg, args.json, &db),
+            Command::Mcp { action } => cmd::mcp::run(&cfg, action, config_path),
+            _ => unreachable!("only read-only state commands carry this intent"),
+        };
     }
     // Remember where it came from: a long-lived process (the daemon) re-reads
     // the same source per agent launch instead of serving a startup snapshot.
