@@ -139,6 +139,25 @@ the provider returns malformed rows it SHALL emit an error object containing
 - **THEN** stdout contains a JSON error object with `discarded_rows` and the
   command exits 0
 
+### Requirement: Daemon CI run reads keep the shared run cache whole
+
+The daemon `ci.runs` route SHALL ask the provider for at least `[ci] max_runs`
+runs whenever its reply may replace the shared repo/branch run cache row, and
+SHALL apply a smaller requested `limit` to the reply only. A detached HEAD SHALL
+be treated as an unknown branch: the provider list is not filtered by a branch
+named `HEAD`.
+
+#### Scenario: A small limit does not shrink the cached run list
+
+- **WHEN** `ci.runs` is called with `limit=1` and the provider is consulted
+- **THEN** the reply carries one run and the shared cache row keeps up to
+  `[ci] max_runs` runs
+
+#### Scenario: A detached HEAD lists runs without a branch filter
+
+- **WHEN** `ci.runs` is called for a worktree whose HEAD is detached
+- **THEN** the provider is asked for the repository's runs with no branch filter
+
 ### Requirement: Failing job logs are a cached first-class resource
 
 When a CI run reaches a terminal failed state, thegn SHALL fetch and cache the
@@ -158,6 +177,12 @@ logs per worktree so the table stays bounded.
 - **THEN** the failing jobs' log tails are fetched via the `CiProvider` seam,
   written to the log cache, and subsequent drill/CLI/API reads of that run's
   logs are served from the cache with no provider call
+
+#### Scenario: A run with many failing jobs is ingested across refreshes
+
+- **WHEN** a failed run has more failing jobs than one refresh fetches logs for
+- **THEN** the run is not recorded as fully ingested, and a later refresh
+  fetches the remaining failing jobs' logs without refetching cached ones
 
 #### Scenario: Retention bounds the cache
 
