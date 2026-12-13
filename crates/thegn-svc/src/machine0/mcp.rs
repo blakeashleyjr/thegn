@@ -151,13 +151,13 @@ impl Mcp0Client {
     /// `notifications/initialized` acknowledgement. A stateless server (machine0)
     /// may 4xx or omit the session — we swallow that and proceed; the point is to
     /// never *block* a tool call on the handshake.
-    async fn ensure_initialized(&self, priority: bool) {
+    async fn ensure_initialized(&self, priority: bool) -> Option<String> {
         let mut done = self.initialized.lock().await;
         if *done {
-            return;
+            return self.session.lock().await.clone();
         }
         let Ok(authority) = crate::provider::authority_key(&self.endpoint) else {
-            return;
+            return None;
         };
         let init_permit = if priority {
             crate::provider::CONTROL_GATE
@@ -167,7 +167,7 @@ impl Mcp0Client {
             crate::provider::CONTROL_GATE.acquire(&authority).await
         };
         let Ok(_permit) = init_permit else {
-            return;
+            return None;
         };
         let body = json!({
             "jsonrpc": "2.0",
@@ -204,8 +204,10 @@ impl Mcp0Client {
             {
                 *self.session.lock().await = Some(sid);
             }
-            // Acknowledge — again best-effort (a stateless server ignores it).
+            // Snapshot the session while the handshake state lock is still held,
+            // so a concurrent expiry reset cannot expose an intermediate None.
             let sid = self.session.lock().await.clone();
+            // Acknowledge — again best-effort (a stateless server ignores it).
             let mut req = self
                 .http
                 .post(&self.endpoint)
@@ -217,14 +219,17 @@ impl Mcp0Client {
                 )
                 .timeout(CONTROL_TIMEOUT)
                 .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
-            if let Some(s) = sid {
+            if let Some(s) = &sid {
                 req = req.header("Mcp-Session-Id", s);
             }
             let _ = req.send().await; // best-effort: fire-and-forget notification; no response expected
+            sid
+        } else {
+            None
         }
     }
 
-    /// Forget an expired session so the next [`Self::ensure_initialized`]
+    /// Forget an expired session so the next `ensure_initialized` call
     /// re-runs the handshake. Only clears when the stored session is still the
     /// `stale` one: a concurrent call that already re-handshook keeps its fresh
     /// session.
@@ -256,8 +261,7 @@ impl Mcp0Client {
         arguments: Value,
         priority: bool,
     ) -> Result<Value> {
-        self.ensure_initialized(priority).await;
-        let mut session = self.session.lock().await.clone();
+        let mut session = self.ensure_initialized(priority).await;
         let authority = crate::provider::authority_key(&self.endpoint)
             .with_context(|| format!("machine0 mcp {name}: endpoint"))?;
         // Non-idempotent tools (create verbs) must never be retried after an
@@ -316,18 +320,17 @@ impl Mcp0Client {
                             ));
                         }
                         if status == reqwest::StatusCode::NOT_FOUND
-                            && retry_ok
-                            && !session_refreshed
                             && let Some(stale) = session.as_deref()
                         {
-                            session_refreshed = true;
                             drop(resp);
                             drop(permit);
                             self.reset_session(stale).await;
-                            self.ensure_initialized(priority).await;
-                            session = self.session.lock().await.clone();
-                            attempt = this_attempt;
-                            continue;
+                            if retry_ok && !session_refreshed {
+                                session_refreshed = true;
+                                session = self.ensure_initialized(priority).await;
+                                attempt = this_attempt;
+                                continue;
+                            }
                         }
                         let text = match crate::provider::response_text(
                             resp,
@@ -448,12 +451,10 @@ pub fn parse_rpc_body(content_type: &str, body: &str, request_id: u64) -> Result
         })
 }
 
-/// Whether a JSON-RPC `id` equals the numeric id we sent (servers echo it back
-/// verbatim, but tolerate a stringified echo). Pure.
+/// Whether a JSON-RPC `id` equals the numeric id we sent as a JSON number. Pure.
 fn rpc_id_matches(id: Option<&Value>, request_id: u64) -> bool {
     match id {
         Some(Value::Number(n)) => n.as_u64() == Some(request_id),
-        Some(Value::String(s)) => s.parse::<u64>().ok() == Some(request_id),
         _ => false,
     }
 }
@@ -726,27 +727,93 @@ mod tests {
 
     #[tokio::test]
     async fn call_tool_does_not_refresh_a_session_for_a_create_verb() {
+        let mut inits = 0;
         let (endpoint, server) = scripted_server(move |request| {
             Some(if request.contains(r#""method":"initialize""#) {
+                inits += 1;
                 http_response(
                     "200 OK",
-                    "Mcp-Session-Id: s1\r\n",
+                    &format!("Mcp-Session-Id: s{inits}\r\n"),
+                    "application/json",
+                    r#"{"jsonrpc":"2.0","id":0,"result":{}}"#,
+                )
+            } else if request.contains("notifications/initialized") {
+                http_response("202 Accepted", "", "application/json", "")
+            } else if request.contains("mcp-session-id: s1\r\n") {
+                http_response("404 Not Found", "", "text/plain", "session expired")
+            } else if request.contains("mcp-session-id: s2\r\n") {
+                http_response(
+                    "200 OK",
+                    "",
+                    "application/json",
+                    &ok_result(request_rpc_id(request)),
+                )
+            } else {
+                http_response("400 Bad Request", "", "text/plain", "no session")
+            })
+        })
+        .await;
+        let client = Mcp0Client::new(&endpoint, "test-api-key");
+        let error = client
+            .call_tool("vm_create", json!({"name":"first"}))
+            .await
+            .expect_err("a create verb is never re-sent");
+        assert!(error.to_string().contains("404"));
+        let result = client
+            .call_tool("vm_create", json!({"name":"second"}))
+            .await
+            .expect("an independent create re-handshakes after the expired session");
+        assert_eq!(result, json!({"ok": true}));
+        // init, initialized, first create(404), init, initialized, second create(200)
+        assert_eq!(server.await.unwrap(), 6);
+    }
+
+    #[tokio::test]
+    async fn concurrent_call_during_session_refresh_never_sends_without_a_session() {
+        let mut inits = 0;
+        let mut calls = 0;
+        let (endpoint, server) = scripted_server(move |request| {
+            Some(if request.contains(r#""method":"initialize""#) {
+                inits += 1;
+                http_response(
+                    "200 OK",
+                    &format!("Mcp-Session-Id: s{inits}\r\n"),
                     "application/json",
                     r#"{"jsonrpc":"2.0","id":0,"result":{}}"#,
                 )
             } else if request.contains("notifications/initialized") {
                 http_response("202 Accepted", "", "application/json", "")
             } else {
-                http_response("404 Not Found", "", "text/plain", "session expired")
+                calls += 1;
+                if request.contains("mcp-session-id: s1\r\n") && calls == 1 {
+                    http_response("404 Not Found", "", "text/plain", "session expired")
+                } else if request.contains("mcp-session-id: s1\r\n")
+                    || request.contains("mcp-session-id: s2\r\n")
+                {
+                    http_response(
+                        "200 OK",
+                        "",
+                        "application/json",
+                        &ok_result(request_rpc_id(request)),
+                    )
+                } else {
+                    http_response("400 Bad Request", "", "text/plain", "no session")
+                }
             })
         })
         .await;
-        let error = Mcp0Client::new(&endpoint, "test-api-key")
-            .call_tool("vm_create", json!({}))
-            .await
-            .expect_err("a create verb is never re-sent");
-        assert!(error.to_string().contains("404"));
-        assert_eq!(server.await.unwrap(), 3);
+        let client = std::sync::Arc::new(Mcp0Client::new(&endpoint, "test-api-key"));
+        let first_client = client.clone();
+        let first = tokio::spawn(async move {
+            first_client.call_tool("vm_list", json!({"call":1})).await
+        });
+        let second_client = client.clone();
+        let second = tokio::spawn(async move {
+            second_client.call_tool("vm_list", json!({"call":2})).await
+        });
+        assert_eq!(first.await.unwrap().unwrap(), json!({"ok": true}));
+        assert_eq!(second.await.unwrap().unwrap(), json!({"ok": true}));
+        assert!(server.await.unwrap() >= 6);
     }
 
     #[tokio::test]
@@ -931,6 +998,8 @@ mod tests {
             "event: message\n",
             "data: {\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"stale\":true}}\n\n",
             "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":\"7\",\"result\":{\"decoy\":true}}\n\n",
+            "event: message\n",
             "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\n",
             "event: message\n",
             "data: {\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"sampling/createMessage\",\"params\":{}}\n\n",
@@ -940,7 +1009,7 @@ mod tests {
         let r = parse_rpc_body("text/event-stream", sse, 7).unwrap();
         assert_eq!(r.result.unwrap(), json!({"ok": true}));
 
-        let error = "data: {\"jsonrpc\":\"2.0\",\"id\":\"8\",\"error\":{\"code\":-32000,\"message\":\"nope\"}}\n\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n";
+        let error = "data: {\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":-32000,\"message\":\"nope\"}}\n\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n";
         let r = parse_rpc_body("text/event-stream", error, 8).unwrap();
         assert_eq!(r.error.unwrap().message, "nope");
 

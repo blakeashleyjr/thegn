@@ -242,18 +242,10 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
+    if !meta.is_file() || !crate::plugin::platform::is_executable_file(&meta) {
         return false;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    true
 }
 
 #[cfg(test)]
@@ -363,15 +355,13 @@ mod tests {
         assert_eq!(reg.describe_with("nope", |_| true), None);
     }
 
-    #[cfg(unix)]
     #[test]
     fn path_lookup_skips_non_executable_matches() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!(
-            "tg-lsp-registry-path-{}-{}",
-            std::process::id(),
-            line!()
-        ));
+        if !cfg!(unix) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let shadow = root.join("shadow");
         let real = root.join("real");
         std::fs::create_dir_all(&shadow).unwrap();
@@ -379,7 +369,7 @@ mod tests {
         let write = |dir: &Path, mode: u32| {
             let file = dir.join("fake-analyzer");
             std::fs::write(&file, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            crate::plugin::platform::set_mode_for_test(&file, mode).unwrap();
             file
         };
         let non_exec = write(&shadow, 0o644);
@@ -394,7 +384,5 @@ mod tests {
         let both = std::env::join_paths([&shadow, &real]).unwrap();
         assert!(binary_in_path_list("fake-analyzer", Some(&both)));
         assert!(binary_in_path_list(real_exec.to_str().unwrap(), None));
-
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }
