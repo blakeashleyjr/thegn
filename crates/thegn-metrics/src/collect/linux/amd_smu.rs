@@ -140,17 +140,19 @@ impl Collector for AmdSmuCollector {
             let gate_path = card_path.join("device/power/runtime_status");
             let mut gate = match ProcFile::open(&gate_path) {
                 Ok(reader) => Some(reader),
+                // No runtime PM gate: the card is always sampled directly.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                     denied += 1;
                     continue;
                 }
                 Err(_) => continue,
             };
-            let initial_state = match gate.as_mut().expect("gate opened").read_all() {
-                Ok(state) => state,
-                Err(_) => continue,
+            let suspended = match gate.as_mut().map(ProcFile::read_all) {
+                Some(Ok(state)) => state.trim_ascii() == b"suspended",
+                Some(Err(_)) => continue,
+                None => false,
             };
-            let suspended = initial_state.trim_ascii() == b"suspended";
             let metrics = if suspended {
                 None
             } else {
@@ -312,6 +314,24 @@ mod tests {
         assert_eq!(
             none.discover(&Env::default()),
             Health::Absent(Absent::NoHardware)
+        );
+    }
+
+    #[test]
+    fn card_without_runtime_status_is_still_sampled() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = dir.path().join("card0/device");
+        fs::create_dir_all(&device).unwrap();
+        put(&device.join("gpu_metrics"), &v13());
+        let mut collector = AmdSmuCollector::with_root(PathBuf::from(dir.path()));
+        assert_eq!(collector.discover(&Env::default()), Health::Ok);
+        let mut frame = MonitorFrame::default();
+        assert!(collector.sample(&TickCtx::default(), &mut frame).is_ok());
+        assert_eq!(frame.parts.amd_smu.cards.len(), 1);
+        assert!(!frame.parts.amd_smu.cards[0].suspended);
+        assert_eq!(
+            frame.parts.amd_smu.cards[0].metrics.temperature_edge,
+            Some(6500)
         );
     }
 
