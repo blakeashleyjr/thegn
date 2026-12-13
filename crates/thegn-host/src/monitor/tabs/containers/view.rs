@@ -750,7 +750,7 @@ impl ContainersView<'_> {
             graphs::paint_minicore_row(
                 short,
                 &history[..len],
-                slot.cpu.unwrap_or(0.0),
+                slot.cpu.map_or(f64::NAN, f64::from),
                 RampId::Util,
                 Rect {
                     y: top + row,

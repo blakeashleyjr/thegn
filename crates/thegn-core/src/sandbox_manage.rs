@@ -499,8 +499,10 @@ pub enum ControlOp {
     Stop,
     Start,
     Restart,
-    /// `rm -f` (force-remove, even if running).
+    /// `rm` (remove only when the container is stopped).
     Remove,
+    /// `rm -f` (force-remove a running container after confirmation).
+    RemoveForce,
 }
 
 impl ControlOp {
@@ -510,6 +512,7 @@ impl ControlOp {
             ControlOp::Start => "start",
             ControlOp::Restart => "restart",
             ControlOp::Remove => "rm",
+            ControlOp::RemoveForce => "rm",
         }
     }
 
@@ -520,11 +523,12 @@ impl ControlOp {
             ControlOp::Start => "start",
             ControlOp::Restart => "restart",
             ControlOp::Remove => "remove",
+            ControlOp::RemoveForce => "force-remove",
         }
     }
 }
 
-/// `stop|start|restart|rm <owned-container>`. The container argument is an
+/// `stop|start|restart|rm [-f] <owned-container>`. The container argument is an
 /// [`OwnedContainer`] witness, so the ownership check is the type system, not a
 /// runtime `if` — there is no way to spell this call for a foreign container.
 pub fn mgmt_control_argv(
@@ -536,9 +540,7 @@ pub fn mgmt_control_argv(
         return None;
     }
     let mut v = vec![op.verb().to_string()];
-    if op == ControlOp::Remove {
-        // Force-remove so a still-running container is torn down in one step
-        // (the tab double-confirms a running remove before we get here).
+    if op == ControlOp::RemoveForce {
         v.push("-f".into());
     }
     v.push(c.name().to_string());

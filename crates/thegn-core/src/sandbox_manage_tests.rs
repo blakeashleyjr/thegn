@@ -34,15 +34,19 @@ fn no_control_argv_exists_for_a_foreign_container() {
         ControlOp::Start,
         ControlOp::Restart,
         ControlOp::Remove,
+        ControlOp::RemoveForce,
     ] {
         let argv = mgmt_control_argv(Backend::Docker, op, &ours).unwrap();
         // The container name is always the last arg, and it is always ours.
         assert_eq!(argv.last().unwrap(), "thegn-w1");
         assert!(is_owned_container(argv.last().unwrap()));
     }
-    // Remove force-removes.
+    // A stopped-row confirmation removes without forcing; a running-row
+    // confirmation uses the distinct force operation.
     let rm = mgmt_control_argv(Backend::Docker, ControlOp::Remove, &ours).unwrap();
-    assert_eq!(rm, vec!["rm", "-f", "thegn-w1"]);
+    assert_eq!(rm, vec!["rm", "thegn-w1"]);
+    let force_rm = mgmt_control_argv(Backend::Docker, ControlOp::RemoveForce, &ours).unwrap();
+    assert_eq!(force_rm, vec!["rm", "-f", "thegn-w1"]);
 }
 
 #[test]

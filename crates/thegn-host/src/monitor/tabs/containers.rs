@@ -162,21 +162,19 @@ impl MonitorOverlay {
             _ => return MonitorOutcome::Pending,
         };
         let Some(row) = self.container_rows.get(self.sel).cloned() else {
+            self.remove_armed = None;
             return MonitorOutcome::Pending;
         };
         // Actions are offered only on OWNED rows — foreign containers are
         // read-only on every surface.
         if !row.ours {
+            self.remove_armed = None;
             return MonitorOutcome::Pending;
         }
-        // Remove is a two-press confirm; a running container gets a force
-        // warning (the "second confirmation when running" the spec calls for).
-        // The arm is the whole row identity, not just the name: a refresh
-        // between the presses can put a same-named container from another
-        // backend under the cursor, or flip a stopped container to running
-        // (remove is always `rm -f`), and either must re-prompt rather than
-        // confirm what the user never saw.
-        if kind == ContainerReqKind::Remove && self.remove_armed.as_ref() != Some(&row) {
+        // Consume the previous arm on this event. Only this branch can retain a
+        // new arm by issuing a fresh prompt.
+        let previously_armed = self.remove_armed.take();
+        if kind == ContainerReqKind::Remove && previously_armed.as_ref() != Some(&row) {
             self.remove_armed = Some(row.clone());
             self.notice = Some(if row.running {
                 format!("remove RUNNING {}? press x again to force-remove", row.name)

@@ -672,6 +672,18 @@ fn a_reused_slot_does_not_inherit_the_previous_occupants_readings_on_a_gap() {
     assert_eq!(slot.pids, None);
     assert_eq!(slot.read, None);
     assert_eq!(slot.write, None);
+
+    let rendered = paint_text(&model, 240, 80);
+    let new_rows: Vec<&str> = rendered.lines().filter(|line| line.contains("new")).collect();
+    assert!(new_rows.len() >= 2, "table and minicore rows should render: {rendered}");
+    assert!(
+        new_rows.iter().all(|line| !line.contains("0%")),
+        "a missing first CPU sample must not render as zero: {rendered}"
+    );
+    assert!(
+        new_rows.iter().any(|line| line.contains('—')),
+        "the reused slot should render an unavailable CPU mark: {rendered}"
+    );
 }
 
 #[test]
@@ -684,6 +696,9 @@ fn untracked_count_does_not_overwrite_the_io_heading() {
     model.absorb_frame(&frame(1, &ids));
     assert_eq!(model.untracked, 1);
     let text = paint_text(&model, 240, 60);
-    assert!(text.contains("rd/wr B/s"), "{text}");
-    assert!(text.contains("+1 untracked"), "{text}");
+    let io_header = text.lines().find(|line| line.contains("rd/wr B/s"));
+    assert!(
+        io_header.is_some_and(|line| line.contains("+1 untracked")),
+        "I/O header and untracked count should share a table header line: {text}"
+    );
 }

@@ -179,8 +179,8 @@ fn remove_confirm_rearms_when_the_row_changes_between_presses() {
     ov.sel = 0;
 
     // Armed on a STOPPED row; a refresh flips it to running before the second
-    // `x`. Remove is always `rm -f`, so this must re-prompt with the RUNNING
-    // warning rather than force-remove a container the prompt called stopped.
+    // `x`. This must re-prompt with the RUNNING warning rather than act on a
+    // container whose state no longer matches the stopped-row prompt.
     ov.container_rows = vec![meta("podman", false)];
     assert!(matches!(ov.container_key('x'), MonitorOutcome::Pending));
     ov.container_rows = vec![meta("podman", true)];
@@ -200,4 +200,47 @@ fn remove_confirm_rearms_when_the_row_changes_between_presses() {
     // The unchanged row confirms on the next press.
     assert!(matches!(ov.container_key('x'), MonitorOutcome::Action));
     assert!(ov.pending_action.is_some());
+}
+
+#[test]
+fn modified_key_dismisses_remove_prompt_without_confirming() {
+    use crate::monitor::MonitorOutcome;
+    let mut ov = overlay();
+    assert!(matches!(
+        ov.handle_key(&KeyCode::Char('x'), Modifiers::NONE),
+        MonitorOutcome::Pending
+    ));
+    assert!(matches!(
+        ov.handle_key(&KeyCode::Char('x'), Modifiers::CTRL),
+        MonitorOutcome::Pending
+    ));
+    assert!(ov.pending_action.is_none());
+    assert!(matches!(
+        ov.handle_key(&KeyCode::Char('x'), Modifiers::NONE),
+        MonitorOutcome::Pending
+    ));
+    assert!(ov.pending_action.is_none());
+    assert!(ov.notice.as_deref().is_some_and(|notice| notice.contains("press x again")));
+}
+
+#[test]
+fn rejected_remove_key_consumes_arm_before_next_eligible_press() {
+    use crate::monitor::MonitorOutcome;
+    let mut ov = overlay();
+    assert!(matches!(
+        ov.handle_key(&KeyCode::Char('x'), Modifiers::NONE),
+        MonitorOutcome::Pending
+    ));
+    ov.container_rows[0].ours = false;
+    assert!(matches!(
+        ov.handle_key(&KeyCode::Char('x'), Modifiers::NONE),
+        MonitorOutcome::Pending
+    ));
+    ov.container_rows[0].ours = true;
+    assert!(matches!(
+        ov.handle_key(&KeyCode::Char('x'), Modifiers::NONE),
+        MonitorOutcome::Pending
+    ));
+    assert!(ov.pending_action.is_none());
+    assert!(ov.notice.as_deref().is_some_and(|notice| notice.contains("press x again")));
 }
