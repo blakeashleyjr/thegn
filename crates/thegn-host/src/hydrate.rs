@@ -2933,6 +2933,74 @@ fn cached_pr_applies(
         }
 }
 
+#[cfg(test)]
+mod canonical_pr_hydration_tests {
+    use super::cached_pr_applies;
+    use thegn_core::forge::model::{PanelState, PrPanel, PrStatus};
+    use thegn_core::remote::GitLoc;
+
+    #[test]
+    fn matching_pr_published_for_canonical_branch_passes_hydration_checks() {
+        let root = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = thegn_core::util::git_cmd(root.path())
+                .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed: {status}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "hydrate-test"]);
+        git(&["config", "user.email", "hydrate@example.invalid"]);
+        std::fs::write(root.path().join("README"), "topic\n").unwrap();
+        git(&["add", "README"]);
+        git(&["commit", "-qm", "topic"]);
+        git(&["branch", "-M", "topic"]);
+        git(&["tag", "topic"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/fork/widget.git",
+        ]);
+        git(&[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/org/widget.git",
+        ]);
+        git(&["config", "branch.topic.remote", "upstream"]);
+        git(&["config", "branch.topic.pushRemote", "origin"]);
+        let loc = GitLoc::Local(root.path().to_path_buf());
+        let scope = thegn_core::forge::checkout::checkout_scope(&loc).unwrap();
+        assert_eq!(scope.branch, "topic");
+        let panel = PrPanel {
+            state: PanelState::Pr(Box::new(PrStatus {
+                number: 7,
+                state: "OPEN".into(),
+                url: "https://github.com/org/widget/pull/7".into(),
+                head_ref_name: "topic".into(),
+                ..Default::default()
+            })),
+            worktree: GitLoc::worktree_cache_key(root.path()),
+            branch: scope.branch.clone(),
+            fetched_at: 0,
+            threads: Vec::new(),
+            issues: Vec::new(),
+            source_scope: Some(scope.clone()),
+        };
+
+        assert!(cached_pr_applies(
+            &panel,
+            &GitLoc::worktree_cache_key(root.path()),
+            &loc.path(),
+            &scope.branch,
+            Some(&scope),
+        ));
+    }
+}
+
 /// Map the typed PR cache into the panel's pr/checks/threads/issues fields.
 fn apply_pr_cache(panel: &mut crate::panel::PanelData, cached: thegn_core::forge::model::PrPanel) {
     use thegn_core::forge::model::{Bucket, PanelState, check_bucket};

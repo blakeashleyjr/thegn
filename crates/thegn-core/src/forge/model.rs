@@ -703,6 +703,21 @@ pub struct PrDiff {
     pub files: Vec<DiffFile>,
 }
 
+impl PrDiff {
+    /// Clear line anchors from cached hunks whose headers cannot be parsed.
+    /// Older snapshots may contain counters inherited from the prior hunk.
+    pub(crate) fn clear_malformed_hunk_anchors(&mut self) {
+        for hunk in self.files.iter_mut().flat_map(|file| &mut file.hunks) {
+            if parse_hunk_header(&hunk.header).is_none() {
+                for line in &mut hunk.lines {
+                    line.old_lineno = None;
+                    line.new_lineno = None;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiffFile {
     /// New-side path (`b/…`); refined from the `+++` header.
