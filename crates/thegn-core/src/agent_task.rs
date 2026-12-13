@@ -909,6 +909,20 @@ pub fn autonomous_suffix(harness: &str) -> String {
     }
 }
 
+/// Render the harness's nested-sandbox opt-out for a launch onto an isolated
+/// provider VM as a shell-quoted suffix (leading space), or `None` when the
+/// harness runs no nested sandbox of its own (THE-3100). The host appends it
+/// only for a provider placement; local and ssh launches keep the harness's
+/// own sandbox unchanged.
+pub fn provider_nested_sandbox_off_suffix(harness: &str) -> Option<String> {
+    let args = crate::harness::harness(harness)?.provider_nested_sandbox_off_args()?;
+    Some(
+        args.iter()
+            .map(|arg| format!(" {}", util::sh_quote(arg)))
+            .collect(),
+    )
+}
+
 /// Append a model selection to `command` through the harness's model flag
 /// (`claude … --model X`, `codex … -m X`). No model ⇒ the command unchanged.
 /// A model on a harness with no known model flag is an error, never a silent
@@ -2308,6 +2322,19 @@ mod tests {
         assert_eq!(autonomous_suffix("claude"), " --setting-sources user");
         for harness in ["codex", "pi", "nope"] {
             assert_eq!(autonomous_suffix(harness), "", "{harness}");
+        }
+    }
+
+    /// THE-3100: only Codex runs a nested (bubblewrap) sandbox thegn knows
+    /// how to turn off on a provider VM; the opt-out is a quoted `-c` override.
+    #[test]
+    fn provider_nested_sandbox_off_suffix_is_codex_only_and_quoted() {
+        assert_eq!(
+            provider_nested_sandbox_off_suffix("codex").as_deref(),
+            Some(" -c 'sandbox_mode=\"danger-full-access\"'")
+        );
+        for harness in ["claude", "aider", "pi", "hermes", "antigravity", "nope"] {
+            assert_eq!(provider_nested_sandbox_off_suffix(harness), None, "{harness}");
         }
     }
 

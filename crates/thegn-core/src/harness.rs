@@ -337,6 +337,15 @@ pub trait Harness: Send + Sync {
     fn autonomous_args(&self) -> Option<Vec<String>> {
         None
     }
+    /// Argv tokens (unquoted) that turn off the harness's OWN per-command
+    /// sandbox for a launch whose placement is already an isolated provider VM
+    /// (THE-3100). There the VM is the isolation boundary, and a nested
+    /// namespace sandbox (Codex's bubblewrap) cannot start under the guest's
+    /// capability configuration, so every command the agent runs fails.
+    /// `None` when the harness enables no nested sandbox of its own.
+    fn provider_nested_sandbox_off_args(&self) -> Option<&'static [&'static str]> {
+        None
+    }
     /// Fold one transcript's token counters into a host-wide rollup (`TOKENS`).
     fn fold_transcript(
         &self,
@@ -410,6 +419,13 @@ impl Harness for Codex {
     }
     fn model_flag(&self) -> Option<&'static str> {
         Some("-m {model}")
+    }
+    fn provider_nested_sandbox_off_args(&self) -> Option<&'static [&'static str]> {
+        // `-c` is a global config override (it also applies after `exec`,
+        // `resume` and `fork`) and wins over `CODEX_HOME/config.toml`'s
+        // `sandbox_mode`. Unlike a second `--sandbox`, it never collides with
+        // a flag already present in the operator's command.
+        Some(&["-c", "sandbox_mode=\"danger-full-access\""])
     }
     fn caps(&self) -> HarnessCaps {
         HarnessCaps::of(&[

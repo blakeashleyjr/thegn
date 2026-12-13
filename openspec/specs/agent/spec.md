@@ -896,6 +896,39 @@ notification inbox, and in tracked dispatch history when tracking is enabled.
 - WHEN a headless agent launch cannot bring up that env
 - THEN the launch fails without selecting a local env
 
+### Requirement: Provider VMs own the agent's isolation boundary
+
+When an agent whose harness runs its own per-command sandbox (Codex's
+bubblewrap `sandbox_mode`) launches on a provider placement (Sprites, Fly,
+Vercel, machine0, …), the launch command MUST turn that nested sandbox off
+(`-c sandbox_mode="danger-full-access"` for Codex): the VM is the isolation
+boundary, and a nested namespace sandbox cannot start under the guest's
+capability configuration. Local, ssh and k8s placements MUST leave the
+operator's command unchanged. `agent run --wait` MUST name the disabled nested
+sandbox in its summary (`nested_sandbox` in JSON), and MUST warn when its output
+tail shows the agent's commands failing to launch inside a sandbox
+(`sandbox_warning` in JSON), because the agent can still exit 0 after such a
+run with no work done. Claude-harness launches are unchanged: thegn never
+enables Claude's own bash sandbox.
+
+#### Scenario: Codex on a Sprite runs commands without bubblewrap
+
+- GIVEN a Codex agent whose `CODEX_HOME` config sets `sandbox_mode = "workspace-write"`
+- WHEN it launches on a Sprites worktree
+- THEN its command carries the `danger-full-access` override and `pwd` runs
+
+#### Scenario: Local Codex keeps its sandbox
+
+- GIVEN the same Codex agent
+- WHEN it launches on a local placement
+- THEN its command is exactly the configured one
+
+#### Scenario: A sandbox launch failure is not silent
+
+- GIVEN an agent's output tail contains `bwrap: Unexpected capabilities but not setuid`
+- WHEN `agent run --wait` reports the exit
+- THEN it prints a warning that the agent's commands failed to launch, even on exit 0
+
 ### Requirement: Agent result tolerates transient native roster gaps
 
 `agent result` SHALL retry a missing session against the same configured

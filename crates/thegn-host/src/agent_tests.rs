@@ -4598,3 +4598,92 @@ fn unset_sprites_headless_withholds_and_names_the_config_key() {
     assert!(notice.contains("ANTHROPIC_API_KEY"));
     assert!(notice.contains("agent logins"));
 }
+
+fn sprite_spec_with_transport() -> thegn_core::sandbox::SandboxSpec {
+    let mut spec = provider_spec_without_transport();
+    spec.placement =
+        thegn_core::placement::Placement::Provider(thegn_core::placement::ProviderPlacement {
+            provider: "sprites".into(),
+            id: "build-host-1".into(),
+            interactive_prefix: vec!["sprite-exec".into(), "--".into()],
+            control_prefix: vec!["sprite-exec".into(), "--".into()],
+            up_command: Vec::new(),
+            down_command: Vec::new(),
+        });
+    spec
+}
+
+/// THE-3100: a Codex agent on a provider VM must not start its own nested
+/// bubblewrap sandbox (it cannot set up namespaces inside a Sprite, so every
+/// command fails). The provider launch carries the `sandbox_mode` override;
+/// the same launch on a local placement keeps the operator's command as is.
+#[test]
+fn provider_codex_launch_disables_the_nested_sandbox_and_local_keeps_it() {
+    let _state = crate::testenv::IsolatedState::new();
+    let cfg = cfg_with(&[("codex", "codex"), ("claude", "claude")], &[]);
+    let loc = GitLoc::from_db("/wt/x", None);
+    let headless = "codex exec --json pwd";
+    let extras = LaunchExtras {
+        cmd_override: Some(headless),
+        ..Default::default()
+    };
+
+    let provider = outcome_for(Some(sprite_spec_with_transport()), true, None);
+    let spec = compose_spec(&cfg, "/wt/x", None, "codex", &loc, &provider, extras)
+        .expect("provider launch composes");
+    let joined = spec.argv.join(" ");
+    // The provider transport re-quotes the command for its remote shell, so
+    // check the pieces rather than one quoting form.
+    assert!(
+        joined.contains(&format!("{headless} -c "))
+            && joined.contains("sandbox_mode=")
+            && joined.contains("danger-full-access"),
+        "provider Codex launch must disable the nested sandbox: {joined}"
+    );
+
+    // A Claude agent on the same provider VM is left alone: thegn never turns
+    // on Claude's own bash sandbox, so there is nothing nested to disable.
+    let claude = LaunchExtras {
+        cmd_override: Some("claude -p pwd"),
+        ..Default::default()
+    };
+    let spec = compose_spec(&cfg, "/wt/x", None, "claude", &loc, &provider, claude)
+        .expect("provider launch composes");
+    assert!(
+        !spec.argv.join(" ").contains("sandbox_mode"),
+        "{:?}",
+        spec.argv
+    );
+
+    // Local placement: the operator's Codex sandbox stays exactly as configured.
+    let host = outcome_for(None, false, None);
+    let spec = compose_spec(&cfg, "/wt/x", None, "codex", &loc, &host, extras)
+        .expect("host launch composes");
+    assert_eq!(spec.argv.last().map(String::as_str), Some(headless));
+    assert!(!spec.argv.join(" ").contains("sandbox_mode"));
+}
+
+#[test]
+fn provider_nested_sandbox_cmd_is_scoped_to_provider_agent_launches() {
+    let cfg = cfg_with(&[("codex", "codex")], &[]);
+    let provider = sprite_spec_with_transport().placement;
+    let local = thegn_core::placement::Placement::Local;
+    let cmd = || "codex".to_string();
+    assert_eq!(
+        provider_nested_sandbox_cmd(&cfg, "codex", None, Some(&provider), cmd()),
+        "codex -c 'sandbox_mode=\"danger-full-access\"'"
+    );
+    assert_eq!(
+        provider_nested_sandbox_cmd(&cfg, "codex", None, Some(&local), cmd()),
+        "codex"
+    );
+    assert_eq!(
+        provider_nested_sandbox_cmd(&cfg, "codex", None, None, cmd()),
+        "codex"
+    );
+    // A shell on the provider VM is never touched.
+    assert_eq!(
+        provider_nested_sandbox_cmd(&cfg, "shell", None, Some(&provider), "zsh".into()),
+        "zsh"
+    );
+}

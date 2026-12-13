@@ -412,6 +412,65 @@ pub(crate) fn exit_hint(code: Option<i32>) -> Option<&'static str> {
     }
 }
 
+/// The launch-summary note for a run whose harness's nested sandbox thegn
+/// turned off because it lands on provider env `provider_env` (THE-3100; see
+/// `agent::provider_nested_sandbox_cmd`). `backend` is the named backend the
+/// run selected, which may swap the role's harness. `None` for a local run or
+/// a harness with no nested sandbox thegn manages.
+pub(crate) fn nested_sandbox_note(
+    cfg: &Config,
+    agent: &str,
+    backend: Option<&str>,
+    provider_env: Option<&str>,
+) -> Option<String> {
+    let env = provider_env?;
+    let harness = match backend {
+        Some(name) => cfg
+            .agents
+            .iter()
+            .find(|entry| entry.name == agent)?
+            .backends
+            .iter()
+            .find(|candidate| candidate.name == name)?
+            .harness
+            .clone(),
+        None => {
+            thegn_core::agent_task::effective_agent_with(cfg, agent, None, &[], false)
+                .ok()?
+                .harness
+        }
+    };
+    thegn_core::agent_task::provider_nested_sandbox_off_suffix(&harness)?;
+    Some(format!(
+        "{harness}'s own command sandbox is disabled on provider env {env}; the VM is the isolation boundary"
+    ))
+}
+
+/// Output fragments that mean the agent's own command sandbox could not start,
+/// so every command it ran failed before doing anything (THE-3100).
+const SANDBOX_LAUNCH_FAILURES: &[&str] = &["bwrap: ", "Unexpected capabilities but not setuid"];
+
+/// A warning when the output tail shows the agent's commands failing to launch
+/// inside its sandbox. The agent can still exit 0 after such a run, with no
+/// work done, so the exit code alone must not read as success.
+pub(crate) fn sandbox_launch_warning(tail: &str) -> Option<String> {
+    let (line, at) = tail.lines().find_map(|line| {
+        SANDBOX_LAUNCH_FAILURES
+            .iter()
+            .find_map(|sig| line.find(sig))
+            .map(|at| (line, at))
+    })?;
+    let evidence: String = line[at..]
+        .chars()
+        .take_while(|c| *c != '"' && *c != '\\')
+        .take(160)
+        .collect();
+    Some(format!(
+        "the agent's commands failed to launch inside its sandbox ({}); its work may be missing even if it exited 0",
+        evidence.trim()
+    ))
+}
+
 pub(crate) fn progress_line(session: &str, elapsed: Duration, tail: &[u8]) -> String {
     let last = output_tail(tail)
         .lines()
@@ -925,6 +984,20 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     let duration_ms = thegn_core::time_policy::saturating_i64(started.elapsed().as_millis());
     let tail = output_tail(&raw);
     let hint = exit_hint(status.exit_code());
+    let sandbox_warning = sandbox_launch_warning(&tail);
+    if let Some(warning) = sandbox_warning.as_deref() {
+        msg::warn(&format!("agent run: {warning}"));
+    }
+    let nested_note = if fallback_notice.is_none() {
+        nested_sandbox_note(
+            cfg,
+            &agent,
+            backend.as_deref(),
+            target.as_ref().map(|(env, _)| env.as_str()),
+        )
+    } else {
+        None
+    };
     if let (Some(row), Some(backend)) = (row, backend.as_deref()) {
         // Dispatch status and lane history already surface progress notes; use
         // that durable channel to retain the backend that ultimately ran.
@@ -1006,6 +1079,12 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         if let (Some(hint), Some(map)) = (hint, obj.as_object_mut()) {
             map.insert("exit_hint".to_string(), serde_json::json!(hint));
         }
+        if let (Some(note), Some(map)) = (&nested_note, obj.as_object_mut()) {
+            map.insert("nested_sandbox".to_string(), serde_json::json!(note));
+        }
+        if let (Some(warning), Some(map)) = (&sandbox_warning, obj.as_object_mut()) {
+            map.insert("sandbox_warning".to_string(), serde_json::json!(warning));
+        }
         if let (Some(p), Some(map)) = (&pull_outcome, obj.as_object_mut()) {
             map.insert("pull".to_string(), p.json());
         }
@@ -1033,6 +1112,12 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
         if let Some(hint) = hint {
             outln!("[agent run: hint: {hint}]");
+        }
+        if let Some(note) = &nested_note {
+            outln!("[agent run: {note}]");
+        }
+        if let Some(warning) = &sandbox_warning {
+            outln!("[agent run: warning: {warning}]");
         }
         if let Some(backend) = backend.as_deref() {
             outln!("[agent run: backend {backend}]");
@@ -2150,6 +2235,59 @@ mod tests {
         assert!(warning.contains("claude"));
         assert!(warning.contains("[sandbox.home] agents (or tools)"));
         assert!(warning.contains("thegn env up --worktree /tmp/wt"));
+    }
+
+    /// THE-3100: Codex's bubblewrap failing inside a Sprite exits 0 with no
+    /// work done; the run must surface that from the output tail.
+    #[test]
+    fn sandbox_launch_warning_reads_bwrap_failures_from_the_tail() {
+        let tail = r#"{"type":"item.completed","item":{"aggregated_output":"bwrap: Unexpected capabilities but not setuid, old file caps config?\n","exit_code":1}}"#;
+        let warning = sandbox_launch_warning(tail).expect("bwrap failure must warn");
+        assert!(
+            warning.contains("bwrap: Unexpected capabilities but not setuid, old file caps config?"),
+            "{warning}"
+        );
+        assert!(!warning.contains("exit_code"), "{warning}");
+        assert!(warning.contains("even if it exited 0"), "{warning}");
+        assert_eq!(sandbox_launch_warning("all good\nwrote .lane/report.md"), None);
+        assert_eq!(sandbox_launch_warning(""), None);
+    }
+
+    /// THE-3100: the launch summary names the disabled nested sandbox only for
+    /// a Codex run on a provider env, following a backend's harness swap.
+    #[test]
+    fn nested_sandbox_note_is_provider_and_codex_only() {
+        let mut cfg = Config::default();
+        cfg.agents.push(thegn_core::config::NamedCommand {
+            name: "coder".into(),
+            command: "codex".into(),
+            provider: Some("codex".into()),
+            harness: Some("codex".into()),
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: None,
+            drawer_cwd: None,
+            hints: Vec::new(),
+            backends: vec![thegn_core::config::AgentBackend {
+                name: "claude-max".into(),
+                harness: "claude".into(),
+                model: None,
+                env: Default::default(),
+                account: None,
+            }],
+        });
+        let note = nested_sandbox_note(&cfg, "coder", None, Some("sprites"))
+            .expect("codex on a provider env");
+        assert!(note.contains("codex"), "{note}");
+        assert!(note.contains("provider env sprites"), "{note}");
+        assert_eq!(nested_sandbox_note(&cfg, "coder", None, None), None);
+        assert_eq!(
+            nested_sandbox_note(&cfg, "coder", Some("claude-max"), Some("sprites")),
+            None
+        );
     }
 
     #[test]

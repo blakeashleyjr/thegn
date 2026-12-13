@@ -6795,8 +6795,11 @@ pub fn compose_spec(
     } else {
         resolve_command(cfg, choice).map_err(|why| anyhow::anyhow!("{why}"))?
     };
-    // A provider pane lands at $HOME; prefix `cd <workdir>` so direnv/devShell load.
     let placement = sb.spec.as_ref().map(|s| &s.placement);
+    // THE-3100: on a provider VM the VM is the isolation boundary; turn off the
+    // harness's own nested sandbox, which cannot start inside the guest.
+    let cmd = provider_nested_sandbox_cmd(cfg, choice, extras.stage, placement, cmd);
+    // A provider pane lands at $HOME; prefix `cd <workdir>` so direnv/devShell load.
     let cmd = crate::provider_workdir::with_workdir_cd(choice, placement, cmd);
     let cmd = if sb.is_remote {
         format!(
@@ -6981,6 +6984,42 @@ pub fn compose_spec(
         degraded,
         remote,
     })
+}
+
+/// Append the harness's nested-sandbox opt-out to an agent command that runs
+/// on an isolated provider VM (THE-3100). Codex wraps every command it runs in
+/// its own bubblewrap sandbox, which cannot set up its namespaces under a
+/// microVM guest's capability configuration (`bwrap: Unexpected capabilities
+/// but not setuid`), so each command fails at once. The VM already is the
+/// isolation boundary there, the way an `[env.*]` sandbox owns it locally.
+/// Shells, local placements and ssh/k8s placements keep the command unchanged.
+pub(crate) fn provider_nested_sandbox_cmd(
+    cfg: &Config,
+    choice: &str,
+    stage: Option<&str>,
+    placement: Option<&thegn_core::placement::Placement>,
+    cmd: String,
+) -> String {
+    if matches!(choice, "shell" | "clean-shell")
+        || !placement.is_some_and(thegn_core::placement::Placement::is_provider)
+    {
+        return cmd;
+    }
+    let Ok(eff) = thegn_core::agent_task::effective_agent_with(cfg, choice, stage, &[], false)
+    else {
+        return cmd;
+    };
+    let Some(suffix) = thegn_core::agent_task::provider_nested_sandbox_off_suffix(&eff.harness)
+    else {
+        return cmd;
+    };
+    tracing::info!(
+        target: "thegn::sandbox",
+        agent = choice,
+        harness = %eff.harness,
+        "provider launch: the harness's nested sandbox is disabled; the provider VM is the isolation boundary"
+    );
+    format!("{cmd}{suffix}")
 }
 
 /// Compose the [`LaunchSpec`] for running `choice` in `worktree`. Records the

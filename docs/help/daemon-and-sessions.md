@@ -366,6 +366,14 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
   verdict is never overwritten; if a newer verdict owns the row, the output
   says so, and `--json` adds a `row_close` object (`status`, plus a `note`
   whenever the row was not closed).
+- On a provider env (Sprites, Fly, Vercel, machine0, …) the VM is the
+  isolation boundary, so a Codex agent launches with its own command sandbox
+  turned off (`-c sandbox_mode="danger-full-access"`); its bubblewrap sandbox
+  cannot start inside the VM. `--wait` says so in its summary, and `--json`
+  adds `nested_sandbox`. Local envs keep Codex's sandbox as configured.
+- If the output tail shows the agent's commands failing to start inside a
+  sandbox (`bwrap: …`), `--wait` prints a warning even when the agent exited
+  0, and `--json` adds `sandbox_warning`.
 
 ### Reading a run you did not wait for
 
