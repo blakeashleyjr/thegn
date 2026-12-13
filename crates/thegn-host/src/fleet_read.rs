@@ -57,7 +57,9 @@ pub(crate) fn read(cfg: &Config) -> Result<FleetSnapshot> {
 }
 
 /// Window for the Sprites burn estimate: usage since the start of the UTC
-/// hour two hours back (so 1 to 2 hours of buckets).
+/// hour containing `now - 2h`. Flooring to the hour makes the window 2 to 3
+/// hours long (exactly 2h only on the hour); the burn divides by that real
+/// length, not by this constant.
 const SPRITES_RECENT_BACK_SECS: i64 = 2 * 3600;
 
 /// Read each configured Sprites account's usage (today, month to date, and a
@@ -133,7 +135,8 @@ fn sprites_account_usage(cfg: &Config, now_secs: i64) -> Vec<fleet_cost::Sprites
 }
 
 /// Shape three usage readings (today, month to date, recent window) into the
-/// cost input. Pure.
+/// cost input. Any reading the API marked `partial` makes the whole input
+/// partial (its numbers are a lower bound). Pure.
 pub(crate) fn usage_from_readings(
     day: &thegn_svc::sprites::usage::SpriteUsage,
     month: &thegn_svc::sprites::usage::SpriteUsage,
@@ -155,6 +158,7 @@ pub(crate) fn usage_from_readings(
         recent_cpu_hours: hours(recent.cpu_seconds),
         recent_gb_hours: recent.reserved_gb_hours,
         recent_window_hours: window_hours,
+        partial: day.partial || month.partial || recent.partial,
     }
 }
 
@@ -467,6 +471,35 @@ mod tests {
             / 2.0;
         assert!((cost.total_hourly - burn).abs() < 1e-6);
         assert!(cost.today > 0.0 && cost.mtd > cost.today);
+        assert!(!usage.partial);
+    }
+
+    /// THE-3460: a `partial` usage window from the Sprites API must reach the
+    /// priced spend, so the estimate can be shown as a lower bound.
+    #[test]
+    fn sprites_partial_usage_window_carries_into_the_spend() {
+        use thegn_svc::sprites::usage::parse_usage;
+        let body = |partial: bool| {
+            serde_json::json!({
+                "usage": [{"cpu_time_sec": 3600.0, "reserved_memory_byte_sec": 0.0}],
+                "partial": partial,
+            })
+        };
+        let complete = parse_usage(&body(false)).unwrap();
+        let partial = parse_usage(&body(true)).unwrap();
+        for (day, month, recent) in [
+            (&partial, &complete, &complete),
+            (&complete, &partial, &complete),
+            (&complete, &complete, &partial),
+        ] {
+            let usage = usage_from_readings(day, month, recent, 2.0);
+            assert!(usage.partial);
+            let view = FleetView::default();
+            let mut cost =
+                fleet_cost::fleet_cost(&view, fleet_cost::BUNDLED_PRICES, &BTreeMap::new(), 0);
+            fleet_cost::apply_sprites_usage(&mut cost, &view, &[usage]);
+            assert!(cost.sprites.is_some_and(|spend| spend.partial));
+        }
     }
 
     #[test]

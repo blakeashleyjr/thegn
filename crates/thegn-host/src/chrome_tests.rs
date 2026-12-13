@@ -6660,6 +6660,25 @@ fn fleet_widget_shows_sprites_usage_spend_as_an_estimate() {
     );
 }
 
+/// THE-3460: an incomplete Sprites usage window makes the bar figure a lower
+/// bound (`≥`), so a partial read is never shown as the whole burn.
+#[test]
+fn fleet_widget_marks_a_partial_sprites_window_as_a_lower_bound() {
+    use thegn_core::placement::fleet_cost::SpritesSpend;
+    let mut snap = fleet_snap(1, 0.0, 0, 0);
+    snap.cost.total_hourly = 0.12;
+    snap.cost.sprites = Some(SpritesSpend {
+        today_usd: 0.5,
+        burn_usd_per_hour: 0.12,
+        partial: true,
+        ..SpritesSpend::default()
+    });
+    assert_eq!(
+        fleet_widget(&snap, false),
+        Some(("≥$0.12/h est.".to_string(), false))
+    );
+}
+
 #[test]
 fn fleet_widget_includes_metered_ai_burn() {
     let ai = |burn: f64| thegn_core::proxy::stats::AiSpend {

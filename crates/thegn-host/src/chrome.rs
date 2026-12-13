@@ -2631,6 +2631,10 @@ pub(crate) fn fleet_widget(
     } else {
         format!("${:.2}/h", burn.max(0.0))
     };
+    // An incomplete Sprites usage window makes the figure a lower bound.
+    if cost.sprites.is_some_and(|s| s.partial) {
+        text.insert(0, '≥');
+    }
     // Sprites burn is estimated from recent usage at the published rates.
     if cost.sprites.is_some_and(|s| s.burn_usd_per_hour > 0.0) {
         text.push_str(" est.");
