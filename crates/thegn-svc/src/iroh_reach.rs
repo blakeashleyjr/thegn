@@ -163,7 +163,6 @@ impl IrohHome {
                 .ok_or_else(|| anyhow!("sandbox '{sandbox}' is not connected home"))?
         };
 
-        let (mut send, recv) = conn.open_bi().await.context("open exec stream")?;
         let req = ExecReq {
             argv: spec.argv,
             tty: spec.tty,
@@ -173,6 +172,7 @@ impl IrohHome {
             cwd: spec.cwd,
         };
         let frame = encode_exec_request(req)?;
+        let (mut send, recv) = conn.open_bi().await.context("open exec stream")?;
         send.write_all(&frame).await.context("send exec request")?;
 
         let (frames_tx, frames_rx) = mpsc::channel::<ExecFrame>(256);
@@ -442,6 +442,86 @@ mod tests {
         let reg = tokio::time::timeout(Duration::from_millis(200), registered.recv()).await;
         assert!(reg.is_err(), "a stalled dialer must never register");
         assert!(!home.is_connected("wt-stall"));
+    }
+
+    #[tokio::test]
+    async fn open_exec_rejects_oversized_request_before_waiting_for_stream_credit() {
+        let verifier: Arc<dyn TokenVerifier> =
+            Arc::new(FnVerifier(|hello: &Hello| Some(hello.sandbox.clone())));
+        let (home, mut registered) = IrohHome::serve(local_endpoint().await, verifier);
+        let dialer = local_endpoint().await;
+        let conn = dialer
+            .connect(home.addr(), ALPN)
+            .await
+            .expect("dial home");
+        let (mut send, _recv) = conn.open_bi().await.expect("open hello stream");
+        send.write_all(
+            &encode(&Wire::Hello(Hello {
+                token: "tok".into(),
+                sandbox: "wt-large-exec".into(),
+            }))
+            .expect("hello fits"),
+        )
+        .await
+        .expect("send hello");
+        send.finish().expect("finish hello");
+        tokio::time::timeout(Duration::from_secs(5), registered.recv())
+            .await
+            .expect("registration timed out")
+            .expect("registered channel closed");
+
+        // Exhaust the home side's bidirectional stream credit and leave the
+        // streams open. A later open_bi would wait for peer stream capacity.
+        let home_conn = home
+            .conns
+            .lock()
+            .expect("registry lock")
+            .get("wt-large-exec")
+            .cloned()
+            .expect("registered connection");
+        let mut held_streams = Vec::new();
+        let mut stream_credit_waited = false;
+        for _ in 0..1024 {
+            match tokio::time::timeout(Duration::from_millis(100), home_conn.open_bi()).await {
+                Ok(Ok(streams)) => held_streams.push(streams),
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    stream_credit_waited = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            stream_credit_waited,
+            "fixture did not exhaust bidirectional stream credit"
+        );
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(200),
+            home.open_exec(
+                "wt-large-exec",
+                ExecSpec {
+                    argv: vec!["/bin/sh".into()],
+                    tty: true,
+                    cols: 80,
+                    rows: 24,
+                    env: vec![("BIG".into(), "x".repeat(MAX_WIRE_PAYLOAD))],
+                    cwd: None,
+                },
+            ),
+        )
+        .await;
+        let error = match result {
+            Err(_) => panic!("oversized request waited for stream credit"),
+            Ok(Err(error)) => error,
+            Ok(Ok(_)) => panic!("oversized request unexpectedly opened an exec session"),
+        };
+        assert!(
+            error.to_string().contains("exec request too large"),
+            "unexpected error: {error:#}"
+        );
+
+        drop(held_streams);
     }
 
     /// Regression: when a registered sandbox's connection dies, the registry must

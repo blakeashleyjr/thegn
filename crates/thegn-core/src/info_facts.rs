@@ -418,8 +418,8 @@ struct MeasuredGit {
     dirty_files: std::result::Result<u32, String>,
     /// `(behind, ahead)` relative to the default branch.
     base_counts: std::result::Result<(u32, u32), String>,
-    /// `Err` means no upstream is configured (the common case), shown as unset.
-    upstream: std::result::Result<String, String>,
+    /// `Ok(None)` means no upstream is configured; read failures remain errors.
+    upstream: std::result::Result<Option<String>, String>,
     /// `(behind, ahead)` relative to the upstream; `None` when there is no upstream.
     upstream_counts: Option<std::result::Result<(u32, u32), String>>,
 }
@@ -440,10 +440,20 @@ fn git_facts(base: std::result::Result<&str, String>, wt: &Path) -> MeasuredGit 
         .map_err(|e| e.to_string())
         .and_then(|text| parse_count(&text))
     });
-    let upstream = loc
-        .git_text(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
-        .map_err(|e| e.to_string());
-    let upstream_counts = upstream.as_ref().ok().map(|_| {
+    let upstream = match loc.git_text(&[
+        "rev-parse",
+        "--abbrev-ref",
+        "--symbolic-full-name",
+        "@{u}",
+    ]) {
+        Ok(name) => Ok(Some(name)),
+        Err(crate::git_run::GitTextError::Failed(crate::git_run::GitOutcome::Exit {
+            code: Some(128),
+            stderr_tail,
+        })) if stderr_tail.contains("no upstream configured for branch") => Ok(None),
+        Err(error) => Err(error.to_string()),
+    };
+    let upstream_counts = matches!(&upstream, Ok(Some(_))).then(|| {
         loc.git_text(&["rev-list", "--left-right", "--count", "@{u}...HEAD"])
             .map_err(|e| e.to_string())
             .and_then(|text| parse_count(&text))
@@ -476,18 +486,29 @@ fn add_measured_git_fields(fields: &mut Vec<Field>, measured: MeasuredGit) {
         Err(error) => Field::unknown(keys::WORKTREE_AHEAD_BASE, "Ahead base", error),
     });
     fields.push(match &measured.upstream {
-        Ok(upstream) => Field::value(keys::WORKTREE_UPSTREAM, "Upstream", upstream, Source::Git),
-        Err(_) => Field::unset(keys::WORKTREE_UPSTREAM, "Upstream", Source::Git),
+        Ok(Some(upstream)) => {
+            Field::value(keys::WORKTREE_UPSTREAM, "Upstream", upstream, Source::Git)
+        }
+        Ok(None) => Field::unset(keys::WORKTREE_UPSTREAM, "Upstream", Source::Git),
+        Err(error) => Field::unknown(keys::WORKTREE_UPSTREAM, "Upstream", error),
     });
-    fields.push(match measured.upstream_counts {
-        Some(Ok((_behind, ahead))) => Field::value(
+    fields.push(match (&measured.upstream, measured.upstream_counts) {
+        (Err(error), _) => {
+            Field::unknown(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream", error)
+        }
+        (_, Some(Ok((_behind, ahead)))) => Field::value(
             keys::WORKTREE_AHEAD_UPSTREAM,
             "Ahead upstream",
             ahead.to_string(),
             Source::Git,
         ),
-        Some(Err(error)) => Field::unknown(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream", error),
-        None => Field::not_measured(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream"),
+        (_, Some(Err(error))) => {
+            Field::unknown(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream", error)
+        }
+        (Ok(None), None) => Field::not_measured(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream"),
+        (Ok(Some(_)), None) => {
+            Field::not_measured(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream")
+        }
     });
 }
 
@@ -1176,6 +1197,19 @@ mod tests {
             ahead.shown,
             crate::info_model::Shown::Value("1".to_string())
         );
+        let upstream = fields
+            .iter()
+            .find(|field| field.key == keys::WORKTREE_UPSTREAM)
+            .unwrap();
+        assert_eq!(upstream.shown, crate::info_model::Shown::Unset);
+        let ahead_upstream = fields
+            .iter()
+            .find(|field| field.key == keys::WORKTREE_AHEAD_UPSTREAM)
+            .unwrap();
+        assert_eq!(
+            ahead_upstream.shown,
+            crate::info_model::Shown::NotMeasured
+        );
     }
 
     #[test]
@@ -1198,6 +1232,18 @@ mod tests {
             ],
         );
         git(dir.path(), &["checkout", "-q", "-b", "feature"]);
+        git(
+            dir.path(),
+            &["remote", "add", "origin", "https://example.invalid/repo.git"],
+        );
+        git(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/feature", "HEAD"],
+        );
+        git(
+            dir.path(),
+            &["branch", "--set-upstream-to=origin/feature", "feature"],
+        );
         git(dir.path(), &["branch", "-q", "-D", "main"]);
         std::fs::write(dir.path().join("fixture"), "dirty\n").expect("write fixture");
 
@@ -1238,12 +1284,59 @@ mod tests {
         );
         assert_eq!(
             shown(keys::WORKTREE_UPSTREAM),
-            crate::info_model::Shown::Unset
+            crate::info_model::Shown::Value("origin/feature".to_string())
         );
         assert_eq!(
             shown(keys::WORKTREE_AHEAD_UPSTREAM),
-            crate::info_model::Shown::NotMeasured
+            crate::info_model::Shown::Value("0".to_string())
         );
+    }
+
+    #[test]
+    fn missing_worktree_keeps_upstream_facts_unknown() {
+        let repo = tempfile::tempdir().unwrap();
+        committed_repo(repo.path());
+        let missing = repo.path().join("gone");
+        let db = crate::db::Db::open_memory().unwrap();
+        let missing_path = missing.to_string_lossy().into_owned();
+        let repo_path = repo.path().to_string_lossy().into_owned();
+        db.put_worktree(
+            &missing_path,
+            &repo_path,
+            &missing_path,
+            "feature",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let fields = worktree_fields(
+            &db,
+            repo.path(),
+            &missing,
+            &LiveFacts {
+                read_git: true,
+                ..LiveFacts::default()
+            },
+            0,
+        );
+        let shown = |key: &str| {
+            fields
+                .iter()
+                .find(|field| field.key == key)
+                .unwrap()
+                .shown
+                .clone()
+        };
+
+        assert!(matches!(
+            shown(keys::WORKTREE_UPSTREAM),
+            crate::info_model::Shown::Unknown(_)
+        ));
+        assert!(matches!(
+            shown(keys::WORKTREE_AHEAD_UPSTREAM),
+            crate::info_model::Shown::Unknown(_)
+        ));
     }
 
     #[test]

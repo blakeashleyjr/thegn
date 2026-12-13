@@ -414,6 +414,28 @@ with diagnostics excluded from machine-readable output.
 - **THEN** the documented JSON schema/fields are unchanged and no warning is
   mixed into the JSON stream
 
+### Requirement: Worktree info reports independently measured Git facts
+
+Worktree info SHALL report dirty files, ahead of base, upstream name and ahead
+of upstream as independent facts. A failure to measure one fact MUST NOT erase
+other measured values. An upstream with no configured tracking branch SHALL be
+shown as unset, while a failed upstream read SHALL be shown as unknown; ahead of
+upstream SHALL be not measured only when no upstream is configured.
+
+#### Scenario: Base comparison fails while the worktree has a tracking branch
+
+- **WHEN** the base comparison cannot resolve its ref but Git reports a dirty
+  worktree and a configured upstream
+- **THEN** dirty state, upstream name and ahead-of-upstream count remain visible,
+  while only ahead of base is unknown
+
+#### Scenario: Worktree Git metadata cannot be read
+
+- **WHEN** the registered worktree directory has disappeared before its
+  upstream facts can be read
+- **THEN** upstream and ahead-of-upstream are unknown rather than unset and not
+  measured
+
 ### Requirement: Merged worktree pruning skips missing or broken worktrees
 
 `thegn wt prune --merged` SHALL continue when a Git-registered worktree's
