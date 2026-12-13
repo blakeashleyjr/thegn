@@ -478,14 +478,10 @@ fn clocks_table(st: &CalState) -> super::super::Section {
             } else {
                 r.local.format("%a").to_string()
             };
-            let day_delta = if r.show_date {
+            let day_delta = if r.show_date || r.day_delta == 0 {
                 String::new()
             } else {
-                match r.day_delta {
-                    1 => "+1d".into(),
-                    -1 => "-1d".into(),
-                    _ => String::new(),
-                }
+                format!("{:+}d", r.day_delta)
             };
             vec![
                 Cell::Text(

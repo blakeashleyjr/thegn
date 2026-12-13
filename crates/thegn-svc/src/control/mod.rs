@@ -1643,7 +1643,8 @@ pub trait ControlApi: Send + Sync + 'static {
     /// popup-rendered `time`, `format` (`"h12"`, `"h24"`, or the custom
     /// strftime string), `show_date`, and timezone metadata including
     /// `utc_offset_secs`, `is_dst`, `abbrev`, `delta_from_home_mins`,
-    /// `day_delta`, and `is_home`.
+    /// `day_delta` (the signed integer difference between the row's and
+    /// home's local dates at the same instant, in `-2..=2`), and `is_home`.
     fn calendar_clocks(&self) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
         Box::pin(async { Err(ControlError::Unimplemented("calendar is not configured")) })
     }
