@@ -3274,20 +3274,21 @@ mod tests {
 
         let write = StateRouter::new(vec!["sessions.open"], |_, args| Ok(args.clone()))
             .with_worktree_scope(Some("/repo/current".to_string()));
-        assert!(write
-            .call("sessions_open", &json!({ "worktree": "/repo/other" }))
-            .expect("known write tool")
-            .is_ok(), "the server scope is a read boundary and does not veto daemon-authorized writes");
+        assert!(
+            write
+                .call("sessions_open", &json!({ "worktree": "/repo/other" }))
+                .expect("known write tool")
+                .is_ok(),
+            "the server scope is a read boundary and does not veto daemon-authorized writes"
+        );
         assert!(denied.1.contains("/repo/current"));
 
         let allowed = router
             .call("git_status", &json!({ "worktree": "/repo/current" }))
             .expect("known tool")
             .expect("matching worktree");
-        let payload: Value = serde_json::from_str(
-            allowed["content"][0]["text"].as_str().unwrap(),
-        )
-        .expect("JSON payload");
+        let payload: Value = serde_json::from_str(allowed["content"][0]["text"].as_str().unwrap())
+            .expect("JSON payload");
         assert_eq!(payload["worktree"], "/repo/current");
 
         let search = StateRouter::new(vec!["sessions.search"], |_, _| {
@@ -3336,9 +3337,11 @@ mod tests {
         assert!(payload.get("data").is_none());
         assert!(payload["ansi_b64"].is_string());
         use base64::Engine as _;
-        assert!(base64::engine::general_purpose::STANDARD
-            .decode(payload["ansi_b64"].as_str().unwrap())
-            .is_ok());
+        assert!(
+            base64::engine::general_purpose::STANDARD
+                .decode(payload["ansi_b64"].as_str().unwrap())
+                .is_ok()
+        );
         assert!(text.len() <= MAX_STATE_RESULT_BYTES);
 
         let small = StateRouter::new(vec!["sessions.list"], |_, _| {
@@ -3365,9 +3368,10 @@ mod tests {
     #[test]
     fn call_preserves_typed_fetch_error_codes() {
         for (expected, message) in [(-32004, "session missing"), (-32003, "daemon unavailable")] {
-            let router = StateRouter::new_with_error_codes(vec!["sessions.snapshot"], move |_, _| {
-                Err((expected, message.to_string()))
-            });
+            let router =
+                StateRouter::new_with_error_codes(vec!["sessions.snapshot"], move |_, _| {
+                    Err((expected, message.to_string()))
+                });
             let (code, actual) = router
                 .call("sessions_snapshot", &json!({ "session": "s1" }))
                 .unwrap()

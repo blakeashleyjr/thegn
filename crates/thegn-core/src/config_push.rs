@@ -439,6 +439,32 @@ mod tests {
     }
 
     #[test]
+    fn reserved_sink_kind_survives_deserialization_and_is_diagnosed() {
+        // `kind = "telegram"` used to deserialize to the default `ntfy`, so the
+        // sink silently acted as ntfy and `is_reserved()` guards never fired.
+        let c: PushConfig = toml::from_str(
+            r#"
+            [[sinks]]
+            name = "phone"
+            kind = "telegram"
+            topic = "t"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.sinks[0].kind, PushKind::Telegram);
+        assert!(!c.is_configured(), "a reserved sink must stay inert");
+        let errs = c.validate_errors();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("phone") && e.contains("reserved kind telegram")),
+            "{errs:?}"
+        );
+        // An unknown kind still falls back to the default.
+        let c: PushConfig = toml::from_str(r#"kind = "matrix""#).unwrap();
+        assert_eq!(c.kind, PushKind::default());
+    }
+
+    #[test]
     fn is_configured_requires_impl_kind_server_topic() {
         let mut c = PushConfig::default();
         assert!(!c.is_configured(), "default has no topic");

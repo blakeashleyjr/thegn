@@ -277,6 +277,15 @@ pub const MAX_BUDGET_USD: f64 = 1_000_000_000.0;
 /// Maximum individual key weight accepted for weighted key rotation.
 pub const MAX_KEY_WEIGHT: u32 = 1_000_000;
 
+/// Whether `base_url` uses the https scheme, ignoring surrounding whitespace
+/// and scheme case (`HTTPS://` is as valid as `https://`).
+fn base_url_is_https(base_url: &str) -> bool {
+    base_url
+        .trim()
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+}
+
 impl ModelProxyConfig {
     /// Whether `listen` binds a loopback (or unspecified-but-local) address.
     pub fn listen_is_loopback(&self) -> bool {
@@ -331,13 +340,15 @@ impl ModelProxyConfig {
                         p.name
                     ));
                 }
-                if !p.base_url.starts_with("https://") {
+                if !base_url_is_https(&p.base_url) {
                     errs.push(format!(
                         "[[model_proxy.providers]] name = {:?}: azure-openai base_url must use https",
                         p.name
                     ));
                 }
-                if p.api_key.trim().is_empty() && p.api_keys.iter().all(|key| key.trim().is_empty())
+                if !std::iter::once(&p.api_key)
+                    .chain(p.api_keys.iter())
+                    .any(|key| SecretRef::parse(key.trim(), BareAs::Literal).is_configured())
                 {
                     errs.push(format!(
                         "[[model_proxy.providers]] name = {:?}: azure-openai requires an API key SecretRef",
@@ -414,10 +425,17 @@ impl ModelProxyConfig {
                 if raw.is_empty() {
                     continue;
                 }
-                if SecretRef::parse(raw, BareAs::Literal).is_literal() {
+                let parsed = SecretRef::parse(raw, BareAs::Literal);
+                if parsed.is_literal() {
                     errs.push(format!(
                         "[[model_proxy.providers]] name = {:?}: api_key must be a secret \
                          reference (env:VAR or file:PATH), not a raw literal",
+                        p.name
+                    ));
+                } else if !parsed.is_configured() {
+                    errs.push(format!(
+                        "[[model_proxy.providers]] name = {:?}: api_key secret reference {raw:?} \
+                         names no variable, file or keyring account",
                         p.name
                     ));
                 }
@@ -649,6 +667,91 @@ mod tests {
                 .any(|e| e.contains("anthropic") && e.contains("secret reference")),
             "{errs:?}"
         );
+    }
+
+    #[test]
+    fn empty_operand_secret_ref_is_rejected() {
+        for raw in ["env:", "file:", "keyring:", "env:  "] {
+            let mut c = ModelProxyConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            c.providers.push(provider("anthropic", raw));
+            let errs = c.validate();
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("anthropic") && e.contains("names no variable")),
+                "{raw:?}: {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn azure_empty_operand_key_does_not_satisfy_key_requirement() {
+        let mut c = ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        c.providers.push(ProviderEntry {
+            name: "azure".into(),
+            kind: ModelProviderKind::AzureOpenai,
+            base_url: "https://resource.openai.azure.com".into(),
+            api_version: "2024-10-21".into(),
+            api_key: "env:".into(),
+            ..Default::default()
+        });
+        let errors = c.validate().join(" ");
+        assert!(errors.contains("requires an API key SecretRef"), "{errors}");
+    }
+
+    #[test]
+    fn azure_https_check_ignores_scheme_case_and_whitespace() {
+        for base_url in [
+            "HTTPS://res.openai.azure.com",
+            " https://res.openai.azure.com",
+            "Https://res.openai.azure.com ",
+        ] {
+            let mut c = ModelProxyConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            c.providers.push(ProviderEntry {
+                name: "azure".into(),
+                kind: ModelProviderKind::AzureOpenai,
+                base_url: base_url.into(),
+                api_version: "2024-10-21".into(),
+                api_key: "env:AZURE_KEY".into(),
+                ..Default::default()
+            });
+            assert_eq!(c.validate(), Vec::<String>::new(), "{base_url:?}");
+        }
+        assert!(!base_url_is_https("http://res.openai.azure.com"));
+        assert!(!base_url_is_https("https:/x"));
+        assert!(!base_url_is_https(""));
+    }
+
+    #[test]
+    fn reserved_provider_kind_survives_deserialization() {
+        // A reserved kind must reach runtime `is_reserved()` guards (the
+        // proxy skips it) rather than silently becoming the default `openai`.
+        let c: ModelProxyConfig = toml::from_str(
+            r#"
+            [[providers]]
+            name = "g"
+            kind = "gemini"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.providers[0].kind, ModelProviderKind::Gemini);
+        let c: ModelProxyConfig = toml::from_str(
+            r#"
+            [[providers]]
+            name = "x"
+            kind = "no-such-kind"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.providers[0].kind, ModelProviderKind::default());
     }
 
     #[test]

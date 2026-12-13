@@ -329,11 +329,17 @@ macro_rules! config_enum {
         }
         impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                // Reserved kinds are kept (with a warning) so runtime
+                // `is_reserved()` guards can diagnose or skip the entry;
+                // only an unknown spelling falls back to the default.
                 let s = String::deserialize(d)?;
-                Ok($name::from_str_validated(&s).unwrap_or_else(|e| {
-                    config_warn(&e);
-                    $name::default()
-                }))
+                match $name::from_str_validated(&s) {
+                    Ok(v) => Ok(v),
+                    Err(e) => {
+                        config_warn(&e);
+                        Ok($name::from_str_any(&s).unwrap_or_default())
+                    }
+                }
             }
         }
         impl serde::Serialize for $name {

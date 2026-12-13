@@ -167,9 +167,8 @@ pub trait FileManager: Probe + Send + Sync {
 ///   [`ambiguous_yazi_command`]).
 /// - `kind` unset with an empty `command` ⇒ `yazi`.
 /// - an explicit implemented kind ⇒ itself.
-/// - a reserved kind ⇒ `yazi` (defensive: the lenient config loader already
-///   remapped a reserved value to the default, so this arm is unreachable at
-///   runtime).
+/// - a reserved kind ⇒ `yazi` (the lenient config loader keeps a reserved
+///   value, with a warning, so it is resolved to the default here).
 pub fn effective_kind(cfg: &Config) -> DrawerKind {
     let kind = cfg.drawer.kind.unwrap_or_default();
     let command_set = !cfg.drawer.command.trim().is_empty();
