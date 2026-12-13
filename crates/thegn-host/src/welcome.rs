@@ -148,6 +148,17 @@ impl Drill {
     }
 }
 
+/// The picker row for a configured keymap preset. Aliases and case
+/// (`IntelliJ`, `code`) select the preset they load, so an unchanged
+/// walk-through never rewrites a working preset to `default`.
+fn keymap_index(preset: &str) -> usize {
+    let canonical = crate::keymap::canonical_keymap_preset(preset);
+    KEYMAP_PRESETS
+        .iter()
+        .position(|k| *k == canonical)
+        .unwrap_or(0)
+}
+
 /// Position of `v` in `list`, or 0.
 fn index_of(list: &[String], v: &str) -> usize {
     list.iter().position(|x| x == v).unwrap_or(0)
@@ -333,8 +344,16 @@ impl WelcomeTour {
             tiers.push(init_tier.clone());
         }
         let init_backend = cfg.sandbox.backend.as_str().to_string();
+        // `auto` walks `backend_chain`, so the chain comes first, in its own
+        // order: the status rows under "in this order" are probed from this
+        // list. A configured backend outside the chain is kept as an extra.
         let mut backends = vec!["auto".to_string()];
-        for b in std::iter::once(&init_backend).chain(cfg.sandbox.backend_chain.iter()) {
+        for b in cfg
+            .sandbox
+            .backend_chain
+            .iter()
+            .chain(std::iter::once(&init_backend))
+        {
             if !backends.contains(b) {
                 backends.push(b.clone());
             }
@@ -360,10 +379,7 @@ impl WelcomeTour {
             theme_sel: index_of(&themes, &init_theme),
             themes,
             init_theme,
-            keymap_sel: KEYMAP_PRESETS
-                .iter()
-                .position(|k| *k == init_keymap)
-                .unwrap_or(0),
+            keymap_sel: keymap_index(&init_keymap),
             init_keymap,
             sandbox_enabled: cfg.sandbox.enabled,
             tier_sel: index_of(&tiers, &init_tier),
@@ -506,10 +522,7 @@ impl WelcomeTour {
                     .iter()
                     .position(|t| *t == self.init_theme)
                     .unwrap_or(0);
-                self.keymap_sel = KEYMAP_PRESETS
-                    .iter()
-                    .position(|k| *k == self.init_keymap)
-                    .unwrap_or(0);
+                self.keymap_sel = keymap_index(&self.init_keymap);
                 if was != self.init_theme {
                     revert = Some(self.init_theme.clone());
                 }
@@ -574,7 +587,7 @@ impl WelcomeTour {
             });
         }
         let keymap = KEYMAP_PRESETS[self.keymap_sel];
-        if keymap != self.init_keymap {
+        if keymap != crate::keymap::canonical_keymap_preset(&self.init_keymap) {
             out.push(Change {
                 key: "keymap preset",
                 old: self.init_keymap.clone(),
@@ -970,8 +983,8 @@ impl WelcomeTour {
             ],
             Chapter::Agents => &[
                 ("up/down", "agent"),
-                ("w", "set up for thegn"),
-                ("l", "set up the Lead"),
+                ("w", "wire"),
+                ("l", "Lead setup"),
                 ("enter", "next"),
                 ("tab", "skip"),
                 ("esc", "leave"),
@@ -1146,14 +1159,25 @@ impl WelcomeTour {
     }
 
     fn sandbox_lines(&self) -> Vec<Line> {
+        // Column widths sized so the widest row (`sealed-tunnel`, selected and
+        // current) still fits the 76 columns an 80-column terminal leaves.
+        const TIER_COL: usize = 14;
+        const OUTSIDE_COL: usize = 17;
+        const HOME_COL: usize = 20;
         let mut lines = vec![
             text("A sandbox fences what a pane can touch. Pick the tier new panes get."),
             blank(),
             Line::segs(vec![
                 sp(2),
-                seg(Tok::Slot(S::Faint), format!("{:<10}", "tier")),
-                seg(Tok::Slot(S::Faint), format!("{:<20}", "outside worktree")),
-                seg(Tok::Slot(S::Faint), format!("{:<24}", "home + credentials")),
+                seg(Tok::Slot(S::Faint), format!("{:<TIER_COL$}", "tier")),
+                seg(
+                    Tok::Slot(S::Faint),
+                    format!("{:<OUTSIDE_COL$}", "outside worktree"),
+                ),
+                seg(
+                    Tok::Slot(S::Faint),
+                    format!("{:<HOME_COL$}", "home + credentials"),
+                ),
                 seg(Tok::Slot(S::Faint), "network".to_string()),
             ]),
         ];
@@ -1161,7 +1185,7 @@ impl WelcomeTour {
             let (outside, home, net) = tier_row(tier);
             let selected = i == self.tier_sel;
             let fg = if selected { S::Text } else { S::Dim };
-            let mut name = seg(Tok::Slot(fg), format!("{tier:<10}"));
+            let mut name = seg(Tok::Slot(fg), format!("{tier:<TIER_COL$}"));
             if selected {
                 name = name.bold();
             }
@@ -1172,8 +1196,8 @@ impl WelcomeTour {
                     sp(2)
                 },
                 name,
-                seg(Tok::Slot(fg), format!("{outside:<20}")),
-                seg(Tok::Slot(fg), format!("{home:<24}")),
+                seg(Tok::Slot(fg), format!("{outside:<OUTSIDE_COL$}")),
+                seg(Tok::Slot(fg), format!("{home:<HOME_COL$}")),
                 seg(Tok::Slot(fg), net.to_string()),
             ];
             if *tier == self.init_tier {
@@ -1194,7 +1218,7 @@ impl WelcomeTour {
             ),
         ]));
         lines.push(text(
-            "  native plugins always run unsandboxed. standard guards accidents, not malice.",
+            "  Native plugins run unsandboxed. standard guards accidents, not malice.",
         ));
         lines.push(blank());
         lines.push(Line::segs(vec![
@@ -1373,7 +1397,7 @@ impl WelcomeTour {
             "Your own [[agents]] entries stay as they are; only the first one changes.",
         ));
         lines.push(faint(
-            "Press l to leave the tour and set up the Lead (a preview; unsaved picks are dropped).",
+            "l leaves the tour for the Lead setup (a preview); unsaved picks are dropped.",
         ));
         lines
     }
@@ -2127,6 +2151,90 @@ mod tests {
         t.chapter = Chapter::Keys;
         t.mini.palette = true;
         assert!(t.body_lines(76).len() <= 20);
+    }
+
+    /// Every chapter's body and footer fit the 76-column content width an
+    /// 80x24 terminal gets: `draw_line` cuts anything wider, which silently
+    /// dropped the tail of warnings and the footer's `esc leave`.
+    #[test]
+    fn every_chapter_fits_80_columns() {
+        const WIDTH: usize = 76;
+        let mut t = tour();
+        t.apply_probe(agents(&["claude", "codex", "pi"]));
+        t.apply_probe(ProbeResult::Sandbox(vec![]));
+        t.sandbox_enabled = false;
+        // The widest tier row: the extra `sealed-tunnel` tier, selected and current.
+        t.tiers.push("sealed-tunnel".into());
+        t.init_tier = "sealed-tunnel".into();
+        t.tier_sel = t.tiers.len() - 1;
+        t.agent_note = Some("x".into());
+        let width_of = |l: &Line| match l {
+            Line::Segs(s) => segs_width(s),
+            _ => 0,
+        };
+        let mut over = Vec::new();
+        for c in CHAPTERS {
+            t.chapter = *c;
+            for l in t
+                .body_lines(WIDTH)
+                .iter()
+                .chain(std::iter::once(&t.footer()))
+            {
+                let w = width_of(l);
+                if w > WIDTH {
+                    let text: String = match l {
+                        Line::Segs(s) => s.iter().map(|s| s.text.as_str()).collect(),
+                        _ => String::new(),
+                    };
+                    over.push(format!("{c:?} ({w}): {text}"));
+                }
+            }
+        }
+        assert!(
+            over.is_empty(),
+            "lines wider than {WIDTH}:\n{}",
+            over.join("\n")
+        );
+    }
+
+    /// The status rows sit under "auto = the first ready one, in this
+    /// order", so the probe must walk `backend_chain` in its own order even
+    /// when an explicit backend is configured.
+    #[test]
+    fn backend_status_follows_the_auto_chain_order() {
+        let cfg: Config = toml::from_str(
+            "[sandbox]\nbackend = \"docker\"\nbackend_chain = [\"bwrap\", \"docker\"]\n",
+        )
+        .unwrap();
+        let mut t = WelcomeTour::new(&cfg);
+        let probes = match press(&mut t, KeyCode::Enter) {
+            TourOutcome::Do(fx) => fx.probes,
+            o => panic!("expected effects, got {o:?}"),
+        };
+        assert!(
+            probes.contains(&ProbeRequest::Sandbox(vec![
+                "bwrap".into(),
+                "docker".into()
+            ])),
+            "{probes:?}"
+        );
+        // The configured backend is still the starting pick, and unchanged.
+        assert_eq!(t.backends[t.backend_sel], "docker");
+        assert!(t.changes().is_empty());
+    }
+
+    /// A keymap preset spelled as an alias or in another case loads the same
+    /// overlay; walking the tour unchanged must not rewrite it to `default`.
+    #[test]
+    fn keymap_alias_is_kept_on_an_unchanged_walk_through() {
+        for preset in ["IntelliJ", "code", "VSCode", "idea"] {
+            let mut c = cfg();
+            c.keymap_preset = preset.into();
+            let mut t = WelcomeTour::new(&c);
+            goto(&mut t, Chapter::Finish);
+            assert!(t.changes().is_empty(), "{preset}: {:?}", t.changes());
+            assert_ne!(KEYMAP_PRESETS[t.keymap_sel], "default", "{preset}");
+        }
     }
 
     #[test]

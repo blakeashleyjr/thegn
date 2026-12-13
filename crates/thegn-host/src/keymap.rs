@@ -1858,6 +1858,17 @@ pub fn default_keymap_with_config(cfg: &thegn_core::config::Config) -> KeyMap {
     default_keymap_for(cfg, None, None)
 }
 
+/// The canonical spelling of an IDE keymap preset: `"vscode"` or
+/// `"jetbrains"` for any case or alias `apply_keymap_preset` honours
+/// (`code`, `vs-code`, `intellij`, `idea`), else `"default"` (no overlay).
+pub fn canonical_keymap_preset(preset: &str) -> &'static str {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "vscode" | "vs-code" | "code" => "vscode",
+        "jetbrains" | "intellij" | "idea" => "jetbrains",
+        _ => "default",
+    }
+}
+
 /// Overlay an IDE keymap preset (item 621) onto `map`: a small set of familiar
 /// chords mapped to existing host actions, applied after the built-in defaults
 /// `Esc` (`Ctrl [`), which gets translated to VimNormal in Vim mode; it binds `Alt`
@@ -1865,8 +1876,8 @@ pub fn default_keymap_with_config(cfg: &thegn_core::config::Config) -> KeyMap {
 /// the Vim/Emacs modes, which live in `default_keymap`) are a no-op. A bad chord
 /// is skipped, never fatal.
 pub fn apply_keymap_preset(map: &mut KeyMap, preset: &str) {
-    let binds: &[(&str, Action)] = match preset.trim().to_ascii_lowercase().as_str() {
-        "vscode" | "vs-code" | "code" => &[
+    let binds: &[(&str, Action)] = match canonical_keymap_preset(preset) {
+        "vscode" => &[
             ("Ctrl p", Action::PaletteFiles),         // quick open: go to file
             ("Ctrl Shift p", Action::OpenPalette),    // command palette
             ("Ctrl Shift f", Action::PaletteContent), // find in files
@@ -1874,7 +1885,7 @@ pub fn apply_keymap_preset(map: &mut KeyMap, preset: &str) {
             ("Ctrl Shift e", Action::FocusSidebar),   // explorer focus
             ("Ctrl Shift g", Action::FocusPanel),     // source-control panel
         ],
-        "jetbrains" | "intellij" | "idea" => &[
+        "jetbrains" => &[
             ("Ctrl Shift a", Action::OpenPalette),    // Find Action
             ("Ctrl e", Action::OpenPalette),          // Recent Files: All mode lists them first
             ("Ctrl Shift f", Action::PaletteContent), // Find in Path: palette content mode
