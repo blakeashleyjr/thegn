@@ -375,7 +375,12 @@ commit exists only in that branch host's own object store and is therefore absen
 from the target. thegn SHALL make the tip present in the target store before
 folding, by creating a git bundle of the branch on its own host, transferring it
 to the target host, and fetching it under a synthetic ref
-(`refs/thegn/mq/<branch>`) that the fold then merges. A branch that already
+(`refs/thegn/mq/<row-key>/<generation>`, unique per source row, claim
+generation and nonce) that the fold then merges. The ref is fetched into a
+transient `<generation>-staging` ref and published create-only; the orphan
+sweep and the pre-ingest prune SHALL treat a staging ref like its ingest ref,
+so neither removes another drain's in-flight fetch for a live row or a newer
+claim generation. A branch that already
 shares the target store (local, or the same host as the target) SHALL be folded
 directly from `refs/heads/<branch>` with no transfer. If the branch host is
 unreachable or the transfer fails, the branch SHALL be deferred with the reason
@@ -387,7 +392,7 @@ the next drain.
 - **WHEN** the driver drains a queued branch whose worktree is on another host and
   the host is reachable
 - **THEN** the branch's tip is bundle-fetched into the target store under
-  `refs/thegn/mq/<branch>`, folded onto the target, and landed like a same-host
+  `refs/thegn/mq/<row-key>/<generation>`, folded onto the target, and landed like a same-host
   branch
 
 #### Scenario: A same-host branch needs no transfer

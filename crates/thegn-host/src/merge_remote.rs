@@ -73,12 +73,19 @@ fn generation_field(generation: Option<i64>) -> u32 {
     u32::try_from(clamped).unwrap_or(u32::MAX)
 }
 
-/// The generation field of `ref_name` when it is `<prefix><16 lower hex>`; None for any other shape.
+/// Suffix of the transient fetch destination that precedes publication of an ingest ref.
+const STAGING_SUFFIX: &str = "-staging";
+
+/// The 16-hex generation leaf of an ingest ref or of its in-flight staging ref; None for any other shape.
+fn generation_leaf(leaf: &str) -> Option<&str> {
+    let generation = leaf.strip_suffix(STAGING_SUFFIX).unwrap_or(leaf);
+    is_lower_hex_16(generation).then_some(generation)
+}
+
+/// The generation field of `ref_name` when it is `<prefix><16 lower hex>` (optionally with the staging suffix); None for
+/// any other shape.
 fn ref_generation_field(ref_name: &str, prefix: &str) -> Option<u32> {
-    let tail = ref_name.strip_prefix(prefix)?;
-    if !is_lower_hex_16(tail) {
-        return None;
-    }
+    let tail = generation_leaf(ref_name.strip_prefix(prefix)?)?;
     u32::from_str_radix(&tail[..8], 16).ok()
 }
 
@@ -245,10 +252,15 @@ fn ingest_tip_with_expected(
         limits,
     ) {
         let cleanup = tmp.finish();
-        let context = if matches!(&error, IngestError::Cancelled) {
-            format!("bundle ingestion of {branch} cancelled")
-        } else {
-            format!("branch host unreachable while bundling {branch}")
+        let context = match &error {
+            IngestError::Cancelled => format!("bundle ingestion of {branch} cancelled"),
+            IngestError::Remote { .. } | IngestError::Timeout { .. } => {
+                format!("branch host unreachable while bundling {branch}")
+            }
+            // A local size, storage or validation failure says nothing about the branch host.
+            IngestError::SizeLimit { .. }
+            | IngestError::LocalStorage(_)
+            | IngestError::InvalidBundle(_) => format!("bundling {branch} failed"),
         };
         return match cleanup {
             Ok(()) => Err(anyhow::Error::new(error).context(context)),
@@ -466,7 +478,7 @@ pub(crate) fn sweep_orphan_ingest_refs(
         let mut parts = rest.split('/');
         let generation_layout = match (parts.next(), parts.next(), parts.next()) {
             (Some(key), Some(generation), None) => {
-                is_lower_hex_16(key) && is_lower_hex_16(generation)
+                is_lower_hex_16(key) && generation_leaf(generation).is_some()
             }
             _ => false,
         };
@@ -1044,7 +1056,7 @@ fn fetch_from_custody(
         };
     }
     let tmp_s = tmp.path().to_string_lossy().to_string();
-    let staging_ref = format!("{target_ref}-staging");
+    let staging_ref = format!("{target_ref}{STAGING_SUFFIX}");
     // The random generation makes this an isolated fetch destination. The final
     // ref is published separately with an all-zero old OID, making it create-only.
     let refspec = format!("refs/heads/{branch}:{staging_ref}");
@@ -2145,6 +2157,47 @@ mod tests {
     }
 
     #[test]
+    fn ingest_claim_prune_keeps_a_newer_claimants_staging_ref() {
+        let fixture = stores("source");
+        let target_oid =
+            thegn_core::util::git_out(&fixture.target, &["rev-parse", "HEAD"]).unwrap();
+        let prefix = format!(
+            "refs/thegn/mq/{}/",
+            row_key(&GitLoc::Local(fixture.source.clone()), "feat")
+        );
+        let lower = format!("{prefix}00000001deadbeef-staging");
+        let newer = format!("{prefix}00000003deadbeef-staging");
+        for ref_name in [&lower, &newer] {
+            git(&fixture.target, &["update-ref", ref_name, &target_oid]);
+        }
+
+        let _scope = IngestClaimScope::enter(2);
+        let ingested = ingest(&fixture, None).unwrap();
+        let refs = list_refs(&fixture.target);
+        assert!(!refs.contains(&lower));
+        assert!(refs.contains(&newer));
+        assert!(refs.contains(&ingested.ref_name));
+        drop(ingested);
+    }
+
+    #[test]
+    fn ingest_local_custody_failure_does_not_blame_the_branch_host() {
+        let fixture = stores("source");
+        let mut limits = test_limits(
+            MAX_BUNDLE_BYTES,
+            crate::integrate::DRIVER_SUBPROCESS_TIMEOUT,
+            BUNDLE_STDERR_TAIL,
+        );
+        limits.free_bytes = Some(BUNDLE_FREE_SPACE_MARGIN);
+        let Err(error) = ingest_with_limits(&fixture, None, limits) else {
+            panic!("ingest must refuse custody without the reserved margin");
+        };
+        let text = format!("{error:#}");
+        assert!(!text.contains("unreachable"), "{text}");
+        assert!(text.starts_with("bundling feat failed"), "{text}");
+    }
+
+    #[test]
     fn ingest_without_a_claim_scope_prunes_every_generation() {
         let fixture = stores("source");
         let target_oid =
@@ -2269,6 +2322,35 @@ mod tests {
         assert_eq!(report.failed, 0);
         assert!(!report.limit_reached);
         assert_eq!(list_refs(&fixture.target), vec![live_ref]);
+    }
+
+    #[test]
+    fn sweep_keeps_the_in_flight_staging_ref_of_a_live_row() {
+        let fixture = stores("source");
+        let target = GitLoc::Local(fixture.target.clone());
+        let live_loc = GitLoc::Local(fixture.source.clone());
+        // Another drain's fetch destination between `git fetch` and create-only publication.
+        let live_staging = format!(
+            "refs/thegn/mq/{}/00000001deadbeef-staging",
+            row_key(&live_loc, "feat")
+        );
+        let orphan_staging = format!(
+            "refs/thegn/mq/{}/00000001deadbeef-staging",
+            row_key(&GitLoc::Local(PathBuf::from("/gone")), "gone")
+        );
+        let target_oid =
+            thegn_core::util::git_out(&fixture.target, &["rev-parse", "HEAD"]).unwrap();
+        git(&fixture.target, &["update-ref", &live_staging, &target_oid]);
+        git(
+            &fixture.target,
+            &["update-ref", &orphan_staging, &target_oid],
+        );
+
+        let report =
+            sweep_orphan_ingest_refs(&target, || Ok(vec![(live_loc, "feat".to_string())])).unwrap();
+
+        assert_eq!(report.deleted, 1);
+        assert_eq!(list_refs(&fixture.target), vec![live_staging]);
     }
 
     #[test]
