@@ -115,8 +115,10 @@ pub(crate) fn sched_counts(plugin: &str) -> Option<(u64, u64)> {
 }
 
 /// Overlay each live bridge's counters onto the published rows (one bridge
-/// per provider plugin, keyed by plugin id). A plugin whose bridge counters are
-/// all zero adds no row; rows stay sorted by id and capped at [`MAX_ROWS`].
+/// per provider plugin, keyed by plugin id). A plugin that already has a row
+/// always carries its bridge counters (including `calls`); a plugin whose
+/// displayed bridge counters are all zero adds no new row. Rows stay sorted by
+/// id and capped at [`MAX_ROWS`].
 pub(crate) fn merge_bridge(
     rows: Vec<PluginCounters>,
     bridge: &BTreeMap<String, thegn_svc::plugin::BridgeStats>,
@@ -131,13 +133,17 @@ pub(crate) fn merge_bridge(
             || stats.late_replies > 0
             || stats.malformed > 0
             || stats.closed_wakeups > 0;
-        if has_displayed_counts {
-            rows.entry(plugin.clone())
-                .or_insert_with(|| PluginCounters {
+        if let Some(row) = rows.get_mut(plugin) {
+            row.bridge = *stats;
+        } else if has_displayed_counts {
+            rows.insert(
+                plugin.clone(),
+                PluginCounters {
                     plugin: plugin.clone(),
+                    bridge: *stats,
                     ..Default::default()
-                })
-                .bridge = *stats;
+                },
+            );
         }
     }
     rows.into_values().take(MAX_ROWS).collect()
@@ -444,6 +450,29 @@ mod tests {
         assert_eq!(merged[0].bridge.timed_out, 2);
         assert!(!merged.iter().any(|row| row.plugin == "a"));
         assert!(!merged.iter().any(|row| row.plugin == "z"));
+    }
+
+    #[test]
+    fn merge_bridge_reports_calls_on_an_existing_row_without_failures() {
+        // A plugin already has a row (a dispatcher rejection), and its bridge
+        // has served calls with no failures. The row must report the real call
+        // count, not a zeroed bridge block.
+        let rows = vec![PluginCounters {
+            plugin: "m".into(),
+            rejected: 1,
+            ..Default::default()
+        }];
+        let bridge = BTreeMap::from([(
+            "m".into(),
+            BridgeStats {
+                calls: 3,
+                ..Default::default()
+            },
+        )]);
+        let merged = merge_bridge(rows, &bridge);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].rejected, 1);
+        assert_eq!(merged[0].bridge.calls, 3);
     }
 
     #[test]
