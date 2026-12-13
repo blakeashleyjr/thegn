@@ -69,8 +69,11 @@ impl std::error::Error for ProviderIdError {}
 /// - `{hash}` — a 12-character STABLE digest of the **full worktree path**, the
 ///   collision-defuser: two worktrees whose `{repo}`/`{worktree}` coincide
 ///   (same branch name in different repos, or two checkouts of one repo) still
-///   get distinct ids because their paths differ
-/// - `{slug}` — full worktree-path slug (also globally unique, but long/ugly)
+///   get distinct ids because their paths differ. A non-UTF-8 path hashes its
+///   raw bytes (UTF-8 paths keep their existing digest), so paths differing only
+///   in invalid bytes never share a sandbox
+/// - `{slug}` — full worktree-path slug (also globally unique, but long/ugly;
+///   a non-UTF-8 path appends `{hash}` since its slug is lossy)
 ///
 /// An **empty** id uses the conflict-free default `"{repo}-{worktree}-{hash}"`.
 /// A configured id with no token is returned as-is (a static, shared sandbox —
@@ -119,7 +122,15 @@ fn effective_provider_id_with_hash_len(
     let c = configured.trim();
     let repo_slug = repo.map(util::slugify).unwrap_or_default();
     // A longer digest materially lowers accidental and adversarial collisions.
-    let hash = util::short_hash(&worktree.to_string_lossy(), hash_len);
+    // A non-UTF-8 path hashes its raw bytes, so paths that differ only in
+    // invalid bytes do not collapse onto one lossy rendering (and one sandbox).
+    let hash = util::path_short_hash(worktree, hash_len);
+    // `{slug}` is readable, hence lossy; a non-UTF-8 path carries the raw-byte
+    // hash too so the slug stays unique. UTF-8 paths are unchanged.
+    let path_slug = match worktree.to_str() {
+        Some(text) => util::slugify(text),
+        None => format!("{}-{hash}", util::slugify(&worktree.to_string_lossy())),
+    };
 
     // Empty ⇒ the conflict-free default. A no-token literal stays verbatim
     // (explicit shared sandbox); only token-bearing templates get expanded.
@@ -130,7 +141,7 @@ fn effective_provider_id_with_hash_len(
     };
     let expanded = template
         .replace("{worktree}", &base)
-        .replace("{slug}", &util::slugify(&worktree.to_string_lossy()))
+        .replace("{slug}", &path_slug)
         .replace("{repo}", &repo_slug)
         .replace("{hash}", &hash);
     // Collapse empty segments (e.g. a `None` repo leaving a leading dash) and trim.

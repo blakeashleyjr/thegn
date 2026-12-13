@@ -164,6 +164,10 @@ pub fn read_line_bounded<R: BufRead>(reader: &mut R, max: usize) -> io::Result<S
         // One extra byte is tolerated while reading, for a trailing `\r`; the
         // exact cap is enforced after it is stripped.
         if line.len() + chunk.len() > max.saturating_add(1) {
+            // The over-cap chunk was examined: consume it (and its newline, if
+            // any) so the documented position holds and a caller that kept
+            // reading would not see these bytes again as a fresh line.
+            reader.consume(used);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("egress wire: line exceeds {max} bytes"),
@@ -1490,6 +1494,34 @@ mod tests {
             "buffered {} bytes for a {MAX_LINE}-byte cap",
             endless.served
         );
+    }
+
+    /// The doc promises the reader sits after the bytes examined; the chunk that
+    /// crossed the cap was examined but left unconsumed, so the next read
+    /// returned the tail of the oversized line as a new line (THE-3365).
+    #[test]
+    fn oversize_line_consumes_the_examined_chunk() {
+        let mut input = vec![b'a'; 4];
+        input.extend_from_slice(b"TAIL\nnext\n");
+        let mut reader = io::BufReader::with_capacity(4, Cursor::new(input));
+        assert_eq!(
+            read_line_bounded(&mut reader, 5)
+                .expect_err("an oversized line is an error")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let rest = reader.fill_buf().expect("buffered remainder").to_vec();
+        assert!(
+            !rest.starts_with(b"TAIL"),
+            "the over-cap chunk must be consumed, not replayed: {:?}",
+            String::from_utf8_lossy(&rest)
+        );
+
+        // A single chunk holding the oversized line and its newline: the whole
+        // line is consumed, so the next read is the next line.
+        let mut whole = Cursor::new(b"abcdefgh\nnext\n".to_vec());
+        assert!(read_line_bounded(&mut whole, 4).is_err());
+        assert_eq!(read_line_bounded(&mut whole, 4).expect("next line"), "next");
     }
 
     #[test]
