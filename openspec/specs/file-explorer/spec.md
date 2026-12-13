@@ -67,6 +67,11 @@ loop, and these viewers depend on no AI/agent layer.
 External document renderers SHALL receive a synthetic home and staging-local
 Puppeteer cache path. Host `PUPPETEER_CACHE_DIR` and
 `PUPPETEER_EXECUTABLE_PATH` values MUST NOT be passed to renderer processes.
+On Linux, the doctor SHALL mark a resolved renderer as refused when the preview
+policy blocks it; missing, shadowed, or unverifiable renderers remain `not run`
+for containment. A timed-out containment probe MAY be retried by a later
+preview, while a second renderer attempt in the same PDF preview reuses that
+timeout outcome.
 
 #### Scenario: CSV renders as a table
 
@@ -74,11 +79,17 @@ Puppeteer cache path. Host `PUPPETEER_CACHE_DIR` and
 - **THEN** the preview pane shows the data as a bounded, scrollable table of rows
   and columns
 
-#### Scenario: Mermaid renders via the graphics path on a capable terminal
+#### Scenario: Mermaid renders via the graphics path when policy permits
 
 - **WHEN** the user previews a Mermaid document on a terminal that supports kitty
-  graphics and a Mermaid renderer is available
+  graphics, a Mermaid renderer is available, and preview policy permits it
 - **THEN** the rendered diagram is shown through the graphics preview path
+
+#### Scenario: Mermaid source is shown when Linux policy refuses rendering
+
+- **WHEN** the user previews a Mermaid document on Linux, where uncontained
+  Mermaid rendering is refused even if `mmdc` is installed
+- **THEN** the preview pane shows the Mermaid source text
 
 #### Scenario: PDF falls back to text without graphics support
 
