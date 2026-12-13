@@ -2739,7 +2739,7 @@ fn native_exec_for(cfg: &Config, worktree: &str, agent_cmd: Option<String>) -> P
     // the provider exec so the in-sprite shell + any agent it spawns (pi, claude
     // code, hermes) work like local. Remote-safe filter drops host-local socket
     // vars (SSH_AUTH_SOCK/GPG_*) that would dangle in the VM. THEGN_* win.
-    let mut env = environment.sandbox.passthrough_env_remote();
+    let mut env = remote_provider_exec_env(environment.sandbox.passthrough_env_remote());
     if !grant.env_keys {
         env = thegn_core::provider_credentials::strip_model_env(env).0;
     }
@@ -2788,6 +2788,19 @@ fn native_exec_for(cfg: &Config, worktree: &str, agent_cmd: Option<String>) -> P
         workdir,
         env,
     }))
+}
+
+/// Provider credential homes are host paths and cannot be inherited by a
+/// remote exec target. Keep other explicitly admitted passthrough values.
+fn remote_provider_exec_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
+    let homes: Vec<&str> = thegn_core::account::providers()
+        .iter()
+        .map(|provider| provider.home_env)
+        .filter(|key| !key.is_empty())
+        .collect();
+    env.into_iter()
+        .filter(|(key, _)| !homes.contains(&key.as_str()))
+        .collect()
 }
 
 /// Whether `worktree`'s provider env still needs its one-time provisioning: a

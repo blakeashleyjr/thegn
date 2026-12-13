@@ -4168,6 +4168,20 @@ fn native_exec_opens_the_database_once_with_a_provider_env_and_never_without() {
 }
 
 #[test]
+fn remote_provider_exec_env_drops_host_provider_homes_but_keeps_other_passthrough() {
+    let env = remote_provider_exec_env(vec![
+        ("CODEX_HOME".to_string(), "/home/example/.codex".to_string()),
+        ("ANTHROPIC_API_KEY".to_string(), "secret-value".to_string()),
+    ]);
+
+    assert!(!env.iter().any(|(key, _)| key == "CODEX_HOME"));
+    assert_eq!(
+        env.as_slice(),
+        &[("ANTHROPIC_API_KEY".to_string(), "secret-value".to_string())]
+    );
+}
+
+#[test]
 fn provider_pane_loc_in_matches_provider_pane_loc() {
     use thegn_core::store::WorkspaceStore;
 

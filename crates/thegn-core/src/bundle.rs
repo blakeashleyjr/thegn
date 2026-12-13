@@ -68,8 +68,25 @@ impl ResolvedEnv {
 
     /// Fold this resolution into an existing sandbox spec: override env wins over
     /// passthrough, blocked keys are unset, mounts appended (dedup by dest).
+    ///
+    /// A non-local placement (a sprite, a provider VM, an ssh host) never gets
+    /// a provider credential home (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, …) from
+    /// here: every value this resolution holds for one is a host path (an
+    /// account dir, a bundle `config_dirs` entry, or the inherited `~/.codex`
+    /// fallback), and that path does not exist on the target. Exporting it made
+    /// codex on Sprites exit at once with "CODEX_HOME points to
+    /// /home/<user>/.codex, but that path does not exist" (THE-3123). The agent
+    /// then uses the target's own default home, which is where an uploaded
+    /// login lands. The path-preserving mounts carved for those homes are
+    /// dropped with them.
     pub fn merge_into_spec(&self, spec: &mut crate::sandbox::SandboxSpec) {
+        let remote = !spec.placement.is_local();
+        let mut host_homes: Vec<&std::path::Path> = Vec::new();
         for (k, v) in &self.overrides {
+            if remote && is_provider_home_key(k) {
+                host_homes.push(std::path::Path::new(v));
+                continue;
+            }
             spec.env_overrides.insert(k.clone(), v.clone());
         }
         for k in &self.block {
@@ -78,11 +95,22 @@ impl ResolvedEnv {
             }
         }
         for m in &self.mounts {
+            if host_homes
+                .iter()
+                .any(|home| std::path::Path::new(&m.dest).starts_with(home))
+            {
+                continue;
+            }
             if !spec.mounts.iter().any(|e| e.dest == m.dest) {
                 spec.mounts.push(m.clone());
             }
         }
     }
+}
+
+/// Whether `key` is a provider's credential-home env var (`CODEX_HOME`, …).
+fn is_provider_home_key(key: &str) -> bool {
+    account::providers().iter().any(|p| p.home_env == key)
 }
 
 // --- scope pointers (over the ui_state KV store) ---------------------------
@@ -1321,6 +1349,71 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(r.env_pairs(), r.overrides);
+    }
+
+    /// THE-3123: a sprite (any non-local placement) must not receive the host
+    /// path of a provider credential home, or the mounts carved for it. Other
+    /// overrides still reach it, and a local spec keeps the home.
+    #[test]
+    fn merge_into_spec_keeps_host_provider_homes_off_remote_placements() {
+        let host_home = "/home/someone/.codex";
+        let resolved = ResolvedEnv {
+            overrides: vec![
+                ("CODEX_HOME".into(), host_home.into()),
+                ("CLAUDE_CONFIG_DIR".into(), "/home/someone/.claude".into()),
+                ("API_BASE".into(), "https://proxy.internal".into()),
+            ],
+            mounts: vec![
+                Mount {
+                    host: host_home.into(),
+                    dest: host_home.into(),
+                    ro: false,
+                    cache: false,
+                },
+                Mount {
+                    host: format!("{host_home}/config.toml"),
+                    dest: format!("{host_home}/config.toml"),
+                    ro: true,
+                    cache: false,
+                },
+                Mount {
+                    host: "/srv/shared".into(),
+                    dest: "/srv/shared".into(),
+                    ro: true,
+                    cache: false,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut sprite = crate::sandbox::SandboxSpec {
+            placement: crate::placement::Placement::Provider(crate::placement::ProviderPlacement {
+                provider: "sprites".into(),
+                id: "dev".into(),
+                interactive_prefix: vec!["sprite".into(), "exec".into()],
+                control_prefix: vec!["sprite".into(), "exec".into()],
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        resolved.merge_into_spec(&mut sprite);
+        assert!(!sprite.env_overrides.contains_key("CODEX_HOME"));
+        assert!(!sprite.env_overrides.contains_key("CLAUDE_CONFIG_DIR"));
+        assert_eq!(
+            sprite.env_overrides.get("API_BASE").map(String::as_str),
+            Some("https://proxy.internal")
+        );
+        let dests: Vec<&str> = sprite.mounts.iter().map(|m| m.dest.as_str()).collect();
+        assert_eq!(dests, ["/srv/shared"]);
+
+        let mut local = crate::sandbox::SandboxSpec::default();
+        resolved.merge_into_spec(&mut local);
+        assert_eq!(
+            local.env_overrides.get("CODEX_HOME").map(String::as_str),
+            Some(host_home)
+        );
+        assert_eq!(local.mounts.len(), 3);
     }
 
     #[test]
