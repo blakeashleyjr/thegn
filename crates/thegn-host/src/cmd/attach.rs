@@ -103,19 +103,19 @@ async fn interactive(
 
     // The pump never returns early: a stdout write error ends it like any
     // other exit, so the teardown below always restores the terminal.
-    let end = pump(
+    let end = pump_and_teardown(
         &mut stream.frames,
-        &mut tty_rx,
+        tty_rx,
         &stream.control,
         &mut std::io::stdout(),
+        done,
+        input_thread,
+        || {
+            // best-effort: waker pulse: an input nudge must never fail the calling path
+            let _ = waker.wake();
+        },
     )
     .await;
-
-    // Tear the terminal down: signal the input thread and wake its blocking
-    // poll so it exits the alt screen + restores cooked mode, then join it.
-    done.store(true, Ordering::SeqCst);
-    let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
-    let _ = input_thread.join(); // best-effort: thread join: a panicked helper loses its output, not the caller
 
     if let Some(error) = end.write_error {
         return Err(anyhow::Error::new(error).context("write session output to stdout"));
@@ -124,6 +124,26 @@ async fn interactive(
         outln!("{note}");
     }
     Ok(())
+}
+
+/// Pump until completion, then close the bounded input queue before waking and
+/// joining its producer. A producer blocked in `blocking_send` must be released
+/// even when the stdout failure stopped the pump from draining input.
+async fn pump_and_teardown<W: std::io::Write, F: FnOnce()>(
+    frames: &mut tokio::sync::mpsc::Receiver<EventFrame>,
+    mut tty_rx: tokio::sync::mpsc::Receiver<FromTty>,
+    control: &tokio::sync::mpsc::Sender<AttachControl>,
+    out: &mut W,
+    done: Arc<AtomicBool>,
+    input_thread: std::thread::JoinHandle<()>,
+    wake: F,
+) -> PumpEnd {
+    let end = pump(frames, &mut tty_rx, control, out).await;
+    drop(tty_rx);
+    done.store(true, Ordering::SeqCst);
+    wake();
+    let _ = input_thread.join(); // best-effort: a panicked helper loses its output, not the caller
+    end
 }
 
 /// How the attach pump ended.
@@ -285,25 +305,46 @@ mod tests {
         }
     }
 
-    // THE-3396: a stdout write error used to `?` out of the pump, skipping the
-    // terminal teardown (raw mode + alt screen left behind). The pump must end
-    // with the error recorded, so the caller's teardown runs before it is
-    // returned, even while the tty side is still open and quiet.
+    // THE-3396: teardown must close a full input queue before joining its
+    // producer. A failed stdout write stops draining; dropping the receiver
+    // releases a producer blocked in `blocking_send`, which can then restore
+    // the terminal before the write error is returned.
     #[tokio::test]
-    async fn stdout_write_error_ends_pump_for_teardown() {
+    async fn stdout_write_error_releases_full_input_queue_before_return() {
         let (frame_tx, mut frames) = tokio::sync::mpsc::channel(4);
-        let (_tty_tx, mut tty_rx) = tokio::sync::mpsc::channel::<FromTty>(4);
+        let (tty_tx, tty_rx) = tokio::sync::mpsc::channel::<FromTty>(256);
         let (control, _control_rx) = tokio::sync::mpsc::channel(4);
+        for _ in 0..256 {
+            tty_tx.try_send(FromTty::Input(vec![b'x'])).expect("fill tty queue");
+        }
+        let restored = Arc::new(AtomicBool::new(false));
+        let thread_restored = restored.clone();
+        let input_thread = std::thread::spawn(move || {
+            let _ = tty_tx.blocking_send(FromTty::Input(vec![b'y']));
+            thread_restored.store(true, Ordering::SeqCst);
+        });
         frame_tx.send(delta(b"hello")).await.expect("queue frame");
         let end = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            pump(&mut frames, &mut tty_rx, &control, &mut BrokenStdout),
+            pump_and_teardown(
+                &mut frames,
+                tty_rx,
+                &control,
+                &mut BrokenStdout,
+                Arc::new(AtomicBool::new(false)),
+                input_thread,
+                || {},
+            ),
         )
         .await
-        .expect("a write error must end the pump, not wait for more input");
+        .expect("teardown must release the blocked input producer");
         let error = end.write_error.expect("write error is reported");
         assert_eq!(error.raw_os_error(), Some(5));
         assert!(end.note.is_none());
+        assert!(
+            restored.load(Ordering::SeqCst),
+            "terminal restoration precedes error return"
+        );
     }
 
     #[tokio::test]

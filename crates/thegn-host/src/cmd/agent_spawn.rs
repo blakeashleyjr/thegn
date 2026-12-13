@@ -122,7 +122,46 @@ fn run_harness(cfg: &Config, agent: &str, backend: Option<&str>) -> String {
                 .find(|candidate| candidate.name == name)
         })
         .map(|candidate| candidate.harness.clone())
+        .or_else(|| {
+            thegn_core::agent_task::effective_agent_with(cfg, agent, None, &[], false)
+                .ok()
+                .map(|effective| effective.harness)
+        })
         .unwrap_or_else(|| agent.to_string())
+}
+
+/// Decide whether a selected quota retry may open. A failed environment or
+/// consent check is a skipped retry, preserving the first session's result.
+async fn quota_retry_gate<F>(
+    current_backend: &str,
+    next_backend: String,
+    current_harness: &str,
+    status: WaitStatus,
+    output: &str,
+    pinned: bool,
+    check: F,
+) -> Option<String>
+where
+    F: std::future::Future<Output = Result<Option<ModelCredentialsRequired>>>,
+{
+    let quota_exit = matches!(status, WaitStatus::Exited(Some(code)) if code != 0)
+        && thegn_core::agent_error::is_quota_error(current_harness, output);
+    if !quota_exit || pinned {
+        return None;
+    }
+    match check.await {
+        Ok(Some(error)) => {
+            thegn_core::msg::warn(&format!(
+                "agent run: quota limit on backend {current_backend}; not retrying on {next_backend}: {error}"
+            ));
+            None
+        }
+        Ok(None) => Some(next_backend),
+        Err(error) => {
+            tracing::warn!(%error, %current_backend, %next_backend, "agent run: credential check failed; skipping quota retry");
+            None
+        }
+    }
 }
 
 /// The per-project model-credential answer remembered for `wt`'s project and
@@ -940,6 +979,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             && harness.is_some_and(|harness| {
                 thegn_core::agent_error::is_quota_error(harness, &output_tail(&observed.1))
             });
+        let current_harness = harness.unwrap_or_default();
         if quota_hit {
             let (cfg_for_cooldown, agent_for_cooldown) = (cfg.clone(), agent.clone());
             let current_backend = current.to_string();
@@ -973,16 +1013,17 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             // than start it logged out.
             let next = match next {
                 Some(next_backend) => {
-                    let harness = run_harness(cfg, &agent, Some(&next_backend));
-                    match credential_refusal(cfg, &wt, harness).await? {
-                        Some(error) => {
-                            thegn_core::msg::warn(&format!(
-                                "agent run: quota limit on backend {current}; not retrying on {next_backend}: {error}"
-                            ));
-                            None
-                        }
-                        None => Some(next_backend),
-                    }
+                    let next_harness = run_harness(cfg, &agent, Some(&next_backend));
+                    quota_retry_gate(
+                        current,
+                        next_backend.clone(),
+                        current_harness,
+                        observed.0,
+                        &output_tail(&observed.1),
+                        pinned_backend.is_some(),
+                        credential_refusal(cfg, &wt, next_harness),
+                    )
+                    .await
                 }
                 None => None,
             };
@@ -1994,12 +2035,15 @@ mod tests {
     // "forward and remember" in the TUI was still refused. The stored answer
     // for the worktree's project must lift the refusal end to end.
     #[test]
-    fn agent_run_credential_refusal_consults_remembered_project_consent() {
+    fn agent_run_credential_refusal_consults_registered_project_consent() {
         use thegn_core::model_credential_consent::{self as consent, Consent};
         let state = IsolatedState::new();
-        let (wt, _root) = worktree_fixture(&state);
+        let (wt, root) = worktree_fixture(&state);
         let cfg = sprites_cfg();
         let db = Db::open().expect("db");
+        let root_s = root.to_string_lossy().into_owned();
+        db.put_worktree("wt", &root_s, &wt, "branch", None, None)
+            .expect("register worktree under project root");
         db.set_worktree_env(&wt, "spr").expect("bind env");
         let refusal = credential_refusal_blocking(&cfg, &wt, "claude").expect("check");
         assert_eq!(
@@ -2007,15 +2051,14 @@ mod tests {
             Some("spr".to_string()),
             "unset Sprites credentials with no answer refuse"
         );
-        let project = repo_root_of(&db, &wt).to_string_lossy().into_owned();
-        consent::remember(&db, &project, "sprites", Consent::Never).expect("remember");
+        consent::remember(&db, &root_s, "sprites", Consent::Never).expect("remember");
         assert!(
             credential_refusal_blocking(&cfg, &wt, "claude")
                 .expect("check")
                 .is_some(),
             "a remembered never keeps the refusal"
         );
-        consent::remember(&db, &project, "sprites", Consent::Forward).expect("remember");
+        consent::remember(&db, &root_s, "sprites", Consent::Forward).expect("remember");
         assert_eq!(
             remembered_consent(&db, &wt, "sprites"),
             Some(Consent::Forward)
@@ -2026,13 +2069,23 @@ mod tests {
                 .is_none(),
             "a remembered forward lifts the refusal"
         );
+        let other_wt = state.root().join("other-wt");
+        std::fs::create_dir_all(&other_wt).expect("other project directory");
+        let other_wt = other_wt.to_string_lossy().into_owned();
+        db.set_worktree_env(&other_wt, "spr").expect("bind other project");
+        assert!(
+            credential_refusal_blocking(&cfg, &other_wt, "claude")
+                .expect("check other project")
+                .is_some(),
+            "consent for one project does not lift another project's refusal"
+        );
     }
 
     // THE-3396: the quota retry opened its new backend without the Sprites
     // refusal. The check keys on the backend's harness, so a retry from pi to
     // claude is refused while the initial pi launch is not.
-    #[test]
-    fn agent_run_retry_refusal_checks_the_next_backends_harness() {
+    #[tokio::test]
+    async fn agent_run_retry_gate_refuses_next_harness_and_skips_check_errors() {
         let state = IsolatedState::new();
         let (wt, _root) = worktree_fixture(&state);
         let cfg = sprites_cfg();
@@ -2041,7 +2094,11 @@ mod tests {
         assert_eq!(run_harness(&cfg, "coder", Some("pi-main")), "pi");
         assert_eq!(run_harness(&cfg, "coder", Some("claude-main")), "claude");
         assert_eq!(run_harness(&cfg, "coder", None), "coder");
-        assert_eq!(run_harness(&cfg, "claude", Some("pi-main")), "claude");
+        let alias_cfg: Config = toml::from_str(
+            "[[agents]]\nname = \"reviewer\"\ncommand = \"claude\"\nharness = \"claude\"\n",
+        )
+        .expect("alias config parses");
+        assert_eq!(run_harness(&alias_cfg, "reviewer", None), "claude");
         let initial = run_harness(&cfg, "coder", Some("pi-main"));
         assert!(
             credential_refusal_blocking(&cfg, &wt, &initial)
@@ -2049,10 +2106,32 @@ mod tests {
                 .is_none()
         );
         let retry = run_harness(&cfg, "coder", Some("claude-main"));
-        let refusal = credential_refusal_blocking(&cfg, &wt, &retry)
-            .expect("check")
-            .expect("a retry onto claude must be refused");
-        assert_eq!(refusal.agent, "claude");
+        let initial_status = WaitStatus::Exited(Some(17));
+        let retry = quota_retry_gate(
+            "pi-main",
+            "claude-main".into(),
+            "pi",
+            WaitStatus::Exited(Some(17)),
+            "provider error: insufficient_quota",
+            false,
+            credential_refusal(&cfg, &wt, retry),
+        )
+        .await;
+        assert!(retry.is_none(), "a refusal must stop before opening the next session");
+        assert_eq!(initial_status, WaitStatus::Exited(Some(17)));
+
+        let failed_retry = quota_retry_gate(
+            "pi-main",
+            "claude-main".into(),
+            "pi",
+            WaitStatus::Exited(Some(17)),
+            "provider error: insufficient_quota",
+            false,
+            async { Err(anyhow::anyhow!("effective environment unavailable")) },
+        )
+        .await;
+        assert!(failed_retry.is_none(), "a check error skips retry instead of escaping");
+        assert_eq!(initial_status, WaitStatus::Exited(Some(17)));
     }
 
     fn cfg_with_envs() -> Config {

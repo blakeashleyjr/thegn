@@ -4,19 +4,24 @@
 targets a Sprites environment whose `model_credentials` is omitted and the
 worktree's project has no remembered "forward" answer for that provider. The
 harness checked SHALL be the selected backend's harness when the agent role
-has backends, otherwise the agent name. A quota retry onto another backend
-SHALL run the same check for the retry's harness and SHALL skip the retry,
-keeping the first attempt's result, when the check refuses. The refusal
+has backends, otherwise the effective configured harness used for launch (for
+example, an agent named `reviewer` configured with `command = "claude"` and
+`harness = "claude"` uses the Claude harness). A quota retry onto another
+backend SHALL run the same check for the retry's harness and SHALL skip the
+retry, keeping the first attempt's result, when the check refuses or cannot
+resolve the effective environment. The refusal
 SHALL explain that the run would start logged out, describe
 `model_credentials = "upload"` and `login_homes.<agent>` for a dedicated
 account, and disclose that upload makes agent login files and model API keys
 available in the remote sandbox. The refusal SHALL NOT upload credentials.
-With `--json`, the command SHALL emit a typed error object on stdout.
+For an initial launch refusal, `--json` SHALL emit a typed error object on
+stdout.
 
 #### Scenario: Unset Sprites credentials refuse a headless Claude run
 
 - WHEN `thegn agent run --agent claude --env <sprites-env> --json` targets an
-  environment with omitted `model_credentials`
+  environment with omitted `model_credentials` and no remembered "forward"
+  answer for the project and provider
 - THEN no provisioning or session launch occurs, and stdout contains a typed
   `model_credentials_required` error with the credential choices and security
   trade-off
