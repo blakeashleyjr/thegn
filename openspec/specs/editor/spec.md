@@ -22,12 +22,17 @@ The system SHALL resolve the user's editor through `thegn_core::editor::editor_f
 
 ### Requirement: Program-aware launch lines
 
-The system SHALL compose the launch line using the target program's own line-jump syntax from one program table (`program_profile`): `+N` for the vi/emacs family, `file:N[:M]` for helix/zed/sublime/kakoune, `-g file:N[:M]` for the VS Code family, `--line N` for kate/gedit/JetBrains launchers, and no jump for unknown programs. Paths SHALL be shell-quoted via `sh_quote`.
+The system SHALL compose the launch line using the target program's own line-jump syntax from one program table (`program_profile`): `+N` for the vi/emacs family, `file:N[:M]` for helix/zed/sublime/kakoune, `-g file:N[:M]` for the VS Code family, `--line N` for kate/gedit/JetBrains launchers, and no jump for unknown programs. Paths SHALL be shell-quoted via `sh_quote`. A legacy (non-worktree-validated) request path that starts with `-` SHALL be anchored as `./<path>` so the program cannot read it as an option; quoting alone stops shell injection, not option injection. Columns at the handoff seam are 1-based and SHALL reach Emacs's `+LINE:COLUMN` unchanged, since Emacs reads that column as 1-based too.
 
 #### Scenario: Line jump follows the program
 
 - WHEN the resolved program is `hx` and the request has line 3
 - THEN the command is `hx <path>:3` (quoted only when the target needs it), and for `vim` it is `vim +3 <path>`
+
+#### Scenario: A dash-leading legacy path is not an option
+
+- WHEN a legacy open request names the relative path `-c:!touch x` with line 3 and the program is `vim`
+- THEN the command is `vim +3 './-c:!touch x'`
 
 ### Requirement: Placement per program, overridable
 
