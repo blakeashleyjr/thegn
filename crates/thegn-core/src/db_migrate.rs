@@ -105,7 +105,10 @@ pub(crate) fn migrate_tab_layout_v6(conn: &Connection) {
                     focused: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
                 })
             })?;
-            rows.filter_map(|r| r.ok()).collect()
+            // A row that fails to decode aborts the transaction (keeping the
+            // legacy table via the warn path below) rather than being silently
+            // skipped and then lost to `DROP TABLE tab_layout`.
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
         // Group rows by (session, base name) preserving first-seen order; track
@@ -1475,6 +1478,25 @@ pub(crate) fn migrate_v82(conn: &Connection) -> Result<()> {
                 Some(&identity),
                 number.max(0) as u64,
             );
+            let collides = new_key != old_key
+                && tx
+                    .query_row(
+                        "SELECT 1 FROM pr_queue WHERE key=?1",
+                        params![new_key],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+            if collides {
+                // An identity-key row already tracks this PR (an older build
+                // wrote the legacy row under the allow-old-build override).
+                // The identity row is the one current code reads and writes;
+                // re-keying onto it would hit the PRIMARY KEY and fail every
+                // init, so drop the stale legacy duplicate instead.
+                tracing::warn!(target: "thegn::db", legacy_key = %old_key, key = %new_key, "v82: dropping legacy pr_queue row that duplicates an identity-keyed row");
+                tx.execute("DELETE FROM pr_queue WHERE key=?1", params![old_key])?;
+                continue;
+            }
             tx.execute(
                 "UPDATE pr_queue SET key=?2,forge_host=?3,project=?4 WHERE key=?1",
                 params![old_key, new_key, host, project],
@@ -7659,6 +7681,36 @@ mod tests {
             .unwrap();
         assert_eq!(mismatch.0, "needs_human");
         assert!(mismatch.1.contains("thegn pr queue rebind --pr 11"));
+    }
+
+    #[test]
+    fn v82_drops_legacy_row_that_collides_with_identity_key() {
+        // THE-3457: an older build (allow-old-build override) wrote a legacy
+        // "{root}#{n}" row for a PR that already has an identity-keyed row.
+        // Re-keying it used to hit the PRIMARY KEY and fail every init.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE pr_queue(key TEXT PRIMARY KEY,repo_root TEXT NOT NULL,number INTEGER NOT NULL,forge TEXT,status TEXT NOT NULL,blocker TEXT,detail TEXT,pr_url TEXT);
+            INSERT INTO pr_queue VALUES('r#github:github.com/acme/repo#7','r',7,'github','watching',NULL,'identity','https://github.com/acme/repo/pull/7');
+            INSERT INTO pr_queue VALUES('r#7','r',7,'github','watching',NULL,'legacy','https://github.com/acme/repo/pull/7');").unwrap();
+        super::migrate_v82(&conn).unwrap();
+        super::migrate_v82(&conn).unwrap();
+        super::verify_v82_schema(&conn).unwrap();
+        let rows: Vec<(String, Option<String>)> = {
+            let mut stmt = conn
+                .prepare("SELECT key,detail FROM pr_queue WHERE number=7")
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            rows,
+            vec![(
+                "r#github:github.com/acme/repo#7".to_string(),
+                Some("identity".to_string())
+            )]
+        );
     }
 
     #[test]

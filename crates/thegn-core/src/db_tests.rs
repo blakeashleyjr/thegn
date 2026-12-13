@@ -4495,6 +4495,45 @@ fn migrate_v6_skips_extra_kind_rows_with_empty_name() {
 }
 
 #[test]
+fn migrate_v6_keeps_legacy_table_when_a_row_fails_to_decode() {
+    // THE-3457: a legacy row whose focused_pane is non-numeric TEXT used to be
+    // silently skipped, after which `DROP TABLE tab_layout` lost it for good.
+    // A decode error must abort the migration and keep the legacy table.
+    let dir = std::env::temp_dir().join(format!("tg-db-mig6d-{}", std::process::id()));
+    // best-effort: test cleanup: scratch removal must never fail the test
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("db.sqlite");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            r#"
+            PRAGMA user_version = 5;
+            CREATE TABLE tab_layout (
+              session_name TEXT, tab_name TEXT, kind TEXT, worktree TEXT,
+              pane_tree TEXT, ordinal INTEGER, focused_pane INTEGER,
+              PRIMARY KEY (session_name, tab_name));
+            CREATE TABLE session_state (
+              session_name TEXT PRIMARY KEY, active_tab TEXT, updated_at INTEGER);
+            INSERT INTO tab_layout VALUES
+              ('/r', 'app/good', 'branch', '/r/good', '{"leaf":0}', 0, 0),
+              ('/r', 'app/bad',  'branch', '/r/bad',  '{"leaf":1}', 1, 'not-a-number');
+            "#,
+        )
+        .unwrap();
+    }
+    let db = Db::open_at(&path).unwrap();
+    drop(db);
+    let conn = Connection::open(&path).unwrap();
+    let legacy: i64 = conn
+        .query_row("SELECT COUNT(*) FROM tab_layout", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(legacy, 2, "legacy tab_layout must survive a decode failure");
+    // best-effort: test cleanup: scratch removal must never fail the test
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn migrates_v2_drops_and_recreates_session_tables() {
     // A pre-v3 DB (user_version < 3) with the old per-session schema: the
     // v2→v3 remap drops worktrees/workspaces but preserves the `repos`
