@@ -6993,3 +6993,27 @@ fn panel_width_word_click_works_on_the_git_full_help_row() {
         Some(PanelHit::Expand)
     );
 }
+
+/// THE-3376: nested GitLab groups keep their full path up to the `/-/` route
+/// marker instead of being cut to the first two segments.
+#[test]
+fn forge_repo_from_url_keeps_nested_gitlab_groups() {
+    assert_eq!(
+        forge_repo_from_url("https://gitlab.com/group/sub/project/-/merge_requests/7").as_deref(),
+        Some("group/sub/project")
+    );
+    assert_eq!(
+        forge_repo_from_url("https://gitlab.com/group/project/-/merge_requests/7").as_deref(),
+        Some("group/project")
+    );
+    assert_eq!(
+        forge_repo_from_url("https://github.com/owner/repo/pull/7").as_deref(),
+        Some("owner/repo")
+    );
+    assert_eq!(
+        forge_repo_from_url("https://github.com/owner/repo/issues/3").as_deref(),
+        Some("owner/repo")
+    );
+    assert_eq!(forge_repo_from_url("https://github.com/owner/pull/7"), None);
+    assert_eq!(forge_repo_from_url("not a url"), None);
+}

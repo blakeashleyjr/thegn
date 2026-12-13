@@ -5,12 +5,21 @@
 //! `(backend) [placement]` reading order. Kept in a sibling module (rather than
 //! in the pinned god-file `chrome.rs`) so the tab bar can surface them without
 //! growing `chrome.rs`. The chips reuse `chrome`'s draw primitives; the width
-//! math matches `pin_chips_start`/`strip_chip_spans` (char count), so the tab
-//! boundary the three share can never drift.
+//! math matches `pin_chips_start`/`strip_chip_spans` (display width of the
+//! sanitized text), so the tab boundary the three share can never drift.
 
 use crate::chrome::{FrameModel, S, col, draw_text};
 use crate::compositor::Rect;
 use termwiz::surface::Surface;
+use unicode_width::UnicodeWidthStr;
+
+/// Terminal columns one chip paints: the display width of the text `draw_text`
+/// actually writes (after render-boundary sanitization), not its char count —
+/// wide (CJK/emoji) and zero-width characters would otherwise skew the cluster
+/// boundary the tab chips stop at.
+fn chip_cols(chip: &str) -> usize {
+    UnicodeWidthStr::width(crate::chrome_text::chrome_safe_text(chip).as_ref())
+}
 
 /// The env-cluster chip labels for the active worktree, in reading order:
 /// `(backend)` first (or `(host!)` for observed host execution), then the terse
@@ -76,7 +85,7 @@ pub(crate) fn env_cluster_width(model: &FrameModel) -> usize {
         return 0;
     }
     // Each chip is joined by a single space, plus a leading gap before the group.
-    let inner: usize = chips.iter().map(|c| c.chars().count()).sum();
+    let inner: usize = chips.iter().map(|c| chip_cols(c)).sum();
     1 + inner + chips.len().saturating_sub(1)
 }
 
@@ -107,15 +116,50 @@ pub(crate) fn draw_env_chips(
         }
         let avail = pins_start.saturating_sub(x);
         draw_text(surface, x, strip.y, chip, dim, bg, avail);
-        x += chip.chars().count();
+        x += chip_cols(chip);
     }
     start
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{env_chips, runtime_sandbox_chips};
+    use super::{draw_env_chips, env_chips, env_cluster_width, runtime_sandbox_chips};
     use crate::chrome::FrameModel;
+    use crate::compositor::Rect;
+    use termwiz::surface::Surface;
+
+    /// THE-3376: a wide (CJK) profile pin and a combining-mark placement kind
+    /// must be measured in display columns, so the cluster's reserved width
+    /// equals what is painted and it ends flush against the pin boundary.
+    #[test]
+    fn env_cluster_width_uses_display_width_for_wide_and_zero_width_chars() {
+        let model = FrameModel {
+            active_sandbox_backend: "bwrap".into(),
+            active_sandbox_profile_pin: Some("沙箱".into()),
+            // `e` + COMBINING ACUTE ACCENT: two chars, one column.
+            active_placement_kind: Some("e\u{301}c2".into()),
+            ..FrameModel::default()
+        };
+        // `(bwrap:沙箱)` = 7 + 4 + 1 = 12 cols; `[éc2]` = 5 cols; gap + space.
+        assert_eq!(env_cluster_width(&model), 1 + 12 + 1 + 5);
+
+        let strip = Rect {
+            x: 0,
+            y: 0,
+            cols: 40,
+            rows: 1,
+        };
+        let mut surface = Surface::new(40, 1);
+        let start = draw_env_chips(&mut surface, strip, 40, &model);
+        assert_eq!(start, 40 - env_cluster_width(&model));
+        let cells = &surface.screen_cells()[0];
+        // The leading gap stays blank and the first chip starts right after it.
+        assert_eq!(cells[start + 1].str(), "(");
+        // The cluster ends exactly at the pin boundary: no overlap, no dead cell.
+        assert_eq!(cells[39].str(), "]");
+        assert_eq!(cells[34].str(), " ");
+        assert_eq!(cells[35].str(), "[");
+    }
 
     #[test]
     fn repo_devcontainer_status_never_labels_a_host_pane_as_contained() {
