@@ -917,3 +917,40 @@ fn clipping_and_degenerate_widget_sizes_stay_inside_grid() {
         }
     }
 }
+
+#[test]
+fn chip_reading_width_counts_label_cells_not_bytes() {
+    // "café" is 4 cells but 5 bytes; the 3 cells after "café " must hold "42%".
+    let mut grid = CellGrid::new(8, 1);
+    chip::draw(
+        &mut grid,
+        Rect::full(8, 1),
+        "café",
+        Reading::Value(42.0),
+        Unit::Percent,
+        NumFmt::default(),
+        StateRole::Ok,
+    );
+    let row = (0..8)
+        .map(|x| grid.get(x, 0).unwrap().ch)
+        .collect::<String>();
+    assert_eq!(row, "café 42%");
+}
+
+#[test]
+fn x_ticks_draws_a_tick_that_lands_just_past_the_previous_label_gap() {
+    // "abc" occupies cells 1..4 and its gap cell 4; the second tick at x=5 is free.
+    let mut grid = CellGrid::new(10, 1);
+    axis::x_ticks(&mut grid, Rect::full(10, 1), &["abc", "de"]);
+    let tick = caps::glyph(Glyph::AxisTick).chars().next().unwrap();
+    assert_eq!(grid.get(5, 0).unwrap().ch, tick);
+    assert_eq!(grid.get(0, 0).unwrap().ch, ' ', "no tick at the left edge");
+    let row = (0..10)
+        .map(|x| grid.get(x, 0).unwrap().ch)
+        .collect::<String>();
+    assert!(row.starts_with(" abc "), "{row:?}");
+    assert_eq!(
+        &row[..],
+        format!(" abc {tick}de {}", row.chars().last().unwrap())
+    );
+}

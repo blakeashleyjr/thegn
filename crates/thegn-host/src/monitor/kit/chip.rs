@@ -21,7 +21,10 @@ pub fn draw(
     let mut text = String::with_capacity(label.len() + unit.default_width() + 1);
     text.push_str(label);
     text.push(' ');
-    let width = v.rect().cols.saturating_sub(text.len());
+    let width = v
+        .rect()
+        .cols
+        .saturating_sub(super::grid::display_width(&text));
     super::edge_fmt(fmt).reading_into(&mut text, reading, unit, width);
     v.put_str(
         0,
