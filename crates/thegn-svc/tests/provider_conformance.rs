@@ -822,9 +822,9 @@ fn machine0_fake_tool(
             match state.vms.get(name).cloned() {
                 Some(vm) => Ok(vm),
                 None => Ok(serde_json::json!({
-                    "error": "not_found",
-                    "message": "VM not found"
-                })),
+                        "error": "not_found",
+                        "message": "VM not found"
+                    })),
             }
         }
         "vm_list" => {

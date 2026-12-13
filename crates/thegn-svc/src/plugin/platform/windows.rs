@@ -6,6 +6,8 @@ use std::io::{self, Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 
@@ -86,12 +88,12 @@ struct Worker {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     attached: bool,
-    /// The settle loop already recorded this worker's cancellation failure;
-    /// later 5 ms retries stay silent instead of repeating it (THE-3330).
-    cancel_error_reported: bool,
+    /// The last cancellation diagnostic survives a held-process retry, so
+    /// every replacement receipt can report it once (THE-3330).
+    cancel_error: Option<String>,
     /// Test seam: report this OS error from `CancelSynchronousIo`.
     #[cfg(test)]
-    cancel_error_override: Option<i32>,
+    cancel_error_override: Option<(i32, Arc<AtomicUsize>)>,
 }
 
 fn thread_finished(thread: &JoinHandle<()>) -> io::Result<bool> {
@@ -165,7 +167,7 @@ impl Worker {
             stop,
             thread: Some(thread),
             attached: false,
-            cancel_error_reported: false,
+            cancel_error: None,
             #[cfg(test)]
             cancel_error_override: None,
         })
@@ -205,8 +207,9 @@ impl Worker {
                 .map_err(|_| io::Error::other("pipe worker panicked"));
         }
         #[cfg(test)]
-        if let Some(code) = self.cancel_error_override {
-            return Err(io::Error::from_raw_os_error(code));
+        if let Some((code, calls)) = &self.cancel_error_override {
+            calls.fetch_add(1, Ordering::Relaxed);
+            return Err(io::Error::from_raw_os_error(*code));
         }
         // SAFETY: JoinHandle owns this exact thread until confirmed completion.
         // It is never returned to a pool or reused for another pipe/session.
@@ -367,9 +370,12 @@ impl Process {
                     Err(error) => {
                         // Record once per worker; the loop keeps retrying
                         // silently until the shared deadline.
-                        if !worker.cancel_error_reported {
-                            worker.cancel_error_reported = true;
-                            self.errors.push(format!("pipe cancellation: {error}"));
+                        let diagnostic = worker
+                            .cancel_error
+                            .get_or_insert_with(|| format!("pipe cancellation: {error}"))
+                            .clone();
+                        if !self.errors.contains(&diagnostic) {
+                            self.errors.push(diagnostic);
                         }
                         all_done = false;
                     }
@@ -494,7 +500,10 @@ mod tests {
     #[test]
     fn resident_windows_failed_attach_send_leaves_worker_idle() {
         let mut worker = Worker::new("thegn-plg-test").unwrap();
-        worker.request_close();
+        worker.stop.store(true, Ordering::Release);
+        let (reply, _receiver) = oneshot::channel();
+        worker.send(Operation::Read(reply)).unwrap();
+        worker.thread.take().unwrap().join().unwrap();
         let pipe = File::open("NUL").unwrap();
         assert!(worker.send(Operation::Attach(pipe)).is_err());
         assert!(
@@ -534,24 +543,42 @@ mod tests {
             })
             .unwrap();
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let cancellation_calls = Arc::new(AtomicUsize::new(0));
+        worker.cancel_error_override = Some((5, cancellation_calls.clone()));
+        let first = runtime.block_on(crate::plugin::session::cleanup_for_test(&mut process));
+        assert!(!first.pipes_settled);
+        assert!(
+            cancellation_calls.load(Ordering::Relaxed) > 1,
+            "cancellation override was not retried"
+        );
+        let second = runtime.block_on(crate::plugin::session::cleanup_for_test(&mut process));
+        assert!(!second.pipes_settled);
+        for outcome in [&first, &second] {
+            let repeats = outcome
+                .errors
+                .iter()
+                .filter(|error| error.starts_with("pipe cancellation:"))
+                .count();
+            assert_eq!(repeats, 1, "errors: {:?}", outcome.errors);
+        }
+        assert!(
+            first
+                .errors
+                .iter()
+                .any(|error| error.starts_with("pipe cancellation:"))
+                && second
+                    .errors
+                    .iter()
+                    .any(|error| error.starts_with("pipe cancellation:")),
+            "cancellation diagnostic was not carried into the retry receipt"
+        );
         resume_tx.send(()).unwrap();
-        worker.cancel_error_override = Some(5);
-        let settled =
-            runtime.block_on(process.settle_pipes(Instant::now() + Duration::from_millis(200)));
-        assert!(!settled);
-        let repeats = process
-            .errors
-            .iter()
-            .filter(|error| error.starts_with("pipe cancellation:"))
-            .count();
-        assert_eq!(repeats, 1, "errors: {:?}", process.errors);
         process
             .stdout
             .as_mut()
             .unwrap()
             .worker
             .cancel_error_override = None;
-        process.leader.terminate().unwrap();
         runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(2), process.leader.wait_ready())
                 .await

@@ -12,9 +12,8 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::*;
 
-/// A termination request that reached the leader. A failure to signal the
-/// rest of its process group (Unix) is reported here rather than as an error,
-/// because the signalled leader must still be waited for and reaped.
+/// A termination request that reached the leader. A group signal failure
+/// (Unix) stays separate because the leader must still be waited for and reaped.
 #[derive(Debug, Default)]
 pub(crate) struct Terminated {
     pub group_error: Option<std::io::Error>,

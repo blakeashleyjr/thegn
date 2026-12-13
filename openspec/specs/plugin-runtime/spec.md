@@ -278,17 +278,19 @@ only the generation it owns.
 - **THEN** the bounded output drain routes the reply to its originating bridge
 - **AND** late responses cannot satisfy a replacement session's correlation id
 
-#### Scenario: Exit-readiness syscall is filtered
+#### Scenario: Exit-readiness syscall is unavailable
 
 - **WHEN** Linux `pidfd_open` fails with ENOSYS, EINVAL or EPERM (an old kernel,
   or a seccomp/LSM filter such as a container default profile)
-- **THEN** the session keeps SIGCHLD exit readiness and starts normally
+- **THEN** the session keeps SIGCHLD exit readiness
+- **AND** the fallback can observe exit when the host permits Tokio's SIGCHLD
+  wake path; a syscall filter that blocks its wake socket can still prevent
+  waiter notification
 - **AND** any other pidfd failure still fails the start through owned cleanup
 
 #### Scenario: Process group cannot be signalled but the leader can
 
 - **WHEN** termination signals the leader but signalling its process group fails
-  (EPERM because the group holds another user's process)
 - **THEN** the receipt records the group failure and still reports termination requested
 - **AND** cleanup waits for and reaps the signalled leader within the shared deadline
 

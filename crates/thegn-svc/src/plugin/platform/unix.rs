@@ -765,7 +765,7 @@ impl Leader {
 
     /// Kill the leader's group and the leader itself. `Ok` means the leader
     /// was signalled (or had already exited), so it can be waited for and
-    /// reaped; a group-only failure rides in [`Terminated::group_error`].
+    /// reaped; a group-only failure rides in `Terminated::group_error`.
     pub fn terminate(&mut self) -> io::Result<Terminated> {
         if self.identity_lost {
             return Err(io::Error::other(
@@ -847,9 +847,8 @@ impl Leader {
             (Err(group), leader) if group.raw_os_error() == Some(libc::ESRCH) => {
                 leader.map(|()| Terminated::default())
             }
-            // Linux answers EPERM when the group holds another uid's process
-            // (a setuid helper). The leader still got SIGKILL, so the caller
-            // must still wait for and reap it; report the group failure apart.
+            // A failed group signal does not undo the successful leader kill.
+            // Keep the error separate so cleanup still waits for and reaps it.
             (Err(group), Ok(())) => Ok(Terminated {
                 group_error: Some(group),
             }),
@@ -930,6 +929,8 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+    use std::future::Future;
+    use std::task::{Context, Poll, Wake, Waker};
     use std::time::Duration;
 
     #[cfg(target_os = "linux")]
@@ -1255,7 +1256,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn resident_linux_pidfd_eperm_from_a_syscall_filter_falls_back_to_sigchld() {
+    fn resident_linux_pidfd_eperm_fallback_wakes_a_pending_sigchld_waiter() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1263,11 +1264,12 @@ mod tests {
         let entered = runtime.enter();
         let mut command = Command::new("sh");
         command
-            .args(["-c", "read -r fixture; exit 7"])
+            .args(["-c", "cat >/dev/null; exit 7"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // A seccomp filter answers pidfd_open with EPERM; the child is healthy.
+        // Inject EPERM from pidfd_open while keeping SIGCHLD's wake path active.
+        // The pending waiter proves the fallback receives an independent wake.
         PIDFD_OPEN_ERRNO.with(|errno| errno.set(Some(libc::EPERM)));
         let spawned = Prepared::new().unwrap().spawn(command);
         PIDFD_OPEN_ERRNO.with(|errno| errno.set(None));
@@ -1280,19 +1282,36 @@ mod tests {
         );
         assert!(!process.leader.identity_lost);
         assert!(matches!(process.leader.notice, ExitNotice::Signal(_)));
-        runtime.block_on(async {
-            process
-                .stdin
-                .as_mut()
-                .unwrap()
-                .write(b"release\n")
-                .await
-                .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), process.leader.wait_ready())
-                .await
-                .expect("SIGCHLD readiness never observed the exit")
-                .unwrap();
-        });
+        struct WakeSignal(std::sync::mpsc::Sender<()>);
+        impl Wake for WakeSignal {
+            fn wake(self: Arc<Self>) {
+                self.0.send(()).unwrap();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.send(()).unwrap();
+            }
+        }
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let waker = Waker::from(Arc::new(WakeSignal(wake_tx)));
+        let mut context = Context::from_waker(&waker);
+        let mut wait = Box::pin(process.leader.wait_ready());
+        assert!(matches!(wait.as_mut().poll(&mut context), Poll::Pending));
+        drop(process.stdin.take());
+        let woke = runtime
+            .block_on(tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match wake_rx.try_recv() {
+                        Ok(()) => return true,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }
+                }
+            }))
+            .expect("SIGCHLD did not wake the already-pending waiter");
+        assert!(woke, "SIGCHLD wake receiver disconnected");
+        runtime.block_on(wait).unwrap();
         assert_eq!(process.leader.reap().unwrap().code(), Some(7));
         assert!(runtime.block_on(process.settle_pipes(Instant::now())));
     }
@@ -1339,9 +1358,8 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert!(terminated.group_error.is_none());
         } else {
-            // Only macOS reports an exiting process as EPERM; elsewhere the
-            // group failure is still reported, beside the leader's delivered
-            // kill, so cleanup goes on to reap the leader (THE-3330).
+            // Preserve a group error beside the delivered leader kill so
+            // cleanup goes on to reap the leader (THE-3330).
             assert_eq!(
                 terminated
                     .group_error
@@ -1357,6 +1375,42 @@ mod tests {
                 .unwrap();
         });
         process.leader.reap().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_unix_group_error_during_cleanup_still_reaps_the_leader() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sleep");
+        command
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered);
+        process
+            .leader
+            .override_group_signal_for_test(|_| Err(io::Error::from_raw_os_error(libc::EPERM)));
+        let outcome = runtime.block_on(crate::plugin::session::cleanup_for_test(&mut process));
+        assert!(outcome.termination_requested, "{outcome:?}");
+        assert!(
+            outcome.leader_reaped,
+            "signalled leader left unreaped: {outcome:?}"
+        );
+        assert!(process.leader.reaped_status().is_some());
+        assert!(
+            outcome
+                .errors
+                .iter()
+                .any(|error| error.starts_with("group termination:")),
+            "group failure not recorded: {:?}",
+            outcome.errors
+        );
     }
 
     #[test]
