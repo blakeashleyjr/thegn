@@ -1097,10 +1097,7 @@ mod tests {
                 lists: std::sync::atomic::AtomicUsize::new(0),
             })
         };
-        for sibling in [
-            None,
-            Some(Box::new(unscoped()) as Box<dyn ReapApi>),
-        ] {
+        for sibling in [None, Some(Box::new(unscoped()) as Box<dyn ReapApi>)] {
             let _state = crate::testenv::IsolatedState::new();
             let fake = seed();
             let summary = pass(
