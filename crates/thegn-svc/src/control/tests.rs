@@ -52,6 +52,8 @@ fn session_info_without_state_deserializes() {
 #[derive(Default)]
 struct FakeApi {
     calls: Mutex<Vec<String>>,
+    active_attachments: Mutex<usize>,
+    active_layout_admissions: Mutex<usize>,
     issue_patches: Mutex<Vec<thegn_core::issue::IssuePatch>>,
     fail_issues_list_with_resource_exhausted: std::sync::atomic::AtomicBool,
     fail_send_input: std::sync::atomic::AtomicBool,
@@ -444,6 +446,7 @@ impl ControlApi for FakeApi {
         _history: bool,
     ) -> BoxFuture<'a, ControlResult<AttachReply>> {
         self.record("attach");
+        *self.active_attachments.lock().unwrap() += 1;
         Box::pin(async {
             let (_tx, rx) = tokio::sync::mpsc::channel(1);
             Ok(AttachReply {
@@ -458,12 +461,35 @@ impl ControlApi for FakeApi {
             })
         })
     }
+    fn admit_layout<'a>(
+        &'a self,
+        _ctx: &'a super::auth::AuthCtx,
+        client_id: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.record(&format!("admit_layout:{client_id}:{session}"));
+        *self.active_layout_admissions.lock().unwrap() += 1;
+        Box::pin(async { Ok(()) })
+    }
+    fn release_layout<'a>(
+        &'a self,
+        _ctx: &'a super::auth::AuthCtx,
+        client_id: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.record(&format!("release_layout:{client_id}:{session}"));
+        let mut admissions = self.active_layout_admissions.lock().unwrap();
+        *admissions = admissions.saturating_sub(1);
+        Box::pin(async { Ok(()) })
+    }
     fn detach<'a>(
         &'a self,
         _client_id: &'a str,
         _session: &'a str,
     ) -> BoxFuture<'a, ControlResult<()>> {
         self.record("detach");
+        let mut attachments = self.active_attachments.lock().unwrap();
+        *attachments = attachments.saturating_sub(1);
         Box::pin(async { Ok(()) })
     }
     fn send_input<'a>(
@@ -868,10 +894,38 @@ async fn receive_hello(
         .expect("hello deadline")
         .expect("hello frame")
         .unwrap();
+    let tokio_tungstenite::tungstenite::Message::Binary(bytes) = message else {
+        panic!("expected a binary Hello frame, got {message:?}");
+    };
     assert!(matches!(
-        message,
-        tokio_tungstenite::tungstenite::Message::Binary(_)
+        EventFrame::decode_message(&bytes),
+        Ok(EventFrame::Hello(_))
     ));
+}
+
+async fn attach_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(r.state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (
+        format!("ws://{addr}/v1/sessions/s1/attach?client_id=test-client"),
+        server,
+    )
+}
+
+async fn connect_attach_stream(
+    url: &str,
+    token: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    tokio_tungstenite::connect_async(request).await.unwrap().0
 }
 
 async fn wait_for_active(metrics: &super::http::EventStreamMetrics, expected: usize) {
@@ -2333,6 +2387,76 @@ async fn event_websocket_answers_ping_and_discards_client_data() {
     assert!(matches!(event, Message::Binary(_)));
     stream.close(None).await.unwrap();
     wait_for_active(&r.state.event_streams, 0).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn event_websocket_skips_oversized_event_and_continues_on_same_socket() {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let r = rig(false);
+    let token = token(&r, "read");
+    let (url, server) = event_server(&r).await;
+    let mut stream = connect_event_stream(&url, &token).await;
+    receive_hello(&mut stream).await;
+
+    r.api.publish(EventFrame::Activity {
+        json: "x".repeat(thegn_core::control_wire::MAX_WIRE_PAYLOAD + 1),
+    });
+    r.api.publish(EventFrame::Sessions);
+
+    let message = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("valid event after oversized event deadline")
+        .expect("subscription must remain open")
+        .unwrap();
+    let Message::Binary(bytes) = message else {
+        panic!("expected the valid binary event, got {message:?}");
+    };
+    assert_eq!(EventFrame::decode_message(&bytes), Ok(EventFrame::Sessions));
+
+    stream.close(None).await.unwrap();
+    wait_for_active(&r.state.event_streams, 0).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn attach_websocket_closes_when_hello_exceeds_wire_cap_and_cleans_admission() {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let mut r = rig(false);
+    r.state.server_label = "x".repeat(thegn_core::control_wire::MAX_WIRE_PAYLOAD + 1);
+    let token = token(&r, "write");
+    let (url, server) = attach_server(&r).await;
+    let mut stream = connect_attach_stream(&url, &token).await;
+
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("attach should close after an unencodable Hello");
+    match first {
+        None | Some(Ok(Message::Close(_))) => {}
+        other => panic!("attach must end without pane data, got {other:?}"),
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while r.api.calls().len() < 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("attach cleanup should finish");
+    assert_eq!(
+        r.api.calls(),
+        vec![
+            "admit_layout:test-client:s1",
+            "attach",
+            "detach",
+            "release_layout:test-client:s1",
+        ]
+    );
+    assert_eq!(*r.api.active_attachments.lock().unwrap(), 0);
+    assert_eq!(*r.api.active_layout_admissions.lock().unwrap(), 0);
     server.abort();
 }
 

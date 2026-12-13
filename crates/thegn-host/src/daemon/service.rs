@@ -13068,6 +13068,42 @@ mod tests {
         assert!(svc.sessions.lock().await.is_empty());
     }
 
+    #[tokio::test]
+    async fn spawn_refuses_a_session_id_the_wire_cannot_carry() {
+        // THE-3357: pane frame headers carry the session id behind a u16 length
+        // prefix, so ids are bounded at creation; an oversized id is refused
+        // before any PTY is opened or session registered.
+        let (svc, _events) = service(0);
+        let spawn = |id: String| {
+            crate::daemon::fork::spawn_session(
+                &svc,
+                crate::daemon::fork::SpawnRequest {
+                    id,
+                    argv: vec!["true".into()],
+                    cwd: None,
+                    env: Vec::new(),
+                    rows: 24,
+                    cols: 80,
+                    worktree: None,
+                    program: "true".into(),
+                    recipe: None,
+                    forked_from: None,
+                    handoff: None,
+                },
+            )
+        };
+        let long = "s".repeat(thegn_core::control_wire::MAX_FEED_SESSION_LEN + 1);
+        assert!(matches!(
+            spawn(long).await,
+            Err(ControlError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            spawn(String::new()).await,
+            Err(ControlError::InvalidArgument(_))
+        ));
+        assert!(svc.sessions.lock().await.is_empty());
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn spawn_refused_after_open_reaps_the_child() {
