@@ -430,6 +430,14 @@ pub(crate) fn ensure_host_ready_with(
     ui: Option<&HostUiTx>,
     make_runner: RunnerFactory<'_>,
 ) -> Result<HostOutcome, HostFailure> {
+    if let Reach::Cloud(cloud) = &binding.reach {
+        db.host_migrate_legacy_cloud_drain(&cloud.provider, &binding.id)
+            .map_err(|error| HostFailure {
+                step: HostStep::Connect,
+                error: format!("could not migrate legacy cloud drain: {error}"),
+                retryable: true,
+            })?;
+    }
     let key = binding.id.to_string();
     // A draining host accepts no new placements/provisions — only its
     // existing sandboxes run out (finalized by `host rm` at zero tenants).
@@ -1375,7 +1383,7 @@ impl ClonedOpt for Option<&HostUiTx> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thegn_core::host::{Arch, HostId, RuntimeInfo, VolumeSpec};
+    use thegn_core::host::{Arch, CloudReach, HostId, RuntimeInfo, VolumeSpec};
     use thegn_core::image::{DeliveryStrategy, Digest, ImageRef, ResolvedImage};
     use thegn_core::transport_error::ClassifiedErr;
 
@@ -1475,6 +1483,24 @@ mod tests {
         }
     }
 
+    fn cloud_binding(provider: &str, template: &str, api_key_env: &str) -> HostBinding {
+        HostBinding {
+            id: HostId::cloud(provider, template),
+            reach: Reach::Cloud(CloudReach {
+                provider: provider.into(),
+                api_base: String::new(),
+                api_key_env: api_key_env.into(),
+                template: template.into(),
+            }),
+            consent: InstallConsent::Never,
+            image: ImageRef::parse("ghcr.io/x/base:v1").unwrap(),
+            volumes: Vec::new(),
+            delivery_prefs: Vec::new(),
+            probe_ttl_secs: 900,
+            declared_spec: None,
+        }
+    }
+
     #[test]
     fn drive_provisions_then_second_call_is_a_db_only_no_op() {
         let db = Db::open_memory().unwrap();
@@ -1537,6 +1563,44 @@ mod tests {
         assert!(matches!(out2, HostOutcome::Ready(_)));
         assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(delivers.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn legacy_empty_template_drain_migrates_and_refuses_provisioning() {
+        let db = Db::open_memory().unwrap();
+        let b = cloud_binding("sprites", "default", "SPRITES_TOKEN");
+        db.host_checkpoint(&b.id, "canonical", "cloud", &HostState::Ready, None, 9)
+            .unwrap();
+        let legacy = HostId::cloud("sprites", "");
+        db.host_checkpoint(
+            &legacy,
+            "sprites-old",
+            "cloud",
+            &HostState::Draining,
+            None,
+            10,
+        )
+        .unwrap();
+        let mut runner_calls = 0;
+        let mut mk = |_reach: &Reach| -> Result<Box<dyn HostRunner>, String> {
+            runner_calls += 1;
+            Err("runner must not be constructed".into())
+        };
+        let mut progress = |_views: &[ProvisionStepView]| {};
+
+        let err = ensure_host_ready_with(
+            &db,
+            &b,
+            ConsentPolicy::Interactive,
+            &mut progress,
+            None,
+            &mut mk,
+        )
+        .unwrap_err();
+
+        assert!(err.error.contains("host is draining"));
+        assert_eq!(runner_calls, 0);
+        assert_eq!(db.host_get(&b.id).unwrap().unwrap().state, HostState::Draining);
     }
 
     #[test]
