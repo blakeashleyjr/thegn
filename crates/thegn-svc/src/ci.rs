@@ -2658,6 +2658,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_typed_spawn_failure_maps_to_not_installed() {
+        use crate::issue::gh_run::RunError;
+
+        assert_eq!(ci_run_error(RunError::NotInstalled, &[]), CiError::NotInstalled);
+        assert_eq!(
+            ci_run_error(
+                RunError::Exit {
+                    code: Some(1),
+                    stderr: "glab: command not found".into(),
+                },
+                &[],
+            ),
+            CiError::Other("glab: command not found".into())
+        );
+    }
+
+    #[test]
     fn cache_context_names_system_host_and_project() {
         let github_https = cache_context_for(CiSystem::GithubActions, "https://github.com/o/r.git");
         assert_eq!(github_https.as_deref(), Some("github:github.com/o/r"));
@@ -3782,7 +3799,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_gitlab_status_is_kept_and_mapped_to_unknown() {
+    fn unknown_gitlab_status_is_retained_with_pending_fallback() {
         let (runs, discarded) =
             parse_gitlab_pipelines_with_discarded(r#"[{"id":9,"status":"future_status"}]"#)
                 .unwrap();

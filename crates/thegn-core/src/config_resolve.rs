@@ -1132,12 +1132,12 @@ impl Config {
     /// Neutralise experimental subsystems that are not allowed in `channel`.
     ///
     /// Called by the host immediately after config load, once the release
-    /// channel is resolved. In the stable channel this forces every dev-only
-    /// feature's master toggle off — mirroring the repo-overlay clamp above —
-    /// and removes dev-only `[env.*]` placements, so selecting one resolves as
-    /// an unresolved env (Local fallback, flagged) rather than reaching the
-    /// dev-only subsystem. Returns the features actually changed, so the caller
-    /// can surface a one-line status note.
+    /// channel is resolved. In the stable channel this forces dev-only feature
+    /// master toggles off, preserving an explicitly opted-in Lead preview, and
+    /// removes dev-only `[env.*]` placements. Selecting a removed placement
+    /// resolves as an unresolved env (Local fallback, flagged) rather than
+    /// reaching the dev-only subsystem. Returns the features actually changed,
+    /// so the caller can surface a one-line status note.
     pub fn clamp_to_channel(
         &mut self,
         channel: crate::channel::Channel,
@@ -1149,54 +1149,10 @@ impl Config {
                 continue;
             }
             let changed = match feat {
-                Feature::Remote => {
-                    // SSH/mosh remotes (`[sandbox.remote]`, `[env.*] placement =
-                    // "ssh"`) graduated to stable and are kept. Only the
-                    // Kubernetes placement is still experimental. An ssh env
-                    // that also names a dev-only provider is removed by the
-                    // `Providers` arm below.
-                    let env_count = self.env.len();
-                    self.env
-                        .retain(|_, env| env.placement != crate::config::PlacementMode::K8s);
-                    self.env.len() != env_count
-                }
-                Feature::Providers => {
-                    let was = !self.host.is_empty();
-                    // SSH itself is stable even though the managed host pool is
-                    // dev-only. Preserve the connection settings for a stable
-                    // SSH env that names a host before dropping `[host.*]`.
-                    // The stable env then uses the ordinary inline-SSH path.
-                    for env in self.env.values_mut() {
-                        if env.placement == crate::config::PlacementMode::Ssh
-                            && let Some(host) = self.host.get(env.host.trim())
-                            && host.reach == crate::host_config::HostReach::Ssh
-                        {
-                            env.ssh = host.ssh.clone();
-                            env.host.clear();
-                        }
-                    }
-                    self.host.clear();
-                    let env_count = self.env.len();
-                    // Sprites and Vercel envs graduated to stable
-                    // (`EnvProviderKind::stable_channel`); every other provider
-                    // env (Fly / DO / Hetzner / Machine0 / Daytona / custom) and
-                    // the managed `[host.*]` pool stay dev-only.
-                    self.env.retain(|_, env| {
-                        let names_provider = env.placement
-                            == crate::config::PlacementMode::Provider
-                            || (env.placement != crate::config::PlacementMode::AgentOnly
-                                && !env.provider.provider.trim().is_empty());
-                        !names_provider
-                            || crate::config::EnvProviderKind::of(&env.provider.provider)
-                                .stable_channel()
-                    });
-                    was || self.env.len() != env_count
-                }
-                Feature::Placement => {
-                    let was = self.placement.enabled;
-                    self.placement.enabled = false;
-                    was
-                }
+                // These graduated features are allowed in every channel, so
+                // the loop skips them before reaching this arm. Keep an
+                // explicit no-op here instead of retaining retired clamp logic.
+                Feature::Remote | Feature::Providers | Feature::Placement => false,
                 Feature::Voice => {
                     let was = self.voice.enabled;
                     self.voice.enabled = false;
@@ -3973,6 +3929,16 @@ mod tests {
         assert!(dev.placement.enabled);
         assert!(dev.voice.enabled);
         assert_eq!(dev.apps.default_tab, "plugin:legacy");
+    }
+
+    #[test]
+    fn stable_clamp_preserves_explicit_lead_preview() {
+        use crate::channel::Channel;
+
+        let mut cfg: Config = toml::from_str("[lead]\npreview = true\n")
+            .expect("Lead preview config parses");
+        assert!(cfg.clamp_to_channel(Channel::Stable).is_empty());
+        assert!(cfg.lead.as_ref().is_some_and(|lead| lead.preview));
     }
 
     #[test]

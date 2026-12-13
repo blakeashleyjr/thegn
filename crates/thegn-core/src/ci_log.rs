@@ -176,18 +176,19 @@ static AUTH_HEADER: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(\b(?:authorization|proxy-authorization)\s*:\s*)[^\s]+(?:\s+[^\s]+)?").unwrap()
 });
 static BEARER: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(\bbearer\s+)[^\s]+").unwrap());
-// The quoted forms stop at the end of the line: a value whose closing quote is
-// on a later line (or missing) is masked up to the line end, so whole-text and
-// streaming (per-line) redaction agree and line structure is kept.
+// The quoted forms consume through a closing quote even across lines. When no
+// closing quote exists, `$` masks only through the current line; this keeps
+// whole-text redaction safe for closed multiline values and consistent with
+// streaming redaction for unterminated values.
 static DOUBLE_QUOTED_ASSIGNMENT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r#"(?imR)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)\s*[=:]\s*)"[^"\r\n]*(?:"|$)"#,
+        r#"(?imR)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)\s*[=:]\s*)(?:"[^"]*"|"[^"\r\n]*$)"#,
     )
     .unwrap()
 });
 static SINGLE_QUOTED_ASSIGNMENT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r#"(?imR)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)\s*[=:]\s*)'[^'\r\n]*(?:'|$)"#,
+        r#"(?imR)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)\s*[=:]\s*)(?:'[^']*'|'[^'\r\n]*$)"#,
     )
     .unwrap()
 });
@@ -1332,6 +1333,27 @@ mod tests {
             redact("token=\"abc\" tail"),
             format!("token=\"{REDACTION_MARKER}\" tail")
         );
+    }
+
+    #[test]
+    fn closed_multiline_quoted_secrets_are_masked_through_the_closing_quote() {
+        for (text, fragments) in [
+            (
+                "secret=\"first-fragment\ncontinued-fragment\" ordinary text\n",
+                ["first-fragment", "continued-fragment"],
+            ),
+            (
+                "password='first-single\ncontinued-single' ordinary text\n",
+                ["first-single", "continued-single"],
+            ),
+        ] {
+            let out = redact(text);
+            for fragment in fragments {
+                assert!(!out.contains(fragment), "{text:?} -> {out:?}");
+            }
+            assert!(out.contains("ordinary text"), "{out:?}");
+            assert!(out.contains(REDACTION_MARKER), "{out:?}");
+        }
     }
 
     #[test]

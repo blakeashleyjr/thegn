@@ -543,18 +543,13 @@ impl std::fmt::Display for CiError {
     }
 }
 
-/// Classify a tool's lowercased stderr into a [`CiError`] (parallels
-/// [`crate::github`]'s private `classify`). Pure + tested.
+/// Classify a tool's lowercased stderr into a [`CiError`] (parallels the
+/// private `classify` helper in `crate::github`). Pure + tested.
 pub fn classify_stderr(stderr: &str) -> CiError {
-    // A missing binary is normally the spawn error (`RunError::NotInstalled`);
-    // here only a shell wrapper's own "command not found" counts. A bare
-    // "no such file" is far more often a missing input file
-    // (`open .gitlab-ci.yml: no such file or directory`).
+    // Missing binaries are represented by the typed spawn error, not inferred
+    // from stderr emitted by a successfully started CLI.
     let s = stderr.to_ascii_lowercase();
-    if s.contains("command not found") || s.contains("executable file not found") {
-        CiError::NotInstalled
-    } else if s.contains("401")
-        || s.contains("unauthorized")
+    if s.contains("unauthorized")
         || s.contains("authentication")
         || s.contains("not logged")
         || s.contains("bad credentials")
@@ -565,12 +560,13 @@ pub fn classify_stderr(stderr: &str) -> CiError {
         || s.contains("token is expired")
         || s.contains("token was revoked")
         || s.contains("token has been revoked")
+        || has_http_status(&s, "401")
     {
         CiError::NotAuthenticated
     } else if s.contains("rate limit")
         || s.contains("api rate")
-        || s.contains("429")
         || s.contains("too many requests")
+        || has_http_status(&s, "429")
     {
         CiError::RateLimited
     } else if s.contains("error connecting to")
@@ -585,11 +581,24 @@ pub fn classify_stderr(stderr: &str) -> CiError {
         // Transient network failure — distinct from Other so the UI can show
         // "CI unreachable" and the connectivity holder can flip offline.
         CiError::Offline
-    } else if s.contains("404") || s.contains("not found") {
+    } else if has_http_status(&s, "404") || s.contains("404 project not found") {
         CiError::NotFound
     } else {
         CiError::Other(stderr.trim().to_string())
     }
+}
+
+/// Recognise status codes in an HTTP diagnostic, avoiding incidental digits
+/// in project URLs and parser positions (for example `position 429`).
+fn has_http_status(stderr: &str, code: &str) -> bool {
+    stderr.lines().any(|line| {
+        let http_response = line.contains(&format!("http {code}"))
+            || line.contains(&format!("http/1.1 {code}"));
+        let provider_request = ["get ", "post ", "put ", "patch ", "delete "]
+            .iter()
+            .any(|method| line.starts_with(method) && line.contains(&format!(": {code} ")));
+        http_response || provider_request
+    })
 }
 
 // --- repo CI-config detection ("how is the repo looking") -----------------
@@ -1153,7 +1162,9 @@ mod tests {
         }
         // GitLab rate limiting.
         assert_eq!(
-            classify_stderr("GET https://gitlab.com/api/v4/projects: 429 Too Many Requests"),
+            classify_stderr(
+                "GET https://gitlab.com/api/v4/projects/401: 429 Too Many Requests"
+            ),
             CiError::RateLimited
         );
     }
@@ -1170,10 +1181,14 @@ mod tests {
             classify_stderr("open .gitlab-ci.yml: no such file or directory"),
             CiError::Other("open .gitlab-ci.yml: no such file or directory".into())
         );
-        assert_eq!(
-            classify_stderr("glab: executable file not found in $PATH"),
-            CiError::NotInstalled
-        );
+        for s in [
+            "glab: command not found",
+            "glab: executable file not found in $PATH",
+            "unexpected token in JSON at position 429",
+            "project 401 was not found",
+        ] {
+            assert_eq!(classify_stderr(s), CiError::Other(s.into()), "{s:?}");
+        }
         // Transient network failures classify as Offline (before the 404 branch).
         for s in [
             "error connecting to api.github.com",
