@@ -748,28 +748,29 @@ mod tests {
     }
 
     /// HUNT-host-42: a damaged row the emulator packs no cells for (an empty
-    /// `right < left` span, or a row past the snapshot's own rows) advanced the
-    /// compositor's cell offset by `right - left + 1` anyway, so every later
-    /// row was painted from shifted cells. The emulator packs only row 1 here.
+    /// `right < left` span, or a span outside the snapshot's own dimensions)
+    /// advanced the compositor's cell offset by `right - left + 1` anyway, so
+    /// every later row was painted from shifted cells. The invalid left edge
+    /// fits the pane rect but exceeds the smaller snapshot width.
     #[test]
     fn a_damaged_row_with_no_packed_cells_does_not_shift_later_rows() {
         let emu = FixedDamage {
             rows: 2,
-            cols: 4,
-            damaged_rows: vec![(0, 3, 1), (5, 0, 1), (1, 0, 3)],
-            cells: "wxyz",
+            cols: 3,
+            damaged_rows: vec![(0, 3, 3), (1, 0, 2)],
+            cells: "xyz",
         };
-        let mut surface = Surface::new(4, 2);
+        let mut surface = Surface::new(4, 3);
         let rect = Rect {
             x: 0,
             y: 0,
             cols: 4,
-            rows: 2,
+            rows: 3,
         };
         let painted = compose_damaged_pane(&mut surface, &emu, rect);
         assert_eq!(painted, vec![1]);
         let text = surface.screen_chars_to_string();
-        assert_eq!(text.lines().nth(1), Some("wxyz"), "got: {text:?}");
+        assert_eq!(text.lines().nth(1), Some("xyz "), "got: {text:?}");
     }
 
     #[test]
