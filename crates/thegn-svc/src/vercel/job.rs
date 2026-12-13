@@ -493,19 +493,34 @@ fn store_error<T>(result: Result<T>) -> Result<T, ReserveRefusal> {
     result.map_err(ReserveRefusal::Store)
 }
 
-/// Take the ledger's reservation lock without waiting: a second writer is a
-/// retryable refusal, never an unbounded block.
+/// How long [`lock_ledger`] retries a held lock before refusing. Long enough to
+/// outwait a running attempt's heartbeat or a reserve, short enough that a stuck
+/// holder is still a prompt, retryable refusal.
+const LEDGER_LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// Take the ledger's reservation lock, retrying a held lock with a short
+/// backoff for at most [`LEDGER_LOCK_WAIT`]: a writer that keeps it longer is a
+/// retryable refusal, never an unbounded block. Callers run on blocking threads.
 fn lock_ledger(root: &PrivateDir) -> Result<std::fs::File> {
     let file = root
         .open_or_create_regular_nofollow(RESERVE_LOCK)
         .context("vercel job ledger: cannot open the ledger lock")?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            bail!("vercel job ledger: another attempt is reserving; retry")
-        }
-        Err(std::fs::TryLockError::Error(error)) => {
-            Err(error).context("vercel job ledger: cannot take the ledger lock")
+    let started = std::time::Instant::now();
+    let mut backoff = Duration::from_millis(5);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let waited = started.elapsed();
+                if waited >= LEDGER_LOCK_WAIT {
+                    bail!("vercel job ledger: another attempt is reserving; retry");
+                }
+                std::thread::sleep(backoff.min(LEDGER_LOCK_WAIT - waited));
+                backoff = (backoff * 2).min(Duration::from_millis(100));
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).context("vercel job ledger: cannot take the ledger lock");
+            }
         }
     }
 }
@@ -2026,7 +2041,13 @@ impl VercelSelectedRunner {
                 if record.cleanup != Cleanup::Pending {
                     continue;
                 }
-            } else if record.state == AttemptState::Reserved || !self.is_stale(&record, now_ms) {
+            } else if (record.state == AttemptState::Reserved
+                && (record.sandbox.is_empty() || record.cleanup != Cleanup::Pending))
+                || !self.is_stale(&record, now_ms)
+            {
+                // A Reserved row that never named a sandbox touched nothing. One
+                // that did (cleanup Pending) may name a live sandbox left by a
+                // crash during create or transfer: settle it once stale.
                 continue;
             }
             let attempt = record.attempt;
@@ -2213,6 +2234,29 @@ mod tests {
         let fb = LAUNCH_SCRIPT.find("CARGO_BUILD_TARGET=").unwrap();
         assert!(fb < LAUNCH_SCRIPT.find("exec env -i").unwrap());
         assert!(LAUNCH_SCRIPT.contains("installing gcc with $pkg_failed failed"));
+    }
+
+    #[test]
+    fn the_ledger_lock_waits_out_a_brief_holder_but_not_a_stuck_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AttemptStore::at(dir.path().join("ledger"));
+        let root = store.open(true).unwrap().unwrap();
+        // A heartbeat-length hold is waited out, not refused.
+        let held = lock_ledger(&root).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(held);
+        });
+        let started = std::time::Instant::now();
+        let second = lock_ledger(&root).expect("a brief holder is waited out");
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        releaser.join().unwrap();
+        // A holder that never lets go is still a bounded, retryable refusal.
+        let started = std::time::Instant::now();
+        let error = lock_ledger(&root).expect_err("a stuck holder is refused");
+        assert!(format!("{error:#}").contains("another attempt is reserving"));
+        assert!(started.elapsed() <= LEDGER_LOCK_WAIT + Duration::from_secs(1));
+        drop(second);
     }
 
     #[test]

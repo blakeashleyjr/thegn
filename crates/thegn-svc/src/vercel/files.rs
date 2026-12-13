@@ -76,15 +76,19 @@ fn check_abs_path(path: &str) -> Result<()> {
 }
 
 /// Split an absolute file path into `(parent dir, basename)`. The basename
-/// must be a valid single component; `..` segments anywhere are refused.
+/// must be a valid single component; `..` segments anywhere and a trailing
+/// `/` (a directory-shaped path) are refused.
 pub(crate) fn split_parent(path: &str) -> Result<(String, String)> {
     check_abs_path(path)?;
-    let trimmed = path.trim_end_matches('/');
     ensure!(
-        !trimmed.split('/').any(|seg| seg == ".."),
+        !path.ends_with('/'),
+        "vercel: sandbox file path must not end in `/`"
+    );
+    ensure!(
+        !path.split('/').any(|seg| seg == ".."),
         "vercel: sandbox file path must not contain `..`"
     );
-    let (parent, base) = trimmed
+    let (parent, base) = path
         .rsplit_once('/')
         .ok_or_else(|| anyhow!("vercel: sandbox file path has no parent"))?;
     ensure!(
@@ -337,7 +341,9 @@ mod tests {
             split_parent("/top.txt").expect("root child"),
             ("/".to_string(), "top.txt".to_string())
         );
-        for bad in ["rel/x", "/a/../b", "/a/..", "/a/b\0c", "/", ""] {
+        for bad in [
+            "rel/x", "/a/../b", "/a/..", "/a/b\0c", "/", "", "/a/b/", "/a//",
+        ] {
             assert!(split_parent(bad).is_err(), "accepted {bad:?}");
         }
     }

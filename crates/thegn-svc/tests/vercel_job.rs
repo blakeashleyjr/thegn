@@ -1717,8 +1717,12 @@ async fn reconcile_pending_settles_a_stale_row_and_skips_a_reserved_one() {
     let runner = runner(&mock, store.clone());
     finished_attempt(&runner).await;
     revive(&store, &fs, 0);
+    // A reservation that never named a sandbox touched nothing: skipped.
     let mut reserved = store.read(1).unwrap().unwrap();
+    let sandbox = reserved.sandbox.clone();
     reserved.state = AttemptState::Reserved;
+    reserved.sandbox = String::new();
+    reserved.cleanup = Cleanup::NotNeeded;
     store.mark(&reserved).unwrap();
 
     assert!(runner.reconcile_pending().await.unwrap().is_empty());
@@ -1729,6 +1733,8 @@ async fn reconcile_pending_settles_a_stale_row_and_skips_a_reserved_one() {
 
     let mut running = store.read(1).unwrap().unwrap();
     running.state = AttemptState::Running;
+    running.sandbox = sandbox;
+    running.cleanup = Cleanup::Pending;
     store.mark(&running).unwrap();
 
     let touched = runner.reconcile_pending().await.unwrap();
@@ -1743,6 +1749,40 @@ async fn reconcile_pending_settles_a_stale_row_and_skips_a_reserved_one() {
     let settled = store.read(1).unwrap().unwrap();
     assert_eq!(settled.state, AttemptState::Indeterminate);
     assert_eq!(settled.cleanup, Cleanup::Done);
+}
+
+/// A crash during create/transfer leaves a Reserved row naming a live sandbox
+/// with cleanup pending; once stale, the pending pass deletes the sandbox and
+/// releases the cap instead of skipping it forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconcile_pending_cleans_a_stale_reserved_row_that_named_a_sandbox() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let (mock, fs) = start(script(vec![exit_line(0)]));
+    let (_dir, store) = store();
+    let runner = runner(&mock, store.clone());
+    let receipt = finished_attempt(&runner).await;
+    revive(&store, &fs, 0);
+    let mut reserved = store.read(1).unwrap().unwrap();
+    reserved.state = AttemptState::Reserved;
+    reserved.lease = None;
+    store.mark(&reserved).unwrap();
+    assert!(!reserved.sandbox.is_empty());
+    let deletes = mock.count("DELETE", &receipt.sandbox);
+
+    let touched = runner.reconcile_pending().await.unwrap();
+
+    assert_eq!(
+        touched,
+        vec![Reconciled {
+            attempt: 1,
+            outcome: ReconcileOutcome::Cleaned
+        }]
+    );
+    let settled = store.read(1).unwrap().unwrap();
+    assert_eq!(settled.state, AttemptState::Indeterminate);
+    assert_eq!(settled.cleanup, Cleanup::Done);
+    assert!(settled.sandbox_deleted);
+    assert_eq!(mock.count("DELETE", &receipt.sandbox), deletes + 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
