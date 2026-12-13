@@ -324,7 +324,8 @@ fn layered_loaders_warn_for_set_override_without_equals() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config.toml");
     std::fs::write(&file, "").unwrap();
-    let overrides = vec!["sandbox.enabled".to_string()];
+    let opaque = "credential-without-assignment-123";
+    let overrides = vec!["sandbox.enabled".to_string(), opaque.to_string()];
     let (result, warnings, _) = crate::config_diagnostics::capture_quiet(|| {
         Config::try_load_layered(&MapEnv::default(), &overrides, Some(file.clone()))
     });
@@ -334,6 +335,10 @@ fn layered_loaders_warn_for_set_override_without_equals() {
             .iter()
             .any(|w| w.contains("--set sandbox.enabled: expected key=value")),
         "missing '=' must be reported: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().all(|warning| !warning.contains(opaque)),
+        "opaque malformed arguments must not appear in diagnostics: {warnings:?}"
     );
 
     // The parse-error fallback path applies overrides itself; it must report too.
@@ -346,6 +351,10 @@ fn layered_loaders_warn_for_set_override_without_equals() {
             .iter()
             .any(|w| w.contains("--set sandbox.enabled: expected key=value")),
         "fallback path must report missing '=': {warnings:?}"
+    );
+    assert!(
+        warnings.iter().all(|warning| !warning.contains(opaque)),
+        "fallback diagnostics must omit opaque malformed arguments: {warnings:?}"
     );
 }
 

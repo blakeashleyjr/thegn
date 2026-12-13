@@ -169,16 +169,25 @@ type, and `config set` MUST retain its atomic rollback behavior.
 
 The trusted layers (main file, profile overlay) SHALL be TOML only. The
 repo-root overlay SHALL be read from `.thegn.toml`, `.thegn.yaml`,
-`.thegn.yml`, or `.thegn.json` — in that precedence order, first existing
-file wins. When more than one `.thegn.*` candidate exists in a repo root, the
-load MUST warn once, naming the file used and the file(s) ignored, by path
-only (never echoing file contents).
+`.thegn.yml`, or `.thegn.json` — in that precedence order, the first readable
+regular file within the source size limit wins. Existing candidates that
+cannot be read, including oversized files, MUST remain visible to config
+validation and health reporting. When more than one readable `.thegn.*`
+candidate exists in a repo root, the load MUST warn once, naming the file used
+and the file(s) ignored, by path only (never echoing file contents).
 
 #### Scenario: A shadowed overlay is named
 
 - **WHEN** a repo root contains both `.thegn.toml` and `.thegn.yaml`
 - **THEN** the `.thegn.toml` is applied and a warning names `.thegn.yaml` as
   ignored
+
+#### Scenario: An oversized overlay is skipped and reported
+
+- **WHEN** a repo root contains an oversized `.thegn.toml` and a readable
+  `.thegn.yaml`
+- **THEN** the `.thegn.yaml` is applied
+- **AND** config health reports the oversized `.thegn.toml` path as unreadable
 
 #### Scenario: YAML is not read at the trusted layers
 

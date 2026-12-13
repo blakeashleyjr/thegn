@@ -173,13 +173,6 @@ pub(crate) fn reject_overlay_command_collectors(targets: &[MetricsTarget]) -> Ve
         .collect()
 }
 
-/// Discover every candidate without parsing it. The first readable regular
-/// file is the winner; later readable candidates are shadowed and remain
-/// visible to validation/health callers without their bodies being read.
-/// Existing candidates that cannot be read are retained separately so a
-/// lower-precedence readable file cannot hide them. Symlinks and other
-/// non-regular files are rejected, preventing repo overlays from escaping the
-/// repo root or blocking on a FIFO/device.
 /// Read an untrusted repo overlay with the same byte cap as tolerant user
 /// config sources. Reading through `take(limit + 1)` bounds memory even when
 /// the file grows after its metadata was observed.
@@ -198,6 +191,13 @@ fn read_capped_overlay(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|error| error.to_string())
 }
 
+/// Discover every candidate without parsing it. The first readable regular
+/// file is the winner; later readable candidates are shadowed and remain
+/// visible to validation/health callers without their bodies being read.
+/// Existing candidates that cannot be read are retained separately so a
+/// lower-precedence readable file cannot hide them. Symlinks and other
+/// non-regular files are rejected, preventing repo overlays from escaping the
+/// repo root or blocking on a FIFO/device.
 pub fn discover_repo_overlay(repo_root: &Path) -> RepoOverlayDiscovery {
     let mut candidates = Vec::new();
     let mut unreadable = Vec::new();
