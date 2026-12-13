@@ -303,45 +303,91 @@ fn map_column_status(slug: &str, name: &str, is_final: bool) -> IssueStatus {
     if is_final {
         return IssueStatus::Done;
     }
-    let hay = format!("{slug} {name}")
-        .to_ascii_lowercase()
-        .replace(['\'', '\u{2019}'], "");
+    let tokenize = |field: &str| {
+        field
+            .to_ascii_lowercase()
+            .replace(['\'', '\u{2019}'], "")
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let fields = [tokenize(slug), tokenize(name)];
     let mut words = Vec::new();
     let mut not_started = false;
-    let mut tokens = hay
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty());
-    while let Some(token) = tokens.next() {
-        if matches!(token, "not" | "never") {
-            if tokens.next().is_some_and(|next| next.starts_with("start")) {
-                not_started = true;
+    let mut to_do = false;
+    for tokens in fields {
+        to_do |= tokens
+            .windows(2)
+            .any(|pair| pair[0].as_str() == "to" && pair[1].as_str() == "do");
+        let mut i = 0;
+        while i < tokens.len() {
+            let token = tokens[i].as_str();
+            if matches!(token, "not" | "never") {
+                let mut next = i + 1;
+                if tokens.get(next).is_some_and(|word| word.as_str() == "in") {
+                    next += 1;
+                }
+                if tokens
+                    .get(next)
+                    .is_some_and(|word| word.as_str() == "started")
+                {
+                    not_started = true;
+                }
+                i = next.saturating_add(1).min(tokens.len());
+                continue;
             }
-            continue;
+            if token == "unstarted" {
+                not_started = true;
+                i += 1;
+                continue;
+            }
+            words.push(token.to_owned());
+            i += 1;
         }
-        if token == "unstarted" {
-            not_started = true;
-            continue;
-        }
-        words.push(token);
     }
-    let has = |stem: &str| words.iter().any(|w| w.starts_with(stem));
-    let to_do = words.windows(2).any(|w| w == ["to", "do"]);
-    if has("cancel") || has("wont") || has("reject") || has("archiv") {
+    let has = |word: &str| words.iter().any(|token| token.as_str() == word);
+    if [
+        "cancel",
+        "cancelled",
+        "canceled",
+        "wont",
+        "reject",
+        "rejected",
+        "archived",
+    ]
+    .iter()
+    .any(|word| has(word))
+    {
         IssueStatus::Cancelled
     } else if not_started {
         IssueStatus::Todo
-    } else if has("progress")
-        || has("inprogress")
-        || has("doing")
-        || has("started")
-        || has("review")
-        || has("inreview")
-        || has("active")
+    } else if [
+        "progress",
+        "inprogress",
+        "doing",
+        "started",
+        "review",
+        "inreview",
+        "active",
+    ]
+    .iter()
+    .any(|word| has(word))
     {
         IssueStatus::InProgress
-    } else if has("done") || has("complete") || has("closed") || has("shipped") || has("finished") {
+    } else if [
+        "done",
+        "complete",
+        "completed",
+        "closed",
+        "shipped",
+        "finished",
+    ]
+    .iter()
+    .any(|word| has(word))
+    {
         IssueStatus::Done
-    } else if has("todo") || to_do || has("ready") || has("planned") {
+    } else if ["todo", "ready", "planned"].iter().any(|word| has(word)) || to_do {
         IssueStatus::Todo
     } else {
         IssueStatus::Backlog
@@ -824,7 +870,7 @@ impl IssueBackend for KaneoBackend {
                 &body,
             )
             .await?;
-            let status = status_from_columns(&board.data.columns, &created.status);
+            let status = map_column_status(&created.status, &created.status, false);
             task_to_domain(
                 created,
                 status,
@@ -965,7 +1011,7 @@ impl IssueBackend for KaneoBackend {
                         });
                     }
                 }
-                status_slug = Some((slug, column_status));
+                status_slug = Some((task.project_id.clone(), slug, column_status));
                 applied.push("status");
             }
 
@@ -991,9 +1037,9 @@ impl IssueBackend for KaneoBackend {
                     "priority" => patch
                         .priority
                         .is_some_and(|priority| map_priority(&task.priority) == priority),
-                    "status" => status_slug
-                        .as_ref()
-                        .is_some_and(|(slug, _)| task.status == *slug),
+                    "status" => status_slug.as_ref().is_some_and(|(project_id, slug, _)| {
+                        task.project_id == *project_id && task.status == *slug
+                    }),
                     _ => false,
                 };
                 if matches {
@@ -1013,7 +1059,7 @@ impl IssueBackend for KaneoBackend {
             // The verified status write already resolved its column; otherwise
             // read the task's column from the board (a bare slug lacks isFinal).
             let status = match status_slug {
-                Some((_, status)) => status,
+                Some((_, _, status)) => status,
                 None => match column_status_for_slug(&mut op, &task.project_id, &task.status).await
                 {
                     Ok(status) => status,
@@ -1299,6 +1345,14 @@ mod tests {
             IssueStatus::Todo
         );
         assert_eq!(
+            map_column_status("completely-blocked", "Completely blocked", false),
+            IssueStatus::Backlog
+        );
+        assert_eq!(
+            map_column_status("not-in-progress", "Not in progress", false),
+            IssueStatus::Backlog
+        );
+        assert_eq!(
             map_column_status("unstarted", "Unstarted", false),
             IssueStatus::Todo
         );
@@ -1556,6 +1610,56 @@ mod tests {
             [
                 "PUT /api/task/title/t1",
                 "PUT /api/task/priority/t1",
+                "GET /api/task/t1",
+                "GET /api/task/tasks/p1?limit=1",
+                "PUT /api/task/status/t1",
+                "GET /api/task/t1",
+            ]
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn status_update_is_unverified_when_refetched_task_moved_projects() {
+        let original = json!({
+            "id": "t1", "status": "backlog", "projectId": "p1", "title": "Task"
+        });
+        let moved = json!({
+            "id": "t1", "status": "deployed", "projectId": "p2", "title": "Task"
+        });
+        let (backend, server, calls) = kaneo_fixture(
+            vec![
+                ("/api/task/t1".into(), StatusCode::OK, original.to_string()),
+                (
+                    "/api/task/tasks/p1".into(),
+                    StatusCode::OK,
+                    deployed_board().to_string(),
+                ),
+                ("/api/task/status/t1".into(), StatusCode::OK, "{}".into()),
+                ("/api/task/t1".into(), StatusCode::OK, moved.to_string()),
+            ],
+            Some("p1".into()),
+        )
+        .await;
+        let result = backend
+            .update_issue(
+                "t1",
+                &IssuePatch {
+                    status: Some(IssueStatus::Done),
+                    ..Default::default()
+                },
+            )
+            .await;
+        match result {
+            Err(IssueError::PartialUpdate { unverified, .. }) => {
+                assert_eq!(unverified, vec!["status"]);
+            }
+            other => panic!("expected an unverified status write, got {other:?}"),
+        }
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [
                 "GET /api/task/t1",
                 "GET /api/task/tasks/p1?limit=1",
                 "PUT /api/task/status/t1",
@@ -1857,7 +1961,7 @@ mod tests {
         let task = json!({
             "id": "t1", "status": "backlog", "projectId": "p1", "title": "Task"
         });
-        let (backend, server, _) = kaneo_fixture(
+        let (backend, server, calls) = kaneo_fixture(
             vec![
                 ("/api/task/t1".into(), StatusCode::OK, task.to_string()),
                 (
@@ -1876,6 +1980,14 @@ mod tests {
         .await;
         let result = backend.get_issue("t1").await;
         assert!(matches!(result, Err(IssueError::Api(_))), "{result:?}");
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [
+                "GET /api/task/t1",
+                "GET /api/task/tasks/p1?limit=1",
+                "GET /api/comment/t1",
+            ]
+        );
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
     }
