@@ -205,6 +205,27 @@ SHALL be `POST` with a JSON body.
 - **WHEN** a Write-scoped caller invokes `approvals.resolve`
 - **THEN** the call is refused for insufficient scope
 
+### Requirement: Only a decision retires an approval request
+
+`notifications.ack` SHALL NOT mark an approval-request row (an
+`agent_attention` row with a well-formed `approval:` source ref) read, whether
+it names the row's `id`, its `worktree` or `all`; only `approvals.resolve` and
+`approvals.redeem` SHALL retire one. Every approval key (the request's source
+ref, the recorded grant and the push nonce) SHALL be built from the lower-case
+commit sha, so a request and its decision match whatever hex case either used.
+
+#### Scenario: The Lead acks a pending request
+
+- **WHEN** a Write-scoped caller invokes `notifications.ack` with `{all: true}`
+  while an approval request is pending
+- **THEN** the request stays unread and listed by `approvals.list`
+
+#### Scenario: A request and its decision differ in sha case
+
+- **WHEN** a request names an upper-case commit sha and `approvals.resolve`
+  names the same sha in lower case
+- **THEN** the request row is retired and its push nonce is voided
+
 ### Requirement: Lead-authored rules are limited to two actions
 
 A rule with `origin = lead` SHALL be refused at put time and at evaluation unless

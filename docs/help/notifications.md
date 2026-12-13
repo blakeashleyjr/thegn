@@ -193,7 +193,8 @@ Two tools expose the inbox to agents (HTTP, CLI via `thegn api call`, MCP):
   `worktree` and `limit` (default 50, max 500). An unknown `kind` is an error.
   It returns `{notifications, unread_total}`.
 - `notifications.ack` takes exactly one of `id`, `all` or `worktree` and
-  returns `{acked}`.
+  returns `{acked}`. It never acks an approval request: those stay unread
+  until `approvals.resolve` (or a phone reply) records a decision.
 
 Live changes arrive as opt-in event frames. Subscribe with
 `thegn events tail --kinds notification,dispatch,automation_run`; a
