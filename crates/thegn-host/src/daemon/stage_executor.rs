@@ -49,6 +49,24 @@ use crate::cmd::supervise::Lane;
 
 pub(crate) type DbOpener = Arc<dyn Fn() -> anyhow::Result<Db> + Send + Sync>;
 pub(crate) type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+type StagePreflight = Arc<dyn Fn(&Config, &str) -> Option<String> + Send + Sync>;
+type StageLauncher = Arc<dyn Fn(StageLaunchRequest) -> anyhow::Result<i64> + Send + Sync>;
+
+/// The launch data passed from an admitted stage advance to its launcher.
+#[derive(Debug, Clone)]
+struct StageLaunchRequest {
+    stage: String,
+    issue: String,
+    worktree: String,
+    parent: i64,
+    automation_origin: Option<thegn_svc::control::AutomationOrigin>,
+}
+
+#[derive(Clone)]
+struct StageEffects {
+    preflight: StagePreflight,
+    launch: StageLauncher,
+}
 
 /// The most plan/act passes one kick may run. Each pass that changed
 /// something re-plans; a lane that keeps changing past this is left for the
@@ -74,6 +92,7 @@ struct Handles {
     permits: Arc<tokio::sync::Semaphore>,
     open_db: DbOpener,
     clock: Clock,
+    stage_effects: StageEffects,
 }
 
 static HANDLES: OnceLock<Handles> = OnceLock::new();
@@ -111,6 +130,33 @@ pub(crate) fn install(svc: Arc<DaemonService>, cfg: Arc<Config>) {
         return;
     };
     let permits = Arc::new(tokio::sync::Semaphore::new(validate_permits(&cfg)));
+    let preflight: StagePreflight = Arc::new(|cfg, worktree| {
+        floor_refusal(crate::agent_run::agent_floor_gate(
+            cfg,
+            worktree,
+            true,
+            thegn_core::config::IsolationFloor::SharedKernel,
+            thegn_core::config::OnFloorMiss::Fail,
+        ))
+    });
+    let launch_cfg = Arc::clone(&cfg);
+    let launch_rt = rt.clone();
+    let launch: StageLauncher = Arc::new(move |request| {
+        let client = launch_rt.block_on(crate::automation_executor::client())?;
+        let mut open_request = crate::cmd::session::StageOpenRequest::fresh(
+            &request.stage,
+            &request.issue,
+            &request.worktree,
+        );
+        open_request.parent = Some(request.parent);
+        open_request.automation_origin = request.automation_origin;
+        let opened = launch_rt.block_on(crate::cmd::session::open_stage_dispatch(
+            &launch_cfg,
+            &client,
+            open_request,
+        ))?;
+        Ok(opened.row_id)
+    });
     if HANDLES
         .set(Handles {
             svc,
@@ -119,6 +165,7 @@ pub(crate) fn install(svc: Arc<DaemonService>, cfg: Arc<Config>) {
             permits,
             open_db: Arc::new(Db::open),
             clock: Arc::new(thegn_core::util::now_ms),
+            stage_effects: StageEffects { preflight, launch },
         })
         .is_err()
     {
@@ -467,7 +514,18 @@ async fn act(h: &Handles, lane: &Lane, action: &SuperviseAction) -> Step {
         } => validate(h, lane, *row, tasks, commit_sha).await,
         SuperviseAction::Advance {
             row, next_stage, ..
-        } => advance(h, lane, *row, next_stage).await,
+        } => {
+            advance(
+                &h.cfg,
+                &h.open_db,
+                &h.clock,
+                &h.stage_effects,
+                lane,
+                *row,
+                next_stage,
+            )
+            .await
+        }
         SuperviseAction::Enqueue { .. } => terminal(h, lane, action).await,
         SuperviseAction::Escalate {
             why: EscalationReason::AwaitingApproval { stage, .. },
@@ -918,27 +976,35 @@ enum Admission {
     Refused(String),
 }
 
-async fn advance(h: &Handles, lane: &Lane, row: i64, next: &str) -> Step {
+async fn advance(
+    cfg: &Arc<Config>,
+    open_db: &DbOpener,
+    clock: &Clock,
+    effects: &StageEffects,
+    lane: &Lane,
+    row: i64,
+    next: &str,
+) -> Step {
     let issue = lane.facts.issue_id.clone();
     let worktree = lane.row.worktree_path.clone();
 
     // 1. Pause + budget.
-    let cfg = Arc::clone(&h.cfg);
-    let open_db = Arc::clone(&h.open_db);
-    let clock = Arc::clone(&h.clock);
+    let admission_cfg = Arc::clone(cfg);
+    let admission_db = Arc::clone(open_db);
+    let admission_clock = Arc::clone(clock);
     let (n_next, n_wt) = (next.to_owned(), worktree.clone());
     let admission = tokio::task::spawn_blocking(move || -> anyhow::Result<Admission> {
-        let db = open_db()?;
+        let db = admission_db()?;
         if thegn_core::automation_control::paused_fail_closed(&db) {
             return Ok(Admission::Paused);
         }
         let budgets = thegn_core::automation_budget::Budgets::from_config(
-            &cfg.effective_automations(),
+            &admission_cfg.effective_automations(),
         );
         match crate::automation_budget::admit_at(
             &db,
             &budgets,
-            clock(),
+            admission_clock(),
             thegn_core::automation_budget::SpawnKind::NextStage,
         ) {
             Ok(()) => Ok(Admission::Admitted),
@@ -979,27 +1045,19 @@ async fn advance(h: &Handles, lane: &Lane, row: i64, next: &str) -> Step {
     }
 
     // 2. The sandbox floor, fail closed.
-    let gate_cfg = Arc::clone(&h.cfg);
+    let gate_cfg = Arc::clone(cfg);
     let gate_wt = worktree.clone();
-    let gate = tokio::task::spawn_blocking(move || {
-        crate::agent_run::agent_floor_gate(
-            &gate_cfg,
-            &gate_wt,
-            true,
-            thegn_core::config::IsolationFloor::SharedKernel,
-            thegn_core::config::OnFloorMiss::Fail,
-        )
-    })
-    .await;
+    let preflight = Arc::clone(&effects.preflight);
+    let gate = tokio::task::spawn_blocking(move || preflight(&gate_cfg, &gate_wt)).await;
     let refusal = match gate {
-        Ok(gate) => floor_refusal(gate),
+        Ok(refusal) => refusal,
         Err(error) => Some(format!(
             "stage advance refused: floor check failed ({error})"
         )),
     };
     if let Some(reason) = refusal {
         let (n_next, n_wt) = (next.to_owned(), worktree.clone());
-        let open_db = Arc::clone(&h.open_db);
+        let open_db = Arc::clone(open_db);
         let filed = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
             open_db()?.put_notification_once(
                 "automation_failed",
@@ -1035,7 +1093,7 @@ async fn advance(h: &Handles, lane: &Lane, row: i64, next: &str) -> Step {
     let origin = match live_origin {
         Some(origin) => Some(origin),
         None => {
-            let open_db = Arc::clone(&h.open_db);
+            let open_db = Arc::clone(open_db);
             let rule = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<String>> {
                 Ok(open_db()?.dispatch_automation(row)?.1)
             })
@@ -1052,31 +1110,17 @@ async fn advance(h: &Handles, lane: &Lane, row: i64, next: &str) -> Step {
             }
         }
     };
-    let client = match crate::automation_executor::client().await {
-        Ok(client) => client,
-        Err(error) => {
-            tracing::warn!(target: "thegn::supervise", %issue, row, error = %format!("{error:#}"), "stage advance: no control client");
-            return Step::Stop;
-        }
+    let request = StageLaunchRequest {
+        stage: next.to_owned(),
+        issue: issue.clone(),
+        worktree: worktree.clone(),
+        parent: row,
+        automation_origin: origin,
     };
-    let dispatch_cfg = Arc::clone(&h.cfg);
-    let (d_next, d_issue, d_wt) = (next.to_owned(), issue.clone(), worktree.clone());
-    let handle = h.rt.clone();
-    // `open_stage_dispatch` holds a `Db` borrow across awaits (`!Send`): drive
-    // it on a blocking thread so this future stays `Send`.
-    let opened = tokio::task::spawn_blocking(move || {
-        let mut request = crate::cmd::session::StageOpenRequest::fresh(&d_next, &d_issue, &d_wt);
-        request.parent = Some(row);
-        request.automation_origin = origin;
-        handle.block_on(crate::cmd::session::open_stage_dispatch(
-            &dispatch_cfg,
-            &client,
-            request,
-        ))
-    })
-    .await;
+    let launch = Arc::clone(&effects.launch);
+    let opened = tokio::task::spawn_blocking(move || launch(request)).await;
     let child = match opened {
-        Ok(Ok(opened)) => opened.row_id,
+        Ok(Ok(child)) => child,
         Ok(Err(error)) => {
             tracing::warn!(target: "thegn::supervise", %issue, row, next, error = %format!("{error:#}"), "stage advance failed to open the next stage");
             log_action(&issue, row, "advance", "open_failed");
@@ -1089,7 +1133,7 @@ async fn advance(h: &Handles, lane: &Lane, row: i64, next: &str) -> Step {
     };
 
     // 4. Carry the lane's autonomy ceiling and rule onto the child.
-    let open_db = Arc::clone(&h.open_db);
+    let open_db = Arc::clone(open_db);
     let copied = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let db = open_db()?;
         let (autonomy, rule) = db.dispatch_automation(row)?;
@@ -1531,5 +1575,156 @@ mod tests {
         let manual = db.put_agent_dispatch(new(None)).unwrap();
         let (autonomy, rule) = db.dispatch_automation(manual).unwrap();
         assert_eq!(child_automation(autonomy, rule), ChildAutomation::None);
+    }
+
+    #[tokio::test]
+    async fn advance_uses_replaceable_preflight_and_launch_effects() {
+        use thegn_core::store::WorkspaceStore as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("exec.db");
+        let open_db: DbOpener = Arc::new(move || Db::open_at(&db_path));
+        let db = open_db().unwrap();
+        let parent = db
+            .put_agent_dispatch(thegn_core::issue::NewDispatch {
+                issue_id: "linear:THE-2843",
+                worktree_path: "/tmp/stage-executor-fixture",
+                agent_name: "codex",
+                stage: Some("implement"),
+                ..thegn_core::issue::NewDispatch::new(
+                    "linear:THE-2843",
+                    "/tmp/stage-executor-fixture",
+                    "codex",
+                )
+            })
+            .unwrap();
+        assert!(
+            db.set_dispatch_automation(parent, "merge", "lead:nightly")
+                .unwrap()
+        );
+        let mut row = db.get_dispatch(parent).unwrap().unwrap();
+        row.status = AgentDispatchStatus::Done;
+        row.exit_code = Some(0);
+        row.exited_at_ms = Some(1);
+        let lane = Lane {
+            row,
+            facts: thegn_core::pipeline_supervise::LaneFacts {
+                row: parent,
+                issue_id: "linear:THE-2843".into(),
+                stage: "implement".into(),
+                status: AgentDispatchStatus::Done,
+                worker_live: false,
+                head_sha: String::new(),
+                merged_into_target: false,
+                enqueued: false,
+                artifact_tracked: true,
+                worktree_unknown: false,
+                report_present: true,
+                validations: Vec::new(),
+                approval: None,
+                child_stages: Vec::new(),
+            },
+            approval: thegn_core::pipeline_approval::ApprovalState::Absent,
+        };
+
+        let refused = Arc::new(AtomicBool::new(true));
+        let preflight_state = Arc::clone(&refused);
+        let preflight: StagePreflight = Arc::new(move |_, _| {
+            preflight_state
+                .load(Ordering::Relaxed)
+                .then(|| "fixture sandbox refusal".to_owned())
+        });
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen_requests = Arc::clone(&requests);
+        let launch_db = Arc::clone(&open_db);
+        let launch: StageLauncher = Arc::new(move |request| {
+            seen_requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(request.clone());
+            let db = launch_db()?;
+            db.put_agent_dispatch(thegn_core::issue::NewDispatch {
+                issue_id: &request.issue,
+                worktree_path: &request.worktree,
+                agent_name: "codex",
+                stage: Some(&request.stage),
+                parent_id: Some(request.parent),
+                ..thegn_core::issue::NewDispatch::new(&request.issue, &request.worktree, "codex")
+            })
+        });
+        let effects = StageEffects { preflight, launch };
+        let clock: Clock = Arc::new(|| 1_000);
+        let cfg = Arc::new(staged(
+            false,
+            vec![stage("implement", Some("review")), stage("review", None)],
+        ));
+        let next = cfg
+            .pipeline
+            .stage("implement")
+            .and_then(|stage| stage.next.as_deref())
+            .unwrap();
+
+        assert_eq!(
+            advance(&cfg, &open_db, &clock, &effects, &lane, parent, next).await,
+            Step::Stop
+        );
+        assert!(
+            db.has_notification("automation_failed", &format!("floor:{parent}:review"))
+                .unwrap()
+        );
+        assert!(requests.lock().unwrap().is_empty());
+
+        refused.store(false, Ordering::Relaxed);
+        thegn_core::automation_control::set_paused(&db, true).unwrap();
+        assert_eq!(
+            advance(&cfg, &open_db, &clock, &effects, &lane, parent, next).await,
+            Step::Stop
+        );
+        thegn_core::automation_control::set_paused(&db, false).unwrap();
+        assert!(requests.lock().unwrap().is_empty());
+
+        let mut budget_cfg = Config::default();
+        budget_cfg.automations.max_spawns_per_day = 0;
+        let budget_cfg = Arc::new(budget_cfg);
+        assert_eq!(
+            advance(&budget_cfg, &open_db, &clock, &effects, &lane, parent, next).await,
+            Step::Stop
+        );
+        assert!(requests.lock().unwrap().is_empty());
+
+        assert_eq!(
+            advance(&cfg, &open_db, &clock, &effects, &lane, parent, next).await,
+            Step::Changed
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].stage, "review");
+        assert_eq!(requests[0].issue, "linear:THE-2843");
+        assert_eq!(requests[0].worktree, "/tmp/stage-executor-fixture");
+        assert_eq!(requests[0].parent, parent);
+        assert_eq!(
+            requests[0].automation_origin,
+            Some(thegn_svc::control::AutomationOrigin {
+                root_event_id: format!("dispatch:{parent}"),
+                rule_id: "lead:nightly".into(),
+                run_id: format!("advance:{parent}"),
+            })
+        );
+        drop(requests);
+
+        let (children, _) = db
+            .list_roster_dispatches_with_status(
+                &[AgentDispatchStatus::Running, AgentDispatchStatus::Done],
+                10,
+            )
+            .unwrap();
+        let child = children
+            .iter()
+            .find(|row| row.parent_id == Some(parent) && row.stage.as_deref() == Some("review"))
+            .unwrap();
+        assert_eq!(
+            db.dispatch_automation(child.id).unwrap(),
+            (Some("merge".into()), Some("lead:nightly".into()))
+        );
     }
 }
