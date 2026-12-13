@@ -84,6 +84,14 @@ pub trait NotificationStore {
     fn get_all_notifications(&self, limit: usize)
     -> Result<Vec<crate::notification::Notification>>;
 
+    /// All `inbox_item` notifications (read and unread), newest first, capped
+    /// at `limit`. The kind filter runs in SQL so a flood of newer agent or
+    /// pipeline rows can never crowd older inbox items out of the cap.
+    fn get_inbox_item_notifications(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::notification::Notification>>;
+
     /// Unread first, then read; each newest first with an `id DESC` tie-break,
     /// capped at `limit`.
     fn get_inbox_notifications(

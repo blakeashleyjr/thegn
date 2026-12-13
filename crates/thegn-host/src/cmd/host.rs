@@ -377,9 +377,10 @@ fn list(cfg: &Config, json: bool) -> Result<()> {
     let t = now();
     let mut rows_out = Vec::new();
     for (name, hc) in &cfg.host {
-        let row = cfg
-            .host_binding(name)
-            .and_then(|b| db.host_get(&b.id).ok().flatten());
+        let row = match cfg.host_binding(name) {
+            Some(b) => recorded_state(name, db.host_get(&b.id))?,
+            None => None,
+        };
         let (state, runtime, probed) = match &row {
             Some(r) => (
                 state_label(&r.state),
@@ -419,6 +420,13 @@ fn list(cfg: &Config, json: bool) -> Result<()> {
         return super::emit_json(&rows_out);
     }
     Ok(())
+}
+
+/// A host's recorded state for `host list`. A failed read (a locked or corrupt
+/// state DB) is an error, never "unprovisioned": rendering it as a fresh host
+/// would hide the failure and exit 0, while `host status` already propagates it.
+fn recorded_state<T>(name: &str, got: Result<T>) -> Result<T> {
+    got.with_context(|| format!("could not read host {name}'s recorded state"))
 }
 
 fn status(cfg: &Config, name: &str) -> Result<()> {
@@ -744,21 +752,29 @@ fn check_tailnet_node_identity(
     db_defs: &[(String, thegn_core::host_config::HostConfig)],
 ) -> Result<()> {
     let normalized_fqdn = normalize_tailnet_fqdn(fqdn);
-    let config_has_conflict = cfg.host.values().any(|existing| {
-        existing.reach == thegn_core::host_config::HostReach::Ssh
-            && normalize_tailnet_fqdn(&existing.ssh.host) == normalized_fqdn
-            && existing.tailnet_node_id.as_deref() != Some(node_id)
-    });
-    let db_has_conflict = db_defs.iter().any(|(_, existing)| {
-        existing.reach == thegn_core::host_config::HostReach::Ssh
-            && normalize_tailnet_fqdn(&existing.ssh.host) == normalized_fqdn
-            && existing.tailnet_node_id.as_deref() != Some(node_id)
-    });
-    if config_has_conflict || db_has_conflict {
-        anyhow::bail!(concat!(
-            "tailnet host {fqdn:?} is already pinned to a different node id; choose a new authority ",
-            "after reviewing the machine identity"
-        ));
+    let same_machine = cfg
+        .host
+        .iter()
+        .chain(db_defs.iter().map(|(name, hc)| (name, hc)))
+        .filter(|(_, existing)| {
+            existing.reach == thegn_core::host_config::HostReach::Ssh
+                && normalize_tailnet_fqdn(&existing.ssh.host) == normalized_fqdn
+        });
+    for (alias, existing) in same_machine {
+        match existing.tailnet_node_id.as_deref() {
+            Some(pinned) if pinned == node_id => {}
+            Some(_) => anyhow::bail!(
+                "tailnet host {fqdn:?} is already pinned to a different node id; \
+                 choose a new authority after reviewing the machine identity"
+            ),
+            // An unpinned SSH host (e.g. `thegn host add me@box.tailnet.ts.net`)
+            // has no identity to compare against, so it is not a node-id
+            // conflict; but promoting would define the same machine twice.
+            None => anyhow::bail!(
+                "tailnet host {fqdn:?} is already defined as host {alias} without a node id; \
+                 use `{alias}`, or remove it (`thegn host rm {alias}`) and promote again to pin node {node_id}"
+            ),
+        }
     }
     Ok(())
 }
@@ -810,9 +826,14 @@ mod tests {
         existing.tailnet_node_id = Some("node:original".into());
         let definitions = vec![("box-example".into(), existing.clone())];
         let cfg = Config::default();
-        assert!(
+        let message = format!(
+            "{:#}",
             check_tailnet_node_identity(&cfg, "box.example", "node:replacement", &definitions)
-                .is_err()
+                .unwrap_err()
+        );
+        assert!(
+            message.contains("tailnet host \"box.example\" is already pinned"),
+            "{message}"
         );
         assert!(
             check_tailnet_node_identity(&cfg, "box.example", "node:original", &definitions).is_ok()
@@ -881,6 +902,39 @@ mod tests {
     fn missing_host_is_a_config_error() {
         let cfg = Config::default();
         assert!(binding_for(&cfg, "nope").is_err());
+    }
+
+    #[test]
+    fn tailnet_promotion_names_an_unpinned_host_instead_of_a_node_id_conflict() {
+        let (_, existing) =
+            thegn_core::host_config::parse_host_target("me@box.tailnet.ts.net", None).unwrap();
+        assert_eq!(existing.tailnet_node_id, None);
+        let check = |cfg: &Config, defs: &[(String, _)]| {
+            format!(
+                "{:#}",
+                check_tailnet_node_identity(cfg, "box.tailnet.ts.net.", "node:abc", defs)
+                    .unwrap_err()
+            )
+        };
+        let definitions = vec![("box".to_string(), existing.clone())];
+        let message = check(&Config::default(), &definitions);
+        assert!(!message.contains("different node id"), "{message}");
+        assert!(message.contains("already defined as host box without a node id"));
+        let mut cfg = Config::default();
+        cfg.host.insert("cfg-box".into(), existing);
+        let message = check(&cfg, &[]);
+        assert!(!message.contains("different node id"), "{message}");
+        assert!(message.contains("already defined as host cfg-box without a node id"));
+    }
+
+    #[test]
+    fn host_list_surfaces_an_unreadable_state_db() {
+        let error = recorded_state::<Option<()>>("box", Err(anyhow::anyhow!("database is locked")))
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("could not read host box's recorded state"));
+        assert!(message.contains("database is locked"));
+        assert_eq!(recorded_state("box", Ok(Some(7))).unwrap(), Some(7));
     }
 
     #[test]

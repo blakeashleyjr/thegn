@@ -647,7 +647,9 @@ the `host_discovery`/`tailnet` probe with the tailnet name and control URL
 redacted (`thegn doctor --full`, alias `--unredacted`, prints them). This is
 unrelated to `[sandbox.vpn]` (a sandbox's own egress tunnel). Promotion pins
 the reported node ID with the MagicDNS target and refuses to reuse that target
-if it is later reported with a different node ID.
+if it is later reported with a different node ID. If the target is already a
+host you added by hand (no node ID), promotion refuses and names that host:
+use it, or remove it and promote again to pin the node ID.
 
 `thegn host add <target> --name <alias> --replace` takes over an alias with
 stale recorded state from a host no longer defined in configuration and clears

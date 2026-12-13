@@ -65,7 +65,9 @@ A terminal's `kind` SHALL determine the spawned process: `local` drops into `$HO
 An explicit tailnet host promotion SHALL persist the stable node ID together
 with the MagicDNS SSH target. Promotion MUST fail when the candidate has no
 stable node ID or when the same MagicDNS target is already pinned to another
-node ID.
+node ID. When the same MagicDNS target is already defined as an SSH host
+without a node ID, promotion MUST fail naming that host's alias, not report a
+node-ID conflict.
 
 #### Scenario: Promote a tailnet candidate
 
@@ -78,3 +80,10 @@ node ID.
 - **WHEN** discovery reports a previously promoted MagicDNS target with a
   different node ID
 - **THEN** promotion fails without changing the saved host definition
+
+#### Scenario: MagicDNS target already defined without a node ID
+
+- **WHEN** the user promotes a candidate whose MagicDNS target is already an
+  SSH host added without a node ID (e.g. `thegn host add me@box.tailnet.ts.net`)
+- **THEN** promotion fails with a message that names the existing alias and
+  says it has no node ID, and the saved host definition is unchanged
