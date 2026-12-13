@@ -2,7 +2,7 @@
 //! (god-file ratchet). Builds the POSIX `sh` program a container/native pane runs
 //! to land the user in their real login shell *with the project toolchain loaded*.
 
-/// The `in_oci` program string for [`crate::agent::shell_inner`]: a POSIX `sh`
+/// The `in_oci` program string for `crate::agent::shell_inner`: a POSIX `sh`
 /// snippet that (1) primes PATH with the nix profile dirs, (2) loads the project
 /// toolchain (direnv `.envrc`, else a pure `devenv.nix`, else the flake
 /// devShell), and — crucially — (3) selects and execs the login shell
@@ -160,51 +160,6 @@ mod tests {
         assert!(
             !s.contains("sh -lc"),
             "selector must not be a login sh: {s}"
-        );
-    }
-
-    /// Regression: the selector ran as `sh -lc`, so a login profile that assigns
-    /// PATH (Debian's `/etc/profile`; modelled here by `~/.profile`) wiped the
-    /// nix profile dirs the snippet had just exported, and the probe missed a
-    /// `nix profile install`ed shell in `~/.nix-profile/bin`.
-    #[cfg(unix)]
-    #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test-only: runs the generated snippet in an isolated temp HOME"
-    )]
-    fn selector_keeps_the_exported_nix_path_when_the_profile_resets_path() {
-        use std::os::unix::fs::PermissionsExt;
-        let home = tempfile::tempdir().expect("temp home");
-        let cwd = tempfile::tempdir().expect("empty workdir");
-        std::fs::write(
-            home.path().join(".profile"),
-            "PATH=/usr/bin:/bin; export PATH\n",
-        )
-        .unwrap();
-        let bin = home.path().join(".nix-profile/bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        // Fake every shell the chain may prefer, so the host `$SHELL` is moot.
-        for name in ["zsh", "bash", "fish", "dash", "ksh", "mksh"] {
-            let path = bin.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\necho NIX_PROFILE_{name}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let out = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(oci_login_snippet())
-            .current_dir(cwd.path())
-            .env_clear()
-            .env("HOME", home.path())
-            .env("PATH", "/usr/bin:/bin")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .expect("run snippet");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            stdout.contains("NIX_PROFILE_"),
-            "the probe must find the nix-profile shell: stdout={stdout:?} stderr={:?}",
-            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

@@ -1066,7 +1066,8 @@ pub struct TeardownUnverified {
 }
 
 impl TeardownUnverified {
-    fn new(message: impl Into<String>) -> Self {
+    /// Build a typed error when a caller cannot confirm that a serve is absent.
+    pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }

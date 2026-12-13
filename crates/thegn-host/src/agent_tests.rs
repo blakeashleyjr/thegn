@@ -2463,6 +2463,50 @@ fn shell_inner_oci_emits_runtime_probe_chain() {
     assert_eq!(host, "${SHELL:-/bin/sh} -l"); // regression: ssh "exit 127"
 }
 
+/// Regression: a login profile that assigns PATH (Debian's `/etc/profile`,
+/// modelled by `~/.profile`) must not wipe the nix profile dirs before probing.
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: runs the generated snippet in isolated state"
+)]
+fn selector_keeps_the_exported_nix_path_when_the_profile_resets_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().expect("temp home");
+    let cwd = tempfile::tempdir().expect("empty workdir");
+    std::fs::write(
+        home.path().join(".profile"),
+        "PATH=/usr/bin:/bin; export PATH\n",
+    )
+    .unwrap();
+    let bin = home.path().join(".nix-profile/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // Fake every shell the chain may prefer, so the host `$SHELL` is moot.
+    for name in ["zsh", "bash", "fish", "dash", "ksh", "mksh"] {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\necho NIX_PROFILE_{name}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(crate::shell_snippet::oci_login_snippet())
+        .current_dir(cwd.path())
+        .env_clear()
+        .envs(thegn_core::testenv::state_env_all(home.path()))
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run snippet");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("NIX_PROFILE_"),
+        "the probe must find the nix-profile shell: stdout={stdout:?} stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn native_open_spec_does_not_exec_prefix_the_probe_chain() {
     // Regression: `open_spec` must not wrap the self-exec'ing probe chain in
