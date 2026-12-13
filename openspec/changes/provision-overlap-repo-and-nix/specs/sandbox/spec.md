@@ -25,6 +25,12 @@ foreground and deferred steps.
 - **THEN** the Nix verify and direnv steps never start and the provision fails
   with the seed's error
 
+#### Scenario: A panicking step marks its row failed
+
+- **WHEN** a provisioning step panics while the overlap window is running
+- **THEN** its row changes to Failed and the other lane stops before its next
+  step
+
 ### Requirement: Local parity capture detects worktree content changes
 
 Before publishing local parity artifacts, thegn SHALL compare the source

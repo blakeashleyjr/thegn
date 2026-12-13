@@ -984,15 +984,13 @@ pub fn claim_spare(
     Some(name)
 }
 
-/// The in-sandbox script that settles a claimed spare on `branch`. The `--`
-/// pins `branch` as a revision: without it a branch named like a tracked path
-/// (`src`, `docs`) that the spare's clone lacks makes `git checkout` restore
-/// that path, exit 0, and leave the spare on the wrong branch.
+/// The in-sandbox script that settles a claimed spare on `branch`.
 fn branch_checkout_script(workdir: &str, branch: &str) -> String {
     let wd = thegn_core::util::sh_quote(workdir);
     let bq = thegn_core::util::sh_quote(branch);
+    let refq = thegn_core::util::sh_quote(&format!("refs/heads/{branch}"));
     format!(
-        "cd {wd} 2>/dev/null && (git checkout {bq} -- 2>/dev/null || git checkout -b {bq}) 2>&1"
+        "cd {wd} 2>/dev/null && (git switch {bq} 2>/dev/null || git switch -c {bq}) && test \"$(git symbolic-ref --quiet HEAD)\" = {refq} 2>&1"
     )
 }
 
@@ -1485,24 +1483,28 @@ mod tests {
         std::fs::write(repo.join("src/lib.rs"), "x").unwrap();
         git(&["add", "."]);
         git(&["commit", "-qm", "init"]);
+        // A same-named tag must not satisfy the warm-pool branch requirement.
+        git(&["tag", "src"]);
         // `src` is a tracked path and no `src` branch exists in the spare's clone.
         let script = branch_checkout_script(&repo.to_string_lossy(), "src");
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&script)
-            .output()
-            .unwrap();
+        let mut command = std::process::Command::new("sh");
+        command.arg("-c").arg(&script);
+        for var in thegn_core::util::GIT_ENV_VARS {
+            command.env_remove(var);
+        }
+        let out = command.output().unwrap();
         assert!(out.status.success(), "{out:?}");
-        assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"]), "src");
+        assert_eq!(git(&["symbolic-ref", "HEAD"]), "refs/heads/src");
         // An existing branch is checked out, not recreated.
         git(&["checkout", "-q", "main"]);
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&script)
-            .output()
-            .unwrap();
+        let mut command = std::process::Command::new("sh");
+        command.arg("-c").arg(&script);
+        for var in thegn_core::util::GIT_ENV_VARS {
+            command.env_remove(var);
+        }
+        let out = command.output().unwrap();
         assert!(out.status.success(), "{out:?}");
-        assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"]), "src");
+        assert_eq!(git(&["symbolic-ref", "HEAD"]), "refs/heads/src");
     }
 
     #[test]

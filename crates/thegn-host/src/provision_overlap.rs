@@ -328,6 +328,8 @@ mod tests {
         let (steps, window) = window();
         let ran = Mutex::new(Vec::new());
         let both_started = std::sync::Barrier::new(2);
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
         let exec = |s: &ProvisionStep| -> anyhow::Result<()> {
             ran.lock().expect("ran").push(s.id.clone());
             match s.id.as_str() {
@@ -337,18 +339,27 @@ mod tests {
                 }
                 "nix" => {
                     let _started = both_started.wait();
-                    std::thread::sleep(Duration::from_millis(300));
-                    Ok(())
+                    release_rx
+                        .lock()
+                        .expect("release receiver")
+                        .recv_timeout(Duration::from_secs(2))
+                        .map_err(|error| anyhow::anyhow!("failed row was not observed: {error}"))
                 }
                 _ => Ok(()),
             }
         };
         let mut finals = vec![None; steps.len()];
+        let mut failed_row_seen = false;
         let err = run_window(&steps, &window, &exec, &|| {}, no_hint, |event| {
+            if event.index == 0 && event.state == ProvisionState::Failed {
+                failed_row_seen = true;
+                assert!(release_tx.send(()).is_ok(), "running tool lane is waiting");
+            }
             finals[event.index] = Some(event.state);
         })
         .expect_err("a panicking lane fails the window");
         assert!(err.to_string().contains("panicked"), "{err}");
+        assert!(failed_row_seen, "the panicked step must publish a Failed row");
         let ran = ran.into_inner().unwrap_or_else(|p| p.into_inner());
         assert!(!ran.iter().any(|s| s == "nix_verify"), "{ran:?}");
         assert!(!ran.iter().any(|s| s == "direnv"), "{ran:?}");
