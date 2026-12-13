@@ -186,22 +186,76 @@ pub fn load_repo_map(root: &Path, cap: usize, db: &Db, file_filter: Option<&str>
         ts_files = outcome.ts_files;
         rows = db.entities_under(&root_s).unwrap_or_default();
     }
-    // Partial iff the listing outran the cap (independent of empty-entity files).
-    let partial = ts_files > cap.max(1);
+    load_map_from_rows(root, cap, db, file_filter, rows, Some(ts_files))
+}
 
-    // Degrees for the ranking signal, indexed by entity id.
+/// Read a repo map without writing to the persisted state database. A cold
+/// index is built in an isolated in-memory database and discarded after the
+/// map has been rendered.
+pub fn load_repo_map_read_only(
+    root: &Path,
+    cap: usize,
+    db: Option<&Db>,
+    file_filter: Option<&str>,
+) -> anyhow::Result<MapLoad> {
+    if let Some(db) = db {
+        match db.entities_under(&root.to_string_lossy()) {
+            Ok(rows) if !rows.is_empty() => {
+                return Ok(load_map_from_rows(root, cap, db, file_filter, rows, None));
+            }
+            Ok(_) => {}
+            Err(error) if missing_sem_entity_table(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    let scratch = Db::open_memory()?;
+    let outcome = crawl_worktree(root, cap, &scratch);
+    let rows = scratch.entities_under(&root.to_string_lossy())?;
+    Ok(load_map_from_rows(
+        root,
+        cap,
+        &scratch,
+        file_filter,
+        rows,
+        Some(outcome.ts_files),
+    ))
+}
+
+fn missing_sem_entity_table(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(|error| match error {
+                rusqlite::Error::SqliteFailure(_, Some(message)) => {
+                    message == "no such table: sem_entity"
+                }
+                _ => false,
+            })
+    })
+}
+
+fn load_map_from_rows(
+    root: &Path,
+    cap: usize,
+    db: &Db,
+    file_filter: Option<&str>,
+    rows: Vec<SemEntityRow>,
+    listed_ts_files: Option<usize>,
+) -> MapLoad {
+    let root_s = root.to_string_lossy().into_owned();
+    let ts_files = listed_ts_files
+        .unwrap_or_else(|| git_ts_files(root).map_or(0, |listing| listing.files.len()));
+    let partial = ts_files > cap.max(1);
     let degrees: std::collections::HashMap<String, u32> = db
         .caller_degrees()
         .unwrap_or_default()
         .into_iter()
         .collect();
-
     let root_prefix = format!("{root_s}/");
     let want_file = file_filter.map(|f| f.trim_start_matches("./").to_string());
-
     let mut entities: Vec<MapEntity> = Vec::new();
     for r in rows {
-        // Relativize the absolute store path for display.
         let rel = r
             .file
             .strip_prefix(&root_prefix)
@@ -220,7 +274,6 @@ pub fn load_repo_map(root: &Path, cap: usize, db: &Db, file_filter: Option<&str>
             degree: degrees.get(&r.id).copied().unwrap_or(0),
         });
     }
-
     MapLoad {
         map: RepoMap::new(entities, partial),
         has_ts_files: ts_files > 0,
@@ -414,5 +467,60 @@ mod tests {
                 .iter()
                 .any(|entity| entity.file.ends_with("/a.rs"))
         );
+    }
+
+    #[test]
+    fn read_only_map_crawls_when_legacy_schema_has_no_semantic_tables() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(git(temp.path(), &["init", "-q"]).success());
+        let root = fs::canonicalize(temp.path()).unwrap();
+        assert!(git(&root, &["config", "user.name", "Semantic Test"]).success());
+        assert!(git(&root, &["config", "user.email", "semantic@example.invalid"]).success());
+        fs::write(root.join("lib.rs"), "pub fn legacy_entity() {}\n").unwrap();
+        assert!(git(&root, &["add", "lib.rs"]).success());
+        assert!(git(&root, &["commit", "-qm", "seed"]).success());
+
+        let legacy_path = temp.path().join("legacy.db");
+        drop(thegn_core::db::Db::open_at(&legacy_path).unwrap());
+        {
+            let legacy = rusqlite::Connection::open(&legacy_path).unwrap();
+            legacy
+                .pragma_update(None, "journal_mode", "DELETE")
+                .unwrap();
+            legacy
+                .execute_batch("DROP TABLE sem_edge; DROP TABLE sem_entity;")
+                .unwrap();
+            legacy.pragma_update(None, "user_version", 41).unwrap();
+        }
+        let legacy = thegn_core::db::Db::open_read_only_at(&legacy_path)
+            .unwrap()
+            .unwrap();
+        let loaded = load_repo_map_read_only(&root, 32, Some(&legacy), None).unwrap();
+
+        assert!(loaded.has_ts_files);
+        assert_eq!(loaded.map.total(), 1);
+        assert_eq!(loaded.map.rows(100)[0].name, "legacy_entity");
+    }
+
+    #[test]
+    fn read_only_map_preserves_unrelated_semantic_query_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy_path = temp.path().join("malformed.db");
+        {
+            let malformed = rusqlite::Connection::open(&legacy_path).unwrap();
+            malformed
+                .execute_batch("CREATE TABLE sem_entity (id TEXT);")
+                .unwrap();
+            malformed.pragma_update(None, "user_version", 41).unwrap();
+        }
+        let malformed = thegn_core::db::Db::open_read_only_at(&legacy_path)
+            .unwrap()
+            .unwrap();
+
+        let error = match load_repo_map_read_only(temp.path(), 32, Some(&malformed), None) {
+            Err(error) => error,
+            Ok(_) => panic!("an unrelated semantic schema error must propagate"),
+        };
+        assert!(!missing_sem_entity_table(&error));
     }
 }

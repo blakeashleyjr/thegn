@@ -38,6 +38,23 @@ pub(crate) fn classify(command: Option<&Command>) -> CommandIntent<'_> {
     }
 }
 
+pub(crate) fn classify_with_config<'a>(
+    command: Option<&'a Command>,
+    cfg: &thegn_core::config::Config,
+    profile_name: &str,
+) -> CommandIntent<'a> {
+    // Startup intent follows the same effective scope resolution used to list
+    // and invoke MCP state tools.
+    if let Some(Command::Mcp {
+        action: cmd::mcp::Action::Serve { scopes, .. },
+    }) = command
+        && cmd::mcp::serve_scope_is_read_only(cfg, scopes.as_deref(), profile_name)
+    {
+        return CommandIntent::StateReadOnly;
+    }
+    classify(command)
+}
+
 fn classify_command(command: &Command) -> CommandIntent<'_> {
     use CommandIntent::{Configured, Recovery, SourceInspection, StateReadOnly, Static};
     match command {
@@ -49,6 +66,15 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
             action: cmd::wt::Action::List(_),
         }
         | Command::List { .. } => StateReadOnly,
+        Command::Mcp {
+            action: cmd::mcp::Action::Serve {
+                scopes: Some(scopes),
+                ..
+            },
+        } if mcp_flag_is_read_only(scopes) => StateReadOnly,
+        Command::Mcp {
+            action: cmd::mcp::Action::Serve { .. },
+        } => Configured,
         Command::Instance { action } => Static(StaticIntent::Instance(action)),
         Command::Completions { shell, static_ } => Static(StaticIntent::Completions {
             shell,
@@ -156,6 +182,21 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
         | Command::SpriteExec { .. }
         | Command::VercelExec { .. } => Configured,
     }
+}
+
+fn mcp_flag_is_read_only(scopes: &[String]) -> bool {
+    use thegn_core::control::{Scope, ScopeSet};
+
+    let parsed = ScopeSet::parse(&scopes.join(","));
+    ![
+        Scope::Write,
+        Scope::Git,
+        Scope::MergeAdd,
+        Scope::Exec,
+        Scope::Admin,
+    ]
+    .into_iter()
+    .any(|scope| parsed.contains(scope))
 }
 
 pub(crate) fn dispatch_static(

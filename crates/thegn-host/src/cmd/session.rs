@@ -565,6 +565,29 @@ pub(crate) async fn connect(cfg: &Config) -> Result<ControlClient> {
     crate::daemon::client::verify_local_daemon(ControlClient::new(addr), &scopes).await
 }
 
+/// MCP uses the same daemon discovery contract without opening the state DB
+/// for writing. In a read-only sandbox, failed read-only discovery still falls
+/// back to the configured daemon socket.
+pub(crate) async fn connect_read_only(cfg: &Config) -> Result<ControlClient> {
+    let scopes = crate::daemon::scope_aliases();
+    let (addr, explicit_control_addr) = match env_control_addr(&|k| std::env::var(k).ok()) {
+        Some(addr) => (addr, true),
+        None => {
+            let addr = Db::open_read_only_current()
+                .ok()
+                .flatten()
+                .and_then(|db| {
+                    scopes.iter().find_map(|scope| {
+                        thegn_svc::control::client::discover(&db, scope, now_ms())
+                    })
+                })
+                .unwrap_or_else(|| ControlAddr::Unix(crate::daemon::socket_path(&cfg.daemon)));
+            (addr, false)
+        }
+    };
+    connect_routed(addr, scopes, explicit_control_addr).await
+}
+
 /// Resolve daemon routing on the caller's thread before dispatching async work.
 /// This keeps the SQLite handle out of `Send` worker closures.
 pub(crate) fn route_in(cfg: &Config, db: &Db) -> (ControlAddr, Vec<String>, bool) {

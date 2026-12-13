@@ -1111,6 +1111,30 @@ fn report_migration(migration: &thegn_core::migrate_brand::MigrationReport) {
     }
 }
 
+struct CliProfileEnv<'a> {
+    cli_profile: Option<&'a str>,
+}
+
+impl thegn_core::config::EnvSource for CliProfileEnv<'_> {
+    fn get(&self, key: &str) -> Option<String> {
+        if key == "THEGN_PROFILE" {
+            self.cli_profile
+                .map(str::to_owned)
+                .or_else(|| {
+                    <thegn_core::config::ProcessEnv as thegn_core::config::EnvSource>::get(
+                        &thegn_core::config::ProcessEnv,
+                        key,
+                    )
+                })
+        } else {
+            <thegn_core::config::ProcessEnv as thegn_core::config::EnvSource>::get(
+                &thegn_core::config::ProcessEnv,
+                key,
+            )
+        }
+    }
+}
+
 /// True when the error chain bottoms out in a terminal hangup (`EIO` from a
 /// torn-down tty, or a broken pipe). That is the user closing the terminal
 /// that hosts thegn, not a failure to report.
@@ -1424,10 +1448,38 @@ fn run_main() -> anyhow::Result<()> {
                 | Command::VercelExec { .. }
         )
     );
-    let read_only_state_command = matches!(
-        command_intent::classify(cli.command.as_ref()),
-        command_intent::CommandIntent::StateReadOnly
-    );
+    // Resolve MCP's scope ceiling before migration and profile rerooting so
+    // only an effective read grant takes the read-only startup path.
+    let startup_mcp_config = matches!(
+        cli.command.as_ref(),
+        Some(Command::Mcp {
+            action: cmd::mcp::Action::Serve { .. }
+        })
+    )
+    .then(|| {
+        thegn_core::config::Config::load_layered(
+            &CliProfileEnv {
+                cli_profile: cli.profile.as_deref(),
+            },
+            &cli.overrides,
+            cli.config.clone(),
+        )
+    });
+    let selected_profile = cli
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty())
+        .map(str::to_owned)
+        .or_else(|| std::env::var("THEGN_PROFILE").ok())
+        .unwrap_or_default();
+    let profile_name = thegn_core::profile::normalize_name(&selected_profile);
+    let read_only_state_command = match startup_mcp_config.as_ref() {
+        Some(cfg) => {
+            command_intent::classify_with_config(cli.command.as_ref(), cfg, &profile_name)
+        }
+        None => command_intent::classify(cli.command.as_ref()),
+    } == command_intent::CommandIntent::StateReadOnly;
     if !is_stdio_bridge && !read_only_state_command {
         report_migration(&thegn_core::migrate_brand::run_startup_migration());
     }
@@ -1755,7 +1807,27 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     // recovery verbs keep the tolerant display projection; explicitly
     // read-only state commands use strict config admission without a writable
     // state open.
-    let intent = command_intent::classify(Some(&command));
+    let mcp_scope_config = matches!(
+        &command,
+        Command::Mcp {
+            action: cmd::mcp::Action::Serve { .. }
+        }
+    )
+    .then(|| {
+        thegn_core::config::Config::load_layered(
+            &thegn_core::config::ProcessEnv,
+            &cli.overrides,
+            cli.config.clone(),
+        )
+    });
+    let intent = match mcp_scope_config.as_ref() {
+        Some(cfg) => command_intent::classify_with_config(
+            Some(&command),
+            cfg,
+            &thegn_core::profile::name(),
+        ),
+        None => command_intent::classify(Some(&command)),
+    };
     let read_only_state = matches!(&intent, command_intent::CommandIntent::StateReadOnly);
     let authority = matches!(
         &intent,
@@ -1838,6 +1910,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
                 action: cmd::wt::Action::List(args),
             }
             | Command::List { args } => cmd::list::run_with_db(&cfg, args.json, &db),
+            Command::Mcp { action } => cmd::mcp::run(&cfg, action, config_path),
             _ => unreachable!("only read-only state commands carry this intent"),
         };
     }
