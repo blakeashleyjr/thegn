@@ -140,12 +140,17 @@ pub trait ControlStore {
     /// secret hash.
     fn pairing_for_auth(&self, pairing_id: &str, now_ms: i64) -> Result<Option<PairingRow>>;
     /// Approve a parked `token` row (the `[serve] require_approval` flow).
-    fn approve_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<()>;
+    /// Only an unexpired, unrevoked, not-yet-approved `kind = "token"` row
+    /// moves; `Ok(false)` when nothing matched (missing id, revoked, already
+    /// approved, a `code` row, or expired at `now_ms`).
+    fn approve_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<bool>;
     /// Atomic single-use redeem of a `kind = "code"` row: returns it iff it was
     /// live (unexpired, unrevoked) and unredeemed, marking `redeemed_at` in the
     /// same UPDATE so a racing second redeem gets `None` (no TOCTOU).
     fn redeem_pairing_code(&self, pairing_id: &str, now_ms: i64) -> Result<Option<PairingRow>>;
-    fn revoke_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<()>;
+    /// Revoke a pairing. `Ok(false)` when nothing matched (missing id or
+    /// already revoked); revocation stays idempotent for callers that ignore it.
+    fn revoke_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<bool>;
     /// Move a live pairing's `expires_at` (the Lead token's sliding refresh,
     /// b155). Only an unrevoked row moves; `Ok(false)` otherwise.
     fn slide_pairing_expiry(&self, pairing_id: &str, expires_at: i64) -> Result<bool>;

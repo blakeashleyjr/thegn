@@ -249,6 +249,11 @@ remain discoverable through the catalog or generated schemas.
 - **WHEN** a client attempts to pair with a revoked or expired pairing token
 - **THEN** the attach is refused and no session access is granted
 
+#### Scenario: Approving or revoking an unmatched pairing is refused
+
+- **WHEN** `POST /v1/pairings/{id}/approve` names a pairing that does not exist, or one that is not a live parked token (already approved, revoked, expired, or a pairing code), or `DELETE /v1/pairings/{id}` names a missing or already-revoked pairing
+- **THEN** the control API answers 404 for a missing id and 409 for an existing one in the wrong state, stamps nothing, and publishes no pairing lifecycle frame
+
 ### Requirement: Persistent relay keeps remote sessions alive across disconnect
 
 When the last client detaches, the daemon SHALL open a lease (recorded in `session_leases`) that keeps the PTY and emulator state warm instead of tearing it down; a client reconnecting within the lease MUST resume the same session state. The default lease policy SHALL be never-reap (`lease_grace_secs = 0` means an infinite lease), so a detached session lives until explicitly killed or the machine restarts; a non-zero `lease_grace_secs` restores the grace-period behavior where expiry reaps the PTY. All lease bookkeeping happens off-loop and MUST NOT add a polling timeout to the event loop.

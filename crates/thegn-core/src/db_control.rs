@@ -387,21 +387,23 @@ impl ControlStore for Db {
         Ok(row)
     }
 
-    fn approve_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<()> {
-        self.conn().execute(
+    fn approve_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<bool> {
+        let changed = self.conn().execute(
             "UPDATE pairings SET approved_at = ?2 \
-             WHERE pairing_id = ?1 AND approved_at IS NULL AND revoked_at IS NULL",
+             WHERE pairing_id = ?1 AND kind = 'token' \
+               AND approved_at IS NULL AND revoked_at IS NULL \
+               AND (expires_at IS NULL OR expires_at > ?2)",
             params![pairing_id, now_ms],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
-    fn revoke_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<()> {
-        self.conn().execute(
+    fn revoke_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<bool> {
+        let changed = self.conn().execute(
             "UPDATE pairings SET revoked_at = ?2 WHERE pairing_id = ?1 AND revoked_at IS NULL",
             params![pairing_id, now_ms],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     fn slide_pairing_expiry(&self, pairing_id: &str, expires_at: i64) -> Result<bool> {
@@ -661,11 +663,11 @@ mod tests {
         db.put_pairing(&parked).unwrap();
         assert!(db.pairing_for_auth("tok-p", 2_000).unwrap().is_none());
 
-        db.approve_pairing("tok-p", 3_000).unwrap();
+        assert!(db.approve_pairing("tok-p", 3_000).unwrap());
         let ok = db.pairing_for_auth("tok-p", 4_000).unwrap().unwrap();
         assert_eq!(ok.approved_at, Some(3_000));
         // Approval never resurrects a revoked row; approve is idempotent.
-        db.approve_pairing("tok-p", 9_000).unwrap();
+        assert!(!db.approve_pairing("tok-p", 9_000).unwrap());
         assert_eq!(
             db.pairing_for_auth("tok-p", 9_500)
                 .unwrap()
@@ -673,9 +675,58 @@ mod tests {
                 .approved_at,
             Some(3_000)
         );
-        db.revoke_pairing("tok-p", 10_000).unwrap();
-        db.approve_pairing("tok-p", 11_000).unwrap();
+        assert!(db.revoke_pairing("tok-p", 10_000).unwrap());
+        assert!(!db.approve_pairing("tok-p", 11_000).unwrap());
         assert!(db.pairing_for_auth("tok-p", 12_000).unwrap().is_none());
+    }
+
+    /// THE-3454: approve/revoke report whether a row actually moved, so the
+    /// HTTP handler can refuse instead of announcing a phantom approval.
+    #[test]
+    fn approve_and_revoke_report_whether_a_row_matched() {
+        let db = Db::open_memory().unwrap();
+        // Missing id.
+        assert!(!db.approve_pairing("nope", 1_000).unwrap());
+        assert!(!db.revoke_pairing("nope", 1_000).unwrap());
+
+        // Revoke is idempotent but only the first call reports a change.
+        db.put_pairing(&pairing("tok-r", "token", "h", None))
+            .unwrap();
+        assert!(db.revoke_pairing("tok-r", 1_000).unwrap());
+        assert!(!db.revoke_pairing("tok-r", 2_000).unwrap());
+    }
+
+    /// THE-3454: only a live parked `token` row is approvable — never a
+    /// `code` row, never a token already expired at approval time.
+    #[test]
+    fn approve_pairing_refuses_code_and_expired_rows() {
+        let db = Db::open_memory().unwrap();
+        let mut code = pairing("code-p", "code", "h", None);
+        code.approved_at = None;
+        db.put_pairing(&code).unwrap();
+        assert!(!db.approve_pairing("code-p", 1_000).unwrap());
+
+        let mut expired = pairing("tok-x", "token", "h", Some(5_000));
+        expired.approved_at = None;
+        db.put_pairing(&expired).unwrap();
+        // Expiry boundary matches pairing_for_auth: dead at expires_at.
+        assert!(!db.approve_pairing("tok-x", 5_000).unwrap());
+        assert!(!db.approve_pairing("tok-x", 6_000).unwrap());
+
+        let stamped: Vec<_> = db
+            .pairings()
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.approved_at.is_some())
+            .map(|p| p.pairing_id)
+            .collect();
+        assert!(stamped.is_empty(), "nothing approved: {stamped:?}");
+
+        // Still approvable strictly before expiry.
+        let mut live = pairing("tok-l", "token", "h", Some(5_000));
+        live.approved_at = None;
+        db.put_pairing(&live).unwrap();
+        assert!(db.approve_pairing("tok-l", 4_999).unwrap());
     }
 
     #[test]
