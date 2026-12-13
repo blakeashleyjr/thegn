@@ -14,6 +14,11 @@ use std::collections::VecDeque;
 use termwiz::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 
 const CSI_KEY_BUFFER_LIMIT: usize = 8;
+/// An SGR mouse body is `b;x;y`: two separators, and no field wider than a
+/// 16-bit coordinate. Anything longer is not a mouse report, so the filter
+/// stops swallowing instead of eating typed digits indefinitely.
+const SGR_MAX_SEPARATORS: u8 = 2;
+const SGR_MAX_FIELD_DIGITS: u8 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 enum State {
@@ -22,8 +27,9 @@ enum State {
     Idle,
     /// Saw `Alt+[` (or `ESC` then `[`): the CSI introducer of a fragment.
     SawCsi,
-    /// Inside `< digits ; digits ; digits` — swallowing until `M`/`m`.
-    InMouse,
+    /// Inside `< digits ; digits ; digits` — swallowing until `M`/`m`, bounded
+    /// by the SGR body shape (separators seen, digits in the current field).
+    InMouse { separators: u8, digits: u8 },
     /// Buffering the body of a possible xterm `CSI n[;m]~` key.
     InKeyCsi(Vec<KeyEvent>),
 }
@@ -66,7 +72,10 @@ impl MouseResidueFilter {
             }
             State::SawCsi => match key {
                 KeyCode::Char('<') if mods.is_empty() => {
-                    self.state = State::InMouse;
+                    self.state = State::InMouse {
+                        separators: 0,
+                        digits: 0,
+                    };
                     Verdict::Swallow
                 }
                 KeyCode::Char(c) if mods.is_empty() && c.is_ascii_digit() => {
@@ -78,9 +87,21 @@ impl MouseResidueFilter {
                     key_event(key, mods),
                 ]),
             },
-            State::InMouse => match key {
-                KeyCode::Char(c) if mods.is_empty() && (c.is_ascii_digit() || *c == ';') => {
-                    self.state = State::InMouse;
+            State::InMouse { separators, digits } => match key {
+                KeyCode::Char(c)
+                    if mods.is_empty() && c.is_ascii_digit() && digits < SGR_MAX_FIELD_DIGITS =>
+                {
+                    self.state = State::InMouse {
+                        separators,
+                        digits: digits + 1,
+                    };
+                    Verdict::Swallow
+                }
+                KeyCode::Char(';') if mods.is_empty() && separators < SGR_MAX_SEPARATORS => {
+                    self.state = State::InMouse {
+                        separators: separators + 1,
+                        digits: 0,
+                    };
                     Verdict::Swallow
                 }
                 KeyCode::Char('M' | 'm') if mods.is_empty() => {
@@ -332,6 +353,30 @@ mod tests {
         );
         assert!(!filter.has_pending_introducer());
         assert!(!filter.flush_before_ready_event(None, &mut pending));
+    }
+
+    #[test]
+    fn mouse_swallow_is_bounded_by_the_sgr_body_shape() {
+        // A truncated fragment must not eat later typed digits forever.
+        let mut f = MouseResidueFilter::default();
+        assert!(feed(&mut f, "[<32;5", true).iter().all(|&s| s));
+        assert!(feed(&mut f, "6;15", false).iter().all(|&s| s));
+        // A third separator cannot belong to `b;x;y`: it passes, and so does
+        // everything typed after it.
+        assert!(!f.swallow(&KeyCode::Char(';'), Modifiers::NONE));
+        for c in "4242M".chars() {
+            assert!(!f.swallow(&KeyCode::Char(c), Modifiers::NONE), "{c}");
+        }
+
+        // An over-wide field is not a coordinate either.
+        let mut f = MouseResidueFilter::default();
+        assert!(feed(&mut f, "[<12345", true).iter().all(|&s| s));
+        assert!(!f.swallow(&KeyCode::Char('6'), Modifiers::NONE));
+        assert!(!f.swallow(&KeyCode::Char('7'), Modifiers::NONE));
+
+        // Widest legitimate report still swallows whole.
+        let mut f = MouseResidueFilter::default();
+        assert!(feed(&mut f, "[<255;65535;65535M", true).iter().all(|&s| s));
     }
 
     #[test]
