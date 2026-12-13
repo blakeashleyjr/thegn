@@ -388,11 +388,13 @@ fn board_snapshots_cover_size_and_capability_matrix() {
                 assert!(rendered.contains("health"));
                 if cols == 240 {
                     let ratio = fill_ratio(&surface, Rect::full(cols, rows));
-                    // density follow-up (batch 53): estimated, primary sets from the printed value
+                    // density follow-up (batch 53): estimated, primary sets from the printed value.
+                    // 0.45 -> 0.43: the old 0.451 counted direct-reclaim ink bleeding
+                    // through the paging panel's scan/refault rows; that overlap is fixed.
                     let floor = if level == UnicodeLevel::Ascii {
                         0.30
                     } else {
-                        0.45
+                        0.43
                     };
                     large_ratios.push((level, depth, ratio, floor));
                     assert!(rendered.contains("used / available history"));
@@ -1146,4 +1148,43 @@ fn telemetry_memory_gaps_hold_interior_values_and_keep_invalid_readings_blank() 
         values[4].is_nan(),
         "memory above its declared total is implausible and must stay blank"
     );
+}
+
+#[test]
+fn reclaim_history_stops_above_the_scan_and_refault_sections() {
+    // A tall paging panel draws the direct-reclaim chart from row 9 and the
+    // scan / refault sections from rows 11 and 14; the reclaim chart must not
+    // paint underneath them.
+    let mut model = MemoryModel::default();
+    for _ in 0..20 {
+        let mut frame = fixture(true);
+        use thegn_metrics::collect::model::vmstat::VmRate;
+        frame.parts.vmstat.rates[VmRate::ScanDirect as usize] = Some(0.0);
+        frame.parts.vmstat.rates[VmRate::ScanKswapd as usize] = Some(0.0);
+        model.absorb_frame(&frame);
+    }
+    assert!(model.reclaim_history.len > 0);
+    let body = Rect {
+        x: 0,
+        y: 0,
+        cols: 60,
+        rows: 18,
+    };
+    let mut grid = crate::monitor::kit::grid::CellGrid::new(body.cols, body.rows);
+    MemoryView(&model).paint_paging(&mut grid, body);
+    let table = crate::monitor::graphs::table();
+    let ink = |y: usize| {
+        (0..body.cols)
+            .filter_map(|x| grid.get(x, y))
+            .filter(|cell| cell.ch != ' ' && cell.ch != table.blank && cell.ch != table.cell_blank)
+            .count()
+    };
+    assert!(ink(9) > 0, "reclaim chart is drawn below its label");
+    for row in [12, 13, 15, 16] {
+        assert_eq!(
+            ink(row),
+            0,
+            "zero scan/refault histories leave row {row} blank; reclaim must not draw there"
+        );
+    }
 }

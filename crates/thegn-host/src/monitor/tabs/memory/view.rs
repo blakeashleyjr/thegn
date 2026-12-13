@@ -69,6 +69,10 @@ const KERNEL_VARIANTS: [Variant; 1] = [Variant {
     pref: (72, 18),
 }];
 const HISTORY_CAPACITY: usize = 120;
+/// Body row where the paging panel's scan history section starts.
+const PAGING_SCAN_ROW: usize = 11;
+/// Body row where the paging panel's refault history section starts.
+const PAGING_REFAULT_ROW: usize = 14;
 const SPECS: [PanelSpec; 7] = [
     PanelSpec {
         id: COMPOSITION,
@@ -1777,8 +1781,16 @@ impl MemoryView<'_> {
         }
         let table = crate::monitor::graphs::table();
         for (offset, label, history) in [
-            (11, "scan / sec (window peak)", &self.0.scan_history),
-            (14, "refaults / sec (window peak)", &self.0.refault_history),
+            (
+                PAGING_SCAN_ROW,
+                "scan / sec (window peak)",
+                &self.0.scan_history,
+            ),
+            (
+                PAGING_REFAULT_ROW,
+                "refaults / sec (window peak)",
+                &self.0.refault_history,
+            ),
         ] {
             if history.len < 2 || body.rows < offset + 3 {
                 continue;
@@ -1808,11 +1820,17 @@ impl MemoryView<'_> {
             if peak <= 0.0 {
                 continue;
             }
+            // The last section (refaults) takes the rest of a tall panel.
+            let rows = if offset == PAGING_REFAULT_ROW {
+                body.rows.saturating_sub(offset + 1).max(2)
+            } else {
+                2
+            };
             let chart = Rect {
                 x: body.x,
                 y: body.y + offset + 1,
                 cols: body.cols,
-                rows: 2,
+                rows,
             };
             let visible_samples =
                 len.min(chart.cols.saturating_mul(if table.braille { 2 } else { 1 }));
@@ -1844,11 +1862,17 @@ impl MemoryView<'_> {
         if len == 0 || peak <= 0.0 {
             return;
         }
+        // Stop above the scan section that `paint_paging_histories` draws at
+        // row `PAGING_SCAN_ROW` of a tall panel.
+        let chart_end = body
+            .y
+            .saturating_add(body.rows)
+            .min(body.y.saturating_add(PAGING_SCAN_ROW));
         let chart = Rect {
             x: body.x,
             y: label_y + 1,
             cols: body.cols,
-            rows: body.y.saturating_add(body.rows).saturating_sub(label_y + 1),
+            rows: chart_end.saturating_sub(label_y + 1),
         };
         let table = crate::monitor::graphs::table();
         let visible_samples = len.min(chart.cols.saturating_mul(if table.braille { 2 } else { 1 }));
